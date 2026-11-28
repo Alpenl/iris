@@ -1,7 +1,7 @@
 //! Best-effort OS desktop proxy configuration discovery (macOS `scutil`, Windows
 //! `Internet Settings` registry, Linux KDE `kioslaverc`) cached with a 15s TTL.
 
-use super::{OsProxySnapshot, ProxyEndpoint, parse_proxy_endpoint};
+use super::{OsProxySnapshot, parse_proxy_endpoint};
 
 pub(super) fn probe_os_system_proxy() -> OsProxySnapshot {
     #[cfg(target_os = "macos")]
@@ -182,7 +182,7 @@ fn probe_linux_kioslaverc() -> Option<OsProxySnapshot> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_kde_proxy_entry(raw: &str, default_scheme: &str) -> Option<ProxyEndpoint> {
+fn parse_kde_proxy_entry(raw: &str, default_scheme: &str) -> Option<super::ProxyEndpoint> {
     let normalized = match raw.split_once(' ') {
         Some((h, p)) => format!("{}:{}", h.trim(), p.trim()),
         None => raw.to_owned(),

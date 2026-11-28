@@ -151,7 +151,8 @@ jobs:
           arch: x64
       # package.py rebuilds the official plugins and compares them byte for byte with
       # Resources/Plugins on every release target (Windows, macOS ARM64, macOS Intel).
-      - name: Install Rust toolchain and license gate
+      - name: Install Rust toolchain and license gate (macOS)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -159,14 +160,34 @@ jobs:
           rustup default 1.100.0
           rustup target add '${{ matrix.rust }}' wasm32-unknown-unknown
           cargo install cargo-deny --version 0.22.0 --locked
+      - name: Install Rust toolchain and license gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.100.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add ${{ matrix.rust }} wasm32-unknown-unknown
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo install cargo-deny --version 0.22.0 --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: media-sdk-${{ matrix.target }}
           path: ${{ runner.temp }}/media-download
-      - name: Extract media SDK
+      - name: Extract media SDK (macOS)
+        if: runner.os != 'Windows'
         shell: bash
         run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-download/media-sdk.tar.gz"
-      - name: Compile Iris and collect release inputs
+      - name: Extract media SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:SystemRoot\System32\tar.exe" -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP/media-download/media-sdk.tar.gz"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile Iris and collect release inputs (macOS)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
@@ -174,6 +195,16 @@ jobs:
           set -euo pipefail
           python scripts/release/package.py --sdk "$RUNNER_TEMP/media-sdk" --output "$RUNNER_TEMP/iris-dist" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --prepare-only
           tar -C "$RUNNER_TEMP/iris-dist" -cf "$RUNNER_TEMP/iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
+      - name: Compile Iris and collect release inputs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
+        run: |
+          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iris-unsigned-${{ matrix.target }}
@@ -220,13 +251,23 @@ jobs:
         with:
           name: iris-unsigned-${{ matrix.target }}
           path: ${{ runner.temp }}/unsigned-download
-      - name: Extract verified-build inputs
+      - name: Extract verified-build inputs (macOS)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/iris-dist"
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-download/media-sdk.tar.gz"
           tar -C "$RUNNER_TEMP/iris-dist" -xf "$RUNNER_TEMP/unsigned-download/iris-unsigned.tar"
+      - name: Extract verified-build inputs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\iris-dist" | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP\media-download\media-sdk.tar.gz"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -xf "$env:RUNNER_TEMP\unsigned-download\iris-unsigned.tar"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Import Windows release certificate
         if: runner.os == 'Windows' && needs.resolve.outputs.mode == 'release'
         shell: pwsh
@@ -266,15 +307,23 @@ jobs:
           xcrun notarytool store-credentials iris-release --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$TEAM_ID" --keychain "$RUNNER_TEMP/iris-signing.keychain-db"
           echo IRIS_NOTARY_PROFILE=iris-release >> "$GITHUB_ENV"
           echo "IRIS_NOTARY_KEYCHAIN=$RUNNER_TEMP/iris-signing.keychain-db" >> "$GITHUB_ENV"
-      - name: Sign and package completed application build
+      - name: Sign and package completed application build (macOS)
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
-          IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
           IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
           python scripts/release/package.py --sdk "$RUNNER_TEMP/media-sdk" --output "$RUNNER_TEMP/iris-dist" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --resume --package-only
+      - name: Sign and package completed application build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
+          IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
+        run: |
+          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --resume --package-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Delete Windows signing material
         if: always() && runner.os == 'Windows'
         shell: pwsh
