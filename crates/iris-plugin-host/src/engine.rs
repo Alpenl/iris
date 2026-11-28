@@ -367,10 +367,6 @@ mod tests {
                 true,
             ),
         ];
-        let bili_zip = root.join("target/plugin-v2/examples/community.bilibili.irisplugin");
-        if let Ok(bytes) = std::fs::read(&bili_zip) {
-            cases.push(("community.bilibili", bytes, false));
-        }
 
         for (mode, pulley) in [("cranelift", false), ("pulley64", true)] {
             let engine = RuntimeEngine::with_pulley(pulley).unwrap();

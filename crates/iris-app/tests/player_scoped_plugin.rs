@@ -1411,6 +1411,3 @@ fn sustained_4k_scoped_transport() {
 
 #[allow(dead_code)]
 fn _keep_source_page_types(_: SourcePage, _: SourceEntry) {}
-
-#[path = "player_scoped_plugin/live.rs"]
-mod live;

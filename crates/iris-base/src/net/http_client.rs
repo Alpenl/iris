@@ -8,6 +8,7 @@ mod connection;
 
 pub use address::{AddressKind, address_kind};
 pub use connection::doh;
+pub use connection::proxy;
 use connection::remaining_timeout;
 pub use connection::{
     ConnectionPolicy, HttpCancel, HttpClientError, NetworkScope, SocketRegistration, Transport,

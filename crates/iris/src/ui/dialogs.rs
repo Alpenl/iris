@@ -105,6 +105,13 @@ impl WindowShell {
                 self.text_inputs.form_focus.focus(window);
                 self.overlays.open_dialog(dialog);
             }
+            BuiltinDialog::SetProxyUrl => {
+                let seed = self.settings().proxy_url.clone();
+                self.set_form_value("proxy_url", seed);
+                self.text_inputs.active_form_key = Some("proxy_url".into());
+                self.text_inputs.form_focus.focus(window);
+                self.overlays.open_dialog_over_settings(dialog);
+            }
             BuiltinDialog::SavePreset { .. } => {
                 self.set_form_value("preset_name", "");
                 self.set_form_value("preset_desc", "");
@@ -178,6 +185,36 @@ impl WindowShell {
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
                 self.notify_root(cx);
+            }
+            BuiltinDialog::SetProxyUrl => {
+                let raw = self.form_value("proxy_url").trim().to_string();
+                match self.app.set_proxy_url(&raw) {
+                    Ok(wb) => {
+                        let regions = self.apply_workbench_changes(wb, None, cx);
+                        self.overlays.dialog = None;
+                        self.overlays.dialog_error = None;
+                        self.text_inputs.active_form_key = None;
+                        self.focus.focus(w);
+                        if raw.is_empty() {
+                            self.show_toast("已清空手动代理并切回跟随系统代理", cx);
+                        } else {
+                            let disp = iris_core::settings::redact_proxy_url(&raw);
+                            self.show_toast(format!("已启用手动代理 · {disp}"), cx);
+                        }
+                        self.notify_regions(
+                            DirtyRegions {
+                                root: true,
+                                settings: true,
+                                ..regions
+                            },
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.overlays.dialog_error = Some(err.into());
+                        self.notify_root(cx);
+                    }
+                }
             }
             BuiltinDialog::SavePreset { scope } => {
                 let name = self.form_value("preset_name").to_string();
@@ -271,6 +308,42 @@ pub(super) fn render_builtin_dialog(
                 "打开播放",
                 content,
             )
+        }
+        BuiltinDialog::SetProxyUrl => {
+            let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();
+            let inp = render_text_field(
+                model,
+                TextFieldSpec {
+                    id: "dlg-proxy-url".into(),
+                    kind: TextFieldKind::Form {
+                        key: "proxy_url".into(),
+                        seed: None,
+                        secret: false,
+                        on_enter: Some(enter_cb),
+                    },
+                    placeholder: "http://127.0.0.1:7890 或 socks5://127.0.0.1:7890".into(),
+                    height: px(30.),
+                    leading_icon: None,
+                    borderless: false,
+                },
+                Some(window),
+                cx,
+            );
+            let content = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(
+                            "支持 HTTP CONNECT (http://host:port) 与 SOCKS5h 远程解析 (socks5://host:port)；留空保存将清空并切回跟随系统代理。本机与已授权私网源始终自动直连。",
+                        ),
+                )
+                .child(inp)
+                .into_any_element();
+            ("配置网络代理服务器", "保存并启用", content)
         }
         BuiltinDialog::SavePreset { scope } => {
             let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();

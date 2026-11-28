@@ -423,6 +423,38 @@ impl RequestGrant {
         }
         self.check_url(next)
     }
+    pub(crate) fn bypass_proxy(&self, _url: &Url) -> bool {
+        self.origin.is_some()
+    }
+    pub(crate) fn allows_auto_fake_ip_doh(&self, url: &Url) -> bool {
+        if self.origin.is_some() {
+            return false;
+        }
+        let Ok(url) = normalize_url(url.as_str(), self.kind) else {
+            return false;
+        };
+        let Ok(origin) = Origin::of(&url) else {
+            return false;
+        };
+        let declaration = &self.network.0.declaration;
+        match self.kind {
+            TransportKind::Tcp { tls } => {
+                let scheme = if tls { "tls" } else { "tcp" };
+                declaration.tcp_targets.iter().any(|r| {
+                    r.host == origin.host
+                        && r.ports.contains(&origin.port)
+                        && r.schemes.iter().any(|s| s == scheme)
+                })
+            }
+            TransportKind::Http | TransportKind::WebSocket => {
+                declaration.net_hosts.iter().any(|rule| {
+                    matches_host(&rule.host, &origin.host)
+                        && rule.ports.contains(&origin.port)
+                        && rule.schemes.contains(&origin.scheme)
+                })
+            }
+        }
+    }
 }
 
 impl iris_base::net::http_client::ConnectionPolicy for RequestGrant {
@@ -438,6 +470,12 @@ impl iris_base::net::http_client::ConnectionPolicy for RequestGrant {
     fn reserve_dns(&self) -> anyhow::Result<Box<dyn std::any::Any + Send + Sync>> {
         let lease = RequestGrant::reserve_dns(self).map_err(anyhow::Error::new)?;
         Ok(Box::new(lease))
+    }
+    fn bypass_proxy(&self, url: &Url) -> bool {
+        RequestGrant::bypass_proxy(self, url)
+    }
+    fn allows_auto_fake_ip_doh(&self, url: &Url) -> bool {
+        RequestGrant::allows_auto_fake_ip_doh(self, url)
     }
 }
 

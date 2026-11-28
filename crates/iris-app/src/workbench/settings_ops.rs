@@ -4,7 +4,8 @@
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, Side, SubLang, VideoWheel,
+    MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, ProxyMode, Side, SubLang,
+    VideoWheel, normalize_proxy_url,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -278,6 +279,37 @@ impl WorkbenchController {
             self.settings.fake_ip_doh_fallback,
             WorkbenchDomainChanges::settings_only(),
         )
+    }
+
+    pub fn set_proxy_mode(&mut self, mode: ProxyMode) -> WorkbenchDomainChanges {
+        if self.settings.proxy_mode == mode {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.proxy_mode = mode;
+        self.apply_doh_sync();
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::settings_only()
+    }
+
+    pub fn set_proxy_url(&mut self, raw: &str) -> Result<WorkbenchDomainChanges, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.settings.proxy_url.clear();
+            if self.settings.proxy_mode == ProxyMode::Custom {
+                self.settings.proxy_mode = ProxyMode::System;
+            }
+            self.apply_doh_sync();
+            self.preset_rt.record_user_edit(&self.settings);
+            return Ok(WorkbenchDomainChanges::settings_only());
+        }
+        let normalized = normalize_proxy_url(trimmed).ok_or_else(|| {
+            "请输入合法的代理地址（支持 http://host:port 或 socks5://host:port）".to_owned()
+        })?;
+        self.settings.proxy_url = normalized;
+        self.settings.proxy_mode = ProxyMode::Custom;
+        self.apply_doh_sync();
+        self.preset_rt.record_user_edit(&self.settings);
+        Ok(WorkbenchDomainChanges::settings_only())
     }
 
     pub fn set_doh_resolver_preset(&mut self, preset: u8) -> Option<WorkbenchDomainChanges> {

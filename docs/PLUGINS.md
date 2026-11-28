@@ -14,10 +14,8 @@
 | `example.watch-stats` | 窗口计时、状态栏和右键重置；不持久化 |
 | `example.virtual-audio` | 独立 StreamStore 的 RandomAccess PCM 示例，无外网请求 |
 | `example.cinema-ui` | 纯声明式主题，无 Wasm 实例 |
-| `community.bilibili` | 视频源、弹幕、清晰度与 `PixelGrid` + `ViewTimer` 扫码登录示例 |
-| `community.baidupan` | 网盘目录与结构化 `VirtualHls` 播放源示例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，在构建前生成到 `Resources/Plugins/` 并嵌入宿主。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，在构建前生成到 `Resources/Plugins/` 并嵌入宿主。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件（如 YouTube、Bilibili、百度网盘等）在各自独立仓库中通过公开 `iris-plugin-sdk` 构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`，临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。旧 `plugin_state/` 仅作为官方迁移输入，成功前保留旧资料和凭据；第三方插件不能借同 ID 领取旧凭据。
 

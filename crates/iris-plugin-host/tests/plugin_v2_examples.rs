@@ -33,18 +33,8 @@ impl Drop for TestDir {
 fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
     let input =
         PathBuf::from(std::env::var_os("IRIS_V2_EXAMPLES").expect("example archive directory"));
-    for name in [
-        "cinema-ui",
-        "watch-stats",
-        "virtual-audio",
-        "bilibili",
-        "baidupan",
-    ] {
-        let id = match name {
-            "bilibili" => "community.bilibili".to_owned(),
-            "baidupan" => "community.baidupan".to_owned(),
-            _ => format!("example.{name}"),
-        };
+    for name in ["cinema-ui", "watch-stats", "virtual-audio"] {
+        let id = format!("example.{name}");
         let root = TestDir(std::env::temp_dir().join(format!(
             "iris-example-{}-{}",
             std::process::id(),
@@ -94,28 +84,6 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 manager.poll();
                 !manager.status_badges().is_empty()
             });
-        } else if name == "bilibili" {
-            wait(|| {
-                manager.poll();
-                !manager.sidebar_panels().is_empty() && !manager.status_badges().is_empty()
-            });
-            assert_eq!(manager.media_sources().len(), 7);
-            assert!(
-                !manager
-                    .url_resolvers(Some("https://www.bilibili.com/video/BV1uv411q7Mv"))
-                    .is_empty()
-            );
-            assert!(
-                !manager
-                    .url_resolvers(Some("https://live.bilibili.com/6"))
-                    .is_empty()
-            );
-        } else if name == "baidupan" {
-            wait(|| {
-                manager.poll();
-                !manager.sidebar_panels().is_empty() && !manager.status_badges().is_empty()
-            });
-            assert_eq!(manager.media_sources().len(), 4);
         } else {
             let request = manager.resolve(&id, "audio", None, "tone", None).unwrap();
             let mut playback = None;

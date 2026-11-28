@@ -221,3 +221,61 @@ fn unsafe_urls_downgrades_and_revocations_fail_closed() {
     assert!(request.cancel().is_cancelled());
     assert!(request.check_live().is_err());
 }
+
+#[test]
+fn scoped_auto_fake_ip_doh_and_proxy_bypass_respect_static_hosts_and_origins() {
+    let grant = NetworkGrant::new(
+        "yt-policy".into(),
+        BTreeSet::from([Capability::NetHttp]),
+        NetworkDeclaration {
+            net_public: true,
+            net_hosts: vec![HostRule {
+                host: "*.youtube.com".into(),
+                schemes: vec!["https".into()],
+                ports: vec![443],
+            }],
+            ..NetworkDeclaration::default()
+        },
+        &Ledger::default(),
+    )
+    .unwrap();
+
+    // 1. Statically declared `net_hosts` public domain enables scoped Fake-IP DoH and allows proxy.
+    let yt_url = normalize_url(
+        "https://www.youtube.com/youtubei/v1/player",
+        TransportKind::Http,
+    )
+    .unwrap();
+    let yt_req = grant
+        .request(yt_url.as_str(), TransportKind::Http, None)
+        .unwrap();
+    assert!(yt_req.allows_auto_fake_ip_doh(&yt_url));
+    assert!(!yt_req.bypass_proxy(&yt_url));
+
+    // 2. Unlisted wildcard `net_public` domain does NOT auto-enable DoH without global user opt-in.
+    let custom_url = normalize_url(
+        "https://custom-piped.example.org/streams/1",
+        TransportKind::Http,
+    )
+    .unwrap();
+    let custom_req = grant
+        .request(custom_url.as_str(), TransportKind::Http, None)
+        .unwrap();
+    assert!(!custom_req.allows_auto_fake_ip_doh(&custom_url));
+    assert!(!custom_req.bypass_proxy(&custom_url));
+
+    // 3. Confirmed private `OriginGrant` ALWAYS bypasses proxy and NEVER leaks hostnames to auto-DoH.
+    let origin_id = grant
+        .confirm_origin(
+            "http://nas.corp.example:8096",
+            TransportKind::Http,
+            &["192.168.1.20".parse().unwrap()],
+        )
+        .unwrap();
+    let priv_url = normalize_url("http://nas.corp.example:8096/api", TransportKind::Http).unwrap();
+    let priv_req = grant
+        .request(priv_url.as_str(), TransportKind::Http, Some(origin_id))
+        .unwrap();
+    assert!(!priv_req.allows_auto_fake_ip_doh(&priv_url));
+    assert!(priv_req.bypass_proxy(&priv_url));
+}

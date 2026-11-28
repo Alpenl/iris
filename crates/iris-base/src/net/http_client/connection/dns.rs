@@ -77,17 +77,18 @@ impl Drop for LookupWaiter {
 
 pub(super) fn resolve_system(
     host: &str,
+    allow_scoped_doh: bool,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
     scope: &NetworkScope,
 ) -> Result<Vec<IpAddr>> {
     // The platform resolver preserves the hosts file, split DNS, and Bonjour.
-    // Share one active lookup per host, prune abandoned stalled lookups so
-    // hung OS getaddrinfo calls cannot wedge the 16-slot active cap, and link
-    // DoH fallback cancellation/deadlines to waiting callers.
+    // Share one active lookup per (host, allow_scoped_doh) pair, prune abandoned
+    // stalled lookups so hung OS getaddrinfo calls cannot wedge the 16-slot active
+    // cap, and link DoH fallback cancellation/deadlines to waiting callers.
     const MAX_ACTIVE_LOOKUPS: usize = budget::SYSTEM_DNS_ACTIVE_LOOKUPS;
     const MAX_DNS_THREADS: usize = budget::SYSTEM_DNS_WORKERS_GLOBAL;
-    static LOOKUPS: Mutex<BTreeMap<String, Arc<Lookup>>> = Mutex::new(BTreeMap::new());
+    static LOOKUPS: Mutex<BTreeMap<(String, bool), Arc<Lookup>>> = Mutex::new(BTreeMap::new());
 
     let end = Instant::now() + remaining_timeout(cancel, deadline, CONNECT_TIMEOUT)?;
     let mut pending = LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -99,14 +100,15 @@ pub(super) fn resolve_system(
                 || (!s.abandoned && !entry.worker_cancel.is_cancelled() && now < s.deadline))
     });
 
-    let lookup = if let Some(existing) = pending.get(host).cloned() {
+    let key = (host.to_owned(), allow_scoped_doh);
+    let lookup = if let Some(existing) = pending.get(&key).cloned() {
         if existing.try_join(end) {
             existing
         } else {
-            pending.remove(host);
+            pending.remove(&key);
             spawn_dns_lookup(
                 &mut pending,
-                host,
+                key,
                 end,
                 scope,
                 MAX_ACTIVE_LOOKUPS,
@@ -117,7 +119,7 @@ pub(super) fn resolve_system(
     } else {
         spawn_dns_lookup(
             &mut pending,
-            host,
+            key,
             end,
             scope,
             MAX_ACTIVE_LOOKUPS,
@@ -154,13 +156,13 @@ pub(super) fn resolve_system(
 }
 
 fn spawn_dns_lookup(
-    pending: &mut BTreeMap<String, Arc<Lookup>>,
-    host: &str,
+    pending: &mut BTreeMap<(String, bool), Arc<Lookup>>,
+    (hostname, allow_scoped_doh): (String, bool),
     end: Instant,
     scope: &NetworkScope,
     max_active: usize,
     max_threads: usize,
-    lookups: &'static Mutex<BTreeMap<String, Arc<Lookup>>>,
+    lookups: &'static Mutex<BTreeMap<(String, bool), Arc<Lookup>>>,
 ) -> Result<Arc<Lookup>> {
     if pending.len() >= max_active {
         bail!("system DNS lookup limit reached");
@@ -183,7 +185,7 @@ fn spawn_dns_lookup(
         worker_cancel: HttpCancel::default(),
     });
     let worker = lookup.clone();
-    let hostname = host.to_owned();
+    let pending_key = (hostname.clone(), allow_scoped_doh);
     spawn_thread(ThreadRole::SystemDnsWorker, move || {
         let _thread_guard = thread_guard;
         let _dns_reservation = dns_reservation;
@@ -194,10 +196,13 @@ fn spawn_dns_lookup(
                 let ips: Vec<_> = addrs.take(65).map(|addr| addr.ip()).collect();
                 if ips.len() > 64 {
                     Err("system DNS result exceeds address limit".into())
-                } else if doh::use_fallback(&hostname, &ips) {
-                    doh::resolve_a_records(&hostname, &worker.worker_cancel, || {
-                        worker.current_deadline()
-                    })
+                } else if doh::use_fallback_for(&hostname, &ips, allow_scoped_doh) {
+                    doh::resolve_a_records_for(
+                        &hostname,
+                        allow_scoped_doh,
+                        &worker.worker_cancel,
+                        || worker.current_deadline(),
+                    )
                     .map_err(|err| format!("DoH fallback failed: {err}"))
                 } else {
                     Ok(ips)
@@ -209,11 +214,12 @@ fn spawn_dns_lookup(
         }
         worker.ready.notify_all();
         let mut map = lookups.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.get(&hostname).is_some_and(|e| Arc::ptr_eq(e, &worker)) {
-            map.remove(&hostname);
+        let key = (hostname, allow_scoped_doh);
+        if map.get(&key).is_some_and(|e| Arc::ptr_eq(e, &worker)) {
+            map.remove(&key);
         }
     })?;
-    pending.insert(host.to_owned(), lookup.clone());
+    pending.insert(pending_key, lookup.clone());
     Ok(lookup)
 }
 

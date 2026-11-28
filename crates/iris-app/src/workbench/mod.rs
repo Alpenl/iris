@@ -11,10 +11,10 @@ mod shortcuts;
 
 use std::path::PathBuf;
 
-use iris_base::net::http_client::doh;
+use iris_base::net::http_client::{doh, proxy};
 use iris_core::keymap::Keymap;
 use iris_core::preset::{DEFAULT_WINDOW_SIZE, PresetManager, PresetRuntime};
-use iris_core::settings::{MAX_SPEED, MIN_SPEED, Settings};
+use iris_core::settings::{MAX_SPEED, MIN_SPEED, ProxyMode, Settings};
 
 pub use presets::{
     PresetDeleteStep, PresetSaveStep, PresetSwitchStep, apply_appearance_reset_defaults,
@@ -94,9 +94,13 @@ impl WorkbenchDomainChanges {
     }
 }
 
-/// Synchronizes `fake_ip_doh_fallback` and `doh_resolvers` from `settings` into
-/// [`iris_base::net::http_client::doh`] immediately.
+/// Synchronizes outbound proxy (`proxy_mode`, `proxy_url`) and DoH (`fake_ip_doh_fallback`,
+/// `doh_resolvers`) settings into [`iris_base::net::http_client`] immediately.
 pub fn sync_doh_settings(settings: &Settings) {
+    if let Err(error) = proxy::set_proxy_config(settings.proxy_mode, &settings.proxy_url) {
+        log::warn!("applying configured outbound proxy: {error:#}");
+        let _ = proxy::set_proxy_config(ProxyMode::Direct, "");
+    }
     doh::set_fallback_enabled(settings.fake_ip_doh_fallback);
     if let Err(error) = doh::set_resolvers(&settings.doh_resolvers) {
         log::warn!("applying configured DoH resolvers: {error:#}");

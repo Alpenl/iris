@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -327,12 +328,16 @@ impl DohState {
     }
 
     fn use_fallback(&self, host: &str, resolved: &[IpAddr]) -> bool {
+        self.use_fallback_for(host, resolved, false)
+    }
+
+    fn use_fallback_for(&self, host: &str, resolved: &[IpAddr], allow_scoped_public: bool) -> bool {
         if !should_bypass_fake_ip(host, resolved) {
             return false;
         }
         let (enabled, should_log, servers) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let enabled = guard.fallback_enabled;
+            let enabled = guard.fallback_enabled || allow_scoped_public;
             let should_log = !std::mem::replace(&mut guard.fallback_notice, true);
             let servers = if should_log && enabled {
                 guard
@@ -346,17 +351,19 @@ impl DohState {
             };
             (enabled, should_log, servers)
         };
+        if !enabled {
+            FAKE_IP_BLOCKED_NOTICE.store(true, Ordering::Release);
+        }
         if should_log {
             if enabled {
                 log::info!(
                     "system DNS returned benchmark Fake-IP addresses (local TUN proxy?); \
-                     resolving through configured public DoH resolvers ({servers}). \
-                     Set fake_ip_doh_fallback = false to keep hostnames on the system resolver"
+                     resolving through configured public DoH resolvers ({servers})"
                 );
             } else {
                 log::warn!(
-                    "system DNS returned benchmark Fake-IP addresses and the public DoH \
-                     fallback is disabled (default); requests to such hosts are refused"
+                    "system DNS returned benchmark Fake-IP addresses and public DoH \
+                     fallback is disabled for arbitrary domains; requests to such hosts are refused"
                 );
             }
         }
@@ -372,9 +379,41 @@ impl DohState {
         self.resolve_a_records_with(host, cancel, current_deadline, query_single_server)
     }
 
+    fn resolve_a_records_for(
+        &self,
+        host: &str,
+        allow_scoped_public: bool,
+        cancel: &HttpCancel,
+        current_deadline: impl Fn() -> Instant,
+    ) -> Result<Vec<IpAddr>> {
+        self.resolve_a_records_inner(
+            host,
+            allow_scoped_public,
+            cancel,
+            current_deadline,
+            query_single_server,
+        )
+    }
+
     fn resolve_a_records_with(
         &self,
         host: &str,
+        cancel: &HttpCancel,
+        current_deadline: impl Fn() -> Instant,
+        query_fn: impl FnMut(
+            &DohEndpoint,
+            &str,
+            &HttpCancel,
+            &dyn Fn() -> Instant,
+        ) -> Result<(Vec<IpAddr>, u64)>,
+    ) -> Result<Vec<IpAddr>> {
+        self.resolve_a_records_inner(host, false, cancel, current_deadline, query_fn)
+    }
+
+    fn resolve_a_records_inner(
+        &self,
+        host: &str,
+        allow_scoped_public: bool,
         cancel: &HttpCancel,
         current_deadline: impl Fn() -> Instant,
         mut query_fn: impl FnMut(
@@ -387,7 +426,7 @@ impl DohState {
         let key = host.trim_end_matches('.').to_ascii_lowercase();
         let (start_epoch, servers) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if !guard.fallback_enabled {
+            if !guard.fallback_enabled && !allow_scoped_public {
                 bail!("public DoH fallback is disabled");
             }
             let now = Instant::now();
@@ -414,7 +453,7 @@ impl DohState {
 
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.epoch != start_epoch {
-            if !guard.fallback_enabled {
+            if !guard.fallback_enabled && !allow_scoped_public {
                 bail!("public DoH fallback disabled during lookup");
             }
             bail!("DoH configuration changed during lookup");
@@ -434,6 +473,13 @@ impl DohState {
 }
 
 static DEFAULT_DOH: DohState = DohState::new();
+static FAKE_IP_BLOCKED_NOTICE: AtomicBool = AtomicBool::new(false);
+
+/// Takes and clears the one-shot host notice flag set when a non-whitelisted
+/// domain was refused due to a Fake-IP DNS answer while global DoH fallback was off.
+pub fn take_fake_ip_blocked_notice() -> bool {
+    FAKE_IP_BLOCKED_NOTICE.swap(false, Ordering::AcqRel)
+}
 
 /// Applies a validated list of public numeric DoH resolvers (`1..=8` entries).
 pub fn set_resolvers(resolvers: &[String]) -> Result<()> {
@@ -447,6 +493,9 @@ pub fn active_resolvers() -> Vec<String> {
 /// Applies the user's `fake_ip_doh_fallback` setting. Turning it off also drops
 /// cached DoH answers so no earlier public resolution is reused.
 pub fn set_fallback_enabled(enabled: bool) {
+    if enabled {
+        FAKE_IP_BLOCKED_NOTICE.store(false, Ordering::Release);
+    }
     DEFAULT_DOH.set_fallback_enabled(enabled);
 }
 
@@ -458,6 +507,10 @@ pub fn fallback_enabled() -> bool {
 /// Logs once per setting change; the hostname is never logged.
 pub fn use_fallback(host: &str, resolved: &[IpAddr]) -> bool {
     DEFAULT_DOH.use_fallback(host, resolved)
+}
+
+pub(crate) fn use_fallback_for(host: &str, resolved: &[IpAddr], allow_scoped_public: bool) -> bool {
+    DEFAULT_DOH.use_fallback_for(host, resolved, allow_scoped_public)
 }
 
 pub(crate) fn is_benchmark_fake_ip(ip: IpAddr) -> bool {
@@ -494,6 +547,15 @@ pub fn resolve_a_records(
     current_deadline: impl Fn() -> Instant,
 ) -> Result<Vec<IpAddr>> {
     DEFAULT_DOH.resolve_a_records(host, cancel, current_deadline)
+}
+
+pub(crate) fn resolve_a_records_for(
+    host: &str,
+    allow_scoped_public: bool,
+    cancel: &HttpCancel,
+    current_deadline: impl Fn() -> Instant,
+) -> Result<Vec<IpAddr>> {
+    DEFAULT_DOH.resolve_a_records_for(host, allow_scoped_public, cancel, current_deadline)
 }
 
 fn query_servers<T>(

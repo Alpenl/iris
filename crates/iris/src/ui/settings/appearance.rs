@@ -9,7 +9,8 @@ use gpui::{
 };
 use iris_core::logging;
 use iris_core::settings::{
-    DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, Side, path as settings_path,
+    DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, ProxyMode, Side, path as settings_path,
+    redact_proxy_url,
 };
 
 use super::super::WindowShell;
@@ -19,6 +20,7 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hbetween, hstack, icon,
     section_label, vstack,
 };
+use super::super::state::BuiltinDialog;
 use super::super::views::{DirtyRegions, model_listener};
 use crate::assets::Icon;
 use crate::platform::REVEAL_IN_FILE_MANAGER_LABEL;
@@ -206,6 +208,32 @@ pub(super) fn settings_appearance(
     );
 
     let ui_scale = s.ui_font_scale;
+    let proxy_mode = s.proxy_mode;
+    let custom_proxy_disp = redact_proxy_url(&s.proxy_url);
+    let sys_proxy_disp = m.app.detected_system_proxy_summary();
+    let proxy_mode_desc = match proxy_mode {
+        ProxyMode::System => match &sys_proxy_disp {
+            Some(ep) => format!("当前已识别系统代理：{ep}（本机与已授权私网源自动直连）"),
+            None => {
+                "未检测到系统代理；若处于纯网卡 TUN Fake-IP 环境，插件已知公网域名自动走 DoH".into()
+            }
+        },
+        ProxyMode::Custom => {
+            if custom_proxy_disp.is_empty() {
+                "尚未填写手动代理地址，请点击下方「配置代理…」设置".into()
+            } else {
+                format!(
+                    "当前走手动代理隧道：{custom_proxy_disp}（支持 HTTP CONNECT 与 SOCKS5h 远程解析）"
+                )
+            }
+        }
+        ProxyMode::Direct => "强制忽略系统代理，所有公网与私网连接直接发起".into(),
+    };
+    let custom_proxy_desc = if custom_proxy_disp.is_empty() {
+        "未配置（支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890）".to_owned()
+    } else {
+        format!("当前配置：{custom_proxy_disp}")
+    };
     let fake_ip_doh = s.fake_ip_doh_fallback;
     let doh_resolvers_text = s.doh_resolvers.join(", ");
     let doh_preset = m.app.doh_resolver_preset();
@@ -512,8 +540,44 @@ pub(super) fn settings_appearance(
             t,
         ))
         .child(setting_row(
-            "Fake-IP 代理下使用公共 DoH",
-            "默认关闭以保护私有源域名隐私；开启后系统 DNS 返回 Fake-IP 时改经下方公共 DoH 解析器查询真实地址",
+            "网络代理模式",
+            proxy_mode_desc,
+            segmented(
+                "set-proxy-mode",
+                &[
+                    ("跟随系统", ProxyMode::System),
+                    ("手动代理", ProxyMode::Custom),
+                    ("直连", ProxyMode::Direct),
+                ],
+                proxy_mode,
+                t,
+                model,
+                |this, next_mode, _, cx| {
+                    let wb = this.app.set_proxy_mode(next_mode);
+                    let regions = this.apply_workbench_changes(wb, None, cx);
+                    this.notify_regions(regions, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            "手动代理服务器",
+            custom_proxy_desc,
+            button(
+                "set-proxy-url-btn",
+                "配置代理…",
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_builtin_dialog(BuiltinDialog::SetProxyUrl, w, cx);
+            })),
+            t,
+        ))
+        .child(setting_row(
+            "Fake-IP 代理下对自定义域名启用公共 DoH",
+            "插件已声明的已知公网域名在纯 TUN Fake-IP 下已自动启用 DoH；开启此项后对未声明的自定义域名也启用公共 DoH",
             toggle(
                 "set-fake-ip-doh",
                 fake_ip_doh,

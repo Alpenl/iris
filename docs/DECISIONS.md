@@ -33,7 +33,7 @@
 | 2.10 | 运行日志统一走 `log` + 结构化本地 JSONL 事件流（`logging/`），GUI 发布版写入系统应用日志目录（4 MiB × 5 份按大小轮转），全部文本与事件经 `redact_text`/`redact_json` 单一脱敏收口。 | 已完成（`logging/`）；控制协议回复仍写 stderr |
 | 2.11 | 调试控制使用跨平台本地流：macOS Unix socket，Windows 同用户命名管道。 | 已完成；普通 release 忽略 `IRIS_CONTROL`，测试需 `devtools` |
 | 2.12 | `deny.toml` 检查 RustSec 公告、许可证和依赖来源。C 依赖由锁定的 HTTPS 源码、SPDX 许可表和发布清单约束。 | CI `Release recipe policy` 持续检查 |
-| 2.13 | Fake-IP 代理下公共 DoH 回退**默认关闭**（`fake_ip_doh_fallback = false`），避免自建 WebDAV / NAS 等私有源主机名在未经显式同意时发往公共解析器或绕过代理的域名分流规则；用户显式开启后可经 `doh_resolvers` 配置数字公网 IP / HTTPS DoH 端点（强制校验 `AddressKind::Public`）；DoH 回退开关或解析器列表在查询途中发生变化时，在途 DoH 查询按配置失效返回错误，既不写入缓存也不返回旧配置下的解析结果；`198.18.0.0/15` 与 `2001:2::/48` 永久保持 `AddressKind::Forbidden`，不开放直连信任 Fake-IP 段的开关。 | 已完成（`doh.rs` + `settings.rs`） |
+| 2.13 | 内核网络层（`iris-base::connect_transport`）统一提供显式代理隧道（`HTTP CONNECT` 与 `SOCKS5`/`SOCKS5h` 远程域名解析）与分级 Fake-IP DoH 兜底：默认启用 `proxy_mode = system`（自动读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` 与系统代理，私网 IP、本机回环、`.local` 及插件已确认私网 `OriginGrant` 强制绕过代理直连，`Proxy-Authorization` 仅限隧道握手绝不透传源站）；纯网卡 TUN Fake-IP 环境下，插件静态声明在 `net_hosts`/`tcp_targets` 中的公开域名自动启用数字公网 DoH 回退以保障零配置可用，而任意未声明自定义域名与私网源仍受 `fake_ip_doh_fallback`（默认 `false`）保护并在首次拦截时由宿主统一提示；`198.18.0.0/15` 与 `2001:2::/48` 永久保持 `AddressKind::Forbidden`。 | 已完成（`proxy.rs` + `doh.rs` + `grant.rs` + `settings.rs`） |
 
 ## 3. 五个“单向门”
 
