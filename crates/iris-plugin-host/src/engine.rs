@@ -355,7 +355,7 @@ mod tests {
         let pins = crate::official::Bootstrap::embedded(std::path::PathBuf::new())
             .unwrap()
             .pins();
-        let mut cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
             (
                 "iris.guides",
                 std::fs::read(root.join("Resources/Plugins/iris.guides.irisplugin")).unwrap(),

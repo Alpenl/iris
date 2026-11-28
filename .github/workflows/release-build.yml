@@ -164,7 +164,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --component rust-src
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default 1.100.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -201,6 +201,8 @@ jobs:
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
         run: |
+          cargo metadata --locked --format-version 1 > $null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
