@@ -67,7 +67,8 @@ class HttpsRedirect(urllib.request.HTTPRedirectHandler):
 def run(args, cwd=None, env=None):
     print("+", shlex.join(map(str, args)), flush=True)
     result = subprocess.run(list(map(str, args)), cwd=cwd, env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         print(result.stdout, file=sys.stderr, flush=True)
         raise subprocess.CalledProcessError(result.returncode, args, output=result.stdout)

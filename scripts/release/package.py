@@ -333,7 +333,8 @@ def rust_notices(destination, env, checkpoint, state):
     vendor = destination / "rust-vendor"
     if not state.get("vendor"):
         vendored = subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", str(vendor)],
-                                  cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE, text=True)
+                                  cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
+                                  text=True, encoding="utf-8")
         config = vendored.stdout.replace(str(vendor).replace("\\", "\\\\"), "rust-vendor")
         (destination / "cargo-vendor-config.toml").write_text(config, encoding="utf-8", newline="\n")
         state["vendor"] = True
@@ -342,7 +343,8 @@ def rust_notices(destination, env, checkpoint, state):
         raise RuntimeError("Completed vendor checkpoint artifacts are missing")
     # Cargo diagnostics belong on stderr; only stdout is a JSON document.
     metadata_result = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
-                                     cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE, text=True)
+                                     cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
+                                     text=True, encoding="utf-8")
     metadata = json.loads(metadata_result.stdout)
     notices = destination / "rust-licenses"
     notices.mkdir(exist_ok=True)
@@ -483,7 +485,8 @@ def stage_payload(payload, built, windows, version):
 def _run_capture(args):
     command = list(map(str, args))
     print("+", subprocess.list2cmdline(command), flush=True)
-    return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace")
 
 
 def notarize(submission, target, evidence):
@@ -650,7 +653,8 @@ def check_plugin_runtime(payload, windows, output):
     executable = payload / ("iris.exe" if windows else "Contents/MacOS/iris")
     with tempfile.TemporaryDirectory() as run_dir:
         smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, check=True)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8", timeout=180, check=True)
     receipt = json.loads(smoke.stdout)
     identities = [row.get("plugin") for row in receipt.get("plugins", [])]
     if receipt.get("status") != "ok" or receipt.get("protocol") != 2 or receipt.get("abi") != 2 or sorted(identities) != ["iris.guides", "iris.webdav"]:

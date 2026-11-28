@@ -20,6 +20,9 @@ on:
         default: false
 permissions:
   contents: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
 concurrency:
   group: release-build-${{ github.ref }}
   cancel-in-progress: false
