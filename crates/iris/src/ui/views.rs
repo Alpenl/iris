@@ -627,11 +627,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let dir = iris_core::library::safe_resolve_path(&dir);
-        let startup = StartupWorkbench::from_paths_with_doh_sink(
+        let startup = StartupWorkbench::from_paths(
             dir.join("settings.conf"),
             dir.join("presets.json"),
             dir.join("keymap.json"),
-            |_| {},
         );
         let presets = iris_core::preset::PresetManager::load_from(&dir.join("presets.json"));
         let (active_settings, preset_rt, _) =
@@ -640,12 +639,11 @@ mod tests {
                 startup.settings().clone(),
                 Some(dir.join("settings.conf")),
             );
-        let mut wb = iris_app::WorkbenchController::with_doh_sink(
+        let mut wb = iris_app::WorkbenchController::new(
             active_settings,
             presets,
             preset_rt,
             startup.keymap().clone(),
-            |_| {},
         );
 
         let vis_files_closed_settings = UiVisibility {
