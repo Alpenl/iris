@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
 use crate::library::{SortBy, SortOrder};
-use iris_base::net::http_client::doh::{DEFAULT_DOH_RESOLVERS, normalize_doh_resolver};
-pub use iris_base::net::http_client::proxy::{ProxyMode, normalize_proxy_url, redact_proxy_url};
 
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
@@ -159,23 +157,6 @@ pub struct Settings {
     pub audio_device: String,
     /// Global UI typography & control height scale multiplier (`0.85`..=`1.35`).
     pub ui_font_scale: f32,
-    /// Outbound HTTP/HTTPS/WebSocket/TCP proxy routing mode (`system` by default).
-    pub proxy_mode: ProxyMode,
-    /// User-configured explicit proxy URL (`http://host:port` or `socks5://host:port`).
-    pub proxy_url: String,
-    /// When a local TUN proxy answers DNS with benchmark Fake-IPs, resolve the
-    /// hostname through public DoH resolvers instead of refusing the request.
-    /// Off by default for arbitrary hostnames; static plugin `net_hosts` use DoH automatically.
-    pub fake_ip_doh_fallback: bool,
-    /// Configured numeric public DoH resolver endpoints (`1..=8` entries).
-    pub doh_resolvers: Vec<String>,
-}
-
-fn default_doh_resolvers() -> Vec<String> {
-    DEFAULT_DOH_RESOLVERS
-        .iter()
-        .map(|&entry| entry.to_owned())
-        .collect()
 }
 
 impl Default for Settings {
@@ -215,10 +196,6 @@ impl Default for Settings {
             hidden_dock_buttons: Vec::new(),
             audio_device: "auto".into(),
             ui_font_scale: DEFAULT_UI_FONT_SCALE,
-            proxy_mode: ProxyMode::System,
-            proxy_url: String::new(),
-            fake_ip_doh_fallback: false,
-            doh_resolvers: default_doh_resolvers(),
         }
     }
 }
@@ -417,37 +394,8 @@ impl Settings {
                         s.ui_font_scale = scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
                     }
                 }
-                ("proxy_mode", "system") => s.proxy_mode = ProxyMode::System,
-                ("proxy_mode", "custom") => s.proxy_mode = ProxyMode::Custom,
-                ("proxy_mode", "direct" | "off" | "none") => s.proxy_mode = ProxyMode::Direct,
-                ("proxy_url", v) => {
-                    if v.is_empty() {
-                        s.proxy_url.clear();
-                    } else if let Some(clean) = normalize_proxy_url(v) {
-                        s.proxy_url = clean;
-                    }
-                }
-                ("fake_ip_doh_fallback", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.fake_ip_doh_fallback = b;
-                    }
-                }
-                ("doh_resolvers", v) => {
-                    let mut parsed = Vec::new();
-                    for item in v.split(',') {
-                        if let Some(clean) = normalize_doh_resolver(item)
-                            && !parsed.contains(&clean)
-                        {
-                            parsed.push(clean);
-                            if parsed.len() >= 8 {
-                                break;
-                            }
-                        }
-                    }
-                    if !parsed.is_empty() {
-                        s.doh_resolvers = parsed;
-                    }
-                }
+                // Legacy network keys (`proxy_mode`, `proxy_url`, `fake_ip_doh_fallback`,
+                // `doh_resolvers`) from older `settings.conf` files are silently ignored.
                 _ => {}
             }
         }
@@ -604,34 +552,6 @@ impl Settings {
             DEFAULT_UI_FONT_SCALE
         };
         text.push_str(&format!("ui_font_scale = {ui_font_scale:.2}\n"));
-        let proxy_mode = match self.proxy_mode {
-            ProxyMode::System => "system",
-            ProxyMode::Custom => "custom",
-            ProxyMode::Direct => "direct",
-        };
-        text.push_str(&format!("proxy_mode = {proxy_mode}\n"));
-        if let Some(clean_proxy) = normalize_proxy_url(&self.proxy_url) {
-            text.push_str(&format!("proxy_url = {clean_proxy}\n"));
-        }
-        text.push_str(&format!(
-            "fake_ip_doh_fallback = {}\n",
-            self.fake_ip_doh_fallback
-        ));
-        let mut clean_doh = Vec::new();
-        for entry in &self.doh_resolvers {
-            if let Some(clean) = normalize_doh_resolver(entry)
-                && !clean_doh.contains(&clean)
-            {
-                clean_doh.push(clean);
-                if clean_doh.len() >= 8 {
-                    break;
-                }
-            }
-        }
-        if clean_doh.is_empty() {
-            clean_doh = default_doh_resolvers();
-        }
-        text.push_str(&format!("doh_resolvers = {}\n", clean_doh.join(",")));
 
         fs_util::atomic_write(path, &text)
     }
@@ -679,7 +599,7 @@ fn parse_bool(v: &str) -> Option<bool> {
 mod tests {
     use super::{
         DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE, OnEof, PhotoDefault,
-        ProxyMode, Settings, Side, SubLang, VideoWheel, default_doh_resolvers,
+        Settings, Side, SubLang, VideoWheel,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -723,10 +643,6 @@ mod tests {
             hidden_dock_buttons: vec!["screenshot".into(), "loop".into()],
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             ui_font_scale: 1.15,
-            proxy_mode: ProxyMode::Custom,
-            proxy_url: "socks5://127.0.0.1:7891".into(),
-            fake_ip_doh_fallback: true,
-            doh_resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
         };
         custom.save_to(&file).unwrap();
         let loaded = Settings::load_from(&file);
@@ -734,7 +650,7 @@ mod tests {
 
         std::fs::write(
             &file,
-            "directory_width = 9999\nfullscreen_hide_ms = 50\nsub_scale = NaN\nvolume = 180\ntheme_id =   \naudio_device = \nui_font_scale = 9.5\nproxy_mode = bogus\nproxy_url = http://198.18.0.1:7890\ndoh_resolvers = 192.168.1.1,198.18.0.1,dns.alidns.com\n",
+            "directory_width = 9999\nfullscreen_hide_ms = 50\nsub_scale = NaN\nvolume = 180\ntheme_id =   \naudio_device = \nui_font_scale = 9.5\nproxy_mode = custom\nproxy_url = socks5://127.0.0.1:7890\nfake_ip_doh_fallback = true\ndoh_resolvers = 1.1.1.1,8.8.8.8\n",
         )
         .unwrap();
         let clamped = Settings::load_from(&file);
@@ -750,18 +666,10 @@ mod tests {
         assert!(clamped.hidden_dock_buttons.is_empty());
         assert_eq!(clamped.audio_device, "auto");
         assert_eq!(clamped.ui_font_scale, MAX_UI_FONT_SCALE);
-        assert_eq!(clamped.proxy_mode, ProxyMode::System);
-        assert!(clamped.proxy_url.is_empty());
-        assert!(
-            !clamped.fake_ip_doh_fallback,
-            "the DoH fallback defaults to off"
-        );
-        assert_eq!(clamped.doh_resolvers, default_doh_resolvers());
-
-        std::fs::write(&file, "fake_ip_doh_fallback = maybe\n").unwrap();
-        assert!(!Settings::load_from(&file).fake_ip_doh_fallback);
-        std::fs::write(&file, "fake_ip_doh_fallback = on\n").unwrap();
-        assert!(Settings::load_from(&file).fake_ip_doh_fallback);
+        clamped.save_to(&file).unwrap();
+        let saved_text = std::fs::read_to_string(&file).unwrap();
+        assert!(!saved_text.contains("proxy_mode"));
+        assert!(!saved_text.contains("doh_resolvers"));
 
         std::fs::write(&file, "ui_font_scale = NaN\n").unwrap();
         assert_eq!(

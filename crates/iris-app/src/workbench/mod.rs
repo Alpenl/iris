@@ -1,8 +1,7 @@
 //! Headless workbench vertical slice (`crates/iris-app/src/workbench/`).
 //!
 //! Single authoritative owner of [`Settings`], [`PresetManager`], [`PresetRuntime`],
-//! and [`Keymap`], plus explicit `iris-base::net::http_client::doh` configuration
-//! synchronization. Intentionally free of window-visibility flags and UI region names
+//! and [`Keymap`]. Intentionally free of window-visibility flags and UI region names
 //! (`DirtyRegions` mapping belongs exclusively to `crates/iris/src/ui/views.rs`).
 
 mod presets;
@@ -11,17 +10,12 @@ mod shortcuts;
 
 use std::path::PathBuf;
 
-use iris_base::net::http_client::{doh, proxy};
 use iris_core::keymap::Keymap;
 use iris_core::preset::{DEFAULT_WINDOW_SIZE, PresetManager, PresetRuntime};
-use iris_core::settings::{MAX_SPEED, MIN_SPEED, ProxyMode, Settings};
+use iris_core::settings::{MAX_SPEED, MIN_SPEED, Settings};
 
 pub use presets::{
     PresetDeleteStep, PresetSaveStep, PresetSwitchStep, apply_appearance_reset_defaults,
-};
-pub use settings_ops::{
-    DOH_PRESET_CUSTOM, DOH_PRESET_DOMESTIC_FIRST, DOH_PRESET_DOMESTIC_ONLY,
-    DOH_PRESET_INTERNATIONAL, doh_resolver_preset_for, doh_resolvers_for_preset,
 };
 pub use shortcuts::ShortcutRecordOutcome;
 
@@ -94,19 +88,6 @@ impl WorkbenchDomainChanges {
     }
 }
 
-/// Synchronizes outbound proxy (`proxy_mode`, `proxy_url`) and DoH (`fake_ip_doh_fallback`,
-/// `doh_resolvers`) settings into [`iris_base::net::http_client`] immediately.
-pub fn sync_doh_settings(settings: &Settings) {
-    if let Err(error) = proxy::set_proxy_config(settings.proxy_mode, &settings.proxy_url) {
-        log::warn!("applying configured outbound proxy: {error:#}");
-        let _ = proxy::set_proxy_config(ProxyMode::Direct, "");
-    }
-    doh::set_fallback_enabled(settings.fake_ip_doh_fallback);
-    if let Err(error) = doh::set_resolvers(&settings.doh_resolvers) {
-        log::warn!("applying configured DoH resolvers: {error:#}");
-    }
-}
-
 /// Computes the initial window logical `(width, height)` from restored startup `settings`.
 pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
     let use_saved_size = settings.remember_window_size || settings.active_preset != "default";
@@ -133,8 +114,8 @@ pub struct StartupWorkbench {
 }
 
 impl StartupWorkbench {
-    /// Loads `Keymap`, `PresetManager`, and `Settings` from default user config paths,
-    /// restores the active preset over the clean personal baseline, and syncs DoH immediately.
+    /// Loads `Keymap`, `PresetManager`, and `Settings` from default user config paths
+    /// and restores the active preset over the clean personal baseline.
     pub fn load() -> Self {
         let keymap = Keymap::load();
         let presets = PresetManager::load();
@@ -147,29 +128,12 @@ impl StartupWorkbench {
         )
     }
 
-    /// Deterministic constructor using explicit backing paths and syncing `doh`.
+    /// Deterministic constructor using explicit backing paths.
     pub fn from_paths(settings_path: PathBuf, presets_path: PathBuf, keymap_path: PathBuf) -> Self {
-        Self::from_paths_with_doh_sink(settings_path, presets_path, keymap_path, sync_doh_settings)
-    }
-
-    /// Deterministic constructor with a custom DoH sync sink (isolates parallel unit tests
-    /// that do not exercise the process-wide `doh` singleton).
-    pub fn from_paths_with_doh_sink(
-        settings_path: PathBuf,
-        presets_path: PathBuf,
-        keymap_path: PathBuf,
-        doh_sync: fn(&Settings),
-    ) -> Self {
         let keymap = Keymap::load_from(&keymap_path);
         let presets = PresetManager::load_from(&presets_path);
         let loaded_settings = Settings::load_from(&settings_path);
-        Self::from_loaded_with_sink(
-            loaded_settings,
-            presets,
-            keymap,
-            Some(settings_path),
-            doh_sync,
-        )
+        Self::from_loaded(loaded_settings, presets, keymap, Some(settings_path))
     }
 
     fn from_loaded(
@@ -178,31 +142,9 @@ impl StartupWorkbench {
         keymap: Keymap,
         settings_path: Option<PathBuf>,
     ) -> Self {
-        Self::from_loaded_with_sink(
-            loaded_settings,
-            presets,
-            keymap,
-            settings_path,
-            sync_doh_settings,
-        )
-    }
-
-    fn from_loaded_with_sink(
-        loaded_settings: Settings,
-        presets: PresetManager,
-        keymap: Keymap,
-        settings_path: Option<PathBuf>,
-        doh_sync: fn(&Settings),
-    ) -> Self {
         let (active_settings, preset_rt, deferred_plugin_commands) =
             PresetRuntime::restore_on_startup_with_path(&presets, loaded_settings, settings_path);
-        let workbench = WorkbenchController::with_doh_sink(
-            active_settings,
-            presets,
-            preset_rt,
-            keymap,
-            doh_sync,
-        );
+        let workbench = WorkbenchController::new(active_settings, presets, preset_rt, keymap);
         Self {
             workbench,
             deferred_plugin_commands,
@@ -228,7 +170,6 @@ pub struct WorkbenchController {
     pub(crate) presets: PresetManager,
     pub(crate) preset_rt: PresetRuntime,
     pub(crate) keymap: Keymap,
-    pub(crate) doh_sync: fn(&Settings),
 }
 
 impl WorkbenchController {
@@ -238,28 +179,12 @@ impl WorkbenchController {
         preset_rt: PresetRuntime,
         keymap: Keymap,
     ) -> Self {
-        Self::with_doh_sink(settings, presets, preset_rt, keymap, sync_doh_settings)
-    }
-
-    pub fn with_doh_sink(
-        settings: Settings,
-        presets: PresetManager,
-        preset_rt: PresetRuntime,
-        keymap: Keymap,
-        doh_sync: fn(&Settings),
-    ) -> Self {
-        doh_sync(&settings);
         Self {
             settings,
             presets,
             preset_rt,
             keymap,
-            doh_sync,
         }
-    }
-
-    pub(crate) fn apply_doh_sync(&self) {
-        (self.doh_sync)(&self.settings);
     }
 
     pub fn settings(&self) -> &Settings {

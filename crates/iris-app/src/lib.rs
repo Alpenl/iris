@@ -37,9 +37,7 @@ pub use plugins::{
     should_record_progress, should_suppress_playback_error_toast,
 };
 pub use workbench::{
-    DOH_PRESET_CUSTOM, DOH_PRESET_DOMESTIC_FIRST, DOH_PRESET_DOMESTIC_ONLY,
-    DOH_PRESET_INTERNATIONAL, PresetDeleteStep, PresetSaveStep, PresetSwitchStep,
-    ShortcutRecordOutcome, StartupWorkbench, WorkbenchController, WorkbenchDomainChanges,
-    apply_appearance_reset_defaults, doh_resolver_preset_for, doh_resolvers_for_preset,
-    initial_window_size, sync_doh_settings,
+    PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ShortcutRecordOutcome, StartupWorkbench,
+    WorkbenchController, WorkbenchDomainChanges, apply_appearance_reset_defaults,
+    initial_window_size,
 };

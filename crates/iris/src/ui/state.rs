@@ -42,7 +42,6 @@ pub(crate) enum SettingsTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
     OpenUrl,
-    SetProxyUrl,
     SavePreset {
         scope: PresetCaptureScope,
     },

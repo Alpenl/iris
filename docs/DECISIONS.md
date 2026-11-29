@@ -33,7 +33,7 @@
 | 2.10 | 运行日志统一走 `log` + 结构化本地 JSONL 事件流（`logging/`），GUI 发布版写入系统应用日志目录（4 MiB × 5 份按大小轮转），全部文本与事件经 `redact_text`/`redact_json` 单一脱敏收口。 | 已完成（`logging/`）；控制协议回复仍写 stderr |
 | 2.11 | 调试控制使用跨平台本地流：macOS Unix socket，Windows 同用户命名管道。 | 已完成；普通 release 忽略 `IRIS_CONTROL`，测试需 `devtools` |
 | 2.12 | `deny.toml` 检查 RustSec 公告、许可证和依赖来源。C 依赖由锁定的 HTTPS 源码、SPDX 许可表和发布清单约束。 | CI `Release recipe policy` 持续检查 |
-| 2.13 | 内核网络层（`iris-base::connect_transport`）统一提供显式代理隧道（`HTTP CONNECT` 与 `SOCKS5`/`SOCKS5h` 远程域名解析）与分级 Fake-IP DoH 兜底：默认启用 `proxy_mode = system`（自动读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` 与系统代理，私网 IP、本机回环、`.local` 及插件已确认私网 `OriginGrant` 强制绕过代理直连，`Proxy-Authorization` 仅限隧道握手绝不透传源站）；纯网卡 TUN Fake-IP 环境下，插件静态声明在 `net_hosts`/`tcp_targets` 中的公开域名自动启用数字公网 DoH 回退以保障零配置可用，而任意未声明自定义域名与私网源仍受 `fake_ip_doh_fallback`（默认 `false`）保护并在首次拦截时由宿主统一提示；`198.18.0.0/15` 与 `2001:2::/48` 永久保持 `AddressKind::Forbidden`。 | 已完成（`proxy.rs` + `doh.rs` + `grant.rs` + `settings.rs`） |
+| 2.13 | 内核网络层（`iris-base::connect_transport`）采用零用户配置的原生跟随系统架构（界面与 `settings.conf` 不暴露任何代理或 DoH 开关）：自动跟随系统桌面代理（macOS `scutil`、Windows 注册表、Linux `kioslaverc`）与标准环境变量（`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`），私网 IP、本机回环、`.local` 及插件已确认私网 `OriginGrant` 强制绕过代理直连，`Proxy-Authorization` 仅限隧道握手绝不透传源站，且本机回环死代理端口自动回退系统直连；系统 DNS 解析域名时原生放行本地 TUN 虚拟网卡 Fake-IP（`198.18.0.0/15`、`2001:2::/48`、`fc00::/18`）与包裹公网 IPv4 的 RFC 6052 NAT64（`64:ff9b::/96`），同时对 URL 裸 IP 字面量及私网/回环继续保持严格拦截。 | 已完成（`proxy.rs` + `address.rs` + `connection.rs` + `grant.rs`） |
 
 ## 3. 五个“单向门”
 

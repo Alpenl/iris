@@ -1,11 +1,17 @@
-//! Explicit HTTP `CONNECT` and `SOCKS5`/`SOCKS5h` proxy tunneling, environment
-//! and OS system-proxy discovery, and strict private/loopback/`NO_PROXY` bypass.
+//! Zero-configuration OS-following `HTTP CONNECT` and `SOCKS5`/`SOCKS5h` proxy
+//! tunneling, environment and desktop system-proxy discovery, and strict
+//! private/loopback/`NO_PROXY` bypass.
 //!
 //! Security boundary:
-//! - Only host settings or the OS environment can configure a proxy; plugins have
+//! - Outbound routing follows the operating system (`scutil` on macOS, WinINET
+//!   registry on Windows, `kioslaverc` on Linux, plus standard `HTTPS_PROXY` /
+//!   `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables); plugins have
 //!   zero API to inspect or mutate proxy state.
 //! - Confirmed private plugin `OriginGrant`s, loopback/private IP literals, `.local`
 //!   mDNS names, and `NO_PROXY` matches always bypass the proxy and connect directly.
+//! - If a stale loopback system proxy port refuses TCP connection before any bytes
+//!   are exchanged, transport transparently falls back to direct OS/TUN sockets; an
+//!   active proxy that rejects `CONNECT` or authentication still fails closed.
 //! - HTTPS/WSS negotiates `rustls` end-to-end inside the tunnel using the target's
 //!   real `ServerName`, and `Proxy-Authorization` never leaves the `CONNECT` frame.
 
@@ -29,19 +35,6 @@ use super::{HttpCancel, SocketRegistration, TimedSocket, connect_tcp, remaining_
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 const OS_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
 
-/// Host-wide outbound proxy routing mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ProxyMode {
-    /// Follow standard environment variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
-    /// `NO_PROXY`) and OS system-proxy settings.
-    #[default]
-    System,
-    /// Route eligible public traffic through the user-configured proxy endpoint.
-    Custom,
-    /// Ignore system proxy settings and always connect directly.
-    Direct,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProxyProto {
     HttpConnect,
@@ -63,28 +56,6 @@ pub(crate) struct ProxyEndpoint {
 }
 
 impl ProxyEndpoint {
-    pub(crate) fn canonical_string(&self) -> String {
-        let scheme = match self.proto {
-            ProxyProto::HttpConnect => "http",
-            ProxyProto::Socks5 => "socks5",
-        };
-        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        match &self.auth {
-            Some(auth) if !auth.password.is_empty() => {
-                format!(
-                    "{scheme}://{}:{}@{host_fmt}:{}",
-                    auth.username, auth.password, self.port
-                )
-            }
-            Some(auth) => format!("{scheme}://{}@{host_fmt}:{}", auth.username, self.port),
-            None => format!("{scheme}://{host_fmt}:{}", self.port),
-        }
-    }
-
     pub(crate) fn redacted_string(&self) -> String {
         let scheme = match self.proto {
             ProxyProto::HttpConnect => "http",
@@ -101,6 +72,13 @@ impl ProxyEndpoint {
             format!("{scheme}://{host_fmt}:{}", self.port)
         }
     }
+
+    pub(crate) fn is_loopback_host(&self) -> bool {
+        if let Ok(ip) = self.host.parse::<IpAddr>() {
+            return address_kind(ip) == AddressKind::Loopback;
+        }
+        self.host.eq_ignore_ascii_case("localhost")
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,9 +90,8 @@ struct OsProxySnapshot {
 }
 
 struct ProxyInner {
-    mode: ProxyMode,
-    custom: Option<ProxyEndpoint>,
     os_cache: Option<(Instant, OsProxySnapshot)>,
+    override_endpoint: Option<Option<ProxyEndpoint>>,
 }
 
 struct ProxyState {
@@ -125,36 +102,10 @@ impl ProxyState {
     const fn new() -> Self {
         Self {
             inner: Mutex::new(ProxyInner {
-                // Starts Direct until StartupWorkbench syncs Settings so parallel headless
-                // unit tests are isolated from developer shell proxy environment variables.
-                mode: ProxyMode::Direct,
-                custom: None,
                 os_cache: None,
+                override_endpoint: None,
             }),
         }
-    }
-
-    fn set_config(&self, mode: ProxyMode, custom_raw: &str) -> Result<()> {
-        let trimmed = custom_raw.trim();
-        let parsed = if trimmed.is_empty() {
-            None
-        } else {
-            Some(parse_proxy_endpoint(trimmed).ok_or_else(|| {
-                anyhow!("invalid proxy URL (expected http://host:port or socks5://host:port)")
-            })?)
-        };
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.mode = mode;
-        guard.custom = parsed;
-        guard.os_cache = None;
-        Ok(())
-    }
-
-    fn mode(&self) -> ProxyMode {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .mode
     }
 
     fn resolve_for_url(&self, url: &Url) -> Option<ProxyEndpoint> {
@@ -167,21 +118,16 @@ impl ProxyState {
         if is_always_direct_target(host) {
             return None;
         }
-        let (mode, custom) = {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.mode, guard.custom.clone())
-        };
-        match mode {
-            ProxyMode::Direct => None,
-            ProxyMode::Custom => {
-                let no_proxy = read_env_ci("NO_PROXY").unwrap_or_default();
-                if matches_no_proxy(host, port, &no_proxy) {
-                    return None;
-                }
-                custom
-            }
-            ProxyMode::System => self.resolve_system_proxy(url.scheme(), host, port),
+        let explicit = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .override_endpoint
+            .clone();
+        if let Some(ovr) = explicit {
+            return ovr;
         }
+        self.resolve_system_proxy(url.scheme(), host, port)
     }
 
     fn resolve_system_proxy(&self, scheme: &str, host: &str, port: u16) -> Option<ProxyEndpoint> {
@@ -231,49 +177,6 @@ impl ProxyState {
 }
 
 static DEFAULT_PROXY: ProxyState = ProxyState::new();
-
-/// Applies `mode` and `custom_url` to the process-wide outbound transport layer.
-pub fn set_proxy_config(mode: ProxyMode, custom_url: &str) -> Result<()> {
-    DEFAULT_PROXY.set_config(mode, custom_url)
-}
-
-pub fn active_mode() -> ProxyMode {
-    DEFAULT_PROXY.mode()
-}
-
-/// Returns a redacted summary of the currently detected system proxy (if any) for UI display.
-pub fn detected_system_proxy_summary() -> Option<String> {
-    let probes = [
-        ("HTTPS_PROXY", read_env_ci("HTTPS_PROXY")),
-        ("ALL_PROXY", read_env_ci("ALL_PROXY")),
-        ("HTTP_PROXY", read_env_ci("HTTP_PROXY")),
-    ];
-    for (_, val) in probes {
-        if let Some(raw) = val
-            && let Some(ep) = parse_proxy_endpoint(&raw)
-        {
-            return Some(ep.redacted_string());
-        }
-    }
-    let os_snap = DEFAULT_PROXY.cached_os_proxy();
-    os_snap
-        .https
-        .or(os_snap.socks)
-        .or(os_snap.http)
-        .map(|ep| ep.redacted_string())
-}
-
-/// Validates and canonicalizes a proxy URL (`http://`, `socks5://`, `socks5h://`, or `host:port`).
-pub fn normalize_proxy_url(raw: &str) -> Option<String> {
-    parse_proxy_endpoint(raw).map(|ep| ep.canonical_string())
-}
-
-/// Formats a proxy URL with credentials replaced by `***` for safe display/logging.
-pub fn redact_proxy_url(raw: &str) -> String {
-    parse_proxy_endpoint(raw)
-        .map(|ep| ep.redacted_string())
-        .unwrap_or_default()
-}
 
 pub(crate) fn resolve_for_url(url: &Url) -> Option<ProxyEndpoint> {
     DEFAULT_PROXY.resolve_for_url(url)
@@ -484,21 +387,46 @@ pub(crate) fn connect_via_proxy(
     cancel: &HttpCancel,
     connect_deadline: Option<Instant>,
     body_deadline: Option<Instant>,
-) -> Result<(TimedSocket, SocketRegistration)> {
+) -> Result<Option<(TimedSocket, SocketRegistration)>> {
     let proxy_addrs = resolve_proxy_addrs(proxy)?;
     let mut connected = None;
+    let mut all_refused = true;
     for addr in proxy_addrs {
-        if let Ok(tcp) = connect_tcp(addr, cancel, connect_deadline) {
-            connected = Some(tcp);
-            break;
+        match connect_tcp(addr, cancel, connect_deadline) {
+            Ok(tcp) => {
+                connected = Some(tcp);
+                break;
+            }
+            Err(err) => {
+                if cancel.is_cancelled()
+                    || err
+                        .downcast_ref::<super::HttpClientError>()
+                        .is_some_and(|e| *e == super::HttpClientError::Cancelled)
+                {
+                    return Err(err);
+                }
+                let refused = err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::ConnectionRefused);
+                if !refused {
+                    all_refused = false;
+                }
+            }
         }
     }
-    let tcp = connected.ok_or_else(|| {
-        anyhow!(
-            "failed to connect to configured proxy {}",
+    let Some(tcp) = connected else {
+        if proxy.is_loopback_host() && all_refused {
+            log::debug!(
+                "loopback system proxy {} refused connection; falling back to direct OS transport",
+                proxy.redacted_string()
+            );
+            return Ok(None);
+        }
+        bail!(
+            "failed to connect to system proxy {}",
             proxy.redacted_string()
-        )
-    })?;
+        );
+    };
     let registration = cancel.register(&tcp)?;
     let handshake_end =
         Instant::now() + remaining_timeout(cancel, connect_deadline, CONNECT_TIMEOUT)?;
@@ -521,7 +449,7 @@ pub(crate) fn connect_via_proxy(
         }
     }
     timed.restore_deadline(cancel, body_deadline)?;
-    Ok((timed, registration))
+    Ok(Some((timed, registration)))
 }
 
 fn resolve_proxy_addrs(proxy: &ProxyEndpoint) -> Result<Vec<SocketAddr>> {

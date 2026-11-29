@@ -28,7 +28,6 @@ fn public_rejects_special_addresses_and_requires_port_and_transport() {
         "169.254.169.254",
         "100.64.1.2",
         "192.0.2.1",
-        "198.18.0.1",
         "198.51.100.5",
         "203.0.113.2",
         "224.1.2.3",
@@ -37,9 +36,11 @@ fn public_rejects_special_addresses_and_requires_port_and_transport() {
         "::ffff:127.0.0.1",
         "fe80::1",
         "64:ff9b::c0a8:1",
+        "64:ff9b::c612:1",
         "2001:db8::1",
         "2002::1",
         "3fff::1",
+        "fd00::1",
         "fd00:ec2::254",
     ] {
         assert!(
@@ -49,7 +50,16 @@ fn public_rejects_special_addresses_and_requires_port_and_transport() {
             "{ip}"
         );
     }
-    for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+    for ip in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "2606:4700:4700::1111",
+        "198.18.0.1",
+        "198.19.255.254",
+        "2001:2::1",
+        "fc00::1",
+        "64:ff9b::101:101",
+    ] {
         assert!(
             request
                 .check_address(&url, (ip.parse::<IpAddr>().unwrap(), 443).into())
@@ -57,6 +67,12 @@ fn public_rejects_special_addresses_and_requires_port_and_transport() {
             "{ip}"
         );
     }
+    // Raw TUN Fake-IP literals in URLs remain denied without an explicit user OriginGrant.
+    assert!(
+        grant
+            .request("https://198.18.0.1/video", TransportKind::Http, None)
+            .is_err()
+    );
     assert!(
         grant
             .request("https://cdn.example:8443/", TransportKind::Http, None)
@@ -223,7 +239,7 @@ fn unsafe_urls_downgrades_and_revocations_fail_closed() {
 }
 
 #[test]
-fn scoped_auto_fake_ip_doh_and_proxy_bypass_respect_static_hosts_and_origins() {
+fn tun_fake_ip_and_proxy_bypass_respect_domain_vs_private_origins() {
     let grant = NetworkGrant::new(
         "yt-policy".into(),
         BTreeSet::from([Capability::NetHttp]),
@@ -240,7 +256,7 @@ fn scoped_auto_fake_ip_doh_and_proxy_bypass_respect_static_hosts_and_origins() {
     )
     .unwrap();
 
-    // 1. Statically declared `net_hosts` public domain enables scoped Fake-IP DoH and allows proxy.
+    // 1. Public domain allows proxy and accepts Surge/Clash TUN Fake-IP DNS answers.
     let yt_url = normalize_url(
         "https://www.youtube.com/youtubei/v1/player",
         TransportKind::Http,
@@ -249,22 +265,46 @@ fn scoped_auto_fake_ip_doh_and_proxy_bypass_respect_static_hosts_and_origins() {
     let yt_req = grant
         .request(yt_url.as_str(), TransportKind::Http, None)
         .unwrap();
-    assert!(yt_req.allows_auto_fake_ip_doh(&yt_url));
     assert!(!yt_req.bypass_proxy(&yt_url));
+    assert!(
+        yt_req
+            .check_address(&yt_url, "198.18.0.15:443".parse().unwrap())
+            .is_ok()
+    );
 
-    // 2. Unlisted wildcard `net_public` domain does NOT auto-enable DoH without global user opt-in.
+    // 2. Confirmed custom-port public/TUN `OriginGrant` tolerates Fake-IP rotation while blocking private IPs.
+    let custom_origin = grant
+        .confirm_origin(
+            "https://custom-piped.example.org:8443",
+            TransportKind::Http,
+            &["198.18.0.88".parse().unwrap()],
+        )
+        .unwrap();
     let custom_url = normalize_url(
-        "https://custom-piped.example.org/streams/1",
+        "https://custom-piped.example.org:8443/streams/1",
         TransportKind::Http,
     )
     .unwrap();
     let custom_req = grant
-        .request(custom_url.as_str(), TransportKind::Http, None)
+        .request(
+            custom_url.as_str(),
+            TransportKind::Http,
+            Some(custom_origin),
+        )
         .unwrap();
-    assert!(!custom_req.allows_auto_fake_ip_doh(&custom_url));
     assert!(!custom_req.bypass_proxy(&custom_url));
+    assert!(
+        custom_req
+            .check_address(&custom_url, "198.18.1.99:8443".parse().unwrap())
+            .is_ok()
+    );
+    assert!(
+        custom_req
+            .check_address(&custom_url, "192.168.1.20:8443".parse().unwrap())
+            .is_err()
+    );
 
-    // 3. Confirmed private `OriginGrant` ALWAYS bypasses proxy and NEVER leaks hostnames to auto-DoH.
+    // 3. Confirmed private `OriginGrant` ALWAYS bypasses proxy and stays exact-pinned.
     let origin_id = grant
         .confirm_origin(
             "http://nas.corp.example:8096",
@@ -276,6 +316,10 @@ fn scoped_auto_fake_ip_doh_and_proxy_bypass_respect_static_hosts_and_origins() {
     let priv_req = grant
         .request(priv_url.as_str(), TransportKind::Http, Some(origin_id))
         .unwrap();
-    assert!(!priv_req.allows_auto_fake_ip_doh(&priv_url));
     assert!(priv_req.bypass_proxy(&priv_url));
+    assert!(
+        priv_req
+            .check_address(&priv_url, "198.18.0.10:8096".parse().unwrap())
+            .is_err()
+    );
 }

@@ -331,12 +331,7 @@ fn build_test_app_model(
     let locations_file = dir.join("locations.json");
     let plugins_dir = dir.join("plugins-v2");
 
-    let startup = StartupWorkbench::from_paths_with_doh_sink(
-        settings_file.clone(),
-        presets_file,
-        keymap_file,
-        |_| {},
-    );
+    let startup = StartupWorkbench::from_paths(settings_file.clone(), presets_file, keymap_file);
     let host = PluginHost::open_in(
         &plugins_dir,
         CredentialVault::in_memory(),

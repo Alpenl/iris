@@ -7,12 +7,12 @@ use iris_api::UiThemeSpec;
 use iris_core::keymap::KeymapScheme;
 use iris_core::player::Command;
 use iris_core::preset::{PresetCaptureScope, PresetLayout, SidebarMode};
-use iris_core::settings::{Hwdec, OnEof, PhotoDefault, ProxyMode, Side, SubLang, VideoWheel};
+use iris_core::settings::{Hwdec, OnEof, PhotoDefault, Side, SubLang, VideoWheel};
 
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, PlaybackSessionPort};
 use crate::plugins::{PluginBatchOutcome, PluginPlayer};
-use crate::workbench::{ShortcutRecordOutcome, WorkbenchDomainChanges, doh_resolver_preset_for};
+use crate::workbench::{ShortcutRecordOutcome, WorkbenchDomainChanges};
 
 /// Combined multi-domain outcome of switching workspace presets (`activate_preset`).
 #[derive(Debug)]
@@ -105,14 +105,6 @@ impl<S> AppModel<S> {
         })
     }
 
-    pub fn doh_resolver_preset(&self) -> u8 {
-        doh_resolver_preset_for(&self.workbench.settings.doh_resolvers)
-    }
-
-    pub fn detected_system_proxy_summary(&self) -> Option<String> {
-        iris_base::net::http_client::proxy::detected_system_proxy_summary()
-    }
-
     pub fn next_preset_id(&self) -> String {
         self.workbench.next_preset_id()
     }
@@ -198,22 +190,6 @@ impl<S> AppModel<S> {
 
     pub fn toggle_dock_button_visibility(&mut self, button_id: &str) -> WorkbenchDomainChanges {
         self.workbench.toggle_dock_button_visibility(button_id)
-    }
-
-    pub fn toggle_fake_ip_doh_fallback(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.workbench.toggle_fake_ip_doh_fallback()
-    }
-
-    pub fn set_proxy_mode(&mut self, mode: ProxyMode) -> WorkbenchDomainChanges {
-        self.workbench.set_proxy_mode(mode)
-    }
-
-    pub fn set_proxy_url(&mut self, raw: &str) -> Result<WorkbenchDomainChanges, String> {
-        self.workbench.set_proxy_url(raw)
-    }
-
-    pub fn set_doh_resolver_preset(&mut self, preset: u8) -> Option<WorkbenchDomainChanges> {
-        self.workbench.set_doh_resolver_preset(preset)
     }
 
     pub fn set_seek_step(&mut self, secs: f64) -> WorkbenchDomainChanges {

@@ -1,6 +1,5 @@
 //! Resolution, connection setup and cancellation shared by VFS and authenticated playback.
 mod dns;
-pub mod doh;
 pub mod proxy;
 
 use std::any::Any;
@@ -18,7 +17,9 @@ pub use crate::rt::SocketRegistration;
 use crate::rt::{CancelToken, Deadline, WaitError};
 pub type HttpCancel = CancelToken;
 
-use super::address::{AddressKind, address_kind};
+use super::address::{
+    AddressKind, address_kind, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
+};
 use super::{CONNECT_TIMEOUT, IO_TIMEOUT};
 use dns::resolve_system;
 
@@ -27,7 +28,6 @@ pub enum HttpClientError {
     Cancelled,
     Timeout,
     Denied,
-    FakeIpBlocked,
 }
 
 impl std::fmt::Display for HttpClientError {
@@ -36,9 +36,6 @@ impl std::fmt::Display for HttpClientError {
             Self::Cancelled => f.write_str("HTTP request cancelled"),
             Self::Timeout => f.write_str("HTTP request deadline exceeded"),
             Self::Denied => f.write_str("HTTP destination denied"),
-            Self::FakeIpBlocked => {
-                f.write_str("HTTP destination answered with Fake-IP while DoH fallback is disabled")
-            }
         }
     }
 }
@@ -52,9 +49,6 @@ pub trait ConnectionPolicy: Send + Sync {
     fn cancel(&self) -> &HttpCancel;
     fn reserve_dns(&self) -> Result<Box<dyn Any + Send + Sync>>;
     fn bypass_proxy(&self, _url: &Url) -> bool {
-        false
-    }
-    fn allows_auto_fake_ip_doh(&self, _url: &Url) -> bool {
         false
     }
 }
@@ -94,6 +88,9 @@ impl NetworkScope {
             return policy.check_address(url, addr).is_ok();
         }
         let ip = addr.ip().to_canonical();
+        if matches!(url.host(), Some(Host::Domain(_))) && is_tun_or_nat64_domain_ip(ip) {
+            return true;
+        }
         match address_kind(ip) {
             AddressKind::Forbidden => false,
             AddressKind::Loopback if addr.port() < 1024 => false,
@@ -117,12 +114,6 @@ impl NetworkScope {
         self.private_peers
             .get()
             .is_some_and(|peers| !peers.is_empty())
-    }
-
-    fn allows_auto_fake_ip_doh(&self, url: &Url) -> bool {
-        self.policy
-            .as_ref()
-            .is_some_and(|policy| policy.allows_auto_fake_ip_doh(url))
     }
 }
 
@@ -382,10 +373,10 @@ fn connect_authorized(
         IO_TIMEOUT
     };
 
-    let (mut tcp, registration) = if !scope.bypasses_proxy(url)
+    let proxied = if !scope.bypasses_proxy(url)
         && let Some(proxy_ep) = proxy::resolve_for_url(url)
     {
-        let pair = proxy::connect_via_proxy(
+        proxy::connect_via_proxy(
             &proxy_ep,
             host,
             port,
@@ -393,33 +384,29 @@ fn connect_authorized(
             cancel,
             connect_deadline,
             deadline,
-        )?;
+        )?
+    } else {
+        None
+    };
+
+    let (mut tcp, registration) = if let Some(pair) = proxied {
         if scope.source.origin() == url.origin() {
             let _ = scope.private_peers.set(Vec::new());
         }
         pair
     } else {
-        let is_ip_literal = host.parse::<IpAddr>().is_ok();
-        let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+        let is_domain = matches!(url.host(), Some(Host::Domain(_)));
+        let mut addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
-            let ips = resolve_system(
-                host,
-                scope.allows_auto_fake_ip_doh(url),
-                cancel,
-                connect_deadline,
-                scope,
-            )?;
+            let ips = resolve_system(host, cancel, connect_deadline, scope)?;
             let ips = filter_resolved_ips(ips);
             ips.into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect()
         };
-        if !is_ip_literal && addrs.iter().any(|a| doh::is_benchmark_fake_ip(a.ip())) {
-            return Err(anyhow::Error::new(HttpClientError::FakeIpBlocked)
-                .context("blocked Fake-IP DNS answer while public DoH fallback is disabled"));
-        }
-        if addrs.is_empty() || !addrs.iter().all(|&addr| scope.permits(url, addr)) {
+        addrs.retain(|&addr| scope.permits(url, addr));
+        if addrs.is_empty() {
             return Err(anyhow::Error::new(HttpClientError::Denied)
                 .context("blocked disallowed or empty HTTP destination"));
         }
@@ -428,10 +415,12 @@ fn connect_authorized(
             if let Ok(sock) = connect_tcp(addr, cancel, connect_deadline) {
                 if scope.source.origin() == url.origin() {
                     scope.private_peers.get_or_init(|| {
-                        let kind = address_kind(addr.ip());
-                        if kind == AddressKind::Public {
+                        if address_kind(addr.ip()) == AddressKind::Public
+                            || (is_domain && is_public_or_tun_domain_ip(addr.ip()))
+                        {
                             return Vec::new();
                         }
+                        let kind = address_kind(addr.ip());
                         addrs
                             .iter()
                             .map(|a| a.ip().to_canonical())
@@ -542,6 +531,11 @@ mod tests {
         }
         assert!(!public.permits(&selected, "10.0.0.1:9010".parse().unwrap()));
         assert!(public.permits(&other, "93.184.216.34:9010".parse().unwrap()));
+        assert!(public.permits(&other, "198.18.0.42:9010".parse().unwrap()));
+        assert!(!public.permits(
+            &Url::parse("http://198.18.0.42:9010/file").unwrap(),
+            "198.18.0.42:9010".parse().unwrap()
+        ));
     }
 
     #[test]

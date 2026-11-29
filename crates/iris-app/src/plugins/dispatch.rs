@@ -493,12 +493,7 @@ impl PluginController {
                 } else {
                     false
                 };
-                if iris_base::net::http_client::doh::take_fake_ip_blocked_notice() {
-                    out.push_toast(
-                        "检测到 Fake-IP 透明代理拦截自定义域名：请在「设置 → 外观与常规」配置代理或开启全局 DoH 回退",
-                        true,
-                    );
-                } else if !matched_source && should_fallback_error_toast(matched_source, code) {
+                if !matched_source && should_fallback_error_toast(matched_source, code) {
                     out.push_toast(
                         format!("{} · {detail}", plugin.as_deref().unwrap_or("插件")),
                         false,

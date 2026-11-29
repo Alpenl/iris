@@ -382,7 +382,7 @@ pub(crate) fn transport_error(
         return match http_err {
             HttpClientError::Cancelled => ErrorCode::Cancelled,
             HttpClientError::Timeout => ErrorCode::Timeout,
-            HttpClientError::Denied | HttpClientError::FakeIpBlocked => ErrorCode::Denied,
+            HttpClientError::Denied => ErrorCode::Denied,
         };
     }
     if let Err(error) = grant.check_live() {

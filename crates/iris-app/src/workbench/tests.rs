@@ -1,21 +1,16 @@
 //! Headless unit tests for [`super::WorkbenchController`], sparse preset switching,
-//! personal-baseline (`settings.conf`) isolation, DoH configuration sync, and
-//! shortcut recording / conflict detection / scheme switching.
+//! personal-baseline (`settings.conf`) isolation, and shortcut recording / conflict
+//! detection / scheme switching.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use iris_base::net::http_client::doh;
 use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::player::AspectMode;
 use iris_core::preset::{PresetCaptureScope, PresetLayout, PresetManager, SidebarMode};
 use iris_core::settings::{OnEof, Settings, Side};
 
-use super::{
-    DOH_PRESET_CUSTOM, DOH_PRESET_DOMESTIC_FIRST, DOH_PRESET_DOMESTIC_ONLY,
-    DOH_PRESET_INTERNATIONAL, ShortcutRecordOutcome, StartupWorkbench, WorkbenchController,
-    doh_resolver_preset_for, initial_window_size,
-};
+use super::{ShortcutRecordOutcome, StartupWorkbench, WorkbenchController, initial_window_size};
 
 struct TempWorkbenchDir {
     path: PathBuf,
@@ -66,12 +61,8 @@ fn preset_switching_custom_crud_and_appearance_reset_preserve_clean_personal_bas
     };
     personal.save_to(&settings_file).unwrap();
 
-    let startup = StartupWorkbench::from_paths_with_doh_sink(
-        settings_file.clone(),
-        presets_file.clone(),
-        keymap_file,
-        |_| {},
-    );
+    let startup =
+        StartupWorkbench::from_paths(settings_file.clone(), presets_file.clone(), keymap_file);
     assert_eq!(startup.initial_window_size(), (1440.0, 900.0));
     let mut wb = startup.workbench;
     assert!(!wb.is_preset_modified());
@@ -223,61 +214,6 @@ fn preset_switching_custom_crud_and_appearance_reset_preserve_clean_personal_bas
 }
 
 #[test]
-fn doh_settings_sync_immediately_on_startup_and_live_edits() {
-    let dir = TempWorkbenchDir::new("doh");
-    let settings_file = dir.join("settings.conf");
-    let presets_file = dir.join("presets.json");
-    let keymap_file = dir.join("keymap.json");
-
-    let custom = Settings {
-        fake_ip_doh_fallback: true,
-        doh_resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into(), "9.9.9.9".into()],
-        ..Settings::default()
-    };
-    custom.save_to(&settings_file).unwrap();
-
-    let startup = StartupWorkbench::from_paths(settings_file.clone(), presets_file, keymap_file);
-    let mut wb = startup.workbench;
-    assert!(doh::fallback_enabled());
-    assert_eq!(
-        doh::active_resolvers(),
-        vec![
-            "1.1.1.1".to_string(),
-            "8.8.8.8".to_string(),
-            "9.9.9.9".to_string()
-        ]
-    );
-    assert_eq!(
-        doh_resolver_preset_for(&wb.settings().doh_resolvers),
-        DOH_PRESET_INTERNATIONAL
-    );
-
-    wb.set_doh_resolver_preset(DOH_PRESET_DOMESTIC_ONLY)
-        .unwrap();
-    assert_eq!(
-        doh::active_resolvers(),
-        vec!["223.5.5.5".to_string(), "1.12.12.12".to_string()]
-    );
-    assert_eq!(
-        Settings::load_from(&settings_file).doh_resolvers,
-        vec!["223.5.5.5".to_string(), "1.12.12.12".to_string()]
-    );
-
-    let (enabled, _) = wb.toggle_fake_ip_doh_fallback();
-    assert!(!enabled);
-    assert!(!doh::fallback_enabled());
-    assert!(!Settings::load_from(&settings_file).fake_ip_doh_fallback);
-
-    assert!(wb.set_doh_resolver_preset(DOH_PRESET_CUSTOM).is_none());
-    wb.set_doh_resolver_preset(DOH_PRESET_DOMESTIC_FIRST)
-        .unwrap();
-    assert_eq!(
-        doh_resolver_preset_for(&["9.9.9.9".to_string()]),
-        DOH_PRESET_CUSTOM
-    );
-}
-
-#[test]
 fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset() {
     let dir = TempWorkbenchDir::new("shortcuts");
     let settings_file = dir.join("settings.conf");
@@ -290,12 +226,11 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         Settings::default(),
         Some(settings_file),
     );
-    let mut wb = WorkbenchController::with_doh_sink(
+    let mut wb = WorkbenchController::new(
         settings,
         presets,
         preset_rt,
         Keymap::load_from(&keymap_file),
-        |_| {},
     );
 
     // 1. Escape cancels without mutating overrides; malformed chords are ignored.

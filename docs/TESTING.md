@@ -53,7 +53,7 @@ python3 scripts/icc-report.py out/
 
 仓库严格区分以下三类测试，不互相替代：
 
-1. **确定性语料回放**：`crates/iris-plugin-host/src/tests/fuzz.rs` 通过单一发现入口同时遍历 `crates/iris-plugin-host/tests/corpus/plugin-v2/` 与 `fuzz/corpus/{hls,range,http_head,chunked,doh}/`（目录布局兼容 `cargo-fuzz`，两处种子不重复），并在测试外层设置单一总看门狗（回放前将当前用例标识写入原子变量，超时打印用例标识并调用 `std::process::abort()` 终止进程）。同时使用 `fuzz/corpus/hls/` 固化 `iris-core`（`playlist.rs`）与 `iris-plugin-host`（`hls_parse.rs`）在「接受/拒绝」与「提取 URI 列表」上的差分基线，供 `R-06` 合并语法时逐项对照。
+1. **确定性语料回放**：`crates/iris-plugin-host/src/tests/fuzz.rs` 通过单一发现入口同时遍历 `crates/iris-plugin-host/tests/corpus/plugin-v2/` 与 `fuzz/corpus/{hls,range,http_head,chunked}/`（目录布局兼容 `cargo-fuzz`，两处种子不重复），并在测试外层设置单一总看门狗（回放前将当前用例标识写入原子变量，超时打印用例标识并调用 `std::process::abort()` 终止进程）。同时使用 `fuzz/corpus/hls/` 固化 `iris-core`（`playlist.rs`）与 `iris-plugin-host`（`hls_parse.rs`）在「接受/拒绝」与「提取 URI 列表」上的差分基线，供 `R-06` 合并语法时逐项对照。
 2. **有界确定性 PRNG 变异**：在同一测试目标内按 `IRIS_FUZZ_SEED`（默认 `0x495249535632`）与 `IRIS_FUZZ_ITERATIONS`（默认 `2000`，上限 `20_000_000`）对全部种子做有界确定性字节变异回放。
 3. **覆盖率引导的持续 fuzz**：需要独立插桩工具链与常驻战役，归入下方「遗留验收」表（`L-02`）在首发 `0.1.0` 前执行。
 
@@ -148,7 +148,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | #14 | 已完成 | `pulley64` 与 JIT / Helper 进程对比数据已载入 `PLUGIN_V2_DECISIONS.md` §3.1.1；PR #21（`ee6d4c1`）已移除 `allow-unsigned-executable-memory` 并由 `scripts/test_package.py` 强校验 |
 | #15 | 3 项已完成 + 1 项实机复验 | PR #24 已迁出 Windows 设备恢复逻辑，`VideoSurfaceBackend` 统一双端接口，`windows`/`windows-sys` 已统一为 `0.61`；Windows D3D11 设备丢失恢复与 DirectComposition 叠层实机复验已收入**重构回归清单** |
 | #16 | 已完成 | 18 类 `ThreadRole` 预算已载入 `docs/ARCHITECTURE.md` 并由 `check-project.py` 强制门禁；PR #22（`970766b`）已统一 `CancelToken` 与 `Deadline` |
-| #17 | 已完成 | `DECISIONS.md` §2.13 已记录 DoH 回退默认关闭（`false`），`doh_resolvers` 校验单测、`validate_header_pairs` 单一实现与 `fuzz_net` 解析回归均已合入 |
+| #17 | 已完成 | `DECISIONS.md` §2.13 已升级为零配置跟随系统网络架构（移除内置 DoH，原生支持系统代理与 TUN Fake-IP 域名解析），`validate_header_pairs` 单一实现与 `fuzz_net` 解析回归均已合入 |
 | #18 | 已完成 | PR #21（`ee6d4c1`）拆分 `Id` 与 `WireU64`；`sensitive_keys` 与 `CredentialVault` 自动脱敏已落地；WIT 重评条件见 `PLUGIN_V2_DECISIONS.md` §4.5 与上方 `L-11` |
 | #19 | 已完成 | `scripts/build-official-plugins.py` 锁定 `linux/amd64` 容器跨主机逐字节复现，CI 全平台执行逐字节归档比对与无宿主路径泄漏检查（见 `PLUGIN_V2_DECISIONS.md` §4.6） |
 

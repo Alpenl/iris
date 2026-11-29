@@ -5,7 +5,9 @@ use crate::url_resolver::{
     Origin, TransportKind, matches_host, normalize_url, validate_declaration,
 };
 use iris_api::v2::{Capability, ErrorCode, Id, NetworkDeclaration};
-use iris_base::net::http_client::HttpCancel;
+use iris_base::net::http_client::{
+    HttpCancel, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
@@ -400,17 +402,25 @@ impl RequestGrant {
             return Err(ErrorCode::Denied);
         }
         let ip = address.ip().to_canonical();
+        let is_domain = matches!(url.host(), Some(Host::Domain(_)));
         if let Some(grant) = &self.origin
             && grant.origin == http_origin
         {
-            if grant.ips.contains(&ip) {
+            if grant.ips.contains(&ip)
+                || (is_domain
+                    && is_tun_or_nat64_domain_ip(ip)
+                    && grant
+                        .ips
+                        .iter()
+                        .all(|pinned| is_public_or_tun_domain_ip(*pinned)))
+            {
                 return Ok(());
             }
             return Err(ErrorCode::Denied);
         }
         // Redirects off a confirmed origin may only reach separately allowed
-        // public addresses; they never expand a private IP/origin set.
-        if address_kind(ip) == AddressKind::Public {
+        // public/TUN addresses; they never expand a private IP/origin set.
+        if address_kind(ip) == AddressKind::Public || (is_domain && is_tun_or_nat64_domain_ip(ip)) {
             Ok(())
         } else {
             Err(ErrorCode::Denied)
@@ -424,36 +434,9 @@ impl RequestGrant {
         self.check_url(next)
     }
     pub(crate) fn bypass_proxy(&self, _url: &Url) -> bool {
-        self.origin.is_some()
-    }
-    pub(crate) fn allows_auto_fake_ip_doh(&self, url: &Url) -> bool {
-        if self.origin.is_some() {
-            return false;
-        }
-        let Ok(url) = normalize_url(url.as_str(), self.kind) else {
-            return false;
-        };
-        let Ok(origin) = Origin::of(&url) else {
-            return false;
-        };
-        let declaration = &self.network.0.declaration;
-        match self.kind {
-            TransportKind::Tcp { tls } => {
-                let scheme = if tls { "tls" } else { "tcp" };
-                declaration.tcp_targets.iter().any(|r| {
-                    r.host == origin.host
-                        && r.ports.contains(&origin.port)
-                        && r.schemes.iter().any(|s| s == scheme)
-                })
-            }
-            TransportKind::Http | TransportKind::WebSocket => {
-                declaration.net_hosts.iter().any(|rule| {
-                    matches_host(&rule.host, &origin.host)
-                        && rule.ports.contains(&origin.port)
-                        && rule.schemes.contains(&origin.scheme)
-                })
-            }
-        }
+        self.origin
+            .as_ref()
+            .is_some_and(|grant| grant.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip)))
     }
 }
 
@@ -474,9 +457,6 @@ impl iris_base::net::http_client::ConnectionPolicy for RequestGrant {
     fn bypass_proxy(&self, url: &Url) -> bool {
         RequestGrant::bypass_proxy(self, url)
     }
-    fn allows_auto_fake_ip_doh(&self, url: &Url) -> bool {
-        RequestGrant::allows_auto_fake_ip_doh(self, url)
-    }
 }
 
 pub(super) fn validate_pins(
@@ -488,29 +468,27 @@ pub(super) fn validate_pins(
     if ips.is_empty() || ips.len() > 32 {
         return Err(ErrorCode::InvalidArgument);
     }
-    let ips: BTreeSet<_> = ips.iter().map(|ip| ip.to_canonical()).collect();
-    if ips
-        .iter()
-        .any(|ip| address_kind(*ip) == AddressKind::Forbidden)
-    {
-        return Err(ErrorCode::Denied);
-    }
     let literal = match url.host() {
         Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
         Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip).to_canonical()),
         _ => None,
     };
+    let is_domain = literal.is_none();
+    let ips: BTreeSet<_> = ips.iter().map(|ip| ip.to_canonical()).collect();
+    if ips.iter().any(|ip| {
+        address_kind(*ip) == AddressKind::Forbidden
+            && !(is_domain && is_tun_or_nat64_domain_ip(*ip))
+    }) {
+        return Err(ErrorCode::Denied);
+    }
     if literal.is_some_and(|ip| ips != BTreeSet::from([ip])) {
         return Err(ErrorCode::Denied);
     }
-    let private = ips
-        .iter()
-        .any(|ip| address_kind(*ip) != AddressKind::Public);
-    if private
-        && ips
-            .iter()
-            .any(|ip| address_kind(*ip) == AddressKind::Public)
-    {
+    let is_public_like = |ip: IpAddr| {
+        address_kind(ip) == AddressKind::Public || (is_domain && is_tun_or_nat64_domain_ip(ip))
+    };
+    let private = ips.iter().any(|ip| !is_public_like(*ip));
+    if private && ips.iter().any(|ip| is_public_like(*ip)) {
         return Err(ErrorCode::Denied);
     }
     Ok((Origin::of(&url)?, ips))

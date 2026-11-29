@@ -62,7 +62,6 @@ impl WorkbenchController {
         let transition =
             self.preset_rt
                 .switch_preset(&self.presets, id, &mut self.settings, current_layout);
-        self.apply_doh_sync();
         let changes = WorkbenchDomainChanges {
             theme_changed: self.settings.theme_id != prev_theme
                 || prev_disabled_plugins != self.settings.disabled_plugins,

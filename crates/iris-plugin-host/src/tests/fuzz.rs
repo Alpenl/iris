@@ -144,13 +144,13 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Single discovery entry traversing both `crates/iris-plugin-host/tests/corpus/plugin-v2`
-/// and `<workspace>/fuzz/corpus/{hls,range,http_head,chunked,doh}`.
+/// and `<workspace>/fuzz/corpus/{hls,range,http_head,chunked}`.
 fn discover_corpus() -> Vec<CorpusSeed> {
     let root = workspace_root();
     let plugin_v2_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/plugin-v2");
     let fuzz_dir = root.join("fuzz/corpus");
 
-    for required in ["hls", "range", "http_head", "chunked", "doh"] {
+    for required in ["hls", "range", "http_head", "chunked"] {
         let category = fuzz_dir.join(required);
         assert!(
             category.is_dir(),
@@ -318,8 +318,6 @@ fn seeded_plugin_parser_mutations() {
     )
     .expect("valid chunked seed");
     assert_eq!(decoded_chunked, b"Wikipedia");
-    let doh_resp = std::fs::read(fuzz_corpus.join("doh/valid_http_dns_a_response.doh")).unwrap();
-    iris_base::net::http_client::doh::parse_doh_response_bytes(&doh_resp).expect("valid doh seed");
     let open_range =
         std::fs::read_to_string(fuzz_corpus.join("range/valid_open_ended.txt")).unwrap();
     Range::parse(Some(open_range.trim()), Some(8192)).expect("valid range seed");

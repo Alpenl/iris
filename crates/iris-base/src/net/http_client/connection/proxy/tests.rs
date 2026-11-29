@@ -1,32 +1,80 @@
 use super::{
-    ProxyMode, ProxyProto, ProxyState, connect_via_proxy, matches_no_proxy, normalize_proxy_url,
-    parse_proxy_endpoint, redact_proxy_url,
+    DEFAULT_PROXY, ProxyEndpoint, ProxyProto, ProxyState, connect_via_proxy, matches_no_proxy,
+    parse_proxy_endpoint,
 };
 use crate::net::http_client::{HttpCancel, NetworkScope, Transport, connect_transport};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use url::Url;
 
 static SERIAL_PROXY_TESTS: Mutex<()> = Mutex::new(());
 
+impl ProxyEndpoint {
+    fn canonical_string(&self) -> String {
+        let scheme = match self.proto {
+            ProxyProto::HttpConnect => "http",
+            ProxyProto::Socks5 => "socks5",
+        };
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match &self.auth {
+            Some(auth) if !auth.password.is_empty() => {
+                format!(
+                    "{scheme}://{}:{}@{host_fmt}:{}",
+                    auth.username, auth.password, self.port
+                )
+            }
+            Some(auth) => format!("{scheme}://{}@{host_fmt}:{}", auth.username, self.port),
+            None => format!("{scheme}://{host_fmt}:{}", self.port),
+        }
+    }
+}
+
+impl ProxyState {
+    fn set_test_endpoint(&self, endpoint: Option<ProxyEndpoint>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.override_endpoint = Some(endpoint);
+        guard.os_cache = None;
+    }
+}
+
+fn set_test_proxy(raw: Option<&str>) {
+    let ep = raw.and_then(parse_proxy_endpoint);
+    let mut guard = DEFAULT_PROXY
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.override_endpoint = if raw.is_some() { Some(ep) } else { None };
+    guard.os_cache = None;
+}
+
 #[test]
 fn parses_normalizes_and_redacts_http_and_socks5_proxy_urls() {
     assert_eq!(
-        normalize_proxy_url("127.0.0.1:7890").as_deref(),
-        Some("http://127.0.0.1:7890")
+        parse_proxy_endpoint("127.0.0.1:7890")
+            .unwrap()
+            .canonical_string(),
+        "http://127.0.0.1:7890"
     );
     assert_eq!(
-        normalize_proxy_url("socks5h://127.0.0.1:7891/").as_deref(),
-        Some("socks5://127.0.0.1:7891")
+        parse_proxy_endpoint("socks5h://127.0.0.1:7891/")
+            .unwrap()
+            .canonical_string(),
+        "socks5://127.0.0.1:7891"
     );
     let ep = parse_proxy_endpoint("socks5://alice:s3cret@192.168.1.2:1080").unwrap();
     assert_eq!(ep.proto, ProxyProto::Socks5);
     assert_eq!(ep.host, "192.168.1.2");
     assert_eq!(ep.port, 1080);
     assert_eq!(
-        redact_proxy_url("http://alice:s3cret@127.0.0.1:7890"),
+        parse_proxy_endpoint("http://alice:s3cret@127.0.0.1:7890")
+            .unwrap()
+            .redacted_string(),
         "http://***@127.0.0.1:7890"
     );
 
@@ -79,9 +127,7 @@ fn no_proxy_and_private_targets_always_bypass_proxy() {
     assert!(!matches_no_proxy("www.youtube.com", 443, rules));
 
     let state = ProxyState::new();
-    state
-        .set_config(ProxyMode::Custom, "http://127.0.0.1:7890")
-        .unwrap();
+    state.set_test_endpoint(parse_proxy_endpoint("http://127.0.0.1:7890"));
     assert!(
         state
             .resolve_for_url(&Url::parse("https://www.youtube.com/watch?v=1").unwrap())
@@ -136,11 +182,10 @@ fn http_connect_tunnel_preserves_domain_strips_proxy_auth_and_blocks_private_red
             .unwrap();
     });
 
-    super::set_proxy_config(
-        ProxyMode::Custom,
-        &format!("http://user:pass@127.0.0.1:{}", proxy_addr.port()),
-    )
-    .unwrap();
+    set_test_proxy(Some(&format!(
+        "http://user:pass@127.0.0.1:{}",
+        proxy_addr.port()
+    )));
 
     let url = Url::parse("http://media.youtube.example:8080/manifest.json").unwrap();
     let scope = NetworkScope::new(url.clone());
@@ -172,7 +217,59 @@ fn http_connect_tunnel_preserves_domain_strips_proxy_auth_and_blocks_private_red
         .is_err()
     );
 
-    super::set_proxy_config(ProxyMode::Direct, "").unwrap();
+    set_test_proxy(None);
+    server.join().unwrap();
+}
+
+#[test]
+fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection_fails_closed() {
+    let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let closed_ep = parse_proxy_endpoint(&format!("http://127.0.0.1:{closed_port}")).unwrap();
+    let cancel = HttpCancel::default();
+    let deadline = Some(Instant::now() + Duration::from_secs(3));
+    assert!(
+        connect_via_proxy(
+            &closed_ep,
+            "api.bilibili.com",
+            443,
+            Duration::from_secs(3),
+            &cancel,
+            deadline,
+            deadline,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    let reject_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reject_port = reject_listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = reject_listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).unwrap();
+            req.push(b[0]);
+        }
+        sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let reject_ep = parse_proxy_endpoint(&format!("http://127.0.0.1:{reject_port}")).unwrap();
+    assert!(
+        connect_via_proxy(
+            &reject_ep,
+            "api.bilibili.com",
+            443,
+            Duration::from_secs(3),
+            &cancel,
+            deadline,
+            deadline,
+        )
+        .is_err()
+    );
     server.join().unwrap();
 }
 
@@ -225,6 +322,7 @@ fn socks5h_tunnel_sends_domain_atyp_03_with_rfc1929_auth_without_local_dns() {
         deadline,
         deadline,
     )
+    .unwrap()
     .unwrap();
     let mut out = Vec::new();
     timed.read_to_end(&mut out).unwrap();

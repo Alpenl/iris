@@ -6,8 +6,9 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 pub mod address;
 mod connection;
 
-pub use address::{AddressKind, address_kind};
-pub use connection::doh;
+pub use address::{
+    AddressKind, address_kind, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
+};
 pub use connection::proxy;
 use connection::remaining_timeout;
 pub use connection::{

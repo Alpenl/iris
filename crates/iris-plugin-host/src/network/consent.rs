@@ -8,7 +8,7 @@ use crate::{
     ledger::{Ledger, Reservation, Resource},
 };
 use iris_api::v2::{Capability, ErrorCode, Id, task_result::OriginResult};
-use iris_base::net::http_client::HttpCancel;
+use iris_base::net::http_client::{HttpCancel, is_tun_or_nat64_domain_ip};
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread};
 use iris_core::bounded_json;
 use iris_core::fs_util;
@@ -19,7 +19,7 @@ use std::{
     net::{IpAddr, ToSocketAddrs},
     path::PathBuf,
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MAX_RECORD: usize = 64 << 10;
@@ -63,9 +63,13 @@ impl OriginReview {
         self.previous.as_ref()
     }
     pub(crate) fn private(&self) -> bool {
-        self.ips
-            .iter()
-            .any(|ip| address_kind(*ip) != AddressKind::Public)
+        let is_domain = url::Url::parse(&self.origin)
+            .ok()
+            .is_some_and(|u| matches!(u.host(), Some(url::Host::Domain(_))));
+        self.ips.iter().any(|ip| {
+            address_kind(*ip) != AddressKind::Public
+                && !(is_domain && is_tun_or_nat64_domain_ip(*ip))
+        })
     }
     pub(crate) fn plaintext(&self) -> bool {
         self.origin.starts_with("http:")
@@ -256,7 +260,6 @@ fn resolve(
     }
     let reservation = ledger.reserve(owner, &[(Resource::Dns, 1), (Resource::HostBytes, 8192)])?;
     let host = origin.host.clone();
-    let job_cancel = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     spawn_thread(ThreadRole::PluginOriginDns, move || {
         let _reservation = reservation;
@@ -268,22 +271,11 @@ fn resolve(
                 if addresses.len() > 64 {
                     return Err(ErrorCode::QuotaExceeded);
                 }
-                let mut ips: BTreeSet<_> = addresses
+                let ips: BTreeSet<_> = addresses
                     .iter()
                     .map(|a| a.ip().to_canonical())
                     .filter(|ip| !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
                     .collect();
-                let snapshot: Vec<_> = ips.iter().copied().collect();
-                if iris_base::net::http_client::doh::use_fallback(&host, &snapshot) {
-                    let doh_deadline = Instant::now() + Duration::from_secs(8);
-                    let real = iris_base::net::http_client::doh::resolve_a_records(
-                        &host,
-                        &job_cancel,
-                        || doh_deadline,
-                    )
-                    .map_err(|_| ErrorCode::IoError)?;
-                    ips = real.into_iter().map(|ip| ip.to_canonical()).collect();
-                }
                 if ips.is_empty() {
                     return Err(ErrorCode::Denied);
                 }

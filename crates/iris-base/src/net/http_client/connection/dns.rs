@@ -1,4 +1,4 @@
-//! System DNS lookup deduplication, bounded worker slots, and caller-linked DoH fallback.
+//! System DNS lookup deduplication and bounded worker slots.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use crate::rt::{ThreadRole, budget, spawn_thread};
 
 use super::super::CONNECT_TIMEOUT;
-use super::{HttpCancel, NetworkScope, doh, remaining_timeout};
+use super::{HttpCancel, NetworkScope, remaining_timeout};
 
 type LookupResult = std::result::Result<Vec<IpAddr>, String>;
 
@@ -29,13 +29,6 @@ struct Lookup {
 }
 
 impl Lookup {
-    fn current_deadline(&self) -> Instant {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .deadline
-    }
-
     fn try_join(&self, end: Instant) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.result.is_none() && !s.abandoned && !self.worker_cancel.is_cancelled() {
@@ -77,18 +70,17 @@ impl Drop for LookupWaiter {
 
 pub(super) fn resolve_system(
     host: &str,
-    allow_scoped_doh: bool,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
     scope: &NetworkScope,
 ) -> Result<Vec<IpAddr>> {
-    // The platform resolver preserves the hosts file, split DNS, and Bonjour.
-    // Share one active lookup per (host, allow_scoped_doh) pair, prune abandoned
-    // stalled lookups so hung OS getaddrinfo calls cannot wedge the 16-slot active
-    // cap, and link DoH fallback cancellation/deadlines to waiting callers.
+    // The platform resolver preserves the hosts file, split DNS, Bonjour, and
+    // OS-level TUN / Fake-IP / DNS64 adapters (such as Surge or Clash TUN).
+    // Share one active lookup per host, and prune abandoned stalled lookups so
+    // hung OS getaddrinfo calls cannot wedge the 16-slot active cap.
     const MAX_ACTIVE_LOOKUPS: usize = budget::SYSTEM_DNS_ACTIVE_LOOKUPS;
     const MAX_DNS_THREADS: usize = budget::SYSTEM_DNS_WORKERS_GLOBAL;
-    static LOOKUPS: Mutex<BTreeMap<(String, bool), Arc<Lookup>>> = Mutex::new(BTreeMap::new());
+    static LOOKUPS: Mutex<BTreeMap<String, Arc<Lookup>>> = Mutex::new(BTreeMap::new());
 
     let end = Instant::now() + remaining_timeout(cancel, deadline, CONNECT_TIMEOUT)?;
     let mut pending = LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -100,7 +92,7 @@ pub(super) fn resolve_system(
                 || (!s.abandoned && !entry.worker_cancel.is_cancelled() && now < s.deadline))
     });
 
-    let key = (host.to_owned(), allow_scoped_doh);
+    let key = host.to_owned();
     let lookup = if let Some(existing) = pending.get(&key).cloned() {
         if existing.try_join(end) {
             existing
@@ -156,13 +148,13 @@ pub(super) fn resolve_system(
 }
 
 fn spawn_dns_lookup(
-    pending: &mut BTreeMap<(String, bool), Arc<Lookup>>,
-    (hostname, allow_scoped_doh): (String, bool),
+    pending: &mut BTreeMap<String, Arc<Lookup>>,
+    hostname: String,
     end: Instant,
     scope: &NetworkScope,
     max_active: usize,
     max_threads: usize,
-    lookups: &'static Mutex<BTreeMap<(String, bool), Arc<Lookup>>>,
+    lookups: &'static Mutex<BTreeMap<String, Arc<Lookup>>>,
 ) -> Result<Arc<Lookup>> {
     if pending.len() >= max_active {
         bail!("system DNS lookup limit reached");
@@ -185,7 +177,7 @@ fn spawn_dns_lookup(
         worker_cancel: HttpCancel::default(),
     });
     let worker = lookup.clone();
-    let pending_key = (hostname.clone(), allow_scoped_doh);
+    let pending_key = hostname.clone();
     spawn_thread(ThreadRole::SystemDnsWorker, move || {
         let _thread_guard = thread_guard;
         let _dns_reservation = dns_reservation;
@@ -196,14 +188,6 @@ fn spawn_dns_lookup(
                 let ips: Vec<_> = addrs.take(65).map(|addr| addr.ip()).collect();
                 if ips.len() > 64 {
                     Err("system DNS result exceeds address limit".into())
-                } else if doh::use_fallback_for(&hostname, &ips, allow_scoped_doh) {
-                    doh::resolve_a_records_for(
-                        &hostname,
-                        allow_scoped_doh,
-                        &worker.worker_cancel,
-                        || worker.current_deadline(),
-                    )
-                    .map_err(|err| format!("DoH fallback failed: {err}"))
                 } else {
                     Ok(ips)
                 }
@@ -214,9 +198,8 @@ fn spawn_dns_lookup(
         }
         worker.ready.notify_all();
         let mut map = lookups.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (hostname, allow_scoped_doh);
-        if map.get(&key).is_some_and(|e| Arc::ptr_eq(e, &worker)) {
-            map.remove(&key);
+        if map.get(&hostname).is_some_and(|e| Arc::ptr_eq(e, &worker)) {
+            map.remove(&hostname);
         }
     })?;
     pending.insert(pending_key, lookup.clone());
@@ -228,6 +211,15 @@ mod tests {
     use super::{HttpCancel, Lookup, LookupState, LookupWaiter};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
+
+    impl Lookup {
+        fn current_deadline(&self) -> Instant {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deadline
+        }
+    }
 
     #[test]
     fn lookup_waiter_cancels_worker_only_when_last_waiter_leaves() {

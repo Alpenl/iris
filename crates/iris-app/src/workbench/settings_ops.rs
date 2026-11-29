@@ -1,47 +1,13 @@
-//! Semantic appearance, layout, playback, subtitle/audio, view, and DoH settings
+//! Semantic appearance, layout, playback, subtitle/audio, and view settings
 //! mutations on [`super::WorkbenchController`].
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, ProxyMode, Side, SubLang,
-    VideoWheel, normalize_proxy_url,
+    MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, Side, SubLang, VideoWheel,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
-
-pub const DOH_PRESET_DOMESTIC_FIRST: u8 = 0;
-pub const DOH_PRESET_DOMESTIC_ONLY: u8 = 1;
-pub const DOH_PRESET_INTERNATIONAL: u8 = 2;
-pub const DOH_PRESET_CUSTOM: u8 = 3;
-
-/// Identifies which built-in DoH resolver preset matches `resolvers` (`3` = custom).
-pub fn doh_resolver_preset_for(resolvers: &[String]) -> u8 {
-    match resolvers {
-        [a, b, c] if a == "223.5.5.5" && b == "1.12.12.12" && c == "1.1.1.1" => {
-            DOH_PRESET_DOMESTIC_FIRST
-        }
-        [a, b] if a == "223.5.5.5" && b == "1.12.12.12" => DOH_PRESET_DOMESTIC_ONLY,
-        [a, b, c] if a == "1.1.1.1" && b == "8.8.8.8" && c == "9.9.9.9" => DOH_PRESET_INTERNATIONAL,
-        _ => DOH_PRESET_CUSTOM,
-    }
-}
-
-/// Returns the canonical resolver list for a selectable built-in DoH preset.
-pub fn doh_resolvers_for_preset(preset: u8) -> Option<Vec<String>> {
-    match preset {
-        DOH_PRESET_DOMESTIC_FIRST => Some(vec![
-            "223.5.5.5".into(),
-            "1.12.12.12".into(),
-            "1.1.1.1".into(),
-        ]),
-        DOH_PRESET_DOMESTIC_ONLY => Some(vec!["223.5.5.5".into(), "1.12.12.12".into()]),
-        DOH_PRESET_INTERNATIONAL => {
-            Some(vec!["1.1.1.1".into(), "8.8.8.8".into(), "9.9.9.9".into()])
-        }
-        _ => None,
-    }
-}
 
 impl WorkbenchController {
     pub fn set_theme_id(&mut self, theme_id: &str) -> WorkbenchDomainChanges {
@@ -269,55 +235,6 @@ impl WorkbenchController {
             titlebar_changed: true,
             ..WorkbenchDomainChanges::empty()
         }
-    }
-
-    pub fn toggle_fake_ip_doh_fallback(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.settings.fake_ip_doh_fallback = !self.settings.fake_ip_doh_fallback;
-        self.apply_doh_sync();
-        self.preset_rt.record_user_edit(&self.settings);
-        (
-            self.settings.fake_ip_doh_fallback,
-            WorkbenchDomainChanges::settings_only(),
-        )
-    }
-
-    pub fn set_proxy_mode(&mut self, mode: ProxyMode) -> WorkbenchDomainChanges {
-        if self.settings.proxy_mode == mode {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.proxy_mode = mode;
-        self.apply_doh_sync();
-        self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
-    }
-
-    pub fn set_proxy_url(&mut self, raw: &str) -> Result<WorkbenchDomainChanges, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            self.settings.proxy_url.clear();
-            if self.settings.proxy_mode == ProxyMode::Custom {
-                self.settings.proxy_mode = ProxyMode::System;
-            }
-            self.apply_doh_sync();
-            self.preset_rt.record_user_edit(&self.settings);
-            return Ok(WorkbenchDomainChanges::settings_only());
-        }
-        let normalized = normalize_proxy_url(trimmed).ok_or_else(|| {
-            "请输入合法的代理地址（支持 http://host:port 或 socks5://host:port）".to_owned()
-        })?;
-        self.settings.proxy_url = normalized;
-        self.settings.proxy_mode = ProxyMode::Custom;
-        self.apply_doh_sync();
-        self.preset_rt.record_user_edit(&self.settings);
-        Ok(WorkbenchDomainChanges::settings_only())
-    }
-
-    pub fn set_doh_resolver_preset(&mut self, preset: u8) -> Option<WorkbenchDomainChanges> {
-        let resolvers = doh_resolvers_for_preset(preset)?;
-        self.settings.doh_resolvers = resolvers;
-        self.apply_doh_sync();
-        self.preset_rt.record_user_edit(&self.settings);
-        Some(WorkbenchDomainChanges::settings_only())
     }
 
     pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
