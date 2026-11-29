@@ -25,6 +25,7 @@ use std::{
 const STATE_BYTES: usize = 256 << 10;
 const VALUE_BYTES: usize = 32 << 10;
 const STATE_KEYS: usize = 128;
+const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,17 +122,15 @@ impl Storage {
             .ledger
             .reserve(&self.owner, &[(Resource::HostBytes, 4 << 20)])?;
         check(cancel)?;
-        let _lock = fs_util::lock_file_with_timeout(
-            &self.path.with_extension("lock"),
-            Duration::from_millis(250),
-        )
-        .map_err(|e| {
-            if e.kind() == ErrorKind::WouldBlock {
-                ErrorCode::Backpressure
-            } else {
-                ErrorCode::IoError
-            }
-        })?;
+        let _lock =
+            fs_util::lock_file_with_timeout(&self.path.with_extension("lock"), STATE_LOCK_TIMEOUT)
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::WouldBlock {
+                        ErrorCode::Backpressure
+                    } else {
+                        ErrorCode::IoError
+                    }
+                })?;
         let mut record = self.read()?;
         match value {
             Some(value) => {
