@@ -16,7 +16,7 @@
 Iris is a desktop media player for macOS and Windows. Playback is handled by [libmpv](https://mpv.io), the UI is written in Rust with [GPUI](https://www.gpui.rs), and decoding and color management stay in a native video layer. A sandboxed WebAssembly plugin system adds remote storage, UI customization and viewport overlays without touching the core.
 
 > [!WARNING]
-> Iris is in early development (**v0.0.4**). Expect breaking changes. No signed or notarized release builds are published yet.
+> Iris is in early development (**v0.0.5**). Expect breaking changes. No signed or notarized release builds are published yet.
 
 ## Table of contents
 

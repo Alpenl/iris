@@ -34,6 +34,7 @@
 | 2.11 | 调试控制使用跨平台本地流：macOS Unix socket，Windows 同用户命名管道。 | 已完成；普通 release 忽略 `IRIS_CONTROL`，测试需 `devtools` |
 | 2.12 | `deny.toml` 检查 RustSec 公告、许可证和依赖来源。C 依赖由锁定的 HTTPS 源码、SPDX 许可表和发布清单约束。 | CI `Release recipe policy` 持续检查 |
 | 2.13 | 内核网络层（`iris-base::connect_transport`）采用零用户配置的原生跟随系统架构（界面与 `settings.conf` 不暴露任何代理或 DoH 开关）：自动跟随系统桌面代理（macOS `scutil`、Windows 注册表、Linux `kioslaverc`）与标准环境变量（`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`），私网 IP、本机回环、`.local` 及插件已确认私网 `OriginGrant` 强制绕过代理直连，`Proxy-Authorization` 仅限隧道握手绝不透传源站，且本机回环死代理端口自动回退系统直连；系统 DNS 解析域名时原生放行本地 TUN 虚拟网卡 Fake-IP（`198.18.0.0/15`、`2001:2::/48`、`fc00::/18`）与包裹公网 IPv4 的 RFC 6052 NAT64（`64:ff9b::/96`），同时对 URL 裸 IP 字面量及私网/回环继续保持严格拦截。 | 已完成（`proxy.rs` + `address.rs` + `connection.rs` + `grant.rs`） |
+| 2.14 | 客户端内置正式版自动更新（`iris-core::updater` + `iris-app::UpdaterController`）：启动延迟与 12h 周期后台非阻塞探测 GitHub Releases（优先走无速率限制的 CDN `latest.json`，自动回退 GitHub REST API + `SHA256SUMS.txt`），默认流式下载并执行 `SHA-256` 摘要与可执行头/代码签名预检，完成后在标题栏与设置页提供一键重启更新（支持切换 `自动下载 / 仅提醒 / 关闭`）；macOS 自动解压替换当前 `Iris.app` 并清理隔离扩展属性（免手动 `xattr -cr`），只读磁盘映像或无写权限目录自动降级为定位更新包；Windows 自动区分 Inno 安装版（`unins000.exe` 存在时静默运行 `setup.exe`）与便携版目录覆盖替换并在主进程释放单实例锁后重启。 | 已完成（`updater/` + `build-latest-manifest.py`） |
 
 ## 3. 五个“单向门”
 

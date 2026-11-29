@@ -8,7 +8,7 @@ on:
       version:
         description: Authorized workspace version (0.0.x)
         required: true
-        default: '0.0.4'
+        default: '0.0.5'
       mode:
         description: Local is unsigned; release requires signing and macOS notarization secrets
         type: choice
@@ -388,6 +388,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.9'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: Iris-${{ needs.resolve.outputs.version }}-*-${{ needs.resolve.outputs.mode }}
@@ -420,13 +423,20 @@ jobs:
             echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-${IRIS_MODE}-setup.exe\` (Installer) / \`.zip\` (Portable)"
             echo "- **macOS Apple Silicon (ARM64)**: \`Iris-${IRIS_VERSION}-macos-arm64-${IRIS_MODE}.dmg\` / \`.zip\`"
             echo "- **macOS Intel (x86_64)**: \`Iris-${IRIS_VERSION}-macos-x86_64-${IRIS_MODE}.dmg\` / \`.zip\`"
-            echo "- **Checksums**: \`SHA256SUMS.txt\`"
+            echo "- **Checksums & Update Manifest**: \`SHA256SUMS.txt\` / \`latest.json\`"
             if [[ "$IRIS_MODE" == "local" ]]; then
               echo ""
               echo "> [!NOTE]"
-              echo "> 当前发行包为无付费代码签名构建（macOS 采用 Ad-hoc 签名）。macOS 首次拖入 \`/Applications\` 打开若提示未验证开发者，请执行：\`xattr -cr /Applications/Iris.app\`。"
+              echo "> 当前发行包为无付费代码签名构建（macOS 采用 Ad-hoc 签名）。macOS 首次拖入 \`/Applications\` 打开若提示未验证开发者，请执行：\`xattr -cr /Applications/Iris.app\`（后续应用内自动更新会自动清除隔离属性，无需再次执行）。"
             fi
           } > "$NOTES"
+          python3 -B scripts/release/build-latest-manifest.py \
+            --assets-dir "$ASSETS" \
+            --sums-file "$ASSETS/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --version "$IRIS_VERSION" \
+            --notes-file "$NOTES" \
+            --output "$ASSETS/latest.json"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSETS"/* --clobber --repo "$GITHUB_REPOSITORY"
           else

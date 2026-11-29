@@ -49,7 +49,7 @@ crates/
 - `crates/iris-plugin-host/src/`：显式 `PluginHost` 与 `WindowSession` 根部窄门面（`lib.rs` 顶层实现模块全部私有并开启 `#![deny(unreachable_pub, unnameable_types, private_interfaces, private_bounds)]`，由 `check-project.py` 禁止 `pub mod`；零全局单例，零 `Session` 依赖，支持同进程多宿主并行测试）、有界 Wasmtime Pulley64 字节码运行时、安装/能力授权、网络、三模流（`DirectHttp` / `RandomAccess` / `VirtualHls`）、轻量私有文件产物与哈希（`FileExecutor`）及媒体增强；`iris-plugin-sdk` 和两个官方插件 crate 使用同一套公开 Guest 入口。
 - `crates/iris-app/src/{catalog,model,playback,plugins,workbench}/`：无头应用编排层——`playback/`（`PlaybackController`）单一拥有 `Session`、`load_generation`、`PendingSubtitles`、加载态、统计缓存、延后 OSD 播报标志、NowPlaying 节流快照、一次性窄 `VideoAttachSlot` 令牌与幂等两阶段停机协调器 `WindowShutdownCoordinator`；`catalog/`（`CatalogController`）单一拥有本地与远程目录条目、筛选/排序/搜索状态、单调递增异步请求代数栅栏、跨源 `PlayQueue`、`LocationStore` 书签以及 `Store` 周期落盘意图/完成回执与退出同步刷盘状态机；`plugins/`（`PluginController`）单一拥有 `PluginHost`、`WindowSession`、模态框提交/错误状态、远程目录浏览与流解析请求表、插件播放列表与清晰度元数据、安装审核/Origin 授权状态、媒体增强/时间轴叠层与远程缩略图缓存状态；`workbench/`（`WorkbenchController` + 启动期 `StartupWorkbench`）单一拥有 `Settings`、`PresetManager`、`PresetRuntime` 与 `Keymap`；`model/`（`AppModel<S>`，内部 4 个子控制器字段全部为 `pub(crate)` 禁止外部越界直改）统一收敛跨领域命令、两阶段停机（`shutdown_with_coordinator`）与受 `#[cfg(any(debug_assertions, feature = "devtools"))]` 保护的窄诊断入口（`model/debug.rs`）。全 crate 对外仅输出纯领域变化摘要与最小平台副作用描述（不接收窗口可见性、不感知 `DirtyRegions`）。
 - `crates/iris-core/src/photo/{mod,containers,heif,exif,icc}.rs`：魔数优先单遍照片头解析（JPEG/PNG/WebP/HEIF/TIFF 尺寸、方向、EXIF 摘要与内嵌 ICC 原色匹配）。
-- `crates/iris-core/src/{keymap/,bookmarks,legacy/,logging/,input,geometry,library,settings,fs_util}.rs`：三方案键位目录与结构化 `ConflictTarget`、常驻位置书签与旧版数据兼容、单一集中脱敏日志与结构化事件流（`iris.log` + `events.jsonl`）、指针手势策略、几何变换与慢速共享盘优化扫描。
+- `crates/iris-core/src/{keymap/,bookmarks,legacy/,logging/,input,geometry,library,settings,updater/,fs_util}.rs`：三方案键位目录与结构化 `ConflictTarget`、常驻位置书签与旧版数据兼容、单一集中脱敏日志与结构化事件流（`iris.log` + `events.jsonl`）、指针手势策略、几何变换、慢速共享盘优化扫描，以及客户端版本双通道检查、流式 `SHA-256` 校验与跨平台原地无感替换引擎（`updater/`）。
 - `crates/iris/src/video/{mod,mac,windows}.rs`：跨平台共享的 `VideoSurfaceBackend` trait（`attach`、`set_bounds`、`set_scale`、`set_visible`），在 macOS（`MacVideoSurface`）与 Windows（`WinVideoSurface`）上由编译器验证统一签名，并通过 `VideoSurface` 新类型对窗口层隐藏平台差异。
 - `crates/iris/src/theme.rs` + `ui/`：GPUI `Global` `ThemeTokens` 引擎、与根视图彻底解耦的通用控件库（`ui/kit/`，通过泛型 `Entity<V>` 与 `TextFieldHost` 组合，零 `IrisWindow`/`WindowShell`/`AppModel` 依赖）、按领域归集的中文文案表（`ui/strings/`），以及围绕持有无头 `iris_app::AppModel` 的 `WindowShell` 窗口壳、5 层输入优先级栈（`ShortcutRecorder > TextInput > Modal/Overlay Esc > Workspace/Viewport Keymap > Fullscreen Esc`）与 5 个独立区域 `Render` 实体（`Sidebar`、`PluginPanel`、`SettingsPanel`、`ViewportView`、`DockView`）构建的零副作用渲染树——窗口尺寸/焦点观察与字幕内边距同步均挂在观察器及帧后回调中，1–4Hz 播放进度、插件槽位与工作台设置变更经 `views.rs` 的纯映射函数转换为 `DirtyRegions` 局部通知对应子视图。
 - `crates/iris/src/instance.rs`：Windows 单实例，见第 9 节。macOS 由系统把打开请求发给已运行进程，经 GPUI `on_open_urls` 进来，只接受 `file://`。
@@ -190,7 +190,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 6. 并发模型、线程清单与预算
 
-所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`，并校验下表完整覆盖全部 18 类受管线程：
+所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`，并校验下表完整覆盖全部 19 类受管线程：
 
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
@@ -212,6 +212,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `PluginSocketPump` | `iris-v2-socket` | 每类 4 / 插件 | 每类 16（WS + TCP 共 32） | `Ledger` 超限拒绝；读写槽单路互斥 | `Socket::close` / `NetworkGrant` 吊销触发 `CancelToken` + `mio::Waker`，`Activity` 归零 |
 | `PluginRelayListener` | `iris-v2-relay` | 4 / 插件 | 12 | `Ledger` `Resource::Relay` 超限拒绝 | `Relay::stop` 取消会话并唤醒 `mio::Poll`，`Relay::is_quiescent` 确认强引用归零 |
 | `PluginRelayWorker` | `iris-v2-range` | 8 / 中继 | 32 | 超限或起线程失败立即回 `503 Busy` | 子 `CancelToken` 绑定回环 `TcpStream`，Range 结束或取消后递减活跃计数退出 |
+| `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 后台检查或流式校验解压完成后自动退出；关窗时触发 `CancelToken` 中断在途下载 |
 
 ### 统一取消与截止时间原语
 

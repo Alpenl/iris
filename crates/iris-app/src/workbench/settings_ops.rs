@@ -3,8 +3,9 @@
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, Side, SubLang, VideoWheel,
+    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH,
+    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, Side, SubLang,
+    VideoWheel,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -200,6 +201,15 @@ impl WorkbenchController {
         self.settings.remember_window_size = !self.settings.remember_window_size;
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::settings_only()
+    }
+
+    pub fn set_auto_update_mode(&mut self, mode: AutoUpdateMode) -> Option<WorkbenchDomainChanges> {
+        if self.settings.auto_update == mode {
+            return None;
+        }
+        self.settings.auto_update = mode;
+        self.preset_rt.record_user_edit(&self.settings);
+        Some(WorkbenchDomainChanges::settings_only())
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {

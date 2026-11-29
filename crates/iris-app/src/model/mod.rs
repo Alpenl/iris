@@ -17,6 +17,7 @@ use iris_core::keymap::Keymap;
 use iris_core::player::{Command, Session, SessionUpdate};
 use iris_core::preset::{PresetManager, SidebarMode};
 use iris_core::settings::Settings;
+use iris_core::updater::{UpdaterEvent, UpdaterState};
 use iris_plugin_host::PluginHost;
 
 use crate::catalog::CatalogController;
@@ -24,6 +25,7 @@ use crate::playback::{
     PlaybackOrchestrator, PlaybackSessionPort, VideoAttachSlot, WindowShutdownCoordinator,
 };
 use crate::plugins::{PluginContext, PluginController, PluginPlayer};
+use crate::updater::{UpdateApplyAction, UpdaterController, UpdaterTransition};
 use crate::workbench::{StartupWorkbench, WorkbenchController};
 
 pub use catalog_ops::MediaOpenCommit;
@@ -44,6 +46,7 @@ pub struct AppModel<S = Session> {
     pub(crate) catalog: CatalogController,
     pub(crate) plugins: PluginController,
     pub(crate) workbench: WorkbenchController,
+    pub(crate) updater: UpdaterController,
 }
 
 impl AppModel<Session> {
@@ -83,6 +86,7 @@ impl AppModel<Session> {
             now,
         );
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
+        model.updater = UpdaterController::live();
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
     }
@@ -108,7 +112,37 @@ impl<S> AppModel<S> {
             catalog,
             plugins,
             workbench,
+            updater: UpdaterController::disabled(),
         }
+    }
+
+    pub fn set_updater_controller(&mut self, updater: UpdaterController) {
+        self.updater = updater;
+    }
+
+    pub fn take_updater_receiver(&mut self) -> Option<UnboundedReceiver<UpdaterEvent>> {
+        self.updater.take_receiver()
+    }
+
+    pub fn updater_state(&self) -> &UpdaterState {
+        self.updater.state()
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, now: Instant) -> bool {
+        let mode = self.workbench.settings.auto_update;
+        self.updater.check_for_updates(manual, mode, now)
+    }
+
+    pub fn download_available_update(&mut self) -> bool {
+        self.updater.download_available()
+    }
+
+    pub fn on_updater_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
+        self.updater.apply_event(event)
+    }
+
+    pub fn prepare_update_relaunch(&self) -> UpdateApplyAction {
+        self.updater.prepare_relaunch()
     }
 
     pub fn playback(&self) -> &PlaybackOrchestrator<S> {
@@ -171,8 +205,9 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         }
     }
 
-    /// Phase 1a of two-phase native window shutdown: stops `WindowSession` & `PluginHost`.
+    /// Phase 1a of two-phase native window shutdown: stops `WindowSession`, `PluginHost`, and background updater.
     pub fn shutdown_plugins(&self) {
+        self.updater.shutdown();
         self.plugins.shutdown();
     }
 
@@ -231,11 +266,15 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
             catalog,
             plugins,
             workbench,
+            updater,
         } = self;
         coordinator.run_once(
             disable_sleep_preventer,
             release_media_keys,
-            || plugins.shutdown(),
+            || {
+                updater.shutdown();
+                plugins.shutdown();
+            },
             || {
                 let progress = PluginPlayer::progress(playback.session());
                 catalog.flush_on_shutdown(

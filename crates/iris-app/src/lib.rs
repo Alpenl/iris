@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod model;
 pub mod playback;
 pub mod plugins;
+pub mod updater;
 pub mod workbench;
 
 pub use catalog::{
@@ -36,6 +37,7 @@ pub use plugins::{
     find_plugin_playlist_index, remote_search_query, resolve_playlist_current, run_view_timer,
     should_record_progress, should_suppress_playback_error_toast,
 };
+pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{
     PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ShortcutRecordOutcome, StartupWorkbench,
     WorkbenchController, WorkbenchDomainChanges, apply_appearance_reset_defaults,

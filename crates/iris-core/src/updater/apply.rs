@@ -1,0 +1,776 @@
+//! Streaming download with on-the-fly SHA-256 verification, safe zip preflight
+//! and staging, quarantine clearing, and detached in-place self-replacement.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use iris_base::net::http_client::{NetworkScope, Request, open_stream};
+use iris_base::rt::CancelToken;
+use ring::digest::{Context as ShaContext, SHA256};
+use serde::{Deserialize, Serialize};
+
+use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
+use super::{ReleaseAssetSpec, ReleaseUpdateInfo, StagedUpdate, TargetAssetKind, parse_semver};
+
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+pub(super) const MACOS_SWAP_SCRIPT: &str = r#"set -eu
+PID="$1"
+TARGET_APP="$2"
+STAGED_APP="$3"
+STAGE_DIR="$4"
+RELAUNCH_MODE="$5"
+
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+
+BACKUP_APP="${TARGET_APP}.old.$$"
+STAGE_LOCAL="${TARGET_APP}.new.$$"
+rm -rf "$STAGE_LOCAL" "$BACKUP_APP"
+
+if mv "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
+  :
+elif [ -x /usr/bin/ditto ] && /usr/bin/ditto "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
+  :
+else
+  cp -Rp "$STAGED_APP" "$STAGE_LOCAL"
+fi
+
+if [ -e "$TARGET_APP" ]; then
+  mv "$TARGET_APP" "$BACKUP_APP"
+fi
+
+if mv "$STAGE_LOCAL" "$TARGET_APP"; then
+  rm -rf "$BACKUP_APP" "$STAGE_DIR"
+  if [ -x /usr/bin/xattr ]; then
+    /usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+  if [ "$RELAUNCH_MODE" = "open" ] && [ -x /usr/bin/open ]; then
+    /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+else
+  if [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
+    mv "$BACKUP_APP" "$TARGET_APP" || true
+  fi
+  rm -rf "$STAGE_LOCAL"
+  exit 1
+fi
+"#;
+
+#[cfg(target_os = "windows")]
+const WINDOWS_SWAP_PS1: &str = r#"
+$ErrorActionPreference = 'Stop'
+$targetPid = [int]$env:IRIS_UPD_PID
+for ($i = 0; $i -lt 200; $i++) {
+  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 100
+}
+if ($env:IRIS_UPD_MODE -eq 'inno') {
+  $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=' + $env:IRIS_UPD_DST))
+  Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $args -Wait -WindowStyle Hidden
+} else {
+  Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+  Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+}
+if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
+  Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
+}
+Start-Process -FilePath $env:IRIS_UPD_EXE
+"#;
+
+/// Detected installation layout of the currently running Iris executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallTargetKind {
+    MacAppBundle { app_bundle: PathBuf },
+    WindowsInnoInstaller { app_dir: PathBuf, exe_path: PathBuf },
+    WindowsPortableDir { app_dir: PathBuf, exe_path: PathBuf },
+    Unsupported { reason: String },
+}
+
+impl InstallTargetKind {
+    pub fn replacement_capability(&self) -> (bool, Option<String>) {
+        match self {
+            Self::MacAppBundle { .. }
+            | Self::WindowsInnoInstaller { .. }
+            | Self::WindowsPortableDir { .. } => (true, None),
+            Self::Unsupported { reason } => (false, Some(reason.clone())),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadyMarker {
+    version: String,
+    sha256: String,
+    kind: TargetAssetKind,
+    payload_rel: String,
+}
+
+/// Inspects `std::env::current_exe()` to determine whether Iris can replace itself in place.
+pub fn inspect_current_install_target() -> InstallTargetKind {
+    let Ok(exe) = std::env::current_exe() else {
+        return InstallTargetKind::Unsupported {
+            reason: "无法定位当前可执行文件路径".into(),
+        };
+    };
+    inspect_exe_install_target(&exe)
+}
+
+pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
+    if cfg!(target_os = "macos") {
+        let Some(bundle) = find_enclosing_mac_app_bundle(exe) else {
+            return InstallTargetKind::Unsupported {
+                reason: "当前未从标准 .app 应用包启动，请手动下载安装包升级".into(),
+            };
+        };
+        let bundle_str = bundle.to_string_lossy();
+        if bundle_str.starts_with("/Volumes/") {
+            return InstallTargetKind::Unsupported {
+                reason: "当前正从只读磁盘映像 (.dmg) 运行，请先将 Iris 拖入「应用程序」文件夹"
+                    .into(),
+            };
+        }
+        if bundle_str.contains("/AppTranslocation/") {
+            return InstallTargetKind::Unsupported {
+                reason: "当前处于系统应用隔离目录，请先将 Iris 移动至「应用程序」文件夹".into(),
+            };
+        }
+        let Some(parent) = bundle.parent() else {
+            return InstallTargetKind::Unsupported {
+                reason: "无法解析应用包上级目录".into(),
+            };
+        };
+        if !probe_dir_writable(parent) {
+            return InstallTargetKind::Unsupported {
+                reason: "当前应用所在目录无写入权限，无法自动覆盖更新".into(),
+            };
+        }
+        return InstallTargetKind::MacAppBundle { app_bundle: bundle };
+    }
+
+    if cfg!(target_os = "windows") {
+        let Some(app_dir) = exe.parent().map(Path::to_path_buf) else {
+            return InstallTargetKind::Unsupported {
+                reason: "无法解析程序所在目录".into(),
+            };
+        };
+        if app_dir.join("unins000.exe").is_file() || app_dir.join("unins001.exe").is_file() {
+            return InstallTargetKind::WindowsInnoInstaller {
+                app_dir,
+                exe_path: exe.to_path_buf(),
+            };
+        }
+        if probe_dir_writable(&app_dir) {
+            return InstallTargetKind::WindowsPortableDir {
+                app_dir,
+                exe_path: exe.to_path_buf(),
+            };
+        }
+        return InstallTargetKind::Unsupported {
+            reason: "当前程序目录无写入权限，请下载安装程序完成更新".into(),
+        };
+    }
+
+    InstallTargetKind::Unsupported {
+        reason: "当前平台开发环境不支持原地替换可执行文件".into(),
+    }
+}
+
+pub(super) fn find_enclosing_mac_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    bundle
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|ext| ext.eq_ignore_ascii_case("app"))?;
+    Some(bundle.to_path_buf())
+}
+
+fn probe_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".iris-upd-probe-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Removes stale `<updates_root>/v*` directories whose version is `<= current_version`
+/// as well as any orphaned `.part` temporary downloads.
+pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
+    let Some(cur_semver) = parse_semver(current_version) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(updates_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".part") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if let Some(ver_str) = name.strip_prefix('v')
+            && let Some(dir_ver) = parse_semver(ver_str)
+            && dir_ver <= cur_semver
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+pub(super) fn download_and_stage_update(
+    updates_root: &Path,
+    info: &ReleaseUpdateInfo,
+    asset: &ReleaseAssetSpec,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<StagedUpdate> {
+    let expected_sha =
+        normalize_sha256_hex(&asset.sha256).context("更新资产缺少有效的 SHA-256 摘要")?;
+    if !is_safe_single_filename(&asset.name) {
+        bail!("更新资产文件名不合法");
+    }
+    let stage_dir = updates_root.join(format!("v{}", info.version));
+    let marker_path = stage_dir.join("ready.json");
+
+    if let Ok(marker_bytes) = fs::read(&marker_path)
+        && let Ok(marker) = serde_json::from_slice::<ReadyMarker>(&marker_bytes)
+        && marker.version == info.version
+        && marker.sha256 == expected_sha
+        && marker.kind == asset.kind
+    {
+        let existing_payload = stage_dir.join(&marker.payload_rel);
+        if existing_payload.exists() {
+            return Ok(StagedUpdate {
+                version: info.version.clone(),
+                tag: info.tag.clone(),
+                html_url: info.html_url.clone(),
+                kind: asset.kind,
+                staging_dir: stage_dir,
+                payload_path: existing_payload,
+            });
+        }
+    }
+
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    fs::create_dir_all(&stage_dir).context("创建更新暂存目录失败")?;
+
+    let archive_path = stage_dir.join(&asset.name);
+    let part_path = stage_dir.join(format!("{}.part", asset.name));
+    let _ = fs::remove_file(&part_path);
+
+    let download_res = stream_download_verified(
+        &asset.url,
+        &part_path,
+        &expected_sha,
+        asset.size,
+        allow_loopback_http,
+        cancel,
+        on_progress,
+    );
+    if let Err(err) = download_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+    crate::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
+        .context("重命名已校验更新包失败")?;
+
+    let payload_rel = match asset.kind {
+        TargetAssetKind::WindowsSetupExe => {
+            verify_pe_executable_magic(&archive_path)?;
+            asset.name.clone()
+        }
+        TargetAssetKind::MacAppZip => {
+            let extract_dir = stage_dir.join("extracted");
+            fs::create_dir_all(&extract_dir).context("创建解压目录失败")?;
+            stage_macos_zip(&archive_path, &extract_dir)?;
+            let _ = fs::remove_file(&archive_path);
+            "extracted/Iris.app".to_owned()
+        }
+        TargetAssetKind::WindowsPortableZip => {
+            let extract_dir = stage_dir.join("extracted");
+            fs::create_dir_all(&extract_dir).context("创建解压目录失败")?;
+            let rel = stage_windows_portable_zip(&archive_path, &extract_dir)?;
+            let _ = fs::remove_file(&archive_path);
+            rel
+        }
+    };
+
+    let marker = ReadyMarker {
+        version: info.version.clone(),
+        sha256: expected_sha,
+        kind: asset.kind,
+        payload_rel: payload_rel.clone(),
+    };
+    crate::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
+        .context("写入更新就绪标记失败")?;
+
+    let payload_path = stage_dir.join(&payload_rel);
+    Ok(StagedUpdate {
+        version: info.version.clone(),
+        tag: info.tag.clone(),
+        html_url: info.html_url.clone(),
+        kind: asset.kind,
+        staging_dir: stage_dir,
+        payload_path,
+    })
+}
+
+fn stream_download_verified(
+    raw_url: &str,
+    part_path: &Path,
+    expected_sha256: &str,
+    declared_asset_size: Option<u64>,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<()> {
+    let url = parse_trusted_update_url(raw_url, allow_loopback_http)?;
+    let scope = NetworkScope::new(url.clone());
+    let deadline = Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
+    let mut stream = open_stream(
+        Request {
+            method: "GET",
+            url,
+            headers: &BTreeMap::new(),
+            body: None,
+            range: None,
+        },
+        &scope,
+        cancel,
+        Some(deadline),
+    )?;
+    if stream.status != 200 {
+        bail!("下载返回 HTTP {}", stream.status);
+    }
+    let content_len = stream
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(declared_asset_size);
+    if content_len.is_some_and(|len| len > MAX_ARCHIVE_BYTES) {
+        bail!("更新包大小超过 256 MiB 安全上限");
+    }
+
+    let mut file = File::create(part_path).context("创建临时更新文件失败")?;
+    let mut hasher = ShaContext::new(&SHA256);
+    let mut downloaded = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    loop {
+        if cancel.is_cancelled() {
+            bail!("下载已取消");
+        }
+        if Instant::now() >= deadline {
+            bail!("下载更新包超时");
+        }
+        let n = stream.body().read(&mut buf).context("读取更新数据流失败")?;
+        if n == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > MAX_ARCHIVE_BYTES {
+            bail!("更新包超过 256 MiB 安全上限");
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n]).context("写入更新包磁盘失败")?;
+        on_progress(downloaded, content_len);
+    }
+    file.sync_data().context("同步更新包磁盘缓冲失败")?;
+    drop(file);
+
+    if let Some(expected_len) = declared_asset_size
+        && downloaded != expected_len
+    {
+        bail!("更新包字节数不完整（预期 {expected_len} B，实际 {downloaded} B）");
+    }
+
+    let actual_hex: String = hasher
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual_hex != expected_sha256 {
+        bail!("更新包 SHA-256 校验不匹配（预期 {expected_sha256}，实际 {actual_hex}）");
+    }
+    Ok(())
+}
+
+fn verify_pe_executable_magic(path: &Path) -> Result<()> {
+    let mut f = File::open(path).context("打开 Windows 安装程序失败")?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .context("读取 Windows 可执行头失败")?;
+    if &magic != b"MZ" {
+        bail!("下载的 Windows 更新程序缺少有效 PE (MZ) 文件头");
+    }
+    Ok(())
+}
+
+fn verify_macho_magic(path: &Path) -> Result<()> {
+    let mut f = File::open(path).context("打开 macOS 主程序二进制失败")?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .context("读取 macOS Mach-O 头失败")?;
+    let valid = matches!(
+        magic,
+        [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    );
+    if !valid {
+        bail!("更新包中的 macOS 主程序不是有效的 Mach-O 可执行文件");
+    }
+    Ok(())
+}
+
+fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Result<()> {
+    let file = File::open(archive_path).context("打开更新压缩包失败")?;
+    let mut zip = zip::ZipArchive::new(file).context("无效的 ZIP 更新包")?;
+    if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
+        bail!("ZIP 更新包条目数量异常（{}）", zip.len());
+    }
+    let mut total_uncompressed = 0u64;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).context("读取 ZIP 条目头失败")?;
+        let raw_name = std::str::from_utf8(entry.name_raw()).context("ZIP 条目路径非 UTF-8")?;
+        validate_relative_zip_path(raw_name)?;
+        if require_mac_app_root {
+            let top = raw_name.split('/').next().unwrap_or("");
+            if top != "Iris.app" && top != "__MACOSX" {
+                bail!("macOS 更新包包含非预期顶层条目：{top}");
+            }
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_EXTRACTED_BYTES {
+            bail!("ZIP 解压后总大小超过 512 MiB 上限");
+        }
+    }
+    Ok(())
+}
+
+fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
+    preflight_zip_entries(archive_path, true)?;
+    if cfg!(target_os = "macos") {
+        let status = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(archive_path)
+            .arg(extract_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+            .context("调用 ditto 解压 macOS 应用包失败")?;
+        if !status.success() {
+            bail!("ditto 解压 macOS 更新包返回非零状态");
+        }
+    } else {
+        extract_zip_pure_rust(archive_path, extract_dir)?;
+    }
+
+    let app_bundle = extract_dir.join("Iris.app");
+    let macos_bin = app_bundle.join("Contents/MacOS/iris");
+    if !macos_bin.is_file() {
+        bail!("更新包内缺少 Iris.app/Contents/MacOS/iris");
+    }
+    verify_macho_magic(&macos_bin)?;
+
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("/usr/bin/xattr")
+            .arg("-cr")
+            .arg(&app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("调用 codesign 校验新版本应用签名失败")?;
+        if !verify.success() {
+            bail!("新版本 Iris.app 代码签名完整性校验未通过");
+        }
+    }
+    Ok(())
+}
+
+fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result<String> {
+    preflight_zip_entries(archive_path, false)?;
+    extract_zip_pure_rust(archive_path, extract_dir)?;
+    let nested_exe = extract_dir.join("Iris").join("iris.exe");
+    if nested_exe.is_file() {
+        verify_pe_executable_magic(&nested_exe)?;
+        return Ok("extracted/Iris".to_owned());
+    }
+    let flat_exe = extract_dir.join("iris.exe");
+    if flat_exe.is_file() {
+        verify_pe_executable_magic(&flat_exe)?;
+        return Ok("extracted".to_owned());
+    }
+    bail!("Windows 便携更新包内未找到 iris.exe")
+}
+
+pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<()> {
+    let file = File::open(archive_path).context("打开 ZIP 包失败")?;
+    let mut zip = zip::ZipArchive::new(file).context("解析 ZIP 包失败")?;
+    let mut written_total = 0u64;
+
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).context("读取 ZIP 条目失败")?;
+        let raw_name =
+            std::str::from_utf8(entry.name_raw()).context("ZIP 条目名称不是有效 UTF-8")?;
+        let rel = validate_relative_zip_path(raw_name)?;
+        if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") {
+            continue;
+        }
+        let dest = extract_dir.join(&rel);
+        let is_dir = raw_name.ends_with('/') || entry.is_dir();
+        if is_dir {
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        if entry.is_symlink() {
+            let mut link_target = String::new();
+            entry.read_to_string(&mut link_target)?;
+            let target_rel = validate_relative_symlink_target(&rel, &link_target)?;
+            std::os::unix::fs::symlink(target_rel, &dest)?;
+            continue;
+        }
+        let mut out = File::create(&dest)?;
+        let n = io::copy(&mut (&mut entry).take(MAX_EXTRACTED_BYTES + 1), &mut out)?;
+        written_total = written_total.saturating_add(n);
+        if written_total > MAX_EXTRACTED_BYTES {
+            bail!("解压体积超出 512 MiB 限制");
+        }
+        drop(out);
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = mode & 0o777;
+            if perm != 0 {
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_zip_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
+        bail!("拒绝不安全的 ZIP 路径：{raw}");
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    bail!("拒绝空路径段：{raw}");
+                }
+                clean.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("拒绝越界 ZIP 路径：{raw}");
+            }
+        }
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+fn validate_relative_symlink_target(entry_rel: &Path, raw_target: &str) -> Result<PathBuf> {
+    if raw_target.is_empty()
+        || raw_target.contains('\0')
+        || raw_target.contains('\\')
+        || Path::new(raw_target).is_absolute()
+    {
+        bail!("拒绝绝对路径符号链接：{raw_target}");
+    }
+    let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    for comp in Path::new(raw_target).components() {
+        match comp {
+            Component::Normal(seg) => resolved.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    bail!("拒绝逃逸解压根目录的符号链接：{raw_target}");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("拒绝非法符号链接前缀：{raw_target}");
+            }
+        }
+    }
+    Ok(PathBuf::from(raw_target))
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Spawns a detached OS process that waits for the current Iris process to exit,
+/// replaces the application in place, cleans up staging files, and relaunches Iris.
+pub fn spawn_in_place_relaunch(
+    install_target: &InstallTargetKind,
+    staged: &StagedUpdate,
+) -> Result<()> {
+    match install_target {
+        InstallTargetKind::MacAppBundle { app_bundle } => {
+            if staged.kind != TargetAssetKind::MacAppZip || !staged.payload_path.exists() {
+                bail!("macOS 更新暂存包不存在或类型不匹配");
+            }
+            spawn_macos_swap_helper(
+                std::process::id(),
+                app_bundle,
+                &staged.payload_path,
+                &staged.staging_dir,
+                true,
+            )
+        }
+        InstallTargetKind::WindowsInnoInstaller { app_dir, exe_path } => {
+            if staged.kind != TargetAssetKind::WindowsSetupExe || !staged.payload_path.is_file() {
+                bail!("Windows 安装更新包不存在或类型不匹配");
+            }
+            spawn_windows_swap_helper("inno", app_dir, exe_path, staged)
+        }
+        InstallTargetKind::WindowsPortableDir { app_dir, exe_path } => {
+            if staged.kind != TargetAssetKind::WindowsPortableZip || !staged.payload_path.is_dir() {
+                bail!("Windows 便携更新目录不存在或类型不匹配");
+            }
+            spawn_windows_swap_helper("portable", app_dir, exe_path, staged)
+        }
+        InstallTargetKind::Unsupported { reason } => {
+            bail!("{reason}");
+        }
+    }
+}
+
+pub(super) fn spawn_macos_swap_helper(
+    wait_pid: u32,
+    target_app: &Path,
+    staged_app: &Path,
+    stage_dir: &Path,
+    relaunch_open: bool,
+) -> Result<()> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(MACOS_SWAP_SCRIPT)
+        .arg("iris-updater-swap")
+        .arg(wait_pid.to_string())
+        .arg(target_app)
+        .arg(staged_app)
+        .arg(stage_dir)
+        .arg(if relaunch_open { "open" } else { "none" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().context("启动 macOS 原地替换后台进程失败")?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_swap_helper(
+    mode: &str,
+    app_dir: &Path,
+    exe_path: &Path,
+    staged: &StagedUpdate,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    Command::new(ps_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            WINDOWS_SWAP_PS1,
+        ])
+        .env("IRIS_UPD_MODE", mode)
+        .env("IRIS_UPD_PID", std::process::id().to_string())
+        .env("IRIS_UPD_SRC", &staged.payload_path)
+        .env("IRIS_UPD_DST", app_dir)
+        .env("IRIS_UPD_EXE", exe_path)
+        .env("IRIS_UPD_STAGE", &staged.staging_dir)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("启动 Windows 原地更新辅助进程失败")?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_windows_swap_helper(
+    _mode: &str,
+    _app_dir: &Path,
+    _exe_path: &Path,
+    _staged: &StagedUpdate,
+) -> Result<()> {
+    bail!("Windows 更新辅助脚本仅在 Windows 平台可用")
+}

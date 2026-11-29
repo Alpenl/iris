@@ -95,6 +95,19 @@ pub enum PhotoDefault {
     Actual,
 }
 
+/// Client self-update check and download policy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoUpdateMode {
+    /// Automatically check on startup, download and verify in the background, and offer 1-click restart.
+    #[default]
+    AutoDownload,
+    /// Automatically check on startup and notify when a newer release exists without pre-downloading.
+    NotifyOnly,
+    /// Disable automatic startup/periodic update checks (manual check in Settings still works).
+    Off,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Which edge the directory sits on, docked and in the fullscreen popup.
@@ -157,6 +170,8 @@ pub struct Settings {
     pub audio_device: String,
     /// Global UI typography & control height scale multiplier (`0.85`..=`1.35`).
     pub ui_font_scale: f32,
+    /// Automatic client update check and background download policy.
+    pub auto_update: AutoUpdateMode,
 }
 
 impl Default for Settings {
@@ -196,6 +211,7 @@ impl Default for Settings {
             hidden_dock_buttons: Vec::new(),
             audio_device: "auto".into(),
             ui_font_scale: DEFAULT_UI_FONT_SCALE,
+            auto_update: AutoUpdateMode::AutoDownload,
         }
     }
 }
@@ -394,6 +410,15 @@ impl Settings {
                         s.ui_font_scale = scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
                     }
                 }
+                ("auto_update", "auto" | "auto_download") => {
+                    s.auto_update = AutoUpdateMode::AutoDownload;
+                }
+                ("auto_update", "notify" | "notify_only") => {
+                    s.auto_update = AutoUpdateMode::NotifyOnly;
+                }
+                ("auto_update", "off" | "false" | "disabled") => {
+                    s.auto_update = AutoUpdateMode::Off;
+                }
                 // Legacy network keys (`proxy_mode`, `proxy_url`, `fake_ip_doh_fallback`,
                 // `doh_resolvers`) from older `settings.conf` files are silently ignored.
                 _ => {}
@@ -552,6 +577,12 @@ impl Settings {
             DEFAULT_UI_FONT_SCALE
         };
         text.push_str(&format!("ui_font_scale = {ui_font_scale:.2}\n"));
+        let auto_update = match self.auto_update {
+            AutoUpdateMode::AutoDownload => "auto",
+            AutoUpdateMode::NotifyOnly => "notify",
+            AutoUpdateMode::Off => "off",
+        };
+        text.push_str(&format!("auto_update = {auto_update}\n"));
 
         fs_util::atomic_write(path, &text)
     }
@@ -598,8 +629,8 @@ fn parse_bool(v: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE, OnEof, PhotoDefault,
-        Settings, Side, SubLang, VideoWheel,
+        AutoUpdateMode, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE,
+        OnEof, PhotoDefault, Settings, Side, SubLang, VideoWheel,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -643,6 +674,7 @@ mod tests {
             hidden_dock_buttons: vec!["screenshot".into(), "loop".into()],
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             ui_font_scale: 1.15,
+            auto_update: AutoUpdateMode::NotifyOnly,
         };
         custom.save_to(&file).unwrap();
         let loaded = Settings::load_from(&file);

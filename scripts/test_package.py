@@ -1690,5 +1690,62 @@ class MediaFixtureScriptTests(unittest.TestCase):
             self.assertEqual(saved["red-adobergb-webp.webp"], b"explicit-adobe")
 
 
+class LatestManifestScriptTests(unittest.TestCase):
+    def test_build_latest_manifest_filters_binaries_and_verifies_sha256_on_disk(self):
+        import importlib.util
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            assets_dir = Path(directory)
+            mac_zip = assets_dir / "Iris-0.0.5-macos-arm64-local.zip"
+            win_setup = assets_dir / "Iris-0.0.5-windows-x86_64-local-setup.exe"
+            src_tar = assets_dir / "Iris-0.0.5-macos-arm64-local.corresponding-source.tar.gz"
+            build_json = assets_dir / "Iris-0.0.5-macos-arm64-local.zip.build-manifest.json"
+
+            mac_zip.write_bytes(b"mac-zip-payload")
+            win_setup.write_bytes(b"MZ-setup-payload")
+            src_tar.write_bytes(b"lgpl-source")
+            build_json.write_bytes(b"{}")
+
+            sums_file = assets_dir / "SHA256SUMS.txt"
+            sums_lines = []
+            for p in (mac_zip, win_setup, src_tar, build_json):
+                digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                sums_lines.append(f"{digest}  {p.name}\n")
+            sums_file.write_text("".join(sums_lines), encoding="utf-8")
+
+            doc = mod.build_latest_manifest(
+                assets_dir=assets_dir,
+                sums_file=sums_file,
+                repo="Alpenl/iris",
+                version="0.0.5",
+                notes="Auto-update test",
+            )
+            self.assertEqual(doc["schema"], 1)
+            self.assertEqual(doc["version"], "0.0.5")
+            self.assertEqual(doc["tag"], "v0.0.5")
+            self.assertEqual(
+                [a["name"] for a in doc["assets"]],
+                [
+                    "Iris-0.0.5-macos-arm64-local.zip",
+                    "Iris-0.0.5-windows-x86_64-local-setup.exe",
+                ],
+            )
+            self.assertEqual(doc["assets"][0]["size"], len(b"mac-zip-payload"))
+
+            # Tampering an on-disk binary after SHA256SUMS generation must raise ValueError.
+            mac_zip.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                mod.build_latest_manifest(
+                    assets_dir=assets_dir,
+                    sums_file=sums_file,
+                    repo="Alpenl/iris",
+                    version="0.0.5",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,7 @@ percent-encoding.workspace = true
 base64.workspace = true
 mio = { workspace = true, features = ["net", "os-poll"] }
 ring.workspace = true
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

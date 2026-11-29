@@ -7,7 +7,7 @@ use iris_api::UiThemeSpec;
 use iris_core::keymap::KeymapScheme;
 use iris_core::player::Command;
 use iris_core::preset::{PresetCaptureScope, PresetLayout, SidebarMode};
-use iris_core::settings::{Hwdec, OnEof, PhotoDefault, Side, SubLang, VideoWheel};
+use iris_core::settings::{AutoUpdateMode, Hwdec, OnEof, PhotoDefault, Side, SubLang, VideoWheel};
 
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, PlaybackSessionPort};
@@ -182,6 +182,28 @@ impl<S> AppModel<S> {
 
     pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
         self.workbench.toggle_remember_window_size()
+    }
+
+    pub fn set_auto_update_mode(
+        &mut self,
+        mode: AutoUpdateMode,
+        now: Instant,
+    ) -> Option<WorkbenchDomainChanges> {
+        let changes = self.workbench.set_auto_update_mode(mode)?;
+        match mode {
+            AutoUpdateMode::AutoDownload => {
+                if !self.updater.download_available() {
+                    let _ = self.updater.check_for_updates(false, mode, now);
+                }
+            }
+            AutoUpdateMode::NotifyOnly => {
+                let _ = self.updater.check_for_updates(false, mode, now);
+            }
+            AutoUpdateMode::Off => {
+                self.updater.shutdown();
+            }
+        }
+        Some(changes)
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {

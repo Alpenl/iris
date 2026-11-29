@@ -24,6 +24,7 @@ use mio::Waker;
 pub mod budget {
     pub const CONTROL_PIPE_THREADS: usize = 1;
     pub const SINGLE_INSTANCE_THREADS: usize = 1;
+    pub const APP_UPDATER_THREADS: usize = 1;
     pub const VIDEO_SURFACE_THREADS_PER_VIEWPORT: usize = 1;
     pub const MPV_EVENT_PUMP_THREADS_PER_SESSION: usize = 1;
 
@@ -364,10 +365,11 @@ pub enum ThreadRole {
     PluginSocketPump = 15,
     PluginRelayListener = 16,
     PluginRelayWorker = 17,
+    AppUpdater = 18,
 }
 
 impl ThreadRole {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ControlPipe,
@@ -388,6 +390,7 @@ impl ThreadRole {
         Self::PluginSocketPump,
         Self::PluginRelayListener,
         Self::PluginRelayWorker,
+        Self::AppUpdater,
     ];
 
     /// Canonical OS thread name (or prefix for suffixed actor/pool roles).
@@ -411,6 +414,7 @@ impl ThreadRole {
             Self::PluginSocketPump => "iris-v2-socket",
             Self::PluginRelayListener => "iris-v2-relay",
             Self::PluginRelayWorker => "iris-v2-range",
+            Self::AppUpdater => "iris-updater",
         }
     }
 
@@ -421,6 +425,7 @@ impl ThreadRole {
         match self {
             Self::ControlPipe => Some(budget::CONTROL_PIPE_THREADS),
             Self::SingleInstanceIpc => Some(budget::SINGLE_INSTANCE_THREADS),
+            Self::AppUpdater => Some(budget::APP_UPDATER_THREADS),
             Self::VideoSurface
             | Self::MpvEventPump
             | Self::MediaRelayListener
@@ -442,6 +447,7 @@ impl ThreadRole {
 }
 
 static LIVE_THREADS: [AtomicUsize; ThreadRole::COUNT] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),

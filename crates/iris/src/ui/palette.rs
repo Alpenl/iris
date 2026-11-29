@@ -9,6 +9,7 @@ use gpui::{
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::keymap;
 use iris_core::preset::PresetCaptureScope;
+use iris_core::updater::UpdaterState;
 
 use super::WindowShell;
 use super::actions::{ClearAbLoop, CycleAbLoop};
@@ -86,6 +87,16 @@ impl WindowShell {
                 badge: "安全".into(),
                 shortcut: None,
                 target: PaletteTarget::ResetAppearance,
+            },
+            PaletteEntry {
+                title: "检查客户端更新".into(),
+                subtitle: Some(format!(
+                    "当前版本 v{} · 从 GitHub Releases 检查并准备最新正式版",
+                    env!("CARGO_PKG_VERSION")
+                )),
+                badge: "更新".into(),
+                shortcut: None,
+                target: PaletteTarget::Host("check_updates"),
             },
             PaletteEntry {
                 title: action_title("toggle_pause").into(),
@@ -224,6 +235,24 @@ impl WindowShell {
                 target: PaletteTarget::Host("plugins"),
             },
         ];
+
+        if let UpdaterState::ReadyToRestart {
+            info,
+            can_replace_in_place: true,
+            ..
+        } = self.app.updater_state()
+        {
+            entries.insert(
+                0,
+                PaletteEntry {
+                    title: format!("立即重启并更新至 Iris v{}", info.version),
+                    subtitle: Some("新版本已完成 SHA-256 校验，立即原地替换并重新启动".into()),
+                    badge: "更新".into(),
+                    shortcut: None,
+                    target: PaletteTarget::Host("apply_update"),
+                },
+            );
+        }
 
         for (pid, spec) in self.plugins().source_providers() {
             entries.push(PaletteEntry {
@@ -424,6 +453,8 @@ impl WindowShell {
                         cx,
                     );
                 }
+                "check_updates" => self.trigger_manual_update_check(cx),
+                "apply_update" => self.apply_ready_update_and_restart(cx),
                 _ => {}
             },
             PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),

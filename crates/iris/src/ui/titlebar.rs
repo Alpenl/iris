@@ -2,9 +2,11 @@
 //! media info, workspace preset pill with `· 已微调` baseline badge, and pin toggle.
 
 use gpui::{
-    App, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, canvas, div,
+    prelude::FluentBuilder, px,
 };
+use iris_core::updater::UpdaterState;
 
 use super::WindowShell;
 use super::actions::ToggleAlwaysOnTop;
@@ -235,6 +237,7 @@ pub(super) fn render_titlebar(
         .effective_show_titlebar_meta()
         .then(|| m.playback().media_info())
         .flatten();
+    let update_pill = render_update_pill(model, m.app.updater_state(), modal_open, t);
 
     let drag_area = div()
         .id("drag")
@@ -309,6 +312,7 @@ pub(super) fn render_titlebar(
                     .child(info),
             )
         })
+        .when_some(update_pill, |d, pill| d.child(pill))
         .child(preset_pill)
         .child(pin_btn);
 
@@ -327,4 +331,126 @@ pub(super) fn render_titlebar(
     } else {
         bar.child(drag_area).child(win_buttons())
     }
+}
+
+fn render_update_pill(
+    model: &Entity<WindowShell>,
+    state: &UpdaterState,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> Option<AnyElement> {
+    #[derive(Clone, Copy)]
+    enum PillAction {
+        Restart,
+        Download,
+        OpenSettings,
+    }
+
+    let (id, glyph, label, tooltip_text, highlight, action) = match state {
+        UpdaterState::ReadyToRestart {
+            info,
+            can_replace_in_place,
+            ..
+        } => {
+            if *can_replace_in_place {
+                (
+                    "win-upd-ready",
+                    Icon::ArrowUp,
+                    format!("v{} 就绪 · 重启更新", info.version),
+                    "新版本已完成 SHA-256 校验，点击立即替换并重启 Iris",
+                    true,
+                    PillAction::Restart,
+                )
+            } else {
+                (
+                    "win-upd-staged",
+                    Icon::ArrowUp,
+                    format!("新版本 v{}", info.version),
+                    "新版本已下载完成，点击定位更新包",
+                    true,
+                    PillAction::Restart,
+                )
+            }
+        }
+        UpdaterState::Available {
+            info,
+            can_replace_in_place,
+            ..
+        } => (
+            "win-upd-avail",
+            Icon::ArrowUp,
+            format!("新版本 v{}", info.version),
+            if *can_replace_in_place {
+                "发现新版本，点击后台下载并准备更新"
+            } else {
+                "发现新版本，点击打开更新设置"
+            },
+            true,
+            if *can_replace_in_place {
+                PillAction::Download
+            } else {
+                PillAction::OpenSettings
+            },
+        ),
+        UpdaterState::Downloading {
+            info,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let label = if let Some(total) = total_bytes.filter(|&tot| tot > 0) {
+                let pct = (downloaded_bytes.saturating_mul(100) / total).min(100);
+                format!("更新 {pct}%")
+            } else {
+                format!("下载 v{}…", info.version)
+            };
+            (
+                "win-upd-dl",
+                Icon::Refresh,
+                label,
+                "正在后台下载并校验更新包，点击查看进度",
+                false,
+                PillAction::OpenSettings,
+            )
+        }
+        _ => return None,
+    };
+
+    Some(
+        div()
+            .id(id)
+            .group(id)
+            .flex_shrink()
+            .min_w(px(0.))
+            .max_w(px(168.))
+            .h(px((f32::from(t.control_h_sm) - 2.).max(22.)))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(t.radius_md)
+            .border_1()
+            .border_color(if highlight { t.accent } else { t.line_strong })
+            .bg(if highlight { t.selected } else { t.panel })
+            .tooltip(tip(tooltip_text, None))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!modal_open, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(t.hover).border_color(t.accent))
+                    .on_click(model_listener(model, move |this, _, _, cx| match action {
+                        PillAction::Restart => this.apply_ready_update_and_restart(cx),
+                        PillAction::Download => this.trigger_update_download(cx),
+                        PillAction::OpenSettings => this.open_update_settings(cx),
+                    }))
+            })
+            .child(icon(glyph, 11., t.accent))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(t.text_sm)
+                    .text_color(if highlight { t.text } else { t.text_muted })
+                    .child(label),
+            )
+            .into_any_element(),
+    )
 }
