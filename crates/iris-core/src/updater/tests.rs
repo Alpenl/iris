@@ -1,4 +1,4 @@
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -27,8 +27,70 @@ fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn build_mock_mac_zip() -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
+const MOCK_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>iris</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.alpenl.iris</string>
+    <key>CFBundleName</key>
+    <string>Iris</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.5</string>
+    <key>CFBundleVersion</key>
+    <string>0.0.5</string>
+</dict>
+</plist>
+"#;
+
+#[cfg(target_os = "macos")]
+fn build_mock_mac_zip(dir: &TestDir) -> Vec<u8> {
+    use std::process::Command;
+
+    let src_root = dir.join("mock-mac-bundle");
+    let app_dir = src_root.join("Iris.app");
+    let macos_dir = app_dir.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos_dir).unwrap();
+    std::fs::write(app_dir.join("Contents/Info.plist"), MOCK_INFO_PLIST).unwrap();
+
+    let c_src = src_root.join("stub.c");
+    std::fs::write(&c_src, "int main(void) { return 0; }\n").unwrap();
+    let bin_path = macos_dir.join("iris");
+
+    let cc_ok = Command::new("/usr/bin/cc")
+        .arg(&c_src)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(cc_ok.success(), "failed to compile mock Mach-O binary");
+
+    let sign_ok = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app_dir)
+        .status()
+        .unwrap();
+    assert!(sign_ok.success(), "failed to ad-hoc codesign mock Iris.app");
+
+    let zip_out = src_root.join("Iris-mock.zip");
+    let ditto_ok = Command::new("/usr/bin/ditto")
+        .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+        .arg(&app_dir)
+        .arg(&zip_out)
+        .status()
+        .unwrap();
+    assert!(ditto_ok.success(), "failed to zip mock Iris.app with ditto");
+
+    std::fs::read(&zip_out).unwrap()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_mock_mac_zip(_dir: &TestDir) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut buf);
         let opts = SimpleFileOptions::default()
@@ -47,9 +109,7 @@ fn build_mock_mac_zip() -> Vec<u8> {
                 SimpleFileOptions::default().unix_permissions(0o644),
             )
             .unwrap();
-        writer
-            .write_all(b"<plist version=\"1.0\"></plist>")
-            .unwrap();
+        writer.write_all(MOCK_INFO_PLIST.as_bytes()).unwrap();
         writer.finish().unwrap();
     }
     buf.into_inner()
@@ -216,7 +276,7 @@ fn zip_extractor_blocks_path_traversal_and_cleanup_removes_old_staging() {
 #[test]
 fn loopback_end_to_end_auto_download_verifies_sha256_and_falls_back_to_github_api() {
     let dir = TestDir::new("updater-loopback-e2e");
-    let zip_bytes = build_mock_mac_zip();
+    let zip_bytes = build_mock_mac_zip(&dir);
     let valid_sha = hex_sha256(&zip_bytes);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

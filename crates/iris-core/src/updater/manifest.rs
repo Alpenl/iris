@@ -43,24 +43,13 @@ impl PlatformTarget {
 }
 
 pub const fn current_platform_target() -> Option<PlatformTarget> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        return Some(PlatformTarget::MacosArm64);
-    }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        return Some(PlatformTarget::MacosX86_64);
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        return Some(PlatformTarget::WindowsX86_64);
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-    )))]
-    {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(PlatformTarget::MacosArm64)
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some(PlatformTarget::MacosX86_64)
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some(PlatformTarget::WindowsX86_64)
+    } else {
         None
     }
 }
