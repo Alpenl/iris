@@ -16,7 +16,7 @@
 Iris is a desktop media player for macOS and Windows. Playback is handled by [libmpv](https://mpv.io), the UI is written in Rust with [GPUI](https://www.gpui.rs), and decoding and color management stay in a native video layer. A sandboxed WebAssembly plugin system adds remote storage, UI customization and viewport overlays without touching the core.
 
 > [!WARNING]
-> Iris is in early development (**v0.0.5**). Expect breaking changes. No signed or notarized release builds are published yet.
+> Iris is in early development (**v0.0.6**). Expect breaking changes. No signed or notarized release builds are published yet.
 
 ## Table of contents
 
@@ -150,7 +150,7 @@ Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) s
 - Draw interactive vector HUDs over the viewport. There are 7 overlay node types.
 - Write structured logs, which the host rate-limits and redacts.
 
-Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides). The [`examples/plugins/`](examples/plugins) directory has more examples, including a declarative theme with no Wasm code, watch-time stats, a virtual audio stream, and Bilibili and Baidu Netdisk sources.
+Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides). Community plugins can be installed directly from GitHub Releases using npm-style specifiers (`owner/repo`, `github:owner/repo`, or `owner/repo#v0.0.2` to pin a tag — e.g. `Alpenl/iris-plugin-bilibili`, `Alpenl/iris-plugin-youtube`, `Alpenl/iris-plugin-baidupan`) with streaming `SHA-256` verification and automatic background updates that preserve plugin credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory includes a declarative theme with no Wasm code, watch-time stats, and a virtual audio stream.
 
 Start with the [Plugin Development Guide](docs/PLUGINS.md).
 

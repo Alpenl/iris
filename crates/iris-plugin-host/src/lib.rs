@@ -7,6 +7,7 @@ mod crypto;
 mod engine;
 mod enhancement;
 mod files;
+mod github;
 mod hub;
 mod imports;
 mod installation;
@@ -31,6 +32,11 @@ mod ui;
 mod url_resolver;
 mod validation;
 
+pub use github::{
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, GithubCheckTarget, GithubPluginSpec,
+    GithubPluginTarget, GithubSourceRecord, PluginUpdaterConfig, PluginUpdaterEvent,
+    PluginUpdaterHandle, parse_github_plugin_spec,
+};
 pub use hub::{
     Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ReviewSummary,
     SourceSnapshot,

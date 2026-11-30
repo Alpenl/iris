@@ -1,0 +1,629 @@
+//! Dual-channel GitHub Release asset resolver (`SHA256SUMS` / `latest.json` CDN first,
+//! `api.github.com` fallback) and streaming `SHA-256` verified `.irisplugin` downloader.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+use iris_base::net::http_client::{NetworkScope, Request, open_stream};
+use iris_base::rt::CancelToken;
+use iris_core::updater::parse_semver;
+use ring::digest::{Context as ShaContext, SHA256};
+use serde::Deserialize;
+use url::Url;
+
+use super::spec::{
+    GithubPluginSpec, GithubPluginTarget, infer_version_from_asset_name,
+    is_safe_irisplugin_filename, valid_sha256_hex,
+};
+use crate::package::PACKAGE_LIMIT;
+
+const META_MAX_BYTES: usize = 512 * 1024;
+const META_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedPluginRelease {
+    pub owner: String,
+    pub repo: String,
+    pub release_tag: Option<String>,
+    pub download_url: String,
+    pub sha256: String,
+    pub inferred_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LatestPluginManifest {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    assets: Vec<LatestPluginAsset>,
+}
+
+#[derive(Deserialize)]
+struct LatestPluginAsset {
+    name: String,
+    url: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseDoc {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CandidateEntry {
+    name: String,
+    url: String,
+    sha256: String,
+}
+
+pub(crate) fn parse_trusted_github_url(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<Url, String> {
+    let parsed = Url::parse(raw).map_err(|_| format!("无效的 GitHub 下载地址：{raw}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("拒绝包含凭据的下载链接".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "下载链接缺少主机名".to_owned())?;
+    if allow_loopback_http
+        && parsed.scheme() == "http"
+        && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
+    {
+        return Ok(parsed);
+    }
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "插件下载必须使用 HTTPS（当前：{}）",
+            parsed.scheme()
+        ));
+    }
+    let trusted = ALLOWED_GITHUB_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed));
+    if !trusted {
+        return Err(format!("不在受信任的 GitHub 域名白名单中：{host}"));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn resolve_github_plugin_release(
+    spec: &GithubPluginSpec,
+    expected_plugin_id: Option<&str>,
+    web_base: &str,
+    api_base: &str,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+) -> Result<ResolvedPluginRelease, String> {
+    let tag_candidates = build_tag_candidates(&spec.target);
+    let web_trimmed = web_base.trim_end_matches('/');
+    let api_trimmed = api_base.trim_end_matches('/');
+
+    // 1. Primary CDN path (`SHA256SUMS` / `SHA256SUMS.txt` / `latest.json` on `github.com`),
+    // avoiding `api.github.com` 60 req/hr shared-IP rate limits.
+    for tag_opt in &tag_candidates {
+        let dl_prefix = match tag_opt {
+            None => format!(
+                "{web_trimmed}/{}/{}/releases/latest/download",
+                spec.owner, spec.repo
+            ),
+            Some(tag) => format!(
+                "{web_trimmed}/{}/{}/releases/download/{tag}",
+                spec.owner, spec.repo
+            ),
+        };
+        if let Some(resolved) = try_resolve_via_cdn(
+            spec,
+            expected_plugin_id,
+            tag_opt.as_deref(),
+            &dl_prefix,
+            allow_loopback_http,
+            cancel,
+        )? {
+            return Ok(resolved);
+        }
+    }
+
+    // 2. Fallback to GitHub Releases REST API (`api.github.com`).
+    let mut last_api_err = None;
+    for tag_opt in &tag_candidates {
+        let api_url = match tag_opt {
+            None => format!(
+                "{api_trimmed}/repos/{}/{}/releases/latest",
+                spec.owner, spec.repo
+            ),
+            Some(tag) => format!(
+                "{api_trimmed}/repos/{}/{}/releases/tags/{tag}",
+                spec.owner, spec.repo
+            ),
+        };
+        match try_resolve_via_github_api(
+            spec,
+            expected_plugin_id,
+            &api_url,
+            matches!(spec.target, GithubPluginTarget::Latest),
+            allow_loopback_http,
+            cancel,
+        ) {
+            Ok(Some(resolved)) => return Ok(resolved),
+            Ok(None) => {}
+            Err(err) => last_api_err = Some(err),
+        }
+    }
+
+    Err(last_api_err.unwrap_or_else(|| {
+        format!(
+            "未在 {}/{} 的 GitHub Releases 中找到带有效 SHA-256 摘要的 .irisplugin 插件包",
+            spec.owner, spec.repo
+        )
+    }))
+}
+
+fn build_tag_candidates(target: &GithubPluginTarget) -> Vec<Option<String>> {
+    match target {
+        GithubPluginTarget::Latest => vec![None],
+        GithubPluginTarget::Tag(tag) => {
+            if tag.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                vec![Some(format!("v{tag}")), Some(tag.clone())]
+            } else {
+                vec![Some(tag.clone())]
+            }
+        }
+    }
+}
+
+fn try_resolve_via_cdn(
+    spec: &GithubPluginSpec,
+    expected_plugin_id: Option<&str>,
+    known_tag: Option<&str>,
+    dl_prefix: &str,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+) -> Result<Option<ResolvedPluginRelease>, String> {
+    for sums_name in ["SHA256SUMS", "SHA256SUMS.txt"] {
+        let sums_url = format!("{dl_prefix}/{sums_name}");
+        let Ok((status, bytes)) = fetch_small_bytes(&sums_url, false, allow_loopback_http, cancel)
+        else {
+            continue;
+        };
+        if status != 200 {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let sums = parse_sha256sums_entries(text);
+        let candidates: Vec<CandidateEntry> = sums
+            .into_iter()
+            .filter(|(name, _)| is_safe_irisplugin_filename(name))
+            .map(|(name, sha256)| CandidateEntry {
+                url: format!("{dl_prefix}/{name}"),
+                name,
+                sha256,
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let chosen = select_plugin_candidate(
+            &candidates,
+            spec.asset_hint.as_deref(),
+            expected_plugin_id,
+            &spec.owner,
+            &spec.repo,
+        )?;
+        let inferred_ver = infer_version_from_asset_name(&chosen.name)
+            .map(|(_, v)| v)
+            .or_else(|| {
+                known_tag
+                    .and_then(parse_semver)
+                    .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+            });
+        let release_tag = known_tag
+            .map(str::to_owned)
+            .or_else(|| inferred_ver.as_ref().map(|v| format!("v{v}")));
+        return Ok(Some(ResolvedPluginRelease {
+            owner: spec.owner.clone(),
+            repo: spec.repo.clone(),
+            release_tag,
+            download_url: chosen.url,
+            sha256: chosen.sha256,
+            inferred_version: inferred_ver,
+        }));
+    }
+
+    let manifest_url = format!("{dl_prefix}/latest.json");
+    if let Ok((200, bytes)) = fetch_small_bytes(&manifest_url, false, allow_loopback_http, cancel)
+        && let Ok(doc) = serde_json::from_slice::<LatestPluginManifest>(&bytes)
+    {
+        let mut candidates = Vec::new();
+        for a in doc.assets {
+            if is_safe_irisplugin_filename(&a.name)
+                && let Some(sha) = normalize_sha256(&a.sha256)
+                && parse_trusted_github_url(&a.url, allow_loopback_http).is_ok()
+            {
+                candidates.push(CandidateEntry {
+                    name: a.name,
+                    url: a.url,
+                    sha256: sha,
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            let chosen = select_plugin_candidate(
+                &candidates,
+                spec.asset_hint.as_deref(),
+                expected_plugin_id,
+                &spec.owner,
+                &spec.repo,
+            )?;
+            let inferred_version = parse_semver(&doc.version)
+                .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+                .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
+            let release_tag = (!doc.tag.trim().is_empty())
+                .then(|| doc.tag.trim().to_owned())
+                .or_else(|| known_tag.map(str::to_owned));
+            return Ok(Some(ResolvedPluginRelease {
+                owner: spec.owner.clone(),
+                repo: spec.repo.clone(),
+                release_tag,
+                download_url: chosen.url,
+                sha256: chosen.sha256,
+                inferred_version,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn try_resolve_via_github_api(
+    spec: &GithubPluginSpec,
+    expected_plugin_id: Option<&str>,
+    api_url: &str,
+    reject_prerelease: bool,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+) -> Result<Option<ResolvedPluginRelease>, String> {
+    let (status, bytes) = fetch_small_bytes(api_url, true, allow_loopback_http, cancel)?;
+    if status == 404 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format!("查询 GitHub Releases 接口返回 HTTP {status}"));
+    }
+    let rel: GithubReleaseDoc =
+        serde_json::from_slice(&bytes).map_err(|_| "解析 GitHub Release JSON 失败".to_owned())?;
+    if rel.draft || (reject_prerelease && rel.prerelease) {
+        return Ok(None);
+    }
+
+    let mut fallback_sums = BTreeMap::new();
+    let need_sums = rel.assets.iter().any(|a| {
+        is_safe_irisplugin_filename(&a.name)
+            && a.digest.as_deref().and_then(normalize_sha256).is_none()
+    });
+    if need_sums
+        && let Some(sums_asset) = rel
+            .assets
+            .iter()
+            .find(|a| a.name == "SHA256SUMS" || a.name == "SHA256SUMS.txt")
+        && let Ok((200, sums_bytes)) = fetch_small_bytes(
+            &sums_asset.browser_download_url,
+            false,
+            allow_loopback_http,
+            cancel,
+        )
+        && let Ok(text) = std::str::from_utf8(&sums_bytes)
+    {
+        for (name, sha) in parse_sha256sums_entries(text) {
+            fallback_sums.insert(name, sha);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for asset in &rel.assets {
+        if !is_safe_irisplugin_filename(&asset.name) {
+            continue;
+        }
+        if parse_trusted_github_url(&asset.browser_download_url, allow_loopback_http).is_err() {
+            continue;
+        }
+        let Some(sha256) = asset
+            .digest
+            .as_deref()
+            .and_then(normalize_sha256)
+            .or_else(|| fallback_sums.get(&asset.name).cloned())
+        else {
+            continue;
+        };
+        candidates.push(CandidateEntry {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+            sha256,
+        });
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let chosen = select_plugin_candidate(
+        &candidates,
+        spec.asset_hint.as_deref(),
+        expected_plugin_id,
+        &spec.owner,
+        &spec.repo,
+    )?;
+    let inferred_version = parse_semver(&rel.tag_name)
+        .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+        .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
+
+    Ok(Some(ResolvedPluginRelease {
+        owner: spec.owner.clone(),
+        repo: spec.repo.clone(),
+        release_tag: Some(rel.tag_name),
+        download_url: chosen.url,
+        sha256: chosen.sha256,
+        inferred_version,
+    }))
+}
+
+fn select_plugin_candidate(
+    candidates: &[CandidateEntry],
+    asset_hint: Option<&str>,
+    expected_plugin_id: Option<&str>,
+    owner: &str,
+    repo: &str,
+) -> Result<CandidateEntry, String> {
+    let filtered: Vec<&CandidateEntry> = if let Some(hint) = asset_hint {
+        candidates
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(hint))
+            .collect()
+    } else if let Some(pid) = expected_plugin_id {
+        let exact = format!("{pid}.irisplugin");
+        let versioned_prefix = format!("{pid}-v");
+        let dash_prefix = format!("{pid}-");
+        candidates
+            .iter()
+            .filter(|c| {
+                c.name.eq_ignore_ascii_case(&exact)
+                    || c.name
+                        .to_ascii_lowercase()
+                        .starts_with(&versioned_prefix.to_ascii_lowercase())
+                    || c.name
+                        .to_ascii_lowercase()
+                        .starts_with(&dash_prefix.to_ascii_lowercase())
+            })
+            .collect()
+    } else {
+        candidates.iter().collect()
+    };
+
+    if filtered.is_empty() {
+        return Err(format!(
+            "在 {owner}/{repo} 的 Release 中未找到匹配的 .irisplugin 插件包"
+        ));
+    }
+
+    // Group by SHA-256 so `<id>.irisplugin` and `<id>-v0.0.2.irisplugin` (identical archive)
+    // are recognized as a single plugin rather than a multi-plugin ambiguity.
+    let mut by_sha: BTreeMap<&str, Vec<&CandidateEntry>> = BTreeMap::new();
+    for c in &filtered {
+        by_sha.entry(c.sha256.as_str()).or_default().push(*c);
+    }
+
+    if by_sha.len() > 1 {
+        let names: Vec<&str> = by_sha
+            .values()
+            .filter_map(|group| group.first().map(|c| c.name.as_str()))
+            .collect();
+        return Err(format!(
+            "{owner}/{repo} 的 Release 含有多个不同插件包（{}），请粘贴具体 .irisplugin 资产链接以指定安装项",
+            names.join("、")
+        ));
+    }
+
+    let group = by_sha.into_values().next().unwrap();
+    // Prefer the `-vX.Y.Z.irisplugin` filename when available so version inference works on CDN path.
+    let best = group
+        .iter()
+        .copied()
+        .find(|c| infer_version_from_asset_name(&c.name).is_some())
+        .unwrap_or(group[0]);
+    Ok(best.clone())
+}
+
+pub(crate) fn download_verified_plugin_bytes(
+    raw_url: &str,
+    expected_sha256: &str,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, String> {
+    let expected = normalize_sha256(expected_sha256)
+        .ok_or_else(|| "插件包缺少有效的 SHA-256 摘要".to_owned())?;
+    let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
+    let scope = NetworkScope::new(url.clone());
+    let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+    let mut stream = open_stream(
+        Request {
+            method: "GET",
+            url,
+            headers: &BTreeMap::new(),
+            body: None,
+            range: None,
+        },
+        &scope,
+        cancel,
+        Some(deadline),
+    )
+    .map_err(|e| format!("连接 GitHub 下载插件包失败：{e}"))?;
+
+    if stream.status != 200 {
+        return Err(format!("下载插件包返回 HTTP {}", stream.status));
+    }
+    if let Some(len) = stream
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        && len > PACKAGE_LIMIT
+    {
+        return Err("插件包体积超过 32 MiB 安全上限".into());
+    }
+
+    let mut out = Vec::new();
+    let mut hasher = ShaContext::new(&SHA256);
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err("下载已取消".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("下载插件包超时".into());
+        }
+        let n = stream
+            .body()
+            .read(&mut buf)
+            .map_err(|e| format!("读取插件包数据流失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > PACKAGE_LIMIT {
+            return Err("插件包体积超过 32 MiB 安全上限".into());
+        }
+        hasher.update(&buf[..n]);
+        out.extend_from_slice(&buf[..n]);
+    }
+
+    let actual_hex: String = hasher
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual_hex != expected {
+        return Err(format!(
+            "插件包 SHA-256 校验失败（预期 {}…，实际 {}…）",
+            &expected[..12],
+            &actual_hex[..12]
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_sha256sums_entries(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(raw_hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let clean_name = raw_name.trim_start_matches('*');
+        if let Some(sha) = normalize_sha256(raw_hash) {
+            out.push((clean_name.to_owned(), sha));
+        }
+    }
+    out
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim();
+    let lower = hex.to_ascii_lowercase();
+    valid_sha256_hex(&lower).then_some(lower)
+}
+
+fn fetch_small_bytes(
+    raw_url: &str,
+    github_api: bool,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+) -> Result<(u16, Vec<u8>), String> {
+    let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
+    let scope = NetworkScope::new(url.clone());
+    let mut headers = BTreeMap::new();
+    if github_api {
+        headers.insert(
+            "Accept".to_owned(),
+            "application/vnd.github+json".to_owned(),
+        );
+        headers.insert("X-GitHub-Api-Version".to_owned(), "2022-11-28".to_owned());
+    }
+    let deadline = Instant::now() + META_TIMEOUT;
+    let mut stream = open_stream(
+        Request {
+            method: "GET",
+            url,
+            headers: &headers,
+            body: None,
+            range: None,
+        },
+        &scope,
+        cancel,
+        Some(deadline),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let status = stream.status;
+    if status != 200 {
+        return Ok((status, Vec::new()));
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if cancel.is_cancelled() {
+            return Err("请求已取消".into());
+        }
+        let remain = META_MAX_BYTES.saturating_add(1).saturating_sub(out.len());
+        if remain == 0 {
+            return Err("响应体超出大小上限".into());
+        }
+        let cap = remain.min(buf.len());
+        let n = stream
+            .body()
+            .read(&mut buf[..cap])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    if out.len() > META_MAX_BYTES {
+        return Err("响应体超出大小上限".into());
+    }
+    Ok((200, out))
+}

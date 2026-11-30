@@ -31,6 +31,7 @@ impl PluginController {
         let report = self.window.poll();
         self.bind_current_file(ctx.player);
         let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
+        out.merge(self.drain_github_updater_events_ref(&mut ctx));
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         out.merge(self.run_deferred_commands_ref(&mut ctx, now));
         out
@@ -521,6 +522,7 @@ impl PluginController {
                 out.merge(self.consent.close_origin(id, has_modal, &mut self.modal));
             }
             Notice::Installed(record) => {
+                self.on_plugin_installed_github(&record.plugin_id);
                 let has_modal = self.window.active_modal().is_some();
                 out.merge(
                     self.consent
@@ -528,11 +530,48 @@ impl PluginController {
                 );
             }
             Notice::Uninstalled(plugin_id) => {
+                self.on_plugin_uninstalled_github(&plugin_id);
                 out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None));
                 out.merge(self.reconcile_active_source(ctx.active_source));
                 out.domain.theme_changed = true;
                 out.domain.uninstalled_changed = true;
                 out.push_toast(format!("已删除插件 {plugin_id}"), false);
+            }
+            Notice::GithubUpdated {
+                installed,
+                version,
+                manual,
+            } => {
+                self.on_plugin_installed_github(&installed.plugin_id);
+                out.status_changed = true;
+                out.domain.theme_changed = true;
+                if manual {
+                    out.push_toast(
+                        format!("已将 {} 更新至 v{version}", installed.plugin_id),
+                        false,
+                    );
+                }
+            }
+            Notice::GithubEscalated {
+                plugin_id,
+                version,
+                new_permissions,
+                network_changed,
+            } => {
+                self.record_github_escalated(
+                    plugin_id.clone(),
+                    version.clone(),
+                    new_permissions,
+                    network_changed,
+                );
+                out.status_changed = true;
+                out.push_toast(
+                    format!("插件 {plugin_id} 发现新版本 v{version}，需确认新增权限后升级"),
+                    false,
+                );
+            }
+            Notice::GithubPolicyUpdated(_) => {
+                out.status_changed = true;
             }
             Notice::Commands(_) => {}
         }

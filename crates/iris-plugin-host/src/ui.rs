@@ -94,6 +94,11 @@ impl WindowSession {
         self.client.window_id() != Id(0)
     }
 
+    /// Returns a wakeup callback firing whenever the window's plugin inbox is notified.
+    pub fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.client.waker()
+    }
+
     pub fn is_ready(&self, plugin: &str) -> bool {
         self.client.is_ready(plugin)
     }
@@ -217,6 +222,36 @@ impl WindowSession {
 
     pub fn review_package(&self, path: PathBuf) -> Result<Id, ErrorCode> {
         self.client.review(path)
+    }
+
+    pub fn review_github_package(
+        &self,
+        bytes: Vec<u8>,
+        github: super::github::GithubSourceRecord,
+    ) -> Result<Id, ErrorCode> {
+        self.client.review_github(bytes, github)
+    }
+
+    pub fn apply_github_update(
+        &self,
+        bytes: Vec<u8>,
+        github: super::github::GithubSourceRecord,
+        manual: bool,
+    ) -> Result<(), ErrorCode> {
+        self.client.apply_github_update(bytes, github, manual)
+    }
+
+    pub fn open_github_review(&self, plugin: &str) -> Result<(), ErrorCode> {
+        self.client.open_github_review(plugin)
+    }
+
+    pub fn set_github_policy(
+        &self,
+        plugin: &str,
+        auto_update: bool,
+        unpin: bool,
+    ) -> Result<(), ErrorCode> {
+        self.client.set_github_policy(plugin, auto_update, unpin)
     }
 
     pub fn approve_review(

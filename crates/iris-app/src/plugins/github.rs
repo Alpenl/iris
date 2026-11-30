@@ -1,0 +1,379 @@
+//! Headless orchestration for npm-style GitHub plugin installation, periodic
+//! update checks, playback-idle deferred hot-reloads, and capability escalation reviews.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use iris_api::v2::Capability;
+use iris_core::media_uri::MediaUri;
+use iris_plugin_host::{
+    GithubCheckTarget, GithubSourceRecord, PluginUpdaterConfig, PluginUpdaterEvent,
+    PluginUpdaterHandle, parse_github_plugin_spec,
+};
+
+use super::PluginController;
+use super::ports::{PluginBatchOutcome, PluginContext, PluginPlayer, error_code_label};
+
+pub const PLUGIN_AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Per-plugin GitHub update badge/action state exposed to Settings -> Plugins UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginGithubCardState {
+    /// Verified update downloaded; waiting for current playback of this plugin to end.
+    PendingPlaybackIdle { version: String },
+    /// Update requests new capabilities or changed network rules; awaits user approval.
+    PendingPermissionReview {
+        version: String,
+        new_permissions: Vec<Capability>,
+        network_changed: bool,
+    },
+}
+
+struct StagedIdleUpdate {
+    version: String,
+    bytes: Vec<u8>,
+    source: GithubSourceRecord,
+}
+
+pub(super) struct GithubPluginOrchestrator {
+    pub handle: PluginUpdaterHandle,
+    pub installing_spec: Option<String>,
+    pub checking_updates: bool,
+    pub last_auto_check: Option<Instant>,
+    deferred_idle: BTreeMap<String, StagedIdleUpdate>,
+    escalated: BTreeMap<String, PluginGithubCardState>,
+}
+
+impl Default for GithubPluginOrchestrator {
+    fn default() -> Self {
+        Self {
+            handle: PluginUpdaterHandle::disabled(),
+            installing_spec: None,
+            checking_updates: false,
+            last_auto_check: None,
+            deferred_idle: BTreeMap::new(),
+            escalated: BTreeMap::new(),
+        }
+    }
+}
+
+impl PluginController {
+    /// Activates the live GitHub plugin installer & auto-updater bound to this window's waker.
+    pub fn enable_github_updater(&mut self) {
+        self.enable_github_updater_with_config(PluginUpdaterConfig::default());
+    }
+
+    /// Activates the GitHub plugin installer & auto-updater with custom endpoints (for loopback E2E tests).
+    pub fn enable_github_updater_with_config(&mut self, config: PluginUpdaterConfig) {
+        self.github.handle.shutdown();
+        self.github.handle = PluginUpdaterHandle::new(config, self.window.waker());
+    }
+
+    pub fn is_github_installing(&self) -> Option<&str> {
+        self.github.installing_spec.as_deref()
+    }
+
+    pub fn is_checking_github_updates(&self) -> bool {
+        self.github.checking_updates
+    }
+
+    pub fn github_card_state(&self, plugin_id: &str) -> Option<PluginGithubCardState> {
+        if let Some(esc) = self.github.escalated.get(plugin_id) {
+            return Some(esc.clone());
+        }
+        self.github.deferred_idle.get(plugin_id).map(|st| {
+            PluginGithubCardState::PendingPlaybackIdle {
+                version: st.version.clone(),
+            }
+        })
+    }
+
+    /// Validates an npm-style GitHub specifier synchronously, then starts an asynchronous
+    /// download + SHA-256 verification job that opens the Host Permission Review modal on completion.
+    pub fn install_plugin_from_github(
+        &mut self,
+        raw_spec: &str,
+    ) -> Result<PluginBatchOutcome, String> {
+        let spec = parse_github_plugin_spec(raw_spec)?;
+        let label = spec.display_spec();
+        self.github.handle.start_install(spec)?;
+        self.github.installing_spec = Some(label.clone());
+        let mut out = PluginBatchOutcome {
+            status_changed: true,
+            ..Default::default()
+        };
+        out.push_toast(format!("正在从 {label} 拉取并校验插件包…"), false);
+        Ok(out)
+    }
+
+    /// Triggers an asynchronous GitHub Release update check for installed GitHub plugins.
+    /// Returns `(started, eligible_count)`.
+    pub fn check_github_updates(
+        &mut self,
+        manual: bool,
+        only_plugin: Option<&str>,
+        now: Instant,
+    ) -> (bool, usize) {
+        if !self.github.handle.is_enabled() {
+            return (false, 0);
+        }
+        if !manual
+            && let Some(prev) = self.github.last_auto_check
+            && now.saturating_duration_since(prev) < PLUGIN_AUTO_CHECK_INTERVAL
+        {
+            return (false, 0);
+        }
+
+        let mut targets = Vec::new();
+        for info in self.window.list() {
+            if let Some(filter_id) = only_plugin
+                && info.id != filter_id
+            {
+                continue;
+            }
+            let Some(installed) = &info.installed else {
+                continue;
+            };
+            let Some(gh) = installed.github.as_deref() else {
+                continue;
+            };
+            if gh.is_pinned() {
+                continue;
+            }
+            if only_plugin.is_none() && !gh.auto_update {
+                continue;
+            }
+            let Some(manifest) = info
+                .manifest
+                .as_deref()
+                .or_else(|| info.binding.as_ref().map(|b| b.manifest.as_ref()))
+            else {
+                continue;
+            };
+            targets.push(GithubCheckTarget {
+                plugin_id: info.id.clone(),
+                plugin_name: manifest.name.clone(),
+                current_version: manifest.version.clone(),
+                source: gh.clone(),
+            });
+        }
+
+        let count = targets.len();
+        if count == 0 {
+            if !manual {
+                self.github.last_auto_check = Some(now);
+            }
+            return (false, 0);
+        }
+
+        let started = self.github.handle.start_update_check(manual, targets);
+        if started {
+            self.github.checking_updates = true;
+            if !manual {
+                self.github.last_auto_check = Some(now);
+            }
+        }
+        (started, count)
+    }
+
+    pub fn set_plugin_github_policy(
+        &mut self,
+        plugin_id: &str,
+        auto_update: bool,
+        unpin: bool,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        if let Err(err) = self.window.set_github_policy(plugin_id, auto_update, unpin) {
+            out.push_toast(
+                format!("更新插件策略失败 · {}", error_code_label(err)),
+                true,
+            );
+        }
+        out
+    }
+
+    pub fn open_plugin_github_review(&mut self, plugin_id: &str) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        match self.window.open_github_review(plugin_id) {
+            Ok(()) => {
+                self.github.escalated.remove(plugin_id);
+                out.status_changed = true;
+            }
+            Err(err) => {
+                out.push_toast(
+                    format!("无法打开插件升级权限审核 · {}", error_code_label(err)),
+                    true,
+                );
+            }
+        }
+        out
+    }
+
+    pub(super) fn on_plugin_installed_github(&mut self, plugin_id: &str) {
+        self.github.deferred_idle.remove(plugin_id);
+        self.github.escalated.remove(plugin_id);
+    }
+
+    pub(super) fn on_plugin_uninstalled_github(&mut self, plugin_id: &str) {
+        self.github.deferred_idle.remove(plugin_id);
+        self.github.escalated.remove(plugin_id);
+    }
+
+    pub(super) fn record_github_escalated(
+        &mut self,
+        plugin_id: String,
+        version: String,
+        new_permissions: Vec<Capability>,
+        network_changed: bool,
+    ) {
+        self.github.deferred_idle.remove(&plugin_id);
+        self.github.escalated.insert(
+            plugin_id,
+            PluginGithubCardState::PendingPermissionReview {
+                version,
+                new_permissions,
+                network_changed,
+            },
+        );
+    }
+
+    pub(super) fn is_plugin_actively_playing<P: PluginPlayer>(
+        &self,
+        player: &P,
+        plugin_id: &str,
+    ) -> bool {
+        let st = player.state();
+        if !st.loaded || st.ended {
+            return false;
+        }
+        let owns_uri = matches!(
+            player.current_media_uri(),
+            Some(MediaUri::Plugin { plugin_id: ref p, .. }) if p == plugin_id
+        );
+        let owns_stream = !self.stream.scoped_released
+            && (self.stream.stream_plugin.as_deref() == Some(plugin_id)
+                || self.window.has_active_stream_for(Some(plugin_id)));
+        owns_uri || owns_stream
+    }
+
+    pub(super) fn flush_idle_github_updates_ref<P: PluginPlayer>(
+        &mut self,
+        player: &P,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        if self.github.deferred_idle.is_empty() {
+            return out;
+        }
+        let ready_ids: Vec<String> = self
+            .github
+            .deferred_idle
+            .keys()
+            .filter(|pid| !self.is_plugin_actively_playing(player, pid))
+            .cloned()
+            .collect();
+        for pid in ready_ids {
+            if let Some(staged) = self.github.deferred_idle.remove(&pid) {
+                let _ = self
+                    .window
+                    .apply_github_update(staged.bytes, staged.source, false);
+                out.status_changed = true;
+            }
+        }
+        out
+    }
+
+    pub(super) fn drain_github_updater_events_ref<P: PluginPlayer>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        let events = self.github.handle.drain_events(32);
+        if events.is_empty() {
+            return out;
+        }
+        for ev in events {
+            match ev {
+                PluginUpdaterEvent::InstallStarted { spec_label } => {
+                    self.github.installing_spec = Some(spec_label);
+                    out.status_changed = true;
+                }
+                PluginUpdaterEvent::InstallFetched { spec_label, result } => {
+                    if self.github.installing_spec.as_deref() == Some(spec_label.as_str()) {
+                        self.github.installing_spec = None;
+                    }
+                    out.status_changed = true;
+                    match result {
+                        Ok((bytes, record)) => {
+                            if let Err(err) = self.window.review_github_package(bytes, record) {
+                                out.push_toast(
+                                    format!("提交 GitHub 插件审核失败 · {}", error_code_label(err)),
+                                    true,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            out.push_toast(format!("GitHub 插件获取失败 · {err}"), true);
+                        }
+                    }
+                }
+                PluginUpdaterEvent::CheckBatchStarted { .. } => {
+                    self.github.checking_updates = true;
+                    out.status_changed = true;
+                }
+                PluginUpdaterEvent::PluginUpdateFetched {
+                    plugin_id,
+                    plugin_name,
+                    new_version,
+                    bytes,
+                    source,
+                    manual,
+                } => {
+                    if !manual && self.is_plugin_actively_playing(ctx.player, &plugin_id) {
+                        self.github.deferred_idle.insert(
+                            plugin_id,
+                            StagedIdleUpdate {
+                                version: new_version.clone(),
+                                bytes,
+                                source,
+                            },
+                        );
+                        out.status_changed = true;
+                        log::info!(
+                            "github plugin {plugin_name} v{new_version} staged until active playback ends"
+                        );
+                    } else if let Err(err) = self.window.apply_github_update(bytes, source, manual)
+                        && manual
+                    {
+                        out.push_toast(
+                            format!("应用 {plugin_name} 更新失败 · {}", error_code_label(err)),
+                            true,
+                        );
+                    }
+                }
+                PluginUpdaterEvent::PluginCheckFailed {
+                    plugin_name,
+                    error,
+                    manual,
+                    ..
+                } => {
+                    if manual {
+                        out.push_toast(format!("检查 {plugin_name} 更新失败 · {error}"), true);
+                    }
+                }
+                PluginUpdaterEvent::CheckBatchFinished {
+                    manual,
+                    checked,
+                    updates_found,
+                    errors,
+                } => {
+                    self.github.checking_updates = false;
+                    out.status_changed = true;
+                    if manual && checked > 0 && updates_found == 0 && errors == 0 {
+                        out.push_toast("所有 GitHub 插件均已是最新版本", false);
+                    }
+                }
+            }
+        }
+        out
+    }
+}

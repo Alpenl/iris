@@ -38,10 +38,11 @@ pub(crate) enum SettingsTab {
     Shortcuts,
 }
 
-/// Host built-in lightweight modals (`OpenUrl`, `SavePreset`, `ConfirmUninstallPlugin`).
+/// Host built-in lightweight modals (`OpenUrl`, `InstallGithubPlugin`, `SavePreset`, `ConfirmUninstallPlugin`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
     OpenUrl,
+    InstallGithubPlugin,
     SavePreset {
         scope: PresetCaptureScope,
     },

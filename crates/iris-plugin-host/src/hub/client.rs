@@ -622,6 +622,68 @@ impl Client {
         Ok(id)
     }
 
+    pub(crate) fn review_github(
+        &self,
+        bytes: Vec<u8>,
+        github: crate::github::GithubSourceRecord,
+    ) -> Result<Id, ErrorCode> {
+        let (_, inbox) = self.live()?;
+        if bytes.len() > crate::package::PACKAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let id = Id(super::super::instance::next_id()?);
+        self.queue(Command::ReviewGithub {
+            window: inbox.id,
+            id,
+            bytes,
+            github,
+        })?;
+        Ok(id)
+    }
+
+    pub(crate) fn apply_github_update(
+        &self,
+        bytes: Vec<u8>,
+        github: crate::github::GithubSourceRecord,
+        manual: bool,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        if bytes.len() > crate::package::PACKAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        self.queue(Command::ApplyGithubUpdate {
+            window: inbox.id,
+            bytes,
+            github,
+            manual,
+        })
+    }
+
+    pub(crate) fn open_github_review(&self, plugin: &str) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        super::super::validation::identifier(plugin)?;
+        self.queue(Command::OpenGithubReview {
+            window: inbox.id,
+            plugin: plugin.into(),
+        })
+    }
+
+    pub(crate) fn set_github_policy(
+        &self,
+        plugin: &str,
+        auto_update: bool,
+        unpin: bool,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        super::super::validation::identifier(plugin)?;
+        self.queue(Command::SetGithubPolicy {
+            window: inbox.id,
+            plugin: plugin.into(),
+            auto_update,
+            unpin,
+        })
+    }
+
     pub(crate) fn approve(
         &self,
         id: Id,

@@ -54,7 +54,8 @@ def build_latest_manifest(
         file_path = assets_dir / filename
         if not file_path.is_file():
             raise FileNotFoundError(f"Listed release binary missing on disk: {file_path}")
-        actual = hashlib.file_digest(file_path.open("rb"), "sha256").hexdigest()
+        with file_path.open("rb") as fh:
+            actual = hashlib.file_digest(fh, "sha256").hexdigest()
         if actual != digest:
             raise ValueError(f"SHA-256 mismatch for {filename}: expected {digest}, got {actual}")
         seen.add(filename)

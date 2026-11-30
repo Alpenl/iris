@@ -1,6 +1,7 @@
 use super::{Approval, ArchivedIdentity, Installed, Installer};
 use crate::{
     engine::CompiledModule,
+    github::GithubSourceRecord,
     instance::next_id,
     ledger::{Reservation, Resource},
     package::{Package, Provenance},
@@ -17,6 +18,7 @@ pub(crate) struct Review {
     digest: [u8; 32],
     previous: Option<Installed>,
     archived: Option<ArchivedIdentity>,
+    github: Option<GithubSourceRecord>,
     bytes: Vec<u8>,
     bundled: bool,
     _module: Option<Arc<CompiledModule>>,
@@ -35,7 +37,7 @@ impl Review {
             return Err(ErrorCode::Cancelled);
         }
         let bytes = Installer::read_candidate(path)?;
-        Self::from_bytes(bytes, installer, resources, cancel, false)
+        Self::from_bytes(bytes, None, installer, resources, cancel, false)
     }
     pub(crate) fn from_bundled(
         bytes: Vec<u8>,
@@ -43,10 +45,23 @@ impl Review {
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
-        Self::from_bytes(bytes, installer, resources, cancel, true)
+        Self::from_bytes(bytes, None, installer, resources, cancel, true)
+    }
+    pub(crate) fn from_github(
+        bytes: Vec<u8>,
+        github: GithubSourceRecord,
+        installer: &Installer,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<Self, ErrorCode> {
+        if !github.validate() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        Self::from_bytes(bytes, Some(github), installer, resources, cancel, false)
     }
     fn from_bytes(
         bytes: Vec<u8>,
+        github: Option<GithubSourceRecord>,
         installer: &Installer,
         resources: &Resources,
         cancel: &CancelToken,
@@ -83,6 +98,7 @@ impl Review {
             digest,
             previous,
             archived,
+            github,
             bytes,
             bundled,
             _module: module,
@@ -101,6 +117,9 @@ impl Review {
     }
     pub(crate) fn archived(&self) -> Option<&ArchivedIdentity> {
         self.archived.as_ref()
+    }
+    pub(crate) fn github(&self) -> Option<&GithubSourceRecord> {
+        self.github.as_ref()
     }
     pub(crate) fn is_bundled(&self) -> bool {
         self.bundled
@@ -131,7 +150,7 @@ impl Review {
         } else {
             None
         };
-        installer.install_reviewed(
+        installer.install_reviewed_with_github(
             &self.bytes,
             Approval {
                 digest: self.digest,
@@ -140,6 +159,7 @@ impl Review {
                 previous,
             },
             self.bundled,
+            self.github,
             Some(&self.previous),
             Some(&self.archived),
         )

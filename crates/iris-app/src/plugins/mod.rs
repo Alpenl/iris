@@ -6,6 +6,7 @@ mod commands;
 mod consent;
 mod dispatch;
 mod enhance;
+mod github;
 mod lifecycle;
 mod modal;
 mod ports;
@@ -32,6 +33,7 @@ use iris_plugin_host::{
 
 pub use consent::REVIEW_EXPIRY;
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
+pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
 pub use ports::{
     DEFAULT_PLUGIN_MEDIA_TITLE, OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext,
@@ -49,6 +51,7 @@ pub use thumbnails::{
 
 use consent::HostConsentState;
 use enhance::{AnnotationJobState, step_overlay_frame_inner, timeline_ranges_view};
+use github::GithubPluginOrchestrator;
 use modal::{resolve_modal_timer, resolve_sidebar_timers};
 use sources::{BrowseState, StreamPlaybackState};
 
@@ -66,6 +69,7 @@ pub struct PluginController {
     modal: PluginModalState,
     overlay_frame: Option<Arc<OverlayFrame>>,
     annotations: AnnotationJobState,
+    github: GithubPluginOrchestrator,
 }
 
 impl PluginController {
@@ -94,6 +98,7 @@ impl PluginController {
                 modal,
                 overlay_frame: None,
                 annotations: AnnotationJobState::default(),
+                github: GithubPluginOrchestrator::default(),
             },
             wake_rx,
         )
@@ -101,6 +106,7 @@ impl PluginController {
 
     /// Shuts down the active window session before tearing down the underlying `PluginHost`.
     pub fn shutdown(&self) {
+        self.github.handle.shutdown();
         self.window.shutdown();
         self.host.shutdown();
     }
@@ -636,6 +642,7 @@ impl PluginController {
             &mut self.modal,
             now,
         ));
+        out.merge(self.flush_idle_github_updates_ref(ctx.player));
         out
     }
 }

@@ -223,6 +223,36 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         self.plugins.review_package_path(path)
     }
 
+    pub fn install_plugin_from_github(
+        &mut self,
+        raw_spec: &str,
+    ) -> Result<PluginBatchOutcome, String> {
+        self.plugins.install_plugin_from_github(raw_spec)
+    }
+
+    pub fn check_github_plugin_updates(
+        &mut self,
+        manual: bool,
+        only_plugin: Option<&str>,
+        now: Instant,
+    ) -> (bool, usize) {
+        self.plugins.check_github_updates(manual, only_plugin, now)
+    }
+
+    pub fn set_plugin_github_policy(
+        &mut self,
+        plugin_id: &str,
+        auto_update: bool,
+        unpin: bool,
+    ) -> PluginBatchOutcome {
+        self.plugins
+            .set_plugin_github_policy(plugin_id, auto_update, unpin)
+    }
+
+    pub fn open_plugin_github_review(&mut self, plugin_id: &str) -> PluginBatchOutcome {
+        self.plugins.open_plugin_github_review(plugin_id)
+    }
+
     pub fn approve_host_consent(&mut self) -> PluginBatchOutcome {
         self.plugins.approve_host_consent()
     }

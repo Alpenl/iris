@@ -3,11 +3,11 @@ use super::{
     worker::{PendingReview, Plugin, Worker},
 };
 use crate::{
-    installation::{Installed, Review},
+    installation::{GithubUpgradeDecision, Installed, Review},
     ledger::{Reservation, Resource},
     runtime::{Control, PreparedWindow, Setup},
 };
-use iris_api::v2::{ErrorCode, Generation, Id};
+use iris_api::v2::{ErrorCode, Generation, Id, Manifest};
 use iris_base::rt::{CancelToken, Deadline};
 use std::{
     collections::BTreeSet,
@@ -48,12 +48,22 @@ pub(super) enum Work {
     Installed {
         window: Id,
         id: Id,
-        result: Result<Installed, ErrorCode>,
+        result: Result<(Installed, Option<Arc<Manifest>>), ErrorCode>,
     },
     Uninstalled {
         window: Id,
         plugin: String,
         result: Result<(), ErrorCode>,
+    },
+    GithubUpgraded {
+        window: Id,
+        manual: bool,
+        result: Result<(GithubUpgradeDecision, Option<Arc<Manifest>>), ErrorCode>,
+    },
+    GithubPolicyUpdated {
+        window: Id,
+        plugin: String,
+        result: Result<Installed, ErrorCode>,
     },
 }
 impl Worker {
@@ -266,6 +276,7 @@ impl Worker {
                                     digest: review.digest(),
                                     previous: review.previous().cloned(),
                                     archived: review.archived().cloned(),
+                                    github: review.github().cloned(),
                                     _lease: lease,
                                 })
                             });
@@ -293,10 +304,17 @@ impl Worker {
             Work::Installed { window, id, result } => {
                 self.review_slots.remove(&id);
                 match result {
-                    Ok(record) => {
+                    Ok((record, manifest)) => {
+                        self.github_reviews.remove(&record.plugin_id);
                         if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
                             state.stop();
+                            if let Some(control) = state.control.take()
+                                && !control.is_quiescent()
+                            {
+                                self.retiring.push(control);
+                            }
                             state.record = Ok(record.clone());
+                            state.manifest = manifest;
                             state.enabled = true;
                             state.failure = None;
                             state.restart = true;
@@ -305,6 +323,7 @@ impl Worker {
                                 record.plugin_id.clone(),
                                 Plugin {
                                     record: Ok(record.clone()),
+                                    manifest,
                                     enabled: true,
                                     status: PluginStatus::Dormant,
                                     failure: None,
@@ -333,6 +352,7 @@ impl Worker {
                 result,
             } => {
                 self.uninstalling.remove(&plugin);
+                self.github_reviews.remove(&plugin);
                 match result {
                     Ok(()) => {
                         if let Some(mut state) = self.plugins.remove(&plugin) {
@@ -355,6 +375,16 @@ impl Worker {
                     }
                 }
             }
+            Work::GithubUpgraded {
+                window,
+                manual,
+                result,
+            } => self.on_github_upgraded(window, manual, result),
+            Work::GithubPolicyUpdated {
+                window,
+                plugin,
+                result,
+            } => self.on_github_policy_updated(window, &plugin, result),
         }
     }
     fn scanned(&mut self, result: Result<super::super::official::BootstrapScan, ErrorCode>) {
@@ -397,6 +427,7 @@ impl Worker {
                     plugin.stop();
                     plugin.record = entry.record;
                 }
+                plugin.manifest = entry.manifest;
                 // Explicit reload is allowed to restart a failed module.
                 plugin.restart = enabled;
                 plugin.failure = plugin.record.as_ref().err().copied();
@@ -410,6 +441,7 @@ impl Worker {
                     Plugin {
                         failure: entry.record.as_ref().err().copied(),
                         record: entry.record,
+                        manifest: entry.manifest,
                         enabled,
                         status,
                         binding: None,
@@ -466,6 +498,7 @@ impl Worker {
                         digest: review.digest(),
                         previous: review.previous().cloned(),
                         archived: review.archived().cloned(),
+                        github: review.github().cloned(),
                         _lease: lease,
                     })
                 });
