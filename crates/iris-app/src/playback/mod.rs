@@ -10,6 +10,7 @@ mod events;
 mod ports;
 mod shutdown;
 mod state;
+mod view;
 
 pub use ports::{
     EofOutcome, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PlaybackActionOutcome,
@@ -22,6 +23,7 @@ pub use state::{
     STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
 };
+pub use view::PlaybackView;
 
 #[cfg(test)]
 mod tests;

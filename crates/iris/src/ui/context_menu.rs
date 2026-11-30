@@ -155,7 +155,7 @@ fn viewport_context_items(
     m: &WindowShell,
     t: ThemeTokens,
 ) -> Vec<AnyElement> {
-    let session = m.session();
+    let session = m.playback_view();
     let kind = session.kind();
     let st = session.state();
     let cur_uri = session.current_media_uri();

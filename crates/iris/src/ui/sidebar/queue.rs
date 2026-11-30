@@ -39,8 +39,8 @@ impl WindowShell {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                let idle =
-                    this.session().current_media_uri().is_none() && !this.media_load_pending();
+                let idle = this.playback_view().current_media_uri().is_none()
+                    && !this.media_load_pending();
                 let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
                 if let Some(q) = auto_open {
                     this.open_media_uri(&q.uri, Some(q.title), cx);
@@ -122,7 +122,7 @@ impl Sidebar {
                     cx.processor(|sidebar, range: Range<usize>, _, cx| {
                         let model = sidebar.model.clone();
                         let m = model.read(cx);
-                        let cur_uri = m.session().current_media_uri();
+                        let cur_uri = m.playback_view().current_media_uri();
                         let t = ThemeTokens::of(cx);
                         range
                             .filter_map(|ix| {

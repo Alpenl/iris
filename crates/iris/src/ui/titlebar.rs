@@ -24,7 +24,7 @@ pub(super) fn render_titlebar(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let session = m.session();
+    let session = m.playback_view();
     let file = session
         .current()
         .and_then(|p| p.file_name())

@@ -396,7 +396,7 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
     assert_eq!(app.settings().active_preset, "default");
     assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
     assert_eq!(
-        app.session().state.speed,
+        app.playback.session().state.speed,
         1.0,
         "deleting active custom preset rolls speed back to personal baseline"
     );
@@ -468,7 +468,7 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
             .is_err(),
         "WindowSession and PluginHost reject new requests after Phase-1 shutdown"
     );
-    assert_eq!(app.session().shutdown_count.get(), 1);
+    assert_eq!(app.playback.session().shutdown_count.get(), 1);
     assert_eq!(
         *trace.borrow(),
         vec![

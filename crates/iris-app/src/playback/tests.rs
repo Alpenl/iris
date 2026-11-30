@@ -706,6 +706,30 @@ fn audio_device_list_is_cached_from_session_events() {
 }
 
 #[test]
+fn playback_view_reads_cached_state_and_finds_chapters() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    assert!(ctrl.view().chapter_index_at(10.0).is_none());
+
+    for (time, title) in [(0.0, "Intro"), (30.0, "Middle"), (60.0, "End")] {
+        ctrl.session_mut().state.chapters.push(Chapter {
+            time,
+            title: title.into(),
+        });
+    }
+    ctrl.session_mut().state.speed = 1.5;
+
+    let view = ctrl.view();
+    assert_eq!(view.state().speed, 1.5);
+    assert_eq!(view.chapter_index_at(10.0).map(|(ix, _)| ix), Some(0));
+    // Within the 50 ms tolerance the next chapter already counts as current.
+    assert_eq!(view.chapter_index_at(29.96).map(|(ix, _)| ix), Some(1));
+    assert_eq!(
+        view.chapter_index_at(90.0).map(|(_, c)| c.title.as_str()),
+        Some("End")
+    );
+}
+
+#[test]
 fn window_shutdown_coordinator_enforces_video_surface_before_session_across_close_quit_and_drop() {
     let expected = vec![
         "1:sleep_preventer_off",

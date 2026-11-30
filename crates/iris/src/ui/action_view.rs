@@ -55,10 +55,10 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session().current_media_uri().is_none() {
+        if self.playback_view().current_media_uri().is_none() {
             return;
         }
-        if !self.session().may_share_current_identity() {
+        if !self.playback_view().may_share_current_identity() {
             self.show_toast("此链接仅用于本次播放，无法收藏", cx);
             return;
         }
@@ -171,7 +171,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let session = self.session();
+        let session = self.playback_view();
         if session.kind() == Some(Kind::Audio) {
             self.show_toast("当前为音频文件，无法截图", cx);
             return;

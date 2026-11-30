@@ -184,7 +184,7 @@ pub(super) fn render_top_pill(
         (msg, true, m.chrome.toast_is_error)
     } else if let Some(msg) = m.chrome.osd.clone() {
         (msg, false, false)
-    } else if m.session().state().buffering {
+    } else if m.playback_view().state().buffering {
         (SharedString::from("缓冲中…"), false, false)
     } else if m.playback().loading_visible() {
         (SharedString::from("加载中…"), false, false)
@@ -462,7 +462,7 @@ impl WindowShell {
         let Some(b) = self.chrome.probes.progress_bounds.get() else {
             return;
         };
-        if self.session().state().duration <= 0. || b.size.width <= px(0.) {
+        if self.playback_view().state().duration <= 0. || b.size.width <= px(0.) {
             return;
         }
         let pct = (((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.;

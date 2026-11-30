@@ -86,7 +86,7 @@ impl Viewport {
 impl WindowShell {
     pub(super) fn image_geometry(&self) -> ([f64; 2], [f64; 2]) {
         let rect = self.active().rect.get().map(|r| r.0).unwrap_or([0.; 4]);
-        let (w, h) = self.session().display_size();
+        let (w, h) = self.playback_view().display_size();
         ([rect[2], rect[3]], [w as f64, h as f64])
     }
 
@@ -138,7 +138,7 @@ impl WindowShell {
 
     pub(super) fn input_context(&self) -> InputContext {
         InputContext {
-            media: self.session().kind(),
+            media: self.playback_view().kind(),
             zoomed: self.image_can_pan(),
             overlay: self.has_blocking_overlay() || self.overlays.dir_popup.is_open(),
             video_wheel_volume: self.settings().video_wheel == VideoWheel::Volume,
@@ -209,7 +209,7 @@ impl ViewportView {
         .absolute()
         .size_full();
 
-        let session = m.session();
+        let session = m.playback_view();
         let kind = session.kind();
         let fullscreen = m.chrome.fullscreen;
         let chrome_visible = m.chrome.chrome_visible;

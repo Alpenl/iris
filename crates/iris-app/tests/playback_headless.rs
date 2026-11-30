@@ -37,14 +37,13 @@ fn headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract() {
     let delay_out = ctrl.adjust_sub_delay(0.2);
     assert!(delay_out.error.is_none());
     assert_eq!(delay_out.osd.as_deref(), Some("字幕偏移 · +0.2s"));
-    ctrl.session_mut()
-        .execute(Command::SetVolume(55.0))
-        .unwrap();
+    let volume_out = ctrl.execute_command(Command::SetVolume(55.0));
+    assert!(volume_out.error.is_none());
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_speed = false;
     while Instant::now() < deadline
-        && !(saw_speed && (ctrl.session().state().speed - 1.25).abs() < 1e-6)
+        && !(saw_speed && (ctrl.view().state().speed - 1.25).abs() < 1e-6)
     {
         let mut batch: Vec<SessionUpdate> = Vec::new();
         while let Ok(ev) = events_rx.try_recv() {
@@ -60,9 +59,9 @@ fn headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract() {
     }
     assert!(saw_speed, "headless mpv session must emit Speed update");
     assert!(
-        (ctrl.session().state().speed - 1.25).abs() < 1e-6,
+        (ctrl.view().state().speed - 1.25).abs() < 1e-6,
         "headless mpv session must settle at speed 1.25, got {}",
-        ctrl.session().state().speed
+        ctrl.view().state().speed
     );
 
     // 3. Two-phase shutdown coordinator drops simulated `VideoSurface` strictly before `Session::shutdown()`.

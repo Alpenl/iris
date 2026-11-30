@@ -104,7 +104,7 @@ fn render_variant_selector(
         .plugin_id
         .as_deref()
         .is_some_and(|pid| !m.plugins().is_ready(pid))
-        || m.session().current_media_uri().is_none()
+        || m.playback_view().current_media_uri().is_none()
     {
         return None;
     }
@@ -236,7 +236,7 @@ pub(super) fn video_transport(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
-    let state = m.session().state();
+    let state = m.playback_view().state();
     let (paused, rem) = (state.paused, m.chrome.show_remaining);
     let scrub = &m.chrome.scrub;
     let shown_pos = scrub
@@ -333,7 +333,7 @@ pub(super) fn video_fields(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
-    let session = m.session();
+    let session = m.playback_view();
     let state = session.state();
     let subs = state.subs_visible;
     let aspect_on = state.aspect != AspectMode::Original;
@@ -436,7 +436,7 @@ pub(super) fn audio_fields(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
-    let state = m.session().state();
+    let state = m.playback_view().state();
     let loop_file = state.loop_file;
     let speed = state.speed;
     let audio_pop = m.overlays.popover == Some(PopoverKind::Audio);
@@ -469,7 +469,7 @@ pub(super) fn photo_transport(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
-    let session = m.session();
+    let session = m.playback_view();
     let cur_uri = session.current_media_uri();
     let (pos_str, total_str) = m.catalog().photo_counter_strings(
         cur_uri.as_ref(),
@@ -499,7 +499,7 @@ pub(super) fn photo_fields(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let view = &m.active().image;
-    let state = m.session().state();
+    let state = m.playback_view().state();
     let strip_on = m.settings().photo_filmstrip;
     let more_pop = m.overlays.popover == Some(PopoverKind::More);
     let (viewport, media) = m.image_geometry();
@@ -522,7 +522,7 @@ pub(super) fn photo_fields(
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
         }));
-    let (hflip, _) = m.session().display_flips();
+    let (hflip, _) = m.playback_view().display_flips();
     let flip_btn = icon_button(("hflip", usize::from(hflip)), Icon::FlipH, hflip, t)
         .tooltip(m.act_tip("水平镜像翻转", "toggle_hflip"))
         .on_click(model_listener(model, |this, _, w, cx| {
