@@ -6,6 +6,7 @@ mod playback_and_view;
 mod plugin_github;
 mod presets_and_plugins;
 mod shortcuts;
+mod updates;
 
 use std::rc::Rc;
 
