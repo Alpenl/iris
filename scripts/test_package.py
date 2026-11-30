@@ -1322,7 +1322,7 @@ class CheckProjectHelperTests(unittest.TestCase):
                 "#![allow(clippy::disallowed_types)]\n",
             ),
             (
-                Path("crates/iris-app/tests/player_scoped_plugin.rs"),
+                Path("crates/iris-app/tests/player_scoped_plugin/main.rs"),
                 "#![allow(clippy::disallowed_types)]\n",
             ),
             (
@@ -1425,7 +1425,7 @@ class CheckProjectHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "forbidden plugin-host internal|HostCommand"):
                 check_project.check_iris_plugin_host_facade_imports(iris_ui_rel, bad_import)
 
-        app_test_rel = Path("crates/iris-app/tests/player_scoped_plugin.rs")
+        app_test_rel = Path("crates/iris-app/tests/player_scoped_plugin/main.rs")
         check_project.check_app_plugin_host_facade_only(
             app_test_rel,
             "use iris_plugin_host::{Notice, PluginHost, WindowSession};\n",
