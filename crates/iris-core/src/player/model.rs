@@ -230,7 +230,10 @@ pub struct BackendDiagnostics {
 #[derive(Debug)]
 pub enum SessionEvent {
     Seek,
-    CommandReply { id: u64, error: i32 },
+    CommandReply {
+        id: u64,
+        error: i32,
+    },
     Position(f64),
     Duration(f64),
     Paused(bool),
@@ -255,6 +258,8 @@ pub enum SessionEvent {
     TracksChanged,
     Buffering(bool),
     CacheDuration(f64),
+    /// The output device list changed (hotplug), or its initial value on startup.
+    AudioDevices(Vec<AudioDevice>),
     Loaded,
     Reconfigured,
     QueueOverflow,

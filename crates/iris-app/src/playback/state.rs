@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
-use iris_core::player::{MediaStats, PlaybackState, Session, SessionUpdate};
+use iris_core::player::{AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate};
 
 use super::ports::{NowPlayingSnapshot, PlaybackSessionPort};
 use super::shutdown::VideoAttachSlot;
@@ -113,8 +113,8 @@ pub fn compute_now_playing<S: PlaybackSessionPort>(session: &S) -> Option<NowPla
 }
 
 /// Single authoritative owner of playback session state, `load_generation` fencing,
-/// deferred external subtitles, stats cache, track/volume OSD announcement flags,
-/// and Now Playing throttle state.
+/// deferred external subtitles, stats and audio-device caches, track/volume OSD
+/// announcement flags, and Now Playing throttle state.
 pub struct PlaybackOrchestrator<S = Session> {
     pub(super) session: S,
     pub(super) surface_attached: bool,
@@ -125,6 +125,9 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) pending_photo_actual: bool,
     pub(super) cached_stats: Option<MediaStats>,
     pub(super) last_stats_refresh: Instant,
+    /// Last list from [`SessionEvent::AudioDevices`](iris_core::player::SessionEvent), so
+    /// rendering never blocks on the mpv core.
+    pub(super) audio_devices: Vec<AudioDevice>,
     pub(super) announce_audio: bool,
     pub(super) announce_volume: Option<Instant>,
     pub(super) announce_sub: bool,
@@ -166,6 +169,10 @@ impl<S> PlaybackOrchestrator<S> {
             pending_photo_actual: false,
             cached_stats: None,
             last_stats_refresh: now,
+            audio_devices: vec![AudioDevice {
+                name: "auto".into(),
+                description: String::new(),
+            }],
             announce_audio: false,
             announce_volume: None,
             announce_sub: false,
@@ -195,6 +202,11 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub fn take_pending_photo_actual(&mut self) -> bool {
         std::mem::replace(&mut self.pending_photo_actual, false)
+    }
+
+    /// Output devices as last reported by mpv; `auto` until the first report arrives.
+    pub fn audio_devices(&self) -> &[AudioDevice] {
+        &self.audio_devices
     }
 
     pub fn cached_stats(&self) -> Option<&MediaStats> {

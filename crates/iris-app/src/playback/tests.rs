@@ -11,8 +11,8 @@ use anyhow::Result;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    AspectMode, Chapter, Command, MediaStats, PlaybackState, PlayerActionError, SessionEvent,
-    Track, TrackKind,
+    AspectMode, AudioDevice, Chapter, Command, MediaStats, PlaybackState, PlayerActionError,
+    SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
@@ -679,6 +679,30 @@ fn media_keys_sleep_preventer_and_media_info_badges_follow_session_state() {
     ctrl.session_mut().kind = Some(Kind::Audio);
     assert!(!ctrl.should_prevent_sleep());
     assert_eq!(ctrl.media_info().as_deref(), Some("音频"));
+}
+
+#[test]
+fn audio_device_list_is_cached_from_session_events() {
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    assert_eq!(ctrl.audio_devices().len(), 1);
+    assert_eq!(ctrl.audio_devices()[0].name, "auto");
+
+    let usb = AudioDevice {
+        name: "coreaudio/usb".into(),
+        description: "USB DAC".into(),
+    };
+    let report = ctrl.process_session_updates(
+        vec![SessionEvent::AudioDevices(vec![usb.clone()])],
+        false,
+        false,
+        OnEof::Pause,
+        t0,
+    );
+    assert!(report.changes.audio_devices_changed);
+    assert!(report.changes.affects_transport_popover());
+    assert!(!report.changes.other_session_changed);
+    assert_eq!(ctrl.audio_devices(), [usb]);
 }
 
 #[test]

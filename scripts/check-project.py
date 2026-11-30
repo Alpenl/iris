@@ -784,6 +784,28 @@ def check_clippy_disallowed_configs(root: Path):
         for required_method in required_mpv_methods:
             _require(required_method in methods, f"{rel_toml} must disallow method `{required_method}`")
 
+    # The UI reads caches kept by iris-app instead of querying mpv, and never drives the
+    # playback lifecycle itself.
+    ui_methods = configured_section_paths("crates/iris/clippy.toml", "disallowed-methods")
+    for name in (
+        "audio_devices",
+        "media_stats",
+        "refresh_dynamic_stats",
+        "backend_diagnostics",
+        "debug_property",
+        "debug_command",
+        "events",
+        "apply_update",
+        "flush_deferred",
+        "stop",
+        "open",
+        "open_prepared_queue",
+        "open_remote",
+        "shutdown",
+    ):
+        method = f"iris_core::player::Session::{name}"
+        _require(method in ui_methods, f"crates/iris/clippy.toml must disallow method `{method}`")
+
     core_paths = configured_paths("crates/iris-core/clippy.toml")
     _require(
         "iris_mpv::RenderHandle::new" in core_paths,

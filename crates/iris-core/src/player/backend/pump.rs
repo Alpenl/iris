@@ -11,6 +11,7 @@ use iris_mpv::{Event, Mpv, Value};
 use serde_json::json;
 
 use crate::logging::{self, EventLevel};
+use crate::player::inspect::{audio_devices_or_auto, parse_audio_device_list_json};
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
 use super::super::ScopedStream;
@@ -48,6 +49,7 @@ pub(super) mod prop {
     pub const SOURCE_ROTATION: u64 = 22;
     pub const AB_START: u64 = 23;
     pub const AB_END: u64 = 24;
+    pub const AUDIO_DEVICES: u64 = 25;
 }
 
 pub(in crate::player) struct EventPump {
@@ -263,7 +265,12 @@ pub(in crate::player) fn spawn_event_pump(
                 Event::PropertyChange { id, .. }
                     if matches!(
                         *id,
-                        prop::PAUSE | prop::VOLUME | prop::MUTE | prop::SPEED | prop::SUB_VISIBLE
+                        prop::PAUSE
+                            | prop::VOLUME
+                            | prop::MUTE
+                            | prop::SPEED
+                            | prop::SUB_VISIBLE
+                            | prop::AUDIO_DEVICES
                     ) =>
                 {
                     None
@@ -334,6 +341,12 @@ impl SessionEvent {
                 (prop::PAUSED_FOR_CACHE, Value::None) => Self::Buffering(false),
                 (prop::CACHE_DURATION, Value::Double(v)) => Self::CacheDuration(v),
                 (prop::CACHE_DURATION, Value::None) => Self::CacheDuration(0.),
+                (prop::AUDIO_DEVICES, Value::Str(v)) => {
+                    Self::AudioDevices(audio_devices_or_auto(parse_audio_device_list_json(&v)))
+                }
+                (prop::AUDIO_DEVICES, Value::None) => {
+                    Self::AudioDevices(audio_devices_or_auto(Vec::new()))
+                }
                 _ => return None,
             },
             Event::FileLoaded => Self::Loaded,

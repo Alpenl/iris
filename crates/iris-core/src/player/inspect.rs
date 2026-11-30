@@ -108,22 +108,16 @@ impl Session {
         }
     }
 
-    /// Queries available audio output devices reported by libmpv.
+    /// Queries available audio output devices reported by libmpv. This blocks on the
+    /// mpv core; the UI reads the list carried by [`SessionEvent::AudioDevices`] instead.
     pub fn audio_devices(&self) -> Vec<AudioDevice> {
-        let parsed = self
-            .mpv
-            .get_property_string("audio-device-list")
-            .ok()
-            .map(|raw| parse_audio_device_list_json(&raw))
-            .unwrap_or_default();
-        if parsed.is_empty() {
-            vec![AudioDevice {
-                name: "auto".into(),
-                description: String::new(),
-            }]
-        } else {
-            parsed
-        }
+        audio_devices_or_auto(
+            self.mpv
+                .get_property_string("audio-device-list")
+                .ok()
+                .map(|raw| parse_audio_device_list_json(&raw))
+                .unwrap_or_default(),
+        )
     }
 
     /// Queries detailed media / decoder stats on demand (only when Info panel is open).
@@ -305,6 +299,18 @@ pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
     chapters
 }
 
+/// mpv always offers `auto`; an empty or unreadable list falls back to it alone.
+pub(super) fn audio_devices_or_auto(parsed: Vec<AudioDevice>) -> Vec<AudioDevice> {
+    if parsed.is_empty() {
+        vec![AudioDevice {
+            name: "auto".into(),
+            description: String::new(),
+        }]
+    } else {
+        parsed
+    }
+}
+
 pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
@@ -340,8 +346,8 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     use super::{
-        Session, TrackKind, parse_audio_device_list_json, parse_chapter_list_json,
-        parse_track_list_json,
+        Session, TrackKind, audio_devices_or_auto, parse_audio_device_list_json,
+        parse_chapter_list_json, parse_track_list_json,
     };
 
     #[test]
@@ -405,6 +411,10 @@ mod tests {
         );
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[1].description, "USB DAC");
+        assert_eq!(audio_devices_or_auto(devs.clone()), devs);
+        let fallback = audio_devices_or_auto(parse_audio_device_list_json("not json"));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].name, "auto");
     }
 
     #[test]

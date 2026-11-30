@@ -10,8 +10,8 @@ use anyhow::Result;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    AspectMode, AudioDevice, Command, MediaStats, PlaybackState, Session, SessionEvent,
-    SessionUpdate, Track, TrackKind, coalesce_updates,
+    AspectMode, Command, MediaStats, PlaybackState, Session, SessionEvent, SessionUpdate, Track,
+    TrackKind, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -33,12 +33,6 @@ pub trait PlaybackSessionPort {
     fn display_flips(&self) -> (bool, bool);
     fn tracks_of(&self, kind: TrackKind) -> Vec<&Track>;
     fn selected_track(&self, kind: TrackKind) -> Option<&Track>;
-    fn audio_devices(&self) -> Vec<AudioDevice> {
-        vec![AudioDevice {
-            name: "auto".into(),
-            description: String::new(),
-        }]
-    }
     fn media_stats(&self) -> MediaStats;
     fn refresh_dynamic_stats(&self, stats: &mut MediaStats);
     fn apply_update<'a>(&mut self, update: &'a Self::Update) -> Option<&'a SessionEvent>;
@@ -112,10 +106,6 @@ impl PlaybackSessionPort for Session {
         Session::selected_track(self, kind)
     }
 
-    fn audio_devices(&self) -> Vec<AudioDevice> {
-        Session::audio_devices(self)
-    }
-
     fn media_stats(&self) -> MediaStats {
         Session::media_stats(self)
     }
@@ -187,6 +177,7 @@ pub struct PlaybackDomainChanges {
     pub subtitle_track_changed: bool,
     pub volume_changed: bool,
     pub error_surfaced: bool,
+    pub audio_devices_changed: bool,
     pub other_session_changed: bool,
 }
 
@@ -194,6 +185,7 @@ impl PlaybackDomainChanges {
     /// Returns true when track/speed/duration/load state changed in a way that affects an open transport popover.
     pub const fn affects_transport_popover(&self) -> bool {
         self.audio_track_changed
+            || self.audio_devices_changed
             || self.subtitle_track_changed
             || self.pause_or_speed_changed
             || self.duration_changed

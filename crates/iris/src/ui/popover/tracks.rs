@@ -181,9 +181,11 @@ pub(super) fn render_audio_popover(
     } else {
         m.settings().audio_device.trim()
     };
-    let device_rows = session
+    let device_rows = m
+        .playback()
         .audio_devices()
-        .into_iter()
+        .iter()
+        .cloned()
         .enumerate()
         .map(|(i, dev)| {
             let active = dev.name == cur_dev;

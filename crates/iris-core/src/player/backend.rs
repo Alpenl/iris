@@ -113,6 +113,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
             "video-dec-params/rotate",
             Format::Int,
         ),
+        (prop::AUDIO_DEVICES, "audio-device-list", Format::Str),
     ] {
         mpv.observe_property(id, name, format)?;
     }

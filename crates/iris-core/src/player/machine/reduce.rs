@@ -213,6 +213,7 @@ impl PlayerMachine {
                 ops.extend(loaded_ops);
                 reattach = tracks;
             }
+            SessionEvent::AudioDevices(_) => {}
             SessionEvent::Reconfigured => ops.push(MpvOp::SyncVideoParams),
             SessionEvent::Error(code) => ops.push(MpvOp::LogError(*code)),
         }
@@ -523,6 +524,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::CacheDuration(_) => Some(17),
         SessionEvent::TracksChanged => Some(18),
         SessionEvent::ChaptersChanged => Some(19),
+        SessionEvent::AudioDevices(_) => Some(20),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.
