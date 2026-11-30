@@ -22,7 +22,8 @@ use iris_plugin_host::PluginHost;
 
 use crate::catalog::CatalogController;
 use crate::playback::{
-    PlaybackOrchestrator, PlaybackSessionPort, VideoAttachSlot, WindowShutdownCoordinator,
+    PlaybackOrchestrator, PlaybackSessionPort, PlaybackView, VideoAttachSlot,
+    WindowShutdownCoordinator,
 };
 use crate::plugins::{PluginContext, PluginController, PluginPlayer};
 use crate::updater::{UpdateApplyAction, UpdaterController, UpdaterTransition};
@@ -150,8 +151,12 @@ impl<S> AppModel<S> {
         &self.playback
     }
 
-    pub fn session(&self) -> &S {
-        self.playback.session()
+    /// Read-only, non-blocking view of the playback session for renderers.
+    pub fn playback_view(&self) -> PlaybackView<'_, S>
+    where
+        S: PlaybackSessionPort,
+    {
+        self.playback.view()
     }
 
     pub fn catalog(&self) -> &CatalogController {

@@ -59,7 +59,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::{
-    AppModel, CatalogController, MediaKeyInput, MediaKeyOutcome, PlaybackController,
+    AppModel, CatalogController, MediaKeyInput, MediaKeyOutcome, PlaybackController, PlaybackView,
     PluginController, StartupWorkbench, WindowShutdownCoordinator,
 };
 use iris_core::input::{self, PointerCommand, PointerInput};
@@ -138,7 +138,7 @@ impl WindowShell {
                 while let Some(reset) = reset_rx.next().await {
                     let Ok((is_photo, load_gen)) = this.update(cx, |this, _| {
                         (
-                            this.session().kind() == Some(Kind::Photo),
+                            this.playback_view().kind() == Some(Kind::Photo),
                             this.playback().load_generation(),
                         )
                     }) else {
@@ -385,8 +385,8 @@ impl WindowShell {
     }
 
     #[inline]
-    pub(in crate::ui) fn session(&self) -> &Session {
-        self.app.session()
+    pub(in crate::ui) fn playback_view(&self) -> PlaybackView<'_> {
+        self.app.playback_view()
     }
 
     #[inline]
@@ -498,7 +498,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_viewport_effects(&mut self, cx: &mut Context<Self>) {
-        if self.session().kind() == Some(Kind::Photo)
+        if self.playback_view().kind() == Some(Kind::Photo)
             && self.image_geometry_ready()
             && self.app.take_pending_photo_actual()
         {

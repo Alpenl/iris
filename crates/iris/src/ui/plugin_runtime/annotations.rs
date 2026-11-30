@@ -12,9 +12,9 @@ use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, ColorLabel, TimeMa
 
 impl WindowShell {
     pub(super) fn annotation_uri(&self) -> Option<MediaUri> {
-        self.session()
+        self.playback_view()
             .may_share_current_identity()
-            .then(|| self.session().current_media_uri())
+            .then(|| self.playback_view().current_media_uri())
             .flatten()
     }
 
@@ -159,7 +159,8 @@ pub(in crate::ui) fn render_personal_annotations(
                 chip_button("add-time-marker", "标记当前时间", false, t).on_click(model_listener(
                     model,
                     |this, _, _, cx| {
-                        let position = (this.session().state().time_pos.max(0.) * 1000.) as u64;
+                        let position =
+                            (this.playback_view().state().time_pos.max(0.) * 1000.) as u64;
                         this.native_annotation(
                             Some(StoreAnnotationEdit::UpsertMarker {
                                 marker: TimeMarker {

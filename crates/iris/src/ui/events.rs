@@ -433,7 +433,7 @@ impl WindowShell {
         let Some(bridge) = &mut self.media_keys else {
             return;
         };
-        let state = self.app.session().state();
+        let state = self.app.playback_view().state();
         let media = snapshot.as_ref().map(|info| platform::NowPlaying {
             title: Cow::Borrowed(info.title.as_str()),
             is_video: info.is_video,

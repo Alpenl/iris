@@ -25,7 +25,7 @@ pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
 pub use playback::{
     EofOutcome, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
     PlaybackActionOutcome, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
-    PlaybackOrchestrator, PlaybackSessionPort, SubtitleFlushOutcome, VideoAttachSlot,
+    PlaybackOrchestrator, PlaybackSessionPort, PlaybackView, SubtitleFlushOutcome, VideoAttachSlot,
     WindowShutdownCoordinator, aspect_label, compute_now_playing, should_prevent_display_sleep,
     should_recover_after_gpu_reset, split_open_paths, track_label,
 };

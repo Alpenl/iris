@@ -11,6 +11,7 @@ use iris_core::player::{AudioDevice, MediaStats, PlaybackState, Session, Session
 
 use super::ports::{NowPlayingSnapshot, PlaybackSessionPort};
 use super::shutdown::VideoAttachSlot;
+use super::view::PlaybackView;
 
 pub const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 pub const NOW_PLAYING_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -180,11 +181,12 @@ impl<S> PlaybackOrchestrator<S> {
         }
     }
 
-    pub fn session(&self) -> &S {
+    /// Full session access stays inside iris-app; renderers use [`Self::view`].
+    pub(crate) fn session(&self) -> &S {
         &self.session
     }
 
-    pub fn session_mut(&mut self) -> &mut S {
+    pub(crate) fn session_mut(&mut self) -> &mut S {
         &mut self.session
     }
 
@@ -215,6 +217,11 @@ impl<S> PlaybackOrchestrator<S> {
 }
 
 impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
+    /// Read-only, non-blocking view of the session for renderers.
+    pub fn view(&self) -> PlaybackView<'_, S> {
+        PlaybackView::new(&self.session)
+    }
+
     /// Target state for the platform display sleep preventer.
     pub fn should_prevent_sleep(&self) -> bool {
         should_prevent_display_sleep(self.session.kind(), self.session.state())

@@ -27,7 +27,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn scroll_directory_to_current(&self) {
-        let cur = self.session().current_media_uri();
+        let cur = self.playback_view().current_media_uri();
         if let Some(ix) = self.catalog().current_row_index(cur.as_ref()) {
             self.catalog_ui
                 .dir_scroll
