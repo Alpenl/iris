@@ -8,7 +8,7 @@ use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::{Command, SPEED_STEPS};
+use iris_core::player::SPEED_STEPS;
 
 use super::WindowShell;
 use super::kit::list_row::select_row;
@@ -225,10 +225,10 @@ impl WindowShell {
                 match kind {
                     PopoverKind::Speed => {
                         if let Some(&speed) = SPEED_STEPS.get(idx) {
-                            self.command(Command::SetSpeed(speed), cx);
+                            let out = self.app.set_speed(speed);
                             self.overlays.popover = None;
                             self.overlays.popover_index = None;
-                            self.show_osd(format!("倍速 · {speed:.2}×"), cx);
+                            self.apply_playback_action(out, cx);
                             self.notify_dock(cx);
                         }
                     }
@@ -272,10 +272,10 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            this.command(Command::SetSpeed(speed), cx);
+            let out = this.app.set_speed(speed);
             this.overlays.popover = None;
             this.overlays.popover_index = None;
-            this.show_osd(format!("倍速 · {speed:.2}×"), cx);
+            this.apply_playback_action(out, cx);
             this.notify_dock(cx);
         }))
     });

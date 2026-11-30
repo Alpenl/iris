@@ -5,7 +5,7 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::{AspectMode, Command, TrackKind, format_time};
+use iris_core::player::{AspectMode, TrackKind, format_time};
 
 use super::super::WindowShell;
 use super::super::actions::{
@@ -199,8 +199,8 @@ fn speed_button(
                 MouseButton::Right,
                 model_listener(model, |this, _, _, cx| {
                     this.overlays.popover = None;
-                    this.command(Command::SetSpeed(1.), cx);
-                    this.show_osd("倍速 · 1.00×", cx);
+                    let out = this.app.reset_speed();
+                    this.apply_playback_action(out, cx);
                     this.notify_regions(
                         DirtyRegions {
                             root: true,
