@@ -14,7 +14,7 @@ use super::ports::{
 use super::state::PlaybackOrchestrator;
 
 impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
-    pub fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
+    pub(crate) fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
         self.execute_with_osd(command, None)
     }
 
@@ -254,7 +254,7 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
 
     pub fn step_video_eq(&mut self, channel: EqChannel, delta: i64) -> PlaybackActionOutcome {
         let current = channel.value(self.session.state());
-        self.set_video_eq(channel, current + delta)
+        self.set_video_eq(channel, current.saturating_add(delta))
     }
 
     pub fn reset_video_eq(&mut self) -> PlaybackActionOutcome {

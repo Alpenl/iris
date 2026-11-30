@@ -548,6 +548,31 @@ fn video_eq_aspect_chapter_and_absolute_seek_commands_live_in_the_app_layer() {
 }
 
 #[test]
+fn video_eq_extreme_steps_clamp_and_preserve_other_channels() {
+    for current in [-25, 25] {
+        for (delta, expected) in [(i64::MAX, 100), (i64::MIN, -100)] {
+            for channel in EqChannel::ALL {
+                let mut session = FakeSession::default();
+                session.state.eq_brightness = current;
+                session.state.eq_contrast = current;
+                session.state.eq_saturation = current;
+                session.state.eq_gamma = current;
+                let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+
+                let outcome = ctrl.step_video_eq(channel, delta);
+                assert!(outcome.error.is_none());
+                for other in EqChannel::ALL {
+                    assert_eq!(
+                        other.value(ctrl.session().state()),
+                        if other == channel { expected } else { current }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_targets() {
     let t0 = Instant::now();
     let mut session = FakeSession::default();

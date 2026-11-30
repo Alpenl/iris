@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iris_app::{PlaybackController, WindowShutdownCoordinator};
-use iris_core::player::{Command, Session, SessionUpdate};
+use iris_core::player::{Session, SessionUpdate};
 use iris_core::settings::OnEof;
 
 #[test]
@@ -37,7 +37,7 @@ fn headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract() {
     let delay_out = ctrl.adjust_sub_delay(0.2);
     assert!(delay_out.error.is_none());
     assert_eq!(delay_out.osd.as_deref(), Some("字幕偏移 · +0.2s"));
-    let volume_out = ctrl.execute_command(Command::SetVolume(55.0));
+    let volume_out = ctrl.set_volume(55.0, now);
     assert!(volume_out.error.is_none());
 
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -1444,6 +1444,29 @@ class CheckProjectHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "player `Command`"):
                 check_project.check_iris_ui_no_player_command(iris_ui_rel, bad_ui)
 
+        for separator in (" :: ", "\t::\t", "\n::\n"):
+            for ok_ui in (
+                "fn f() { let _ = PointerCommand::None; let _ = HostCommand::None; }",
+                "fn f() { let _ = TriggerPluginCommand::new(); }",
+                "/* player::Command */\nfn f() { let _ = \"Command::Screenshot\"; }",
+                "fn f(c: player::CommandExtra) {}",
+            ):
+                check_project.check_iris_ui_no_player_command(
+                    iris_ui_rel, ok_ui.replace("::", separator)
+                )
+            for bad_ui in (
+                "use iris_core::player::Command;",
+                "use iris_core::player::{AspectMode, Command as Cmd};",
+                "use iris_core::{library::Kind, player::{Command, TrackKind}};",
+                "fn f() { let _ = Command::SetSpeed(1.0); }",
+                "fn f() { let _ = iris_core::player::Command::ResetVideoEq; }",
+                "fn f(c: player::Command) {}",
+            ):
+                with self.assertRaisesRegex(AssertionError, "player `Command`"):
+                    check_project.check_iris_ui_no_player_command(
+                        iris_ui_rel, bad_ui.replace("::", separator)
+                    )
+
         app_test_rel = Path("crates/iris-app/tests/player_scoped_plugin/main.rs")
         check_project.check_app_plugin_host_facade_only(
             app_test_rel,

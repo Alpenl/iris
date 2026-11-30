@@ -96,7 +96,7 @@ IRIS_FORBIDDEN_HOST_INTERNAL_RE = re.compile(
 )
 IRIS_FORBIDDEN_HOST_COMMAND_RE = re.compile(r"\bHostCommand\b")
 # `\b` keeps `PointerCommand::` / `HostCommand::` / `TriggerPluginCommand` out of the match.
-IRIS_UI_PLAYER_COMMAND_RE = re.compile(r"\bCommand::|\bplayer::Command\b")
+IRIS_UI_PLAYER_COMMAND_RE = re.compile(r"\bCommand\s*::|\bplayer\s*::\s*Command\b")
 HOST_REQUIRED_DENY_LINTS = (
     "unreachable_pub",
     "unnameable_types",
