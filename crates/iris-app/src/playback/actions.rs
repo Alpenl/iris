@@ -24,8 +24,10 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
                 osd,
                 ..Default::default()
             },
+            // A failed command never carries its OSD, so a caller that reads
+            // `osd` without checking `error` cannot announce a change that
+            // did not happen.
             Err(error) => PlaybackActionOutcome {
-                osd,
                 error: Some(error),
                 ..Default::default()
             },
