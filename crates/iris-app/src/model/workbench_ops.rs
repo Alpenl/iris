@@ -345,7 +345,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     /// Switches to `id` (`"default"` or any built-in/custom preset), coordinating `PresetRuntime`,
-    /// DoH sync, exit/entry plugin hooks, plugin enable/disable deltas, sidebar mode & sort sync,
+    /// exit/entry plugin hooks, plugin enable/disable deltas, sidebar mode & sort sync,
     /// and playback session settings.
     pub fn activate_preset(
         &mut self,

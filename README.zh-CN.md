@@ -102,7 +102,7 @@ crates/
 ├── iris-core/             无头内核（不依赖 GPUI）：播放器状态机、目录与播放队列、工作区预设、键位、
 │                          照片解析与色彩匹配、凭据库、日志
 ├── iris-base/             并发与网络底座（rt / net）：受管线程与取消原语、HTTP(S) 客户端、
-│                          DNS/DoH、本地回环 HTTP 服务、WebSocket/TCP 双工帧
+│                          系统 DNS、本地回环 HTTP 服务、WebSocket/TCP 双工帧
 ├── iris-mpv/              手写 libmpv FFI（client API、mpv_node、RenderHandle）
 ├── iris-api/              无头插件协议（protocol: 2 / ABI: 2，仅依赖 serde）
 ├── iris-plugin-sdk/       Wasm 插件（Guest 侧）开发 SDK
