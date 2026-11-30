@@ -2,9 +2,15 @@
 
 当前源码使用 Wasm 插件协议 2。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已于 `0.0.2` 精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，实际测试和未验证范围见 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
-## 1. 安装与官方插件
+## 1. 安装、GitHub 分发与自动更新
 
-在「设置 → 插件 → 安装插件包」选择 `.irisplugin`，审核宿主显示的身份、摘要、能力和网络范围后安装。宿主先校验不可变包快照和 Wasm，不在批准前执行模块。更新增加能力需重新授权；失败保留已安装版本。禁用/卸载撤销该安装的窗口、流、网络和 UI 贡献，后台资源结束后释放配额。
+在「设置 → 插件」支持两种安装方式：
+- **从 GitHub 安装（npm 风格）**：点击「+ GitHub 安装…」或通过命令面板输入 `owner/repo`、`github:owner/repo`、`owner/repo#v0.0.2`（或 `@v0.0.2` 锁定版本）及完整 GitHub 仓库/Release 链接。宿主优先读取 GitHub Releases 的 `SHA256SUMS` / `latest.json`（回退 `api.github.com` 资产 `digest`），流式校验 `.irisplugin` 的 `SHA-256` 摘要与 Wasm 模块后打开宿主权限审核弹窗，不在批准前执行模块。
+- **从本地安装**：点击「本地文件…」选择 `.irisplugin` 包，经同样的快照校验与权限审核后安装。
+
+从 GitHub 安装且未锁定 `#tag` 的插件默认开启后台自动更新（启动延迟与 12h 周期检查，也可在设置页全局或单插件点击「检查更新」、切换「自动更新：开/关」或「解除版本锁定」）：同源（同一 `owner/repo` + 同一 `plugin.id`）新版本通过 `SHA-256` 与 Wasm 编译校验且权限/静态网络声明未扩张时，自动保留原 `installation_id`（登录态 Cookie、系统凭据与插件配置完整继承）热重载生效；若插件当前正在播放媒体，自动暂存至播完或切集后无感切换；若新版本请求新增权限或变更网络范围，则挂起显示「审核新权限」，批准后再生效。更新失败保留已安装版本。禁用/卸载撤销该安装的窗口、流、网络和 UI 贡献，后台资源结束后释放配额。
+
+社区插件仓库只需在 GitHub Releases 上传 `<id>-v<version>.irisplugin`（可选同时附 `<id>.irisplugin`）及标准 `SHA256SUMS` 校验文件，即可获得零 API 配额消耗的安装与自动更新支持。
 
 | 包/功能 | 实现 |
 |---|---|

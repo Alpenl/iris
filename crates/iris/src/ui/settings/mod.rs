@@ -3,6 +3,7 @@
 
 mod appearance;
 mod playback_and_view;
+mod plugin_github;
 mod presets_and_plugins;
 mod shortcuts;
 

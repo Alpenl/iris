@@ -217,6 +217,45 @@ impl Worker {
                     self.error(window, None, Some(id), error, None);
                 }
             }
+            Command::ReviewGithub {
+                window,
+                id,
+                bytes,
+                github,
+            } => {
+                if let Err(error) = self.review_github(window, id, bytes, github) {
+                    self.error(window, None, Some(id), error, None);
+                }
+            }
+            Command::ApplyGithubUpdate {
+                window,
+                bytes,
+                github,
+                manual,
+            } => {
+                if let Err(error) = self.submit_github_upgrade(window, bytes, github, manual)
+                    && manual
+                {
+                    self.error(window, None, None, error, None);
+                }
+            }
+            Command::OpenGithubReview { window, plugin } => {
+                if let Err(error) = self.open_github_review(window, &plugin) {
+                    self.error(window, Some(plugin), None, error, None);
+                }
+            }
+            Command::SetGithubPolicy {
+                window,
+                plugin,
+                auto_update,
+                unpin,
+            } => {
+                if let Err(error) =
+                    self.submit_github_policy(window, plugin.clone(), auto_update, unpin)
+                {
+                    self.error(window, Some(plugin), None, error, None);
+                }
+            }
             Command::Approve {
                 window,
                 id,
@@ -328,7 +367,8 @@ impl Worker {
                 if is_bundled && let Some(bootstrap) = bootstrap {
                     bootstrap.migrate_installed(&installed, &setup)?;
                 }
-                Ok(installed)
+                let manifest = installer.read_prior_manifest(&installed).map(Arc::new);
+                Ok((installed, manifest))
             }),
         });
         if result.is_err() {

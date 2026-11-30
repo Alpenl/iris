@@ -1,4 +1,5 @@
 mod concurrency;
+mod github;
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};

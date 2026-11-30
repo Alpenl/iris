@@ -7,8 +7,26 @@ impl Installer {
         bytes: &[u8],
         approval: Approval,
     ) -> Result<Installed, ErrorCode> {
-        self.install_from(bytes, approval, Provenance::User, None, None)
+        self.install_from(bytes, approval, Provenance::User, None, None, None)
             .map(|(installed, _)| installed)
+    }
+
+    pub(crate) fn install_reviewed(
+        &self,
+        bytes: &[u8],
+        approval: Approval,
+        bundled: bool,
+        expected: Option<&Option<Installed>>,
+        expected_archived: Option<&Option<ArchivedIdentity>>,
+    ) -> Result<(Installed, Vec<String>), ErrorCode> {
+        self.install_reviewed_with_github(
+            bytes,
+            approval,
+            bundled,
+            None,
+            expected,
+            expected_archived,
+        )
     }
 }
 

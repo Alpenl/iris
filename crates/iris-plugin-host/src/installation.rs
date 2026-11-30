@@ -1,12 +1,15 @@
 //! Content-addressed packages plus a single atomic installation record. Grant
 //! confirmation is supplied by trusted host interaction, never by a guest form.
+mod github;
 mod review;
 pub(crate) use super::crypto::{random_identity, valid_identity};
 use super::{
+    github::GithubSourceRecord,
     json_error,
     ledger::{Ledger, Resource},
     package::{PACKAGE_LIMIT, Package, Provenance},
 };
+pub(crate) use github::GithubUpgradeDecision;
 use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration};
 use iris_core::bounded_json::decode;
 pub(crate) use review::Review;
@@ -16,7 +19,10 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +33,19 @@ pub struct Installed {
     pub(crate) object: String,
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<Box<GithubSourceRecord>>,
+}
+
+impl Installed {
+    pub(crate) fn same_security_binding(&self, other: &Self) -> bool {
+        self.plugin_id == other.plugin_id
+            && self.installation_id == other.installation_id
+            && self.digest == other.digest
+            && self.object == other.object
+            && self.grants == other.grants
+            && self.network == other.network
+    }
 }
 
 /// Optional identity preserved when a user uninstalls a plugin with credential/state
@@ -57,6 +76,7 @@ pub(crate) struct Installer {
 pub(crate) struct InstallationEntry {
     pub plugin_id: String,
     pub record: Result<Installed, ErrorCode>,
+    pub manifest: Option<std::sync::Arc<Manifest>>,
 }
 impl Installer {
     pub(crate) fn new(root: PathBuf, ledger: Ledger) -> Self {
@@ -91,6 +111,7 @@ impl Installer {
             Provenance::Bundled(&self.bundled),
             None,
             None,
+            None,
         )
         .map(|(installed, _)| installed)
     }
@@ -99,11 +120,12 @@ impl Installer {
         &self.bundled
     }
 
-    pub(crate) fn install_reviewed(
+    pub(crate) fn install_reviewed_with_github(
         &self,
         bytes: &[u8],
         approval: Approval,
         bundled: bool,
+        github: Option<GithubSourceRecord>,
         expected: Option<&Option<Installed>>,
         expected_archived: Option<&Option<ArchivedIdentity>>,
     ) -> Result<(Installed, Vec<String>), ErrorCode> {
@@ -112,7 +134,14 @@ impl Installer {
         } else {
             Provenance::User
         };
-        self.install_from(bytes, approval, provenance, expected, expected_archived)
+        self.install_from(
+            bytes,
+            approval,
+            provenance,
+            github,
+            expected,
+            expected_archived,
+        )
     }
 
     pub(crate) fn is_bundled(&self, id: &str) -> bool {
@@ -158,7 +187,7 @@ impl Installer {
         }
         let _lock = iris_core::fs_util::lock_file_with_timeout(
             &self.root.join("install.lock"),
-            std::time::Duration::from_millis(250),
+            INSTALL_LOCK_TIMEOUT,
         )
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -201,20 +230,27 @@ impl Installer {
         bytes: &[u8],
         approval: Approval,
         provenance: Provenance<'_>,
+        github: Option<GithubSourceRecord>,
         expected: Option<&Option<Installed>>,
         expected_archived: Option<&Option<ArchivedIdentity>>,
     ) -> Result<(Installed, Vec<String>), ErrorCode> {
+        if github.as_ref().is_some_and(|gh| !gh.validate()) {
+            return Err(ErrorCode::InvalidArgument);
+        }
         let _memory = self
             .ledger
             .reserve("package-installer", &[(Resource::HostBytes, 128 << 20)])?;
         let package = Package::from_zip(bytes, provenance)?;
+        if github.is_some() && self.is_bundled(&package.manifest.id) {
+            return Err(ErrorCode::Denied);
+        }
         validate_approval(&package.manifest, &approval)?;
         if package.digest != approval.digest {
             return Err(ErrorCode::Denied);
         }
         let _lock = iris_core::fs_util::lock_file_with_timeout(
             &self.root.join("install.lock"),
-            std::time::Duration::from_millis(250),
+            INSTALL_LOCK_TIMEOUT,
         )
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -301,6 +337,7 @@ impl Installer {
             object,
             grants: approval.grants,
             network: approval.network,
+            github: github.map(Box::new),
         };
         let json = serde_json::to_vec(&record).map_err(|_| ErrorCode::Internal)?;
         if json.len() > MESSAGE_LIMIT {
@@ -349,6 +386,10 @@ impl Installer {
                     record.installation_id,
                     hex(&record.digest)
                 )
+            || record
+                .github
+                .as_ref()
+                .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
         {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -359,7 +400,7 @@ impl Installer {
         let current = self
             .record(&record.plugin_id)?
             .ok_or(ErrorCode::StaleHandle)?;
-        if current != *record {
+        if !current.same_security_binding(record) {
             return Err(ErrorCode::StaleHandle);
         }
         let _memory = self.ledger.reserve(
@@ -421,15 +462,21 @@ impl Installer {
                 let record = self
                     .record(&plugin_id)
                     .and_then(|record| record.ok_or(ErrorCode::StaleHandle));
-                InstallationEntry { plugin_id, record }
+                let manifest = record
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| self.read_prior_manifest(r))
+                    .map(std::sync::Arc::new);
+                InstallationEntry {
+                    plugin_id,
+                    record,
+                    manifest,
+                }
             })
             .collect())
     }
 
-    pub(crate) fn read_prior_permissions(
-        &self,
-        record: &Installed,
-    ) -> Option<BTreeSet<Capability>> {
+    pub(crate) fn read_prior_manifest(&self, record: &Installed) -> Option<Manifest> {
         let path = self.root.join("objects").join(&record.object);
         let file =
             iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path)).ok()?;
@@ -442,8 +489,15 @@ impl Installer {
             Provenance::User
         };
         let package = Package::from_zip(&bytes, provenance).ok()?;
-        (package.digest == record.digest)
-            .then(|| package.manifest.permissions.into_iter().collect())
+        (package.digest == record.digest).then_some(package.manifest)
+    }
+
+    pub(crate) fn read_prior_permissions(
+        &self,
+        record: &Installed,
+    ) -> Option<BTreeSet<Capability>> {
+        self.read_prior_manifest(record)
+            .map(|m| m.permissions.into_iter().collect())
     }
 
     pub(crate) fn read_candidate(path: &Path) -> Result<Vec<u8>, ErrorCode> {

@@ -87,6 +87,7 @@ impl AppModel<Session> {
         );
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.updater = UpdaterController::live();
+        model.plugins.enable_github_updater();
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
     }

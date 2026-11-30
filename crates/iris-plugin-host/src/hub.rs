@@ -2,11 +2,13 @@
 //! bounded validation/enqueue; compilation, disk and playback setup use workers.
 mod client;
 mod dispatch;
+mod github_ops;
 mod jobs;
 mod origin;
 mod worker;
 use super::{
     actor::Update,
+    github::GithubSourceRecord,
     installation::{ArchivedIdentity, Installed, Installer},
     ledger::{Reservation, Resource},
     requests::{AcceptedPage, RequestTicket, SourceRequests},
@@ -61,6 +63,8 @@ pub struct PluginInfo {
     pub id: String,
     pub enabled: bool,
     pub status: PluginStatus,
+    pub installed: Option<Installed>,
+    pub manifest: Option<Arc<Manifest>>,
     pub binding: Option<Arc<Binding>>,
     pub sources: Option<Arc<SourceSnapshot>>,
 }
@@ -78,6 +82,7 @@ pub struct ReviewSummary {
     pub digest: [u8; 32],
     pub previous: Option<Installed>,
     pub archived: Option<ArchivedIdentity>,
+    pub github: Option<GithubSourceRecord>,
     _lease: Reservation,
 }
 pub struct Commands {
@@ -113,6 +118,18 @@ pub enum Notice {
     OriginClosed(Id),
     Installed(Installed),
     Uninstalled(String),
+    GithubUpdated {
+        installed: Installed,
+        version: String,
+        manual: bool,
+    },
+    GithubEscalated {
+        plugin_id: String,
+        version: String,
+        new_permissions: Vec<Capability>,
+        network_changed: bool,
+    },
+    GithubPolicyUpdated(Installed),
     Browser {
         binding: Arc<Binding>,
         generation: Generation,
@@ -247,6 +264,28 @@ enum Command {
         window: Id,
         id: Id,
         path: PathBuf,
+    },
+    ReviewGithub {
+        window: Id,
+        id: Id,
+        bytes: Vec<u8>,
+        github: GithubSourceRecord,
+    },
+    ApplyGithubUpdate {
+        window: Id,
+        bytes: Vec<u8>,
+        github: GithubSourceRecord,
+        manual: bool,
+    },
+    OpenGithubReview {
+        window: Id,
+        plugin: String,
+    },
+    SetGithubPolicy {
+        window: Id,
+        plugin: String,
+        auto_update: bool,
+        unpin: bool,
     },
     Approve {
         window: Id,
