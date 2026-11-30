@@ -12,13 +12,14 @@ use gpui::{
 use iris_api::Widget;
 
 use super::super::WindowShell;
-use super::super::kit::form::{check_indicator, chip_button, stepper_box};
-use super::super::kit::text_buffer::format_slider_value;
-use super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
-use super::super::kit::{badge_pill, hbetween, hstack, icon, surface_card, vstack};
+use super::super::kit::form::chip_button;
+use super::super::kit::text_field::FormEnterCallback;
+use super::super::kit::{hbetween, hstack, icon, surface_card, vstack};
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FONT_MONO, FONT_UI, ThemeTokens};
+
+mod controls;
 
 type ValCallback<T> = Rc<dyn Fn(&mut WindowShell, T, &mut Window, &mut Context<WindowShell>)>;
 
@@ -354,6 +355,40 @@ fn render_pixel_grid_widget(
         .into_any_element()
 }
 
+/// Everything a single widget renderer needs besides the widget itself.
+struct WidgetCx<'a> {
+    model: &'a Entity<WindowShell>,
+    pid: &'a str,
+    scope: String,
+    modal_id: Option<&'a str>,
+    is_modal: bool,
+    rest_bg: Rgba,
+    t: ThemeTokens,
+    cx: &'a App,
+}
+
+impl WidgetCx<'_> {
+    /// Form-state key of a modal-scoped control; sidebar controls keep no local state.
+    fn modal_key(&self, id: &str) -> Option<String> {
+        self.modal_id
+            .map(|modal_id| format!("modal:{}:{modal_id}:{id}", self.pid))
+    }
+
+    fn form_text(&self, key: Option<&str>) -> Option<String> {
+        let fields = &self.model.read(self.cx).text_inputs.form_fields;
+        key.and_then(|k| fields.get(k))
+            .map(|s| s.text().to_string())
+    }
+
+    fn control_h(&self) -> Pixels {
+        if self.is_modal {
+            self.t.control_h_md
+        } else {
+            self.t.control_h_sm
+        }
+    }
+}
+
 pub(super) fn render_plugin_widget(
     model: &Entity<WindowShell>,
     pid: &str,
@@ -363,14 +398,19 @@ pub(super) fn render_plugin_widget(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let win = model.read(cx);
     let is_modal = matches!(surface, WidgetSurface::Modal { .. });
-    let rest_bg = if is_modal { t.window_bg } else { t.panel };
-    let pid_owned = pid.to_string();
-    let scope = widget_id_scope(pid, &surface, base_id);
-    let modal_key = |id: &str| match &surface {
-        WidgetSurface::Modal { modal_id, .. } => Some(format!("modal:{pid}:{modal_id}:{id}")),
-        WidgetSurface::Sidebar { .. } => None,
+    let ctx = WidgetCx {
+        model,
+        pid,
+        scope: widget_id_scope(pid, &surface, base_id),
+        modal_id: match &surface {
+            WidgetSurface::Modal { modal_id, .. } => Some(*modal_id),
+            WidgetSurface::Sidebar { .. } => None,
+        },
+        is_modal,
+        rest_bg: if is_modal { t.window_bg } else { t.panel },
+        t,
+        cx,
     };
 
     let content = match widget {
@@ -422,84 +462,59 @@ pub(super) fn render_plugin_widget(
             step,
             unit,
             action_id,
-        } => {
-            let (lo, hi, st, fallback) = sanitize_range(value, min, max, step);
-            let mk = modal_key(&id);
-            let cur_val = mk
-                .as_ref()
-                .and_then(|k| win.text_inputs.form_fields.get(k))
-                .and_then(|s| s.text().trim().parse::<f64>().ok())
-                .map_or(fallback, |v| finite_value(v, lo, hi, fallback));
-            let ratio = ((cur_val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-            let val_str = format_slider_value(cur_val, st);
-            let readout = unit
-                .filter(|u| !u.is_empty())
-                .map_or(val_str.clone(), |u| format!("{val_str}{u}"));
-
-            let step_cb: ValCallback<f64> = Rc::new(move |this, delta, w, cx| {
-                let base = mk
-                    .as_deref()
-                    .and_then(|k| this.text_inputs.form_fields.get(k))
-                    .and_then(|s| s.text().trim().parse::<f64>().ok())
-                    .map_or(cur_val, |v| finite_value(v, lo, hi, cur_val));
-                let next_s = format_slider_value(step_clamped(base, delta, lo, hi), st);
-                let target = (&pid_owned[..], &id[..], Some(&action_id[..]), mk.as_deref());
-                dispatch_widget_value(this, target, next_s, w, cx);
-            });
-            let dec_cb = step_cb.clone();
-            let controls = stepper_box(
-                widget_element_id("pl-sldr-dec", &scope, None),
-                widget_element_id("pl-sldr-inc", &scope, None),
-                readout,
-                rest_bg,
-                t,
-                model_listener(model, move |this, _, w, cx| dec_cb(this, -st, w, cx)),
-                model_listener(model, move |this, _, w, cx| step_cb(this, st, w, cx)),
-            );
-            let lbl = trunc_txt(
-                label,
-                t.text_sm,
-                if is_modal { t.text_muted } else { t.text_dim },
-            )
-            .flex_1()
-            .min_w(px(0.));
-            vstack(5.)
-                .child(hbetween(8.).child(lbl).child(controls))
-                .child(progress_bar(ratio, t))
-                .into_any_element()
-        }
+        } => ctx.slider(controls::SliderSpec {
+            id,
+            label,
+            value,
+            min,
+            max,
+            step,
+            unit,
+            action_id,
+        }),
 
         Widget::Button {
             label,
             action_id,
             icon: icon_name,
             accent,
-        } => icon_pill_button(
-            widget_element_id("pl-btn", &scope, None),
-            label,
-            icon_name.as_deref().and_then(Icon::from_name),
-            accent,
-            t.control_h_md,
-            rest_bg,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
-        }))
-        .into_any_element(),
+        } => {
+            let pid_owned = pid.to_string();
+            icon_pill_button(
+                widget_element_id("pl-btn", &ctx.scope, None),
+                label,
+                icon_name.as_deref().and_then(Icon::from_name),
+                accent,
+                t.control_h_md,
+                ctx.rest_bg,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+            }))
+            .into_any_element()
+        }
 
         Widget::ButtonGroup { buttons } => div()
             .flex()
             .flex_wrap()
             .gap(px(4.))
             .children(buttons.into_iter().enumerate().map(|(bi, btn)| {
-                let (pid_b, act) = (pid_owned.clone(), btn.action_id);
+                let (pid_b, act) = (pid.to_string(), btn.action_id);
                 let g = btn.icon.as_deref().and_then(Icon::from_name);
-                let bid = widget_element_id("pl-gbtn", &scope, Some(&bi.to_string()));
-                icon_pill_button(bid, btn.label, g, btn.accent, t.control_h_sm, rest_bg, t)
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.invoke_plugin_action(&pid_b, &act, w, cx);
-                    }))
+                let bid = widget_element_id("pl-gbtn", &ctx.scope, Some(&bi.to_string()));
+                icon_pill_button(
+                    bid,
+                    btn.label,
+                    g,
+                    btn.accent,
+                    t.control_h_sm,
+                    ctx.rest_bg,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.invoke_plugin_action(&pid_b, &act, w, cx);
+                }))
             }))
             .into_any_element(),
 
@@ -511,69 +526,21 @@ pub(super) fn render_plugin_widget(
             secret,
             action_id,
         } => {
-            let lbl = label.filter(|l| !l.is_empty());
+            let spec = controls::InputSpec {
+                id,
+                label,
+                value,
+                placeholder,
+                secret,
+                action_id,
+            };
             match surface {
                 WidgetSurface::Modal {
                     modal_id,
                     on_submit,
                     window,
-                } => {
-                    let key = format!("modal:{pid_owned}:{modal_id}:{id}");
-                    let spec =
-                        TextFieldSpec::form(key, Some(value), placeholder, secret, Some(on_submit));
-                    vstack(5.)
-                        .when_some(lbl, |d, l| d.child(txt(l, t.text_sm, t.text_muted)))
-                        .child(render_text_field(model, spec, Some(window), cx))
-                        .into_any_element()
-                }
-                WidgetSurface::Sidebar { window, .. } => {
-                    let field_key = format!("sb:{pid_owned}:{id}");
-                    let seed_sub = value.clone();
-                    let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
-                    let fk_sub = field_key.clone();
-                    let submit_cb: FormEnterCallback<WindowShell> = Rc::new(move |this, w, cx| {
-                        let had_modal = this.plugins().active_modal().is_some();
-                        let val = this
-                            .text_inputs
-                            .form_fields
-                            .get(&fk_sub)
-                            .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
-                        this.invoke_plugin_widget_action(&pid_owned, &target_act, Some(val), w, cx);
-                        if had_modal || this.plugins().active_modal().is_none() {
-                            this.text_inputs.active_form_key = None;
-                            this.focus.focus(w);
-                        }
-                        this.notify_plugin_panel(cx);
-                    });
-                    let btn_cb = submit_cb.clone();
-                    let spec = TextFieldSpec::form(
-                        field_key,
-                        Some(value),
-                        placeholder,
-                        secret,
-                        Some(submit_cb),
-                    );
-                    let btn = chip_button(
-                        widget_element_id("pl-inp-sub", &scope, None),
-                        "提交",
-                        false,
-                        t,
-                    )
-                    .h(px(f32::from(t.control_h_md).max(30.)))
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        btn_cb(this, w, cx);
-                    }));
-                    let field = div().flex_1().min_w(px(0.)).child(render_text_field(
-                        model,
-                        spec,
-                        Some(window),
-                        cx,
-                    ));
-                    vstack(4.)
-                        .when_some(lbl, |d, l| d.child(txt(l, t.text_xs, t.text_dim)))
-                        .child(hstack(4.).child(field).child(btn))
-                        .into_any_element()
-                }
+                } => ctx.modal_input(spec, modal_id, on_submit, window),
+                WidgetSurface::Sidebar { window, .. } => ctx.sidebar_input(spec, window),
             }
         }
 
@@ -582,46 +549,7 @@ pub(super) fn render_plugin_widget(
             label,
             checked,
             action_id,
-        } => {
-            let mk = modal_key(&id);
-            let cur = mk
-                .as_ref()
-                .and_then(|k| win.text_inputs.form_fields.get(k))
-                .map_or(checked, |s| s.text() == "true");
-            let border = match (cur, is_modal) {
-                (true, _) => t.accent,
-                (_, true) => t.line_strong,
-                _ => t.line,
-            };
-            let lbl_col = if cur || is_modal {
-                t.text
-            } else {
-                t.text_muted
-            };
-            let lbl = trunc_txt(label, if is_modal { t.text_md } else { t.text_sm }, lbl_col)
-                .flex_1()
-                .min_w(px(0.));
-            row_box(
-                widget_element_id("pl-tgl", &scope, Some(&id)),
-                rest_bg,
-                border,
-                t,
-            )
-            .h(if is_modal {
-                t.control_h_md
-            } else {
-                t.control_h_sm
-            })
-            .px(px(if is_modal { 10. } else { 8. }))
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                let next_s = if !cur { "true" } else { "false" };
-                let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
-                dispatch_widget_value(this, target, next_s.into(), w, cx);
-            }))
-            .child(lbl)
-            .child(check_indicator(cur, 14., t))
-            .into_any_element()
-        }
+        } => ctx.toggle(id, label, checked, action_id),
 
         Widget::Select {
             id,
@@ -629,41 +557,7 @@ pub(super) fn render_plugin_widget(
             selected,
             options,
             action_id,
-        } => {
-            let mk = modal_key(&id);
-            let cur_sel = mk
-                .as_ref()
-                .and_then(|k| win.text_inputs.form_fields.get(k))
-                .map_or(selected, |s| s.text().to_string());
-            let on_sel: ValCallback<String> = Rc::new(move |this, val, w, cx| {
-                let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
-                dispatch_widget_value(this, target, val, w, cx);
-            });
-            let chips = options.into_iter().enumerate().map(|(oi, opt)| {
-                let (cb, val) = (on_sel.clone(), opt.value);
-                let sid = widget_element_id("pl-sel", &scope, Some(&oi.to_string()));
-                chip_button(sid, opt.label, val == cur_sel, t)
-                    .h(if is_modal {
-                        t.control_h_md
-                    } else {
-                        t.control_h_sm
-                    })
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        cb(this, val.clone(), w, cx);
-                    }))
-            });
-            let lbl_col = if is_modal { t.text_muted } else { t.text_dim };
-            vstack(4.)
-                .when_some(label.filter(|l| !l.is_empty()), |d, l| {
-                    d.child(txt(
-                        l,
-                        if is_modal { t.text_sm } else { t.text_xs },
-                        lbl_col,
-                    ))
-                })
-                .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
-                .into_any_element()
-        }
+        } => ctx.select(id, label, selected, options, action_id),
 
         Widget::ListItem {
             id,
@@ -672,33 +566,14 @@ pub(super) fn render_plugin_widget(
             badge,
             active,
             action_id,
-        } => {
-            let t_col = if active { t.text } else { t.text_muted };
-            let text_col = vstack(1.)
-                .flex_1()
-                .min_w(px(0.))
-                .child(trunc_txt(title, t.text_sm, t_col))
-                .when_some(subtitle.filter(|s| !s.is_empty()), |d, sub| {
-                    d.child(trunc_txt(sub, t.text_xs, t.text_faint))
-                });
-            let (bg, border) = if active {
-                (t.selected, t.accent)
-            } else {
-                (rest_bg, t.line)
-            };
-            let rid = widget_element_id("pl-li", &scope, Some(&id));
-            row_box(rid, bg, border, t)
-                .px(px(8.))
-                .py(px(6.))
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
-                }))
-                .child(text_col)
-                .when_some(badge.filter(|b| !b.is_empty()), |d, b| {
-                    d.child(badge_pill(b, active, t))
-                })
-                .into_any_element()
-        }
+        } => ctx.list_item(controls::ListItemSpec {
+            id,
+            title,
+            subtitle,
+            badge,
+            active,
+            action_id,
+        }),
 
         Widget::PixelGrid {
             label,
@@ -714,11 +589,11 @@ pub(super) fn render_plugin_widget(
             let max_logical_side = if is_modal {
                 (f32::from(window.viewport_size().width) - 108.0).clamp(160.0, 260.0)
             } else {
-                (win.settings().directory_width - 64.0).clamp(140.0, 256.0)
+                (model.read(cx).settings().directory_width - 64.0).clamp(140.0, 256.0)
             };
             render_pixel_grid_widget(
                 model,
-                &scope,
+                &ctx.scope,
                 max_logical_side,
                 window.scale_factor(),
                 (label, rows, copy_text, caption),
@@ -730,36 +605,7 @@ pub(super) fn render_plugin_widget(
             label,
             url,
             button_text,
-        } => {
-            let copy_url = url.clone();
-            let btn_lbl = button_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("复制链接")
-                .to_string();
-            let btn_id = widget_element_id("pl-lnk-copy", &scope, None);
-            let copy_btn = icon_pill_button(
-                btn_id,
-                btn_lbl,
-                Some(Icon::Link),
-                true,
-                t.control_h_md,
-                t.panel,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                this.show_toast("已复制链接到剪贴板", cx);
-            }));
-            surface_card(6., t)
-                .when(!label.is_empty(), |d| {
-                    d.child(txt(label, t.text_sm, t.text_muted))
-                })
-                .child(trunc_txt(url, t.text_xs, t.text_dim).font_family(FONT_MONO))
-                .child(hstack(0.).child(copy_btn))
-                .into_any_element()
-        }
+        } => ctx.link(label, url, button_text),
 
         Widget::Divider => div()
             .h(px(1.))
@@ -769,7 +615,7 @@ pub(super) fn render_plugin_widget(
             .into_any_element(),
     };
     div()
-        .id(widget_element_id("plugin-widget", &scope, None))
+        .id(widget_element_id("plugin-widget", &ctx.scope, None))
         .child(content)
         .into_any_element()
 }
