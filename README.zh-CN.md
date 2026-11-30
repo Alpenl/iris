@@ -4,7 +4,7 @@
 
 Iris 是一个以 [mpv](https://mpv.io) 为播放核心的高性能跨平台照片 / 视频 / 音频播放器，面向 macOS 和 Windows。界面用 Rust 基于 [GPUI](https://www.gpui.rs) 编写；解码与色彩管线由原生视频渲染层独占，本体默认保持硬朗克制的方向 C 模块面板风格，同时通过正交插件系统（`iris-api`）提供**全插件化远程存储（标配免挂载 `iris.webdav`）**、**带个人基线保护的工作区预设**、**多方案可录制快捷键**以及**高自由度界面与视口叠层定制**。
 
-> **当前版本为 0.0.5。** 项目只构建和打包与工作区版本一致的 `0.0.x`。启用 `0.1.x` 需要项目维护者手动授权并修改版本门禁。正式签名与公证需要发行凭据。
+> **当前版本为 0.0.6。** 项目只构建和打包与工作区版本一致的 `0.0.x`。启用 `0.1.x` 需要项目维护者手动授权并修改版本门禁。正式签名与公证需要发行凭据。
 
 文档：[架构](docs/ARCHITECTURE.md) · [插件开发指南](docs/PLUGINS.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md) · [Plugin V2 决议](docs/PLUGIN_V2_DECISIONS.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [测试与实测记录](docs/TESTING.md)
 
@@ -28,6 +28,7 @@ Iris 是一个以 [mpv](https://mpv.io) 为播放核心的高性能跨平台照�
   - 内置 **Iris 默认 / mpv 经典 / PotPlayer 风格** 三套零冲突键位方案一键热切换，内置 `!TextInput` 打字安全防火墙（单键快捷键绝不干扰搜索框与表单输入），全局按钮悬停提示随当前键位方案实时联动。
 - **高自由度主题与正交插件系统（`iris-api`，`protocol: 2`）**：
   - GPUI 全局 `ThemeTokens` 引擎（内置 **石墨模块 / OLED 纯黑暗房 / 胶片暖灰审片 / 冰川高对比** 四套色板，支持 `85%–135%` 全局界面字号缩放与防裁切自适应栏高）。
+  - 支持 **npm 风格 GitHub 插件安装与自动更新**（输入 `owner/repo`、`github:owner/repo` 或 `#tag` 锁定版本即可流式拉取 GitHub Releases 并校验 `SHA-256`，如 `Alpenl/iris-plugin-bilibili`、`Alpenl/iris-plugin-youtube`、`Alpenl/iris-plugin-baidupan`；同源未扩权新版本自动保留登录态与凭据后台热更新，活跃播放期自动暂存至播完生效，新增权限则挂起待审核）。
   - 插件可在受控权限内动态扩展多实例数据源（`SetSources` 含通用 `badge`）、定制配色/圆角/栏高与无标题栏影院窗（`hide_titlebar`，宿主内置顶缘悬浮唤醒、视口拖拽与「恢复默认外观」三重安全护栏）、挂载声明式 `Widget`（含正交 `PixelGrid` + `ViewTimer`）侧栏/弹窗、7 类视口 `OverlayNode` 交互式矢量 HUD，并通过 `HostCommand::Log` 写入经宿主限流脱敏的结构化日志。详见 [插件开发指南](docs/PLUGINS.md)。
 
 ## 默认快捷键（Iris 标准方案，可在设置中切换 mpv / PotPlayer 方案或自由录制）
@@ -110,9 +111,7 @@ crates/
 examples/plugins/
 ├── cinema-ui/             纯声明式主题示例（不含 Wasm 代码）
 ├── watch-stats/           观影计时 Rust Wasm 插件示例
-├── virtual-audio/         虚拟音频流 Rust Wasm 插件示例
-├── bilibili/              Bilibili 视频源、弹幕与清晰度 Rust Wasm 插件示例
-└── baidupan/              百度网盘 HLS 播放源 Rust Wasm 插件示例
+└── virtual-audio/         虚拟音频流 Rust Wasm 插件示例
 docs/                      架构、决策与插件规范
 scripts/                   项目检查与构建工具
 ```

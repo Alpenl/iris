@@ -85,6 +85,16 @@ impl HostConsentState {
         review: Arc<ReviewSummary>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        let same_github_origin = match (
+            review.github.as_ref(),
+            review.previous.as_ref().and_then(|p| p.github.as_deref()),
+        ) {
+            (Some(cand), Some(prev)) => {
+                cand.owner.eq_ignore_ascii_case(&prev.owner)
+                    && cand.repo.eq_ignore_ascii_case(&prev.repo)
+            }
+            _ => false,
+        };
         let new_id = review.id;
         if let Some(old) = self.review.replace(review) {
             let _ = window.dismiss_review(old.id);
@@ -92,7 +102,7 @@ impl HostConsentState {
         }
         self.consent_busy.remove(&new_id);
         self.review_created = Some(now);
-        self.keep_identity = false;
+        self.keep_identity = same_github_origin;
         let mut out = PluginBatchOutcome::default();
         out.domain.consent_changed = true;
         out.domain.close_overlays = true;

@@ -25,6 +25,7 @@ pub mod budget {
     pub const CONTROL_PIPE_THREADS: usize = 1;
     pub const SINGLE_INSTANCE_THREADS: usize = 1;
     pub const APP_UPDATER_THREADS: usize = 1;
+    pub const PLUGIN_UPDATER_THREADS_PER_HANDLE: usize = 1;
     pub const VIDEO_SURFACE_THREADS_PER_VIEWPORT: usize = 1;
     pub const MPV_EVENT_PUMP_THREADS_PER_SESSION: usize = 1;
 
@@ -366,10 +367,11 @@ pub enum ThreadRole {
     PluginRelayListener = 16,
     PluginRelayWorker = 17,
     AppUpdater = 18,
+    PluginUpdater = 19,
 }
 
 impl ThreadRole {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 20;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ControlPipe,
@@ -391,6 +393,7 @@ impl ThreadRole {
         Self::PluginRelayListener,
         Self::PluginRelayWorker,
         Self::AppUpdater,
+        Self::PluginUpdater,
     ];
 
     /// Canonical OS thread name (or prefix for suffixed actor/pool roles).
@@ -415,6 +418,7 @@ impl ThreadRole {
             Self::PluginRelayListener => "iris-v2-relay",
             Self::PluginRelayWorker => "iris-v2-range",
             Self::AppUpdater => "iris-updater",
+            Self::PluginUpdater => "iris-plugin-updater",
         }
     }
 
@@ -441,12 +445,14 @@ impl ThreadRole {
             | Self::PluginOriginDns
             | Self::PluginSocketPump
             | Self::PluginRelayListener
-            | Self::PluginRelayWorker => None,
+            | Self::PluginRelayWorker
+            | Self::PluginUpdater => None,
         }
     }
 }
 
 static LIVE_THREADS: [AtomicUsize; ThreadRole::COUNT] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),

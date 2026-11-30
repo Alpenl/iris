@@ -19,6 +19,7 @@ use std::{
 
 pub(super) struct Plugin {
     pub record: Result<Installed, ErrorCode>,
+    pub manifest: Option<Arc<iris_api::v2::Manifest>>,
     pub enabled: bool,
     pub status: PluginStatus,
     pub failure: Option<ErrorCode>,
@@ -79,6 +80,7 @@ pub(super) struct Worker {
     pub reviews: BTreeMap<Id, PendingReview>,
     pub review_slots: BTreeSet<Id>,
     pub official_reviews: BTreeMap<String, Review>,
+    pub github_reviews: BTreeMap<String, Review>,
     pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
     pub origin_slots: BTreeSet<Id>,
     pub retiring: Vec<Control>,
@@ -106,6 +108,7 @@ impl Worker {
             reviews: BTreeMap::new(),
             review_slots: BTreeSet::new(),
             official_reviews: BTreeMap::new(),
+            github_reviews: BTreeMap::new(),
             origins: BTreeMap::new(),
             origin_slots: BTreeSet::new(),
             retiring: Vec::new(),
@@ -439,6 +442,12 @@ impl Worker {
                     id: id.clone(),
                     enabled: plugin.enabled,
                     status: plugin.status,
+                    installed: plugin.record.as_ref().ok().cloned(),
+                    manifest: plugin
+                        .binding
+                        .as_ref()
+                        .map(|b| b.manifest.clone())
+                        .or_else(|| plugin.manifest.clone()),
                     binding: plugin.binding.clone(),
                     sources: plugin.sources.clone(),
                 })

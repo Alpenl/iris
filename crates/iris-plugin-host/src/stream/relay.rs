@@ -203,14 +203,12 @@ fn serve_listener(bound: &mut BoundRelay, service: &Arc<Service>) {
                                 log::warn!(
                                     "plugin stream relay could not start a range worker: {error}"
                                 );
-                                if let Ok(mut socket) = fallback {
-                                    let _ = socket.write_all(b"HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                                if let Ok(socket) = fallback {
+                                    reject_busy(socket);
                                 }
                             }
                         } else {
-                            // Nonblocking small rejection; never wait for a
-                            // malicious peer while admitting other clients.
-                            let _ = socket.write_all(b"HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                            reject_busy(socket);
                         }
                     }
                     Ok(_) => (),
@@ -242,6 +240,15 @@ fn serve_listener(bound: &mut BoundRelay, service: &Arc<Service>) {
             }
         }
     }
+}
+fn reject_busy(mut socket: TcpStream) {
+    // Drain the ordinary small request before replying so closing the socket on
+    // Windows Winsock does not discard the 503 response with an unread-data RST (10053).
+    let _ = read_request(&mut socket, Duration::from_millis(50), HEADER_LIMIT);
+    let _ = socket.set_write_timeout(Some(Duration::from_millis(50)));
+    let _ =
+        socket.write_all(b"HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let _ = socket.shutdown(std::net::Shutdown::Write);
 }
 fn reserve_worker(service: &Arc<Service>) -> Result<Worker, ErrorCode> {
     let factory = &service.session.factory;

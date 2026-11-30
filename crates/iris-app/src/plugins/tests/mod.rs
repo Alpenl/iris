@@ -1,4 +1,5 @@
 mod concurrency;
+mod github;
 mod resolver_consent;
 mod support;
 

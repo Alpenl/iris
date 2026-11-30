@@ -369,4 +369,68 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
         self.notify_all(cx);
     }
+
+    pub(super) fn trigger_github_plugin_update_check(
+        &mut self,
+        only_plugin: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (started, count) =
+            self.app
+                .check_github_plugin_updates(true, only_plugin, Instant::now());
+        if started {
+            if only_plugin.is_some() {
+                self.show_toast("正在检查插件更新…", cx);
+            } else {
+                self.show_toast("正在后台检查全部 GitHub 插件更新…", cx);
+            }
+            self.notify_regions(
+                DirtyRegions {
+                    root: true,
+                    settings: self.overlays.settings_open,
+                    ..DirtyRegions::NONE
+                },
+                cx,
+            );
+        } else if count == 0 {
+            self.show_toast("当前没有可检查更新的未锁定 GitHub 插件", cx);
+        } else {
+            self.show_toast("插件更新检查正在进行中，请稍候…", cx);
+        }
+    }
+
+    pub(super) fn set_plugin_github_policy(
+        &mut self,
+        plugin_id: &str,
+        auto_update: bool,
+        unpin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self
+            .app
+            .set_plugin_github_policy(plugin_id, auto_update, unpin);
+        let regions = self
+            .apply_plugin_outcome(out, None, cx)
+            .union(DirtyRegions {
+                root: true,
+                settings: self.overlays.settings_open,
+                ..DirtyRegions::NONE
+            });
+        self.notify_regions(regions, cx);
+        if unpin {
+            self.show_toast("已解除版本锁定并开启自动更新", cx);
+        }
+    }
+
+    pub(super) fn open_plugin_github_review(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let out = self.app.open_plugin_github_review(plugin_id);
+        let regions = self
+            .apply_plugin_outcome(out, None, cx)
+            .union(DirtyRegions {
+                root: true,
+                settings: self.overlays.settings_open,
+                ..DirtyRegions::NONE
+            });
+        self.notify_regions(regions, cx);
+    }
 }

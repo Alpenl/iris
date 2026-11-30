@@ -99,6 +99,22 @@ impl WindowShell {
                 target: PaletteTarget::Host("check_updates"),
             },
             PaletteEntry {
+                title: "从 GitHub 安装插件…".into(),
+                subtitle: Some(
+                    "输入 npm 风格简写（owner/repo、#tag）或 GitHub 链接安装社区插件".into(),
+                ),
+                badge: "插件".into(),
+                shortcut: None,
+                target: PaletteTarget::Host("install_github_plugin"),
+            },
+            PaletteEntry {
+                title: "检查 GitHub 插件更新".into(),
+                subtitle: Some("巡检全部从 GitHub 安装且未锁版本的插件是否有新版本".into()),
+                badge: "插件".into(),
+                shortcut: None,
+                target: PaletteTarget::Host("check_plugin_updates"),
+            },
+            PaletteEntry {
                 title: action_title("toggle_pause").into(),
                 subtitle: None,
                 badge: "内核".into(),
@@ -455,6 +471,12 @@ impl WindowShell {
                 }
                 "check_updates" => self.trigger_manual_update_check(cx),
                 "apply_update" => self.apply_ready_update_and_restart(cx),
+                "install_github_plugin" => {
+                    self.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, window, cx);
+                }
+                "check_plugin_updates" => {
+                    self.trigger_github_plugin_update_check(None, cx);
+                }
                 _ => {}
             },
             PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),

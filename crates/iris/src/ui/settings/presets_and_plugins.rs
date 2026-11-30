@@ -214,6 +214,14 @@ pub(super) fn settings_plugins(
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "未知".into());
+    let gh_installing = m.plugins().is_github_installing().is_some();
+    let gh_checking = m.plugins().is_checking_github_updates();
+    let has_github_plugins = list.iter().any(|info| {
+        info.installed
+            .as_ref()
+            .or_else(|| info.binding.as_ref().map(|b| &b.installed))
+            .is_some_and(|ins| ins.github.is_some())
+    });
 
     let cards: Vec<AnyElement> = list
         .iter()
@@ -256,14 +264,57 @@ pub(super) fn settings_plugins(
                 )
                 .child(
                     hstack(6.)
+                        .flex_wrap()
                         .flex_none()
                         .child(
-                            bordered_button("install-plugin", "安装插件包", true, t).on_click(
+                            bordered_button(
+                                "install-gh-plugin",
+                                if gh_installing {
+                                    "正在拉取…"
+                                } else {
+                                    "+ GitHub 安装…"
+                                },
+                                true,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, w, cx| {
+                                    this.open_builtin_dialog(
+                                        BuiltinDialog::InstallGithubPlugin,
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            bordered_button("install-plugin", "本地安装包", false, t).on_click(
                                 model_listener(model, |this, _, _, cx| {
                                     this.choose_plugin_package(cx);
                                 }),
                             ),
                         )
+                        .when(has_github_plugins, |d| {
+                            d.child(
+                                bordered_button(
+                                    "check-gh-plugins",
+                                    if gh_checking {
+                                        "检查中…"
+                                    } else {
+                                        "检查更新"
+                                    },
+                                    false,
+                                    t,
+                                )
+                                .on_click(model_listener(
+                                    model,
+                                    |this, _, _, cx| {
+                                        this.trigger_github_plugin_update_check(None, cx);
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             bordered_button("reload-plugins", "重新扫描", false, t).on_click(
                                 model_listener(model, |this, _, _, cx| this.reload_plugins(cx)),
@@ -295,7 +346,27 @@ fn render_plugin_card(
     let pid_toggle = pid.clone();
     let is_official = pid.to_ascii_lowercase().starts_with("iris.");
     let enabled = info.enabled;
-    let manifest = info.binding.as_ref().map(|b| b.manifest.as_ref());
+    let manifest = info
+        .binding
+        .as_ref()
+        .map(|b| b.manifest.as_ref())
+        .or(info.manifest.as_deref());
+    let installed_rec = info
+        .installed
+        .as_ref()
+        .or_else(|| info.binding.as_ref().map(|b| &b.installed));
+    let github_row = installed_rec
+        .and_then(|ins| ins.github.as_deref())
+        .map(|gh| {
+            super::plugin_github::render_plugin_github_row(
+                model,
+                i,
+                &pid,
+                gh,
+                m.plugins().github_card_state(&pid),
+                t,
+            )
+        });
     let has_theme_spec = manifest.is_some_and(|m| m.theme.is_some() || m.chrome.is_some());
     let source_tag = if is_official {
         "官方 Wasm"
@@ -328,10 +399,9 @@ fn render_plugin_card(
             render_plugin_source_row(model, pid.clone(), si, enabled, confirm_rm, src, t)
         })
         .collect();
-    let perm_pills = info
-        .binding
-        .iter()
-        .flat_map(|b| b.installed.grants.iter().copied())
+    let perm_pills = installed_rec
+        .into_iter()
+        .flat_map(|ins| ins.grants.iter().copied())
         .map(|perm| {
             let hi = matches!(
                 perm,
@@ -441,6 +511,7 @@ fn render_plugin_card(
                     .child(description),
             )
         })
+        .when_some(github_row, |d, row| d.child(row))
         .when(!source_rows.is_empty(), |d| {
             d.child(vstack(4.).children(source_rows))
         })

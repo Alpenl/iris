@@ -21,8 +21,14 @@ impl WindowShell {
                 .await;
             loop {
                 let alive = this
-                    .update(cx, |this, _| {
-                        let _ = this.app.check_for_updates(false, Instant::now());
+                    .update(cx, |this, cx| {
+                        let now = Instant::now();
+                        let _ = this.app.check_for_updates(false, now);
+                        let (started_plg, _) =
+                            this.app.check_github_plugin_updates(false, None, now);
+                        if started_plg && this.overlays.settings_open {
+                            this.notify_regions(DirtyRegions::settings_only(), cx);
+                        }
                     })
                     .is_ok();
                 if !alive {

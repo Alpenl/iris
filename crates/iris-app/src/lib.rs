@@ -30,12 +30,13 @@ pub use playback::{
     should_recover_after_gpu_reset, split_open_paths, track_label,
 };
 pub use plugins::{
-    ActiveSource, ActiveStreamMeta, OpenUrlOutcome, PendingHostAnnotation, PlayerProgress,
-    PluginBatchOutcome, PluginContext, PluginController, PluginDomainChanges, PluginModalState,
-    PluginPlayer, PluginSideEffect, PluginSourceView, StartedThumbnailFetch, ThumbKey,
-    ThumbnailCache, ViewTimerSlot, can_seek_skip_range, error_code_label,
-    find_plugin_playlist_index, remote_search_query, resolve_playlist_current, run_view_timer,
-    should_record_progress, should_suppress_playback_error_toast,
+    ActiveSource, ActiveStreamMeta, OpenUrlOutcome, PLUGIN_AUTO_CHECK_INTERVAL,
+    PendingHostAnnotation, PlayerProgress, PluginBatchOutcome, PluginContext, PluginController,
+    PluginDomainChanges, PluginGithubCardState, PluginModalState, PluginPlayer, PluginSideEffect,
+    PluginSourceView, StartedThumbnailFetch, ThumbKey, ThumbnailCache, ViewTimerSlot,
+    can_seek_skip_range, error_code_label, find_plugin_playlist_index, remote_search_query,
+    resolve_playlist_current, run_view_timer, should_record_progress,
+    should_suppress_playback_error_toast,
 };
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{

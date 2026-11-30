@@ -149,8 +149,24 @@ pub(in crate::ui) fn render_host_consent(
                     .iter()
                     .map(|v| format!("{v:02x}"))
                     .collect::<String>()
-            )))
-            .child(line("安装将授予以下能力：".into()));
+            )));
+        if let Some(gh) = &review.github {
+            let tag_note = gh
+                .release_tag
+                .as_deref()
+                .map(|t| format!("（Release {t}）"))
+                .unwrap_or_default();
+            let mode_note = if gh.is_pinned() {
+                " · 版本已锁定"
+            } else {
+                " · 支持后续同源自动更新"
+            };
+            body = body.child(line(format!(
+                "安装来源：{}{tag_note}{mode_note}",
+                gh.spec_label()
+            )));
+        }
+        body = body.child(line("安装将授予以下能力：".into()));
         for cap in &review.manifest.permissions {
             body = body.child(line(format!(
                 "• {}",

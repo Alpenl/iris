@@ -4,11 +4,14 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui::{
+    AnyElement, App, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, Window, div, px,
+};
 use iris_api::Widget;
 
 use super::WindowShell;
-use super::kit::form::checkbox;
+use super::kit::form::{checkbox, chip_button};
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
@@ -105,6 +108,12 @@ impl WindowShell {
                 self.text_inputs.form_focus.focus(window);
                 self.overlays.open_dialog(dialog);
             }
+            BuiltinDialog::InstallGithubPlugin => {
+                self.set_form_value("github_plugin_spec", "");
+                self.text_inputs.active_form_key = Some("github_plugin_spec".into());
+                self.text_inputs.form_focus.focus(window);
+                self.overlays.open_dialog_over_settings(dialog);
+            }
             BuiltinDialog::SavePreset { .. } => {
                 self.set_form_value("preset_name", "");
                 self.set_form_value("preset_desc", "");
@@ -178,6 +187,29 @@ impl WindowShell {
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
                 self.notify_root(cx);
+            }
+            BuiltinDialog::InstallGithubPlugin => {
+                let spec = self.form_value("github_plugin_spec").trim().to_string();
+                match self.app.install_plugin_from_github(&spec) {
+                    Ok(out) => {
+                        self.overlays.dialog = None;
+                        self.overlays.dialog_error = None;
+                        self.text_inputs.active_form_key = None;
+                        self.focus.focus(w);
+                        let regions =
+                            self.apply_plugin_outcome(out, Some(w), cx)
+                                .union(DirtyRegions {
+                                    root: true,
+                                    settings: self.overlays.settings_open,
+                                    ..DirtyRegions::NONE
+                                });
+                        self.notify_regions(regions, cx);
+                    }
+                    Err(err) => {
+                        self.overlays.dialog_error = Some(err.into());
+                        self.notify_root(cx);
+                    }
+                }
             }
             BuiltinDialog::SavePreset { scope } => {
                 let name = self.form_value("preset_name").to_string();
@@ -271,6 +303,76 @@ pub(super) fn render_builtin_dialog(
                 "打开播放",
                 content,
             )
+        }
+        BuiltinDialog::InstallGithubPlugin => {
+            let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();
+            let inp = render_text_field(
+                model,
+                TextFieldSpec {
+                    id: "dlg-gh-plugin-spec".into(),
+                    kind: TextFieldKind::Form {
+                        key: "github_plugin_spec".into(),
+                        seed: None,
+                        secret: false,
+                        on_enter: Some(enter_cb),
+                    },
+                    placeholder: "Alpenl/iris-plugin-youtube 或 github:owner/repo#v0.0.2".into(),
+                    height: px(30.),
+                    leading_icon: None,
+                    borderless: false,
+                },
+                Some(window),
+                cx,
+            );
+            let presets = [
+                ("Bilibili", "Alpenl/iris-plugin-bilibili"),
+                ("YouTube", "Alpenl/iris-plugin-youtube"),
+                ("百度网盘", "Alpenl/iris-plugin-baidupan"),
+            ];
+            let cur_val = m.form_value("github_plugin_spec");
+            let quick_row =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(presets.into_iter().enumerate().map(|(ix, (label, spec))| {
+                        let active = cur_val.trim().eq_ignore_ascii_case(spec);
+                        chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t)
+                            .on_click(model_listener(model, move |this, _, w, cx| {
+                                this.set_form_value("github_plugin_spec", spec);
+                                this.overlays.dialog_error = None;
+                                this.text_inputs.active_form_key =
+                                    Some("github_plugin_spec".into());
+                                this.text_inputs.form_focus.focus(w);
+                                this.notify_root(cx);
+                            }))
+                    }));
+            let content = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child("支持 npm 风格简写（owner/repo、github:owner/repo）、#tag 或 @tag 版本锁定，以及完整 GitHub 仓库/Release 链接。"),
+                )
+                .child(inp)
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child("常用社区插件快捷填入："),
+                )
+                .child(quick_row)
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child("将从仓库 GitHub Releases 下载预编译 .irisplugin 并强校验 SHA-256，首次安装需确认权限；未锁版本时后续自动更新并保留登录态。"),
+                )
+                .into_any_element();
+            ("从 GitHub 安装插件", "拉取并审核", content)
         }
         BuiltinDialog::SavePreset { scope } => {
             let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();

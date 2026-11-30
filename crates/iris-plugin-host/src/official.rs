@@ -147,10 +147,12 @@ impl Bootstrap {
         for (id, error) in failures {
             if let Some(entry) = entries.iter_mut().find(|e| e.plugin_id == id) {
                 entry.record = Err(error);
+                entry.manifest = None;
             } else {
                 entries.push(InstallationEntry {
                     plugin_id: id,
                     record: Err(error),
+                    manifest: None,
                 });
             }
         }
