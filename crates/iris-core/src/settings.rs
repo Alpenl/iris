@@ -17,6 +17,10 @@ pub const MIN_DIRECTORY_WIDTH: f32 = 220.;
 pub const MAX_DIRECTORY_WIDTH: f32 = 520.;
 
 pub const DEFAULT_UI_FONT_SCALE: f32 = 1.0;
+
+const DEFAULT_THEME_ID: &str = "graphite";
+const DEFAULT_PRESET_ID: &str = "default";
+const DEFAULT_AUDIO_DEVICE: &str = "auto";
 pub const MIN_UI_FONT_SCALE: f32 = 0.85;
 pub const MAX_UI_FONT_SCALE: f32 = 1.35;
 
@@ -203,13 +207,13 @@ impl Default for Settings {
             always_on_top: false,
             photo_filmstrip: true,
             disabled_plugins: Vec::new(),
-            theme_id: "graphite".into(),
-            active_preset: "default".into(),
+            theme_id: DEFAULT_THEME_ID.into(),
+            active_preset: DEFAULT_PRESET_ID.into(),
             floating_dock: false,
             show_titlebar_meta: true,
             compact_controls: false,
             hidden_dock_buttons: Vec::new(),
-            audio_device: "auto".into(),
+            audio_device: DEFAULT_AUDIO_DEVICE.into(),
             ui_font_scale: DEFAULT_UI_FONT_SCALE,
             auto_update: AutoUpdateMode::AutoDownload,
         }
@@ -245,183 +249,10 @@ impl Settings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
-                ("directory_side", "left") => s.directory_side = Side::Left,
-                ("directory_side", "right") => s.directory_side = Side::Right,
-                ("directory_width", v) => {
-                    if let Ok(w) = v.parse::<f32>()
-                        && w.is_finite()
-                    {
-                        s.directory_width = w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
-                    }
-                }
-                ("directory_open", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.directory_open = b;
-                    }
-                }
-                ("remember_window_size", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.remember_window_size = b;
-                    }
-                }
-                ("window_width", v) => {
-                    s.window_width = v
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|w| w.is_finite() && (480. ..=7680.).contains(w));
-                }
-                ("window_height", v) => {
-                    s.window_height = v
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|h| h.is_finite() && (300. ..=4320.).contains(h));
-                }
-                ("volume", v) => {
-                    s.volume = v
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0. ..=100.).contains(v));
-                }
-                ("speed", v) => {
-                    s.speed = v
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (MIN_SPEED..=MAX_SPEED).contains(v));
-                }
-                ("remember_speed", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.remember_speed = b;
-                    }
-                }
-                ("on_eof", "pause") => s.on_eof = OnEof::Pause,
-                ("on_eof", "next") => s.on_eof = OnEof::Next,
-                ("on_eof", "loop") => s.on_eof = OnEof::Loop,
-                ("seek_step", v) => {
-                    if let Ok(step) = v.parse::<f64>()
-                        && step.is_finite()
-                        && (1. ..=60.).contains(&step)
-                    {
-                        s.seek_step = step;
-                    }
-                }
-                ("hwdec", "auto-safe") => s.hwdec = Hwdec::AutoSafe,
-                ("hwdec", "no" | "off") => s.hwdec = Hwdec::Off,
-                ("resume_playback", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.resume_playback = b;
-                    }
-                }
-                ("sub_lang", "zh-hans") => s.sub_lang = SubLang::ZhHans,
-                ("sub_lang", "zh-hant") => s.sub_lang = SubLang::ZhHant,
-                ("sub_lang", "en") => s.sub_lang = SubLang::En,
-                ("sub_lang", "auto") => s.sub_lang = SubLang::Auto,
-                ("sub_scale", v) => {
-                    if let Ok(scale) = v.parse::<f64>()
-                        && scale.is_finite()
-                    {
-                        s.sub_scale = scale.clamp(0.5, 2.5);
-                    }
-                }
-                ("video_wheel", "volume") => s.video_wheel = VideoWheel::Volume,
-                ("video_wheel", "none") => s.video_wheel = VideoWheel::None,
-                ("single_click_pause", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.single_click_pause = b;
-                    }
-                }
-                ("photo_double_click_actual", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.photo_double_click_actual = b;
-                    }
-                }
-                ("fullscreen_hide_ms", v) => {
-                    if let Ok(ms) = v.parse::<u64>() {
-                        s.fullscreen_hide_ms = ms.clamp(1000, 10000);
-                    }
-                }
-                ("photo_default", "fit") => s.photo_default = PhotoDefault::Fit,
-                ("photo_default", "actual") => s.photo_default = PhotoDefault::Actual,
-                ("sort_by", "name") => s.sort_by = SortBy::Name,
-                ("sort_by", "modified") => s.sort_by = SortBy::Modified,
-                ("sort_by", "size") => s.sort_by = SortBy::Size,
-                ("sort_order", "asc") => s.sort_order = SortOrder::Asc,
-                ("sort_order", "desc") => s.sort_order = SortOrder::Desc,
-                ("screenshot_subs", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.screenshot_subs = b;
-                    }
-                }
-                ("always_on_top", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.always_on_top = b;
-                    }
-                }
-                ("photo_filmstrip", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.photo_filmstrip = b;
-                    }
-                }
-                ("disabled_plugins", v) => {
-                    s.disabled_plugins =
-                        v.split(',').filter_map(list_id).map(String::from).collect();
-                }
-                ("theme_id", v) => {
-                    let clean = sanitize_line_value(v);
-                    if !clean.is_empty() {
-                        s.theme_id = clean;
-                    }
-                }
-                ("active_preset", v) => {
-                    let clean = sanitize_line_value(v);
-                    if !clean.is_empty() {
-                        s.active_preset = clean;
-                    }
-                }
-                ("floating_dock", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.floating_dock = b;
-                    }
-                }
-                ("show_titlebar_meta", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.show_titlebar_meta = b;
-                    }
-                }
-                ("compact_controls", v) => {
-                    if let Some(b) = parse_bool(v) {
-                        s.compact_controls = b;
-                    }
-                }
-                ("hidden_dock_buttons", v) => {
-                    s.hidden_dock_buttons =
-                        v.split(',').filter_map(list_id).map(String::from).collect();
-                }
-                ("audio_device", v) => {
-                    let clean = sanitize_line_value(v);
-                    if !clean.is_empty() {
-                        s.audio_device = clean;
-                    }
-                }
-                ("ui_font_scale", v) => {
-                    if let Ok(scale) = v.parse::<f32>()
-                        && scale.is_finite()
-                    {
-                        s.ui_font_scale = scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
-                    }
-                }
-                ("auto_update", "auto" | "auto_download") => {
-                    s.auto_update = AutoUpdateMode::AutoDownload;
-                }
-                ("auto_update", "notify" | "notify_only") => {
-                    s.auto_update = AutoUpdateMode::NotifyOnly;
-                }
-                ("auto_update", "off" | "false" | "disabled") => {
-                    s.auto_update = AutoUpdateMode::Off;
-                }
-                // Legacy network keys (`proxy_mode`, `proxy_url`, `fake_ip_doh_fallback`,
-                // `doh_resolvers`) from older `settings.conf` files are silently ignored.
-                _ => {}
+            // Unknown keys, including the legacy network keys (`proxy_mode`, `proxy_url`,
+            // `fake_ip_doh_fallback`, `doh_resolvers`) of older files, are ignored.
+            if let Some(field) = FIELDS.iter().find(|f| f.key == k.trim()) {
+                (field.load)(&mut s, v.trim());
             }
         }
         s
@@ -435,157 +266,278 @@ impl Settings {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        let side = match self.directory_side {
-            Side::Left => "left",
-            Side::Right => "right",
-        };
-        let on_eof = match self.on_eof {
-            OnEof::Pause => "pause",
-            OnEof::Next => "next",
-            OnEof::Loop => "loop",
-        };
-        let hwdec = self.hwdec.mpv_value();
-        let sub_lang = match self.sub_lang {
-            SubLang::ZhHans => "zh-hans",
-            SubLang::ZhHant => "zh-hant",
-            SubLang::En => "en",
-            SubLang::Auto => "auto",
-        };
-        let video_wheel = match self.video_wheel {
-            VideoWheel::Volume => "volume",
-            VideoWheel::None => "none",
-        };
-        let photo_default = match self.photo_default {
-            PhotoDefault::Fit => "fit",
-            PhotoDefault::Actual => "actual",
-        };
-        let sort_by = match self.sort_by {
-            SortBy::Name => "name",
-            SortBy::Modified => "modified",
-            SortBy::Size => "size",
-        };
-        let sort_order = match self.sort_order {
-            SortOrder::Asc => "asc",
-            SortOrder::Desc => "desc",
-        };
         let mut text = String::new();
-        text.push_str(&format!("directory_side = {side}\n"));
-        text.push_str(&format!(
-            "directory_width = {:.0}\n",
-            self.directory_width
-                .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
-        ));
-        text.push_str(&format!("directory_open = {}\n", self.directory_open));
-        text.push_str(&format!(
-            "remember_window_size = {}\n",
-            self.remember_window_size
-        ));
-        if let (Some(w), Some(h)) = (self.window_width, self.window_height)
-            && w.is_finite()
-            && h.is_finite()
-        {
-            text.push_str(&format!("window_width = {:.0}\n", w.clamp(480., 7680.)));
-            text.push_str(&format!("window_height = {:.0}\n", h.clamp(300., 4320.)));
+        for field in FIELDS {
+            if let Some(value) = (field.save)(self) {
+                text.push_str(field.key);
+                text.push_str(" = ");
+                text.push_str(&value);
+                text.push('\n');
+            }
         }
-        if let Some(v) = self.volume
-            && v.is_finite()
-        {
-            text.push_str(&format!("volume = {:.0}\n", v.clamp(0., 100.)));
+        fs_util::atomic_write(path, &text)
+    }
+}
+
+/// Conf-file spelling of an enum setting. Every listed name is accepted on load;
+/// the first name listed for a variant is the one written.
+trait ConfEnum: Copy + PartialEq + 'static {
+    const NAMES: &'static [(&'static str, Self)];
+
+    fn from_conf(v: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(n, _)| *n == v).map(|(_, x)| *x)
+    }
+
+    fn conf_name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, x)| *x == self)
+            .map_or("", |(n, _)| *n)
+    }
+}
+
+impl ConfEnum for Side {
+    const NAMES: &'static [(&'static str, Self)] = &[("left", Side::Left), ("right", Side::Right)];
+}
+
+impl ConfEnum for OnEof {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("pause", OnEof::Pause),
+        ("next", OnEof::Next),
+        ("loop", OnEof::Loop),
+    ];
+}
+
+impl ConfEnum for Hwdec {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto-safe", Hwdec::AutoSafe),
+        ("no", Hwdec::Off),
+        ("off", Hwdec::Off),
+    ];
+}
+
+impl ConfEnum for SubLang {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("zh-hans", SubLang::ZhHans),
+        ("zh-hant", SubLang::ZhHant),
+        ("en", SubLang::En),
+        ("auto", SubLang::Auto),
+    ];
+}
+
+impl ConfEnum for VideoWheel {
+    const NAMES: &'static [(&'static str, Self)] =
+        &[("volume", VideoWheel::Volume), ("none", VideoWheel::None)];
+}
+
+impl ConfEnum for PhotoDefault {
+    const NAMES: &'static [(&'static str, Self)] =
+        &[("fit", PhotoDefault::Fit), ("actual", PhotoDefault::Actual)];
+}
+
+impl ConfEnum for SortBy {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("name", SortBy::Name),
+        ("modified", SortBy::Modified),
+        ("size", SortBy::Size),
+    ];
+}
+
+impl ConfEnum for SortOrder {
+    const NAMES: &'static [(&'static str, Self)] =
+        &[("asc", SortOrder::Asc), ("desc", SortOrder::Desc)];
+}
+
+impl ConfEnum for AutoUpdateMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", AutoUpdateMode::AutoDownload),
+        ("auto_download", AutoUpdateMode::AutoDownload),
+        ("notify", AutoUpdateMode::NotifyOnly),
+        ("notify_only", AutoUpdateMode::NotifyOnly),
+        ("off", AutoUpdateMode::Off),
+        ("false", AutoUpdateMode::Off),
+        ("disabled", AutoUpdateMode::Off),
+    ];
+}
+
+/// One `settings.conf` key: how its value is parsed into, and written from, [`Settings`].
+/// `save` returns `None` to omit the line. Invalid values leave the current value unchanged
+/// unless the field's `load` says otherwise.
+struct Field {
+    key: &'static str,
+    load: fn(&mut Settings, &str),
+    save: fn(&Settings) -> Option<String>,
+}
+
+macro_rules! field {
+    ($name:ident: bool) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Some(b) = parse_bool(v) {
+                    s.$name = b;
+                }
+            },
+            save: |s| Some(s.$name.to_string()),
         }
-        if let Some(v) = self.speed
-            && v.is_finite()
-        {
-            text.push_str(&format!("speed = {:.2}\n", v.clamp(MIN_SPEED, MAX_SPEED)));
+    };
+    ($name:ident: enum) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Some(x) = ConfEnum::from_conf(v) {
+                    s.$name = x;
+                }
+            },
+            save: |s| Some(s.$name.conf_name().to_owned()),
         }
-        text.push_str(&format!("remember_speed = {}\n", self.remember_speed));
-        text.push_str(&format!("on_eof = {on_eof}\n"));
-        let step = if self.seek_step.is_finite() {
-            (self.seek_step.clamp(1., 60.) * 100.).round() / 100.
+    };
+    ($name:ident: text or $default:expr) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                let clean = sanitize_line_value(v);
+                if !clean.is_empty() {
+                    s.$name = clean;
+                }
+            },
+            save: |s| {
+                let clean = sanitize_line_value(&s.$name);
+                Some(if clean.is_empty() {
+                    $default.to_owned()
+                } else {
+                    clean
+                })
+            },
+        }
+    };
+    ($name:ident: ids) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| s.$name = v.split(',').filter_map(list_id).map(String::from).collect(),
+            save: |s| join_id_list(&s.$name),
+        }
+    };
+    ($name:ident: load = $load:expr, save = $save:expr) => {
+        Field {
+            key: stringify!($name),
+            load: $load,
+            save: $save,
+        }
+    };
+}
+
+/// Every persisted setting, in file order. A struct field missing here fails
+/// `field_table_covers_every_settings_field`.
+const FIELDS: &[Field] = &[
+    field!(directory_side: enum),
+    field!(directory_width:
+    load = |s, v| {
+        if let Some(w) = parse_finite::<f32>(v) {
+            s.directory_width = w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
+        }
+    },
+    save = |s| Some(format!(
+        "{:.0}",
+        s.directory_width.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+    ))),
+    field!(directory_open: bool),
+    field!(remember_window_size: bool),
+    field!(window_width:
+        load = |s, v| s.window_width = parse_finite(v).filter(|w| WINDOW_WIDTH.contains(w)),
+        save = |s| saved_window_size(s).map(|(w, _)| format!("{w:.0}"))),
+    field!(window_height:
+        load = |s, v| s.window_height = parse_finite(v).filter(|h| WINDOW_HEIGHT.contains(h)),
+        save = |s| saved_window_size(s).map(|(_, h)| format!("{h:.0}"))),
+    field!(volume:
+        load = |s, v| s.volume = parse_finite(v).filter(|v| (0. ..=100.).contains(v)),
+        save = |s| s.volume.filter(|v| v.is_finite()).map(|v| format!("{:.0}", v.clamp(0., 100.)))),
+    field!(speed:
+        load = |s, v| s.speed = parse_finite(v).filter(|v| (MIN_SPEED..=MAX_SPEED).contains(v)),
+        save = |s| s.speed.filter(|v| v.is_finite()).map(|v| format!("{:.2}", v.clamp(MIN_SPEED, MAX_SPEED)))),
+    field!(remember_speed: bool),
+    field!(on_eof: enum),
+    field!(seek_step:
+    load = |s, v| {
+        if let Some(step) = parse_finite(v).filter(|step| (1. ..=60.).contains(step)) {
+            s.seek_step = step;
+        }
+    },
+    save = |s| {
+        let step = if s.seek_step.is_finite() {
+            (s.seek_step.clamp(1., 60.) * 100.).round() / 100.
         } else {
             5.
         };
-        if step.fract() == 0. {
-            text.push_str(&format!("seek_step = {step:.0}\n"));
-        } else {
-            text.push_str(&format!("seek_step = {step}\n"));
+        Some(if step.fract() == 0. { format!("{step:.0}") } else { step.to_string() })
+    }),
+    field!(hwdec: enum),
+    field!(resume_playback: bool),
+    field!(sub_lang: enum),
+    field!(sub_scale:
+        load = |s, v| {
+            if let Some(scale) = parse_finite::<f64>(v) {
+                s.sub_scale = scale.clamp(0.5, 2.5);
+            }
+        },
+        save = |s| Some(format!("{:.2}", s.sub_scale.clamp(0.5, 2.5)))),
+    field!(video_wheel: enum),
+    field!(single_click_pause: bool),
+    field!(photo_double_click_actual: bool),
+    field!(fullscreen_hide_ms:
+        load = |s, v| {
+            if let Ok(ms) = v.parse::<u64>() {
+                s.fullscreen_hide_ms = ms.clamp(1000, 10000);
+            }
+        },
+        save = |s| Some(s.fullscreen_hide_ms.clamp(1000, 10000).to_string())),
+    field!(photo_default: enum),
+    field!(sort_by: enum),
+    field!(sort_order: enum),
+    field!(screenshot_subs: bool),
+    field!(always_on_top: bool),
+    field!(photo_filmstrip: bool),
+    field!(disabled_plugins: ids),
+    field!(theme_id: text or DEFAULT_THEME_ID),
+    field!(active_preset: text or DEFAULT_PRESET_ID),
+    field!(floating_dock: bool),
+    field!(show_titlebar_meta: bool),
+    field!(compact_controls: bool),
+    field!(hidden_dock_buttons: ids),
+    field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
+    field!(ui_font_scale:
+    load = |s, v| {
+        if let Some(scale) = parse_finite::<f32>(v) {
+            s.ui_font_scale = scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
         }
-        text.push_str(&format!("hwdec = {hwdec}\n"));
-        text.push_str(&format!("resume_playback = {}\n", self.resume_playback));
-        text.push_str(&format!("sub_lang = {sub_lang}\n"));
-        text.push_str(&format!(
-            "sub_scale = {:.2}\n",
-            self.sub_scale.clamp(0.5, 2.5)
-        ));
-        text.push_str(&format!("video_wheel = {video_wheel}\n"));
-        text.push_str(&format!(
-            "single_click_pause = {}\n",
-            self.single_click_pause
-        ));
-        text.push_str(&format!(
-            "photo_double_click_actual = {}\n",
-            self.photo_double_click_actual
-        ));
-        text.push_str(&format!(
-            "fullscreen_hide_ms = {}\n",
-            self.fullscreen_hide_ms.clamp(1000, 10000)
-        ));
-        text.push_str(&format!("photo_default = {photo_default}\n"));
-        text.push_str(&format!("sort_by = {sort_by}\n"));
-        text.push_str(&format!("sort_order = {sort_order}\n"));
-        text.push_str(&format!("screenshot_subs = {}\n", self.screenshot_subs));
-        text.push_str(&format!("always_on_top = {}\n", self.always_on_top));
-        text.push_str(&format!("photo_filmstrip = {}\n", self.photo_filmstrip));
-        write_id_list(&mut text, "disabled_plugins", &self.disabled_plugins);
-        let theme_id = sanitize_line_value(&self.theme_id);
-        text.push_str(&format!(
-            "theme_id = {}\n",
-            if theme_id.is_empty() {
-                "graphite"
-            } else {
-                &theme_id
-            }
-        ));
-        let active_preset = sanitize_line_value(&self.active_preset);
-        text.push_str(&format!(
-            "active_preset = {}\n",
-            if active_preset.is_empty() {
-                "default"
-            } else {
-                &active_preset
-            }
-        ));
-        text.push_str(&format!("floating_dock = {}\n", self.floating_dock));
-        text.push_str(&format!(
-            "show_titlebar_meta = {}\n",
-            self.show_titlebar_meta
-        ));
-        text.push_str(&format!("compact_controls = {}\n", self.compact_controls));
-        write_id_list(&mut text, "hidden_dock_buttons", &self.hidden_dock_buttons);
-        let audio_device = sanitize_line_value(&self.audio_device);
-        text.push_str(&format!(
-            "audio_device = {}\n",
-            if audio_device.is_empty() {
-                "auto"
-            } else {
-                &audio_device
-            }
-        ));
-        let ui_font_scale = if self.ui_font_scale.is_finite() {
-            self.ui_font_scale
-                .clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    },
+    save = |s| {
+        let scale = if s.ui_font_scale.is_finite() {
+            s.ui_font_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
         } else {
             DEFAULT_UI_FONT_SCALE
         };
-        text.push_str(&format!("ui_font_scale = {ui_font_scale:.2}\n"));
-        let auto_update = match self.auto_update {
-            AutoUpdateMode::AutoDownload => "auto",
-            AutoUpdateMode::NotifyOnly => "notify",
-            AutoUpdateMode::Off => "off",
-        };
-        text.push_str(&format!("auto_update = {auto_update}\n"));
+        Some(format!("{scale:.2}"))
+    }),
+    field!(auto_update: enum),
+];
 
-        fs_util::atomic_write(path, &text)
-    }
+const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
+const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
+
+/// The window size is written only as a finite pair, clamped to the accepted range.
+fn saved_window_size(s: &Settings) -> Option<(f32, f32)> {
+    let (w, h) = (s.window_width?, s.window_height?);
+    (w.is_finite() && h.is_finite()).then(|| {
+        (
+            w.clamp(*WINDOW_WIDTH.start(), *WINDOW_WIDTH.end()),
+            h.clamp(*WINDOW_HEIGHT.start(), *WINDOW_HEIGHT.end()),
+        )
+    })
+}
+
+fn parse_finite<T: std::str::FromStr + Into<f64> + Copy>(v: &str) -> Option<T> {
+    v.parse::<T>().ok().filter(|x| (*x).into().is_finite())
 }
 
 fn list_id(id: &str) -> Option<&str> {
@@ -596,18 +548,9 @@ fn list_id(id: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-fn write_id_list(text: &mut String, key: &str, ids: &[String]) {
-    let mut ids = ids.iter().filter_map(|id| list_id(id));
-    if let Some(first) = ids.next() {
-        text.push_str(key);
-        text.push_str(" = ");
-        text.push_str(first);
-        for id in ids {
-            text.push(',');
-            text.push_str(id);
-        }
-        text.push('\n');
-    }
+fn join_id_list(ids: &[String]) -> Option<String> {
+    let ids: Vec<&str> = ids.iter().filter_map(|id| list_id(id)).collect();
+    (!ids.is_empty()).then(|| ids.join(","))
 }
 
 fn sanitize_line_value(v: &str) -> String {
@@ -629,8 +572,8 @@ fn parse_bool(v: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoUpdateMode, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_UI_FONT_SCALE,
-        OnEof, PhotoDefault, Settings, Side, SubLang, VideoWheel,
+        AutoUpdateMode, ConfEnum, DEFAULT_UI_FONT_SCALE, FIELDS, Hwdec, MAX_DIRECTORY_WIDTH,
+        MAX_UI_FONT_SCALE, OnEof, PhotoDefault, Settings, Side, SubLang, VideoWheel,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -748,5 +691,84 @@ mod tests {
         assert_eq!(loaded.hidden_dock_buttons, ["loop"]);
         assert_eq!(loaded.volume, settings.volume);
         assert_eq!(loaded.always_on_top, settings.always_on_top);
+    }
+    #[test]
+    fn saved_file_matches_previous_format() {
+        let dir = crate::test_util::TestDir::new("settings-format");
+        let file = dir.join("settings.conf");
+        Settings {
+            window_width: Some(1280.4),
+            window_height: Some(800.),
+            volume: Some(55.),
+            speed: Some(1.25),
+            seek_step: 2.5,
+            disabled_plugins: vec!["a".into(), "b".into()],
+            ..Settings::default()
+        }
+        .save_to(&file)
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text,
+            "directory_side = left\ndirectory_width = 288\ndirectory_open = true\n\
+             remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\nvolume = 55\n\
+             speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
+             hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
+             video_wheel = volume\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
+             fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
+             screenshot_subs = true\nalways_on_top = false\nphoto_filmstrip = true\n\
+             disabled_plugins = a,b\ntheme_id = graphite\nactive_preset = default\n\
+             floating_dock = false\nshow_titlebar_meta = true\ncompact_controls = false\n\
+             audio_device = auto\nui_font_scale = 1.00\nauto_update = auto\n"
+        );
+    }
+
+    #[test]
+    fn field_table_covers_every_settings_field() {
+        // `{:#?}` prints one `name: value` line per struct field at four-space indent.
+        let debug = format!("{:#?}", Settings::default());
+        let struct_fields: Vec<&str> = debug
+            .lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .filter(|line| !line.starts_with(' '))
+            .filter_map(|line| line.split_once(':').map(|(name, _)| name))
+            .collect();
+        let keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
+        assert_eq!(
+            keys, struct_fields,
+            "settings.conf keys must follow struct order"
+        );
+    }
+
+    #[test]
+    fn conf_enum_names_cover_every_variant_and_alias() {
+        fn written<T: ConfEnum + std::fmt::Debug>(variants: &[T]) {
+            for v in variants {
+                assert!(!v.conf_name().is_empty(), "{v:?} has no conf name");
+                assert_eq!(T::from_conf(v.conf_name()), Some(*v));
+            }
+        }
+        written(&[Side::Left, Side::Right]);
+        written(&[OnEof::Pause, OnEof::Next, OnEof::Loop]);
+        written(&[Hwdec::AutoSafe, Hwdec::Off]);
+        written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
+        written(&[VideoWheel::Volume, VideoWheel::None]);
+        written(&[PhotoDefault::Fit, PhotoDefault::Actual]);
+        written(&[SortBy::Name, SortBy::Modified, SortBy::Size]);
+        written(&[SortOrder::Asc, SortOrder::Desc]);
+        written(&[
+            AutoUpdateMode::AutoDownload,
+            AutoUpdateMode::NotifyOnly,
+            AutoUpdateMode::Off,
+        ]);
+        // Written spellings stay stable for existing files and mpv.
+        assert_eq!(Hwdec::Off.conf_name(), Hwdec::Off.mpv_value());
+        assert_eq!(Hwdec::AutoSafe.conf_name(), Hwdec::AutoSafe.mpv_value());
+        assert_eq!(AutoUpdateMode::NotifyOnly.conf_name(), "notify");
+        assert_eq!(Hwdec::from_conf("off"), Some(Hwdec::Off));
+        assert_eq!(
+            AutoUpdateMode::from_conf("disabled"),
+            Some(AutoUpdateMode::Off)
+        );
     }
 }
