@@ -149,7 +149,7 @@ pub(super) fn settings_tracks(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let s = m.settings();
-    let mut devices = m.session().audio_devices();
+    let mut devices = m.playback().audio_devices().to_vec();
     if !devices.iter().any(|d| d.name == "auto") {
         devices.insert(
             0,

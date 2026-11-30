@@ -639,6 +639,32 @@ mod tests {
     }
 
     #[test]
+    fn audio_device_list_is_published_as_an_event() {
+        use std::time::{Duration, Instant};
+
+        let session = Session::new().unwrap();
+        session.mpv.set_property_string("ao", "null").unwrap();
+        let mut events = session.events().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let devices = loop {
+            assert!(Instant::now() < deadline, "no AudioDevices event");
+            match events.try_recv() {
+                Ok(update) => {
+                    if let SessionEvent::AudioDevices(list) = &update.event {
+                        // Global, like volume: delivered before any file is loaded.
+                        assert_eq!(update.playlist_entry_id, None);
+                        break list.clone();
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        assert!(!devices.is_empty());
+        assert_eq!(devices, session.audio_devices());
+        session.shutdown();
+    }
+
+    #[test]
     fn switching_between_same_resolution_videos_preserves_video_size() {
         use std::time::{Duration, Instant};
 

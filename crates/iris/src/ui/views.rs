@@ -247,6 +247,9 @@ pub(in crate::ui) const fn dirty_regions_for_playback(
         out.viewport = true;
         out.dock = true;
     }
+    if changes.audio_devices_changed {
+        out.settings |= vis.settings_open;
+    }
     if changes.ended_settled {
         out.sidebar = true;
         out.viewport = true;
@@ -619,6 +622,17 @@ mod tests {
             dirty_regions_for_playback(&idle, true, false, UiVisibility::default()),
             DirtyRegions::NONE
         );
+
+        // 7. Audio device hotplug: only the open settings page and audio popover read the list.
+        let devices = PlaybackDomainChanges {
+            audio_devices_changed: true,
+            ..idle
+        };
+        assert_eq!(
+            dirty_regions_for_playback(&devices, false, false, UiVisibility::default()),
+            DirtyRegions::NONE
+        );
+        assert!(dirty_regions_for_playback(&devices, false, false, vis).settings);
     }
 
     #[test]

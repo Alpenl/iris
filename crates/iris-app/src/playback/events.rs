@@ -71,6 +71,10 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
                     changes.loaded_or_reconfigured = true;
                 }
                 SessionEvent::CacheDuration(_) => saw_cache_duration = true,
+                SessionEvent::AudioDevices(list) => {
+                    self.audio_devices.clone_from(list);
+                    changes.audio_devices_changed = true;
+                }
                 SessionEvent::Error(code) => last_error = Some(*code),
                 _ => changes.other_session_changed = true,
             }
