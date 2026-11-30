@@ -14,6 +14,8 @@ libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `
 
 发行工作流在编译作业运行 `package.py --prepare-only`。签名作业在独立 runner 接收产物，导入签名凭据后运行 `package.py --resume --package-only`。用同一输出目录和参数可继续已完成准备的打包任务。默认将许可和对应源码作为发行附件；本地流程可通过 `--mode local` 运行。
 
+播放列表探测耗时可用 `RUST_LOG=iris_core::player::relay=debug` 查看；仅在探测完成（成功或失败）后输出，跳过探测时不输出。
+
 ## 测试素材
 
 脚本都把素材写到 `test-media/`（已忽略，不进仓库）。

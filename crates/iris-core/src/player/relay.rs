@@ -51,6 +51,21 @@ const RELAY_WORKERS: usize = budget::MEDIA_RELAY_WORKERS_PER_RELAY;
 const GLOBAL_WORKERS: usize = budget::MEDIA_RELAY_WORKERS_GLOBAL;
 const SLOT_WAIT: Duration = Duration::from_secs(1);
 
+struct ProbeTimer {
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl Drop for ProbeTimer {
+    fn drop(&mut self) {
+        log::debug!(
+            "playlist probe completed: outcome={} elapsed_ms={:.3}",
+            self.outcome,
+            self.started.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+}
+
 #[derive(Default)]
 struct RelayCounts {
     listeners: usize,
@@ -663,6 +678,10 @@ impl Service {
             return Ok(None);
         }
         let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let mut probe_timer = ProbeTimer {
+            started: Instant::now(),
+            outcome: "failed",
+        };
         let mut response = self.open(
             source.clone(),
             "GET",
@@ -688,7 +707,10 @@ impl Service {
             }
             used += n;
         }
-        if is_hls(&prefix[..used]) {
+        let hls = is_hls(&prefix[..used]);
+        probe_timer.outcome = if hls { "hls" } else { "non_hls" };
+        drop(probe_timer);
+        if hls {
             Ok(Some(self.routes.seal(
                 &source,
                 RouteKind::Playlist,

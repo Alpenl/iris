@@ -21,6 +21,68 @@ use super::super::relay::Service;
 use super::super::scoped;
 use super::references::{disable_hls, enable_hls};
 
+struct DispatchTimer {
+    started: Instant,
+    event: &'static str,
+}
+
+fn dispatch_event_label(event: &Event) -> &'static str {
+    match event {
+        Event::Shutdown => "shutdown",
+        Event::CommandReply { .. } => "command_reply",
+        Event::GetPropertyReply { .. } => "get_property_reply",
+        Event::Log { .. } => "log",
+        Event::StartFile(_) => "start_file",
+        Event::EndFile { .. } => "end_file",
+        Event::FileLoaded => "file_loaded",
+        Event::VideoReconfig => "video_reconfig",
+        Event::AudioReconfig => "audio_reconfig",
+        Event::Seek => "seek",
+        Event::PlaybackRestart => "playback_restart",
+        Event::PropertyChange { .. } => "property_change",
+        Event::QueueOverflow => "queue_overflow",
+        Event::Hook {
+            userdata: HOOK_LOAD,
+            ..
+        } => "hook_load",
+        Event::Hook {
+            userdata: HOOK_PRELOADED,
+            ..
+        } => "hook_preloaded",
+        Event::Hook { .. } => "hook_other",
+        Event::Other(_) => "other",
+    }
+}
+
+fn dispatch_is_slow(elapsed: Duration) -> bool {
+    elapsed > Duration::from_millis(50)
+}
+
+impl DispatchTimer {
+    fn new(event: &Event) -> Self {
+        Self {
+            started: Instant::now(),
+            event: dispatch_event_label(event),
+        }
+    }
+
+    fn report(&self, elapsed: Duration) {
+        if dispatch_is_slow(elapsed) {
+            log::warn!(
+                "mpv dispatch slow: event={} elapsed_ms={:.3}",
+                self.event,
+                elapsed.as_secs_f64() * 1000.0,
+            );
+        }
+    }
+}
+
+impl Drop for DispatchTimer {
+    fn drop(&mut self) {
+        self.report(self.started.elapsed());
+    }
+}
+
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
 
@@ -134,6 +196,7 @@ pub(in crate::player) fn spawn_event_pump(
             let Some(raw) = mpv.wait_event(-1.0) else {
                 continue;
             };
+            let _dispatch_timer = DispatchTimer::new(&raw);
             let scope = match &raw {
                 Event::Shutdown => {
                     pump_recovery.on_shutdown();
@@ -359,5 +422,64 @@ impl SessionEvent {
             } => Self::Error(error),
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_warns_strictly_above_fifty_ms() {
+        let threshold = Duration::from_millis(50);
+        assert!(!dispatch_is_slow(threshold - Duration::from_nanos(1)));
+        assert!(!dispatch_is_slow(threshold));
+        assert!(dispatch_is_slow(threshold + Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn dispatch_tags_exclude_payloads_and_distinguish_hooks() {
+        for (event, tag) in [
+            (
+                Event::Hook {
+                    userdata: HOOK_LOAD,
+                    id: 99,
+                },
+                "hook_load",
+            ),
+            (
+                Event::Hook {
+                    userdata: HOOK_PRELOADED,
+                    id: 99,
+                },
+                "hook_preloaded",
+            ),
+            (
+                Event::Hook {
+                    userdata: 999,
+                    id: 99,
+                },
+                "hook_other",
+            ),
+            (
+                Event::Log {
+                    prefix: "secret".into(),
+                    level: "secret".into(),
+                    text: "secret".into(),
+                },
+                "log",
+            ),
+            (
+                Event::PropertyChange {
+                    id: 99,
+                    name: "secret".into(),
+                    value: Value::Str("secret".into()),
+                },
+                "property_change",
+            ),
+            (Event::Other(999), "other"),
+        ] {
+            assert_eq!(dispatch_event_label(&event), tag);
+        }
     }
 }
