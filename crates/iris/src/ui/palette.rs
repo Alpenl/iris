@@ -54,233 +54,122 @@ struct PaletteEntry {
     target: PaletteTarget,
 }
 
+impl PaletteEntry {
+    fn new(title: impl Into<String>, badge: impl Into<String>, target: PaletteTarget) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: None,
+            badge: badge.into(),
+            shortcut: None,
+            target,
+        }
+    }
+
+    fn sub(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    fn keys(mut self, shortcut: Option<String>) -> Self {
+        self.shortcut = shortcut;
+        self
+    }
+}
+
 fn palette_selected_index(palette_index: usize, entry_count: usize) -> Option<usize> {
     (entry_count > 0).then(|| palette_index.min(entry_count - 1))
 }
 
 impl WindowShell {
-    fn palette_entries(&self) -> Vec<PaletteEntry> {
-        use super::strings::{actions::action_title, chrome};
-        let live_key = |id: &str| self.key_hint(id).map(|s| s.to_string());
+    fn live_key(&self, id: &str) -> Option<String> {
+        self.key_hint(id).map(|s| s.to_string())
+    }
 
-        let mut entries = vec![
-            PaletteEntry {
-                title: action_title("open_file").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("open_file"),
-                target: PaletteTarget::Host("open"),
-            },
-            PaletteEntry {
-                title: chrome::OPEN_STREAM_LABEL.into(),
-                subtitle: Some("原生直连播放 HTTP / HTTPS 视频、HLS 或远程照片".into()),
-                badge: "网络".into(),
-                shortcut: live_key("open_url"),
-                target: PaletteTarget::OpenUrl,
-            },
-            PaletteEntry {
-                title: format!(
+    /// A keymap action routed to a host target, titled and badged like its shortcut row.
+    fn action_entry(&self, id: &str, badge: &str, target: &'static str) -> PaletteEntry {
+        use super::strings::actions::action_title;
+        PaletteEntry::new(action_title(id), badge, PaletteTarget::Host(target))
+            .keys(self.live_key(id))
+    }
+
+    /// Fixed host entries, in display order.
+    fn builtin_palette_entries(&self) -> Vec<PaletteEntry> {
+        use super::strings::chrome;
+        use PaletteTarget::Host;
+        vec![
+            self.action_entry("open_file", "内核", "open"),
+            PaletteEntry::new(chrome::OPEN_STREAM_LABEL, "网络", PaletteTarget::OpenUrl)
+                .sub("原生直连播放 HTTP / HTTPS 视频、HLS 或远程照片")
+                .keys(self.live_key("open_url")),
+            PaletteEntry::new(
+                format!(
                     "{}（清除无边框与插件主题覆盖）",
                     chrome::RESET_APPEARANCE_LABEL
                 ),
-                subtitle: Some("一键停用异常外观插件、恢复标题栏与默认石墨配色".into()),
-                badge: "安全".into(),
-                shortcut: None,
-                target: PaletteTarget::ResetAppearance,
-            },
-            PaletteEntry {
-                title: "检查客户端更新".into(),
-                subtitle: Some(format!(
-                    "当前版本 v{} · 从 GitHub Releases 检查并准备最新正式版",
-                    env!("CARGO_PKG_VERSION")
-                )),
-                badge: "更新".into(),
-                shortcut: None,
-                target: PaletteTarget::Host("check_updates"),
-            },
-            PaletteEntry {
-                title: "从 GitHub 安装插件…".into(),
-                subtitle: Some(
-                    "输入 npm 风格简写（owner/repo、#tag）或 GitHub 链接安装社区插件".into(),
-                ),
-                badge: "插件".into(),
-                shortcut: None,
-                target: PaletteTarget::Host("install_github_plugin"),
-            },
-            PaletteEntry {
-                title: "检查 GitHub 插件更新".into(),
-                subtitle: Some("巡检全部从 GitHub 安装且未锁版本的插件是否有新版本".into()),
-                badge: "插件".into(),
-                shortcut: None,
-                target: PaletteTarget::Host("check_plugin_updates"),
-            },
-            PaletteEntry {
-                title: action_title("toggle_pause").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("toggle_pause"),
-                target: PaletteTarget::Host("toggle_pause"),
-            },
-            PaletteEntry {
-                title: action_title("toggle_mute").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("toggle_mute"),
-                target: PaletteTarget::Host("toggle_mute"),
-            },
-            PaletteEntry {
-                title: action_title("toggle_loop").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("toggle_loop"),
-                target: PaletteTarget::Host("toggle_loop"),
-            },
-            PaletteEntry {
-                title: action_title("cycle_ab_loop").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("cycle_ab_loop"),
-                target: PaletteTarget::Host("cycle_ab_loop"),
-            },
-            PaletteEntry {
-                title: action_title("clear_ab_loop").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("clear_ab_loop"),
-                target: PaletteTarget::Host("clear_ab_loop"),
-            },
-            PaletteEntry {
-                title: action_title("cycle_aspect").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("cycle_aspect"),
-                target: PaletteTarget::Host("cycle_aspect"),
-            },
-            PaletteEntry {
-                title: action_title("rotate_cw").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("rotate_cw"),
-                target: PaletteTarget::Host("rotate_cw"),
-            },
-            PaletteEntry {
-                title: action_title("take_screenshot").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("take_screenshot"),
-                target: PaletteTarget::Host("screenshot"),
-            },
-            PaletteEntry {
-                title: chrome::MEDIA_INFO_LABEL.into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("toggle_info"),
-                target: PaletteTarget::Host("info"),
-            },
-            PaletteEntry {
-                title: "切换侧栏视图（目录 / 数据源 / 队列 / 插件）".into(),
-                subtitle: Some(format!(
-                    "当前侧栏视图：{}",
-                    super::strings::presets::sidebar_mode_label(self.catalog().sidebar_mode())
-                )),
-                badge: "工作区".into(),
-                shortcut: None,
-                target: PaletteTarget::Host("toggle_sidebar_mode"),
-            },
-            PaletteEntry {
-                title: action_title("toggle_directory").into(),
-                subtitle: None,
-                badge: "工作区".into(),
-                shortcut: live_key("toggle_directory"),
-                target: PaletteTarget::Host("toggle_directory"),
-            },
-            PaletteEntry {
-                title: action_title("toggle_search").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("toggle_search"),
-                target: PaletteTarget::Host("search"),
-            },
-            PaletteEntry {
-                title: action_title("refresh_directory").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("refresh_directory"),
-                target: PaletteTarget::Host("refresh"),
-            },
-            PaletteEntry {
-                title: action_title("cycle_preset").into(),
-                subtitle: None,
-                badge: "预设".into(),
-                shortcut: live_key("cycle_preset"),
-                target: PaletteTarget::Host("cycle_preset"),
-            },
-            PaletteEntry {
-                title: "预设：将当前状态保存为新预设…".into(),
-                subtitle: Some("保存当前窗口布局、主题、播放策略与插件组合".into()),
-                badge: "预设".into(),
-                shortcut: None,
-                target: PaletteTarget::SavePreset,
-            },
-            PaletteEntry {
-                title: "书签：固定当前目录到常驻书签".into(),
-                subtitle: None,
-                badge: "书签".into(),
-                shortcut: None,
-                target: PaletteTarget::PinLocation,
-            },
-            PaletteEntry {
-                title: action_title("open_settings").into(),
-                subtitle: None,
-                badge: "内核".into(),
-                shortcut: live_key("open_settings"),
-                target: PaletteTarget::Host("settings"),
-            },
-            PaletteEntry {
-                title: "管理快捷键方案与按键录制…".into(),
-                subtitle: None,
-                badge: "设置".into(),
-                shortcut: None,
-                target: PaletteTarget::Host("shortcuts"),
-            },
-            PaletteEntry {
-                title: "管理插件…".into(),
-                subtitle: None,
-                badge: "插件".into(),
-                shortcut: None,
-                target: PaletteTarget::Host("plugins"),
-            },
-        ];
+                "安全",
+                PaletteTarget::ResetAppearance,
+            )
+            .sub("一键停用异常外观插件、恢复标题栏与默认石墨配色"),
+            PaletteEntry::new("检查客户端更新", "更新", Host("check_updates")).sub(format!(
+                "当前版本 v{} · 从 GitHub Releases 检查并准备最新正式版",
+                env!("CARGO_PKG_VERSION")
+            )),
+            PaletteEntry::new("从 GitHub 安装插件…", "插件", Host("install_github_plugin"))
+                .sub("输入 npm 风格简写（owner/repo、#tag）或 GitHub 链接安装社区插件"),
+            PaletteEntry::new("检查 GitHub 插件更新", "插件", Host("check_plugin_updates"))
+                .sub("巡检全部从 GitHub 安装且未锁版本的插件是否有新版本"),
+            self.action_entry("toggle_pause", "内核", "toggle_pause"),
+            self.action_entry("toggle_mute", "内核", "toggle_mute"),
+            self.action_entry("toggle_loop", "内核", "toggle_loop"),
+            self.action_entry("cycle_ab_loop", "内核", "cycle_ab_loop"),
+            self.action_entry("clear_ab_loop", "内核", "clear_ab_loop"),
+            self.action_entry("cycle_aspect", "内核", "cycle_aspect"),
+            self.action_entry("rotate_cw", "内核", "rotate_cw"),
+            self.action_entry("take_screenshot", "内核", "screenshot"),
+            PaletteEntry::new(chrome::MEDIA_INFO_LABEL, "内核", Host("info"))
+                .keys(self.live_key("toggle_info")),
+            PaletteEntry::new(
+                "切换侧栏视图（目录 / 数据源 / 队列 / 插件）",
+                "工作区",
+                Host("toggle_sidebar_mode"),
+            )
+            .sub(format!(
+                "当前侧栏视图：{}",
+                super::strings::presets::sidebar_mode_label(self.catalog().sidebar_mode())
+            )),
+            self.action_entry("toggle_directory", "工作区", "toggle_directory"),
+            self.action_entry("toggle_search", "内核", "search"),
+            self.action_entry("refresh_directory", "内核", "refresh"),
+            self.action_entry("cycle_preset", "预设", "cycle_preset"),
+            PaletteEntry::new(
+                "预设：将当前状态保存为新预设…",
+                "预设",
+                PaletteTarget::SavePreset,
+            )
+            .sub("保存当前窗口布局、主题、播放策略与插件组合"),
+            PaletteEntry::new(
+                "书签：固定当前目录到常驻书签",
+                "书签",
+                PaletteTarget::PinLocation,
+            ),
+            self.action_entry("open_settings", "内核", "settings"),
+            PaletteEntry::new("管理快捷键方案与按键录制…", "设置", Host("shortcuts")),
+            PaletteEntry::new("管理插件…", "插件", Host("plugins")),
+        ]
+    }
 
-        if let UpdaterState::ReadyToRestart {
-            info,
-            can_replace_in_place: true,
-            ..
-        } = self.app.updater_state()
-        {
-            entries.insert(
-                0,
-                PaletteEntry {
-                    title: format!("立即重启并更新至 Iris v{}", info.version),
-                    subtitle: Some("新版本已完成 SHA-256 校验，立即原地替换并重新启动".into()),
-                    badge: "更新".into(),
-                    shortcut: None,
-                    target: PaletteTarget::Host("apply_update"),
-                },
-            );
-        }
-
+    /// Entries derived from live state: plugin sources, presets, themes, bookmarks
+    /// and plugin commands, appended after the built-ins.
+    fn dynamic_palette_entries(&self, entries: &mut Vec<PaletteEntry>) {
         for (pid, spec) in self.plugins().source_providers() {
-            entries.push(PaletteEntry {
-                title: format!("数据源：添加{}…", spec.label),
-                subtitle: None,
-                badge: "数据源".into(),
-                shortcut: None,
-                target: PaletteTarget::Plugin {
+            entries.push(PaletteEntry::new(
+                format!("数据源：添加{}…", spec.label),
+                "数据源",
+                PaletteTarget::Plugin {
                     plugin_id: pid,
                     command_id: spec.add_command_id,
                 },
-            });
+            ));
         }
 
         for preset in self.presets().list() {
@@ -290,16 +179,17 @@ impl WindowShell {
                 ""
             };
             let desc = super::strings::presets::preset_description(preset);
-            entries.push(PaletteEntry {
-                title: format!(
+            let mut entry = PaletteEntry::new(
+                format!(
                     "预设：切换到 {}{cur}",
                     super::strings::presets::preset_name(preset)
                 ),
-                subtitle: (!desc.is_empty()).then(|| desc.to_string()),
-                badge: "预设".into(),
-                shortcut: live_key(&format!("preset:{}", preset.id)),
-                target: PaletteTarget::Preset(preset.id.clone()),
-            });
+                "预设",
+                PaletteTarget::Preset(preset.id.clone()),
+            )
+            .keys(self.live_key(&format!("preset:{}", preset.id)));
+            entry.subtitle = (!desc.is_empty()).then(|| desc.to_string());
+            entries.push(entry);
         }
 
         for th in BUILTIN_THEMES {
@@ -308,54 +198,83 @@ impl WindowShell {
             } else {
                 ""
             };
-            entries.push(PaletteEntry {
-                title: format!("主题：切换到 {}{cur}", th.name),
-                subtitle: Some(th.description.into()),
-                badge: "主题".into(),
-                shortcut: None,
-                target: PaletteTarget::Theme(th.id),
-            });
+            entries.push(
+                PaletteEntry::new(
+                    format!("主题：切换到 {}{cur}", th.name),
+                    "主题",
+                    PaletteTarget::Theme(th.id),
+                )
+                .sub(th.description),
+            );
         }
 
         for (pid, pname, src) in self.plugins().media_sources() {
-            entries.push(PaletteEntry {
-                title: format!("数据源：浏览 {} · {}", pname, src.name),
-                subtitle: src.subtitle.clone(),
-                badge: pname.to_string(),
-                shortcut: None,
-                target: PaletteTarget::BrowsePluginSource {
+            let mut entry = PaletteEntry::new(
+                format!("数据源：浏览 {} · {}", pname, src.name),
+                pname,
+                PaletteTarget::BrowsePluginSource {
                     plugin_id: pid.to_string(),
                     source_id: src.id.clone(),
                 },
-            });
+            );
+            entry.subtitle = src.subtitle.clone();
+            entries.push(entry);
         }
 
         for bm in self.catalog().bookmarks() {
-            entries.push(PaletteEntry {
-                title: format!("书签：打开 {}", bm.name),
-                subtitle: Some(bm.uri.to_uri_string()),
-                badge: "书签".into(),
-                shortcut: None,
-                target: PaletteTarget::Bookmark(bm.clone()),
-            });
+            entries.push(
+                PaletteEntry::new(
+                    format!("书签：打开 {}", bm.name),
+                    "书签",
+                    PaletteTarget::Bookmark(bm.clone()),
+                )
+                .sub(bm.uri.to_uri_string()),
+            );
         }
 
         for (pid, pname, cmd) in self.plugins().commands() {
-            entries.push(PaletteEntry {
-                title: cmd.title.clone(),
-                subtitle: cmd.subtitle.clone(),
-                badge: pname.to_string(),
-                shortcut: live_key(&format!("plugin:{pid}:{}", cmd.id)).or_else(|| {
+            let shortcut = self
+                .live_key(&format!("plugin:{pid}:{}", cmd.id))
+                .or_else(|| {
                     cmd.shortcut_hint
                         .as_deref()
                         .map(|s| keymap::format_keystroke_display(s, IS_MACOS))
-                }),
-                target: PaletteTarget::Plugin {
+                });
+            let mut entry = PaletteEntry::new(
+                cmd.title.clone(),
+                pname,
+                PaletteTarget::Plugin {
                     plugin_id: pid.to_string(),
                     command_id: cmd.id.clone(),
                 },
-            });
+            )
+            .keys(shortcut);
+            entry.subtitle = cmd.subtitle.clone();
+            entries.push(entry);
         }
+    }
+
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut entries = self.builtin_palette_entries();
+
+        if let UpdaterState::ReadyToRestart {
+            info,
+            can_replace_in_place: true,
+            ..
+        } = self.app.updater_state()
+        {
+            entries.insert(
+                0,
+                PaletteEntry::new(
+                    format!("立即重启并更新至 Iris v{}", info.version),
+                    "更新",
+                    PaletteTarget::Host("apply_update"),
+                )
+                .sub("新版本已完成 SHA-256 校验，立即原地替换并重新启动"),
+            );
+        }
+
+        self.dynamic_palette_entries(&mut entries);
 
         let q = self.text_inputs.palette_input.text().trim().to_lowercase();
         if !q.is_empty() {

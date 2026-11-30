@@ -2,8 +2,8 @@
 //! keystroke recorder interceptor, scope conflict alerts, and rebindable rows.
 
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    App, Context, Div, Entity, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 use iris_app::ShortcutRecordOutcome;
@@ -93,6 +93,190 @@ impl WindowShell {
     }
 }
 
+type ActionGroups = Vec<(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)>;
+
+/// Built-in keymap actions grouped by category, in first-seen order.
+fn grouped_actions() -> ActionGroups {
+    let mut categories: ActionGroups = Vec::new();
+    for entry in keymap::actions() {
+        if let Some((_, list)) = categories.iter_mut().find(|(c, _)| *c == entry.category) {
+            list.push(entry);
+        } else {
+            categories.push((entry.category, vec![entry]));
+        }
+    }
+    categories
+}
+
+/// Human label for the target currently being recorded.
+fn recording_label(m: &WindowShell, rec: &str) -> String {
+    if keymap::find_action(rec).is_some() {
+        super::super::strings::actions::action_title(rec).to_string()
+    } else if let Some(pid) = rec.strip_prefix("preset:") {
+        format!(
+            "切换到预设 · {}",
+            super::super::strings::presets::preset_name_by_id(m.presets(), pid)
+        )
+    } else if let Some(rest) = rec.strip_prefix("plugin:") {
+        m.plugins()
+            .commands()
+            .into_iter()
+            .find(|(pid, _, spec)| {
+                rest.strip_prefix(*pid)
+                    .and_then(|tail| tail.strip_prefix(':'))
+                    == Some(spec.id.as_str())
+            })
+            .map(|(_, pname, spec)| format!("{pname} · {}", spec.title))
+            .unwrap_or_else(|| rec.to_owned())
+    } else {
+        rec.to_owned()
+    }
+}
+
+/// Section title with the underline shared by every shortcut group.
+fn rows_section(label: impl Into<SharedString>, t: ThemeTokens) -> Div {
+    div().flex().flex_col().gap(px(4.)).child(
+        section_label(label, t)
+            .pb(px(4.))
+            .border_b_1()
+            .border_color(t.line),
+    )
+}
+
+/// Inline notice strip used for the recording and conflict banners.
+fn banner(border: Rgba, bg: Rgba, t: ThemeTokens) -> Div {
+    div()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(t.radius_md)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+}
+
+fn scheme_header(
+    model: &Entity<WindowShell>,
+    cur_scheme: KeymapScheme,
+    has_any_overrides: bool,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    let title_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(t.text_md)
+                        .text_color(t.text)
+                        .child("快捷键方案与自定义录制"),
+                )
+                .child(div().text_size(t.text_sm).text_color(t.text_faint).child(
+                    super::super::strings::actions::keymap_scheme_description(cur_scheme),
+                )),
+        )
+        .child(
+            chip_button("reset-all-shortcuts", "全部恢复默认", has_any_overrides, t).on_click(
+                model_listener(model, |this, _, w, cx| {
+                    this.overlays.recording_shortcut = None;
+                    this.overlays.shortcut_conflict = None;
+                    let wb = this.app.reset_all_shortcuts();
+                    this.focus.focus(w);
+                    let regions = this.apply_workbench_changes(wb, Some(w), cx);
+                    this.notify_regions(regions, cx);
+                    this.show_toast("已将全部快捷键恢复为当前方案默认值", cx);
+                }),
+            ),
+        );
+    let schemes: Vec<_> = KeymapScheme::ALL
+        .iter()
+        .map(|&s| (super::super::strings::actions::keymap_scheme_label(s), s))
+        .collect();
+    let switcher = segmented(
+        "keymap-scheme",
+        &schemes,
+        cur_scheme,
+        t,
+        model,
+        |this, scheme, w, cx| {
+            if this.overlays.recording_shortcut.take().is_some() {
+                this.focus.focus(w);
+            }
+            this.overlays.shortcut_conflict = None;
+            let wb = this.app.set_keymap_scheme(scheme);
+            let regions = this.apply_workbench_changes(wb, Some(w), cx);
+            this.notify_regions(regions, cx);
+            this.show_toast(
+                format!(
+                    "已切换快捷键方案 · {}",
+                    super::super::strings::actions::keymap_scheme_label(scheme)
+                ),
+                cx,
+            );
+        },
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(title_row)
+        .child(switcher)
+}
+
+fn recording_banner(
+    model: &Entity<WindowShell>,
+    rec_label: String,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    banner(t.accent, t.selected, t)
+        .child(div().text_size(t.text_sm).text_color(t.text).child(format!(
+            "正在录制「{rec_label}」：请直接按下目标按键或组合键，按 Esc 取消"
+        )))
+        .child(
+            chip_button("cancel-rec-banner", "取消", false, t).on_click(model_listener(
+                model,
+                |this, _, w, cx| {
+                    this.overlays.recording_shortcut = None;
+                    this.focus.focus(w);
+                    this.notify_regions(
+                        DirtyRegions {
+                            root: true,
+                            settings: true,
+                            ..DirtyRegions::NONE
+                        },
+                        cx,
+                    );
+                },
+            )),
+        )
+}
+
+fn conflict_banner(model: &Entity<WindowShell>, msg: String, t: ThemeTokens) -> impl IntoElement {
+    banner(t.danger, t.window_bg, t)
+        .child(div().text_size(t.text_sm).text_color(t.danger).child(msg))
+        .child(
+            chip_button("dismiss-conflict-banner", "知道了", false, t).on_click(model_listener(
+                model,
+                |this, _, _, cx| {
+                    this.overlays.shortcut_conflict = None;
+                    this.notify_settings(cx);
+                },
+            )),
+        )
+}
+
 pub(super) fn settings_shortcuts(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
@@ -106,17 +290,7 @@ pub(super) fn settings_shortcuts(
         .recording_shortcut
         .as_ref()
         .map(|(id, _)| id.clone());
-    let conflict_banner = m.overlays.shortcut_conflict.clone();
-
-    let mut categories: Vec<(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)> =
-        Vec::new();
-    for entry in keymap::actions() {
-        if let Some((_, list)) = categories.iter_mut().find(|(c, _)| *c == entry.category) {
-            list.push(entry);
-        } else {
-            categories.push((entry.category, vec![entry]));
-        }
-    }
+    let conflict_msg = m.overlays.shortcut_conflict.clone();
 
     let preset_rows: Vec<(String, String)> = m
         .presets()
@@ -145,249 +319,62 @@ pub(super) fn settings_shortcuts(
         })
         .collect();
 
+    let rec_str = recording_id.as_deref();
+    let custom_row = |badge: &'static str| {
+        move |(target_id, title): (String, String)| {
+            render_shortcut_recorder_row(
+                model,
+                m,
+                target_id,
+                title,
+                Some(badge),
+                "Workspace".into(),
+                rec_str,
+                t,
+            )
+        }
+    };
+    let category_sections = grouped_actions().into_iter().map(|(cat, entries)| {
+        rows_section(
+            super::super::strings::actions::action_category_label(cat),
+            t,
+        )
+        .children(entries.into_iter().map(|entry| {
+            render_shortcut_recorder_row(
+                model,
+                m,
+                entry.id.to_string(),
+                super::super::strings::actions::action_title(entry.id).to_string(),
+                Some(scope_short_label(entry)),
+                entry.context.to_string(),
+                rec_str,
+                t,
+            )
+        }))
+    });
+
     div()
         .flex()
         .flex_col()
         .gap(px(14.))
+        .child(scheme_header(model, cur_scheme, has_any_overrides, t))
+        .when_some(rec_str, |d, rec| {
+            d.child(recording_banner(model, recording_label(m, rec), t))
+        })
+        .when_some(conflict_msg, |d, msg| {
+            d.child(conflict_banner(model, msg, t))
+        })
+        .children(category_sections)
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .pb(px(12.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(t.text_md)
-                                        .text_color(t.text)
-                                        .child("快捷键方案与自定义录制"),
-                                )
-                                .child(div().text_size(t.text_sm).text_color(t.text_faint).child(
-                                    super::super::strings::actions::keymap_scheme_description(
-                                        cur_scheme,
-                                    ),
-                                )),
-                        )
-                        .child(
-                            chip_button(
-                                "reset-all-shortcuts",
-                                "全部恢复默认",
-                                has_any_overrides,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                |this, _, w, cx| {
-                                    this.overlays.recording_shortcut = None;
-                                    this.overlays.shortcut_conflict = None;
-                                    let wb = this.app.reset_all_shortcuts();
-                                    this.focus.focus(w);
-                                    let regions = this.apply_workbench_changes(wb, Some(w), cx);
-                                    this.notify_regions(regions, cx);
-                                    this.show_toast("已将全部快捷键恢复为当前方案默认值", cx);
-                                },
-                            )),
-                        ),
-                )
-                .child({
-                    let schemes: Vec<_> = KeymapScheme::ALL
-                        .iter()
-                        .map(|&s| (super::super::strings::actions::keymap_scheme_label(s), s))
-                        .collect();
-                    segmented(
-                        "keymap-scheme",
-                        &schemes,
-                        cur_scheme,
-                        t,
-                        model,
-                        |this, scheme, w, cx| {
-                            if this.overlays.recording_shortcut.take().is_some() {
-                                this.focus.focus(w);
-                            }
-                            this.overlays.shortcut_conflict = None;
-                            let wb = this.app.set_keymap_scheme(scheme);
-                            let regions = this.apply_workbench_changes(wb, Some(w), cx);
-                            this.notify_regions(regions, cx);
-                            this.show_toast(
-                                format!(
-                                    "已切换快捷键方案 · {}",
-                                    super::super::strings::actions::keymap_scheme_label(scheme)
-                                ),
-                                cx,
-                            );
-                        },
-                    )
-                }),
-        )
-        .when_some(recording_id.clone(), |d, rec| {
-            let rec_label = if keymap::find_action(&rec).is_some() {
-                super::super::strings::actions::action_title(&rec).to_string()
-            } else if let Some(pid) = rec.strip_prefix("preset:") {
-                format!(
-                    "切换到预设 · {}",
-                    super::super::strings::presets::preset_name_by_id(m.presets(), pid)
-                )
-            } else if let Some(rest) = rec.strip_prefix("plugin:") {
-                m.plugins()
-                    .commands()
-                    .into_iter()
-                    .find(|(pid, _, spec)| {
-                        rest.strip_prefix(*pid)
-                            .and_then(|tail| tail.strip_prefix(':'))
-                            == Some(spec.id.as_str())
-                    })
-                    .map(|(_, pname, spec)| format!("{pname} · {}", spec.title))
-                    .unwrap_or_else(|| rec.clone())
-            } else {
-                rec.clone()
-            };
-            d.child(
-                div()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(t.radius_md)
-                    .bg(t.selected)
-                    .border_1()
-                    .border_color(t.accent)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().text_size(t.text_sm).text_color(t.text).child(format!(
-                        "正在录制「{rec_label}」：请直接按下目标按键或组合键，按 Esc 取消"
-                    )))
-                    .child(chip_button("cancel-rec-banner", "取消", false, t).on_click(
-                        model_listener(model, |this, _, w, cx| {
-                            this.overlays.recording_shortcut = None;
-                            this.focus.focus(w);
-                            this.notify_regions(
-                                DirtyRegions {
-                                    root: true,
-                                    settings: true,
-                                    ..DirtyRegions::NONE
-                                },
-                                cx,
-                            );
-                        }),
-                    )),
-            )
-        })
-        .when_some(conflict_banner, |d, msg| {
-            d.child(
-                div()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(t.radius_md)
-                    .bg(t.window_bg)
-                    .border_1()
-                    .border_color(t.danger)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().text_size(t.text_sm).text_color(t.danger).child(msg))
-                    .child(
-                        chip_button("dismiss-conflict-banner", "知道了", false, t).on_click(
-                            model_listener(model, |this, _, _, cx| {
-                                this.overlays.shortcut_conflict = None;
-                                this.notify_settings(cx);
-                            }),
-                        ),
-                    ),
-            )
-        })
-        .children({
-            let rec_str = recording_id.as_deref();
-            categories.into_iter().map(move |(cat, entries)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        section_label(
-                            super::super::strings::actions::action_category_label(cat),
-                            t,
-                        )
-                        .pb(px(4.))
-                        .border_b_1()
-                        .border_color(t.line),
-                    )
-                    .children(entries.into_iter().map(|entry| {
-                        render_shortcut_recorder_row(
-                            model,
-                            m,
-                            entry.id.to_string(),
-                            super::super::strings::actions::action_title(entry.id).to_string(),
-                            Some(scope_short_label(entry)),
-                            entry.context.to_string(),
-                            rec_str,
-                            t,
-                        )
-                    }))
-            })
-        })
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
+            rows_section("工作区预设快捷键", t)
                 .pt(px(4.))
-                .child(
-                    section_label("工作区预设快捷键", t)
-                        .pb(px(4.))
-                        .border_b_1()
-                        .border_color(t.line),
-                )
-                .children(preset_rows.into_iter().map(|(target_id, title)| {
-                    render_shortcut_recorder_row(
-                        model,
-                        m,
-                        target_id,
-                        title,
-                        Some("预设"),
-                        "Workspace".into(),
-                        recording_id.as_deref(),
-                        t,
-                    )
-                })),
+                .children(preset_rows.into_iter().map(custom_row("预设"))),
         )
         .when(!plugin_rows.is_empty(), |d| {
             d.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
+                rows_section("启用插件命令快捷键", t)
                     .pt(px(4.))
-                    .child(
-                        section_label("启用插件命令快捷键", t)
-                            .pb(px(4.))
-                            .border_b_1()
-                            .border_color(t.line),
-                    )
-                    .children(plugin_rows.into_iter().map(|(target_id, title)| {
-                        render_shortcut_recorder_row(
-                            model,
-                            m,
-                            target_id,
-                            title,
-                            Some("插件"),
-                            "Workspace".into(),
-                            recording_id.as_deref(),
-                            t,
-                        )
-                    })),
+                    .children(plugin_rows.into_iter().map(custom_row("插件"))),
             )
         })
 }
