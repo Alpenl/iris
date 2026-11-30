@@ -192,7 +192,7 @@ crates/
 ├── iris-core/             Headless core (no GPUI): player state machine, catalog and play queue,
 │                          presets, keymap, photo parsing and color matching, credential vault, logging
 ├── iris-base/             Runtime and network base (rt / net): managed threads, cancellation and
-│                          deadlines, HTTP(S) client, DNS/DoH, loopback HTTP server, WebSocket/TCP
+│                          deadlines, HTTP(S) client, system DNS, loopback HTTP server, WebSocket/TCP
 ├── iris-mpv/              Hand-written libmpv FFI (client API, mpv_node, render handle)
 ├── iris-api/              Headless plugin protocol (serde only)
 ├── iris-plugin-sdk/       Guest-side SDK for writing Wasm plugins

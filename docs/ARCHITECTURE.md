@@ -8,13 +8,13 @@
 crates/
   iris-mpv/            libmpv 的手写 FFI（不用 bindgen）：client API + mpv_node 结构化传参 + RenderHandle 窄能力封装
   iris-api/            无头插件协议（protocol: 2 / ABI: 2）：根模块公共值类型与 v2/ 版本化线协议契约（仅依赖 serde）
-  iris-base/           通用并发与网络底座：rt（CancelToken/Deadline/ThreadRole 受管线程与预算）+ net（HTTP/HTTPS 客户端、DNS/DoH、回环 HTTP、WebSocket/TCP 双工帧）
+  iris-base/           通用并发与网络底座：rt（CancelToken/Deadline/ThreadRole 受管线程与预算）+ net（HTTP/HTTPS 客户端、系统 DNS 与代理跟随、回环 HTTP、WebSocket/TCP 双工帧）
   iris-plugin-sdk/     Wasm 插件 Guest 侧 SDK：导出宏、类型化事件分发、异步任务/Blob 辅助与有界 JSON 校验（宿主零反向依赖）
   iris-plugin-guides/  官方构图辅助线插件（iris.guides）：使用公开 SDK 编译的可复现 Wasm 包
   iris-plugin-webdav/  官方 WebDAV 数据源插件（iris.webdav）：使用公开 SDK 编译的多实例远程存储 Wasm 包
   iris-core/           无头领域核心：纯状态机播放器会话、统一目录与独立队列、稀疏工作区预设、键位引擎、照片探测、凭据库与日志脱敏；不依赖 GPUI、iris-api 或插件运行时
   iris-plugin-host/    Wasm 插件宿主运行时（pulley64）：显式 PluginHost、单窗口 WindowSession 门面、能力授权、有界网络/私有产物与三模流中继；不依赖 GPUI、iris-mpv 或 Session
-  iris-app/            无头应用编排层：PlaybackController 播放控制纵切、CatalogController 目录/队列/书签/持久化纵切、PluginController 插件纵切、WorkbenchController 工作台设置/稀疏预设/键位/DoH 纵切与全字段非 pub 的统一 AppModel 编排宿主（含两阶段停机与窄 devtools 诊断门禁）；传递依赖零 GPUI，不直接依赖 iris-mpv
+  iris-app/            无头应用编排层：PlaybackController 播放控制纵切、CatalogController 目录/队列/书签/持久化纵切、PluginController 插件纵切、WorkbenchController 工作台设置/稀疏预设/键位纵切与全字段非 pub 的统一 AppModel 编排宿主（含两阶段停机与窄 devtools 诊断门禁）；传递依赖零 GPUI，不直接依赖 iris-mpv
   iris/                GPUI 应用：WindowShell 窗口壳与 5 层输入优先级栈、ThemeTokens 动态令牌、ui/kit 共用原语、统一 VideoSurfaceBackend 平台视频层与系统桥接、单实例、调试管道
 ```
 
@@ -35,7 +35,7 @@ crates/
 - `crates/iris-api/src/`（根模块公共类型 vs `v2/` 协议子模块边界）：常规依赖仅 `serde`，零宿主 I/O 与零中文 UI 文案。
   - **根模块（`lib.rs` 及 `{manifest, overlay, source, workbench}.rs`）**：承载不绑定单版线协议帧外壳的共享声明式值类型与纯校验函数，供宿主侧（`iris`、`iris-plugin-host`）与 Guest SDK 直接经 `iris_api::*` 复用，包括 `PROTOCOL_VERSION = 2`、命令与数据源声明规格（`CommandSpec`、`SourceProviderSpec`、`is_valid_id`）、媒体与流变体值类型（`MediaKind`、`SourceEntryKind`、`SourceManageAction`、`StreamVariant`）、视口矢量叠层节点（`OverlayNode`、`TextAlign`）以及参数化工作台组件树与主题/栏位规格（`Widget` 含 `PixelGrid`、`PluginModal`、`SidebarPanel`、`SidebarSection`、`UiThemeSpec`、`ChromeLayoutSpec`、`ViewTimer`、`Color`、`is_valid_hex_color`）。
   - **`v2/` 协议子模块（`src/v2/{mod, manifest, wire, integer, source, stream, task, task_result, enhance, crypto}.rs`）**：收敛 `ABI_VERSION = 2` 的宿主↔Guest 版本化线协议契约与配额常量（`MESSAGE_LIMIT`、`CHUNK_LIMIT`、`JSON_DEPTH_LIMIT`、`COMMAND_LIMIT`、`ErrorCode`），包括包清单与权限/网络规则（`Manifest`、`Capability`、`NetworkDeclaration`、`HostRule`）、双向控制消息与句柄/整数编码（`HostEvent`、`HostCommand` 含 `Log`、`Id`、`Generation`、`WireU64` 十进制/数值双兼容）、目录分页与播放快照（`SourcePage`、`PlaybackSnapshot`）、三模流契约（`DirectHttp` / `RandomAccess` / `VirtualHls`）、异步任务请求与结果载荷（`Task`、`StoreRead`/`StoreWrite` 等）、媒体增强（轨道、LUT、章节、标注）及密码学原语规格。
-- `crates/iris-base/src/{rt,net}/`：`rt` 收纳统一的取消令牌 `CancelToken`（无锁原子轮询快路径 + 嵌套子令牌与跨对象 `link` + TCP `shutdown(Both)` / `mio::Waker` / `Condvar` 唤醒回调）、单调截止时间 `Deadline` 与受管 OS 线程注册表（`ThreadRole`、`budget`、`spawn_thread` / `spawn_thread_named`）；`net` 收纳有界 HTTP/DoH 客户端、共用本地回环 HTTP 监听/Range 响应、WebSocket/原始 TCP 泵与零网络解析 `fuzz_net` 入口。
+- `crates/iris-base/src/{rt,net}/`：`rt` 收纳统一的取消令牌 `CancelToken`（无锁原子轮询快路径 + 嵌套子令牌与跨对象 `link` + TCP `shutdown(Both)` / `mio::Waker` / `Condvar` 唤醒回调）、单调截止时间 `Deadline` 与受管 OS 线程注册表（`ThreadRole`、`budget`、`spawn_thread` / `spawn_thread_named`）；`net` 收纳跟随系统代理与 DNS 的有界 HTTP 客户端、共用本地回环 HTTP 监听/Range 响应、WebSocket/原始 TCP 泵与零网络解析 `fuzz_net` 入口。
 - `crates/iris-core/src/player/`：
   - `machine.rs` + `machine/reduce.rs`：不依赖 `libmpv` 即可独立单测的纯状态机 `PlayerMachine`、穷尽生命周期变体 `MediaSourceState::{Idle, Opening, Loaded, Failed}`（收拢 `entry_id`、`OpeningTransport` / `LoadedTransport` / `FailedTransport`、`in_flight_adds`、`deferred_local_subs`、`dirty`、`reattach_on_load`、`FailedEnhancements` 与 `eof_paused`，令非法标志位组合不可表达）、声明式副作用 `MpvOp` 与批次属性合并纯函数 `coalesce_updates`。
   - `recovery.rs`：跨平台视频轨恢复状态机 `VideoRecoveryHandle`（由 `EventPump` 驱动异步 `vid` 查询，供渲染层在设备重建后恢复活跃视频轨）。
@@ -217,7 +217,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 ### 统一取消与截止时间原语
 
 - **`CancelToken`**：内部采用 `AtomicBool`（`Acquire` 无锁轮询快路径，供 Wasm 宿主导入门禁、事件泵与紧循环零锁检查）配合受互斥锁保护的唤醒表（已注册 `TcpStream` 的 `shutdown(Shutdown::Both)`、`mio::Waker`、`Condvar` 唤醒回调及弱引用子令牌树 `child()` / `link()`）。取消动作在锁外触发回调与级联子令牌，消除锁反转风险；`HttpCancel` 即 `CancelToken` 的类型别名。
-- **`Deadline`**：基于单调时钟 `Instant` 的统一截止时间封装，提供 `remaining()` / `remaining_capped(limit)` 与 `CancelToken::check(deadline)` / `remaining_timeout(deadline, limit)`，统一驱动 HTTP 连接/读写、DoH 回退、OAuth 回环监听、Origin DNS 审查、WebSocket/TCP 泵、串行存储票据与 Wasm Guest 执行超时判定。
+- **`Deadline`**：基于单调时钟 `Instant` 的统一截止时间封装，提供 `remaining()` / `remaining_capped(limit)` 与 `CancelToken::check(deadline)` / `remaining_timeout(deadline, limit)`，统一驱动 HTTP 连接/读写、OAuth 回环监听、Origin DNS 审查、WebSocket/TCP 泵、串行存储票据与 Wasm Guest 执行超时判定。
 
 ## 7. 依赖
 

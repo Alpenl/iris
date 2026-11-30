@@ -39,7 +39,7 @@ pub use workbench_ops::{
 ///
 /// All internal sub-controllers are non-`pub` (`pub(crate)`), preventing presentation
 /// layers (`crates/iris`) from directly reading or mutating internal fields or bypassing
-/// cross-domain invariants (`PresetRuntime::record_user_edit`, DoH sync, load fencing,
+/// cross-domain invariants (`PresetRuntime::record_user_edit`, load fencing,
 /// and two-phase native shutdown ordering).
 pub struct AppModel<S = Session> {
     pub(crate) playback: PlaybackOrchestrator<S>,

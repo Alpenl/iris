@@ -1,4 +1,4 @@
-//! Shared network, transport, DNS/DoH, loopback HTTP, and WebSocket/TCP framing.
+//! Shared network, transport, system DNS, loopback HTTP, and WebSocket/TCP framing.
 
 #[doc(hidden)]
 pub mod fuzz_net;
