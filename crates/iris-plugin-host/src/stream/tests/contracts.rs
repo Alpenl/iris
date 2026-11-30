@@ -356,7 +356,10 @@ fn worker_saturation_returns_immediate_503_busy_without_blocking_listener() {
                     }
                 }
                 Err(err)
-                    if err.kind() == std::io::ErrorKind::ConnectionReset && !out.is_empty() =>
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) && !out.is_empty() =>
                 {
                     break;
                 }
