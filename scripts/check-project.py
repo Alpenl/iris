@@ -1245,8 +1245,16 @@ def main():
     _require(not (core_deps & forbidden_core), f"iris-core must stay headless and plugin-free, found {core_deps & forbidden_core}")
 
     host_deps = {d["name"] for d in pkgs["iris-plugin-host"]["dependencies"]}
-    forbidden_host = forbidden_headless | {"iris-app", "iris", "iris-mpv"}
+    forbidden_host = forbidden_headless | {"iris-app", "iris", "iris-mpv", "iris-updater"}
     _require(not (host_deps & forbidden_host), f"iris-plugin-host must stay headless and mpv-free, found {host_deps & forbidden_host}")
+
+    updater_deps = {d["name"] for d in pkgs["iris-updater"]["dependencies"]}
+    forbidden_updater = forbidden_headless | {"iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"}
+    _require(
+        not (updater_deps & forbidden_updater),
+        f"iris-updater must stay headless and plugin-free, found {updater_deps & forbidden_updater}",
+    )
+    _require("iris-updater" not in core_deps, "iris-core must not depend on iris-updater")
 
     app_deps = {d["name"] for d in pkgs["iris-app"]["dependencies"]}
     forbidden_app = forbidden_headless | {"iris-mpv", "iris"}
@@ -1259,6 +1267,7 @@ def main():
     for crate_dir in (
         ROOT / "crates/iris-base/src",
         ROOT / "crates/iris-core/src",
+        ROOT / "crates/iris-updater/src",
         ROOT / "crates/iris-plugin-host/src",
         ROOT / "crates/iris-app/src",
         ROOT / "crates/iris-api/src",

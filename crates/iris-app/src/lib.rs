@@ -16,6 +16,7 @@ pub use catalog::{
     SAVE_EVERY, StepAction, StoreFlushIntent, StoreFlushReceipt, can_step_queue,
     fav_uri_to_catalog_item, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
+pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
     AppModel, MediaOpenCommit, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
     ResetAppearanceOutcome,

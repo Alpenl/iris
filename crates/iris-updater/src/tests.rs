@@ -3,7 +3,12 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures::channel::mpsc::UnboundedReceiver;
 use ring::digest::{SHA256, digest};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use zip::write::SimpleFileOptions;
 
 use super::apply::{
@@ -11,13 +16,40 @@ use super::apply::{
     inspect_exe_install_target,
 };
 use super::manifest::{
-    LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_sha256sums,
-    parse_trusted_update_url, select_asset_for_target,
+    LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_trusted_update_url,
+    select_asset_for_target,
 };
 use super::{
-    SemVer, TargetAssetKind, UpdaterConfig, UpdaterEvent, UpdaterHandle, UpdaterState, parse_semver,
+    MANIFEST_SIGNATURE_CONTEXT, SemVer, TargetAssetKind, UpdaterConfig, UpdaterEvent,
+    UpdaterHandle, UpdaterState, parse_public_keys, parse_semver, verify_manifest_signature,
 };
-use crate::test_util::TestDir;
+static NEXT_TEST_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEST_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("iris-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn hex_sha256(bytes: &[u8]) -> String {
     digest(&SHA256, bytes)
@@ -223,11 +255,6 @@ fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
     .unwrap();
     assert_eq!(win_portable.kind, TargetAssetKind::WindowsPortableZip);
     assert_eq!(win_portable.sha256, sha_a);
-
-    let sums = parse_sha256sums(&format!(
-        "{sha_a}  Iris-0.0.5-macos-arm64-local.zip\n{sha_c} *Iris-0.0.5-windows-x86_64-local-setup.exe\n"
-    ));
-    assert_eq!(sums.len(), 2);
 }
 
 #[test]
@@ -273,69 +300,162 @@ fn zip_extractor_blocks_path_traversal_and_cleanup_removes_old_staging() {
     }
 }
 
+fn test_signing_key() -> Ed25519KeyPair {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+}
+
+fn public_key(key: &Ed25519KeyPair) -> [u8; 32] {
+    key.public_key().as_ref().try_into().unwrap()
+}
+
+fn sign_manifest(key: &Ed25519KeyPair, manifest: &[u8]) -> Vec<u8> {
+    let mut message = MANIFEST_SIGNATURE_CONTEXT.to_vec();
+    message.extend_from_slice(manifest);
+    STANDARD.encode(key.sign(&message).as_ref()).into_bytes()
+}
+
+fn wait_for_terminal_state(rx: &mut UnboundedReceiver<UpdaterEvent>) -> UpdaterState {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(UpdaterEvent::StateChanged(state)) = rx.try_recv()
+            && !matches!(
+                state,
+                UpdaterState::Checking { .. } | UpdaterState::Downloading { .. }
+            )
+        {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("updater did not reach a terminal state");
+}
+
 #[test]
-fn loopback_end_to_end_auto_download_verifies_sha256_and_falls_back_to_github_api() {
+fn manifest_signature_requires_trusted_key_and_context() {
+    let key = test_signing_key();
+    let other = test_signing_key();
+    let manifest = br#"{"schema":1}"#;
+    let sig = sign_manifest(&key, manifest);
+    let keys = [public_key(&other), public_key(&key)];
+    verify_manifest_signature(&keys, manifest, &sig).unwrap();
+    assert!(verify_manifest_signature(&[public_key(&other)], manifest, &sig).is_err());
+    assert!(verify_manifest_signature(&[], manifest, &sig).is_err());
+    assert!(verify_manifest_signature(&keys, br#"{"schema":2}"#, &sig).is_err());
+    let bare = STANDARD.encode(key.sign(manifest).as_ref());
+    assert!(verify_manifest_signature(&keys, manifest, bare.as_bytes()).is_err());
+    assert!(verify_manifest_signature(&keys, manifest, b"not base64").is_err());
+}
+
+#[test]
+fn public_key_file_parsing_skips_comments_and_rejects_bad_lengths() {
+    let key = public_key(&test_signing_key());
+    let text = format!("# comment\n\n  {}  \n", STANDARD.encode(key));
+    assert_eq!(parse_public_keys(&text).unwrap(), vec![key]);
+    assert!(parse_public_keys(&STANDARD.encode([0u8; 31])).is_err());
+    assert!(parse_public_keys("!!!").is_err());
+    // The committed key file must parse and hold at least one active release public key.
+    let committed = parse_public_keys(include_str!("../update-signing.pub")).unwrap();
+    assert!(!committed.is_empty());
+    assert_eq!(super::embedded_manifest_keys(), committed);
+}
+
+#[test]
+fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     let dir = TestDir::new("updater-loopback-e2e");
     let zip_bytes = build_mock_mac_zip(&dir);
     let valid_sha = hex_sha256(&zip_bytes);
+    let key = test_signing_key();
+    let wrong_key = test_signing_key();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");
 
-    let manifest_doc = LatestManifestDoc {
-        schema: 1,
-        version: "0.0.5".into(),
-        tag: "v0.0.5".into(),
-        html_url: format!("{base}/releases/v0.0.5"),
-        published_at: Some("2026-11-29T08:00:00Z".into()),
-        notes: "Zero-config auto-update".into(),
-        assets: vec![LatestManifestAsset {
-            name: "Iris-0.0.5-macos-arm64-local.zip".into(),
-            url: format!("{base}/download/Iris-0.0.5-macos-arm64-local.zip"),
-            sha256: valid_sha.clone(),
-            size: Some(zip_bytes.len() as u64),
-        }],
+    let manifest_with_sha = |sha256: &str| {
+        serde_json::to_vec(&LatestManifestDoc {
+            schema: 1,
+            version: "0.0.5".into(),
+            tag: "v0.0.5".into(),
+            html_url: format!("{base}/releases/v0.0.5"),
+            published_at: Some("2026-11-29T08:00:00Z".into()),
+            notes: "Signed auto-update".into(),
+            assets: vec![LatestManifestAsset {
+                name: "Iris-0.0.5-macos-arm64-local.zip".into(),
+                url: format!("{base}/download/Iris-0.0.5-macos-arm64-local.zip"),
+                sha256: sha256.into(),
+                size: Some(zip_bytes.len() as u64),
+            }],
+        })
+        .unwrap()
     };
-    let manifest_json = serde_json::to_vec(&manifest_doc).unwrap();
+    let good_json = manifest_with_sha(&valid_sha);
+    let tampered_json = manifest_with_sha(&"f".repeat(64));
+    let mut routes: Vec<(String, Vec<u8>)> = vec![
+        ("/latest.json.sig".into(), sign_manifest(&key, &good_json)),
+        ("/latest.json".into(), good_json.clone()),
+        (
+            "/wrong-key.json.sig".into(),
+            sign_manifest(&wrong_key, &good_json),
+        ),
+        ("/wrong-key.json".into(), good_json),
+        (
+            "/tampered.json.sig".into(),
+            sign_manifest(&key, &tampered_json),
+        ),
+        ("/tampered.json".into(), tampered_json),
+        ("/download/".into(), zip_bytes),
+    ];
+    routes.push((
+        "/api/latest".into(),
+        serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.0.5",
+            "html_url": format!("{base}/releases/v0.0.5"),
+            "draft": false,
+            "prerelease": false
+        }))
+        .unwrap(),
+    ));
+    routes.push((
+        "/api/signed-latest".into(),
+        serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.0.5",
+            "html_url": format!("{base}/releases/v0.0.5"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "latest.json",
+                    "browser_download_url": format!("{base}/latest.json")
+                },
+                {
+                    "name": "latest.json.sig",
+                    "browser_download_url": format!("{base}/latest.json.sig")
+                }
+            ]
+        }))
+        .unwrap(),
+    ));
 
-    let api_json = serde_json::to_vec(&serde_json::json!({
-        "tag_name": "v0.0.5",
-        "html_url": format!("{base}/releases/v0.0.5"),
-        "draft": false,
-        "prerelease": false,
-        "assets": [{
-            "name": "Iris-0.0.5-macos-arm64-local.zip",
-            "browser_download_url": format!("{base}/download/bad-Iris-0.0.5-macos-arm64-local.zip"),
-            "size": zip_bytes.len(),
-            "digest": format!("sha256:{}", "f".repeat(64))
-        }]
-    }))
-    .unwrap();
-
-    let server = std::thread::spawn(move || {
-        for _ in 0..5 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
             let mut req_buf = [0u8; 2048];
             let n = stream.read(&mut req_buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&req_buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let (status, content_type, body): (&str, &str, &[u8]) =
-                if first_line.starts_with("GET /latest.json ") {
-                    ("200 OK", "application/json", &manifest_json)
-                } else if first_line.starts_with("GET /missing-latest.json ") {
-                    ("404 Not Found", "text/plain", b"not found")
-                } else if first_line.starts_with("GET /api/latest ") {
-                    ("200 OK", "application/json", &api_json)
-                } else if first_line.starts_with("GET /download/") {
-                    ("200 OK", "application/zip", &zip_bytes)
+            let path = req.split_whitespace().nth(1).unwrap_or("");
+            let hit = routes.iter().find(|(route, _)| {
+                if route.ends_with('/') {
+                    path.starts_with(route.as_str())
                 } else {
-                    ("404 Not Found", "text/plain", b"unknown")
-                };
+                    path == route
+                }
+            });
+            let (status, body): (&str, &[u8]) = match hit {
+                Some((_, body)) => ("200 OK", body),
+                None => ("404 Not Found", b"not found"),
+            };
             let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(head.as_bytes());
@@ -344,44 +464,78 @@ fn loopback_end_to_end_auto_download_verifies_sha256_and_falls_back_to_github_ap
         }
     });
 
-    // 1. Happy path: `latest.json` -> streaming download -> SHA-256 verified -> extracted `Iris.app` -> `ReadyToRestart`.
     let target_app = dir.join("Applications/Iris.app");
     std::fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
     std::fs::write(target_app.join("Contents/MacOS/iris"), b"old-bin").unwrap();
-
-    let (handle, mut rx) = UpdaterHandle::new(UpdaterConfig {
+    let config = |manifest: &str, updates: &str| UpdaterConfig {
         current_version: "0.0.4".into(),
-        latest_json_url: format!("{base}/latest.json"),
+        latest_json_url: format!("{base}/{manifest}"),
         github_api_latest_url: format!("{base}/api/latest"),
-        updates_root: Some(dir.join("updates-ok")),
+        updates_root: Some(dir.join(updates)),
         install_target: InstallTargetKind::MacAppBundle {
             app_bundle: target_app.clone(),
         },
         platform_target: Some(PlatformTarget::MacosArm64),
         allow_loopback_http: true,
-    });
-    assert!(handle.start_check(false, true));
+        manifest_keys: vec![public_key(&key)],
+    };
+    let run = |config: UpdaterConfig| {
+        let (handle, mut rx) = UpdaterHandle::new(config);
+        assert!(handle.start_check(true, true));
+        wait_for_terminal_state(&mut rx)
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut final_ready = None;
-    while Instant::now() < deadline {
-        if let Ok(UpdaterEvent::StateChanged(state)) = rx.try_recv() {
-            match state {
-                UpdaterState::ReadyToRestart { staged, info, .. } => {
-                    final_ready = Some((info, staged));
-                    break;
-                }
-                UpdaterState::Error { message, .. } => panic!("unexpected error: {message}"),
-                _ => {}
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let (info, staged) = final_ready.expect("expected ReadyToRestart");
+    // 1. Signed `latest.json` -> streaming download -> SHA-256 verified -> extracted `Iris.app`.
+    let UpdaterState::ReadyToRestart { info, staged, .. } = run(config("latest.json", "ok")) else {
+        panic!("signed manifest must stage the update");
+    };
     assert_eq!(info.version, "0.0.5");
     assert!(staged.payload_path.join("Contents/MacOS/iris").is_file());
 
-    // Verify the POSIX atomic bundle swap helper replaces `target_app` cleanly on Unix!
+    // 2. A signature from an untrusted key, a missing manifest (GitHub API fallback) and a
+    //    build without keys all announce the release but never download it.
+    let mut no_keys = config("latest.json", "no-keys");
+    no_keys.manifest_keys.clear();
+    for cfg in [
+        config("wrong-key.json", "wrong"),
+        config("missing.json", "api"),
+        no_keys,
+    ] {
+        let UpdaterState::Available {
+            info,
+            can_replace_in_place,
+            fallback_reason,
+        } = run(cfg)
+        else {
+            panic!("untrusted release must be notify-only");
+        };
+        assert_eq!(info.version, "0.0.5");
+        assert!(info.asset.is_none() && !can_replace_in_place && fallback_reason.is_some());
+    }
+
+    // 2b. When primary `latest.json` URL fails (404/CDN hiccup) but GitHub API fallback
+    //     lists signed `latest.json` + `latest.json.sig` assets, Ed25519 verification
+    //     still succeeds and stages the update seamlessly.
+    let mut signed_api_fallback = config("missing.json", "api-signed");
+    signed_api_fallback.github_api_latest_url = format!("{base}/api/signed-latest");
+    let UpdaterState::ReadyToRestart { info: api_info, .. } = run(signed_api_fallback) else {
+        panic!("signed GitHub API fallback must verify Ed25519 and stage the update");
+    };
+    assert_eq!(api_info.version, "0.0.5");
+
+    // 3. A correctly signed manifest whose digest does not match the archive is rejected.
+    let UpdaterState::Error {
+        message,
+        retry_info,
+        ..
+    } = run(config("tampered.json", "bad"))
+    else {
+        panic!("tampered archive must fail SHA-256 check");
+    };
+    assert!(message.contains("SHA-256"), "unexpected error: {message}");
+    assert!(retry_info.is_some());
+
+    // The POSIX atomic bundle swap helper replaces `target_app` cleanly on Unix.
     #[cfg(unix)]
     {
         super::apply::spawn_macos_swap_helper(
@@ -404,36 +558,4 @@ fn loopback_end_to_end_auto_download_verifies_sha256_and_falls_back_to_github_ap
         let replaced = std::fs::read(target_app.join("Contents/MacOS/iris")).unwrap();
         assert_eq!(&replaced[..4], &[0xCF, 0xFA, 0xED, 0xFE]);
     }
-
-    // 2. Fallback + Tampered SHA-256 rejection: `missing-latest.json` (404) -> `/api/latest` -> tampered digest rejected!
-    let (bad_handle, mut bad_rx) = UpdaterHandle::new(UpdaterConfig {
-        current_version: "0.0.4".into(),
-        latest_json_url: format!("{base}/missing-latest.json"),
-        github_api_latest_url: format!("{base}/api/latest"),
-        updates_root: Some(dir.join("updates-bad")),
-        install_target: InstallTargetKind::MacAppBundle {
-            app_bundle: target_app,
-        },
-        platform_target: Some(PlatformTarget::MacosArm64),
-        allow_loopback_http: true,
-    });
-    assert!(bad_handle.start_check(true, true));
-    let mut got_sha_err = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(UpdaterEvent::StateChanged(UpdaterState::Error {
-            message,
-            retry_info,
-            ..
-        })) = bad_rx.try_recv()
-        {
-            assert!(message.contains("SHA-256"), "unexpected error: {message}");
-            assert!(retry_info.is_some());
-            got_sha_err = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(got_sha_err, "tampered archive must fail SHA-256 check");
-    let _ = server.join();
 }

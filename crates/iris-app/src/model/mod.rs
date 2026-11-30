@@ -17,8 +17,8 @@ use iris_core::keymap::Keymap;
 use iris_core::player::{Command, Session, SessionUpdate};
 use iris_core::preset::{PresetManager, SidebarMode};
 use iris_core::settings::Settings;
-use iris_core::updater::{UpdaterEvent, UpdaterState};
 use iris_plugin_host::PluginHost;
+use iris_updater::{UpdaterEvent, UpdaterState};
 
 use crate::catalog::CatalogController;
 use crate::playback::{

@@ -1,5 +1,7 @@
-//! Release manifest fetching & target asset selection (`latest.json` CDN primary
-//! with GitHub Releases REST API + `SHA256SUMS.txt` fallback).
+//! Release manifest fetching & target asset selection: an Ed25519-signed `latest.json`
+//! (fetched directly from the CDN or discovered via the GitHub Releases REST API fallback)
+//! is the only source that may select an installable asset; an unsigned release only
+//! announces the new version.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -11,6 +13,7 @@ use iris_base::rt::CancelToken;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
+use super::signature::verify_manifest_signature;
 use super::{
     InstallTargetKind, ReleaseAssetSpec, ReleaseUpdateInfo, TargetAssetKind, UpdaterConfig,
     parse_semver,
@@ -91,17 +94,13 @@ struct GithubReleaseResponse {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
-    assets: Vec<GithubReleaseAsset>,
+    assets: Vec<GithubReleaseApiAsset>,
 }
 
 #[derive(Deserialize)]
-struct GithubReleaseAsset {
+struct GithubReleaseApiAsset {
     name: String,
     browser_download_url: String,
-    #[serde(default)]
-    size: Option<u64>,
-    #[serde(default)]
-    digest: Option<String>,
 }
 
 /// Validates that `raw` points to an authorized HTTPS GitHub release host (or loopback in tests).
@@ -176,8 +175,27 @@ fn fetch_from_latest_json(
     cancel: &CancelToken,
 ) -> Result<ReleaseUpdateInfo> {
     let url = parse_trusted_update_url(&config.latest_json_url, config.allow_loopback_http)?;
+    let sig_url_raw = format!("{}.sig", config.latest_json_url.trim());
     let bytes = fetch_bounded_bytes(&url, &BTreeMap::new(), cancel)?;
-    let doc: LatestManifestDoc = crate::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
+    let signed = match verify_latest_json_at(config, &bytes, &sig_url_raw, cancel) {
+        Ok(()) => true,
+        Err(err) => {
+            if cancel.is_cancelled() {
+                return Err(err);
+            }
+            log::warn!("latest.json is not trusted for auto-install: {err:#}");
+            false
+        }
+    };
+    parse_manifest_release_info(config, &bytes, signed)
+}
+
+fn parse_manifest_release_info(
+    config: &UpdaterConfig,
+    bytes: &[u8],
+    signed: bool,
+) -> Result<ReleaseUpdateInfo> {
+    let doc: LatestManifestDoc = iris_core::bounded_json::decode(bytes, MANIFEST_MAX_BYTES)
         .map_err(|_| anyhow::anyhow!("解析 latest.json 失败"))?;
     if doc.schema != 1 {
         bail!("不支持的 latest.json schema 版本：{}", doc.schema);
@@ -203,7 +221,7 @@ fn fetch_from_latest_json(
         }
     }
 
-    let selected = config.platform_target.and_then(|pt| {
+    let selected = config.platform_target.filter(|_| signed).and_then(|pt| {
         select_asset_for_target(&version, pt, &config.install_target, &verified_assets)
     });
 
@@ -217,6 +235,20 @@ fn fetch_from_latest_json(
     })
 }
 
+fn verify_latest_json_at(
+    config: &UpdaterConfig,
+    manifest: &[u8],
+    sig_url_raw: &str,
+    cancel: &CancelToken,
+) -> Result<()> {
+    if config.manifest_keys.is_empty() {
+        bail!("此构建未配置更新签名公钥");
+    }
+    let sig_url = parse_trusted_update_url(sig_url_raw, config.allow_loopback_http)?;
+    let sig = fetch_bounded_bytes(&sig_url, &BTreeMap::new(), cancel)?;
+    verify_manifest_signature(&config.manifest_keys, manifest, &sig)
+}
+
 fn fetch_from_github_api(
     config: &UpdaterConfig,
     cancel: &CancelToken,
@@ -225,7 +257,7 @@ fn fetch_from_github_api(
     let mut headers = BTreeMap::new();
     headers.insert("Accept".into(), "application/vnd.github+json".into());
     let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
-    let rel: GithubReleaseResponse = crate::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
+    let rel: GithubReleaseResponse = iris_core::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
         .map_err(|_| anyhow::anyhow!("解析 GitHub Releases 响应失败"))?;
     if rel.draft || rel.prerelease {
         bail!("最新响应为草稿或预览版，已忽略");
@@ -234,76 +266,40 @@ fn fetch_from_github_api(
     let version = semver.to_string();
     let html_url = parse_trusted_update_url(&rel.html_url, config.allow_loopback_http)?.to_string();
 
-    let mut fallback_sums = BTreeMap::<String, String>::new();
-    let needs_sums_file = rel.assets.iter().any(|a| {
-        a.name.starts_with("Iris-") && a.digest.as_deref().and_then(normalize_sha256_hex).is_none()
-    });
-    if needs_sums_file
-        && let Some(sums_asset) = rel
-            .assets
-            .iter()
-            .find(|a| a.name == "SHA256SUMS.txt" || a.name == "SHA256SUMS")
-        && let Ok(sums_url) =
-            parse_trusted_update_url(&sums_asset.browser_download_url, config.allow_loopback_http)
-        && let Ok(sums_bytes) = fetch_bounded_bytes(&sums_url, &BTreeMap::new(), cancel)
-        && let Ok(sums_text) = std::str::from_utf8(&sums_bytes)
+    // If the release includes both `latest.json` and `latest.json.sig` assets,
+    // verify the Ed25519 signature over `latest.json` so CDN/redirect hiccups on
+    // `releases/latest/download/latest.json` still allow verified in-place updates.
+    if !config.manifest_keys.is_empty()
+        && let Some(manifest_asset) = rel.assets.iter().find(|a| a.name == "latest.json")
+        && let Some(sig_asset) = rel.assets.iter().find(|a| a.name == "latest.json.sig")
+        && let Ok(manifest_url) = parse_trusted_update_url(
+            &manifest_asset.browser_download_url,
+            config.allow_loopback_http,
+        )
+        && let Ok(manifest_bytes) = fetch_bounded_bytes(&manifest_url, &BTreeMap::new(), cancel)
+        && verify_latest_json_at(
+            config,
+            &manifest_bytes,
+            &sig_asset.browser_download_url,
+            cancel,
+        )
+        .is_ok()
+        && let Ok(signed_info) = parse_manifest_release_info(config, &manifest_bytes, true)
+        && signed_info.version == version
     {
-        fallback_sums = parse_sha256sums(sums_text);
+        return Ok(signed_info);
     }
 
-    let mut verified_assets = Vec::new();
-    for asset in rel.assets {
-        let sha = asset
-            .digest
-            .as_deref()
-            .and_then(normalize_sha256_hex)
-            .or_else(|| fallback_sums.get(&asset.name).cloned());
-        if let (Ok(asset_url), Some(sha256)) = (
-            parse_trusted_update_url(&asset.browser_download_url, config.allow_loopback_http),
-            sha,
-        ) {
-            verified_assets.push(LatestManifestAsset {
-                name: asset.name,
-                url: asset_url.to_string(),
-                sha256,
-                size: asset.size,
-            });
-        }
-    }
-
-    let selected = config.platform_target.and_then(|pt| {
-        select_asset_for_target(&version, pt, &config.install_target, &verified_assets)
-    });
-
+    // Without an Ed25519-signed `latest.json`, the REST API response never selects an
+    // installable asset: the user is notified and pointed at the release page.
     Ok(ReleaseUpdateInfo {
         version,
         tag: rel.tag_name,
         html_url,
         notes: rel.body.unwrap_or_default(),
         published_at: rel.published_at,
-        asset: selected,
+        asset: None,
     })
-}
-
-pub(super) fn parse_sha256sums(text: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(raw_hash), Some(raw_name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let clean_name = raw_name.trim_start_matches('*');
-        if let Some(sha) = normalize_sha256_hex(raw_hash)
-            && !clean_name.is_empty()
-        {
-            map.insert(clean_name.to_owned(), sha);
-        }
-    }
-    map
 }
 
 /// Selects the optimal release asset for `(version, platform, install_target)`, preferring
