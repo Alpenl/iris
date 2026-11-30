@@ -696,9 +696,15 @@ mod tests {
                 OpeningTransport::Local,
                 false,
             );
+            // `video-params` can arrive after `file-loaded`, so wait for both. A reload that
+            // dropped the size never gets it back: mpv does not resend unchanged params.
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !session.state().loaded {
-                assert!(Instant::now() < deadline, "video load timed out");
+            while !session.state().loaded || session.state().video_size != (16, 16) {
+                assert!(
+                    Instant::now() < deadline,
+                    "video load timed out with size {:?}",
+                    session.state().video_size
+                );
                 match events.try_recv() {
                     Ok(update) => {
                         session.apply_update(&update);
@@ -706,7 +712,6 @@ mod tests {
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
-            assert_eq!(session.state().video_size, (16, 16));
         }
         session.shutdown();
     }
