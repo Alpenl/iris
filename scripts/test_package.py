@@ -1646,6 +1646,38 @@ class CheckProjectHelperTests(unittest.TestCase):
             self.assertIn("--locked", ctx.exception.stderr)
 
 
+class GuestPolicyDriftTests(unittest.TestCase):
+    """Guest crates copy host policies; check-project must notice when a copy drifts."""
+
+    def read(self, rel):
+        return (RELEASE_DIR.parents[1] / rel).read_text(encoding="utf-8")
+
+    def test_webdav_media_tables_match_core_and_drift_is_rejected(self):
+        core = self.read("crates/iris-core/src/library.rs")
+        webdav = self.read("crates/iris-plugin-webdav/src/media.rs")
+        check_project.check_webdav_media_extensions(core, webdav)
+        with self.assertRaisesRegex(AssertionError, "Kind::Video"):
+            check_project.check_webdav_media_extensions(core, webdav.replace('| "mpeg"', ""))
+        with self.assertRaisesRegex(AssertionError, "Kind::Audio"):
+            check_project.check_webdav_media_extensions(core, webdav.replace('"wma"', '"wma" | "mka"'))
+        with self.assertRaisesRegex(AssertionError, "subtitle"):
+            check_project.check_webdav_media_extensions(core, webdav.replace('"ass"', '"ass" | "smi"'))
+
+    def test_bounded_json_validators_stay_identical_and_drift_is_rejected(self):
+        core = self.read("crates/iris-core/src/bounded_json.rs")
+        sdk = self.read("crates/iris-plugin-sdk/src/json.rs")
+        api = self.read("crates/iris-api/src/v2/mod.rs")
+        check_project.check_bounded_json_in_sync(core, sdk, api)
+        with self.assertRaisesRegex(AssertionError, "drifted"):
+            check_project.check_bounded_json_in_sync(
+                core, sdk.replace('Err(de::Error::custom("duplicate key"))', "Ok(())"), api
+            )
+        with self.assertRaisesRegex(AssertionError, "JSON_DEPTH_LIMIT"):
+            check_project.check_bounded_json_in_sync(
+                core.replace("JSON_DEPTH_LIMIT: usize = 32", "JSON_DEPTH_LIMIT: usize = 64"), sdk, api
+            )
+
+
 class MediaFixtureScriptTests(unittest.TestCase):
     def test_make_webp_test_media_rejects_missing_explicit_icc_overrides_without_falling_back(self):
         saved = {}

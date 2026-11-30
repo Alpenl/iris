@@ -191,7 +191,38 @@ impl Slots {
                 dirty.theme |= self.theme() != theme.as_deref() || self.chrome() != chrome.as_ref();
                 self.theme = Some(slot());
             }
-            _ => return false,
+            // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
+            // consumed it upstream. Listed explicitly so a new command must pick a route.
+            HostCommand::TogglePlayback
+            | HostCommand::SeekRelative { .. }
+            | HostCommand::SeekAbsolute { .. }
+            | HostCommand::SetSpeed { .. }
+            | HostCommand::SetVolume { .. }
+            | HostCommand::ToggleMute
+            | HostCommand::OpenNext
+            | HostCommand::OpenPrevious
+            | HostCommand::ToggleFavorite
+            | HostCommand::SetAbLoop { .. }
+            | HostCommand::ClearAbLoop
+            | HostCommand::ShowToast { .. }
+            | HostCommand::SetSources { .. }
+            | HostCommand::RefreshSource { .. }
+            | HostCommand::ProvideSourcePage { .. }
+            | HostCommand::ResolveStream { .. }
+            | HostCommand::SourceError { .. }
+            | HostCommand::UpdateStreamContext { .. }
+            | HostCommand::UpdateManifest { .. }
+            | HostCommand::AttachSubtitle { .. }
+            | HostCommand::AttachAudioTrack { .. }
+            | HostCommand::SetMonitorLut { .. }
+            | HostCommand::SetTimelineMeta { .. }
+            | HostCommand::SetTimedOverlay { .. }
+            | HostCommand::AppendTimedCues { .. }
+            | HostCommand::ClearTimedOverlay { .. }
+            | HostCommand::EditAnnotation { .. }
+            | HostCommand::ReadAnnotation { .. }
+            | HostCommand::RequestOrigin { .. }
+            | HostCommand::Log { .. } => return false,
         }
         true
     }

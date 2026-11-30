@@ -118,14 +118,16 @@ pub(super) fn classify_command(
             update: update.clone(),
             index,
         }),
+        // Applied to UI slots by `Slots::apply` before this is consulted.
         HostCommand::SetSidebar { .. }
         | HostCommand::SetStatus { .. }
         | HostCommand::SetOverlay { .. }
         | HostCommand::SetToolbar { .. }
         | HostCommand::OpenModal { .. }
         | HostCommand::CloseModal { .. }
-        | HostCommand::SetTheme { .. }
-        | HostCommand::SetSources { .. }
+        | HostCommand::SetTheme { .. } => return None,
+        // Consumed by the runtime / hub (catalog, stream requests, logging).
+        HostCommand::SetSources { .. }
         | HostCommand::ProvideSourcePage { .. }
         | HostCommand::ResolveStream { .. }
         | HostCommand::SourceError { .. }

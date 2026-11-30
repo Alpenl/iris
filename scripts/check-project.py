@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fast, zero-network architectural & engineering invariant gates for Iris."""
 import ast
+import difflib
 import json
 import re
 import subprocess
@@ -1013,6 +1014,78 @@ def check_file_line_budget(rel: Path, text: str) -> int | None:
     return prod_sloc
 
 
+def _rust_str_list(src: str, const_name: str) -> list[str]:
+    m = re.search(rf"const {const_name}: &\[&str\] = &\[(.*?)\];", src, re.S)
+    _require(m is not None, f"crates/iris-core/src/library.rs must define `{const_name}`")
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def _match_arm_names(body: str, result: str) -> list[str]:
+    m = re.search(r"((?:\"[a-z0-9]+\"\s*\|?\s*)+)=>\s*\{?\s*" + re.escape(result) + r"\b", body)
+    _require(m is not None, f"WebDAV media.rs must classify `{result}`")
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def check_webdav_media_extensions(core_library: str, webdav_media: str):
+    """The WebDAV plugin keeps its own extension table (it cannot depend on iris-core);
+    it must classify media exactly like the host and only list subtitles the host loads."""
+    core = {
+        "Kind::Video": _rust_str_list(core_library, "VIDEO_EXT"),
+        "Kind::Photo": _rust_str_list(core_library, "PHOTO_EXT"),
+        "Kind::Audio": _rust_str_list(core_library, "AUDIO_EXT"),
+    }
+    for kind, expected in core.items():
+        got = _match_arm_names(webdav_media, kind)
+        _require(
+            sorted(got) == sorted(expected),
+            f"WebDAV `{kind}` extensions {sorted(got)} must match iris-core {sorted(expected)}",
+        )
+    core_subs = set(_rust_str_list(core_library, "SUBTITLE_EXT"))
+    m = re.search(r"fn is_subtitle\(.*?matches!\([^,]+,\s*((?:\"[a-z0-9]+\"\s*\|?\s*)+)\)", webdav_media, re.S)
+    _require(m is not None, "WebDAV media.rs must define `is_subtitle` as a `matches!` list")
+    webdav_subs = set(re.findall(r'"([^"]+)"', m.group(1)))
+    _require(
+        webdav_subs <= core_subs,
+        f"WebDAV subtitle extensions {sorted(webdav_subs - core_subs)} are not loaded by iris-core",
+    )
+
+
+def _bounded_json_validator(src: str, error_names: dict[str, str]) -> str:
+    """Return the duplicate-key / depth validator and `decode`/`encode` bodies with the
+    crate-specific error type renamed, comments and blank lines removed."""
+    start = src.index("#[derive(PartialEq, Eq, PartialOrd, Ord)]")
+    end = src.index("pub fn decode_exact") if "pub fn decode_exact" in src else src.index("#[cfg(test)]")
+    body = strip_comments(src[start:end])
+    for old, new in error_names.items():
+        body = body.replace(old, new)
+    return "\n".join(line.strip() for line in body.splitlines() if line.strip())
+
+
+def check_bounded_json_in_sync(core_src: str, sdk_src: str, api_wire: str):
+    """Host and guest share one strict JSON policy (duplicate keys, depth, finite numbers,
+    byte limits) but cannot share code: the SDK must not depend on iris-core."""
+    core_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", core_src)
+    api_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", api_wire)
+    _require(core_depth and api_depth, "JSON_DEPTH_LIMIT must be defined in iris-core and iris-api")
+    _require(
+        core_depth.group(1) == api_depth.group(1),
+        f"iris-core JSON_DEPTH_LIMIT {core_depth.group(1)} != iris-api {api_depth.group(1)}",
+    )
+    core = _bounded_json_validator(
+        core_src,
+        {"BoundedJsonError::QuotaExceeded": "LIMIT", "BoundedJsonError::Invalid": "INVALID", "BoundedJsonError": "ERR"},
+    )
+    sdk = _bounded_json_validator(
+        sdk_src,
+        {"ErrorCode::QuotaExceeded": "LIMIT", "ErrorCode::InvalidArgument": "INVALID", "ErrorCode": "ERR"},
+    )
+    if core != sdk:
+        diff = "\n".join(
+            difflib.unified_diff(core.splitlines(), sdk.splitlines(), "iris-core", "iris-plugin-sdk", lineterm="", n=1)
+        )
+        _require(False, f"bounded JSON validators drifted between iris-core and iris-plugin-sdk:\n{diff}")
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--future-incompat-report":
         check_future_incompatibilities(Path(sys.argv[2]))
@@ -1197,6 +1270,16 @@ def main():
     check_thread_inventory_docs(
         (ROOT / "crates/iris-base/src/rt/mod.rs").read_text(encoding="utf-8"),
         arch_doc,
+    )
+    # Guest crates cannot depend on iris-core, so shared policies are copied and kept in sync here.
+    check_webdav_media_extensions(
+        (ROOT / "crates/iris-core/src/library.rs").read_text(encoding="utf-8"),
+        (ROOT / "crates/iris-plugin-webdav/src/media.rs").read_text(encoding="utf-8"),
+    )
+    check_bounded_json_in_sync(
+        (ROOT / "crates/iris-core/src/bounded_json.rs").read_text(encoding="utf-8"),
+        (ROOT / "crates/iris-plugin-sdk/src/json.rs").read_text(encoding="utf-8"),
+        (ROOT / "crates/iris-api/src/v2/mod.rs").read_text(encoding="utf-8"),
     )
     crates_on_disk = {
         p.name for p in (ROOT / "crates").iterdir() if p.is_dir() and (p / "Cargo.toml").is_file()
