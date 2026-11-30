@@ -443,6 +443,46 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
             .error
             .is_some()
     );
+    // A failed command drops its OSD instead of relying on the caller to
+    // check `error` first.
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    let failed = ctrl.set_speed(2.0);
+    assert!(failed.error.is_some() && failed.osd.is_none());
+
+    // Slider drag: every mousemove re-sends SetVolume and refreshes the
+    // announce window, but OSD only follows volume changes mpv reports, and
+    // one report batch yields one message (the OSD slot is replaced, not
+    // stacked).
+    let t1 = t0 + Duration::from_secs(5);
+    for (i, vol) in [43.0, 44.0, 44.0].into_iter().enumerate() {
+        assert!(
+            ctrl.set_volume(vol, t1 + Duration::from_millis(16 * i as u64))
+                .osd
+                .is_none()
+        );
+    }
+    let r_drag = ctrl.process_session_updates(
+        vec![SessionEvent::Volume(43.0), SessionEvent::Volume(44.0)],
+        false,
+        false,
+        OnEof::Pause,
+        t1 + Duration::from_millis(60),
+    );
+    assert_eq!(r_drag.osd_messages, vec!["音量 · 44%"]);
+    // Re-sending the same value produces no volume event, hence no OSD.
+    assert!(
+        ctrl.set_volume(44.0, t1 + Duration::from_millis(80))
+            .osd
+            .is_none()
+    );
+    let r_same = ctrl.process_session_updates(
+        Vec::new(),
+        false,
+        false,
+        OnEof::Pause,
+        t1 + Duration::from_millis(100),
+    );
+    assert!(r_same.osd_messages.is_empty());
 }
 
 #[test]
