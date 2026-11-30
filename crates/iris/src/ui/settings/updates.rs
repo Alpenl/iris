@@ -6,8 +6,8 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, px,
 };
+use iris_app::UpdaterState;
 use iris_core::settings::AutoUpdateMode;
-use iris_core::updater::UpdaterState;
 
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};

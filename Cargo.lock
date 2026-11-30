@@ -2829,6 +2829,7 @@ dependencies = [
  "iris-base",
  "iris-core",
  "iris-plugin-host",
+ "iris-updater",
  "log",
  "ring",
  "serde",
@@ -2876,7 +2877,6 @@ dependencies = [
  "serde_json",
  "url",
  "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]
@@ -2961,6 +2961,23 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "iris-updater"
+version = "0.0.6"
+dependencies = [
+ "anyhow",
+ "base64",
+ "futures",
+ "iris-base",
+ "iris-core",
+ "log",
+ "ring",
+ "serde",
+ "serde_json",
+ "url",
+ "zip",
 ]
 
 [[package]]

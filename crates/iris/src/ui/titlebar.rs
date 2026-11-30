@@ -6,7 +6,7 @@ use gpui::{
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, canvas, div,
     prelude::FluentBuilder, px,
 };
-use iris_core::updater::UpdaterState;
+use iris_app::UpdaterState;
 
 use super::WindowShell;
 use super::actions::ToggleAlwaysOnTop;

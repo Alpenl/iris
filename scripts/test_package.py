@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import contextlib
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
@@ -1777,6 +1778,80 @@ class LatestManifestScriptTests(unittest.TestCase):
                     repo="Alpenl/iris",
                     version="0.0.5",
                 )
+
+
+def _openssl_with_ed25519_rawin():
+    candidates = [os.environ.get("IRIS_TEST_OPENSSL"), shutil.which("openssl"), "/opt/homebrew/opt/openssl@3/bin/openssl"]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).exists():
+            continue
+        probe = subprocess.run([candidate, "version"], capture_output=True, text=True, check=False)
+        if probe.returncode == 0 and probe.stdout.startswith("OpenSSL 3"):
+            return candidate
+    return None
+
+
+class SignLatestManifestScriptTests(unittest.TestCase):
+    @staticmethod
+    def _load():
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/sign-latest-manifest.py"
+        spec = spec_from_file_location("sign_latest_manifest", script_path)
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_signature_context_matches_rust_client(self):
+        mod = self._load()
+        rust = (Path(__file__).resolve().parents[1] / "crates/iris-updater/src/signature.rs").read_text(encoding="utf-8")
+        match = re.search(r'MANIFEST_SIGNATURE_CONTEXT: &\[u8\] = b"([^"]*)";', rust)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1).replace("\\0", "\0").encode(), mod.MANIFEST_SIGNATURE_CONTEXT)
+        keys = mod.parse_public_keys(mod.DEFAULT_PUBLIC_KEYS.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(keys), 1)
+
+    def test_missing_or_half_configured_keys(self):
+        mod = self._load()
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            manifest = tmp / "latest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            empty_pub = tmp / "empty.pub"
+            empty_pub.write_text("# no keys yet\n", encoding="utf-8")
+            some_pub = tmp / "some.pub"
+            some_pub.write_text(base64.b64encode(bytes(32)).decode() + "\n", encoding="utf-8")
+            base = ["--manifest", str(manifest), "--key-env", "IRIS_TEST_NO_SUCH_KEY"]
+            with patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                os.environ.pop("IRIS_TEST_NO_SUCH_KEY", None)
+                self.assertEqual(mod.main([*base, "--public-keys", str(empty_pub)]), 0)
+                self.assertFalse((tmp / "latest.json.sig").exists())
+                self.assertEqual(mod.main([*base, "--public-keys", str(some_pub)]), 1)
+                os.environ["IRIS_TEST_NO_SUCH_KEY"] = "-----BEGIN PRIVATE KEY-----"
+                self.assertEqual(mod.main([*base, "--public-keys", str(empty_pub)]), 1)
+            with self.assertRaises(ValueError):
+                mod.parse_public_keys(base64.b64encode(bytes(31)).decode())
+
+    def test_signs_and_rejects_key_not_listed(self):
+        openssl = _openssl_with_ed25519_rawin()
+        if openssl is None:
+            self.skipTest("OpenSSL 3 not available")
+        mod = self._load()
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+
+            def keypair(name):
+                pem = tmp / f"{name}.pem"
+                subprocess.run([openssl, "genpkey", "-algorithm", "ed25519", "-out", str(pem)], check=True, capture_output=True)
+                der = subprocess.run([openssl, "pkey", "-in", str(pem), "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+                return pem.read_text(encoding="utf-8"), der[-32:]
+
+            good_pem, good_pub = keypair("good")
+            other_pem, _ = keypair("other")
+            manifest = tmp / "latest.json"
+            manifest.write_bytes(b'{"schema":1}')
+            sig = mod.sign_manifest(manifest, good_pem, [good_pub], openssl)
+            self.assertEqual(len(base64.b64decode(sig.strip())), 64)
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                mod.sign_manifest(manifest, other_pem, [good_pub], openssl)
 
 
 if __name__ == "__main__":

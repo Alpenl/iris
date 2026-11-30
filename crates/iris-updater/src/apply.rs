@@ -301,7 +301,7 @@ pub(super) fn download_and_stage_update(
         let _ = fs::remove_file(&part_path);
         return Err(err);
     }
-    crate::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
+    iris_core::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
         .context("重命名已校验更新包失败")?;
 
     let payload_rel = match asset.kind {
@@ -331,7 +331,7 @@ pub(super) fn download_and_stage_update(
         kind: asset.kind,
         payload_rel: payload_rel.clone(),
     };
-    crate::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
+    iris_core::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
         .context("写入更新就绪标记失败")?;
 
     let payload_path = stage_dir.join(&payload_rel);

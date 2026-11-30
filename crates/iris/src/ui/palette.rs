@@ -6,10 +6,10 @@ use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use iris_app::UpdaterState;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::keymap;
 use iris_core::preset::PresetCaptureScope;
-use iris_core::updater::UpdaterState;
 
 use super::WindowShell;
 use super::actions::{ClearAbLoop, CycleAbLoop};

@@ -6,9 +6,8 @@
 
 mod apply;
 mod manifest;
+mod signature;
 
-use std::cmp::Ordering;
-use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,65 +21,15 @@ pub use apply::{
     InstallTargetKind, cleanup_stale_updates, inspect_current_install_target,
     spawn_in_place_relaunch,
 };
+pub use iris_core::semver::{SemVer, parse_semver};
 pub use manifest::{
     DEFAULT_GITHUB_API_LATEST_URL, DEFAULT_LATEST_JSON_URL, PlatformTarget,
     current_platform_target, select_asset_for_target,
 };
-
-/// Strict `MAJOR.MINOR.PATCH` semantic version (pre-release suffixes rejected).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SemVer {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch))
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl fmt::Display for SemVer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
-    }
-}
-
-/// Parses a stable `vX.Y.Z` or `X.Y.Z` release version, rejecting pre-releases (`-rc`, `+meta`).
-pub fn parse_semver(raw: &str) -> Option<SemVer> {
-    let clean = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    if clean.is_empty() || clean.contains('-') || clean.contains('+') {
-        return None;
-    }
-    let mut parts = clean.split('.');
-    let parse_part = |s: &str| -> Option<u32> {
-        if s.is_empty()
-            || (s.len() > 1 && s.starts_with('0'))
-            || !s.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        s.parse::<u32>().ok()
-    };
-    let major = parse_part(parts.next()?)?;
-    let minor = parse_part(parts.next()?)?;
-    let patch = parse_part(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(SemVer {
-        major,
-        minor,
-        patch,
-    })
-}
+pub use signature::{
+    MANIFEST_SIGNATURE_CONTEXT, embedded_manifest_keys, parse_public_keys,
+    verify_manifest_signature,
+};
 
 /// Kind of platform distribution archive selected for update staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,11 +125,13 @@ pub struct UpdaterConfig {
     pub install_target: InstallTargetKind,
     pub platform_target: Option<PlatformTarget>,
     pub allow_loopback_http: bool,
+    /// Ed25519 keys trusted to sign `latest.json`; empty disables auto-install.
+    pub manifest_keys: Vec<[u8; 32]>,
 }
 
 impl UpdaterConfig {
     pub fn production() -> Self {
-        let updates_root = crate::fs_util::data_dir().map(|d| d.join("updates"));
+        let updates_root = iris_core::fs_util::data_dir().map(|d| d.join("updates"));
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
         if let Some(ref root) = updates_root {
             cleanup_stale_updates(root, &current_version);
@@ -193,6 +144,7 @@ impl UpdaterConfig {
             install_target: inspect_current_install_target(),
             platform_target: current_platform_target(),
             allow_loopback_http: false,
+            manifest_keys: embedded_manifest_keys(),
         }
     }
 }
@@ -354,6 +306,8 @@ impl Drop for UpdaterHandle {
     }
 }
 
+const UNSIGNED_RELEASE_REASON: &str = "此版本未提供经签名校验的自动更新包，请前往发布页下载";
+
 fn run_check_and_optional_download(
     config: &UpdaterConfig,
     auto_download: bool,
@@ -392,8 +346,16 @@ fn run_check_and_optional_download(
         };
     }
 
-    let (can_replace, fallback_reason) = config.install_target.replacement_capability();
-    if auto_download && can_replace && discovered.asset.is_some() {
+    let (can_replace, mut fallback_reason) = config.install_target.replacement_capability();
+    if discovered.asset.is_none() {
+        fallback_reason = fallback_reason.or_else(|| Some(UNSIGNED_RELEASE_REASON.into()));
+        return UpdaterState::Available {
+            info: discovered,
+            can_replace_in_place: false,
+            fallback_reason,
+        };
+    }
+    if auto_download && can_replace {
         let total_bytes = discovered.asset.as_ref().and_then(|a| a.size);
         let _ = tx.unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Downloading {
             info: discovered.clone(),

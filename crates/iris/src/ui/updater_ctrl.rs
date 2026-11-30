@@ -4,8 +4,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::Context;
-use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction};
-use iris_core::updater::{UpdaterEvent, UpdaterState};
+use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, UpdaterState};
 
 use super::WindowShell;
 use super::state::SettingsTab;

@@ -18,9 +18,9 @@ pub mod photo;
 pub mod player;
 pub mod plugin_ids;
 pub mod preset;
+pub mod semver;
 pub mod settings;
 pub mod store;
-pub mod updater;
 pub mod vault;
 
 #[cfg(test)]

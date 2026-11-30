@@ -1,6 +1,6 @@
 //! Headless client auto-update controller (`crates/iris-app/src/updater.rs`).
 //!
-//! Coordinates [`iris_core::updater::UpdaterHandle`], periodic 12h check scheduling,
+//! Coordinates [`iris_updater::UpdaterHandle`], periodic 12h check scheduling,
 //! and pure UI state transitions without touching GPUI or windowing types.
 
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::settings::AutoUpdateMode;
-use iris_core::updater::{
+use iris_updater::{
     UpdaterConfig, UpdaterEvent, UpdaterHandle, UpdaterState, spawn_in_place_relaunch,
 };
 
@@ -249,7 +249,7 @@ mod tests {
     use std::time::Instant;
 
     use iris_core::settings::AutoUpdateMode;
-    use iris_core::updater::{
+    use iris_updater::{
         InstallTargetKind, ReleaseUpdateInfo, StagedUpdate, TargetAssetKind, UpdaterConfig,
         UpdaterEvent, UpdaterState,
     };
@@ -268,6 +268,7 @@ mod tests {
             },
             platform_target: None,
             allow_loopback_http: false,
+            manifest_keys: Vec::new(),
         });
         let t0 = Instant::now();
         assert!(!ctrl.check_for_updates(false, AutoUpdateMode::Off, t0));

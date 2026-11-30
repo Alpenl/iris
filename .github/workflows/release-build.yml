@@ -423,7 +423,7 @@ jobs:
             echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-${IRIS_MODE}-setup.exe\` (Installer) / \`.zip\` (Portable)"
             echo "- **macOS Apple Silicon (ARM64)**: \`Iris-${IRIS_VERSION}-macos-arm64-${IRIS_MODE}.dmg\` / \`.zip\`"
             echo "- **macOS Intel (x86_64)**: \`Iris-${IRIS_VERSION}-macos-x86_64-${IRIS_MODE}.dmg\` / \`.zip\`"
-            echo "- **Checksums & Update Manifest**: \`SHA256SUMS.txt\` / \`latest.json\`"
+            echo "- **Checksums & Update Manifest**: \`SHA256SUMS.txt\` / \`latest.json\` (+ \`latest.json.sig\` when signed)"
             if [[ "$IRIS_MODE" == "local" ]]; then
               echo ""
               echo "> [!NOTE]"
@@ -437,6 +437,20 @@ jobs:
             --version "$IRIS_VERSION" \
             --notes-file "$NOTES" \
             --output "$ASSETS/latest.json"
+      - name: Sign latest.json update manifest
+        shell: bash
+        env:
+          IRIS_UPDATE_SIGNING_KEY: ${{ secrets.IRIS_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/sign-latest-manifest.py --manifest "$RUNNER_TEMP/release-assets/latest.json"
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSETS="$RUNNER_TEMP/release-assets"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          TAG="v${IRIS_VERSION}"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSETS"/* --clobber --repo "$GITHUB_REPOSITORY"
           else

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use iris_base::net::http_client::{NetworkScope, Request, open_stream};
 use iris_base::rt::CancelToken;
-use iris_core::updater::parse_semver;
+use iris_core::semver::parse_semver;
 use ring::digest::{Context as ShaContext, SHA256};
 use serde::Deserialize;
 use url::Url;

@@ -1,0 +1,16 @@
+# Iris release manifest signing keys (Ed25519, one base64 raw 32-byte public key per line).
+#
+# The client only auto-installs an update whose `latest.json` carries a valid
+# `latest.json.sig` from one of the keys below. With no key configured, update
+# checks still notify about new versions but never download or install them.
+#
+# Generate a key pair (keep the private key out of the repository):
+#   openssl genpkey -algorithm ed25519 -out iris-update.pem
+# Print the public key line to paste here:
+#   openssl pkey -in iris-update.pem -pubout -outform DER | tail -c 32 | base64
+# Store the full PEM private key as the `IRIS_UPDATE_SIGNING_KEY` repository secret.
+#
+# To rotate, add the new key line, ship a release, then switch the secret and
+# remove the old line in a later release.
+
+cuvlZHnQstXONlW7qu5Ai1MgPT9d2VDe3VqeMhTyCDA=

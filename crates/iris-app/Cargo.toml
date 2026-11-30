@@ -19,6 +19,7 @@ iris-api = { path = "../iris-api" }
 iris-base = { path = "../iris-base" }
 iris-core = { path = "../iris-core" }
 iris-plugin-host = { path = "../iris-plugin-host" }
+iris-updater = { path = "../iris-updater" }
 log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

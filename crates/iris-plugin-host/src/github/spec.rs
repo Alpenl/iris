@@ -1,6 +1,6 @@
 //! npm-style GitHub plugin specifier parser and persisted GitHub provenance record.
 
-use iris_core::updater::parse_semver;
+use iris_core::semver::parse_semver;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
