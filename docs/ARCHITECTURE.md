@@ -26,7 +26,8 @@ crates/
 4. `crates/iris/src/ui/` 禁止散落 `target_os` 条件编译，且通用组件库 `crates/iris/src/ui/kit/` 禁止引用根窗口 `IrisWindow`、窗口壳 `WindowShell` 或业务编排宿主 `AppModel`；
 5. 全仓生产代码禁止直接调用 `std::thread::spawn` 或未登记的 `std::thread::Builder`，所有 OS 线程必须通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，且每个角色的线程名必须记录在本文第 6 节；
 6. `devtools` 控制管道门禁（`iris`、`iris-app`、`iris-core`）与 `iris-plugin-host` 的 `test-support` 测试辅助特性均未被默认特性或普通发布版绕过；
-7. 全仓 `.rs` 有效代码行（SLOC，剥离注释与空白行）预算（生产代码超过 650 SLOC 提示、硬上限 850 SLOC，尾部内联 `#[cfg(test)] mod tests` 硬上限 400 SLOC，独立测试文件硬上限 1,500 SLOC）、`crates/*/src` 顶层模块环单向棘轮、本文与双语 `README` 的成员同步门禁，以及图标、官方嵌入插件源码摘要隔离与示例插件清单一致性。
+7. 全仓 `.rs` 有效代码行（SLOC，剥离注释与空白行）预算（生产代码超过 650 SLOC 提示、硬上限 850 SLOC，尾部内联 `#[cfg(test)] mod tests` 硬上限 400 SLOC，独立测试文件硬上限 1,500 SLOC）、`crates/*/src` 顶层模块环单向棘轮、本文与双语 `README` 的成员同步门禁，以及图标、官方嵌入插件源码摘要隔离与示例插件清单一致性；
+8. Guest 插件不能依赖 `iris-core`，所以复制的宿主策略由 `check-project.py` 比对防漂移：`iris-plugin-webdav/src/media.rs` 的视频 / 图片 / 音频扩展名必须与 `iris-core::library` 完全一致，字幕扩展名必须是宿主可加载集合的子集；`iris-plugin-sdk/src/json.rs` 与 `iris-core/src/bounded_json.rs` 的重复键 / 嵌套深度 / 有限数值 / 字节上限校验逐行一致（仅错误类型名不同），两边 `JSON_DEPTH_LIMIT` 必须相等。
 
 ### 核心模块职责
 
