@@ -273,6 +273,43 @@ pub enum SubtitleFlushOutcome {
     },
 }
 
+/// One channel of mpv's four-channel video equalizer (`Command::SetVideoEq`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqChannel {
+    Brightness,
+    Contrast,
+    Saturation,
+    Gamma,
+}
+
+impl EqChannel {
+    pub const ALL: [EqChannel; 4] = [
+        EqChannel::Brightness,
+        EqChannel::Contrast,
+        EqChannel::Saturation,
+        EqChannel::Gamma,
+    ];
+
+    /// Localized label shared by the EQ stepper rows and the OSD.
+    pub fn label(self) -> &'static str {
+        match self {
+            EqChannel::Brightness => "亮度",
+            EqChannel::Contrast => "对比度",
+            EqChannel::Saturation => "饱和度",
+            EqChannel::Gamma => "伽马",
+        }
+    }
+
+    pub fn value(self, state: &PlaybackState) -> i64 {
+        match self {
+            EqChannel::Brightness => state.eq_brightness,
+            EqChannel::Contrast => state.eq_contrast,
+            EqChannel::Saturation => state.eq_saturation,
+            EqChannel::Gamma => state.eq_gamma,
+        }
+    }
+}
+
 /// Localized display label for an [`AspectMode`].
 pub fn aspect_label(mode: AspectMode) -> &'static str {
     match mode {

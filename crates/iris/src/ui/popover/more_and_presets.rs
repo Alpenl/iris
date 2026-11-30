@@ -6,8 +6,9 @@ use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
+use iris_app::{EqChannel, PlaybackActionOutcome};
 use iris_core::library::Kind;
-use iris_core::player::{AspectMode, Chapter, Command, format_time};
+use iris_core::player::{AspectMode, Chapter, format_time};
 use iris_core::preset::PresetCaptureScope;
 
 use super::super::WindowShell;
@@ -24,24 +25,7 @@ use super::popover_header;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
-#[derive(Clone, Copy)]
-enum EqChannel {
-    Brightness,
-    Contrast,
-    Saturation,
-    Gamma,
-}
-
-impl EqChannel {
-    fn label(self) -> &'static str {
-        match self {
-            EqChannel::Brightness => "亮度",
-            EqChannel::Contrast => "对比度",
-            EqChannel::Saturation => "饱和度",
-            EqChannel::Gamma => "伽马",
-        }
-    }
-}
+const EQ_ROW_IDS: [&str; 4] = ["eq-bri", "eq-con", "eq-sat", "eq-gam"];
 
 const ASPECT_OPTIONS: &[(&str, AspectMode)] = &[
     ("原始", AspectMode::Original),
@@ -52,39 +36,9 @@ const ASPECT_OPTIONS: &[(&str, AspectMode)] = &[
 ];
 
 impl WindowShell {
-    fn adjust_video_eq(&mut self, ch: EqChannel, next_val: i64, cx: &mut Context<Self>) {
-        let clamped = next_val.clamp(-100, 100);
-        let s = self.playback_view().state();
-        let (mut b, mut c, mut sat, mut g) =
-            (s.eq_brightness, s.eq_contrast, s.eq_saturation, s.eq_gamma);
-        match ch {
-            EqChannel::Brightness => b = clamped,
-            EqChannel::Contrast => c = clamped,
-            EqChannel::Saturation => sat = clamped,
-            EqChannel::Gamma => g = clamped,
-        }
-        self.command(
-            Command::SetVideoEq {
-                brightness: b,
-                contrast: c,
-                saturation: sat,
-                gamma: g,
-            },
-            cx,
-        );
-        self.show_osd(format!("{} · {clamped:+}", ch.label()), cx);
+    fn apply_video_eq(&mut self, out: PlaybackActionOutcome, cx: &mut Context<Self>) {
+        self.apply_playback_action(out, cx);
         self.notify_dock(cx);
-    }
-
-    fn step_video_eq(&mut self, ch: EqChannel, delta: i64, cx: &mut Context<Self>) {
-        let st = self.playback_view().state();
-        let cur = match ch {
-            EqChannel::Brightness => st.eq_brightness,
-            EqChannel::Contrast => st.eq_contrast,
-            EqChannel::Saturation => st.eq_saturation,
-            EqChannel::Gamma => st.eq_gamma,
-        };
-        self.adjust_video_eq(ch, cur + delta, cx);
     }
 }
 
@@ -111,9 +65,8 @@ fn render_eq_section(
                 .hover(|s| s.text_color(t.text))
                 .child("重置均衡")
                 .on_click(model_listener(model, |this, _, _, cx| {
-                    this.command(Command::ResetVideoEq, cx);
-                    this.show_osd("画面均衡已重置", cx);
-                    this.notify_dock(cx);
+                    let out = this.app.reset_video_eq();
+                    this.apply_video_eq(out, cx);
                 })),
         );
 
@@ -138,9 +91,18 @@ fn render_eq_section(
                     disp,
                     val != 0,
                     t,
-                    model_listener(model, move |this, _, _, cx| this.step_video_eq(ch, -5, cx)),
-                    model_listener(model, move |this, _, _, cx| this.step_video_eq(ch, 5, cx)),
-                    model_listener(model, move |this, _, _, cx| this.adjust_video_eq(ch, 0, cx)),
+                    model_listener(model, move |this, _, _, cx| {
+                        let out = this.app.step_video_eq(ch, -5);
+                        this.apply_video_eq(out, cx);
+                    }),
+                    model_listener(model, move |this, _, _, cx| {
+                        let out = this.app.step_video_eq(ch, 5);
+                        this.apply_video_eq(out, cx);
+                    }),
+                    model_listener(model, move |this, _, _, cx| {
+                        let out = this.app.set_video_eq(ch, 0);
+                        this.apply_video_eq(out, cx);
+                    }),
                 ))
                 .into_any_element()
         })
@@ -178,8 +140,9 @@ fn render_chapter_section(
             )
             .text_size(t.text_sm)
             .on_click(model_listener(model, move |this, _, _, cx| {
-                this.command(Command::SelectChapter(i), cx);
+                let out = this.app.select_chapter(i);
                 this.overlays.popover = None;
+                this.apply_playback_action(out, cx);
                 this.notify_regions(
                     DirtyRegions {
                         root: true,
@@ -229,16 +192,11 @@ pub(super) fn render_more_popover(
     let (chapters, current_ch) = (state.chapters.clone(), state.current_chapter);
     let is_video = session.kind() == Some(Kind::Video);
     let is_visual = matches!(session.kind(), Some(Kind::Video | Kind::Photo));
-    let eq_dirty = state.eq_brightness != 0
-        || state.eq_contrast != 0
-        || state.eq_saturation != 0
-        || state.eq_gamma != 0;
-    let eq_rows = [
-        ("eq-bri", EqChannel::Brightness, state.eq_brightness),
-        ("eq-con", EqChannel::Contrast, state.eq_contrast),
-        ("eq-sat", EqChannel::Saturation, state.eq_saturation),
-        ("eq-gam", EqChannel::Gamma, state.eq_gamma),
-    ];
+    let eq_dirty = EqChannel::ALL.iter().any(|ch| ch.value(state) != 0);
+    let eq_rows = std::array::from_fn(|i| {
+        let ch = EqChannel::ALL[i];
+        (EQ_ROW_IDS[i], ch, ch.value(state))
+    });
     let info_open = m.overlays.info_open;
 
     let eq_sec = is_visual.then(|| render_eq_section(model, eq_rows, eq_dirty, t));
@@ -331,14 +289,8 @@ pub(super) fn render_more_popover(
                 t,
                 model,
                 |this, m, _, cx| {
-                    this.command(Command::SetAspect(m), cx);
-                    this.show_osd(
-                        format!(
-                            "画面比例 · {}",
-                            super::super::strings::chrome::aspect_label(m)
-                        ),
-                        cx,
-                    );
+                    let out = this.app.set_aspect(m);
+                    this.apply_playback_action(out, cx);
                     this.notify_dock(cx);
                 },
             ))

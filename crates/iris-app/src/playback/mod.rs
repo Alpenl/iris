@@ -13,9 +13,9 @@ mod state;
 mod view;
 
 pub use ports::{
-    EofOutcome, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PlaybackActionOutcome,
-    PlaybackDomainChanges, PlaybackEventReport, PlaybackSessionPort, SubtitleFlushOutcome,
-    aspect_label, track_label,
+    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
+    PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlaybackSessionPort,
+    SubtitleFlushOutcome, aspect_label, track_label,
 };
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use state::{

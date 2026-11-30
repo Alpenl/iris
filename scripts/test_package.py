@@ -1426,6 +1426,24 @@ class CheckProjectHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "forbidden plugin-host internal|HostCommand"):
                 check_project.check_iris_plugin_host_facade_imports(iris_ui_rel, bad_import)
 
+        for ok_ui in (
+            "use iris_core::input::{PointerCommand, PointerInput};\nfn f(c: PointerCommand) { let _ = PointerCommand::None; }\n",
+            "fn f(c: &HostCommand) {}\nfn g() { let _ = TriggerPluginCommand { id: 1 }; }\n",
+            "// Command::SetSpeed lives in iris-app now\nfn f() { let _ = \"Command::Screenshot\"; }\n",
+            "fn f(m: &mut AppModel) { let _ = m.set_speed(1.5); }\n",
+        ):
+            check_project.check_iris_ui_no_player_command(iris_ui_rel, ok_ui)
+        for bad_ui in (
+            "use iris_core::player::Command;\n",
+            "use iris_core::player::{AspectMode, Command as Cmd};\n",
+            "use iris_core::{library::Kind, player::{Command, TrackKind}};\n",
+            "fn f(s: &mut WindowShell) { s.run(Command::SetSpeed(1.0)); }\n",
+            "fn f() { let _ = iris_core::player::Command::ResetVideoEq; }\n",
+            "fn f(c: player::Command) {}\n",
+        ):
+            with self.assertRaisesRegex(AssertionError, "player `Command`"):
+                check_project.check_iris_ui_no_player_command(iris_ui_rel, bad_ui)
+
         app_test_rel = Path("crates/iris-app/tests/player_scoped_plugin/main.rs")
         check_project.check_app_plugin_host_facade_only(
             app_test_rel,

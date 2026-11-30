@@ -24,7 +24,7 @@ pub use model::{
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
 pub use playback::{
-    EofOutcome, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
+    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
     PlaybackActionOutcome, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
     PlaybackOrchestrator, PlaybackSessionPort, PlaybackView, SubtitleFlushOutcome, VideoAttachSlot,
     WindowShutdownCoordinator, aspect_label, compute_now_playing, should_prevent_display_sleep,

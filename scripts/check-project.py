@@ -95,6 +95,8 @@ IRIS_FORBIDDEN_HOST_INTERNAL_RE = re.compile(
     r"\biris_plugin_host::(?:" + "|".join(sorted(HOST_INTERNAL_MODULES)) + r")\b|\bstream::prepare\b"
 )
 IRIS_FORBIDDEN_HOST_COMMAND_RE = re.compile(r"\bHostCommand\b")
+# `\b` keeps `PointerCommand::` / `HostCommand::` / `TriggerPluginCommand` out of the match.
+IRIS_UI_PLAYER_COMMAND_RE = re.compile(r"\bCommand::|\bplayer::Command\b")
 HOST_REQUIRED_DENY_LINTS = (
     "unreachable_pub",
     "unnameable_types",
@@ -909,6 +911,23 @@ def check_iris_plugin_host_facade_imports(rel: Path, raw_text: str):
     )
 
 
+def check_iris_ui_no_player_command(rel: Path, raw_text: str):
+    """Reject `iris_core::player::Command` in `crates/iris/src/ui`; playback writes go through `AppModel`."""
+    sanitized = strip_comments_and_literals(raw_text)
+    for match in USE_STMT_RE.finditer(sanitized):
+        for expanded in expand_use_tree(match.group(1)):
+            segs = [seg for seg in expanded.split("::") if seg]
+            _require(
+                not (len(segs) >= 2 and segs[-2] == "player" and segs[-1] == "Command"),
+                f"{rel} imports player `Command`; call the matching `AppModel` playback method instead",
+            )
+    hit = IRIS_UI_PLAYER_COMMAND_RE.search(sanitized)
+    _require(
+        hit is None,
+        f"{rel} constructs player `Command` (`{hit.group(0) if hit else ''}`); call the matching `AppModel` playback method instead",
+    )
+
+
 def check_app_plugin_host_facade_only(rel: Path, raw_text: str):
     """Enforce that `crates/iris-app/{src,tests}` only accesses `iris_plugin_host` root facade items."""
     sanitized = strip_comments_and_literals(raw_text)
@@ -1163,6 +1182,7 @@ def main():
             _require("use super::*;" not in prod_code, f"{rel} uses forbidden wildcard `use super::*;`")
         if is_under(path, ui_dir):
             _require(not re.search(r"\btarget_os\b", code), f"{rel} scatters `target_os` cfg in UI layer")
+            check_iris_ui_no_player_command(rel, raw)
         if is_under(path, kit_dir):
             check_ui_kit_decoupling(rel, code)
 

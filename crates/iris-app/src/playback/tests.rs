@@ -17,7 +17,7 @@ use iris_core::player::{
 use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
 use super::{
-    EofOutcome, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
+    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
     PlaybackDomainChanges, PlaybackOrchestrator, PlaybackSessionPort, STATS_REFRESH_INTERVAL,
     SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
@@ -269,6 +269,22 @@ impl PlaybackSessionPort for FakeSession {
                 self.state.volume = *v;
                 self.commands.push(format!("SetVolume({v})"));
             }
+            Command::SetVideoEq {
+                brightness,
+                contrast,
+                saturation,
+                gamma,
+            } => {
+                self.state.eq_brightness = *brightness;
+                self.state.eq_contrast = *contrast;
+                self.state.eq_saturation = *saturation;
+                self.state.eq_gamma = *gamma;
+                self.commands.push(format!(
+                    "SetVideoEq({brightness},{contrast},{saturation},{gamma})"
+                ));
+            }
+            Command::ResetVideoEq => self.commands.push("ResetVideoEq".into()),
+            Command::SelectChapter(i) => self.commands.push(format!("SelectChapter({i})")),
             Command::SelectSubtitle(id) => self.commands.push(format!("SelectSubtitle({id:?})")),
             Command::SelectAudio(id) => self.commands.push(format!("SelectAudio({id:?})")),
             Command::Screenshot { path, with_subs } => self.commands.push(format!(
@@ -443,6 +459,52 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
             .error
             .is_some()
     );
+}
+
+#[test]
+fn video_eq_aspect_chapter_and_absolute_seek_commands_live_in_the_app_layer() {
+    let t0 = Instant::now();
+    let mut session = FakeSession::default();
+    session.state.eq_contrast = 10;
+    session.state.eq_gamma = -20;
+    let mut ctrl = PlaybackOrchestrator::new(session, t0);
+
+    // One channel changes, the other three carry over; values clamp to mpv's range.
+    let bri = ctrl.set_video_eq(EqChannel::Brightness, 250);
+    assert_eq!(bri.osd.as_deref(), Some("亮度 · +100"));
+    let sat = ctrl.step_video_eq(EqChannel::Saturation, -5);
+    assert_eq!(sat.osd.as_deref(), Some("饱和度 · -5"));
+    assert_eq!(
+        EqChannel::ALL.map(|ch| ch.value(ctrl.session().state())),
+        [100, 10, -5, -20]
+    );
+    assert_eq!(
+        ctrl.set_video_eq(EqChannel::Gamma, 0).osd.as_deref(),
+        Some("伽马 · +0")
+    );
+    assert_eq!(ctrl.reset_video_eq().osd.as_deref(), Some("画面均衡已重置"));
+
+    assert_eq!(
+        ctrl.set_aspect(AspectMode::Ratio4x3).osd.as_deref(),
+        Some("画面比例 · 4:3")
+    );
+    assert!(ctrl.select_chapter(2).osd.is_none());
+    assert!(ctrl.seek_absolute(42.5).osd.is_none());
+    assert_eq!(
+        ctrl.session().commands,
+        vec![
+            "SetVideoEq(100,10,0,-20)",
+            "SetVideoEq(100,10,-5,-20)",
+            "SetVideoEq(100,10,-5,0)",
+            "ResetVideoEq",
+            "SetAspect(Ratio4x3)",
+            "SelectChapter(2)",
+            "SeekAbsolute(42.5)",
+        ]
+    );
+
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(ctrl.seek_absolute(1.0).error.is_some());
 }
 
 #[test]
