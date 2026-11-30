@@ -469,7 +469,7 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
         t1 + Duration::from_millis(60),
     );
     assert_eq!(r_drag.osd_messages, vec!["音量 · 44%"]);
-    // Re-sending the same value produces no volume event, hence no OSD.
+    // No OSD is shown when no session events are received.
     assert!(
         ctrl.set_volume(44.0, t1 + Duration::from_millis(80))
             .osd
