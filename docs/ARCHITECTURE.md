@@ -191,6 +191,21 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 主题、侧栏、弹窗（含正交 `Widget::PixelGrid` 与 `ViewTimer`）、时间轴、叠层使用受限声明式数据，插件可通过 `HostCommand::Log` 写入经宿主 20 条/秒限流与脱敏的结构化事件流；标记写应用数据库。零调用方的外部原生工具（BYOB）与文件导出模块已在 `0.0.2` 裁剪，当前仅保留受控私有产物读写与 `HashCurrentMedia`。详细权限/ABI/生命周期/配额见 [插件规范](PLUGIN_V2_ARCHITECTURE.md)，开发入口见 [插件指南](PLUGINS.md)，验证范围见 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
+### 两条回环中继
+
+播放链路里有两条各自独立的 `127.0.0.1` HTTP 中继。它们都把请求解析、客户端计数和非阻塞读体交给 `iris_base::net::loopback_http`（`ClientHub`、`read_request`、`parse_http_request`）；在此之上的职责、预算和回收方式不同，**刻意不合并**：
+
+| | 宿主媒体中继 | 插件流中继 |
+|---|---|---|
+| 代码 | `iris-core/src/player/relay.rs`（`playlist.rs` / `transfer.rs`） | `iris-plugin-host/src/stream/relay.rs`（`range.rs` / `session.rs`） |
+| 服务对象 | 需要凭据的远端 HTTP(S) 媒体与远端 HLS：凭据留在 Iris，libmpv 只拿到按播放会话加密的资源 URL；HLS 清单经 `VirtualHls` 改写为本会话密封引用 | 插件 Guest 提供的 `RandomAccess` / `VirtualManifest` 流：按 Range 从 `StreamSession` 读取 Guest 数据 |
+| 生命周期所有者 | `Session`，切换媒体或 `Service::drop` 时取消 | 插件 `StreamSession`，`Relay::stop` 取消，`is_quiescent` 确认强引用归零 |
+| 线程预算 | `RelayWorkerBudget`：`MediaRelayListener` / `MediaRelayReaper` / `MediaRelayWorker`（见第 6 节） | 插件 `Ledger` 的 `Resource::Relay`：`PluginRelayListener` / `PluginRelayWorker` |
+| 超限行为 | 监听 `WouldBlock`；请求线程不足时回 `503 Busy` | 账本预留失败拒绝；请求线程不足时回 `503 Busy` |
+| 回收 | 独立 `iris-relay-reap` 回收线程非阻塞 `join` | 无回收线程；丢弃 `Relay` 只取消，不 `join` |
+
+两边的约束来源不同：宿主中继受 `Session` 与 libmpv 加载时序约束，插件中继受每插件配额和 Guest 取消语义约束。只有当两边**再次为同一原因一起改动**时，才把监听、预算或回收抽成共享助手；不新建统一的 `RelayEngine`。
+
 ## 6. 并发模型、线程清单与预算
 
 所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`，并校验下表完整覆盖全部 20 类受管线程：
@@ -254,6 +269,24 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 - 媒体和所在目录只读；设置、日志、收藏进度（`records.tsv`）、最近打开（`recent.tsv`）与外部插件（`plugins-v2/`）全部保存在系统应用数据目录，不往媒体目录写隐藏文件或缓存（缩略图底条仅驻留内存）。
 - Windows 用 `Local\Iris.Player.Batch.<用户 SID>` 互斥量识别当前登录会话的播放器。后启动的进程通过同用户双向管道 `\\.\pipe\iris-open-batch-v2-<会话号>-<用户 SID>` 发送绝对路径并授予前台窗口权限。消息使用有界 UTF-16LE 路径批次，两端核对会话号，主窗口接收后确认。连接、读写或确认超时后，后启动的进程以失败状态退出。`IRIS_SETTINGS` 实例独立运行。
 - 命令行参数、Finder 的本地文件 URL、文件选择器和视口拖放都把一次选择交给 `open_paths`。单个媒体沿用同目录浏览。多个媒体按选择顺序排队，所选目录在队列中展开一层，同一文件保留首次出现的位置。混选的外挂字幕等待本次媒体加载后依次挂载，单独选中的字幕挂载到正在播放或正在打开的音视频。切换媒体会使上一批待挂载字幕失效。
+
+### 应用更新与插件更新
+
+应用包和插件包各有一条独立的更新通道。两者的信任模型不同，**不合并**。`scripts/check-project.py` 禁止 `iris-plugin-host` 依赖 `iris-updater`；GitHub 插件安装（`github/`）暂留在宿主内。
+
+| | 应用更新 | 插件更新 |
+|---|---|---|
+| 入口 | `iris-updater`，经 `iris-app` 的 `UpdaterState` 驱动（线程 `AppUpdater`） | `iris-plugin-host` 的 `PluginUpdaterHandle`（`github/{spec,remote,updater}.rs`，线程 `PluginUpdater`） |
+| 清单来源 | 先走 CDN `releases/latest/download/latest.json`；REST `releases/latest` 作为回退 | 先走 CDN `SHA256SUMS` / `SHA256SUMS.txt` / `latest.json`；REST Release JSON 作为回退 |
+| 真实性 | **发布者签名**：用编译期内嵌的 Ed25519 公钥校验 `latest.json.sig`，没有有效签名只提示、不自动下载 | **同源哈希**：信任根是 TLS + GitHub 仓库源，清单本身没有签名，没有 Ed25519 |
+| 完整性 | 下载时流式计算 SHA-256，对照已签名清单里的摘要 | 下载时流式计算 SHA-256，对照 `SHA256SUMS` 或 `latest.json` 里的摘要；资产文件名、下载 URL 也必须通过可信 GitHub 地址校验 |
+| 安装门禁 | 原地替换前确认平台资产与版本；不能原地替换时改为打开更新设置 | 首次安装要用户确认权限；更新若扩大能力或网络范围，不会静默通过；锁定版本（`#tag` / `@tag`）时不自动更新 |
+
+两条通道共用的约定：
+- **版本比较**：`iris_core::semver`，由 `iris-updater` 重新导出。
+- **原子写入**：`iris_core::fs_util` 的原子写函数族（应用更新用 `atomic_write`，插件安装多用 `atomic_write_private`）。
+- **元数据大小上限**：都是 512 KiB。应用清单通过 `iris_core::bounded_json::decode` 解码；插件的 `latest.json` 由 `fetch_small_bytes` 按 `META_MAX_BYTES` 截断后再普通反序列化；插件包内清单走有界 JSON。
+- **URL 与摘要校验**：可信 GitHub URL 解析和 SHA-256 规范化目前**两边各有一份实现**（`iris-updater` 的 `parse_trusted_update_url` / `normalize_sha256_hex`，宿主的 `parse_trusted_github_url` / `normalize_sha256`）。改动其中一份时必须同步核对另一份；只有当两边需要一起改动时，才下沉为共享助手。
 
 ## 10. 规划目录树与实际代码
 
