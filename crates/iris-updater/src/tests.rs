@@ -538,24 +538,287 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     // The POSIX atomic bundle swap helper replaces `target_app` cleanly on Unix.
     #[cfg(unix)]
     {
-        super::apply::spawn_macos_swap_helper(
+        let output = super::apply::macos_swap_command(
             999_999_999,
             &target_app,
             &staged.payload_path,
             &staged.staging_dir,
             false,
+            3,
         )
+        .output()
         .unwrap();
-        let swap_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < swap_deadline {
-            if let Ok(bytes) = std::fs::read(target_app.join("Contents/MacOS/iris"))
-                && bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let replaced = std::fs::read(target_app.join("Contents/MacOS/iris")).unwrap();
         assert_eq!(&replaced[..4], &[0xCF, 0xFA, 0xED, 0xFE]);
     }
+}
+
+#[cfg(any(unix, windows))]
+struct ChildGuard(std::process::Child);
+
+#[cfg(any(unix, windows))]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_swap_aborts_without_touching_files_when_old_process_lives() {
+    let dir = TestDir::new("swap-live");
+    let target = dir.join("Iris.app");
+    let stage = dir.join("updates/v1");
+    let payload = stage.join("extracted/Iris.app");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::write(target.join("sentinel"), "old").unwrap();
+    std::fs::write(payload.join("sentinel"), "new").unwrap();
+    std::fs::write(stage.join("ready.json"), "ready").unwrap();
+    let child = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    let output =
+        super::apply::macos_swap_command(child.0.id(), &target, &payload, &stage, false, 3)
+            .output()
+            .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(&child.0.id().to_string()), "{stderr}");
+    assert!(stderr.contains("0.3 seconds"), "{stderr}");
+    assert!(
+        stderr.contains(&stage.to_string_lossy().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("sentinel")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        std::fs::read_to_string(payload.join("sentinel")).unwrap(),
+        "new"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stage.join("ready.json")).unwrap(),
+        "ready"
+    );
+    for entry in std::fs::read_dir(&*dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".old.") && !name.contains(".new."), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_swap_helper_writes_stderr_to_truncated_swap_log() {
+    let dir = TestDir::new("swap-log");
+    let stage = dir.join("v1");
+    std::fs::create_dir_all(&stage).unwrap();
+    let log_path = dir.join("swap.log");
+    std::fs::write(&log_path, "previous log sentinel").unwrap();
+    super::apply::spawn_macos_swap_helper(
+        999_999_999,
+        &dir.join("Iris.app"),
+        &stage.join("missing.app"),
+        &stage,
+        false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        if log.contains("missing.app") {
+            assert!(!log.contains("previous log sentinel"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stderr missing from swap.log: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(windows)]
+struct WindowsSwapFixture {
+    _dir: TestDir,
+    app: PathBuf,
+    staged: super::StagedUpdate,
+    relaunch: PathBuf,
+    marker: PathBuf,
+    args: PathBuf,
+}
+
+#[cfg(windows)]
+impl WindowsSwapFixture {
+    fn new(inno: bool) -> Self {
+        let dir = TestDir::new("windows-swap");
+        let app = dir.join("install with spaces");
+        let stage = dir.join("updates/v1");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("ready.json"), "ready").unwrap();
+        let marker = dir.join("restarted");
+        let relaunch = dir.join("relaunch.cmd");
+        let args = dir.join("installer-args");
+        std::fs::write(
+            &relaunch,
+            format!("@echo off\r\n>\"{}\" echo(ok\r\n", marker.display()),
+        )
+        .unwrap();
+        let payload = if inno {
+            stage.join("setup.cmd")
+        } else {
+            stage.join("extracted/Iris")
+        };
+        if !inno {
+            std::fs::create_dir_all(&payload).unwrap();
+        }
+        let staged = super::StagedUpdate {
+            version: "1.0.0".into(),
+            tag: "v1.0.0".into(),
+            html_url: String::new(),
+            kind: if inno {
+                TargetAssetKind::WindowsSetupExe
+            } else {
+                TargetAssetKind::WindowsPortableZip
+            },
+            staging_dir: stage,
+            payload_path: payload,
+        };
+        Self {
+            _dir: dir,
+            app,
+            staged,
+            relaunch,
+            marker,
+            args,
+        }
+    }
+
+    fn run(&self, mode: &str, pid: u32) -> std::process::Output {
+        super::apply::windows_swap_command(mode, &self.app, &self.relaunch, &self.staged, pid, 3)
+            .output()
+            .unwrap()
+    }
+
+    fn assert_restarted(&self, expected: bool) {
+        if expected {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        } else {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert_eq!(self.marker.exists(), expected);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_portable_swap_aborts_when_old_process_lives() {
+    let fixture = WindowsSwapFixture::new(false);
+    std::fs::write(fixture.app.join("keep.dll"), "keep").unwrap();
+    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
+    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
+    let child = ChildGuard(
+        std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let output = fixture.run("portable", child.0.id());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(&child.0.id().to_string()), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("keep.dll")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
+        "old"
+    );
+    assert!(fixture.staged.payload_path.join("iris.exe").is_file());
+    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
+    fixture.assert_restarted(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inno_failure_preserves_staging_and_does_not_restart() {
+    let fixture = WindowsSwapFixture::new(true);
+    std::fs::write(&fixture.staged.payload_path, "@echo off\r\nexit 3\r\n").unwrap();
+    let output = fixture.run("inno", 999_999_999);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("exit code 3"), "{stderr}");
+    assert!(fixture.staged.staging_dir.is_dir());
+    assert!(fixture.staged.payload_path.is_file());
+    fixture.assert_restarted(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inno_success_quotes_destination_cleans_staging_and_restarts() {
+    let fixture = WindowsSwapFixture::new(true);
+    std::fs::write(
+        &fixture.staged.payload_path,
+        format!(
+            "@echo off\r\n>\"{}\" echo(%*\r\nexit 0\r\n",
+            fixture.args.display(),
+        ),
+    )
+    .unwrap();
+    let output = fixture.run("inno", 999_999_999);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.staged.staging_dir.exists());
+    fixture.assert_restarted(true);
+    let args = std::fs::read_to_string(&fixture.args).unwrap();
+    assert!(
+        args.contains(&format!("/DIR=\"{}\"", fixture.app.display())),
+        "{args}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
+    let fixture = WindowsSwapFixture::new(false);
+    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
+    std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
+    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
+    std::fs::write(fixture.staged.payload_path.join("new.dll"), "new dll").unwrap();
+    let output = fixture.run("portable", 999_999_999);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
+        "new"
+    );
+    assert!(!fixture.app.join("old.dll").exists());
+    assert!(fixture.app.join("new.dll").is_file());
+    assert!(!fixture.staged.staging_dir.exists());
+    fixture.assert_restarted(true);
 }
