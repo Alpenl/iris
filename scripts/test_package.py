@@ -1854,5 +1854,210 @@ class SignLatestManifestScriptTests(unittest.TestCase):
                 mod.sign_manifest(manifest, other_pem, [good_pub], openssl)
 
 
+class ReleaseGateScriptTests(unittest.TestCase):
+    SHA = "a1b88dc4f79d8840ee41cf89da74800abd6b4017"
+    REPO = "Alpenl/iris"
+
+    def setUp(self):
+        spec = spec_from_file_location("release_gate", RELEASE_DIR / "check-release-gate.py")
+        self.mod = module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def run_data(self, **changes):
+        return dict({"id": 46398733205, "run_attempt": 2, "event": "push",
+                     "status": "completed", "conclusion": "success", "head_sha": self.SHA,
+                     "path": ".github/workflows/check.yml",
+                     "repository": {"full_name": self.REPO},
+                     "head_repository": {"full_name": self.REPO},
+                     "html_url": "https://github.com/Alpenl/iris/actions/runs/46398733205"}, **changes)
+
+    def jobs_data(self, attempt=2):
+        return {"total_count": 5, "jobs": [
+            {"name": name, "status": "completed", "conclusion": "success", "run_attempt": attempt}
+            for name in self.mod.REQUIRED_JOBS]}
+
+    def check_runs(self, runs, jobs):
+        paths = []
+        responses = {f"repos/{self.REPO}/actions/workflows/check.yml/runs?head_sha={self.SHA}&per_page=100":
+                     {"total_count": len(runs), "workflow_runs": runs}}
+        responses.update({f"repos/{self.REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100": data
+                          for (run_id, attempt), data in jobs.items()})
+
+        def fetch(path):
+            paths.append(path)
+            return responses[path]
+
+        verdict = self.mod.checks(self.REPO, self.SHA, fetch)
+        return verdict, paths
+
+    def test_all_success_and_audit_url(self):
+        for event in self.mod.TRUSTED_EVENTS:
+            with self.subTest(event=event):
+                run = self.run_data(event=event)
+                (passed, reason), paths = self.check_runs([run], {(run["id"], 2): self.jobs_data()})
+                self.assertTrue(passed)
+                self.assertIn(run["html_url"], reason)
+                self.assertIn("attempt 2", reason)
+                self.assertEqual(len(paths), 2)
+
+    def test_required_jobs_reject_bad_results(self):
+        for case in ("cancelled", "skipped", "failure", "missing", "duplicate", "in_progress", "queued", "wrong_attempt"):
+            with self.subTest(case=case):
+                data = self.jobs_data()
+                if case == "missing":
+                    data["jobs"].pop()
+                elif case == "duplicate":
+                    data["jobs"].append(dict(data["jobs"][0]))
+                elif case in ("in_progress", "queued"):
+                    data["jobs"][0].update(status=case, conclusion=None)
+                elif case == "wrong_attempt":
+                    data["jobs"][0]["run_attempt"] = 1
+                else:
+                    data["jobs"][0]["conclusion"] = case
+                data["total_count"] = len(data["jobs"])
+                run = self.run_data()
+                (passed, reason), _ = self.check_runs([run], {(run["id"], 2): data})
+                self.assertFalse(passed)
+                self.assertIn(str(run["id"]), reason)
+                if case in ("in_progress", "queued"):
+                    self.assertIn("Checks are still running; re-run this workflow after they finish.", reason)
+
+    def test_untrusted_runs_ignored_without_fetching_jobs(self):
+        for changes in ({"event": "pull_request"}, {"head_repository": {"full_name": "fork/iris"}},
+                        {"repository": {"full_name": "fork/iris"}}, {"head_repository": None},
+                        {"path": ".github/workflows/other.yml"}, {"head_sha": "b" * 40}):
+            with self.subTest(changes=changes):
+                (passed, reason), paths = self.check_runs([self.run_data(**changes)], {})
+                self.assertFalse(passed)
+                self.assertIn("ignored", reason)
+                self.assertEqual(len(paths), 1)
+
+    def test_only_latest_attempt_is_used(self):
+        run, latest = self.run_data(), self.jobs_data()
+        latest["jobs"][0]["conclusion"] = "failure"
+        (passed, _), paths = self.check_runs([run], {
+            (run["id"], 1): self.jobs_data(attempt=1), (run["id"], 2): latest})
+        self.assertFalse(passed)
+        self.assertFalse(any("/attempts/1/" in path for path in paths))
+
+    def test_runs_are_not_combined_and_each_failure_is_reported(self):
+        runs = [self.run_data(id=1), self.run_data(id=2)]
+        jobs = {(1, 2): self.jobs_data(), (2, 2): self.jobs_data()}
+        jobs[(1, 2)]["jobs"][0]["conclusion"] = "failure"
+        for job in jobs[(2, 2)]["jobs"][1:]:
+            job["conclusion"] = "failure"
+        (passed, reason), _ = self.check_runs(runs, jobs)
+        self.assertFalse(passed)
+        self.assertIn("run 1", reason)
+        self.assertIn("run 2", reason)
+        jobs[(2, 2)] = self.jobs_data()
+        (passed, _), _ = self.check_runs(runs, jobs)
+        self.assertTrue(passed)
+
+    def test_pending_run_hint_and_no_runs(self):
+        run = self.run_data(status="in_progress", conclusion=None)
+        data = self.jobs_data()
+        data["jobs"].pop()
+        data["total_count"] = 4
+        (passed, reason), _ = self.check_runs([run], {(run["id"], 2): data})
+        self.assertFalse(passed)
+        self.assertIn("Checks are still running; re-run this workflow after they finish.", reason)
+        (passed, reason), paths = self.check_runs([], {})
+        self.assertFalse(passed)
+        self.assertEqual(reason, f"No Checks runs found for {self.SHA}. "
+                         "Checks only runs for the head commit of a push to main; "
+                         "tag that commit, or run Checks on the tag via workflow_dispatch.")
+        self.assertEqual(len(paths), 1)
+
+    def invoke(self, command, fetch, sha=None):
+        args = [command, "--repo", self.REPO, "--sha", self.SHA if sha is None else sha]
+        if command == "tag":
+            args += ["--tag", "v0.0.6"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            result = self.mod.main(args, fetch=fetch)
+        return result, output.getvalue()
+
+    def test_lightweight_and_annotated_tags(self):
+        for annotated in (False, True):
+            with self.subTest(annotated=annotated):
+                paths = []
+                ref = f"repos/{self.REPO}/git/ref/tags/v0.0.6"
+                target = "f" * 40
+                responses = {ref: {"object": {"type": "tag" if annotated else "commit",
+                                             "sha": target if annotated else self.SHA}},
+                             f"repos/{self.REPO}/git/tags/{target}":
+                             {"object": {"type": "commit", "sha": self.SHA}}}
+
+                def fetch(path):
+                    paths.append(path)
+                    return responses[path]
+
+                result, _ = self.invoke("tag", fetch)
+                self.assertEqual(result, 0)
+                self.assertEqual(paths, list(responses) if annotated else [ref])
+
+    def test_tag_mismatch_invalid_object_and_depth_limit(self):
+        for obj in ({"type": "commit", "sha": "b" * 40}, {"type": "tree", "sha": self.SHA},
+                    {}, {"type": "tag", "sha": "invalid"}, {"type": "tag", "sha": "f" * 40}):
+            with self.subTest(obj=obj):
+                calls = []
+
+                def fetch(path):
+                    calls.append(path)
+                    return {"object": obj}
+
+                result, output = self.invoke("tag", fetch)
+                self.assertEqual(result, 1)
+                self.assertLessEqual(len(calls), 1 + self.mod.MAX_TAG_DEPTH)
+                if obj == {"type": "tag", "sha": "f" * 40}:
+                    self.assertIn("depth exceeded", output)
+
+    def test_api_errors_fail_closed(self):
+        def fetch(path):
+            raise RuntimeError("HTTP 404")
+
+        for command in ("tag", "checks"):
+            result, output = self.invoke(command, fetch)
+            self.assertEqual(result, 1)
+            self.assertIn("HTTP 404", output)
+
+    def test_truncated_lists_fail_closed(self):
+        run = self.run_data()
+        for truncate_runs in (True, False):
+            def fetch(path):
+                data = ({"total_count": 1, "workflow_runs": [run]}
+                        if "/workflows/" in path else self.jobs_data())
+                if ("/workflows/" in path) == truncate_runs:
+                    data["total_count"] += 1
+                return data
+
+            result, output = self.invoke("checks", fetch)
+            self.assertEqual(result, 1)
+            self.assertIn("total_count mismatch", output)
+
+    def test_invalid_sha_rejected_before_fetch(self):
+        def fetch(path):
+            self.fail("invalid SHA must not fetch")
+
+        for command in ("checks", "tag"):
+            for sha in ("not-a-sha", "A" * 40, "a" * 39, "a" * 41, "g" * 40, "a" * 40 + "\n"):
+                with self.subTest(command=command, sha=sha):
+                    result, output = self.invoke(command, fetch, sha=sha)
+                    self.assertEqual(result, 1)
+                    self.assertIn("40 lowercase hexadecimal", output)
+
+    def test_required_job_definitions_do_not_drift(self):
+        root = Path(__file__).resolve().parents[1]
+        check = (root / ".github/workflows/check.yml").read_text(encoding="utf-8")
+        media = (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8")
+        for name in ("official-plugins", "macos", "windows", "windows-media"):
+            self.assertRegex(check, rf"(?m)^  {name}:$")
+        macos = re.search(r"(?ms)^  macos:\n(.*?)(?=^  [\w-]+:|\Z)", check).group(1)
+        self.assertRegex(macos, r"runner: \[macos-15, macos-15-intel\]")
+        self.assertRegex(check, r"(?m)^  windows-media:\n    uses: \./\.github/workflows/media-sdk\.yml$")
+        self.assertRegex(media, r"(?m)^  build:$")
+
+
 if __name__ == "__main__":
     unittest.main()
