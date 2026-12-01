@@ -128,6 +128,7 @@ pub enum Notice {
         version: String,
         new_permissions: Vec<Capability>,
         network_changed: bool,
+        prior_manifest_unavailable: bool,
     },
     GithubPolicyUpdated(Installed),
     Browser {

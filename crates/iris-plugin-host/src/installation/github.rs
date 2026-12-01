@@ -23,6 +23,7 @@ pub(crate) enum GithubUpgradeDecision {
         version: String,
         new_permissions: Vec<Capability>,
         network_changed: bool,
+        prior_manifest_unavailable: bool,
         review: Box<Review>,
     },
     UpToDate,
@@ -79,6 +80,7 @@ impl Installer {
         &self,
         bytes: Vec<u8>,
         github: GithubSourceRecord,
+        manual: bool,
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<GithubUpgradeDecision, ErrorCode> {
@@ -97,13 +99,20 @@ impl Installer {
         {
             return Err(ErrorCode::Denied);
         }
+        if prior.digest == package.digest {
+            return Ok(GithubUpgradeDecision::UpToDate);
+        }
+        if !manual && (!prior_gh.auto_update || prior_gh.is_pinned()) {
+            log::info!("Automatic update cancelled (policy changed): {plugin_id}");
+            return Err(ErrorCode::Cancelled);
+        }
+        let mut updated_github = prior_gh.as_ref().clone();
+        updated_github.release_tag = github.release_tag;
+        updated_github.archive_sha256 = github.archive_sha256;
         let prior_manifest = self.read_prior_manifest(&prior);
         if let Some(pm) = &prior_manifest
             && !is_strictly_newer_version(&package.manifest.version, &pm.version)
         {
-            return Ok(GithubUpgradeDecision::UpToDate);
-        }
-        if prior.digest == package.digest {
             return Ok(GithubUpgradeDecision::UpToDate);
         }
 
@@ -120,15 +129,19 @@ impl Installer {
             .collect();
         let network_changed = prior.network != package.manifest.network;
 
-        if !new_permissions.is_empty() || network_changed {
+        let prior_manifest_unavailable = prior_manifest.is_none();
+        if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
             let version = package.manifest.version.clone();
             drop(package);
-            let review = Review::from_github(bytes, github, self, resources, cancel)?;
+            let mut review = Review::from_github(bytes, updated_github, self, resources, cancel)?;
+            // Bind the synthesized policy to the same snapshot checked at commit.
+            review.bind_github_upgrade_previous(prior);
             return Ok(GithubUpgradeDecision::Escalated {
                 plugin_id,
                 version,
                 new_permissions,
                 network_changed,
+                prior_manifest_unavailable,
                 review: Box::new(review),
             });
         }
@@ -153,22 +166,43 @@ impl Installer {
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
         drop(package);
 
-        let (installed, _) = self.install_reviewed_with_github(
-            &bytes,
-            Approval {
-                digest,
-                grants,
-                network,
-                previous: prev_pin,
-            },
-            false,
-            Some(github),
-            Some(&Some(prior)),
-            None,
-        )?;
+        let (installed, _) = self
+            .install_reviewed_with_github(
+                &bytes,
+                Approval {
+                    digest,
+                    grants,
+                    network,
+                    previous: prev_pin,
+                },
+                false,
+                Some(updated_github),
+                Some(&Some(prior)),
+                None,
+            )
+            .map_err(|error| {
+                // The locked commit detected a changed record; report Cancelled if policy now blocks automatic updates.
+                if !manual
+                    && error == ErrorCode::StaleHandle
+                    && self
+                        .record(&plugin_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|record| record.github)
+                        .is_some_and(|gh| !gh.auto_update || gh.is_pinned())
+                {
+                    log::info!("Automatic update cancelled (policy changed): {plugin_id}");
+                    ErrorCode::Cancelled
+                } else {
+                    error
+                }
+            })?;
         Ok(GithubUpgradeDecision::Applied {
             installed: Box::new(installed),
             version,
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
