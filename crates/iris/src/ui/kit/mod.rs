@@ -25,6 +25,8 @@ pub(in crate::ui) enum ButtonVariant {
     Primary,
     Secondary,
     Ghost,
+    /// Ghost button whose label stays in the accent color, including on hover.
+    GhostAccent,
     Danger,
 }
 
@@ -170,6 +172,10 @@ pub(in crate::ui) fn button(
         ButtonVariant::Ghost => base
             .text_color(t.text_muted)
             .hover(|s| s.bg(t.hover).text_color(t.text))
+            .active(|s| s.bg(t.selected)),
+        ButtonVariant::GhostAccent => base
+            .text_color(t.accent)
+            .hover(|s| s.bg(t.hover).text_color(t.accent))
             .active(|s| s.bg(t.selected)),
         ButtonVariant::Danger => base
             .border_1()

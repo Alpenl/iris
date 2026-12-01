@@ -439,15 +439,19 @@ pub(super) fn render_presets_popover(
         })
         .collect();
 
+    // The variant owns the hover style: gpui debug builds abort when `.hover`
+    // is set twice on one element (#83).
     let fbtn = |id: &'static str, label: &'static str, accent: bool| {
-        let hover_text = if accent { t.accent } else { t.text };
-        button(id, label, ButtonVariant::Ghost, ButtonSize::Sm, t)
+        let variant = if accent {
+            ButtonVariant::GhostAccent
+        } else {
+            ButtonVariant::Ghost
+        };
+        button(id, label, variant, ButtonSize::Sm, t)
             .w_full()
             .justify_start()
             .px(px(10.))
             .rounded(px(0.))
-            .text_color(if accent { t.accent } else { t.text_muted })
-            .hover(move |s| s.bg(t.hover).text_color(hover_text))
     };
 
     vstack(0.)
