@@ -233,9 +233,8 @@ impl Worker {
                 github,
                 manual,
             } => {
-                if let Err(error) = self.submit_github_upgrade(window, bytes, github, manual)
-                    && manual
-                {
+                if let Err(error) = self.submit_github_upgrade(window, bytes, github, manual) {
+                    log::warn!("GitHub update submission failed: {error:?}");
                     self.error(window, None, None, error, None);
                 }
             }

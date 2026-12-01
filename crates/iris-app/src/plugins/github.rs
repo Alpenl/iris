@@ -1,7 +1,7 @@
 //! Headless orchestration for npm-style GitHub plugin installation, periodic
 //! update checks, playback-idle deferred hot-reloads, and capability escalation reviews.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use iris_api::v2::Capability;
@@ -41,6 +41,7 @@ pub(super) struct GithubPluginOrchestrator {
     pub checking_updates: bool,
     pub last_auto_check: Option<Instant>,
     deferred_idle: BTreeMap<String, StagedIdleUpdate>,
+    blocked_auto_updates: BTreeSet<String>,
     escalated: BTreeMap<String, PluginGithubCardState>,
 }
 
@@ -52,6 +53,7 @@ impl Default for GithubPluginOrchestrator {
             checking_updates: false,
             last_auto_check: None,
             deferred_idle: BTreeMap::new(),
+            blocked_auto_updates: BTreeSet::new(),
             escalated: BTreeMap::new(),
         }
     }
@@ -209,12 +211,26 @@ impl PluginController {
         out
     }
 
+    pub(super) fn on_github_policy_updated(&mut self, plugin_id: &str, allowed: bool) {
+        self.github.deferred_idle.remove(plugin_id);
+        // Notices can arrive before the refreshed catalog is published.
+        if allowed {
+            self.github.blocked_auto_updates.remove(plugin_id);
+        } else {
+            self.github
+                .blocked_auto_updates
+                .insert(plugin_id.to_owned());
+        }
+    }
+
     pub(super) fn on_plugin_installed_github(&mut self, plugin_id: &str) {
+        self.github.blocked_auto_updates.remove(plugin_id);
         self.github.deferred_idle.remove(plugin_id);
         self.github.escalated.remove(plugin_id);
     }
 
     pub(super) fn on_plugin_uninstalled_github(&mut self, plugin_id: &str) {
+        self.github.blocked_auto_updates.remove(plugin_id);
         self.github.deferred_idle.remove(plugin_id);
         self.github.escalated.remove(plugin_id);
     }
@@ -273,9 +289,16 @@ impl PluginController {
             .collect();
         for pid in ready_ids {
             if let Some(staged) = self.github.deferred_idle.remove(&pid) {
-                let _ = self
-                    .window
-                    .apply_github_update(staged.bytes, staged.source, false);
+                if let Err(err) =
+                    self.window
+                        .apply_github_update(staged.bytes, staged.source, false)
+                {
+                    log::warn!("GitHub deferred update submission failed for {pid}: {err:?}");
+                    out.push_toast(
+                        format!("应用 {pid} 更新失败 · {}", error_code_label(err)),
+                        true,
+                    );
+                }
                 out.status_changed = true;
             }
         }
@@ -328,6 +351,20 @@ impl PluginController {
                     source,
                     manual,
                 } => {
+                    if !manual
+                        && (self.github.blocked_auto_updates.contains(&plugin_id)
+                            || self.window.list().iter().any(|info| {
+                                info.id == plugin_id
+                                    && info
+                                        .installed
+                                        .as_ref()
+                                        .and_then(|installed| installed.github.as_ref())
+                                        .is_some_and(|gh| !gh.auto_update || gh.is_pinned())
+                            }))
+                    {
+                        log::info!("Automatic update cancelled (policy changed): {plugin_id}");
+                        continue;
+                    }
                     if !manual && self.is_plugin_actively_playing(ctx.player, &plugin_id) {
                         self.github.deferred_idle.insert(
                             plugin_id,
@@ -342,8 +379,8 @@ impl PluginController {
                             "github plugin {plugin_name} v{new_version} staged until active playback ends"
                         );
                     } else if let Err(err) = self.window.apply_github_update(bytes, source, manual)
-                        && manual
                     {
+                        log::warn!("GitHub update submission failed for {plugin_id}: {err:?}");
                         out.push_toast(
                             format!("应用 {plugin_name} 更新失败 · {}", error_code_label(err)),
                             true,
@@ -375,5 +412,54 @@ impl PluginController {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_core::vault::CredentialVault;
+    use iris_plugin_host::PluginHost;
+
+    #[test]
+    fn github_policy_update_clears_deferred_update() {
+        let root = std::env::temp_dir().join(format!(
+            "iris-github-policy-notice-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let host =
+                PluginHost::open_in(&root, CredentialVault::in_memory(), &[], false).unwrap();
+            let (mut ctrl, _wake) =
+                PluginController::open_window(host, &[], "graphite", Vec::new(), Instant::now());
+            let source = GithubSourceRecord {
+                owner: "Owner".into(),
+                repo: "Repo".into(),
+                auto_update: true,
+                pinned_tag: None,
+                release_tag: Some("v2".into()),
+                archive_sha256: None,
+            };
+            ctrl.github.deferred_idle.insert(
+                "test.github".into(),
+                StagedIdleUpdate {
+                    version: "2".into(),
+                    bytes: vec![],
+                    source,
+                },
+            );
+            ctrl.on_github_policy_updated("test.github", false);
+            assert!(!ctrl.github.deferred_idle.contains_key("test.github"));
+            assert!(ctrl.github_card_state("test.github").is_none());
+            assert!(ctrl.github.blocked_auto_updates.contains("test.github"));
+            ctrl.on_github_policy_updated("test.github", true);
+            assert!(!ctrl.github.blocked_auto_updates.contains("test.github"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

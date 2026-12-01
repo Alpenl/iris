@@ -557,6 +557,7 @@ impl PluginController {
                 version,
                 new_permissions,
                 network_changed,
+                prior_manifest_unavailable,
             } => {
                 self.record_github_escalated(
                     plugin_id.clone(),
@@ -565,12 +566,21 @@ impl PluginController {
                     network_changed,
                 );
                 out.status_changed = true;
-                out.push_toast(
-                    format!("插件 {plugin_id} 发现新版本 v{version}，需确认新增权限后升级"),
-                    false,
-                );
+                let message = if prior_manifest_unavailable {
+                    format!("插件 {plugin_id} v{version}：无法确认已安装版本，需要人工确认")
+                } else {
+                    format!("插件 {plugin_id} 发现新版本 v{version}，需确认新增权限后升级")
+                };
+                out.push_toast(message, false);
             }
-            Notice::GithubPolicyUpdated(_) => {
+            Notice::GithubPolicyUpdated(installed) => {
+                self.on_github_policy_updated(
+                    &installed.plugin_id,
+                    installed
+                        .github
+                        .as_ref()
+                        .is_some_and(|gh| gh.auto_update && !gh.is_pinned()),
+                );
                 out.status_changed = true;
             }
             Notice::Commands(_) => {}

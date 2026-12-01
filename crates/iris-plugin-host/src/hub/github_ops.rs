@@ -77,8 +77,8 @@ impl Worker {
             window,
             manual,
             result: guarded(|| {
-                let decision =
-                    installer.apply_or_review_github_upgrade(bytes, github, &resources, &cancel)?;
+                let decision = installer
+                    .apply_or_review_github_upgrade(bytes, github, manual, &resources, &cancel)?;
                 let manifest = match &decision {
                     GithubUpgradeDecision::Applied { installed, .. } => {
                         installer.read_prior_manifest(installed).map(Arc::new)
@@ -152,6 +152,7 @@ impl Worker {
                     version,
                     new_permissions,
                     network_changed,
+                    prior_manifest_unavailable,
                     review,
                 },
                 _,
@@ -163,6 +164,7 @@ impl Worker {
                         version,
                         new_permissions,
                         network_changed,
+                        prior_manifest_unavailable,
                     });
                 }
                 if manual {
@@ -170,7 +172,12 @@ impl Worker {
                 }
             }
             Err(error) => {
-                if manual {
+                if error == ErrorCode::Cancelled && !manual {
+                    log::info!(
+                        "GitHub automatic update cancelled (policy changed or task cancelled)"
+                    );
+                } else {
+                    log::warn!("GitHub update execution failed: {error:?}");
                     self.error(window, None, None, error, None);
                 }
             }

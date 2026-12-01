@@ -106,6 +106,9 @@ impl Review {
             _lease: lease,
         })
     }
+    pub(crate) fn bind_github_upgrade_previous(&mut self, previous: Installed) {
+        self.previous = Some(previous);
+    }
     pub(crate) fn manifest(&self) -> &Manifest {
         &self.manifest
     }
