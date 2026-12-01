@@ -334,6 +334,45 @@ fn filter_resolved_ips(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
         .collect()
 }
 
+fn resolve_authorized_addresses(
+    url: &Url,
+    scope: &NetworkScope,
+    host: &str,
+    require_all: bool,
+    resolve: impl FnOnce() -> Result<Vec<IpAddr>>,
+) -> Result<Vec<SocketAddr>> {
+    let port = url.port_or_known_default().unwrap_or(80);
+    let literal = host.parse::<IpAddr>().ok();
+    let ips = if let Some(ip) = literal {
+        vec![ip]
+    } else {
+        resolve()?
+    };
+    if require_all
+        && ips
+            .iter()
+            .any(|&ip| !scope.permits(url, SocketAddr::new(ip, port)))
+    {
+        return Err(anyhow::Error::new(HttpClientError::Denied)
+            .context("proxy destination resolves to a disallowed address"));
+    }
+    let ips = if literal.is_some() {
+        ips
+    } else {
+        filter_resolved_ips(ips)
+    };
+    let addrs: Vec<_> = ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .filter(|&addr| scope.permits(url, addr))
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow::Error::new(HttpClientError::Denied)
+            .context("blocked disallowed or empty HTTP destination"));
+    }
+    Ok(addrs)
+}
+
 pub fn connect_transport(
     url: &Url,
     scope: &NetworkScope,
@@ -351,6 +390,17 @@ fn connect_authorized(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
     negotiate_tls: bool,
+) -> Result<(Transport, SocketRegistration)> {
+    connect_authorized_with_resolver(url, scope, cancel, deadline, negotiate_tls, &resolve_system)
+}
+
+fn connect_authorized_with_resolver(
+    url: &Url,
+    scope: &NetworkScope,
+    cancel: &HttpCancel,
+    deadline: Option<Instant>,
+    negotiate_tls: bool,
+    resolve: &impl Fn(&str, &HttpCancel, Option<Instant>, &NetworkScope) -> Result<Vec<IpAddr>>,
 ) -> Result<(Transport, SocketRegistration)> {
     if let Some(policy) = &scope.policy {
         policy.check_url(url)?;
@@ -373,9 +423,21 @@ fn connect_authorized(
         IO_TIMEOUT
     };
 
+    let mut checked_addrs = None;
     let proxied = if !scope.bypasses_proxy(url)
         && let Some(proxy_ep) = proxy::resolve_for_url(url)
     {
+        if scope.policy.is_some() {
+            checked_addrs = Some(resolve_authorized_addresses(
+                url,
+                scope,
+                host,
+                true,
+                || resolve(host, cancel, connect_deadline, scope),
+            )?);
+        }
+        // The proxy still receives the hostname and resolves it independently;
+        // DNS rebinding and local/proxy DNS differences are outside this check.
         proxy::connect_via_proxy(
             &proxy_ep,
             host,
@@ -396,20 +458,12 @@ fn connect_authorized(
         pair
     } else {
         let is_domain = matches!(url.host(), Some(Host::Domain(_)));
-        let mut addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let ips = resolve_system(host, cancel, connect_deadline, scope)?;
-            let ips = filter_resolved_ips(ips);
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect()
+        let addrs = match checked_addrs {
+            Some(addrs) => addrs,
+            None => resolve_authorized_addresses(url, scope, host, false, || {
+                resolve(host, cancel, connect_deadline, scope)
+            })?,
         };
-        addrs.retain(|&addr| scope.permits(url, addr));
-        if addrs.is_empty() {
-            return Err(anyhow::Error::new(HttpClientError::Denied)
-                .context("blocked disallowed or empty HTTP destination"));
-        }
         let mut connected = None;
         for &addr in &addrs {
             if let Ok(sock) = connect_tcp(addr, cancel, connect_deadline) {

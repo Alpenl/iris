@@ -331,3 +331,302 @@ fn socks5h_tunnel_sends_domain_atyp_03_with_rfc1929_auth_without_local_dns() {
     let _ = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80);
     server.join().unwrap();
 }
+
+use super::super::{ConnectionPolicy, HttpClientError, is_public_or_tun_domain_ip};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct PublicPolicy {
+    cancel: HttpCancel,
+    allowed: Option<SocketAddr>,
+}
+
+impl ConnectionPolicy for PublicPolicy {
+    fn check_url(&self, _url: &Url) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn check_address(&self, _url: &Url, addr: SocketAddr) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            is_public_or_tun_domain_ip(addr.ip()) || self.allowed == Some(addr),
+            "test policy denied address"
+        );
+        Ok(())
+    }
+
+    fn cancel(&self) -> &HttpCancel {
+        &self.cancel
+    }
+
+    fn reserve_dns(&self) -> anyhow::Result<Box<dyn std::any::Any + Send + Sync>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct ProxyReset;
+impl Drop for ProxyReset {
+    fn drop(&mut self) {
+        set_test_proxy(None);
+    }
+}
+
+fn public_scope(url: &Url) -> NetworkScope {
+    NetworkScope::authorized(
+        url.clone(),
+        Arc::new(PublicPolicy {
+            cancel: HttpCancel::default(),
+            allowed: None,
+        }),
+    )
+    .unwrap()
+}
+
+fn assert_no_connection(listener: &TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn policy_proxy_denies_loopback_mixed_and_empty_dns_before_any_connection() {
+    let _guard = SERIAL_PROXY_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = ProxyReset;
+    for scheme in ["http", "socks5"] {
+        for ips in [
+            vec!["127.0.0.1"],
+            vec!["93.184.216.34", "127.0.0.1"],
+            vec!["93.184.216.34", "fe80::1"],
+            vec![],
+        ] {
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            set_test_proxy(Some(&format!("{scheme}://{}", proxy.local_addr().unwrap())));
+            let url = Url::parse(&format!(
+                "http://blocked.example:{}/",
+                target.local_addr().unwrap().port()
+            ))
+            .unwrap();
+            let scope = public_scope(&url);
+            let resolver = Box::new(move |host: &str| {
+                assert_eq!(host, "blocked.example");
+                Ok(ips.iter().map(|ip| ip.parse().unwrap()).collect())
+            });
+            let err = super::super::connect_authorized_with_resolver(
+                &url,
+                &scope,
+                &HttpCancel::default(),
+                None,
+                true,
+                &|host, _, _, _| resolver(host),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                err.downcast_ref::<HttpClientError>(),
+                Some(&HttpClientError::Denied)
+            );
+            assert_no_connection(&proxy);
+            assert_no_connection(&target);
+            assert!(scope.private_peers.get().is_none());
+        }
+    }
+}
+
+#[test]
+fn policy_proxy_preserves_dns_errors_without_connecting() {
+    let _guard = SERIAL_PROXY_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = ProxyReset;
+    for scheme in ["http", "socks5"] {
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        set_test_proxy(Some(&format!("{scheme}://{}", proxy.local_addr().unwrap())));
+        let url = Url::parse("http://blocked.example:8080/").unwrap();
+        let scope = public_scope(&url);
+        let resolver = Box::new(|_: &str| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "test DNS failure").into())
+        });
+        let err = super::super::connect_authorized_with_resolver(
+            &url,
+            &scope,
+            &HttpCancel::default(),
+            None,
+            true,
+            &|host, _, _, _| resolver(host),
+        )
+        .err()
+        .unwrap();
+        assert!(err.downcast_ref::<HttpClientError>().is_none());
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_no_connection(&proxy);
+    }
+}
+
+#[test]
+fn policy_proxy_keeps_domain_and_unrestricted_proxy_skips_target_dns() {
+    let _guard = SERIAL_PROXY_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = ProxyReset;
+    for scheme in ["http", "socks5"] {
+        for authorized in [true, false] {
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            set_test_proxy(Some(&format!("{scheme}://{}", proxy.local_addr().unwrap())));
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = proxy.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                if scheme == "http" {
+                    let mut req = Vec::new();
+                    let mut byte = [0];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        sock.read_exact(&mut byte).unwrap();
+                        req.push(byte[0]);
+                    }
+                    assert!(req.starts_with(b"CONNECT allowed.example:8080 HTTP/1.1\r\n"));
+                    sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .unwrap();
+                } else {
+                    let mut greeting = [0; 3];
+                    sock.read_exact(&mut greeting).unwrap();
+                    assert_eq!(greeting, [5, 1, 0]);
+                    sock.write_all(&[5, 0]).unwrap();
+                    let domain = b"allowed.example";
+                    let mut req = vec![0; 5 + domain.len() + 2];
+                    sock.read_exact(&mut req).unwrap();
+                    assert_eq!(&req[..5], &[5, 1, 0, 3, domain.len() as u8]);
+                    assert_eq!(&req[5..5 + domain.len()], domain);
+                    assert_eq!(&req[5 + domain.len()..], &8080u16.to_be_bytes());
+                    sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                }
+            });
+            let url = Url::parse("http://allowed.example:8080/").unwrap();
+            let scope = if authorized {
+                public_scope(&url)
+            } else {
+                NetworkScope::new(url.clone())
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let resolver = Box::new(move |_: &str| {
+                assert!(authorized, "unrestricted proxy must not resolve target");
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            });
+            let _connection = super::super::connect_authorized_with_resolver(
+                &url,
+                &scope,
+                &HttpCancel::default(),
+                Some(Instant::now() + Duration::from_secs(5)),
+                true,
+                &|host, _, _, _| resolver(host),
+            )
+            .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(authorized));
+            assert_eq!(scope.private_peers.get(), Some(&Vec::new()));
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn policy_proxy_fallback_reuses_checked_addresses() {
+    let _guard = SERIAL_PROXY_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = ProxyReset;
+    // Privileged port 1 avoids reuse by non-root parallel tests and normally has
+    // no listener, so the proxy connection is refused immediately on macOS.
+    set_test_proxy(Some("http://127.0.0.1:1"));
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = target.local_addr().unwrap();
+    let url = Url::parse(&format!("http://allowed.example:{}/", addr.port())).unwrap();
+    let scope = NetworkScope::authorized(
+        url.clone(),
+        Arc::new(PublicPolicy {
+            cancel: HttpCancel::default(),
+            allowed: Some(addr),
+        }),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let resolver = Box::new(move |_: &str| {
+        assert_eq!(count.fetch_add(1, Ordering::Relaxed), 0);
+        Ok(vec![addr.ip()])
+    });
+    let _connection = super::super::connect_authorized_with_resolver(
+        &url,
+        &scope,
+        &HttpCancel::default(),
+        Some(Instant::now() + Duration::from_secs(5)),
+        true,
+        &|host, _, _, _| resolver(host),
+    )
+    .unwrap();
+    target.set_nonblocking(true).unwrap();
+    let accept_deadline = Instant::now() + Duration::from_secs(1);
+    let _accepted = loop {
+        match target.accept() {
+            Ok(accepted) => break accepted,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < accept_deadline,
+                    "timed out waiting for the direct fallback connection"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("accepting direct fallback connection: {err}"),
+        }
+    };
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(scope.private_peers.get(), Some(&vec![addr.ip()]));
+}
+
+#[test]
+fn authorized_resolution_retains_direct_candidates_but_rejects_mixed_proxy_answers() {
+    use super::super::resolve_authorized_addresses;
+    let url = Url::parse("http://blocked.example:8080/").unwrap();
+    let scope = public_scope(&url);
+    let mixed = || {
+        Ok(vec![
+            "93.184.216.34".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        ])
+    };
+    let direct =
+        resolve_authorized_addresses(&url, &scope, "blocked.example", false, mixed).unwrap();
+    assert_eq!(
+        direct,
+        vec!["93.184.216.34:8080".parse::<SocketAddr>().unwrap()]
+    );
+    let err =
+        resolve_authorized_addresses(&url, &scope, "blocked.example", true, mixed).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<HttpClientError>(),
+        Some(&HttpClientError::Denied)
+    );
+    let literal = resolve_authorized_addresses(&url, &scope, "93.184.216.34", true, || {
+        panic!("literal must not resolve")
+    })
+    .unwrap();
+    assert_eq!(literal, direct);
+    for kind in [HttpClientError::Cancelled, HttpClientError::Timeout] {
+        let err = resolve_authorized_addresses(&url, &scope, "blocked.example", true, || {
+            Err(anyhow::Error::new(kind))
+        })
+        .unwrap_err();
+        assert_eq!(err.downcast_ref::<HttpClientError>(), Some(&kind));
+    }
+    let err = resolve_authorized_addresses(&url, &scope, "blocked.example", true, || {
+        Err(std::io::Error::other("DNS quota exhausted").into())
+    })
+    .unwrap_err();
+    assert!(err.downcast_ref::<std::io::Error>().is_some());
+}
