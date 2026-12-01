@@ -470,7 +470,7 @@ pub(crate) fn download_verified_plugin_bytes(
     let expected = normalize_sha256(expected_sha256)
         .ok_or_else(|| "插件包缺少有效的 SHA-256 摘要".to_owned())?;
     let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
-    let scope = NetworkScope::new(url.clone());
+    let scope = github_network_scope(url.clone(), allow_loopback_http);
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
     let mut stream = open_stream(
         Request {
@@ -484,7 +484,7 @@ pub(crate) fn download_verified_plugin_bytes(
         cancel,
         Some(deadline),
     )
-    .map_err(|e| format!("连接 GitHub 下载插件包失败：{e}"))?;
+    .map_err(|e| format!("连接 GitHub 下载插件包失败：{e:#}"))?;
 
     if stream.status != 200 {
         return Err(format!("下载插件包返回 HTTP {}", stream.status));
@@ -574,7 +574,7 @@ fn fetch_small_bytes(
     cancel: &CancelToken,
 ) -> Result<(u16, Vec<u8>), String> {
     let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
-    let scope = NetworkScope::new(url.clone());
+    let scope = github_network_scope(url.clone(), allow_loopback_http);
     let mut headers = BTreeMap::new();
     if github_api {
         headers.insert(
@@ -596,7 +596,7 @@ fn fetch_small_bytes(
         cancel,
         Some(deadline),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("请求 GitHub 元数据失败：{e:#}"))?;
 
     let status = stream.status;
     if status != 200 {
@@ -627,3 +627,15 @@ fn fetch_small_bytes(
     }
     Ok((200, out))
 }
+
+fn github_network_scope(url: Url, allow_loopback_http: bool) -> NetworkScope {
+    NetworkScope::new(url).with_url_check(move |url| {
+        parse_trusted_github_url(url.as_str(), allow_loopback_http)
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/redirects.rs"]
+mod redirect_tests;

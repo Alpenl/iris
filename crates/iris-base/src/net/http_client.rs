@@ -701,6 +701,8 @@ pub fn fetch_range(
 
 #[cfg(test)]
 mod tests {
+    mod url_check;
+
     use super::{
         CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, ensure_identity_headers,
         fetch_range, open_stream, origin_headers, read_bounded, validate_request_headers,
