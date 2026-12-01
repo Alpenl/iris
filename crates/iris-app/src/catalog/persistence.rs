@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use iris_api::v2::ErrorCode;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush};
+use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, Store};
 
 use super::CatalogController;
 use crate::plugins::{
@@ -196,17 +196,12 @@ impl CatalogController {
         scoped_released: bool,
         now: Instant,
     ) {
-        self.record_progress(progress, resume_playback, scoped_released);
-        self.flush_state.in_flight_id = None;
-        self.flush_state.mutated_during_flush = false;
-        if self.store.is_dirty() {
-            self.store.save();
-        }
-        self.last_save = now;
+        self.save_progress_with(progress, resume_playback, scoped_released, now, Store::save);
     }
 
-    /// Guarantees synchronous `Store` flush during window/application shutdown, invalidating any
-    /// in-flight async flush receipt and writing all pending favorites, progress, and recent entries.
+    /// Synchronously flushes pending state during shutdown, invalidating in-flight async receipts.
+    /// Waits up to one second if a background flush holds the records lock; on timeout, logs an
+    /// error and the pending changes are lost on exit.
     pub fn flush_on_shutdown(
         &mut self,
         progress: Option<PlayerProgress>,
@@ -214,7 +209,30 @@ impl CatalogController {
         scoped_released: bool,
         now: Instant,
     ) {
-        self.save_progress_sync(progress, resume_playback, scoped_released, now);
+        self.save_progress_with(
+            progress,
+            resume_playback,
+            scoped_released,
+            now,
+            Store::save_on_shutdown,
+        );
+    }
+
+    fn save_progress_with(
+        &mut self,
+        progress: Option<PlayerProgress>,
+        resume_playback: bool,
+        scoped_released: bool,
+        now: Instant,
+        save: fn(&mut Store),
+    ) {
+        self.record_progress(progress, resume_playback, scoped_released);
+        self.flush_state.in_flight_id = None;
+        self.flush_state.mutated_during_flush = false;
+        if self.store.is_dirty() {
+            save(&mut self.store);
+        }
+        self.last_save = now;
     }
 
     /// Records a newly opened media item or local folder into `recent.tsv` while strictly
