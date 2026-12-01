@@ -12,7 +12,7 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-fn package(reply: &str, permissions: Vec<Capability>) -> Vec<u8> {
+fn package(reply: &str, permissions: Vec<Capability>, fields: &[&str]) -> Vec<u8> {
     let data = reply
         .as_bytes()
         .iter()
@@ -29,7 +29,10 @@ fn package(reply: &str, permissions: Vec<Capability>) -> Vec<u8> {
         (func (export "iris_on_event") (param i32 i32) (result i64) i64.const {output}))"#
     ))
     .unwrap();
-    let manifest = serde_json::json!({"id":"fixture.runtime","name":"Runtime","version":"1","protocol":2,"abi":2,"entry":"plugin.wasm","permissions":permissions});
+    let mut manifest = serde_json::json!({"id":"fixture.runtime","name":"Runtime","version":"1","protocol":2,"abi":2,"entry":"plugin.wasm","permissions":permissions});
+    if !fields.is_empty() {
+        manifest["sensitive_keys"] = serde_json::json!(fields);
+    }
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in [
         ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
@@ -48,6 +51,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(reply: &str, grants: Vec<Capability>) -> Self {
+        Self::with_fields(reply, grants, &[])
+    }
+    fn with_fields(reply: &str, grants: Vec<Capability>, fields: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!(
             "iris-v2-runtime-{}-{}",
             std::process::id(),
@@ -62,7 +68,7 @@ impl Fixture {
             wake: Arc::new(|| {}),
         };
         let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
-        let bytes = package(reply, grants.clone());
+        let bytes = package(reply, grants.clone(), fields);
         let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
         let installed = installer
             .install(
@@ -343,4 +349,29 @@ fn attach_window_rollback_on_saturated_actor_allows_clean_retry_with_same_window
     wait(|| control.is_quiescent());
     drop(control);
     wait(|| f.setup.resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn only_control_load_registers_package_redaction() {
+    let sample = "RuntimeMaple85=plainvalue";
+    assert_eq!(iris_core::logging::redact_text(sample), sample);
+    let f = Fixture::with_fields(r#"{"ok":[]}"#, vec![], &["RuntimeMaple85"]);
+    assert_eq!(iris_core::logging::redact_text(sample), sample);
+    drop(f.installer.load(&f.installed).unwrap());
+    assert_eq!(iris_core::logging::redact_text(sample), sample);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        Control::load(&f.installer, f.installed.clone(), f.setup.clone(), &cancel),
+        Err(ErrorCode::Cancelled)
+    ));
+    assert_eq!(iris_core::logging::redact_text(sample), sample);
+    let mut control = f.load();
+    wait(|| control.status() == Status::Ready);
+    assert_eq!(
+        iris_core::logging::redact_text(sample),
+        "RuntimeMaple85=<redacted>"
+    );
+    control.stop();
+    wait(|| control.is_quiescent());
 }

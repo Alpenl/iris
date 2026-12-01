@@ -76,3 +76,28 @@ fn rejects_size_bombs_and_duplicate_manifest_keys_before_execution() {
         Err(ErrorCode::QuotaExceeded)
     ));
 }
+
+#[test]
+fn preview_and_rejected_reserved_package_do_not_register_redaction() {
+    for (id, field) in [
+        ("test.preview", "PreviewCedar85"),
+        ("iris.rejected", "RejectedBirch85"),
+    ] {
+        let sample = format!("{field}=plainvalue");
+        assert_eq!(iris_core::logging::redact_text(&sample), sample);
+        let mut manifest: serde_json::Value = serde_json::from_slice(MANIFEST).unwrap();
+        manifest["id"] = id.into();
+        manifest["sensitive_keys"] = serde_json::json!([field]);
+        let bytes = archive(&[
+            ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+            ("plugin.wasm", b"wasm"),
+        ]);
+        let result = Package::from_zip(&bytes, Provenance::User);
+        if id.starts_with("iris.") {
+            assert!(matches!(result, Err(ErrorCode::Denied)));
+        } else {
+            assert!(result.is_ok());
+        }
+        assert_eq!(iris_core::logging::redact_text(&sample), sample);
+    }
+}
