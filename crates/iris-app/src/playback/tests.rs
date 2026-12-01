@@ -265,6 +265,16 @@ impl PlaybackSessionPort for FakeSession {
                     path.file_name().unwrap().to_string_lossy()
                 ));
             }
+            Command::SetVolume(v) => {
+                self.state.volume = *v;
+                self.commands.push(format!("SetVolume({v})"));
+            }
+            Command::SelectSubtitle(id) => self.commands.push(format!("SelectSubtitle({id:?})")),
+            Command::SelectAudio(id) => self.commands.push(format!("SelectAudio({id:?})")),
+            Command::Screenshot { path, with_subs } => self.commands.push(format!(
+                "Screenshot({}, {with_subs})",
+                path.file_name().unwrap().to_string_lossy()
+            )),
             _ => self.commands.push("Other".into()),
         }
         Ok(())
@@ -354,6 +364,125 @@ fn speed_ab_loop_seek_sub_delay_and_transform_actions_cover_success_and_failure_
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(ctrl.adjust_volume_by(5.0, t0).is_err());
     assert!(ctrl.announce_volume.is_none());
+}
+
+#[test]
+fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_layer() {
+    let t0 = Instant::now();
+    let session = FakeSession {
+        tracks: vec![
+            Track {
+                id: 2,
+                kind: TrackKind::Audio,
+                title: "Commentary".into(),
+                lang: "eng".into(),
+                codec: "aac".into(),
+                external: false,
+                selected: false,
+            },
+            Track {
+                id: 3,
+                kind: TrackKind::Sub,
+                title: "CHS".into(),
+                lang: "zh".into(),
+                codec: "ass".into(),
+                external: true,
+                selected: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut ctrl = PlaybackOrchestrator::new(session, t0);
+
+    // Track picks announce immediately (re-picking the active track still gets
+    // feedback) and never latch the deferred cycle flags.
+    let sub = ctrl.select_subtitle(3);
+    assert_eq!(sub.osd.as_deref(), Some("字幕 · CHS · zh · ASS [外挂]"));
+    let audio = ctrl.select_audio(2);
+    assert_eq!(audio.osd.as_deref(), Some("音轨 · Commentary · eng · AAC"));
+    assert!(!ctrl.announce_sub && !ctrl.announce_audio);
+    // Unknown id (track list raced away): command still goes out, OSD stays quiet.
+    assert!(ctrl.select_audio(9).osd.is_none());
+
+    assert_eq!(ctrl.set_speed(1.5).osd.as_deref(), Some("倍速 · 1.50×"));
+    assert_eq!(ctrl.session().state().speed, 1.5);
+
+    // Slider volume reuses the deferred "音量 · N%" announcement.
+    assert!(ctrl.set_volume(42.0, t0).osd.is_none());
+    let r_vol = ctrl.process_session_updates(
+        vec![SessionEvent::Volume(42.0)],
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_millis(100),
+    );
+    assert_eq!(r_vol.osd_messages, vec!["音量 · 42%"]);
+
+    let shot = ctrl.screenshot(PathBuf::from("/tmp/Iris-x.png"), true);
+    assert!(shot.osd.is_none() && shot.error.is_none());
+    assert_eq!(
+        ctrl.session().commands,
+        vec![
+            "SelectSubtitle(Some(3))",
+            "SelectAudio(Some(2))",
+            "SelectAudio(Some(9))",
+            "SetSpeed(1.50)",
+            "SetVolume(42)",
+            "Screenshot(Iris-x.png, true)",
+        ]
+    );
+
+    // Failures surface as `error` and leave the volume announcement unset.
+    ctrl.announce_volume = None;
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(ctrl.set_volume(10.0, t0).error.is_some());
+    assert!(ctrl.announce_volume.is_none());
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(
+        ctrl.screenshot(PathBuf::from("/tmp/x.png"), false)
+            .error
+            .is_some()
+    );
+    // A failed command drops its OSD instead of relying on the caller to
+    // check `error` first.
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    let failed = ctrl.set_speed(2.0);
+    assert!(failed.error.is_some() && failed.osd.is_none());
+
+    // Slider drag: every mousemove re-sends SetVolume and refreshes the
+    // announce window, but OSD only follows volume changes mpv reports, and
+    // one report batch yields one message (the OSD slot is replaced, not
+    // stacked).
+    let t1 = t0 + Duration::from_secs(5);
+    for (i, vol) in [43.0, 44.0, 44.0].into_iter().enumerate() {
+        assert!(
+            ctrl.set_volume(vol, t1 + Duration::from_millis(16 * i as u64))
+                .osd
+                .is_none()
+        );
+    }
+    let r_drag = ctrl.process_session_updates(
+        vec![SessionEvent::Volume(43.0), SessionEvent::Volume(44.0)],
+        false,
+        false,
+        OnEof::Pause,
+        t1 + Duration::from_millis(60),
+    );
+    assert_eq!(r_drag.osd_messages, vec!["音量 · 44%"]);
+    // No OSD is shown when no session events are received.
+    assert!(
+        ctrl.set_volume(44.0, t1 + Duration::from_millis(80))
+            .osd
+            .is_none()
+    );
+    let r_same = ctrl.process_session_updates(
+        Vec::new(),
+        false,
+        false,
+        OnEof::Pause,
+        t1 + Duration::from_millis(100),
+    );
+    assert!(r_same.osd_messages.is_empty());
 }
 
 #[test]

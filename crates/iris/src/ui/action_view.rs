@@ -6,7 +6,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
 use iris_app::ActiveSource;
 use iris_core::library::Kind;
-use iris_core::player::Command;
 use iris_core::preset::SidebarMode;
 
 use super::WindowShell;
@@ -203,14 +202,7 @@ impl WindowShell {
         let out = platform::default_screenshot_dir()
             .join(format!("Iris-{stem}-{}.png", format_screenshot_stamp()));
         let with_subs = self.settings().screenshot_subs;
-        if let Some(e) = self
-            .app
-            .execute_player_command(Command::Screenshot {
-                path: out.clone(),
-                with_subs,
-            })
-            .error
-        {
+        if let Some(e) = self.app.screenshot(out.clone(), with_subs).error {
             log::warn!("screenshot failed: {e:#}");
             self.show_error_toast("截图失败，请稍后重试", cx);
             return;

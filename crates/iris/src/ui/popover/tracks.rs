@@ -5,7 +5,7 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::{Command, TrackKind};
+use iris_core::player::TrackKind;
 
 use super::super::WindowShell;
 use super::super::kit::form::stepper;
@@ -34,7 +34,7 @@ pub(super) fn render_sub_popover(
         let label = super::super::strings::chrome::track_label(tr);
         select_row(
             ("sub-track", id as usize),
-            label.clone(),
+            label,
             None,
             active,
             false,
@@ -42,9 +42,9 @@ pub(super) fn render_sub_popover(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            this.command(Command::SelectSubtitle(Some(id)), cx);
+            let out = this.app.select_subtitle(id);
             this.overlays.popover = None;
-            this.show_osd(format!("字幕 · {label}"), cx);
+            this.apply_playback_action(out, cx);
             this.notify_dock(cx);
         }))
     });
@@ -73,7 +73,8 @@ pub(super) fn render_sub_popover(
             .border_b_1()
             .border_color(t.line)
             .on_click(model_listener(model, |this, _, _, cx| {
-                this.command(Command::ToggleSubtitles, cx);
+                let out = this.app.toggle_subtitles();
+                this.apply_playback_action(out, cx);
                 this.overlays.popover = None;
                 this.notify_regions(
                     DirtyRegions {
@@ -107,15 +108,18 @@ pub(super) fn render_sub_popover(
                     delay.abs() > 0.001,
                     t,
                     model_listener(model, |this, _, _, cx| {
-                        this.command(Command::SubDelayBy(-0.1), cx);
+                        let out = this.app.adjust_sub_delay(-0.1);
+                        this.apply_playback_action(out, cx);
                         this.notify_root(cx);
                     }),
                     model_listener(model, |this, _, _, cx| {
-                        this.command(Command::SubDelayBy(0.1), cx);
+                        let out = this.app.adjust_sub_delay(0.1);
+                        this.apply_playback_action(out, cx);
                         this.notify_root(cx);
                     }),
                     model_listener(model, |this, _, _, cx| {
-                        this.command(Command::SetSubDelay(0.), cx);
+                        let out = this.app.reset_sub_delay();
+                        this.apply_playback_action(out, cx);
                         this.notify_root(cx);
                     }),
                 )),
@@ -161,7 +165,7 @@ pub(super) fn render_audio_popover(
         let label = super::super::strings::chrome::track_label(tr);
         select_row(
             ("audio-track", id as usize),
-            label.clone(),
+            label,
             None,
             active,
             false,
@@ -169,9 +173,9 @@ pub(super) fn render_audio_popover(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            this.command(Command::SelectAudio(Some(id)), cx);
+            let out = this.app.select_audio(id);
             this.overlays.popover = None;
-            this.show_osd(format!("音轨 · {label}"), cx);
+            this.apply_playback_action(out, cx);
             this.notify_dock(cx);
         }))
     });

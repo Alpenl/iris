@@ -49,12 +49,20 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         self.playback.adjust_volume_by(delta, now)
     }
 
+    pub fn set_volume(&mut self, volume: f64, now: Instant) -> PlaybackActionOutcome {
+        self.playback.set_volume(volume, now)
+    }
+
     pub fn toggle_mute(&mut self) -> PlaybackActionOutcome {
         self.playback.toggle_mute()
     }
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
         self.playback.step_speed(direction)
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
+        self.playback.set_speed(speed)
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
@@ -71,6 +79,14 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
 
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
         self.playback.cycle_subtitle_track()
+    }
+
+    pub fn select_subtitle(&mut self, id: i64) -> PlaybackActionOutcome {
+        self.playback.select_subtitle(id)
+    }
+
+    pub fn select_audio(&mut self, id: i64) -> PlaybackActionOutcome {
+        self.playback.select_audio(id)
     }
 
     pub fn seek_subtitle_cue(&mut self, forward: bool) -> PlaybackActionOutcome {
@@ -103,6 +119,10 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
 
     pub fn flip_display_axis(&mut self, horizontal: bool) -> PlaybackActionOutcome {
         self.playback.flip_display_axis(horizontal)
+    }
+
+    pub fn screenshot(&mut self, path: PathBuf, with_subs: bool) -> PlaybackActionOutcome {
+        self.playback.screenshot(path, with_subs)
     }
 
     pub fn seek_percent(&mut self, pct: f64, exact: bool) -> Result<()> {

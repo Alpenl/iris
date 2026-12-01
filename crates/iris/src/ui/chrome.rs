@@ -10,7 +10,6 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, SharedString, Size,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::Command;
 use iris_core::settings::Side;
 
 use super::WindowShell;
@@ -479,7 +478,8 @@ impl WindowShell {
             return;
         }
         let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.).round();
-        self.command(Command::SetVolume(vol), cx);
+        let out = self.app.set_volume(vol, Instant::now());
+        self.apply_playback_action(out, cx);
         self.notify_dock(cx);
     }
 

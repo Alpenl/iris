@@ -2,12 +2,14 @@
 //! A-B loop, play/pause, seek, frame step, volume/mute, speed, loop, subtitle
 //! visibility/track/cue/delay, audio track, chapter step, aspect, rotate, and flip.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use iris_core::player::{Command, TrackKind, format_time, step_speed};
 
 use super::ports::{
     MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackSessionPort, aspect_label,
+    track_label,
 };
 use super::state::PlaybackOrchestrator;
 
@@ -22,8 +24,10 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
                 osd,
                 ..Default::default()
             },
+            // A failed command never carries its OSD, so a caller that reads
+            // `osd` without checking `error` cannot announce a change that
+            // did not happen.
             Err(error) => PlaybackActionOutcome {
-                osd,
                 error: Some(error),
                 ..Default::default()
             },
@@ -81,6 +85,16 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
         Ok(())
     }
 
+    /// Absolute volume (e.g. the dock slider). Announces via the same
+    /// deferred "音量 · N%" OSD as [`Self::adjust_volume_by`] once mpv reports it.
+    pub fn set_volume(&mut self, volume: f64, now: Instant) -> PlaybackActionOutcome {
+        let out = self.execute_with_osd(Command::SetVolume(volume), None);
+        if out.error.is_none() {
+            self.announce_volume = Some(now);
+        }
+        out
+    }
+
     pub fn toggle_mute(&mut self) -> PlaybackActionOutcome {
         let next = !self.session.state().muted;
         let label = if next { "已静音" } else { "已取消静音" };
@@ -90,6 +104,13 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
         let next = step_speed(self.session.state().speed, direction);
         self.execute_with_osd(Command::SetSpeed(next), Some(format!("倍速 · {next:.2}×")))
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
+        self.execute_with_osd(
+            Command::SetSpeed(speed),
+            Some(format!("倍速 · {speed:.2}×")),
+        )
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
@@ -125,6 +146,28 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
         }
         self.announce_sub = true;
         self.execute_with_osd(Command::NextSubtitle, None)
+    }
+
+    /// Explicit subtitle pick. The OSD is resolved now (not via `announce_sub`):
+    /// re-picking the active track emits no change event, so a deferred flag
+    /// would latch and fire on some later unrelated track change.
+    pub fn select_subtitle(&mut self, id: i64) -> PlaybackActionOutcome {
+        let osd = self.track_osd(TrackKind::Sub, id, "字幕");
+        self.execute_with_osd(Command::SelectSubtitle(Some(id)), osd)
+    }
+
+    /// Explicit audio pick; same immediate-OSD rule as [`Self::select_subtitle`].
+    pub fn select_audio(&mut self, id: i64) -> PlaybackActionOutcome {
+        let osd = self.track_osd(TrackKind::Audio, id, "音轨");
+        self.execute_with_osd(Command::SelectAudio(Some(id)), osd)
+    }
+
+    fn track_osd(&self, kind: TrackKind, id: i64, prefix: &str) -> Option<String> {
+        self.session
+            .tracks_of(kind)
+            .into_iter()
+            .find(|tr| tr.id == id)
+            .map(|tr| format!("{prefix} · {}", track_label(tr)))
     }
 
     pub fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {
@@ -232,6 +275,11 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
             flip_pan_axis: Some(usize::from(!horizontal)),
             ..Default::default()
         }
+    }
+
+    /// Requests an mpv screenshot. No OSD: the shell reports the outcome as a toast.
+    pub fn screenshot(&mut self, path: PathBuf, with_subs: bool) -> PlaybackActionOutcome {
+        self.execute_with_osd(Command::Screenshot { path, with_subs }, None)
     }
 
     /// Resolves a platform [`MediaKeyInput`] against current session state.
