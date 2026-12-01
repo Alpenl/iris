@@ -30,6 +30,7 @@ pub fn check() -> Result<serde_json::Value, ErrorCode> {
         }
         drop(cached);
         let start = Instant::now();
+        iris_core::logging::register_sensitive_keys(&package.manifest.sensitive_keys);
         let mut instance = Instance::new(InstanceConfig {
             engine: engine.clone(),
             module,

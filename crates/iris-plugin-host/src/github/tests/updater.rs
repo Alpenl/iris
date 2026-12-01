@@ -1,0 +1,135 @@
+use super::*;
+use std::{
+    io::{Cursor, Read, Write},
+    net::TcpListener,
+    time::{Duration, Instant},
+};
+
+fn malformed_archive() -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
+        .unwrap();
+    zip.start_file("plugin.wasm", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"wasm").unwrap();
+    let valid = zip.finish().unwrap().into_inner();
+    assert!(Package::from_zip(&valid, Provenance::User).is_ok());
+    // The ZIP reader repairs offsets for prepended data; preflight rejects them.
+    let bytes = [b"x".as_slice(), &valid].concat();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    assert!(archive.by_name("plugin.json").is_ok());
+    assert!(matches!(
+        Package::from_zip(&bytes, Provenance::User),
+        Err(ErrorCode::InvalidArgument)
+    ));
+    bytes
+}
+
+#[test]
+fn prepended_archive_is_accepted_only_by_zip_decoder() {
+    malformed_archive();
+}
+
+fn with_release(check: impl FnOnce(&PluginUpdaterConfig)) {
+    let bytes = malformed_archive();
+    let sha: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sums = format!("{sha}  test.example-v2.0.0.irisplugin\n");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut requests = Vec::new();
+        while requests.len() < 2 {
+            assert!(Instant::now() < deadline, "missing download request");
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(err) => panic!("{err}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 8192);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap().to_owned();
+            let body = if path.ends_with("/SHA256SUMS") {
+                sums.as_bytes()
+            } else {
+                assert!(path.ends_with("/test.example-v2.0.0.irisplugin"));
+                bytes.as_slice()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            requests.push(path);
+        }
+        requests
+    });
+    check(&PluginUpdaterConfig {
+        github_web_base: base.clone(),
+        github_api_base: base,
+        allow_loopback_http: true,
+    });
+    let requests = server.join().unwrap();
+    assert!(requests[0].ends_with("/SHA256SUMS"));
+    assert!(requests[1].ends_with(".irisplugin"));
+}
+
+#[test]
+fn install_fetch_rejects_zip_accepted_by_decoder_but_not_preflight() {
+    with_release(|config| {
+        let spec = GithubPluginSpec {
+            owner: "test".into(),
+            repo: "example".into(),
+            target: GithubPluginTarget::Latest,
+            asset_hint: None,
+        };
+        assert_eq!(
+            execute_install_fetch(&spec, config, &CancelToken::new()).unwrap_err(),
+            package_error(ErrorCode::InvalidArgument)
+        );
+    });
+}
+
+#[test]
+fn update_check_rejects_zip_accepted_by_decoder_but_not_preflight() {
+    with_release(|config| {
+        let target = GithubCheckTarget {
+            plugin_id: "test.example".into(),
+            plugin_name: "test".into(),
+            current_version: "1.0.0".into(),
+            source: GithubSourceRecord {
+                owner: "test".into(),
+                repo: "example".into(),
+                pinned_tag: None,
+                release_tag: Some("v1.0.0".into()),
+                archive_sha256: Some("0".repeat(64)),
+                auto_update: true,
+            },
+        };
+        assert_eq!(
+            execute_single_update_check(&target, config, &CancelToken::new()).unwrap_err(),
+            package_error(ErrorCode::InvalidArgument)
+        );
+    });
+}

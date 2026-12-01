@@ -82,6 +82,7 @@ impl Control {
         if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
+        iris_core::logging::register_sensitive_keys(&package.manifest.sensitive_keys);
         let module = package
             .wasm()
             .map(|bytes| setup.resources.engine.compile(bytes, cancel))

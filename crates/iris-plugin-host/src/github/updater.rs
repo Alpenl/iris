@@ -2,11 +2,11 @@
 //! installation fetches and multi-plugin automatic update checks.
 
 use std::collections::VecDeque;
-use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use iris_api::v2::{MESSAGE_LIMIT, Manifest};
+use crate::package::{Package, Provenance};
+use iris_api::v2::ErrorCode;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
 use super::remote::{download_verified_plugin_bytes, resolve_github_plugin_release};
@@ -384,10 +384,9 @@ fn execute_install_fetch(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = peek_manifest_without_side_effects(&bytes)?;
-    if manifest.id.to_ascii_lowercase().starts_with("iris.") {
-        return Err("不允许从第三方 GitHub 仓库安装官方保留前缀（iris.*）插件".into());
-    }
+    let manifest = Package::from_zip(&bytes, Provenance::User)
+        .map_err(package_error)?
+        .manifest;
     let pinned_tag = match &spec.target {
         GithubPluginTarget::Latest => None,
         GithubPluginTarget::Tag(tag) => Some(tag.clone()),
@@ -447,7 +446,9 @@ fn execute_single_update_check(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = peek_manifest_without_side_effects(&bytes)?;
+    let manifest = Package::from_zip(&bytes, Provenance::User)
+        .map_err(package_error)?
+        .manifest;
     if manifest.id != target.plugin_id {
         return Err(format!(
             "远端插件包 ID（{}）与已安装插件（{}）不一致，已拦截更新",
@@ -467,27 +468,20 @@ fn execute_single_update_check(
     Ok(Some((manifest.version, bytes, updated_source)))
 }
 
-/// Reads and validates `plugin.json` from a `.irisplugin` archive in memory
-/// without mutating global log redaction registries before host review/approval.
-fn peek_manifest_without_side_effects(bytes: &[u8]) -> Result<Manifest, String> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|_| "下载的文件不是有效的 .irisplugin 压缩包".to_owned())?;
-    let file = zip
-        .by_name("plugin.json")
-        .map_err(|_| "插件包内缺少 plugin.json 清单文件".to_owned())?;
-    if file.size() > MESSAGE_LIMIT as u64 {
-        return Err("插件包 plugin.json 超出大小上限".into());
+fn package_error(error: ErrorCode) -> String {
+    match error {
+        ErrorCode::Denied => {
+            "插件包未通过来源或声明安全校验（第三方 GitHub 仓库不允许安装 iris.* 插件）"
+        }
+        ErrorCode::QuotaExceeded => "插件包大小或条目数超出限制",
+        ErrorCode::InvalidArgument | ErrorCode::Unsupported => {
+            "下载的文件不是有效的 .irisplugin 插件包或清单不合法"
+        }
+        _ => "解析下载的插件包失败",
     }
-    let mut raw = Vec::new();
-    file.take(MESSAGE_LIMIT as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| "读取插件包 plugin.json 失败".to_owned())?;
-    let manifest: Manifest = iris_core::bounded_json::decode_exact(&raw, MESSAGE_LIMIT)
-        .map_err(|_| "解析插件包 plugin.json 失败（协议或字段不兼容）".to_owned())?;
-    manifest
-        .validate()
-        .map_err(|_| "插件包 plugin.json 校验未通过".to_owned())?;
-    crate::validation::manifest(&manifest)
-        .map_err(|_| "插件包声明的标识符或能力格式不合法".to_owned())?;
-    Ok(manifest)
+    .into()
 }
+
+#[cfg(test)]
+#[path = "tests/updater.rs"]
+mod tests;
