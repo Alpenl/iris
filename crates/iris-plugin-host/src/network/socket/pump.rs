@@ -182,18 +182,26 @@ impl Pump {
         }
         if self.read.is_some() && (self.buffered.is_some() || self.eof) {
             let read = self.read.take().unwrap();
+            let had_buffered = self.buffered.is_some();
             let data = self.buffered.take().unwrap_or(Data {
                 bytes: Vec::new(),
                 text: false,
                 eof: true,
             });
-            let result =
-                Blob::new(&read.context.ledger, &read.context.owner, data.bytes).map(|blob| {
-                    IoOutcome::new(
-                        serde_json::json!({"eof":data.eof,"text":data.text}),
-                        Some(Arc::new(blob)),
-                    )
-                });
+            let (eof, text) = (data.eof, data.text);
+            let result = match Blob::try_new(&read.context.ledger, &read.context.owner, data.bytes)
+            {
+                Ok(blob) => Ok(IoOutcome::new(
+                    serde_json::json!({"eof": eof, "text": text}),
+                    Some(Arc::new(blob)),
+                )),
+                Err((err, bytes)) => {
+                    if had_buffered {
+                        self.buffered = Some(Data { bytes, text, eof });
+                    }
+                    Err(err)
+                }
+            };
             read.finish(result);
         }
         if self.flush || protocol.wire().wants_write() {

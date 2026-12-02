@@ -283,8 +283,64 @@ impl Settings {
                 text.push('\n');
             }
         }
+        for (key, value) in preserved_unknown_entries(path) {
+            text.push_str(&key);
+            text.push_str(" = ");
+            text.push_str(&value);
+            text.push('\n');
+        }
         fs_util::atomic_write(path, &text)
     }
+}
+
+const RETIRED_KEYS: &[&str] = &[
+    "proxy_mode",
+    "proxy_url",
+    "fake_ip_doh_fallback",
+    "doh_resolvers",
+];
+
+fn is_valid_unknown_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn preserved_unknown_entries(path: &Path) -> Vec<(String, String)> {
+    const MAX_UNKNOWN_ENTRIES: usize = 256;
+    const MAX_UNKNOWN_VALUE_BYTES: usize = 4096;
+    let Ok(existing) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in existing.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim();
+        if !is_valid_unknown_key(key)
+            || FIELDS.iter().any(|f| f.key == key)
+            || RETIRED_KEYS.contains(&key)
+        {
+            continue;
+        }
+        let value = sanitize_line_value(raw_v);
+        if value.len() > MAX_UNKNOWN_VALUE_BYTES {
+            continue;
+        }
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+            *slot = value;
+        } else if entries.len() < MAX_UNKNOWN_ENTRIES {
+            entries.push((key.to_owned(), value));
+        }
+    }
+    entries
 }
 
 /// Conf-file spelling of an enum setting. Every listed name is accepted on load;
@@ -778,5 +834,29 @@ mod tests {
             AutoUpdateMode::from_conf("disabled"),
             Some(AutoUpdateMode::Off)
         );
+    }
+
+    #[test]
+    fn save_to_preserves_unknown_future_keys_while_dropping_retired_keys() {
+        let dir = crate::test_util::TestDir::new("settings-forward-compat");
+        let file = dir.join("settings.conf");
+        std::fs::write(
+            &file,
+            "volume = 42\nfuture_hdr_mode = pq\nproxy_mode = manual\ndoh_resolvers = https://dns.test\nfuture_hdr_mode = hlg\nfuture_flag = true\n",
+        )
+        .unwrap();
+
+        let mut loaded = Settings::load_from(&file);
+        assert_eq!(loaded.volume, Some(42.0));
+        loaded.volume = Some(60.0);
+        loaded.save_to(&file).unwrap();
+
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("volume = 60\n"));
+        assert!(saved.contains("future_hdr_mode = hlg\n"));
+        assert!(!saved.contains("future_hdr_mode = pq\n"));
+        assert!(saved.contains("future_flag = true\n"));
+        assert!(!saved.contains("proxy_mode"));
+        assert!(!saved.contains("doh_resolvers"));
     }
 }

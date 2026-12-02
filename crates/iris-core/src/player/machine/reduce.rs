@@ -215,7 +215,10 @@ impl PlayerMachine {
             }
             SessionEvent::AudioDevices(_) => {}
             SessionEvent::Reconfigured => ops.push(MpvOp::SyncVideoParams),
-            SessionEvent::Error(code) => ops.push(MpvOp::LogError(*code)),
+            SessionEvent::Error(code) => {
+                self.transition_to_failed(super::FailedEnhancements::default());
+                ops.push(MpvOp::LogError(*code));
+            }
         }
         (ops, reattach)
     }
@@ -309,6 +312,23 @@ impl PlayerMachine {
                 ops.push(MpvOp::SetPropertyF64Async {
                     name: "volume".into(),
                     value: clamped,
+                });
+                Some(Ok(ops))
+            }
+            Command::VolumeBy(delta) => {
+                if !delta.is_finite() || *delta == 0. {
+                    return Some(Ok(Vec::new()));
+                }
+                let next = (self.state.volume + delta).clamp(0., 100.);
+                self.state.volume = next;
+                let mut ops = Vec::new();
+                if next > 0. && self.state.muted {
+                    self.state.muted = false;
+                    ops.push(MpvOp::cmd_async(&["set", "mute", "no"]));
+                }
+                ops.push(MpvOp::SetPropertyF64Async {
+                    name: "volume".into(),
+                    value: next,
                 });
                 Some(Ok(ops))
             }
@@ -465,8 +485,7 @@ impl PlayerMachine {
                     flags,
                 ])]))
             }
-            Command::VolumeBy(_)
-            | Command::LoadSubtitle(_)
+            Command::LoadSubtitle(_)
             | Command::RotateMedia(_)
             | Command::ToggleHFlip
             | Command::ToggleVFlip => None,

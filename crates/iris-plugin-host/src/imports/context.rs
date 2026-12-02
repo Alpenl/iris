@@ -20,15 +20,25 @@ pub(crate) struct Blob {
 
 impl Blob {
     pub(crate) fn new(ledger: &Ledger, owner: &str, bytes: Vec<u8>) -> Result<Self, ErrorCode> {
+        Self::try_new(ledger, owner, bytes).map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn try_new(
+        ledger: &Ledger,
+        owner: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Self, (ErrorCode, Vec<u8>)> {
         if bytes.len() > CHUNK_LIMIT {
-            return Err(ErrorCode::QuotaExceeded);
+            return Err((ErrorCode::QuotaExceeded, bytes));
         }
-        let reservation = ledger.reserve(owner, &[(Resource::HostBytes, bytes.len() as u64)])?;
-        Ok(Self {
-            bytes,
-            owner: owner.to_owned(),
-            _reservation: reservation,
-        })
+        match ledger.reserve(owner, &[(Resource::HostBytes, bytes.len() as u64)]) {
+            Ok(reservation) => Ok(Self {
+                bytes,
+                owner: owner.to_owned(),
+                _reservation: reservation,
+            }),
+            Err(err) => Err((err, bytes)),
+        }
     }
 }
 

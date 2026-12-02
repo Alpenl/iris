@@ -490,3 +490,51 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     store.finish_progress_flush(applied3);
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
 }
+
+#[test]
+fn tsv_stores_preserve_future_trailing_columns_and_still_scrub_invalid_rows() {
+    let dir = TestDir::new("store-forward-compat");
+    let clip_a = MediaUri::parse("https://example.test/a.mp4");
+    let clip_b = MediaUri::parse("https://example.test/b.mp4");
+    let key_a = hex_str(&clip_a.to_uri_string());
+    let key_b = hex_str(&clip_b.to_uri_string());
+    let title_a = hex_str("Episode A");
+
+    std::fs::write(
+        dir.join("records.tsv"),
+        format!(
+            "{key_a}\t1\t20.000\t120.000\tfuture_col1\tfuture_col2\ninvalid\t1\tNaN\t60\tbad\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("recent.tsv"),
+        format!("{key_a}\t{title_a}\tmeta_a\t99\n{key_b}\t\tmeta_b\n"),
+    )
+    .unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_favorite(&clip_a));
+    assert_eq!(store.resume(&clip_a), 20.0);
+    assert_eq!(store.recent(), &[clip_a.clone(), clip_b.clone()]);
+    assert_eq!(store.recent_title(&clip_a), Some("Episode A"));
+    assert_eq!(store.recent_title(&clip_b), None);
+
+    // Mutate progress via background ProgressFlush and promote recent entry.
+    assert!(store.remember(&clip_a, 35.0, 120.0, false));
+    let flush = store.prepare_progress_flush().unwrap();
+    let applied = flush.run();
+    store.finish_progress_flush(applied);
+    store.push_recent(&clip_b);
+
+    let records_text = std::fs::read_to_string(dir.join("records.tsv")).unwrap();
+    assert_eq!(
+        records_text,
+        format!("{key_a}\t1\t35.000\t120.000\tfuture_col1\tfuture_col2\n")
+    );
+    let recent_text = std::fs::read_to_string(dir.join("recent.tsv")).unwrap();
+    assert_eq!(
+        recent_text,
+        format!("{key_b}\t\tmeta_b\n{key_a}\t{title_a}\tmeta_a\t99\n")
+    );
+}

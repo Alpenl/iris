@@ -237,9 +237,13 @@ impl Installer {
         if github.as_ref().is_some_and(|gh| !gh.validate()) {
             return Err(ErrorCode::InvalidArgument);
         }
+        let scratch = (bytes.len() as u64)
+            .min(PACKAGE_LIMIT as u64)
+            .saturating_mul(2)
+            .max(2 << 20);
         let _memory = self
             .ledger
-            .reserve("package-installer", &[(Resource::HostBytes, 128 << 20)])?;
+            .reserve("package-installer", &[(Resource::HostBytes, scratch)])?;
         let package = Package::from_zip(bytes, provenance)?;
         if github.is_some() && self.is_bundled(&package.manifest.id) {
             return Err(ErrorCode::Denied);
@@ -405,7 +409,10 @@ impl Installer {
         }
         let _memory = self.ledger.reserve(
             &format!("package-read-{}", record.installation_id),
-            &[(Resource::HostBytes, 128 << 20)],
+            &[(
+                Resource::HostBytes,
+                (PACKAGE_LIMIT as u64).saturating_mul(2),
+            )],
         )?;
         let package = Package::read_zip(
             &self.root.join("objects").join(current.object),

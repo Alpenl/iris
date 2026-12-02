@@ -259,6 +259,7 @@ fn sanitize_preset(preset: &mut WorkspacePreset) {
 pub struct PresetManager {
     presets: Vec<WorkspacePreset>,
     backing_path: Option<PathBuf>,
+    write_blocked: bool,
 }
 
 impl Default for PresetManager {
@@ -266,6 +267,7 @@ impl Default for PresetManager {
         Self {
             presets: Self::builtin_presets(),
             backing_path: None,
+            write_blocked: false,
         }
     }
 }
@@ -310,25 +312,48 @@ impl PresetManager {
 
     pub fn load_from(path: &Path) -> Self {
         let mut presets = Self::builtin_presets();
-        if let Ok(raw) = std::fs::read_to_string(path)
-            && let Ok(custom_list) = serde_json::from_str::<Vec<WorkspacePreset>>(&raw)
-        {
-            for mut item in custom_list {
-                let id = item.id.trim().to_string();
-                if is_valid_slug(&id) && !presets.iter().any(|existing| existing.id == id) {
-                    item.id = id;
-                    sanitize_preset(&mut item);
-                    presets.push(item);
+        let mut write_blocked = false;
+        match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+            Ok(raw) => match serde_json::from_str::<Vec<WorkspacePreset>>(&raw) {
+                Ok(custom_list) => {
+                    for mut item in custom_list {
+                        let id = item.id.trim().to_string();
+                        if is_valid_slug(&id) && !presets.iter().any(|existing| existing.id == id) {
+                            item.id = id;
+                            sanitize_preset(&mut item);
+                            presets.push(item);
+                        }
+                    }
                 }
+                Err(e) => {
+                    log::warn!(
+                        "parsing presets from {} failed ({e}); keeping file intact and blocking writes",
+                        path.display()
+                    );
+                    write_blocked = true;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                log::warn!(
+                    "reading presets from {} failed ({e}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                write_blocked = true;
             }
         }
         Self {
             presets,
             backing_path: Some(path.to_path_buf()),
+            write_blocked,
         }
     }
 
     pub fn save(&self) {
+        if self.write_blocked {
+            log::warn!("refusing to overwrite unreadable or corrupt presets.json");
+            return;
+        }
         if let Some(p) = self.backing_path.clone().or_else(presets_path)
             && let Err(e) = self.save_to(&p)
         {
@@ -486,5 +511,32 @@ impl PresetManager {
         self.presets.remove(ix);
         self.save();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PresetManager, WorkspacePreset};
+    use crate::test_util::TestDir;
+
+    #[test]
+    fn corrupt_presets_file_blocks_writes_instead_of_overwriting() {
+        let dir = TestDir::new("presets-corrupt");
+        let file = dir.join("presets.json");
+        let corrupt = r#"[{ "id": "mine", broken json "#;
+        std::fs::write(&file, corrupt).unwrap();
+
+        let mut mgr = PresetManager::load_from(&file);
+        assert!(mgr.list().iter().all(|p| p.builtin));
+        mgr.save_custom(WorkspacePreset {
+            id: "new-one".into(),
+            name: "New".into(),
+            description: String::new(),
+            builtin: false,
+            layout: None,
+            playback: None,
+            plugins: None,
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
     }
 }

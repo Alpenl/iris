@@ -33,7 +33,6 @@ pub struct TimedCue {
     pub content: CueContent,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OverlayWindow {
     pub revision: Id,
     pub start_ms: WireU64,
@@ -71,7 +70,6 @@ pub enum AnnotationEdit {
 /// One selected item's metadata, with at most 32 markers per page. No media URI
 /// or local path is disclosed through the annotations capability.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AnnotationPage {
     pub index: u32,
     pub rating: u8,

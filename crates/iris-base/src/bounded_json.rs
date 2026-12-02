@@ -161,8 +161,10 @@ pub fn encode<T: serde::Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, B
     Ok(writer.bytes)
 }
 
-/// Also rejects fields ignored by nested serde types. Missing defaulted
-/// fields remain legal; arbitrary map keys are preserved by their map schema.
+/// Strict bounded JSON decoding that also rejects unknown keys ignored by
+/// serde's internally-tagged unit variants (where `#[serde(deny_unknown_fields)]`
+/// alone does not check extra map keys). Missing defaulted fields remain legal;
+/// types decoded here must not use `skip_serializing_if` on valid empty inputs.
 pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
@@ -190,7 +192,23 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundedJsonError, decode, encode};
+    use super::{BoundedJsonError, decode, decode_exact, encode};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictManifestLike {
+        id: String,
+        #[serde(default)]
+        sensitive_keys: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+    enum StrictTaggedCommand {
+        TogglePlayback,
+        SetSpeed { speed: f64 },
+    }
 
     #[test]
     fn rejects_duplicate_keys_depth_and_escaped_overflow() {
@@ -210,5 +228,40 @@ mod tests {
         );
         assert_eq!(encode(&"\0\0", 13), Err(BoundedJsonError::QuotaExceeded));
         assert_eq!(encode(&"\0\0", 14).unwrap(), br#""\u0000\u0000""#);
+    }
+
+    #[test]
+    fn decode_exact_accepts_explicit_empty_defaults_and_rejects_unknown_fields() {
+        let explicit_empty: StrictManifestLike =
+            decode_exact(br#"{"id":"demo","sensitive_keys":[]}"#, 4096).unwrap();
+        assert_eq!(
+            explicit_empty,
+            StrictManifestLike {
+                id: "demo".into(),
+                sensitive_keys: Vec::new(),
+            }
+        );
+        assert_eq!(
+            decode_exact::<StrictManifestLike>(br#"{"id":"demo","extra":true}"#, 4096),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<StrictTaggedCommand>(br#"{"command":"toggle_playback"}"#, 4096).unwrap(),
+            StrictTaggedCommand::TogglePlayback
+        );
+        assert_eq!(
+            decode_exact::<StrictTaggedCommand>(
+                br#"{"command":"toggle_playback","extra":1}"#,
+                4096
+            ),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<StrictTaggedCommand>(
+                br#"{"command":"set_speed","speed":1.5,"extra":1}"#,
+                4096
+            ),
+            Err(BoundedJsonError::Invalid)
+        );
     }
 }

@@ -34,18 +34,6 @@ impl Session {
         }
 
         match command {
-            Command::VolumeBy(delta) => {
-                if delta.is_finite() && delta != 0. {
-                    self.mpv.command(&["add", "volume", &delta.to_string()])?;
-                    if self
-                        .mpv
-                        .get_property_f64("volume")
-                        .is_ok_and(|volume| volume > 0.)
-                    {
-                        self.mpv.command_async(&["set", "mute", "no"])?;
-                    }
-                }
-            }
             Command::LoadSubtitle(path) => {
                 let raw_in = super::super::mpv_path(&path)?;
                 if raw_in.split_once("://").is_some_and(|(scheme, _)| {

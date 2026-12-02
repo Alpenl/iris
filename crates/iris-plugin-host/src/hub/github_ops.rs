@@ -100,7 +100,6 @@ impl Worker {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
             Ok((GithubUpgradeDecision::Applied { installed, version }, manifest)) => {
                 let installed = *installed;
-                self.github_reviews.remove(&installed.plugin_id);
                 let enabled = !self.config.disabled.contains(&installed.plugin_id);
                 if let Some(state) = self.plugins.get_mut(&installed.plugin_id) {
                     state.stop();
@@ -137,12 +136,14 @@ impl Worker {
                     );
                 }
                 self.dirty = true;
-                if let Some(win) = self.active_window(window) {
-                    let _ = win.inbox.push(Notice::GithubUpdated {
+                if let Some(win) = self.active_window(window)
+                    && let Err(err) = win.inbox.push(Notice::GithubUpdated {
                         installed,
                         version,
                         manual,
-                    });
+                    })
+                {
+                    log::warn!("failed to deliver GithubUpdated notice: {err:?}");
                 }
             }
             Ok((
@@ -156,18 +157,28 @@ impl Worker {
                 },
                 _,
             )) => {
-                self.github_reviews.insert(plugin_id.clone(), *review);
-                if let Some(win) = self.active_window(window) {
-                    let _ = win.inbox.push(Notice::GithubEscalated {
-                        plugin_id: plugin_id.clone(),
+                let presented = if let Some(review) = review {
+                    match self.present_github_review(window, *review) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            self.error(window, Some(plugin_id.clone()), None, err, None);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !presented
+                    && let Some(win) = self.active_window(window)
+                    && let Err(err) = win.inbox.push(Notice::GithubEscalated {
+                        plugin_id,
                         version,
                         new_permissions,
                         network_changed,
                         prior_manifest_unavailable,
-                    });
-                }
-                if manual {
-                    let _ = self.open_github_review(window, &plugin_id);
+                    })
+                {
+                    log::warn!("failed to deliver GithubEscalated notice: {err:?}");
                 }
             }
             Err(error) => {
@@ -183,11 +194,7 @@ impl Worker {
         }
     }
 
-    pub(crate) fn open_github_review(
-        &mut self,
-        window: Id,
-        plugin_id: &str,
-    ) -> Result<(), ErrorCode> {
+    fn present_github_review(&mut self, window: Id, mut review: Review) -> Result<(), ErrorCode> {
         if self.review_slots.len() >= 2 {
             return Err(ErrorCode::Backpressure);
         }
@@ -195,51 +202,33 @@ impl Worker {
             return Err(ErrorCode::Cancelled);
         };
         let inbox = win.inbox.clone();
-        let Some(mut review) = self.github_reviews.remove(plugin_id) else {
-            return Err(ErrorCode::StaleHandle);
-        };
-        let id = match super::super::instance::next_id().map(Id) {
-            Ok(id) => id,
-            Err(err) => {
-                self.github_reviews.insert(plugin_id.to_owned(), review);
-                return Err(err);
-            }
-        };
-        let summary = self
+        let id = super::super::instance::next_id().map(Id)?;
+        let lease = self
             .shared
             .ledger
-            .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])
-            .map(|lease| {
-                Arc::new(ReviewSummary {
-                    id,
-                    manifest: review.manifest().clone(),
-                    digest: review.digest(),
-                    previous: review.previous().cloned(),
-                    archived: review.archived().cloned(),
-                    github: review.github().cloned(),
-                    _lease: lease,
-                })
-            });
-        match summary.and_then(|summary| inbox.push(Notice::Review(summary))) {
-            Ok(()) => {
-                review.refresh_expiry();
-                self.reviews.insert(
-                    id,
-                    PendingReview {
-                        window,
-                        cancel: CancelToken::new(),
-                        expires: Deadline::after(Duration::from_secs(300)),
-                        review: Some(review),
-                    },
-                );
-                self.review_slots.insert(id);
-                Ok(())
-            }
-            Err(err) => {
-                self.github_reviews.insert(plugin_id.to_owned(), review);
-                Err(err)
-            }
-        }
+            .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])?;
+        let summary = Arc::new(ReviewSummary {
+            id,
+            manifest: review.manifest().clone(),
+            digest: review.digest(),
+            previous: review.previous().cloned(),
+            archived: review.archived().cloned(),
+            github: review.github().cloned(),
+            _lease: lease,
+        });
+        inbox.push(Notice::Review(summary))?;
+        review.refresh_expiry();
+        self.reviews.insert(
+            id,
+            PendingReview {
+                window,
+                cancel: CancelToken::new(),
+                expires: Deadline::after(Duration::from_secs(300)),
+                review: Some(review),
+            },
+        );
+        self.review_slots.insert(id);
+        Ok(())
     }
 
     pub(crate) fn submit_github_policy(
@@ -269,8 +258,10 @@ impl Worker {
                     state.record = Ok(updated.clone());
                     self.dirty = true;
                 }
-                if let Some(win) = self.active_window(window) {
-                    let _ = win.inbox.push(Notice::GithubPolicyUpdated(updated));
+                if let Some(win) = self.active_window(window)
+                    && let Err(err) = win.inbox.push(Notice::GithubPolicyUpdated(updated))
+                {
+                    log::warn!("failed to deliver GithubPolicyUpdated notice: {err:?}");
                 }
             }
             Err(error) => self.error(window, Some(plugin.to_owned()), None, error, None),

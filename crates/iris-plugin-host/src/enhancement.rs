@@ -142,10 +142,7 @@ pub(crate) fn prepare_attachment(
         reader = Arc::new(MemoryReader::new(bytes, ctx.owner, ctx.ledger)?);
         extension
     } else {
-        let prefix = super::stream::prepare::probe_prefix(&reader, 4096, ctx.cancel)?;
-        if super::stream::prepare::adaptive(&prefix) {
-            return Err(ErrorCode::Unsupported);
-        }
+        super::stream::prepare::ensure_non_adaptive_prefix(&reader, ctx.cancel)?;
         "bin"
     };
     let mut registry = ctx

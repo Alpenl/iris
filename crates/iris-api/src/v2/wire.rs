@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// T is the versioned completed-task result. Hosts serialize only results defined
 /// by the submitted operation; guests deserialize typed structs from `task_result`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
     /// ControlStore multiplexes windows; replies and asynchronous tasks inherit
     /// this host scope. StreamStore events remain unwrapped.
@@ -481,5 +481,70 @@ mod tests {
             document: Id(2),
         };
         assert!(manifest_cmd.authorized(&BTreeSet::from([Capability::UrlResolver])));
+    }
+
+    #[test]
+    fn host_to_guest_wire_types_ignore_unknown_fields_while_guest_to_host_stays_strict() {
+        use super::HostEvent;
+        use crate::v2::{
+            Manifest, Reply,
+            enhance::{AnnotationPage, OverlayWindow},
+            source::PlaybackSnapshot,
+            task_result::StoreRead,
+        };
+
+        // Host -> Guest types tolerate additive fields from newer hosts.
+        let ev: HostEvent<serde_json::Value> =
+            serde_json::from_str(r#"{"event":"window_closed","window":"7","future_flag":true}"#)
+                .unwrap();
+        assert!(matches!(ev, HostEvent::WindowClosed { window: Id(7) }));
+
+        let snap: PlaybackSnapshot = serde_json::from_str(
+            r#"{"media":null,"uri":null,"title":null,"kind":null,"position":1.0,"duration":2.0,"paused":false,"volume":100.0,"muted":false,"speed":1.0,"favorite":false,"chapter":null,"is_live":false,"buffering":false,"future_hdr":"pq"}"#,
+        )
+        .unwrap();
+        assert_eq!(snap.position, 1.0);
+
+        let read: StoreRead =
+            serde_json::from_str(r#"{"store_value":"ok","revision":"1","future_meta":123}"#)
+                .unwrap();
+        assert_eq!(read.store_value.as_deref(), Some("ok"));
+
+        let win: OverlayWindow = serde_json::from_str(
+            r#"{"revision":"1","start_ms":"0","end_ms":"1000","future":true}"#,
+        )
+        .unwrap();
+        assert_eq!(win.revision, Id(1));
+
+        let page: AnnotationPage = serde_json::from_str(
+            r#"{"index":0,"rating":3,"color":null,"markers":[],"next_marker":null,"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(page.rating, 3);
+
+        // Guest -> Host types remain strictly deny_unknown_fields, while serializing
+        // empty `sensitive_keys` so `decode_exact` accepts `"sensitive_keys": []`.
+        assert!(
+            serde_json::from_str::<HostCommand>(r#"{"command":"set_speed","speed":1.5,"extra":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<Reply<HostCommand>>(r#"{"ok":[],"extra":1}"#).is_err());
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"id":"acme.demo","name":"Demo","version":"1.0.0","protocol":2,"abi":2,"entry":"plugin.wasm","sensitive_keys":[]}"#,
+        )
+        .unwrap();
+        assert!(manifest.sensitive_keys.is_empty());
+        assert_eq!(
+            serde_json::to_value(&manifest)
+                .unwrap()
+                .get("sensitive_keys"),
+            Some(&serde_json::json!([]))
+        );
+        assert!(
+            serde_json::from_str::<Manifest>(
+                r#"{"id":"acme.demo","name":"Demo","version":"1.0.0","protocol":2,"abi":2,"entry":"plugin.wasm","unknown_field":1}"#
+            )
+            .is_err()
+        );
     }
 }

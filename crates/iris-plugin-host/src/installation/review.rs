@@ -71,9 +71,13 @@ impl Review {
             return Err(ErrorCode::Cancelled);
         }
         let owner = format!("package-review-{}", next_id()?);
+        let scratch = (bytes.len() as u64)
+            .min(super::PACKAGE_LIMIT as u64)
+            .saturating_mul(2)
+            .max(2 << 20);
         let mut lease = resources
             .ledger
-            .reserve(&owner, &[(Resource::HostBytes, 128 << 20)])?;
+            .reserve(&owner, &[(Resource::HostBytes, scratch)])?;
         let provenance = if bundled {
             Provenance::Bundled(installer.bundled_pins())
         } else {

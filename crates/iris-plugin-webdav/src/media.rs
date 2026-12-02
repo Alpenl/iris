@@ -21,9 +21,12 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     )
 }
 pub fn is_subtitle(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "srt" | "vtt" | "ass"))
+    path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "srt" | "vtt" | "ass" | "ssa"
+        )
+    })
 }
 /// Compares file names the way people read them: runs of ASCII digits
 /// compare by value (`ep2` before `ep10`), other characters compare

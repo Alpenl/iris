@@ -142,7 +142,24 @@ fn github_unreadable_manifest_requires_review_even_for_downgrade() {
                 panic!("unreadable prior installed silently")
             };
             assert!(prior_manifest_unavailable);
-            assert_eq!(review.previous(), Some(&prior));
+            assert!(
+                review.is_none(),
+                "automatic escalation must not retain Review bytes/module"
+            );
+            assert_eq!(
+                rig.installer.record("test.github").unwrap(),
+                Some(prior.clone())
+            );
+            let GithubUpgradeDecision::Escalated {
+                prior_manifest_unavailable: manual_unavail,
+                review: manual_review,
+                ..
+            } = rig.apply(package(version, false), true).unwrap()
+            else {
+                panic!("unreadable prior installed silently on manual")
+            };
+            assert!(manual_unavail);
+            assert_eq!(manual_review.unwrap().previous(), Some(&prior));
             assert_eq!(rig.installer.record("test.github").unwrap(), Some(prior));
         }
     }
@@ -163,6 +180,7 @@ fn github_permission_review_preserves_policy_and_rejects_later_changes() {
     else {
         panic!("expected review")
     };
+    let review = review.expect("manual escalation builds Review");
     assert!(!prior_manifest_unavailable);
     assert!(!review.github().unwrap().auto_update);
     assert_eq!(review.previous(), Some(&prior));

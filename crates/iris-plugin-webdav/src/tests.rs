@@ -456,4 +456,10 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
         modal::validate_modal_submit(&plugin.servers, "webdav.edit", Some("nas"), &values).is_err()
     );
     assert!(config::decode_servers(Some("not JSON")).is_err());
+    assert!(media::is_subtitle(std::path::Path::new("/Movies/ep1.ssa")));
+    assert!(media::is_subtitle(std::path::Path::new("/Movies/ep1.SSA")));
+    let sub_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/ep1.mkv</d:href><d:prop/></d:response><d:response><d:href>/dav/ep1.zh.ssa</d:href><d:prop/></d:response></d:multistatus>";
+    let sub_listing = protocol::parse_propfind_xml(sub_xml, &url, &root, "/").unwrap();
+    assert_eq!(sub_listing.subtitles.len(), 1);
+    assert_eq!(sub_listing.subtitles[0].name, "ep1.zh.ssa");
 }

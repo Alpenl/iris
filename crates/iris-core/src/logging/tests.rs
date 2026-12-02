@@ -370,3 +370,42 @@ fn plugin_declared_sensitive_keys_and_vault_secret_values_redact_without_hardcod
     assert_eq!(scrubbed_json["unrecognized_field"], "raw=<redacted>");
     assert_eq!(scrubbed_json["safe"], "unchanged");
 }
+
+#[test]
+fn failed_log_rotation_appends_instead_of_truncating_active_log() {
+    let dir = TestDir::new("log-rotate-fail-safe");
+    let path = dir.join("iris.log");
+    let first_backup = backup_path(&path, 1);
+    std::fs::create_dir(&first_backup).unwrap();
+    std::fs::write(first_backup.join("blocker"), b"keep").unwrap();
+
+    let writer = RotatingFile::open(path.clone(), 1024, 2).unwrap();
+    writer.write_bytes(&vec![b'a'; 900], true).unwrap();
+    // Crossing max_bytes fails to rename over the non-empty backup dir and must append rather than truncate.
+    writer.write_bytes(&vec![b'b'; 300], true).unwrap();
+
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(content.len(), 1200);
+    assert!(content[..900].iter().all(|&b| b == b'a'));
+    assert!(content[900..].iter().all(|&b| b == b'b'));
+}
+
+#[test]
+fn generic_diagnostic_key_sign_sig_fields_are_not_over_redacted() {
+    assert_eq!(
+        redact_text("keymap key=space sign=+1 sig=SIGTERM"),
+        "keymap key=space sign=+1 sig=SIGTERM"
+    );
+    let obj = redact_json(json!({
+        "key": "space",
+        "sign": "positive",
+        "sig": "SIGTERM",
+        "api_key": "secret_api",
+        "signature": "secret_sig"
+    }));
+    assert_eq!(obj["key"], "space");
+    assert_eq!(obj["sign"], "positive");
+    assert_eq!(obj["sig"], "SIGTERM");
+    assert_eq!(obj["api_key"], "<redacted>");
+    assert_eq!(obj["signature"], "<redacted>");
+}

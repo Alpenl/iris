@@ -204,7 +204,9 @@ impl Worker {
         else {
             return;
         };
-        let _ = inbox.push(Notice::OriginClosed(id));
+        if let Err(err) = inbox.push(Notice::OriginClosed(id)) {
+            log::warn!("failed to deliver OriginClosed notice for {id:?}: {err:?}");
+        }
         if win_gen != pending.generation || !pending.binding.is_live() {
             return;
         }

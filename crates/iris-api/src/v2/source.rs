@@ -101,7 +101,6 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PlaybackSnapshot {
     pub media: Option<Id>,
     pub uri: Option<String>,
