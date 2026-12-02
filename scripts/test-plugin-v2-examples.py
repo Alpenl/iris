@@ -40,6 +40,10 @@ def main():
     cmd = ["cargo", "test", "--locked"]
     if not args.debug:
         cmd.append("--release")
+        # Integration tests only need optimized Cranelift JIT, not release thin-LTO or debuginfo.
+        # Matches `check.yml`'s `cargo check --release` env so both share `target/release/deps`.
+        env.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
+        env.setdefault("CARGO_PROFILE_RELEASE_DEBUG", "0")
     cmd += ["-p", "iris-plugin-host", "--test", "plugin_v2_examples", "--", "--ignored", "--nocapture"]
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
