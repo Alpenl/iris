@@ -1,15 +1,15 @@
 //! Thin GPUI bridge translating [`iris_app::PluginBatchOutcome`] domain changes and
-//! side effects into regional `DirtyRegions` notifications, modal focus sync, and
-//! background timer tasks.
+//! side effects into UI repaints, modal focus sync, and background timer tasks.
 
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_api::v2::Id;
 use iris_app::{PluginBatchOutcome, PluginSideEffect};
+use iris_core::preset::SidebarMode;
 
 use super::WindowShell;
-use super::views::{DirtyRegions, dirty_regions_for_plugin_outcome};
+use super::views::should_repaint_plugin_outcome;
 
 impl WindowShell {
     pub(super) fn has_active_modal(&self) -> bool {
@@ -47,40 +47,37 @@ impl WindowShell {
             timer.await;
             let _ = this.update(cx, |this, cx| {
                 let out = this.app.on_source_request_timeout(&plugin_id, request_id);
-                let regions = this.apply_plugin_outcome(out, None, cx);
-                if regions.any() {
-                    this.notify_regions(regions, cx);
-                }
+                this.apply_plugin_outcome(out, None, cx);
             });
         })
     }
 
     /// Drains background plugin messages (`cx.spawn_in` wakeup), auto-focusing
-    /// newly opened modals and notifying only the regional GPUI entities marked dirty.
+    /// newly opened modals and repainting only when visible UI state changed.
     pub(super) fn poll_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (outcome, _) = self.app.poll_plugins(Instant::now());
-        let regions = self.apply_plugin_outcome(outcome, Some(window), cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(outcome, Some(window), cx);
     }
 
-    /// Applies [`PluginBatchOutcome`]: maps pure domain changes to regional `DirtyRegions`,
-    /// dispatches platform/GPUI side effects in deterministic order, and syncs modal focus & timers.
+    /// Applies [`PluginBatchOutcome`]: dispatches platform/GPUI side effects in deterministic
+    /// order, syncs modal focus & timers, and repaints the window when visible UI changed.
     pub(in crate::ui) fn apply_plugin_outcome(
         &mut self,
         outcome: PluginBatchOutcome,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) -> DirtyRegions {
+    ) {
         let mut d = outcome.domain;
         self.app.reconcile_plugin_domain(&mut d);
 
-        let mut regions = dirty_regions_for_plugin_outcome(
+        let sidebar_plugins_visible =
+            self.sidebar_is_visible() && self.catalog().sidebar_mode() == SidebarMode::Plugins;
+        let mut dirty = should_repaint_plugin_outcome(
             outcome.dirty_slots,
             outcome.status_changed,
             &d,
-            self.ui_visibility(),
+            self.chrome_shown(),
+            sidebar_plugins_visible,
         );
 
         if d.close_overlays {
@@ -117,18 +114,18 @@ impl WindowShell {
                     } else {
                         self.show_toast(message, cx);
                     }
-                    regions.root = true;
+                    dirty = true;
                 }
                 PluginSideEffect::StepMedia { delta, wrap } => {
                     self.step(delta, wrap, cx);
-                    regions = DirtyRegions::ALL;
+                    dirty = true;
                 }
                 PluginSideEffect::RefreshSource {
                     plugin_id,
                     source_id,
                 } => {
                     self.refresh_plugin_source(&plugin_id, &source_id, cx);
-                    regions.sidebar = true;
+                    dirty = true;
                 }
                 PluginSideEffect::OpenExternalUrl(url) => {
                     cx.open_url(&url);
@@ -151,13 +148,11 @@ impl WindowShell {
                 }
                 PluginSideEffect::MediaResolveStarted => {
                     self.catalog_ui.remote_load = None;
-                    regions.root = true;
-                    regions.viewport = true;
-                    regions.dock = true;
+                    dirty = true;
                 }
                 PluginSideEffect::MediaLoadCancelled => {
                     self.plugin_ui.resolve_timeout = None;
-                    regions.viewport = true;
+                    dirty = true;
                 }
                 PluginSideEffect::MediaOpenSucceeded => {
                     self.plugin_ui.resolve_timeout = None;
@@ -165,7 +160,7 @@ impl WindowShell {
                     self.overlays.close_menus();
                     self.active_mut().image.reset();
                     self.on_media_opened_ui(cx);
-                    regions = DirtyRegions::ALL;
+                    dirty = true;
                 }
                 PluginSideEffect::MediaOpenFailed { .. } => {
                     self.plugin_ui.resolve_timeout = None;
@@ -173,15 +168,14 @@ impl WindowShell {
                     self.overlays.close_menus();
                     self.active_mut().image.reset();
                     self.sync_viewport_effects(cx);
-                    regions = DirtyRegions::ALL;
+                    dirty = true;
                 }
                 PluginSideEffect::PlaybackStopped => {
                     self.active_mut().image.reset();
                     self.sleep_preventer
                         .set_active(self.app.playback().should_prevent_sleep());
                     self.sync_now_playing(true);
-                    regions.viewport = true;
-                    regions.dock = true;
+                    dirty = true;
                 }
                 PluginSideEffect::ScheduleOverlayWake { delay } => {
                     if self.plugin_ui.overlay_wake.is_none() {
@@ -216,7 +210,9 @@ impl WindowShell {
             self.sync_plugin_modal_focus(window);
         }
         self.sync_view_timer(cx);
-        regions
+        if dirty {
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
@@ -261,10 +257,7 @@ impl WindowShell {
             |pid, modal| text_inputs.collect_modal_values(pid, modal),
             Instant::now(),
         );
-        let regions = self.apply_plugin_outcome(out, Some(window), cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, Some(window), cx);
     }
 
     /// Unconditionally dismisses the active plugin modal (`Esc` / Cancel / scrim click),
@@ -278,11 +271,9 @@ impl WindowShell {
             return;
         };
         self.text_inputs.clear_modal_fields();
-        let regions = self
-            .apply_plugin_outcome(out, window, cx)
-            .union(DirtyRegions::ALL);
+        self.apply_plugin_outcome(out, window, cx);
         self.bump_activity(cx);
-        self.notify_regions(regions, cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn invoke_plugin_command(
@@ -295,10 +286,7 @@ impl WindowShell {
         let out = self
             .app
             .invoke_plugin_command(plugin_id, command_id, Instant::now());
-        let regions = self.apply_plugin_outcome(out, Some(window), cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, Some(window), cx);
     }
 
     pub(super) fn invoke_plugin_widget_action(
@@ -312,10 +300,7 @@ impl WindowShell {
         let out = self
             .app
             .invoke_plugin_widget_action(plugin_id, action_id, value, Instant::now());
-        let regions = self.apply_plugin_outcome(out, Some(window), cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, Some(window), cx);
     }
 
     pub(super) fn invoke_plugin_action(
@@ -338,36 +323,30 @@ impl WindowShell {
             self.text_inputs.clear_plugin_sidebar_fields(id);
         }
         let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
-        let plugin_regions = self.apply_plugin_outcome(out, None, cx);
-        let wb_regions = self.apply_workbench_changes(wb, None, cx);
-        self.notify_regions(
-            plugin_regions.union(wb_regions).union(DirtyRegions::ALL),
-            cx,
-        );
+        self.apply_plugin_outcome(out, None, cx);
+        self.apply_workbench_changes(wb, None, cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn uninstall_plugin(&mut self, id: &str, keep_data: bool, cx: &mut Context<Self>) {
         let (rejected, out, wb) = self.app.uninstall_plugin(id, keep_data, Instant::now());
         if rejected {
-            let _ = self.apply_plugin_outcome(out, None, cx);
+            self.apply_plugin_outcome(out, None, cx);
             return;
         }
         self.text_inputs.clear_plugin_sidebar_fields(id);
-        let plugin_regions = self.apply_plugin_outcome(out, None, cx);
-        let wb_regions = self.apply_workbench_changes(wb, None, cx);
-        self.notify_regions(
-            plugin_regions.union(wb_regions).union(DirtyRegions::ALL),
-            cx,
-        );
+        self.apply_plugin_outcome(out, None, cx);
+        self.apply_workbench_changes(wb, None, cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
-        let _ = self.apply_plugin_outcome(out, None, cx);
+        self.apply_plugin_outcome(out, None, cx);
         self.text_inputs
             .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
         self.sync_viewport_effects(cx);
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn trigger_github_plugin_update_check(
@@ -384,14 +363,7 @@ impl WindowShell {
             } else {
                 self.show_toast("正在后台检查全部 GitHub 插件更新…", cx);
             }
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    settings: self.overlays.settings_open,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            self.notify_ui(cx);
         } else if count == 0 {
             self.show_toast("当前没有可检查更新的未锁定 GitHub 插件", cx);
         } else {
@@ -409,14 +381,8 @@ impl WindowShell {
         let out = self
             .app
             .set_plugin_github_policy(plugin_id, auto_update, unpin);
-        let regions = self
-            .apply_plugin_outcome(out, None, cx)
-            .union(DirtyRegions {
-                root: true,
-                settings: self.overlays.settings_open,
-                ..DirtyRegions::NONE
-            });
-        self.notify_regions(regions, cx);
+        self.apply_plugin_outcome(out, None, cx);
+        self.notify_ui(cx);
         if unpin {
             self.show_toast("已解除版本锁定并开启自动更新", cx);
         }
@@ -424,13 +390,7 @@ impl WindowShell {
 
     pub(super) fn open_plugin_github_review(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         let out = self.app.open_plugin_github_review(plugin_id);
-        let regions = self
-            .apply_plugin_outcome(out, None, cx)
-            .union(DirtyRegions {
-                root: true,
-                settings: self.overlays.settings_open,
-                ..DirtyRegions::NONE
-            });
-        self.notify_regions(regions, cx);
+        self.apply_plugin_outcome(out, None, cx);
+        self.notify_ui(cx);
     }
 }

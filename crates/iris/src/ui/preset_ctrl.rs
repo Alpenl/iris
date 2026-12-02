@@ -1,6 +1,6 @@
 //! GPUI workbench bridge: applies [`iris_app::WorkbenchDomainChanges`] onto
-//! `ThemeTokens`, `rebind_keys`, window resize / `always_on_top`, and regional
-//! `DirtyRegions`, delegating all preset/settings/baseline logic to [`iris_app::AppModel`].
+//! `ThemeTokens`, `rebind_keys`, window resize / `always_on_top`, and UI repaint
+//! notifications, delegating all preset/settings/baseline logic to [`iris_app::AppModel`].
 
 use std::time::Instant;
 
@@ -12,7 +12,6 @@ use iris_core::preset::{PresetCaptureScope, SidebarMode};
 use super::WindowShell;
 use super::actions::rebind_keys;
 use super::chrome::DirectoryPopup;
-use super::views::{DirtyRegions, dirty_regions_for_workbench};
 use crate::platform;
 use crate::theme::ThemeTokens;
 
@@ -24,13 +23,13 @@ impl WindowShell {
     }
 
     /// Applies pure headless [`WorkbenchDomainChanges`] onto GPUI globals, key bindings,
-    /// platform window attributes, and returns the live [`DirtyRegions`] set.
+    /// platform window attributes, and notifies the window when changed.
     pub(in crate::ui) fn apply_workbench_changes(
         &mut self,
         changes: WorkbenchDomainChanges,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) -> DirtyRegions {
+    ) {
         if changes.keymap_changed {
             rebind_keys(cx, self.keymap());
         }
@@ -50,14 +49,12 @@ impl WindowShell {
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
         }
-        if changes.theme_changed
-            || changes.root_layout_changed
-            || changes.dock_changed
-            || changes.viewport_changed
-        {
+        if changes.theme_changed || changes.layout_changed {
             self.sync_viewport_effects(cx);
         }
-        dirty_regions_for_workbench(&changes, self.ui_visibility())
+        if changes.changed {
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn effective_hide_titlebar(&self) -> bool {
@@ -90,30 +87,24 @@ impl WindowShell {
         for pid in &outcome.cleared_sidebar_plugins {
             self.text_inputs.clear_plugin_sidebar_fields(pid);
         }
-        let plugin_regions = self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
-        let wb_regions = self.apply_workbench_changes(outcome.workbench, Some(window), cx);
-        self.notify_regions(plugin_regions.union(wb_regions), cx);
+        self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
+        self.apply_workbench_changes(outcome.workbench, Some(window), cx);
+        self.notify_ui(cx);
         self.show_toast("已恢复默认石墨外观", cx);
     }
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.app.set_sidebar_mode(mode);
-        let mut regions = DirtyRegions {
-            sidebar: true,
-            plugin_panel: mode == SidebarMode::Plugins,
-            ..DirtyRegions::NONE
-        };
         if !self.chrome.fullscreen {
             if let Some(wb) = self.app.ensure_docked_directory_open() {
-                regions = regions.union(self.apply_workbench_changes(wb, None, cx));
+                self.apply_workbench_changes(wb, None, cx);
             }
         } else {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.bump_activity(cx);
-            regions = DirtyRegions::ALL;
         }
         self.sync_view_timer(cx);
-        self.notify_regions(regions, cx);
+        self.notify_ui(cx);
     }
 
     fn current_windowed_size(&self, window: &Window) -> Option<(f32, f32)> {
@@ -147,16 +138,13 @@ impl WindowShell {
             log::warn!("preset player command failed: {err:#}");
             self.show_error_toast(super::strings::errors::player_action_error(err), cx);
         }
-        let plugin_regions = self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
-        let wb_regions = self.apply_workbench_changes(outcome.workbench, Some(window), cx);
+        self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
+        self.apply_workbench_changes(outcome.workbench, Some(window), cx);
         self.rebuild_directory_rows();
         self.ensure_filmstrip_thumbnails(cx);
         self.overlays.popover = None;
         self.sync_view_timer(cx);
-        self.notify_regions(
-            plugin_regions.union(wb_regions).union(DirtyRegions::ALL),
-            cx,
-        );
+        self.notify_ui(cx);
         self.show_toast(format!("已切换预设 · {preset_name}"), cx);
     }
 
@@ -184,17 +172,13 @@ impl WindowShell {
             log::warn!("preset player command failed: {err:#}");
             self.show_error_toast(super::strings::errors::player_action_error(err), cx);
         }
-        let plugin_regions =
-            self.apply_plugin_outcome(saved.switched.plugin_outcome, Some(window), cx);
-        let wb_regions = self.apply_workbench_changes(saved.switched.workbench, Some(window), cx);
+        self.apply_plugin_outcome(saved.switched.plugin_outcome, Some(window), cx);
+        self.apply_workbench_changes(saved.switched.workbench, Some(window), cx);
         self.rebuild_directory_rows();
         self.ensure_filmstrip_thumbnails(cx);
         self.overlays.popover = None;
         self.sync_view_timer(cx);
-        self.notify_regions(
-            plugin_regions.union(wb_regions).union(DirtyRegions::ALL),
-            cx,
-        );
+        self.notify_ui(cx);
         self.show_toast(format!("已保存预设 · {}", saved.saved_name), cx);
     }
 
@@ -207,8 +191,7 @@ impl WindowShell {
     ) {
         let win_sz = self.current_windowed_size(window);
         if let Some(wb) = self.app.update_preset_from_current(id, scope, win_sz) {
-            let regions = self.apply_workbench_changes(wb, None, cx);
-            self.notify_regions(regions, cx);
+            self.apply_workbench_changes(wb, None, cx);
             self.show_toast("已将当前状态更新至预设", cx);
         } else {
             self.show_toast("内置预设不可直接覆盖，请另存为新预设", cx);
@@ -225,7 +208,6 @@ impl WindowShell {
         let Some(deleted) = self.app.delete_custom_preset(id, win_sz, Instant::now()) else {
             return;
         };
-        let mut regions = DirtyRegions::NONE;
         if let Some(switched) = deleted.fallback_switch {
             for pid in &switched.cleared_sidebar_plugins {
                 self.text_inputs.clear_plugin_sidebar_fields(pid);
@@ -234,15 +216,13 @@ impl WindowShell {
                 log::warn!("preset player command failed: {err:#}");
                 self.show_error_toast(super::strings::errors::player_action_error(err), cx);
             }
-            regions = regions
-                .union(self.apply_plugin_outcome(switched.plugin_outcome, Some(window), cx))
-                .union(DirtyRegions::ALL);
+            self.apply_plugin_outcome(switched.plugin_outcome, Some(window), cx);
             self.rebuild_directory_rows();
             self.ensure_filmstrip_thumbnails(cx);
             self.sync_view_timer(cx);
         }
-        let wb_regions = self.apply_workbench_changes(deleted.workbench, Some(window), cx);
-        self.notify_regions(regions.union(wb_regions), cx);
+        self.apply_workbench_changes(deleted.workbench, Some(window), cx);
+        self.notify_ui(cx);
         self.show_toast("已删除自定义工作区预设", cx);
     }
 
@@ -252,8 +232,7 @@ impl WindowShell {
             self.catalog_ui.favorite_scan = None;
         }
         self.ensure_filmstrip_thumbnails(cx);
-        let regions = self.apply_workbench_changes(wb, None, cx);
-        self.notify_regions(regions, cx);
+        self.apply_workbench_changes(wb, None, cx);
         let by_str = match next_by {
             SortBy::Name => "名称",
             SortBy::Modified => "修改时间",

@@ -8,7 +8,6 @@ use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, UpdaterStat
 
 use super::WindowShell;
 use super::state::SettingsTab;
-use super::views::DirtyRegions;
 
 const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(3);
 
@@ -26,7 +25,7 @@ impl WindowShell {
                         let (started_plg, _) =
                             this.app.check_github_plugin_updates(false, None, now);
                         if started_plg && this.overlays.settings_open {
-                            this.notify_regions(DirtyRegions::settings_only(), cx);
+                            this.notify_ui(cx);
                         }
                     })
                     .is_ok();
@@ -48,26 +47,17 @@ impl WindowShell {
                 self.show_toast(msg, cx);
             }
         }
-        let regions = DirtyRegions {
-            root: delta.titlebar_changed || self.overlays.palette_open,
-            settings: self.overlays.settings_open && delta.settings_changed,
-            ..DirtyRegions::NONE
-        };
-        if regions.any() {
-            self.notify_regions(regions, cx);
+        if delta.titlebar_visible_changed
+            || (self.overlays.palette_open && delta.state_changed)
+            || (self.overlays.settings_open && delta.state_changed)
+        {
+            self.notify_ui(cx);
         }
     }
 
     pub(super) fn trigger_manual_update_check(&mut self, cx: &mut Context<Self>) {
         if self.app.check_for_updates(true, Instant::now()) {
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    settings: self.overlays.settings_open,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            self.notify_ui(cx);
         } else {
             self.show_toast("正在执行更新任务，请稍候…", cx);
         }
@@ -76,14 +66,7 @@ impl WindowShell {
     pub(super) fn trigger_update_download(&mut self, cx: &mut Context<Self>) {
         if self.app.download_available_update() {
             self.show_toast("正在后台下载并校验新版本更新包…", cx);
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    settings: self.overlays.settings_open,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            self.notify_ui(cx);
         } else if let UpdaterState::Available { info, .. } = self.app.updater_state() {
             let url = info.html_url.clone();
             cx.open_url(&url);
@@ -108,14 +91,6 @@ impl WindowShell {
 
     pub(super) fn open_update_settings(&mut self, cx: &mut Context<Self>) {
         self.overlays.open_settings(Some(SettingsTab::Appearance));
-        self.notify_regions(
-            DirtyRegions {
-                root: true,
-                settings: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
     }
 }

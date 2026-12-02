@@ -63,14 +63,10 @@ impl WorkbenchController {
             self.preset_rt
                 .switch_preset(&self.presets, id, &mut self.settings, current_layout);
         let changes = WorkbenchDomainChanges {
+            changed: true,
             theme_changed: self.settings.theme_id != prev_theme
                 || prev_disabled_plugins != self.settings.disabled_plugins,
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            viewport_changed: true,
+            layout_changed: true,
             keymap_changed: false,
             always_on_top_changed: (self.settings.always_on_top != prev_pinned
                 || self.settings.always_on_top)
@@ -148,11 +144,7 @@ impl WorkbenchController {
             self.preset_rt
                 .sync_updated_active_preset(&updated, &self.settings);
         }
-        Some(WorkbenchDomainChanges {
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        })
+        Some(WorkbenchDomainChanges::changed())
     }
 
     pub fn delete_custom_preset(&mut self, id: &str) -> Option<PresetDeleteStep> {
@@ -167,8 +159,7 @@ impl WorkbenchController {
             deleted_id: id.to_owned(),
             was_active,
             changes: WorkbenchDomainChanges {
-                settings_changed: true,
-                titlebar_changed: true,
+                changed: true,
                 keymap_changed: had_binding,
                 ..WorkbenchDomainChanges::empty()
             },
@@ -179,15 +170,6 @@ impl WorkbenchController {
     pub fn finish_appearance_reset(&mut self) -> WorkbenchDomainChanges {
         apply_appearance_reset_defaults(&mut self.settings);
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            theme_changed: true,
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            viewport_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::theme()
     }
 }

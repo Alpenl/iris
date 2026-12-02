@@ -18,28 +18,8 @@ use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
 use super::state::BuiltinDialog;
-use super::views::{DirtyRegions, model_listener};
+use super::views::model_listener;
 use crate::theme::ThemeTokens;
-
-fn confirm_regions(key: &str) -> DirtyRegions {
-    if key == "clear-queue" || key.starts_with("rm-bm:") {
-        DirtyRegions::sidebar_only()
-    } else if key.starts_with("del-preset:") || key == "clear-progress" {
-        DirtyRegions::settings_only()
-    } else if key.starts_with("rm-src:") {
-        DirtyRegions {
-            sidebar: true,
-            settings: true,
-            ..DirtyRegions::NONE
-        }
-    } else {
-        DirtyRegions {
-            settings: true,
-            viewport: true,
-            ..DirtyRegions::NONE
-        }
-    }
-}
 
 impl WindowShell {
     pub(super) fn is_confirming(&self, key: &str) -> bool {
@@ -53,11 +33,10 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = key.into();
-        let regions = confirm_regions(&key);
         let now = Instant::now();
         let ttl = Duration::from_secs(3);
         if self.overlays.confirm_or_arm(key.clone(), now, ttl) {
-            self.notify_regions(regions, cx);
+            self.notify_ui(cx);
             return true;
         }
         cx.spawn(async move |this, cx| {
@@ -70,12 +49,12 @@ impl WindowShell {
                     .is_some_and(|(k, until)| k == &key && Instant::now() >= *until)
                 {
                     this.overlays.pending_confirm = None;
-                    this.notify_regions(regions, cx);
+                    this.notify_ui(cx);
                 }
             });
         })
         .detach();
-        self.notify_regions(regions, cx);
+        self.notify_ui(cx);
         false
     }
 
@@ -128,7 +107,7 @@ impl WindowShell {
                 self.focus.focus(window);
             }
         }
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn cycle_form_field(
@@ -164,7 +143,7 @@ impl WindowShell {
         let next = (cur as isize + delta).rem_euclid(keys.len() as isize) as usize;
         self.text_inputs.active_form_key = Some(keys[next].clone());
         self.text_inputs.form_focus.focus(window);
-        self.notify_root(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn submit_builtin_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -176,7 +155,7 @@ impl WindowShell {
                 let url = self.form_value("url").trim().to_string();
                 if url.is_empty() {
                     self.overlays.dialog_error = Some("请输入网络流或媒体地址".into());
-                    self.notify_root(cx);
+                    self.notify_ui(cx);
                     return;
                 }
                 let resolver = self.form_value("url-resolver").to_owned();
@@ -187,7 +166,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
-                self.notify_root(cx);
+                self.notify_ui(cx);
             }
             BuiltinDialog::InstallGithubPlugin => {
                 let spec = self.form_value("github_plugin_spec").trim().to_string();
@@ -197,18 +176,12 @@ impl WindowShell {
                         self.overlays.dialog_error = None;
                         self.text_inputs.active_form_key = None;
                         self.focus.focus(w);
-                        let regions =
-                            self.apply_plugin_outcome(out, Some(w), cx)
-                                .union(DirtyRegions {
-                                    root: true,
-                                    settings: self.overlays.settings_open,
-                                    ..DirtyRegions::NONE
-                                });
-                        self.notify_regions(regions, cx);
+                        self.apply_plugin_outcome(out, Some(w), cx);
+                        self.notify_ui(cx);
                     }
                     Err(err) => {
                         self.overlays.dialog_error = Some(err.into());
-                        self.notify_root(cx);
+                        self.notify_ui(cx);
                     }
                 }
             }
@@ -219,7 +192,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
-                self.notify_root(cx);
+                self.notify_ui(cx);
                 self.save_current_as_preset(name, desc, scope, w, cx);
             }
             BuiltinDialog::ConfirmUninstallPlugin {
@@ -231,7 +204,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
-                self.notify_root(cx);
+                self.notify_ui(cx);
                 self.uninstall_plugin(&plugin_id, keep_data, cx);
             }
         }
@@ -325,7 +298,7 @@ impl DialogCx<'_> {
                             this.overlays.dialog_error = None;
                             this.text_inputs.active_form_key = Some("github_plugin_spec".into());
                             this.text_inputs.form_focus.focus(w);
-                            this.notify_root(cx);
+                            this.notify_ui(cx);
                         }),
                     )
                 }));
@@ -418,7 +391,7 @@ impl DialogCx<'_> {
                 let mut next = scope;
                 toggle(&mut next);
                 this.overlays.dialog = Some(BuiltinDialog::SavePreset { scope: next });
-                this.notify_root(cx);
+                this.notify_ui(cx);
             }),
         )
     }
@@ -458,7 +431,7 @@ impl DialogCx<'_> {
                         plugin_name: name_toggle.clone(),
                         keep_data: !keep_data,
                     });
-                    this.notify_root(cx);
+                    this.notify_ui(cx);
                 }),
             ))
             .child(note(desc, t.text_sm, t.text_dim))
@@ -490,7 +463,7 @@ pub(super) fn render_builtin_dialog(
         this.overlays.dialog_error = None;
         this.text_inputs.active_form_key = None;
         this.focus.focus(w);
-        this.notify_root(cx);
+        this.notify_ui(cx);
     });
 
     let submit_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {

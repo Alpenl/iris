@@ -15,9 +15,9 @@ use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
 use iris_core::settings::{Side, VideoWheel};
 
-use super::WindowShell;
 use super::context_menu::{ContextMenu, ContextTarget};
-use super::views::{DockView, ViewportView, model_listener};
+use super::views::model_listener;
+use super::{IrisWindow, WindowShell};
 use crate::platform;
 use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
 use crate::video::VideoSurface;
@@ -111,7 +111,7 @@ impl WindowShell {
             log::warn!("image transform failed: {e:#}");
             self.show_error_toast("画面缩放或平移失败", cx);
         }
-        self.notify_viewport_and_dock(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn zoom_at(
@@ -183,7 +183,7 @@ impl WindowShell {
         });
         self.reconcile_input_focus(window, cx);
         cx.stop_propagation();
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     fn on_viewport_left_down(
@@ -229,7 +229,7 @@ impl WindowShell {
             input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
         {
             self.active_mut().drag_origin = Some(ev.position);
-            self.notify_viewport(cx);
+            self.notify_ui(cx);
         } else if let Some(PointerCommand::TogglePlayback) =
             input::resolve_pointer_input(PointerInput::SingleClick, ctx)
         {
@@ -240,7 +240,7 @@ impl WindowShell {
 
 /// Invisible canvas that reports the viewport's pixel bounds to the native video
 /// surface and installs the window-level capture listeners for pointer drags.
-fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement {
+fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
@@ -337,7 +337,7 @@ fn fullscreen_name_chip(name: String, info: Option<String>, dir_side: Side, t: T
 fn floating_dock_bar(
     slot: Rc<Cell<Option<Bounds<Pixels>>>>,
     kind: Option<Kind>,
-    dock: Entity<DockView>,
+    dock: impl IntoElement,
     t: ThemeTokens,
 ) -> Div {
     let seam = matches!(kind, Some(Kind::Video | Kind::Audio));
@@ -360,155 +360,144 @@ fn floating_dock_bar(
         .child(dock)
 }
 
-impl ViewportView {
-    /// Fullscreen directory popup above the dock, on the configured side.
-    fn fullscreen_dir_popup(&self, dir_side: Side, dock_h: f32) -> Div {
-        let popup = div()
-            .absolute()
-            .top_0()
-            .bottom(px(dock_h))
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(self.floating_sidebar.clone());
-        if dir_side == Side::Left {
-            popup.left_0()
-        } else {
-            popup.right_0()
-        }
+/// Fullscreen directory popup above the dock, on the configured side.
+fn fullscreen_dir_popup(
+    model: &Entity<WindowShell>,
+    dir_side: Side,
+    dock_h: f32,
+    window: &Window,
+    cx: &mut Context<IrisWindow>,
+) -> Div {
+    let popup = div()
+        .absolute()
+        .top_0()
+        .bottom(px(dock_h))
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(super::sidebar::render_sidebar(model, true, window, cx));
+    if dir_side == Side::Left {
+        popup.left_0()
+    } else {
+        popup.right_0()
     }
+}
 
-    pub(in crate::ui) fn render_viewport_entity(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = ThemeTokens::of(cx);
-        let m = self.model.read(cx);
-        let vp = m.active();
-        let probe = bounds_probe(&self.model, vp);
+pub(in crate::ui) fn render_viewport(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &mut Context<IrisWindow>,
+) -> impl IntoElement + use<> {
+    let t = ThemeTokens::of(cx);
+    let m = model.read(cx);
+    let vp = m.active();
+    let probe = bounds_probe(model, vp);
 
-        let session = m.playback_view();
-        let kind = session.kind();
-        let fullscreen = m.chrome.fullscreen;
-        let chrome_visible = m.chrome.chrome_visible;
-        let chrome_shown = m.chrome_shown();
-        let floating_dock = fullscreen || m.effective_floating_dock();
-        let dock_h = f32::from(t.dock_h);
-        let has_media = session.current().is_some() || session.current_uri().is_some();
-        let has_visual_surface =
-            has_media && session.state().loaded && matches!(kind, Some(Kind::Video | Kind::Photo));
-        let is_photo_zoomed = kind == Some(Kind::Photo) && m.image_can_pan();
-        let panning = vp.drag_origin.is_some();
-        let show_empty =
-            !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
-        let show_filmstrip = kind == Some(Kind::Photo)
-            && m.settings().photo_filmstrip
-            && (!fullscreen || chrome_visible)
-            && session
+    let session = m.playback_view();
+    let kind = session.kind();
+    let fullscreen = m.chrome.fullscreen;
+    let chrome_visible = m.chrome.chrome_visible;
+    let chrome_shown = m.chrome_shown();
+    let floating_dock = fullscreen || m.effective_floating_dock();
+    let dock_h = f32::from(t.dock_h);
+    let has_media = session.current().is_some() || session.current_uri().is_some();
+    let has_visual_surface =
+        has_media && session.state().loaded && matches!(kind, Some(Kind::Video | Kind::Photo));
+    let is_photo_zoomed = kind == Some(Kind::Photo) && m.image_can_pan();
+    let panning = vp.drag_origin.is_some();
+    let show_empty =
+        !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
+    let show_filmstrip = kind == Some(Kind::Photo)
+        && m.settings().photo_filmstrip
+        && (!fullscreen || chrome_visible)
+        && session
+            .current()
+            .is_some_and(|cur| m.catalog().photo_paths().iter().any(|p| p == cur));
+    let dir_side = m.settings().directory_side;
+    let info_open = m.overlays.info_open;
+    let dir_popup_open = m.overlays.dir_popup.is_open();
+    let focus = m.focus.clone();
+
+    let kc = build_viewport_key_context(
+        m.has_blocking_overlay(),
+        dir_popup_open,
+        m.text_inputs.is_any_focused(window),
+        kind,
+        vp.image.zoomed(),
+    );
+
+    let fs_chip_data = (fullscreen && chrome_visible)
+        .then(|| {
+            let name = session
                 .current()
-                .is_some_and(|cur| m.catalog().photo_paths().iter().any(|p| p == cur));
-        let dir_side = m.settings().directory_side;
-        let info_open = m.overlays.info_open;
-        let dir_popup_open = m.overlays.dir_popup.is_open();
-        let focus = m.focus.clone();
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| session.current_title().map(str::to_string))?;
+            Some((name, m.playback().media_info()))
+        })
+        .flatten();
+    let dock_bounds_slot = m.chrome.probes.dock_bounds.clone();
+    let audio_card =
+        (kind == Some(Kind::Audio)).then(|| super::viewport_cards::render_audio_card(m, t));
 
-        let kc = build_viewport_key_context(
-            m.has_blocking_overlay(),
-            dir_popup_open,
-            m.text_inputs.is_any_focused(window),
-            kind,
-            vp.image.zoomed(),
-        );
-
-        let fs_chip_data = (fullscreen && chrome_visible)
-            .then(|| {
-                let name = session
-                    .current()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .or_else(|| session.current_title().map(str::to_string))?;
-                Some((name, m.playback().media_info()))
-            })
-            .flatten();
-        let dock_bounds_slot = m.chrome.probes.dock_bounds.clone();
-        let audio_card =
-            (kind == Some(Kind::Audio)).then(|| super::viewport_cards::render_audio_card(m, t));
-
-        div()
-            .id("video")
-            .relative()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .overflow_hidden()
-            .when(!has_visual_surface, |d| d.bg(t.window_bg))
-            .when(chrome_shown && is_photo_zoomed && panning, |d| {
-                d.cursor(CursorStyle::ClosedHand)
-            })
-            .when(chrome_shown && is_photo_zoomed && !panning, |d| {
-                d.cursor(CursorStyle::OpenHand)
-            })
-            .child(probe)
-            .key_context(kc)
-            .track_focus(&focus)
-            .on_scroll_wheel(model_listener(&self.model, WindowShell::on_viewport_wheel))
-            .on_mouse_down(
-                MouseButton::Right,
-                model_listener(&self.model, WindowShell::on_viewport_right_down),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                model_listener(&self.model, WindowShell::on_viewport_left_down),
-            )
-            // Layer 0: media surface fallbacks (audio card / empty state)
-            .children(audio_card)
-            .when(show_empty, |d| {
-                d.child(super::viewport_cards::render_empty_state(
-                    &self.model,
-                    t,
-                    cx,
-                ))
-            })
-            // Layer 1: viewport overlays & floating chrome (media-normalized coords)
-            .children(super::plugin_ui::overlay::render_plugin_overlay(
-                &self.model,
-                cx,
+    div()
+        .id("video")
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .overflow_hidden()
+        .when(!has_visual_surface, |d| d.bg(t.window_bg))
+        .when(chrome_shown && is_photo_zoomed && panning, |d| {
+            d.cursor(CursorStyle::ClosedHand)
+        })
+        .when(chrome_shown && is_photo_zoomed && !panning, |d| {
+            d.cursor(CursorStyle::OpenHand)
+        })
+        .child(probe)
+        .key_context(kc)
+        .track_focus(&focus)
+        .on_scroll_wheel(model_listener(model, WindowShell::on_viewport_wheel))
+        .on_mouse_down(
+            MouseButton::Right,
+            model_listener(model, WindowShell::on_viewport_right_down),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, WindowShell::on_viewport_left_down),
+        )
+        // Layer 0: media surface fallbacks (audio card / empty state)
+        .children(audio_card)
+        .when(show_empty, |d| {
+            d.child(super::viewport_cards::render_empty_state(model, t, cx))
+        })
+        // Layer 1: viewport overlays & floating chrome (media-normalized coords)
+        .children(super::plugin_ui::overlay::render_plugin_overlay(model, cx))
+        .children(super::plugin_runtime::overlay::render_timed_overlay(
+            model, window, cx,
+        ))
+        .when_some(fs_chip_data, |d, (name, info)| {
+            d.child(fullscreen_name_chip(name, info, dir_side, t))
+        })
+        .when(info_open && has_media, |d| {
+            d.child(super::info::render_info_overlay(
+                model, fullscreen, window, cx,
             ))
-            .children(super::plugin_runtime::overlay::render_timed_overlay(
-                &self.model,
-                window,
-                cx,
+        })
+        .when(show_filmstrip, |d| {
+            d.children(super::viewport_cards::render_photo_filmstrip(
+                model, fullscreen, t, cx,
             ))
-            .when_some(fs_chip_data, |d, (name, info)| {
-                d.child(fullscreen_name_chip(name, info, dir_side, t))
-            })
-            .when(info_open && has_media, |d| {
-                d.child(super::info::render_info_overlay(
-                    &self.model,
-                    fullscreen,
-                    window,
-                    cx,
-                ))
-            })
-            .when(show_filmstrip, |d| {
-                d.children(super::viewport_cards::render_photo_filmstrip(
-                    &self.model,
-                    fullscreen,
-                    t,
-                    cx,
-                ))
-            })
-            .when(fullscreen && dir_popup_open, |d| {
-                d.child(self.fullscreen_dir_popup(dir_side, dock_h))
-            })
-            .when(floating_dock && chrome_visible, |d| {
-                d.child(floating_dock_bar(
-                    dock_bounds_slot,
-                    kind,
-                    self.floating_dock.clone(),
-                    t,
-                ))
-            })
-    }
+        })
+        .when(fullscreen && dir_popup_open, |d| {
+            d.child(fullscreen_dir_popup(model, dir_side, dock_h, window, cx))
+        })
+        .when(floating_dock && chrome_visible, |d| {
+            d.child(floating_dock_bar(
+                dock_bounds_slot,
+                kind,
+                super::controls::render_dock(model, true, window, cx),
+                t,
+            ))
+        })
 }

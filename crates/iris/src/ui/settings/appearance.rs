@@ -20,7 +20,7 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hbetween, hstack, icon,
     section_label, vstack,
 };
-use super::super::views::{DirtyRegions, model_listener};
+use super::super::views::model_listener;
 use super::updates::render_update_section;
 use crate::assets::Icon;
 use crate::platform::REVEAL_IN_FILE_MANAGER_LABEL;
@@ -76,8 +76,7 @@ fn render_theme_card(
         .hover(|st| st.bg(t.hover))
         .on_click(model_listener(model, move |this, _, _, cx| {
             let wb = this.app.set_theme_id(tid);
-            let regions = this.apply_workbench_changes(wb, None, cx);
-            this.notify_regions(regions, cx);
+            this.apply_workbench_changes(wb, None, cx);
             this.show_toast(format!("已切换主题 · {tname}"), cx);
         }))
         .child(
@@ -146,8 +145,7 @@ fn workbench_listener<E: 'static>(
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
     model_listener(model, move |this, _, _, cx| {
         let wb = change(this);
-        let regions = this.apply_workbench_changes(wb, None, cx);
-        this.notify_regions(regions, cx);
+        this.apply_workbench_changes(wb, None, cx);
     })
 }
 
@@ -311,8 +309,7 @@ fn layout_rows(model: &Entity<WindowShell>, s: &Settings, t: ThemeTokens) -> Vec
                     if dir_open {
                         this.scroll_directory_to_current();
                     }
-                    let regions = this.apply_workbench_changes(wb, Some(w), cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, Some(w), cx);
                 }),
             ),
             t,
@@ -417,14 +414,7 @@ fn data_section(
         model_listener(model, |this, _, _, cx| {
             if this.confirm_destructive("clear-recent", cx) {
                 this.app.clear_recent();
-                this.notify_regions(
-                    DirtyRegions {
-                        settings: true,
-                        viewport: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
                 this.show_toast("已清除最近打开记录", cx);
             }
         }),
@@ -438,14 +428,7 @@ fn data_section(
                 } else {
                     "没有可清除的播放进度".into()
                 };
-                this.notify_regions(
-                    DirtyRegions {
-                        sidebar: true,
-                        settings: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
                 this.show_toast(msg, cx);
             }
         }));

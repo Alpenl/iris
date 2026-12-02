@@ -1,4 +1,4 @@
-//! Responsive control bar (`render_dock_entity`): docked at `t.dock_h` in windowed mode
+//! Responsive control bar (`render_dock`): docked at `t.dock_h` in windowed mode
 //! or overlaid on the picture, breakpoint calculation, volume bar, and window actions.
 
 mod fields;
@@ -63,12 +63,12 @@ impl WindowShell {
     }
 }
 
-pub(in crate::ui) fn render_dock_entity(
+pub(in crate::ui) fn render_dock(
     model: &Entity<WindowShell>,
     floating: bool,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
     let kind = m.playback_view().kind();

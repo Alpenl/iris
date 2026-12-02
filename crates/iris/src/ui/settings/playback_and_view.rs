@@ -40,8 +40,7 @@ pub(super) fn settings_playback(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_on_eof(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -57,8 +56,7 @@ pub(super) fn settings_playback(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_seek_step(val as f64);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -72,8 +70,7 @@ pub(super) fn settings_playback(
                 t,
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.toggle_single_click_pause();
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
             t,
@@ -89,8 +86,7 @@ pub(super) fn settings_playback(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_hwdec(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -104,8 +100,7 @@ pub(super) fn settings_playback(
                 t,
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.toggle_resume_playback();
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
             t,
@@ -119,8 +114,7 @@ pub(super) fn settings_playback(
                 t,
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.toggle_remember_speed();
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
             t,
@@ -134,8 +128,7 @@ pub(super) fn settings_playback(
                 t,
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.toggle_screenshot_subs();
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
             t,
@@ -185,8 +178,7 @@ pub(super) fn settings_tracks(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_sub_lang(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -201,18 +193,15 @@ pub(super) fn settings_tracks(
                 t,
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.step_sub_scale(-0.1);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.step_sub_scale(0.1);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.reset_sub_scale();
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
             t,
@@ -231,8 +220,7 @@ pub(super) fn settings_tracks(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_video_wheel(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -286,8 +274,7 @@ pub(super) fn settings_tracks(
                                 let (playback_out, wb) =
                                     this.app.set_audio_device(dev_name.clone());
                                 this.apply_playback_action(playback_out, cx);
-                                let regions = this.apply_workbench_changes(wb, None, cx);
-                                this.notify_regions(regions, cx);
+                                this.apply_workbench_changes(wb, None, cx);
                                 this.show_toast(format!("音频输出 · {desc_toast}"), cx);
                             }))
                             .child(
@@ -342,8 +329,7 @@ pub(super) fn settings_view(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_fullscreen_hide_ms(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -362,8 +348,7 @@ pub(super) fn settings_view(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_photo_default(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,
@@ -379,8 +364,7 @@ pub(super) fn settings_view(
                 model,
                 |this, val, _, cx| {
                     let wb = this.app.set_photo_double_click_actual(val);
-                    let regions = this.apply_workbench_changes(wb, None, cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
                 },
             ),
             t,

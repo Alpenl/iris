@@ -278,13 +278,10 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         self.workbench.set_plugin_enabled_preference(id, enabled);
         let out =
             self.with_plugin_ctx(|ctrl, ctx| ctrl.toggle_plugin_enabled(ctx, id, enabled, now));
-        let mut wb = WorkbenchDomainChanges {
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        };
+        let mut wb = WorkbenchDomainChanges::changed();
         if out.dirty_slots.theme || out.domain.theme_changed {
             wb.theme_changed = true;
+            wb.layout_changed = true;
         }
         (out, wb)
     }

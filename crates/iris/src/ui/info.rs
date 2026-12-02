@@ -137,7 +137,7 @@ pub(super) fn render_info_overlay(
         .tooltip(tip("关闭详情", m.key_hint("toggle_info")))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.overlays.info_open = false;
-            this.notify_viewport_and_dock(cx);
+            this.notify_ui(cx);
         }))
         .into_any_element();
     let place_left = if fullscreen {

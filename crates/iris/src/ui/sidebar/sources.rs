@@ -164,7 +164,7 @@ fn bookmark_card(
     let on_remove = model_listener(model, move |this, _, _, cx| {
         if this.confirm_destructive(confirm_key.clone(), cx) {
             this.app.remove_bookmark(&bm_id);
-            this.notify_sidebar(cx);
+            this.notify_ui(cx);
             this.show_toast("已移除书签", cx);
         }
     });

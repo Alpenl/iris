@@ -17,7 +17,6 @@ use iris_core::photo;
 use iris_core::player::RemoteMediaRequest;
 
 use super::WindowShell;
-use super::views::DirtyRegions;
 
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
@@ -42,16 +41,7 @@ impl WindowShell {
         }
         self.sync_view_timer(cx);
         self.ensure_filmstrip_thumbnails(cx);
-        self.notify_regions(
-            DirtyRegions {
-                root: true,
-                sidebar: true,
-                viewport: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
     }
 
     pub(super) fn refresh_plugin_source(
@@ -74,16 +64,13 @@ impl WindowShell {
         ) else {
             return;
         };
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(super) fn pin_current_location(&mut self, cx: &mut Context<Self>) {
         match self.app.pin_current_location() {
             Ok(bm) => {
-                self.notify_sidebar(cx);
+                self.notify_ui(cx);
                 self.show_toast(format!("已固定书签 · {}", bm.name), cx);
             }
             Err(msg) => self.show_toast(msg, cx),
@@ -98,7 +85,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.app.pin_bookmark(name.clone(), uri, folder_id);
-        self.notify_sidebar(cx);
+        self.notify_ui(cx);
         self.show_toast(format!("已固定书签 · {name}"), cx);
     }
 
@@ -106,7 +93,7 @@ impl WindowShell {
         match self.app.prepare_open_bookmark(bm) {
             BookmarkAction::OpenLocal(path) => {
                 self.sync_view_timer(cx);
-                self.notify_sidebar(cx);
+                self.notify_ui(cx);
                 self.open_path(&path, cx);
             }
             BookmarkAction::BrowsePlugin {
@@ -193,10 +180,7 @@ impl WindowShell {
             query,
             Instant::now(),
         );
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(super) fn manage_plugin_source(
@@ -210,17 +194,8 @@ impl WindowShell {
         let out = self
             .app
             .manage_plugin_source(plugin_id, source_id, action, Instant::now());
-        let regions = self
-            .apply_plugin_outcome(out, Some(window), cx)
-            .union(DirtyRegions {
-                root: true,
-                sidebar: true,
-                settings: true,
-                viewport: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            });
-        self.notify_regions(regions, cx);
+        self.apply_plugin_outcome(out, Some(window), cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn resolve_plugin_entry(
@@ -244,10 +219,7 @@ impl WindowShell {
             variant,
             Instant::now(),
         );
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(super) fn switch_stream_variant(&mut self, variant_id: &str, cx: &mut Context<Self>) {
@@ -255,10 +227,7 @@ impl WindowShell {
         let Some(out) = self.app.switch_stream_variant(variant_id, Instant::now()) else {
             return;
         };
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(super) fn open_direct_stream_url(
@@ -297,7 +266,7 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open();
-        self.notify_all(cx);
+        self.notify_ui(cx);
 
         let task = if req.kind != Kind::Photo {
             gpui::Task::ready(Some(req))
@@ -343,10 +312,7 @@ impl WindowShell {
                 self.open_catalog_item(item, cx);
             }
             StepAction::PluginPlaylist(out) => {
-                let regions = self.apply_plugin_outcome(out, None, cx);
-                if regions.any() {
-                    self.notify_regions(regions, cx);
-                }
+                self.apply_plugin_outcome(out, None, cx);
             }
             StepAction::EndOfQueue => {
                 if !wrap {

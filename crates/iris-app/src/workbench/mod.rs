@@ -1,8 +1,7 @@
 //! Headless workbench vertical slice (`crates/iris-app/src/workbench/`).
 //!
 //! Single authoritative owner of [`Settings`], [`PresetManager`], [`PresetRuntime`],
-//! and [`Keymap`]. Intentionally free of window-visibility flags and UI region names
-//! (`DirtyRegions` mapping belongs exclusively to `crates/iris/src/ui/views.rs`).
+//! and [`Keymap`].
 
 mod presets;
 mod settings_ops;
@@ -19,26 +18,15 @@ pub use presets::{
 };
 pub use shortcuts::ShortcutRecordOutcome;
 
-/// Pure domain change summary emitted by workbench settings, preset, and keymap commands.
-///
-/// Contains zero window-visibility assumptions and zero UI region identifiers;
-/// `crates/iris/src/ui/views.rs` maps this onto `DirtyRegions` using live `UiVisibility`.
+/// Domain change summary emitted by workbench settings, preset, and keymap commands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkbenchDomainChanges {
+    /// Any workbench setting, preset, or keymap state changed (UI should repaint).
+    pub changed: bool,
     /// Theme ID, UI font scale, or plugin theme/chrome overrides changed (`ThemeTokens` global update).
     pub theme_changed: bool,
-    /// Settings values rendered inside `SettingsPanel` changed.
-    pub settings_changed: bool,
-    /// Root layout geometry changed (`directory_open`, `directory_side`, `directory_width`, `floating_dock`).
-    pub root_layout_changed: bool,
-    /// Sidebar layout, mode, or sort order changed.
-    pub sidebar_changed: bool,
-    /// Control bar density, floating mode, hidden buttons, or `on_eof` loop state changed.
-    pub dock_changed: bool,
-    /// Titlebar metadata visibility, pinned badge, or active preset pill changed.
-    pub titlebar_changed: bool,
-    /// Viewport-affecting preference changed (e.g. `photo_filmstrip`).
-    pub viewport_changed: bool,
+    /// Viewport-affecting layout or chrome preference changed (`sync_viewport_effects` required).
+    pub layout_changed: bool,
     /// Keymap scheme or shortcut overrides changed (`ui::rebind_keys` required).
     pub keymap_changed: bool,
     /// Target native `always_on_top` window attribute when changed.
@@ -48,36 +36,53 @@ pub struct WorkbenchDomainChanges {
 }
 
 impl WorkbenchDomainChanges {
-    pub const fn settings_only() -> Self {
-        Self {
-            settings_changed: true,
-            ..Self::empty()
-        }
-    }
-
     pub const fn empty() -> Self {
         Self {
+            changed: false,
             theme_changed: false,
-            settings_changed: false,
-            root_layout_changed: false,
-            sidebar_changed: false,
-            dock_changed: false,
-            titlebar_changed: false,
-            viewport_changed: false,
+            layout_changed: false,
             keymap_changed: false,
             always_on_top_changed: None,
             window_resize: None,
         }
     }
 
+    pub const fn changed() -> Self {
+        Self {
+            changed: true,
+            ..Self::empty()
+        }
+    }
+
+    pub const fn layout() -> Self {
+        Self {
+            changed: true,
+            layout_changed: true,
+            ..Self::empty()
+        }
+    }
+
+    pub const fn theme() -> Self {
+        Self {
+            changed: true,
+            theme_changed: true,
+            layout_changed: true,
+            ..Self::empty()
+        }
+    }
+
+    pub const fn keymap() -> Self {
+        Self {
+            changed: true,
+            keymap_changed: true,
+            ..Self::empty()
+        }
+    }
+
     pub fn merge(&mut self, other: Self) {
+        self.changed |= other.changed;
         self.theme_changed |= other.theme_changed;
-        self.settings_changed |= other.settings_changed;
-        self.root_layout_changed |= other.root_layout_changed;
-        self.sidebar_changed |= other.sidebar_changed;
-        self.dock_changed |= other.dock_changed;
-        self.titlebar_changed |= other.titlebar_changed;
-        self.viewport_changed |= other.viewport_changed;
+        self.layout_changed |= other.layout_changed;
         self.keymap_changed |= other.keymap_changed;
         if other.always_on_top_changed.is_some() {
             self.always_on_top_changed = other.always_on_top_changed;

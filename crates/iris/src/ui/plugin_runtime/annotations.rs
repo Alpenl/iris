@@ -28,10 +28,7 @@ impl WindowShell {
             Ok(Some(args)) => args,
             Ok(None) => return,
             Err(outcome) => {
-                let regions = self.apply_plugin_outcome(outcome, None, cx);
-                if regions.any() {
-                    self.notify_regions(regions, cx);
-                }
+                self.apply_plugin_outcome(outcome, None, cx);
                 return;
             }
         };
@@ -42,12 +39,9 @@ impl WindowShell {
             let (result, _lease) = job.await;
             let _ = this.update(cx, |this, cx| {
                 let (refresh, outcome) = this.app.finish_host_annotation(saving, result);
-                let regions = this.apply_plugin_outcome(outcome, None, cx);
+                this.apply_plugin_outcome(outcome, None, cx);
                 if refresh {
                     this.refresh_annotations(cx);
-                }
-                if regions.any() {
-                    this.notify_regions(regions, cx);
                 }
             });
         })
@@ -184,7 +178,7 @@ pub(in crate::ui) fn render_personal_annotations(
                             chip_button("marker-prev-page", "上一页", false, t).on_click(
                                 model_listener(model, move |this, _, _, cx| {
                                     this.plugin_ui.marker_page = page.saturating_sub(1);
-                                    this.notify_viewport(cx);
+                                    this.notify_ui(cx);
                                 }),
                             ),
                         )
@@ -197,7 +191,7 @@ pub(in crate::ui) fn render_personal_annotations(
                             chip_button("marker-next-page", "下一页", false, t).on_click(
                                 model_listener(model, move |this, _, _, cx| {
                                     this.plugin_ui.marker_page = (page + 1).min(pages - 1);
-                                    this.notify_viewport(cx);
+                                    this.notify_ui(cx);
                                 }),
                             ),
                         ),

@@ -1,8 +1,8 @@
 //! Headless player port, execution context, and pure domain change / side-effect
 //! descriptors for [`super::PluginController`].
 //!
-//! Intentionally free of window-visibility flags and UI region names (`DirtyRegions`
-//! mapping lives exclusively in `crates/iris`).
+//! Intentionally free of window-visibility flags and GPUI repaint predicates
+//! (those live exclusively in `crates/iris`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

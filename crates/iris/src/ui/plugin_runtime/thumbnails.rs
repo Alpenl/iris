@@ -58,7 +58,7 @@ impl WindowShell {
                     result,
                     Instant::now(),
                 ) {
-                    this.notify_sidebar(cx);
+                    this.notify_ui(cx);
                 }
             });
         })
