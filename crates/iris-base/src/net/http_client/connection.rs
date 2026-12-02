@@ -5,7 +5,7 @@ pub mod proxy;
 use std::any::Any;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -173,31 +173,78 @@ pub fn validate_stream_url(raw: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
-    static CONFIG: std::sync::LazyLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
-        std::sync::LazyLock::new(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(cert);
-            }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let cfg = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("TLS config failed: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Ok(Arc::new(cfg))
-        });
-    CONFIG.clone().map_err(|e| anyhow!("{e}"))
+/// Framing mode for an HTTP/1.1 request sent over [`connect_http_transport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpProxyMode {
+    /// Direct connection or tunneled (`CONNECT` / `SOCKS5`) stream: use origin-form target.
+    DirectOrTunnel,
+    /// Plain `http://` over an HTTP forward proxy: use absolute-URI target and attach
+    /// `Proxy-Authorization` (if present) only on this hop.
+    ForwardProxy { proxy_auth: Option<String> },
 }
+
+fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(None);
+    let mut guard = CONFIG.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cfg) = guard.as_ref() {
+        return Ok(cfg.clone());
+    }
+    let native = rustls_native_certs::load_native_certs();
+    if !native.errors.is_empty() {
+        log::warn!(
+            "load_native_certs reported {} error(s); loaded {} cert(s)",
+            native.errors.len(),
+            native.certs.len()
+        );
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        bail!(
+            "no native TLS root certificates available ({} load error(s))",
+            native.errors.len()
+        );
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("TLS config failed: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    *guard = Some(cfg.clone());
+    Ok(cfg)
+}
+
+const TIMEOUT_SYNC_STEP: Duration = Duration::from_millis(250);
 
 pub struct TimedSocket {
     tcp: TcpStream,
     deadline: Option<Instant>,
     idle_timeout: Duration,
+    last_read_timeout: Option<Duration>,
+    last_write_timeout: Option<Duration>,
 }
 
 impl TimedSocket {
+    pub(super) fn new(
+        tcp: TcpStream,
+        deadline: Option<Instant>,
+        idle_timeout: Duration,
+        initial_timeout: Duration,
+    ) -> Self {
+        Self {
+            tcp,
+            deadline,
+            idle_timeout,
+            last_read_timeout: Some(initial_timeout),
+            last_write_timeout: Some(initial_timeout),
+        }
+    }
+
     pub fn into_tcp(self) -> TcpStream {
         self.tcp
     }
@@ -211,6 +258,8 @@ impl TimedSocket {
         self.deadline = deadline;
         self.tcp.set_read_timeout(Some(timeout))?;
         self.tcp.set_write_timeout(Some(timeout))?;
+        self.last_read_timeout = Some(timeout);
+        self.last_write_timeout = Some(timeout);
         Ok(())
     }
 
@@ -226,22 +275,52 @@ impl TimedSocket {
             })
             .transpose()
     }
+
+    fn should_update_timeout(prev: Option<Duration>, left: Duration) -> bool {
+        match prev {
+            None => true,
+            Some(p) => {
+                p.abs_diff(left) >= TIMEOUT_SYNC_STEP || (left <= TIMEOUT_SYNC_STEP && p != left)
+            }
+        }
+    }
+
+    fn sync_read_timeout(&mut self) -> io::Result<()> {
+        if let Some(left) = self.remaining()?
+            && Self::should_update_timeout(self.last_read_timeout, left)
+        {
+            self.tcp.set_read_timeout(Some(left))?;
+            self.last_read_timeout = Some(left);
+        }
+        Ok(())
+    }
+
+    fn sync_write_timeout(&mut self) -> io::Result<()> {
+        if let Some(left) = self.remaining()?
+            && Self::should_update_timeout(self.last_write_timeout, left)
+        {
+            self.tcp.set_write_timeout(Some(left))?;
+            self.last_write_timeout = Some(left);
+        }
+        Ok(())
+    }
+
+    pub(super) fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sync_read_timeout()?;
+        self.tcp.peek(buf)
+    }
 }
 
 impl Read for TimedSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(left) = self.remaining()? {
-            self.tcp.set_read_timeout(Some(left))?;
-        }
+        self.sync_read_timeout()?;
         self.tcp.read(buf)
     }
 }
 
 impl Write for TimedSocket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(left) = self.remaining()? {
-            self.tcp.set_write_timeout(Some(left))?;
-        }
+        self.sync_write_timeout()?;
         self.tcp.write(buf)
     }
 
@@ -263,7 +342,10 @@ impl Transport {
         };
         socket.deadline = deadline;
         socket.tcp.set_read_timeout(Some(socket.idle_timeout))?;
-        socket.tcp.set_write_timeout(Some(socket.idle_timeout))
+        socket.tcp.set_write_timeout(Some(socket.idle_timeout))?;
+        socket.last_read_timeout = Some(socket.idle_timeout);
+        socket.last_write_timeout = Some(socket.idle_timeout);
+        Ok(())
     }
 }
 
@@ -393,19 +475,45 @@ pub fn connect_transport(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<(Transport, SocketRegistration)> {
-    connect_authorized(url, scope, cancel, deadline, true)
+    let (transport, reg, _) = connect_authorized_with_resolver(
+        url,
+        scope,
+        cancel,
+        deadline,
+        true,
+        false,
+        &resolve_system,
+    )?;
+    Ok((transport, reg))
 }
 
-// A trusted HTTP proxy CONNECT keeps TLS end-to-end with the native tool. The
-// original https Origin still drives DNS and peer authorization.
-fn connect_authorized(
+/// Connects an HTTP/1.1 transport, allowing plain `http://` requests to fall back
+/// to RFC 9110 absolute-URI forward-proxy mode when an HTTP proxy rejects `CONNECT`
+/// to port 80/plain HTTP with `403`, `405`, or `501`.
+pub fn connect_http_transport(
     url: &Url,
     scope: &NetworkScope,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
-    negotiate_tls: bool,
-) -> Result<(Transport, SocketRegistration)> {
-    connect_authorized_with_resolver(url, scope, cancel, deadline, negotiate_tls, &resolve_system)
+) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
+    connect_authorized_with_resolver(url, scope, cancel, deadline, true, true, &resolve_system)
+}
+
+/// Formats an HTTP/1.1 request-target according to [`HttpProxyMode`].
+/// In `ForwardProxy` mode, strips userinfo and fragment so credentials never enter the request line.
+pub fn http_request_target(url: &Url, mode: &HttpProxyMode) -> String {
+    match mode {
+        HttpProxyMode::DirectOrTunnel => {
+            url[url::Position::BeforePath..url::Position::AfterQuery].to_owned()
+        }
+        HttpProxyMode::ForwardProxy { .. } => {
+            let mut clean = url.clone();
+            let _ = clean.set_username("");
+            let _ = clean.set_password(None);
+            clean.set_fragment(None);
+            clean.to_string()
+        }
+    }
 }
 
 fn connect_authorized_with_resolver(
@@ -414,8 +522,9 @@ fn connect_authorized_with_resolver(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
     negotiate_tls: bool,
+    allow_http_forward_proxy: bool,
     resolve: &impl Fn(&str, &HttpCancel, Option<Instant>, &NetworkScope) -> Result<Vec<IpAddr>>,
-) -> Result<(Transport, SocketRegistration)> {
+) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
     if let Some(check) = &scope.url_check {
         check(url).map_err(|error| error.context(HttpClientError::Denied))?;
     }
@@ -441,6 +550,7 @@ fn connect_authorized_with_resolver(
     };
 
     let mut checked_addrs = None;
+    let mut proxy_mode = HttpProxyMode::DirectOrTunnel;
     let proxied = if !scope.bypasses_proxy(url)
         && let Some(proxy_ep) = proxy::resolve_for_url(url)
     {
@@ -455,7 +565,7 @@ fn connect_authorized_with_resolver(
         }
         // The proxy still receives the hostname and resolves it independently;
         // DNS rebinding and local/proxy DNS differences are outside this check.
-        proxy::connect_via_proxy(
+        match proxy::connect_via_proxy(
             &proxy_ep,
             host,
             port,
@@ -463,7 +573,34 @@ fn connect_authorized_with_resolver(
             cancel,
             connect_deadline,
             deadline,
-        )?
+            scope,
+        ) {
+            Ok(pair) => pair,
+            Err(err)
+                if allow_http_forward_proxy
+                    && url.scheme() == "http"
+                    && proxy_ep.proto == proxy::ProxyProto::HttpConnect
+                    && err
+                        .downcast_ref::<proxy::HttpConnectRejected>()
+                        .is_some_and(|r| matches!(r.status, 403 | 405 | 501)) =>
+            {
+                let pair = proxy::connect_http_forward_proxy(
+                    &proxy_ep,
+                    idle_timeout,
+                    cancel,
+                    connect_deadline,
+                    deadline,
+                    scope,
+                )?;
+                if pair.is_some() {
+                    proxy_mode = HttpProxyMode::ForwardProxy {
+                        proxy_auth: proxy_ep.auth.as_ref().map(proxy::basic_proxy_auth_header),
+                    };
+                }
+                pair
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         None
     };
@@ -482,44 +619,52 @@ fn connect_authorized_with_resolver(
             })?,
         };
         let mut connected = None;
+        let mut last_err: Option<anyhow::Error> = None;
         for &addr in &addrs {
-            if let Ok(sock) = connect_tcp(addr, cancel, connect_deadline) {
-                if scope.source.origin() == url.origin() {
-                    scope.private_peers.get_or_init(|| {
-                        if address_kind(addr.ip()) == AddressKind::Public
-                            || (is_domain && is_public_or_tun_domain_ip(addr.ip()))
-                        {
-                            return Vec::new();
-                        }
-                        let kind = address_kind(addr.ip());
-                        addrs
-                            .iter()
-                            .map(|a| a.ip().to_canonical())
-                            .filter(|ip| address_kind(*ip) == kind)
-                            .collect()
-                    });
+            match connect_tcp(addr, cancel, connect_deadline) {
+                Ok(sock) => {
+                    if scope.source.origin() == url.origin() {
+                        scope.private_peers.get_or_init(|| {
+                            if address_kind(addr.ip()) == AddressKind::Public
+                                || (is_domain && is_public_or_tun_domain_ip(addr.ip()))
+                            {
+                                return Vec::new();
+                            }
+                            let kind = address_kind(addr.ip());
+                            addrs
+                                .iter()
+                                .map(|a| a.ip().to_canonical())
+                                .filter(|ip| address_kind(*ip) == kind)
+                                .collect()
+                        });
+                    }
+                    if !scope.permits(url, sock.peer_addr()?) {
+                        bail!("HTTP peer outside authorized destination");
+                    }
+                    connected = Some(sock);
+                    break;
                 }
-                if !scope.permits(url, sock.peer_addr()?) {
-                    bail!("HTTP peer outside authorized destination");
+                Err(err) => {
+                    if matches!(
+                        err.downcast_ref::<HttpClientError>(),
+                        Some(HttpClientError::Cancelled | HttpClientError::Timeout)
+                    ) {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
                 }
-                connected = Some(sock);
-                break;
             }
         }
-        let sock = connected.ok_or_else(|| anyhow!("HTTP connection failed"))?;
+        let sock = match connected {
+            Some(sock) => sock,
+            None => return Err(last_err.unwrap_or_else(|| anyhow!("HTTP connection failed"))),
+        };
         let reg = cancel.register(&sock)?;
         let timeout = remaining_timeout(cancel, deadline, idle_timeout)?;
         sock.set_nodelay(true)?;
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
-        (
-            TimedSocket {
-                tcp: sock,
-                deadline,
-                idle_timeout,
-            },
-            reg,
-        )
+        (TimedSocket::new(sock, deadline, idle_timeout, timeout), reg)
     };
     if negotiate_tls && matches!(url.scheme(), "https" | "wss") {
         let sni = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad SNI: {host}"))?;
@@ -527,6 +672,8 @@ fn connect_authorized_with_resolver(
         let handshake_end =
             Instant::now() + remaining_timeout(cancel, connect_deadline, CONNECT_TIMEOUT)?;
         tcp.deadline = Some(handshake_end);
+        tcp.last_read_timeout = None;
+        tcp.last_write_timeout = None;
         while conn.is_handshaking() {
             remaining_timeout(cancel, Some(handshake_end), CONNECT_TIMEOUT)?;
             conn.complete_io(&mut tcp)?;
@@ -535,9 +682,10 @@ fn connect_authorized_with_resolver(
         Ok((
             Transport::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))),
             registration,
+            proxy_mode,
         ))
     } else {
-        Ok((Transport::Plain(tcp), registration))
+        Ok((Transport::Plain(tcp), registration, proxy_mode))
     }
 }
 
@@ -690,11 +838,12 @@ mod tests {
             .unwrap();
         tcp.set_write_timeout(Some(Duration::from_millis(20)))
             .unwrap();
-        let mut transport = Transport::Plain(TimedSocket {
+        let mut transport = Transport::Plain(TimedSocket::new(
             tcp,
-            deadline: Some(Instant::now() + Duration::from_millis(20)),
-            idle_timeout: Duration::from_secs(20),
-        });
+            Some(Instant::now() + Duration::from_millis(20)),
+            Duration::from_secs(20),
+            Duration::from_millis(20),
+        ));
         transport.set_body_deadline(None).unwrap();
         let Transport::Plain(timed) = transport else {
             unreachable!();
@@ -714,14 +863,40 @@ mod tests {
         tcp.set_write_timeout(Some(Duration::from_millis(25)))
             .unwrap();
         let cancel = HttpCancel::default();
-        let mut timed = TimedSocket {
+        let mut timed = TimedSocket::new(
             tcp,
-            deadline: Some(Instant::now() + Duration::from_millis(25)),
-            idle_timeout: Duration::from_secs(20),
-        };
+            Some(Instant::now() + Duration::from_millis(25)),
+            Duration::from_secs(20),
+            Duration::from_millis(25),
+        );
         timed.restore_deadline(&cancel, None).unwrap();
         assert!(timed.deadline.is_none());
         assert!(timed.tcp.read_timeout().unwrap().unwrap() >= Duration::from_secs(15));
         assert!(timed.tcp.write_timeout().unwrap().unwrap() >= Duration::from_secs(15));
+    }
+
+    #[test]
+    fn direct_connect_preserves_cancelled_and_timeout_error_types() {
+        let url = Url::parse("http://127.0.0.1:18080/video.mp4").unwrap();
+        let scope = NetworkScope::new(url.clone());
+
+        let cancelled = HttpCancel::default();
+        cancelled.cancel();
+        let err = super::connect_transport(&url, &scope, &cancelled, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref::<super::HttpClientError>(),
+            Some(&super::HttpClientError::Cancelled)
+        );
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        let err = super::connect_transport(&url, &scope, &HttpCancel::default(), Some(expired))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref::<super::HttpClientError>(),
+            Some(&super::HttpClientError::Timeout)
+        );
     }
 }

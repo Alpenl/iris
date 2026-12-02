@@ -81,19 +81,28 @@ fn remote_parsers_reject_private_origin_escape_xml_and_unknown_semantics() {
 }
 
 #[test]
-fn remote_hls_accepts_zero_padded_durations_and_rejects_submillisecond_precision() {
-    let hls = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.000000,\nsegment.ts\n#EXT-X-ENDLIST\n";
-    let cases = [
-        (hls.to_string(), true),
-        (hls.replace("1.000000", "0.999999"), false),
-    ];
-    for (body, accepted) in cases {
+fn remote_hls_rounds_submillisecond_extinf_and_accepts_ntsc_durations() {
+    let hls = "#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:7\n#EXTINF:1.000000,\nsegment.ts\n#EXT-X-ENDLIST\n";
+    for (raw_dur, expected_ms) in [
+        ("1.000000", Some(1000)),
+        ("0.999999", Some(1000)),
+        ("6.006006", Some(6006)),
+        ("0.000000", None),
+    ] {
+        let body = hls.replace("1.000000", raw_dur);
         let (factory, grant, _) = factory();
         let (url, rx, thread) = server(vec![response(&body)]);
         let result = convert(&factory, &resource(&grant, &url), &HttpCancel::default());
-        assert_eq!(result.is_ok(), accepted);
-        if let Ok(converted) = result {
-            assert!(render(&converted).is_ok());
+        match expected_ms {
+            Some(ms) => {
+                let converted = result.unwrap_or_else(|e| panic!("{raw_dur}: {e:?}"));
+                let input: VirtualHls =
+                    iris_core::bounded_json::decode_exact(&converted.bytes, manifest::INPUT_LIMIT)
+                        .unwrap();
+                assert_eq!(input.tracks[0].segments[0].duration_ms.0, ms);
+                assert!(render(&converted).is_ok());
+            }
+            None => assert!(result.is_err(), "{raw_dur} should be rejected"),
         }
         rx.recv().unwrap();
         thread.join().unwrap();

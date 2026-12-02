@@ -6,15 +6,15 @@ use super::{Origin, RequestGrant, TransportKind, normalize_url};
 pub(crate) use crate::url_resolver::validate_headers;
 use iris_api::v2::ErrorCode;
 use iris_base::net::http_client::{
-    HttpBody, HttpCancel, HttpClientError, NetworkScope, SocketRegistration, Transport,
-    connect_transport, is_tchar,
+    HttpBody, HttpCancel, HttpClientError, HttpProxyMode, NetworkScope, SocketRegistration,
+    Transport, connect_http_transport, http_request_target, is_tchar,
 };
 use std::{
     io::{self, Read, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
-use url::{Position, Url};
+use url::Url;
 
 pub(crate) type Headers = Vec<(String, String)>;
 pub(crate) trait Cookies: Send + Sync {
@@ -101,7 +101,7 @@ fn begin(
     }
     let scope = NetworkScope::authorized(request.url.clone(), grant.clone())
         .map_err(|_| ErrorCode::Denied)?;
-    let (mut transport, registration) = connect_transport(
+    let (mut transport, registration, proxy_mode) = connect_http_transport(
         &request.url,
         &scope,
         &cancel,
@@ -117,7 +117,7 @@ fn begin(
     } else {
         origin.host
     };
-    let target = &request.url[Position::BeforePath..Position::AfterQuery];
+    let target = http_request_target(&request.url, &proxy_mode);
     let default_port = matches!(
         (origin.scheme.as_str(), origin.port),
         ("http", 80) | ("https", 443)
@@ -131,6 +131,14 @@ fn begin(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         request.method, target, host_header
     );
+    if let HttpProxyMode::ForwardProxy { proxy_auth } = &proxy_mode {
+        wire.push_str("Proxy-Connection: close\r\n");
+        if let Some(auth) = proxy_auth {
+            wire.push_str("Proxy-Authorization: ");
+            wire.push_str(auth);
+            wire.push_str("\r\n");
+        }
+    }
     if !request
         .headers
         .iter()

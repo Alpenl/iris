@@ -105,6 +105,9 @@ struct GithubReleaseApiAsset {
 /// Validates that `raw` points to an authorized HTTPS GitHub release host (or loopback in tests).
 pub(super) fn parse_trusted_update_url(raw: &str, allow_loopback_http: bool) -> Result<Url> {
     let url = Url::parse(raw.trim()).context("无效的更新地址 URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("拒绝包含凭据的更新地址");
+    }
     if allow_loopback_http
         && url.scheme() == "http"
         && matches!(url.host(), Some(Host::Ipv4(v4)) if v4.is_loopback())

@@ -12,8 +12,8 @@ pub use address::{
 pub use connection::proxy;
 use connection::remaining_timeout;
 pub use connection::{
-    ConnectionPolicy, HttpCancel, HttpClientError, NetworkScope, SocketRegistration, Transport,
-    connect_transport, validate_stream_url,
+    ConnectionPolicy, HttpCancel, HttpClientError, HttpProxyMode, NetworkScope, SocketRegistration,
+    Transport, connect_http_transport, connect_transport, http_request_target, validate_stream_url,
 };
 use std::time::{Duration, Instant};
 
@@ -249,7 +249,15 @@ impl<R: Read> Read for ChunkedReader<R> {
             }
             self.need_crlf = false;
             let line = self.read_line_capped()?;
-            let hex = line.split(|&b| b == b';').next().unwrap_or_default();
+            let mut hex = line.split(|&b| b == b';').next().unwrap_or_default();
+            // RFC 9112 §7.1.1 allows BWS (SP / HTAB) after chunk-size before `;` or CRLF.
+            while let Some(&last) = hex.last() {
+                if last == b' ' || last == b'\t' {
+                    hex = &hex[..hex.len() - 1];
+                } else {
+                    break;
+                }
+            }
             let hex = std::str::from_utf8(hex)
                 .ok()
                 .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -331,6 +339,7 @@ pub struct HttpStream {
     pub status: u16,
     pub url: Url,
     pub headers: BTreeMap<String, String>,
+    pub set_cookies: Vec<String>,
     body: HttpBody,
     _socket: SocketRegistration,
 }
@@ -359,7 +368,13 @@ pub fn open_stream(
     open_stream_with_credentials(req, scope.source(), scope, cancel, deadline)
 }
 
-pub type ParsedResponseHead = (u16, usize, BTreeMap<String, String>);
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParsedResponseHead {
+    pub status: u16,
+    pub header_end: usize,
+    pub headers: BTreeMap<String, String>,
+    pub set_cookies: Vec<String>,
+}
 
 /// Parses buffered HTTP/1.1 response blocks, skipping up to 8 informational `1xx` (`101` rejected).
 pub fn parse_response_head(raw: &[u8]) -> Result<Option<ParsedResponseHead>> {
@@ -391,9 +406,15 @@ pub fn parse_response_head(raw: &[u8]) -> Result<Option<ParsedResponseHead>> {
             continue;
         }
         let mut values = BTreeMap::<String, String>::new();
+        let mut set_cookies = Vec::new();
         for h in parsed.headers {
             let val = sanitize_header_value(&String::from_utf8_lossy(h.value));
             let name = h.name.to_ascii_lowercase();
+            // RFC 9110 §5.3: `Set-Cookie` must never be folded with `", "`.
+            if name == "set-cookie" {
+                set_cookies.push(val);
+                continue;
+            }
             if let Some(prev) = values.get_mut(&name) {
                 match name.as_str() {
                     "content-length" | "content-range" | "content-type" | "location" => {
@@ -408,7 +429,12 @@ pub fn parse_response_head(raw: &[u8]) -> Result<Option<ParsedResponseHead>> {
                 values.insert(name, val);
             }
         }
-        return Ok(Some((status, end, values)));
+        return Ok(Some(ParsedResponseHead {
+            status,
+            header_end: end,
+            headers: values,
+            set_cookies,
+        }));
     }
 }
 
@@ -444,9 +470,9 @@ fn open_stream_with_credentials(
     let header_deadline = deadline.unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT);
 
     for redirect in 0..=MAX_REDIRECTS {
-        let (mut transport, registration) =
-            connect_transport(&cur_url, scope, cancel, Some(header_deadline))?;
-        let target = &cur_url[url::Position::BeforePath..url::Position::AfterQuery];
+        let (mut transport, registration, proxy_mode) =
+            connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
+        let target = http_request_target(&cur_url, &proxy_mode);
         let host_hdr = match (cur_url.scheme(), cur_url.port()) {
             ("http", Some(80)) | ("https", Some(443)) | (_, None) => {
                 cur_url.host_str().unwrap_or("localhost").to_string()
@@ -454,6 +480,12 @@ fn open_stream_with_credentials(
             (_, Some(p)) => format!("{}:{p}", cur_url.host_str().unwrap_or("localhost")),
         };
         let mut wire = format!("{cur_method} {target} HTTP/1.1\r\nHost: {host_hdr}\r\n");
+        if let HttpProxyMode::ForwardProxy { proxy_auth } = &proxy_mode {
+            wire.push_str("Proxy-Connection: close\r\n");
+            if let Some(auth) = proxy_auth {
+                wire.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+            }
+        }
         if header_ci(&cur_headers, "User-Agent").is_none() {
             wire.push_str(concat!(
                 "User-Agent: Iris/",
@@ -468,7 +500,13 @@ fn open_stream_with_credentials(
         for (k, v) in &cur_headers {
             if !matches!(
                 k.to_ascii_lowercase().as_str(),
-                "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
+                "host"
+                    | "connection"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "accept-encoding"
             ) {
                 wire.push_str(&format!("{k}: {v}\r\n"));
             }
@@ -492,7 +530,12 @@ fn open_stream_with_credentials(
         transport.flush()?;
 
         let (mut raw, mut tmp) = (Vec::with_capacity(2048), [0u8; 4096]);
-        let (status, header_end, mut resp_headers) = loop {
+        let ParsedResponseHead {
+            status,
+            header_end,
+            headers: mut resp_headers,
+            set_cookies,
+        } = loop {
             remaining_timeout(cancel, Some(header_deadline), IO_TIMEOUT)?;
             if let Some(parsed) = parse_response_head(&raw)? {
                 break parsed;
@@ -570,6 +613,7 @@ fn open_stream_with_credentials(
             status,
             url: cur_url,
             headers: resp_headers,
+            set_cookies,
             body,
             _socket: registration,
         });
@@ -1004,5 +1048,40 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn parse_response_head_preserves_distinct_set_cookies_and_chunked_accepts_bws() {
+        let raw = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Set-Cookie: a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/\r\n",
+            "Set-Cookie: b=2; HttpOnly\r\n",
+            "Content-Length: 0\r\n\r\n",
+        );
+        let head = super::parse_response_head(raw.as_bytes()).unwrap().unwrap();
+        assert_eq!(head.status, 200);
+        assert!(!head.headers.contains_key("set-cookie"));
+        assert_eq!(
+            head.set_cookies,
+            vec![
+                "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/",
+                "b=2; HttpOnly",
+            ]
+        );
+
+        let chunked = b"5 \t;ext=1\r\nhello\r\n6 \r\n world\r\n0 \r\n\r\n";
+        let mut decoded = Vec::new();
+        super::ChunkedReader::new(std::io::Cursor::new(chunked.as_slice()))
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, b"hello world");
+
+        // Leading whitespace before chunk-size remains rejected.
+        let mut bad = Vec::new();
+        assert!(
+            super::ChunkedReader::new(std::io::Cursor::new(&b" 5\r\nhello\r\n0\r\n\r\n"[..]))
+                .read_to_end(&mut bad)
+                .is_err()
+        );
     }
 }
