@@ -255,6 +255,6 @@ The Iris application is dual-licensed under either of the following, at your opt
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-Distributed builds dynamically link source-built LGPL media libraries. Third-party licenses, build configuration, and pinned upstream source revisions (`sources.lock.json`) are embedded inside each package's `compliance/` directory, with full reproducible build recipes in this repository and corresponding source archives retained in CI build artifacts. See [Decisions § Licensing](docs/DECISIONS.md).
+Distributed builds dynamically link source-built LGPL media libraries. Third-party licenses, build configuration, and pinned upstream source revisions (`sources.lock.json`) are embedded inside each package's `compliance/` directory; the corresponding source archives are attached to each GitHub Release alongside the packages, and full reproducible build recipes are in this repository. See [Decisions § Licensing](docs/DECISIONS.md).
 
 Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.

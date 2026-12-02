@@ -85,7 +85,7 @@
 | 5.3 | **不用 mpv 官方的 LGPL 预编译包**：官方 LGPL 包启用了 Chromaprint 并配 GPL 的 FFTW3，必须自建并关掉 Chromaprint。 | 已定 |
 | 5.4 | Homebrew 的 libmpv 是 GPL 构建，**只能开发时用**，不能拿去分发。 | 已定 |
 | 5.5 | 只能动态链接：macOS 放 `Iris.app/Contents/Frameworks/*.dylib`，Windows 放主程序同级 `*.dll`。绝不静态链进 `iris`。 | 已遵守 |
-| 5.6 | 每个安装包内置完整 `compliance/` 目录（含第三方许可证全文、`sources.lock.json` 锁定修订、构建配置与校验清单），可复现构建脚本随仓库 Tag 发布，完整源码归档留存于 CI 构建产物（GitHub Release 页面保持精简，仅放安装包、更新包与签名更新清单，不再附加冗余的 `.licenses.tar.gz` 及源码侧车包）。保留动态库替换权。 | 构建和打包脚本强制产出 |
+| 5.6 | 每个安装包内置完整 `compliance/` 目录（含第三方许可证全文、`sources.lock.json` 锁定修订、构建配置与校验清单），可复现构建脚本随仓库 Tag 发布。每个目标平台的三类对应源码包（`*.corresponding-source.tar.gz` 媒体 C 库、`*.rust-corresponding-source.tar.gz` Rust 依赖、`*.iris-corresponding-source.tar.gz` Iris 本体）与安装包挂在同一个 GitHub Release，安装程序和 ZIP 共用；包内 `CORRESPONDING-SOURCE.txt` 列出其 SHA-256。Release 页面不附加冗余的 `.licenses.tar.gz`。保留动态库替换权。 | 构建和打包脚本强制产出 |
 | 5.7 | `deny.toml` 检查 Rust 依赖的安全公告、许可证、依赖选型和来源。 | CI 持续检查 |
 | 5.8 | 维护两套平台的 LGPL 构建流水线是**持续成本**，要计入里程碑。 | 已记录 |
 | 5.9 | 宽松协议本身**不保证**“只有我能出商业版”：是否需要 CLA 或版权归属安排仍待决。 | 待决 |

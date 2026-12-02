@@ -1708,6 +1708,38 @@ class LatestManifestScriptTests(unittest.TestCase):
         self.assertNotIn("-${IRIS_MODE}", workflow)
         self.assertIn('--sums-file "$SUMS"', workflow)
 
+    def test_release_publishes_corresponding_source_archives(self):
+        root = RELEASE_DIR.parents[1]
+        workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        expected_sources = {
+            f"Iris-${{IRIS_VERSION}}-{target}.{kind}corresponding-source.tar.gz"
+            for target in ("macos-arm64", "macos-x86_64", "windows-x86_64")
+            for kind in ("", "rust-", "iris-")
+        }
+        expected_assets = expected_sources | {
+            "Iris-${IRIS_VERSION}-macos-arm64.dmg",
+            "Iris-${IRIS_VERSION}-macos-arm64.zip",
+            "Iris-${IRIS_VERSION}-macos-x86_64.dmg",
+            "Iris-${IRIS_VERSION}-macos-x86_64.zip",
+            "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe",
+            "latest.json",
+            "latest.json.sig",
+        }
+        for array, expected in (("EXPECTED_SOURCES", expected_sources), ("EXPECTED_ASSETS", expected_assets)):
+            with self.subTest(array=array):
+                match = re.search(rf"\b{array}=\(\s*\n(.*?)^\s*\)", workflow, re.MULTILINE | re.DOTALL)
+                self.assertIsNotNone(match)
+                entries = re.findall(r'^\s*"([^"\n]+)"\s*$', match.group(1), re.MULTILINE)
+                self.assertEqual(set(entries), expected)
+                self.assertEqual(len(entries), len(expected))
+        self.assertIn('for name in "${EXPECTED_BINARIES[@]}" "${EXPECTED_SOURCES[@]}"; do', workflow)
+        pkg_src = (RELEASE_DIR / "package.py").read_text(encoding="utf-8")
+        self.assertIn("from the same GitHub Release", pkg_src)
+        self.assertNotIn("archived in CI", pkg_src)
+        self.assertNotIn("CI build artifacts", (root / "README.md").read_text(encoding="utf-8"))
+        for name in ("README.zh-CN.md", "docs/DECISIONS.md"):
+            self.assertNotIn("CI 构建产物", (root / name).read_text(encoding="utf-8"))
+
 
 def _openssl_with_ed25519_rawin():
     candidates = [os.environ.get("IRIS_TEST_OPENSSL"), shutil.which("openssl"), "/opt/homebrew/opt/openssl@3/bin/openssl"]
