@@ -1539,6 +1539,53 @@ class GuestPolicyDriftTests(unittest.TestCase):
                 base.replace("JSON_DEPTH_LIMIT: usize = 32", "JSON_DEPTH_LIMIT: usize = 64"), sdk, api
             )
 
+    def test_file_association_extensions_stay_synced_with_core_and_drift_is_rejected(self):
+        core = self.read("crates/iris-core/src/library.rs")
+        iss = self.read("scripts/release/windows-installer.iss")
+        pkg = self.read("scripts/release/package.py")
+        assoc = self.read("crates/iris/src/platform/file_associations.rs")
+        check_project.check_file_association_extensions(core, iss, pkg, assoc)
+
+        expected = (
+            check_project._rust_str_list(core, "VIDEO_EXT")
+            + check_project._rust_str_list(core, "PHOTO_EXT")
+            + check_project._rust_str_list(core, "AUDIO_EXT")
+        )
+        self.assertEqual(list(check_windows_installer.EXTENSIONS), expected)
+        self.assertEqual(len(check_windows_installer.OPEN_WITH), len(expected))
+
+        with self.assertRaisesRegex(AssertionError, "windows-installer.iss extensions"):
+            check_project.check_file_association_extensions(core, iss.replace(" wma ", " "), pkg, assoc)
+        with self.assertRaisesRegex(AssertionError, "windows-installer.iss extensions"):
+            check_project.check_file_association_extensions(core, iss.replace(" wma ", " wma mka "), pkg, assoc)
+        with self.assertRaisesRegex(AssertionError, "trailing space"):
+            check_project.check_file_association_extensions(core, iss.replace(' wma "', ' wma"'), pkg, assoc)
+        with self.assertRaisesRegex(AssertionError, "package.py MEDIA_EXTENSIONS"):
+            check_project.check_file_association_extensions(core, iss, pkg.replace('"wma",', ""), assoc)
+        with self.assertRaisesRegex(AssertionError, "media_extensions"):
+            check_project.check_file_association_extensions(
+                core, iss, pkg, assoc.replace("media_extensions()", "hardcoded_exts()")
+            )
+
+    def test_macos_stage_payload_declares_utis_and_all_media_extensions(self):
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            built = root / "iris-bin"
+            built.write_bytes(b"mach-o")
+            payload = root / "Iris.app"
+            package.stage_payload(payload, built, False, "0.0.6")
+            plist = plistlib.loads((payload / "Contents/Info.plist").read_bytes())
+            doc_types = plist["CFBundleDocumentTypes"]
+            utis = [u for entry in doc_types for u in entry.get("LSItemContentTypes", [])]
+            exts = [e for entry in doc_types for e in entry.get("CFBundleTypeExtensions", [])]
+            self.assertEqual(utis, ["public.movie", "public.audio", "public.image"])
+            self.assertEqual(exts, list(package.MEDIA_EXTENSIONS))
+            self.assertIn("mkv", exts)
+            self.assertIn("heic", exts)
+            self.assertIn("flac", exts)
+
 
 class MediaFixtureScriptTests(unittest.TestCase):
     def test_make_webp_test_media_rejects_missing_explicit_icc_overrides_without_falling_back(self):

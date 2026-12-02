@@ -460,6 +460,13 @@ def reuse_rust(prior, state, notices, archive_dir):
     state.update(rust_notices=True, rust_source=sha(archive))
 
 
+MEDIA_EXTENSIONS = (
+    "mp4", "m4v", "mkv", "mov", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg",
+    "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
+    "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
+)
+
+
 def stage_payload(payload, built, windows, version):
     if windows:
         payload.mkdir(parents=True)
@@ -476,8 +483,14 @@ def stage_payload(payload, built, windows, version):
                            "CFBundleName": "Iris", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
                            "CFBundleVersion": version, "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
                            "LSApplicationCategoryType": "public.app-category.video",
-                           "CFBundleDocumentTypes": [{"CFBundleTypeName": "Media", "CFBundleTypeRole": "Viewer",
-                               "LSHandlerRank": "Alternate", "LSItemContentTypes": ["public.movie", "public.audio", "public.image"]}]}, file)
+                           "CFBundleDocumentTypes": [
+                               {"CFBundleTypeName": "Media", "CFBundleTypeRole": "Viewer",
+                                "LSHandlerRank": "Alternate",
+                                "LSItemContentTypes": ["public.movie", "public.audio", "public.image"]},
+                               {"CFBundleTypeName": "Media Files", "CFBundleTypeRole": "Viewer",
+                                "LSHandlerRank": "Alternate",
+                                "CFBundleTypeExtensions": list(MEDIA_EXTENSIONS)},
+                           ]}, file)
     shutil.copy2(built, executable)
     return executable, frameworks
 

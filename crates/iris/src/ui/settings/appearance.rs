@@ -21,6 +21,7 @@ use super::super::kit::{
     section_label, vstack,
 };
 use super::super::views::model_listener;
+use super::file_associations::render_file_associations_section;
 use super::updates::render_update_section;
 use crate::assets::Icon;
 use crate::platform::REVEAL_IN_FILE_MANAGER_LABEL;
@@ -490,6 +491,11 @@ pub(super) fn settings_appearance(
             model,
             s.auto_update,
             m.app.updater_state(),
+            t,
+        ))
+        .child(render_file_associations_section(
+            model,
+            m.overlays.file_association_status.as_ref(),
             t,
         ))
         .child(data_section(

@@ -51,16 +51,26 @@ pub struct ScanResult {
     pub subfolders: Vec<FolderEntry>,
 }
 
-const VIDEO_EXT: &[&str] = &[
+pub const VIDEO_EXT: &[&str] = &[
     "mp4", "m4v", "mkv", "mov", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg",
 ];
-const PHOTO_EXT: &[&str] = &[
+pub const PHOTO_EXT: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
 ];
-const AUDIO_EXT: &[&str] = &[
+pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
 ];
 const SUBTITLE_EXT: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx", "lrc"];
+
+/// Canonical media extensions supported by Iris across video, photo, and audio,
+/// in deterministic category order (shared by OS file associations and packaging).
+pub fn media_extensions() -> impl Iterator<Item = &'static str> {
+    VIDEO_EXT
+        .iter()
+        .chain(PHOTO_EXT.iter())
+        .chain(AUDIO_EXT.iter())
+        .copied()
+}
 
 pub fn is_subtitle(path: &Path) -> bool {
     path.extension()
@@ -513,8 +523,9 @@ fn take_digits(s: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, Kind, SortBy, SortOrder, is_slow_network_path, is_subtitle, kind_of, natural_cmp,
-        safe_resolve_path, scan_dir_with_mode, sort_entries,
+        AUDIO_EXT, Entry, Kind, PHOTO_EXT, SortBy, SortOrder, VIDEO_EXT, is_slow_network_path,
+        is_subtitle, kind_of, media_extensions, natural_cmp, safe_resolve_path, scan_dir_with_mode,
+        sort_entries,
     };
     use crate::test_util::TestDir;
     use std::cmp::Ordering::{Equal, Greater, Less};
@@ -567,6 +578,29 @@ mod tests {
         assert_eq!(kind_of(Path::new("shot.HEIC")), Some(Kind::Photo));
         assert!(is_subtitle(Path::new("movie.chs.ass")));
         assert!(!is_subtitle(Path::new("movie.mp4")));
+    }
+
+    #[test]
+    fn media_extensions_are_unique_canonical_and_classified() {
+        let exts: Vec<&str> = media_extensions().collect();
+        assert_eq!(
+            exts.len(),
+            VIDEO_EXT.len() + PHOTO_EXT.len() + AUDIO_EXT.len()
+        );
+        let mut seen = std::collections::HashSet::new();
+        for ext in exts {
+            assert!(!ext.is_empty());
+            assert!(
+                ext.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                "extension `{ext}` must be lowercase ASCII alphanumeric"
+            );
+            assert!(seen.insert(ext), "duplicate extension `{ext}`");
+            assert!(
+                kind_of(Path::new(&format!("sample.{ext}"))).is_some(),
+                "extension `{ext}` must classify as media"
+            );
+        }
     }
 
     #[test]

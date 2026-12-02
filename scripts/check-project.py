@@ -642,6 +642,51 @@ def check_webdav_media_extensions(core_library: str, webdav_media: str):
     )
 
 
+def check_file_association_extensions(
+    core_library: str,
+    installer_iss: str,
+    package_py: str,
+    file_assoc_rs: str,
+):
+    """Windows installer, macOS bundle Info.plist, and runtime file associations must stay synced with iris-core."""
+    expected = (
+        _rust_str_list(core_library, "VIDEO_EXT")
+        + _rust_str_list(core_library, "PHOTO_EXT")
+        + _rust_str_list(core_library, "AUDIO_EXT")
+    )
+    iss_match = re.search(r'(?m)^#define Extensions "([^"]+)"', installer_iss)
+    _require(iss_match is not None, "scripts/release/windows-installer.iss must define `Extensions`")
+    raw_iss = iss_match.group(1)
+    _require(
+        raw_iss.endswith(" "),
+        "scripts/release/windows-installer.iss `Extensions` must end with a trailing space for Inno Setup's loop",
+    )
+    iss_exts = raw_iss.split()
+    _require(
+        iss_exts == expected,
+        f"windows-installer.iss extensions {iss_exts} must match iris-core {expected}",
+    )
+
+    pkg_tree = ast.parse(package_py, filename="scripts/release/package.py")
+    pkg_exts = None
+    for node in pkg_tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "MEDIA_EXTENSIONS":
+                    pkg_exts = list(ast.literal_eval(node.value))
+    _require(pkg_exts is not None, "scripts/release/package.py must define `MEDIA_EXTENSIONS`")
+    _require(
+        pkg_exts == expected,
+        f"package.py MEDIA_EXTENSIONS {pkg_exts} must match iris-core {expected}",
+    )
+
+    assoc_prod = prod_code_only(file_assoc_rs)
+    _require(
+        "media_extensions()" in assoc_prod,
+        "crates/iris/src/platform/file_associations.rs must iterate `iris_core::library::media_extensions()`",
+    )
+
+
 def _bounded_json_validator(src: str, error_names: dict[str, str]) -> str:
     start = src.index("#[derive(PartialEq, Eq, PartialOrd, Ord)]")
     end = src.index("pub fn decode_exact") if "pub fn decode_exact" in src else src.index("#[cfg(test)]")
@@ -821,9 +866,16 @@ def main():
             if is_under(path, ROOT / "crates"):
                 check_thread_spawns(rel, text)
 
+    core_library_text = (ROOT / "crates/iris-core/src/library.rs").read_text(encoding="utf-8")
     check_webdav_media_extensions(
-        (ROOT / "crates/iris-core/src/library.rs").read_text(encoding="utf-8"),
+        core_library_text,
         (ROOT / "crates/iris-plugin-webdav/src/media.rs").read_text(encoding="utf-8"),
+    )
+    check_file_association_extensions(
+        core_library_text,
+        (ROOT / "scripts/release/windows-installer.iss").read_text(encoding="utf-8"),
+        (ROOT / "scripts/release/package.py").read_text(encoding="utf-8"),
+        (ROOT / "crates/iris/src/platform/file_associations.rs").read_text(encoding="utf-8"),
     )
     check_bounded_json_in_sync(
         (ROOT / "crates/iris-base/src/bounded_json.rs").read_text(encoding="utf-8"),
