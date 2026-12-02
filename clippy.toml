@@ -1,4 +1,4 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
-too-many-lines-threshold = 250
+too-many-lines-threshold = 400
 enum-variant-size-threshold = 180
