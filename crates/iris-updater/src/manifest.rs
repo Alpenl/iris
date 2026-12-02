@@ -305,7 +305,13 @@ fn fetch_from_github_api(
 }
 
 /// Selects the optimal release asset for `(version, platform, install_target)`, preferring
-/// signed `-release` packages over unsigned `-local` builds when both exist.
+/// clean filenames (`Iris-{version}-{slug}.zip` / `Iris-{version}-{slug}-setup.exe`) first,
+/// with fallback to legacy `-release` (signed) and `-local` (unsigned) names.
+///
+/// For [`InstallTargetKind::WindowsPortableDir`], only portable `.zip` assets match; if a
+/// release ships only the Windows installer (`-setup.exe`), this returns `None` so portable
+/// installations cleanly notify and link to the release page instead of staging an incompatible
+/// installer.
 pub fn select_asset_for_target(
     version: &str,
     platform: PlatformTarget,
@@ -315,6 +321,11 @@ pub fn select_asset_for_target(
     let slug = platform.slug();
     let candidates: Vec<(String, TargetAssetKind, bool)> = match platform {
         PlatformTarget::MacosArm64 | PlatformTarget::MacosX86_64 => vec![
+            (
+                format!("Iris-{version}-{slug}.zip"),
+                TargetAssetKind::MacAppZip,
+                false,
+            ),
             (
                 format!("Iris-{version}-{slug}-release.zip"),
                 TargetAssetKind::MacAppZip,
@@ -326,49 +337,44 @@ pub fn select_asset_for_target(
                 false,
             ),
         ],
-        PlatformTarget::WindowsX86_64 => {
-            let prefer_setup = matches!(
-                install_target,
-                InstallTargetKind::WindowsInnoInstaller { .. }
-            );
-            if prefer_setup {
-                vec![
-                    (
-                        format!("Iris-{version}-{slug}-release-setup.exe"),
-                        TargetAssetKind::WindowsSetupExe,
-                        true,
-                    ),
-                    (
-                        format!("Iris-{version}-{slug}-local-setup.exe"),
-                        TargetAssetKind::WindowsSetupExe,
-                        false,
-                    ),
-                ]
-            } else {
-                vec![
-                    (
-                        format!("Iris-{version}-{slug}-release.zip"),
-                        TargetAssetKind::WindowsPortableZip,
-                        true,
-                    ),
-                    (
-                        format!("Iris-{version}-{slug}-local.zip"),
-                        TargetAssetKind::WindowsPortableZip,
-                        false,
-                    ),
-                    (
-                        format!("Iris-{version}-{slug}-release-setup.exe"),
-                        TargetAssetKind::WindowsSetupExe,
-                        true,
-                    ),
-                    (
-                        format!("Iris-{version}-{slug}-local-setup.exe"),
-                        TargetAssetKind::WindowsSetupExe,
-                        false,
-                    ),
-                ]
-            }
-        }
+        PlatformTarget::WindowsX86_64 => match install_target {
+            InstallTargetKind::WindowsPortableDir { .. } => vec![
+                (
+                    format!("Iris-{version}-{slug}.zip"),
+                    TargetAssetKind::WindowsPortableZip,
+                    false,
+                ),
+                (
+                    format!("Iris-{version}-{slug}-release.zip"),
+                    TargetAssetKind::WindowsPortableZip,
+                    true,
+                ),
+                (
+                    format!("Iris-{version}-{slug}-local.zip"),
+                    TargetAssetKind::WindowsPortableZip,
+                    false,
+                ),
+            ],
+            InstallTargetKind::WindowsInnoInstaller { .. }
+            | InstallTargetKind::MacAppBundle { .. }
+            | InstallTargetKind::Unsupported { .. } => vec![
+                (
+                    format!("Iris-{version}-{slug}-setup.exe"),
+                    TargetAssetKind::WindowsSetupExe,
+                    false,
+                ),
+                (
+                    format!("Iris-{version}-{slug}-release-setup.exe"),
+                    TargetAssetKind::WindowsSetupExe,
+                    true,
+                ),
+                (
+                    format!("Iris-{version}-{slug}-local-setup.exe"),
+                    TargetAssetKind::WindowsSetupExe,
+                    false,
+                ),
+            ],
+        },
     };
 
     for (expected_name, kind, signed) in candidates {

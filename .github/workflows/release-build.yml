@@ -8,7 +8,7 @@ on:
       version:
         description: Authorized workspace version (0.0.x)
         required: true
-        default: '0.0.6'
+        default: '0.0.7'
       mode:
         description: Local is unsigned; release requires signing and macOS notarization secrets
         type: choice
@@ -435,18 +435,41 @@ jobs:
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
+          SUMS="$RUNNER_TEMP/SHA256SUMS.txt"
+          rm -rf "$ASSETS"
           mkdir -p "$ASSETS"
           for dir in "$RUNNER_TEMP"/release-downloads/Iris-*; do
-            for f in "$dir"/Iris-*; do
-              if [[ -f "$f" ]]; then
-                cp -f "$f" "$ASSETS/"
-              fi
-            done
+            (
+              cd "$dir"
+              sha256sum -c SHA256SUMS
+            )
+          done
+          EXPECTED_BINARIES=(
+            "Iris-${IRIS_VERSION}-macos-arm64.dmg"
+            "Iris-${IRIS_VERSION}-macos-arm64.zip"
+            "Iris-${IRIS_VERSION}-macos-x86_64.dmg"
+            "Iris-${IRIS_VERSION}-macos-x86_64.zip"
+            "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
+          )
+          : > "$SUMS"
+          for name in "${EXPECTED_BINARIES[@]}"; do
+            matches=("$RUNNER_TEMP"/release-downloads/Iris-*/"$name")
+            if [[ ${#matches[@]} -ne 1 || ! -f "${matches[0]}" ]]; then
+              echo "Expected exactly one release binary for $name" >&2
+              exit 1
+            fi
+            cp -f "${matches[0]}" "$ASSETS/$name"
+            src_dir="$(dirname "${matches[0]}")"
+            line="$(awk -v target="$name" '{ sub(/\r$/, ""); if ($2 == target) print }' "$src_dir/SHA256SUMS")"
+            if [[ -z "$line" || "$(printf '%s\n' "$line" | wc -l)" -ne 1 ]]; then
+              echo "Expected exactly one SHA256SUMS entry for $name in $src_dir/SHA256SUMS" >&2
+              exit 1
+            fi
+            printf '%s\n' "$line" >> "$SUMS"
           done
           (
             cd "$ASSETS"
-            LC_ALL=C sort -k2 "$RUNNER_TEMP"/release-downloads/Iris-*/SHA256SUMS | uniq > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
+            sha256sum -c "$SUMS"
           )
           TAG="v${IRIS_VERSION}"
           NOTES="$RUNNER_TEMP/release-notes.md"
@@ -454,10 +477,12 @@ jobs:
             echo "## Iris ${TAG}"
             echo ""
             echo "### Multi-Platform Packages"
-            echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-${IRIS_MODE}-setup.exe\` (Installer) / \`.zip\` (Portable)"
-            echo "- **macOS Apple Silicon (ARM64)**: \`Iris-${IRIS_VERSION}-macos-arm64-${IRIS_MODE}.dmg\` / \`.zip\`"
-            echo "- **macOS Intel (x86_64)**: \`Iris-${IRIS_VERSION}-macos-x86_64-${IRIS_MODE}.dmg\` / \`.zip\`"
-            echo "- **Checksums & Update Manifest**: \`SHA256SUMS.txt\` / \`latest.json\` (+ \`latest.json.sig\` when signed)"
+            echo "- **macOS Apple Silicon (ARM64)**: \`Iris-${IRIS_VERSION}-macos-arm64.dmg\` (Installer) / \`Iris-${IRIS_VERSION}-macos-arm64.zip\` (In-app updater)"
+            echo "- **macOS Intel (x86_64)**: \`Iris-${IRIS_VERSION}-macos-x86_64.dmg\` (Installer) / \`Iris-${IRIS_VERSION}-macos-x86_64.zip\` (In-app updater)"
+            echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-setup.exe\` (Installer)"
+            echo "- **Signed Update Manifest**: \`latest.json\` + \`latest.json.sig\` (Ed25519 signature & SHA-256 digests)"
+            echo ""
+            echo "Third-party license notices, pinned upstream media revisions (\`sources.lock.json\`), and build metadata are embedded in each package's \`compliance/\` directory; full reproducible build recipes live in \`scripts/release/\` at tag \`${TAG}\`."
             if [[ "$IRIS_MODE" == "local" ]]; then
               echo ""
               echo "> [!NOTE]"
@@ -466,7 +491,7 @@ jobs:
           } > "$NOTES"
           python3 -B scripts/release/build-latest-manifest.py \
             --assets-dir "$ASSETS" \
-            --sums-file "$ASSETS/SHA256SUMS.txt" \
+            --sums-file "$SUMS" \
             --repo "$GITHUB_REPOSITORY" \
             --version "$IRIS_VERSION" \
             --notes-file "$NOTES" \
@@ -492,6 +517,22 @@ jobs:
           ASSETS="$RUNNER_TEMP/release-assets"
           NOTES="$RUNNER_TEMP/release-notes.md"
           TAG="v${IRIS_VERSION}"
+          EXPECTED_ASSETS=(
+            "Iris-${IRIS_VERSION}-macos-arm64.dmg"
+            "Iris-${IRIS_VERSION}-macos-arm64.zip"
+            "Iris-${IRIS_VERSION}-macos-x86_64.dmg"
+            "Iris-${IRIS_VERSION}-macos-x86_64.zip"
+            "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
+            "latest.json"
+            "latest.json.sig"
+          )
+          ACTUAL_ASSETS="$(LC_ALL=C ls -1A "$ASSETS" | LC_ALL=C sort)"
+          EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_ASSETS[@]}" | LC_ALL=C sort)"
+          if [[ "$ACTUAL_ASSETS" != "$EXPECTED_LIST" ]]; then
+            echo "Unexpected staged release assets in $ASSETS:" >&2
+            echo "$ACTUAL_ASSETS" >&2
+            exit 1
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSETS"/* --clobber --repo "$GITHUB_REPOSITORY"
           else
