@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::fs_util;
 use crate::media_uri::MediaUri;
@@ -25,6 +26,11 @@ pub struct Record {
     pub position: f64,
     pub duration: f64,
 }
+
+/// Lock wait for the final save on shutdown. A background flush holds `records.lock`
+/// across an fsync, which often outlasts `fs_util::lock_file`'s 20ms; the wait only
+/// happens under contention.
+const SHUTDOWN_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
 const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_KEY: usize = 128 * 1024;
@@ -81,6 +87,11 @@ impl ProgressFlush {
         }
         changed |= prune_records(&mut records, &self.edits);
         if changed {
+            // Cancelled while holding the lock: the store keeps these edits for its next
+            // save, so skip the write and release the lock sooner.
+            if self.cancel.is_cancelled() {
+                return None;
+            }
             Store::write_records(&path, &records).ok()?;
         }
         Some(applied)
@@ -259,19 +270,40 @@ impl Store {
     }
 
     pub fn save(&mut self) {
+        if let Err(e) = self.save_with_lock(fs_util::lock_file) {
+            log::error!("locking media store failed: {e}");
+        }
+    }
+
+    /// Unlike `save()`, waits up to 1 second for `records.lock` for the final save before shutdown.
+    pub fn save_on_shutdown(&mut self) {
+        if let Err(e) =
+            self.save_with_lock(|path| fs_util::lock_file_with_timeout(path, SHUTDOWN_LOCK_TIMEOUT))
+        {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                log::error!(
+                    "saving media store on shutdown gave up: records.lock still held after {SHUTDOWN_LOCK_TIMEOUT:?}; unsaved changes are lost"
+                );
+            } else {
+                log::error!("locking media store failed: {e}");
+            }
+        }
+    }
+
+    fn save_with_lock(
+        &mut self,
+        lock: impl FnOnce(&Path) -> io::Result<std::fs::File>,
+    ) -> io::Result<()> {
         if !self.is_dirty() {
-            return;
+            return Ok(());
         }
         self.abort_in_flight_flush();
-        let Some(dir) = self.target_dir() else { return };
-        let _lock = match fs_util::lock_file(&dir.join("records.lock")) {
-            Ok(lock) => lock,
-            Err(e) => {
-                log::error!("locking media store failed: {e}");
-                return;
-            }
+        let Some(dir) = self.target_dir() else {
+            return Ok(());
         };
+        let _lock = lock(&dir.join("records.lock"))?;
         self.sync(&dir);
+        Ok(())
     }
 
     pub fn prepare_progress_flush(&mut self) -> Option<ProgressFlush> {

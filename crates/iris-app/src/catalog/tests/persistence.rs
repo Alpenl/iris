@@ -354,3 +354,33 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     assert!(!final_store.recent().contains(&secret_http));
     assert!(!final_store.recent().contains(&private_plugin));
 }
+
+#[test]
+fn flush_on_shutdown_waits_for_a_briefly_held_records_lock() {
+    let mut rig = CatalogRig::new("catalog-shutdown-brief-lock");
+    let clip = rig.dir.0.join("ep1.mp4");
+    let lock = iris_core::fs_util::lock_file(&rig.data_dir().join("records.lock")).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(lock);
+    });
+
+    rig.catalog.flush_on_shutdown(
+        Some(PlayerProgress::Local {
+            path: clip.clone(),
+            pos: 95.0,
+            dur: 120.0,
+            eof: false,
+        }),
+        true,
+        false,
+        std::time::Instant::now(),
+    );
+    release.join().unwrap();
+
+    assert!(!rig.catalog.store().is_dirty());
+    assert_eq!(
+        Store::load_from_dir(&rig.data_dir()).resume_path(&clip),
+        95.0
+    );
+}

@@ -301,6 +301,47 @@ fn locked_records_keep_pending_edits_for_the_next_save() {
 }
 
 #[test]
+fn shutdown_save_waits_for_a_briefly_held_records_lock() {
+    let dir = TestDir::new("store-shutdown-brief-lock");
+    let clip = MediaUri::parse("new.mp4");
+    let mut store = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert!(store.remember(&clip, 30., 100., false));
+    store.save();
+    assert!(store.is_dirty());
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(lock);
+    });
+    store.save_on_shutdown();
+    release.join().unwrap();
+
+    assert!(!store.is_dirty());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 30.);
+}
+
+#[test]
+fn shutdown_save_gives_up_after_the_lock_timeout_and_keeps_edits() {
+    let dir = TestDir::new("store-shutdown-lock-timeout");
+    let clip = MediaUri::parse("new.mp4");
+    let mut store = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert!(store.remember(&clip, 30., 100., false));
+
+    let started = std::time::Instant::now();
+    store.save_on_shutdown();
+    assert!(started.elapsed() >= super::SHUTDOWN_LOCK_TIMEOUT);
+    assert!(store.is_dirty());
+    assert!(!dir.join("records.tsv").exists());
+
+    drop(lock);
+    store.save();
+    assert!(!store.is_dirty());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 30.);
+}
+
+#[test]
 fn opening_while_locked_loads_history_and_preserves_the_resume_baseline() {
     let dir = TestDir::new("store-startup-lock");
     let clip = MediaUri::parse("resume.mkv");
