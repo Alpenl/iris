@@ -89,7 +89,7 @@ pub(in crate::ui) fn render_timed_overlay(
                     .size_full()
                     .children(render_overlay_nodes(
                         model,
-                        nodes.iter().map(|n| ("", n)),
+                        nodes.iter().map(|n| (cue.owner.as_str(), n)),
                         cx,
                     ))
                     .into_any_element(),

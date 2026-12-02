@@ -155,13 +155,14 @@ fn search_bar(model: &Entity<WindowShell>, window: &Window, t: ThemeTokens, cx: 
 fn filter_tabs(
     model: &Entity<WindowShell>,
     filter: MediaFilter,
-    counts: [usize; 4],
+    counts: [usize; 5],
     t: ThemeTokens,
 ) -> Div {
-    let [all, video, photo, favorite] = counts;
+    let [all, video, audio, photo, favorite] = counts;
     let tabs = [
         ("全部", all, MediaFilter::All),
         ("视频", video, MediaFilter::Video),
+        ("音频", audio, MediaFilter::Audio),
         ("图片", photo, MediaFilter::Photo),
         ("收藏", favorite, MediaFilter::FavoritesOnly),
     ];
@@ -353,6 +354,7 @@ pub(super) fn render_sidebar_files(
     let tab_counts = [
         counts.total_media(),
         counts.video,
+        counts.audio,
         counts.photo,
         favorite_count,
     ];

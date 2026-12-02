@@ -1,43 +1,56 @@
-//! Centralized IME single-line text input hub (`TextInputHub`), `TextFieldHost` trait,
-//! and the single shared `render_text_field` widget across Search, Palette, and Forms.
+//! Centralized IME single-line text input hub (`TextInputHub`), shared
+//! `render_text_field` widget across Search, Palette, and Forms, and direct
+//! `WindowShell` / `EntityInputHandler` integration.
 
+use std::cell::RefCell;
 use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, ContentMask, Context, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, InteractiveElement, IntoElement, KeyContext, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, SharedString, Styled, TextRun, UTF16Selection, Window,
-    canvas, div, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Font, InteractiveElement, IntoElement, KeyContext,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Rgba, ShapedLine,
+    SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill,
+    point, prelude::FluentBuilder, px, size,
 };
+use iris_core::preset::SidebarMode;
 
+use super::super::WindowShell;
 use super::icon;
 pub(in crate::ui) use super::text_buffer::{TextInputBuffers, TextInputState};
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::ThemeTokens;
 
-pub(in crate::ui) type FormEnterCallback<H> = Rc<dyn Fn(&mut H, &mut Window, &mut Context<H>)>;
+pub(in crate::ui) type FormEnterCallback =
+    Rc<dyn Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) enum ActiveSlot {
+enum ActiveSlot {
     Search,
     Palette,
     Form,
 }
 
-pub(in crate::ui) trait TextFieldHost: EntityInputHandler + Sized + 'static {
-    fn text_inputs(&self) -> &TextInputHub;
-    fn text_inputs_mut(&mut self) -> &mut TextInputHub;
-    fn is_palette_open(&self) -> bool;
-    fn focus_root(&self, window: &mut Window);
-    fn on_slot_edited(&mut self, slot: ActiveSlot, cx: &mut Context<Self>);
-    fn on_slot_visual_change(&mut self, slot: ActiveSlot, cx: &mut Context<Self>);
-    fn on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>);
-    fn on_search_enter(&mut self, cx: &mut Context<Self>);
-    fn on_palette_enter(&mut self, window: &mut Window, cx: &mut Context<Self>);
-    fn on_palette_move(&mut self, delta: isize, cx: &mut Context<Self>);
-    fn on_form_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>);
+#[derive(Clone)]
+struct PaintedTextLayout {
+    bounds: Bounds<Pixels>,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    line: ShapedLine,
+}
+
+struct ActiveTextLayout {
+    slot: ActiveSlot,
+    form_key: Option<String>,
+    painted: PaintedTextLayout,
+}
+
+impl ActiveTextLayout {
+    fn matches(&self, slot: ActiveSlot, active_form_key: Option<&str>) -> bool {
+        self.slot == slot
+            && (slot != ActiveSlot::Form || self.form_key.as_deref() == active_form_key)
+    }
 }
 
 pub(in crate::ui) struct TextInputHub {
@@ -46,6 +59,7 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) form_focus: FocusHandle,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
+    active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
 }
 
 impl Deref for TextInputHub {
@@ -63,13 +77,14 @@ impl DerefMut for TextInputHub {
 }
 
 impl TextInputHub {
-    pub(in crate::ui) fn new<H: 'static>(cx: &mut Context<H>) -> Self {
+    pub(in crate::ui) fn new(cx: &mut Context<WindowShell>) -> Self {
         Self {
             search_focus: cx.focus_handle(),
             palette_focus: cx.focus_handle(),
             form_focus: cx.focus_handle(),
             recorder_focus: cx.focus_handle(),
             buffers: TextInputBuffers::default(),
+            active_layout: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -82,53 +97,34 @@ impl TextInputHub {
     }
 }
 
-pub(in crate::ui) enum TextFieldKind<H> {
+#[derive(Clone)]
+pub(in crate::ui) enum TextFieldKind {
     Search,
     Palette,
     Form {
         key: String,
         seed: Option<String>,
         secret: bool,
-        on_enter: Option<FormEnterCallback<H>>,
+        on_enter: Option<FormEnterCallback>,
     },
 }
 
-impl<H> Clone for TextFieldKind<H> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Search => Self::Search,
-            Self::Palette => Self::Palette,
-            Self::Form {
-                key,
-                seed,
-                secret,
-                on_enter,
-            } => Self::Form {
-                key: key.clone(),
-                seed: seed.clone(),
-                secret: *secret,
-                on_enter: on_enter.clone(),
-            },
-        }
-    }
-}
-
-pub(in crate::ui) struct TextFieldSpec<H> {
+pub(in crate::ui) struct TextFieldSpec {
     pub(in crate::ui) id: SharedString,
-    pub(in crate::ui) kind: TextFieldKind<H>,
+    pub(in crate::ui) kind: TextFieldKind,
     pub(in crate::ui) placeholder: SharedString,
     pub(in crate::ui) height: Pixels,
     pub(in crate::ui) leading_icon: Option<Icon>,
     pub(in crate::ui) borderless: bool,
 }
 
-impl<H> TextFieldSpec<H> {
+impl TextFieldSpec {
     pub(in crate::ui) fn form(
         key: String,
         seed: Option<String>,
         placeholder: impl Into<SharedString>,
         secret: bool,
-        on_enter: Option<FormEnterCallback<H>>,
+        on_enter: Option<FormEnterCallback>,
     ) -> Self {
         Self {
             id: SharedString::from(format!("form:{key}")),
@@ -146,9 +142,9 @@ impl<H> TextFieldSpec<H> {
     }
 }
 
-fn active_slot<H: TextFieldHost>(host: &H, window: &Window) -> Option<ActiveSlot> {
-    let ti = host.text_inputs();
-    if host.is_palette_open() && ti.palette_focus.is_focused(window) {
+fn active_slot(shell: &WindowShell, window: &Window) -> Option<ActiveSlot> {
+    let ti = &shell.text_inputs;
+    if shell.overlays.palette_open && ti.palette_focus.is_focused(window) {
         Some(ActiveSlot::Palette)
     } else if ti.search_open && ti.search_focus.is_focused(window) {
         Some(ActiveSlot::Search)
@@ -159,8 +155,8 @@ fn active_slot<H: TextFieldHost>(host: &H, window: &Window) -> Option<ActiveSlot
     }
 }
 
-fn slot_ref<H: TextFieldHost>(host: &H, slot: ActiveSlot) -> Option<&TextInputState> {
-    let ti = host.text_inputs();
+fn slot_ref(shell: &WindowShell, slot: ActiveSlot) -> Option<&TextInputState> {
+    let ti = &shell.text_inputs;
     match slot {
         ActiveSlot::Search => Some(&ti.search_input),
         ActiveSlot::Palette => Some(&ti.palette_input),
@@ -168,8 +164,8 @@ fn slot_ref<H: TextFieldHost>(host: &H, slot: ActiveSlot) -> Option<&TextInputSt
     }
 }
 
-fn slot_mut<H: TextFieldHost>(host: &mut H, slot: ActiveSlot) -> Option<&mut TextInputState> {
-    let buffers = &mut host.text_inputs_mut().buffers;
+fn slot_mut(shell: &mut WindowShell, slot: ActiveSlot) -> Option<&mut TextInputState> {
+    let buffers = &mut shell.text_inputs.buffers;
     match slot {
         ActiveSlot::Search => Some(&mut buffers.search_input),
         ActiveSlot::Palette => Some(&mut buffers.palette_input),
@@ -179,15 +175,14 @@ fn slot_mut<H: TextFieldHost>(host: &mut H, slot: ActiveSlot) -> Option<&mut Tex
     }
 }
 
-fn focus_form_field<H: TextFieldHost>(
-    host: &mut H,
+fn focus_form_field(
+    shell: &mut WindowShell,
     key: String,
     seed: Option<&str>,
     secret: bool,
     window: &mut Window,
-    cx: &mut Context<H>,
 ) {
-    let ti = host.text_inputs_mut();
+    let ti = &mut shell.text_inputs;
     let state = ti
         .form_fields
         .entry(key.clone())
@@ -196,33 +191,87 @@ fn focus_form_field<H: TextFieldHost>(
         state.mark_secret();
     }
     ti.active_form_key = Some(key);
-    let handle = ti.form_focus.clone();
-    handle.focus(window);
-    host.on_slot_visual_change(ActiveSlot::Form, cx);
+    ti.form_focus.focus(window);
 }
 
-pub(in crate::ui) fn render_text_field<H: TextFieldHost>(
-    host_entity: &Entity<H>,
-    spec: TextFieldSpec<H>,
+fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    match slot {
+        ActiveSlot::Search => shell.filter_directory_rows(),
+        ActiveSlot::Palette => {
+            shell.overlays.palette_index = 0;
+            shell.overlays.palette_scroll.scroll_to_item(0);
+        }
+        ActiveSlot::Form => {
+            shell.app.clear_plugin_modal_feedback();
+            shell.overlays.dialog_error = None;
+        }
+    }
+    shell.notify_ui(cx);
+}
+
+fn build_text_runs(
+    len: usize,
+    marked: Option<Range<usize>>,
+    font: Font,
+    color: Rgba,
+    accent: Rgba,
+) -> Vec<TextRun> {
+    let make_run = |run_len: usize, underline: Option<UnderlineStyle>| TextRun {
+        len: run_len,
+        font: font.clone(),
+        color: color.into(),
+        background_color: None,
+        underline,
+        strikethrough: None,
+    };
+    let Some(range) = marked.filter(|r| !r.is_empty() && r.end <= len) else {
+        return vec![make_run(len, None)];
+    };
+    let mut runs = Vec::with_capacity(3);
+    if range.start > 0 {
+        runs.push(make_run(range.start, None));
+    }
+    runs.push(make_run(
+        range.end - range.start,
+        Some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(accent.into()),
+            wavy: false,
+        }),
+    ));
+    if range.end < len {
+        runs.push(make_run(len - range.end, None));
+    }
+    runs
+}
+
+pub(in crate::ui) fn render_text_field(
+    model: &Entity<WindowShell>,
+    spec: TextFieldSpec,
     window: Option<&Window>,
     cx: &App,
 ) -> AnyElement {
     let t = ThemeTokens::of(cx);
-    let host = host_entity.read(cx);
-    let ti = host.text_inputs();
+    let shell = model.read(cx);
+    let ti = &shell.text_inputs;
     let fallback;
-    let (state_ref, focused, focus_handle, ctx_tag) = match &spec.kind {
+    let (state_ref, focused, focus_handle, ctx_tag, slot_id, form_key_for_layout) = match &spec.kind
+    {
         TextFieldKind::Search => (
             &ti.search_input,
             window.is_some_and(|w| ti.search_focus.is_focused(w)),
             ti.search_focus.clone(),
             "SearchInput",
+            ActiveSlot::Search,
+            None,
         ),
         TextFieldKind::Palette => (
             &ti.palette_input,
             window.is_some_and(|w| ti.palette_focus.is_focused(w)),
             ti.palette_focus.clone(),
             "CommandPalette",
+            ActiveSlot::Palette,
+            None,
         ),
         TextFieldKind::Form {
             key, seed, secret, ..
@@ -238,81 +287,132 @@ pub(in crate::ui) fn render_text_field<H: TextFieldHost>(
             if *secret {
                 st.mark_secret();
             }
-            (st, is_foc, ti.form_focus.clone(), "FormInput")
+            (
+                st,
+                is_foc,
+                ti.form_focus.clone(),
+                "FormInput",
+                ActiveSlot::Form,
+                Some(key.clone()),
+            )
         }
     };
 
     let is_empty = state_ref.is_empty();
-    let shown = state_ref.display_text(focused);
+    let shown = SharedString::from(state_ref.display_text());
+    let caret_display = state_ref.display_caret_index();
+    let sel_display = state_ref.display_range(&state_ref.selected_range);
+    let marked_display = state_ref
+        .marked_range
+        .as_ref()
+        .map(|r| state_ref.display_range(r));
     let placeholder = spec.placeholder;
-    let (kind_click, kind_key) = (spec.kind.clone(), spec.kind);
-    let (focus_ime, entity_ime) = (focus_handle.clone(), host_entity.clone());
-    let weak_click = host_entity.downgrade();
-    let weak_key = host_entity.downgrade();
+    let font_size = t.text_md;
+    let line_height = px((f32::from(font_size) * 1.45).ceil());
 
-    let text_el = if focused && !is_empty {
-        let caret = state_ref.display_caret_index();
-        let shown = SharedString::from(shown);
-        let font_size = t.text_md;
-        let line_height = px((f32::from(font_size) * 1.45).ceil());
-        canvas(
-            move |_, w, _| {
+    let active_layout = ti.active_layout.clone();
+    let field_layout: Rc<RefCell<Option<PaintedTextLayout>>> = Rc::new(RefCell::new(None));
+    let paint_field_layout = field_layout.clone();
+    let click_layout = field_layout;
+
+    let (kind_click, kind_key) = (spec.kind.clone(), spec.kind);
+    let (focus_ime, entity_ime) = (focus_handle.clone(), model.clone());
+    let weak_click = model.downgrade();
+    let weak_key = model.downgrade();
+
+    let text_el = canvas(
+        move |_, w, _| {
+            let font = w.text_style().font();
+            let content_line = if shown.is_empty() {
+                w.text_system()
+                    .shape_line(SharedString::new_static(""), font_size, &[], None)
+            } else {
+                let runs =
+                    build_text_runs(shown.len(), marked_display, font.clone(), t.text, t.accent);
+                w.text_system().shape_line(shown, font_size, &runs, None)
+            };
+            let placeholder_line = (is_empty && !placeholder.is_empty()).then(|| {
                 let run = TextRun {
-                    len: shown.len(),
-                    font: w.text_style().font(),
-                    color: t.text.into(),
+                    len: placeholder.len(),
+                    font,
+                    color: t.text_faint.into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
                 };
-                w.text_system().shape_line(shown, font_size, &[run], None)
-            },
-            move |bounds, line, w, cx| {
-                let right = line.x_for_index(caret + '▏'.len_utf8());
-                let mut origin = bounds.origin;
-                origin.x -= (right - bounds.size.width).max(px(0.));
-                origin.y += (bounds.size.height - line_height) * 0.5;
-                w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                    let _ = line.paint(origin, line_height, w, cx);
+                w.text_system()
+                    .shape_line(placeholder, font_size, &[run], None)
+            });
+            (content_line, placeholder_line)
+        },
+        move |bounds, (content_line, placeholder_line), w, cx| {
+            let caret_x = if is_empty {
+                px(0.)
+            } else {
+                content_line.x_for_index(caret_display)
+            };
+            let caret_w = px(1.5);
+            let scroll_x = if focused {
+                (caret_x + caret_w - bounds.size.width).max(px(0.))
+            } else {
+                px(0.)
+            };
+            let origin = point(
+                bounds.origin.x - scroll_x,
+                bounds.origin.y + (bounds.size.height - line_height) * 0.5,
+            );
+            w.with_content_mask(Some(ContentMask { bounds }), |w| {
+                if focused && !sel_display.is_empty() {
+                    let x0 = content_line.x_for_index(sel_display.start);
+                    let x1 = content_line.x_for_index(sel_display.end);
+                    let sel_bg = Rgba {
+                        a: 0.30,
+                        ..t.accent
+                    };
+                    w.paint_quad(fill(
+                        Bounds::new(
+                            point(origin.x + x0, origin.y),
+                            size((x1 - x0).max(px(1.)), line_height),
+                        ),
+                        sel_bg,
+                    ));
+                }
+                if let Some(ph) = &placeholder_line {
+                    let _ = ph.paint(origin, line_height, w, cx);
+                } else if !is_empty {
+                    let _ = content_line.paint(origin, line_height, w, cx);
+                }
+                if focused && sel_display.is_empty() {
+                    w.paint_quad(fill(
+                        Bounds::new(
+                            point(origin.x + caret_x, origin.y + px(1.)),
+                            size(caret_w, (line_height - px(2.)).max(px(1.))),
+                        ),
+                        t.accent,
+                    ));
+                }
+            });
+            let painted = PaintedTextLayout {
+                bounds,
+                origin,
+                line_height,
+                line: content_line,
+            };
+            *paint_field_layout.borrow_mut() = Some(painted.clone());
+            if focused {
+                *active_layout.borrow_mut() = Some(ActiveTextLayout {
+                    slot: slot_id,
+                    form_key: form_key_for_layout,
+                    painted,
                 });
-            },
-        )
-        .flex_1()
-        .min_w(px(0.))
-        .h_full()
-        .into_any_element()
-    } else if !is_empty {
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .truncate()
-            .text_size(t.text_md)
-            .text_color(t.text)
-            .child(shown)
-            .into_any_element()
-    } else if focused {
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .truncate()
-            .text_size(t.text_md)
-            .child(div().text_color(t.accent).child("▏"))
-            .when(!placeholder.is_empty(), |d| {
-                d.child(div().truncate().text_color(t.text_faint).child(placeholder))
-            })
-            .into_any_element()
-    } else {
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .truncate()
-            .text_size(t.text_md)
-            .text_color(t.text_faint)
-            .child(placeholder)
-            .into_any_element()
-    };
+                w.handle_input(&focus_ime, ElementInputHandler::new(bounds, entity_ime), cx);
+            }
+        },
+    )
+    .flex_1()
+    .min_w(px(0.))
+    .h_full()
+    .into_any_element();
 
     let field_h = px(f32::from(spec.height).max(f32::from(t.control_h_md)));
     let mut el = div()
@@ -335,19 +435,35 @@ pub(in crate::ui) fn render_text_field<H: TextFieldHost>(
         .when_some(spec.leading_icon, |d, g| {
             d.child(icon(g, 14., if focused { t.accent } else { t.text_dim }))
         })
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-            let _ = weak_click.update(cx, |this, cx| match &kind_click {
-                TextFieldKind::Search => {
-                    this.text_inputs().search_focus.focus(w);
-                    this.on_slot_visual_change(ActiveSlot::Search, cx);
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
+            let layout = click_layout.borrow().clone();
+            let _ = weak_click.update(cx, |this, cx| {
+                let slot = match &kind_click {
+                    TextFieldKind::Search => {
+                        this.text_inputs.search_focus.focus(w);
+                        ActiveSlot::Search
+                    }
+                    TextFieldKind::Palette => {
+                        this.text_inputs.palette_focus.focus(w);
+                        ActiveSlot::Palette
+                    }
+                    TextFieldKind::Form {
+                        key, seed, secret, ..
+                    } => {
+                        focus_form_field(this, key.clone(), seed.as_deref(), *secret, w);
+                        ActiveSlot::Form
+                    }
+                };
+                if let Some(state) = slot_mut(this, slot) {
+                    if ev.click_count >= 2 {
+                        state.select_all();
+                    } else if let Some(painted) = &layout {
+                        let local_x = (ev.position.x - painted.origin.x).max(px(0.));
+                        let display_idx = painted.line.closest_index_for_x(local_x);
+                        state.set_cursor_from_display(display_idx, ev.modifiers.shift);
+                    }
                 }
-                TextFieldKind::Palette => {
-                    this.text_inputs().palette_focus.focus(w);
-                    this.on_slot_visual_change(ActiveSlot::Palette, cx);
-                }
-                TextFieldKind::Form {
-                    key, seed, secret, ..
-                } => focus_form_field(this, key.clone(), seed.as_deref(), *secret, w, cx),
+                this.notify_ui(cx);
             });
             cx.stop_propagation();
         });
@@ -356,50 +472,35 @@ pub(in crate::ui) fn render_text_field<H: TextFieldHost>(
         let mut kc = KeyContext::default();
         kc.add(ctx_tag);
         kc.add("TextInput");
-        el = el
-            .track_focus(&focus_handle)
-            .key_context(kc)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, w, cx| {
-                        w.handle_input(
-                            &focus_ime,
-                            ElementInputHandler::new(bounds, entity_ime.clone()),
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .on_key_down(move |ev: &KeyDownEvent, w, cx| {
+        el = el.track_focus(&focus_handle).key_context(kc).on_key_down(
+            move |ev: &KeyDownEvent, w, cx| {
                 let _ = weak_key.update(cx, |this, cx| {
                     handle_text_field_key(this, &kind_key, ev, w, cx);
                 });
-            });
+            },
+        );
     }
     el.child(text_el).into_any_element()
 }
 
-fn handle_text_field_key<H: TextFieldHost>(
-    host: &mut H,
-    kind: &TextFieldKind<H>,
+fn handle_text_field_key(
+    shell: &mut WindowShell,
+    kind: &TextFieldKind,
     ev: &KeyDownEvent,
     w: &mut Window,
-    cx: &mut Context<H>,
+    cx: &mut Context<WindowShell>,
 ) {
     let slot = match kind {
         TextFieldKind::Search => ActiveSlot::Search,
         TextFieldKind::Palette => ActiveSlot::Palette,
         TextFieldKind::Form { key, .. }
-            if host.text_inputs().active_form_key.as_deref() == Some(key.as_str()) =>
+            if shell.text_inputs.active_form_key.as_deref() == Some(key.as_str()) =>
         {
             ActiveSlot::Form
         }
         TextFieldKind::Form { .. } => return,
     };
-    if slot_ref(host, slot).is_some_and(|s| s.marked_range.is_some()) {
+    if slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some()) {
         return;
     }
     let mods = ev.keystroke.modifiers;
@@ -421,31 +522,31 @@ fn handle_text_field_key<H: TextFieldHost>(
     if let Some(edit) = edit {
         match edit {
             "a" => {
-                if let Some(i) = slot_mut(host, slot) {
+                if let Some(i) = slot_mut(shell, slot) {
                     i.select_all();
                 }
-                host.on_slot_visual_change(slot, cx);
+                shell.notify_ui(cx);
             }
             "c" => {
-                if let Some(text) = slot_ref(host, slot).and_then(|i| i.clipboard_text(true)) {
+                if let Some(text) = slot_ref(shell, slot).and_then(|i| i.clipboard_text(true)) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
                 }
             }
             "x" => {
-                if let Some(i) = slot_mut(host, slot)
+                if let Some(i) = slot_mut(shell, slot)
                     && let Some(text) = i.clipboard_text(false)
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
                     i.backspace();
-                    host.on_slot_edited(slot, cx);
+                    on_slot_edited(shell, slot, cx);
                 }
             }
             "v" => {
                 if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
-                    && let Some(i) = slot_mut(host, slot)
+                    && let Some(i) = slot_mut(shell, slot)
                 {
                     i.insert_paste(&clip);
-                    host.on_slot_edited(slot, cx);
+                    on_slot_edited(shell, slot, cx);
                 }
             }
             _ => unreachable!("unknown text editing shortcut"),
@@ -458,52 +559,52 @@ fn handle_text_field_key<H: TextFieldHost>(
     }
     match ev.keystroke.key.as_str() {
         "escape" => {
-            host.on_escape(w, cx);
+            shell.handle_escape(w, cx);
             cx.stop_propagation();
         }
         "enter" => {
             match kind {
-                TextFieldKind::Search => host.on_search_enter(cx),
-                TextFieldKind::Palette => host.on_palette_enter(w, cx),
+                TextFieldKind::Search => shell.submit_directory_search(cx),
+                TextFieldKind::Palette => shell.execute_palette_selected(w, cx),
                 TextFieldKind::Form {
                     on_enter: Some(cb), ..
-                } => cb(host, w, cx),
+                } => cb(shell, w, cx),
                 TextFieldKind::Form { on_enter: None, .. } => {
-                    host.on_slot_visual_change(ActiveSlot::Form, cx);
-                    host.text_inputs_mut().active_form_key = None;
-                    host.focus_root(w);
+                    shell.text_inputs.active_form_key = None;
+                    shell.focus.focus(w);
+                    shell.notify_ui(cx);
                 }
             }
             cx.stop_propagation();
         }
         "up" | "down" if matches!(kind, TextFieldKind::Palette) => {
-            host.on_palette_move(if ev.keystroke.key == "down" { 1 } else { -1 }, cx);
+            shell.move_palette_selection(if ev.keystroke.key == "down" { 1 } else { -1 }, cx);
             cx.stop_propagation();
         }
         "tab" if matches!(kind, TextFieldKind::Form { .. }) => {
-            host.on_form_tab(mods.shift, w, cx);
+            shell.cycle_form_field(mods.shift, w, cx);
             cx.stop_propagation();
         }
         "backspace" | "delete" => {
-            if let Some(i) = slot_mut(host, slot) {
+            if let Some(i) = slot_mut(shell, slot) {
                 if ev.keystroke.key == "backspace" {
                     i.backspace();
                 } else {
                     i.delete_forward();
                 }
-                host.on_slot_edited(slot, cx);
+                on_slot_edited(shell, slot, cx);
             }
             cx.stop_propagation();
         }
         "left" | "right" | "home" | "end" => {
-            if let Some(i) = slot_mut(host, slot) {
+            if let Some(i) = slot_mut(shell, slot) {
                 match ev.keystroke.key.as_str() {
-                    "left" => i.move_left(),
-                    "right" => i.move_right(),
-                    "home" => i.move_home(),
-                    _ => i.move_end(),
+                    "left" => i.move_left(mods.shift),
+                    "right" => i.move_right(mods.shift),
+                    "home" => i.move_home(mods.shift),
+                    _ => i.move_end(mods.shift),
                 }
-                host.on_slot_visual_change(slot, cx);
+                shell.notify_ui(cx);
             }
             cx.stop_propagation();
         }
@@ -511,86 +612,188 @@ fn handle_text_field_key<H: TextFieldHost>(
     }
 }
 
-pub(in crate::ui) fn ime_text_for_range<H: TextFieldHost>(
-    host: &H,
-    r16: Range<usize>,
-    adj: &mut Option<Range<usize>>,
-    w: &Window,
-) -> Option<String> {
-    let i = slot_ref(host, active_slot(host, w)?)?;
-    i.native_text_for_range(r16, adj)
-}
+impl WindowShell {
+    pub(in crate::ui) fn is_form_key_visible(&self, key: &str) -> bool {
+        let modal_visible = self.has_host_consent() || self.plugins().active_modal().is_some();
+        if key.starts_with("modal:") {
+            !self.has_host_consent()
+                && self.plugins().active_modal().is_some_and(|(pid, modal)| {
+                    TextInputBuffers::modal_has_input_key(pid, modal, key)
+                })
+        } else if key.starts_with("sb:") {
+            self.sidebar_is_visible()
+                && self.catalog().sidebar_mode() == SidebarMode::Plugins
+                && !modal_visible
+                && !self.overlays.has_menu_or_modal()
+        } else {
+            self.overlays.dialog.is_some() && !modal_visible
+        }
+    }
 
-pub(in crate::ui) fn ime_selected_text_range<H: TextFieldHost>(
-    host: &H,
-    w: &Window,
-) -> Option<UTF16Selection> {
-    let i = slot_ref(host, active_slot(host, w)?)?;
-    Some(UTF16Selection {
-        range: i.range_to_utf16(&i.selected_range),
-        reversed: false,
-    })
-}
-
-pub(in crate::ui) fn ime_marked_text_range<H: TextFieldHost>(
-    host: &H,
-    w: &Window,
-) -> Option<Range<usize>> {
-    let i = slot_ref(host, active_slot(host, w)?)?;
-    i.marked_range.as_ref().map(|r| i.range_to_utf16(r))
-}
-
-pub(in crate::ui) fn ime_unmark_text<H: TextFieldHost>(
-    host: &mut H,
-    w: &Window,
-    cx: &mut Context<H>,
-) {
-    if let Some(s) = active_slot(host, w)
-        && let Some(i) = slot_mut(host, s)
-    {
-        i.marked_range = None;
-        host.on_slot_visual_change(s, cx);
+    pub(in crate::ui) fn reconcile_input_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dirty = false;
+        if !self.text_inputs.form_focus.is_focused(window)
+            && self.text_inputs.active_form_key.take().is_some()
+        {
+            dirty = true;
+        }
+        let modal_visible = self.has_host_consent() || self.plugins().active_modal().is_some();
+        let files_visible = self.sidebar_is_visible()
+            && self.catalog().sidebar_mode() == SidebarMode::Files
+            && !modal_visible
+            && !self.overlays.has_menu_or_modal();
+        let form_visible = self
+            .text_inputs
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| self.is_form_key_visible(key));
+        if !form_visible && self.text_inputs.active_form_key.take().is_some() {
+            dirty = true;
+        }
+        let recorder_focused = self.text_inputs.recorder_focus.is_focused(window);
+        let recording = self.overlays.is_recording(recorder_focused);
+        if !recording && self.overlays.recording_shortcut.take().is_some() {
+            dirty = true;
+        }
+        if (!files_visible && self.text_inputs.search_focus.is_focused(window))
+            || (!self.overlays.palette_open && self.text_inputs.palette_focus.is_focused(window))
+            || (!form_visible && self.text_inputs.form_focus.is_focused(window))
+            || (!recording && recorder_focused)
+        {
+            self.focus.focus(window);
+            dirty = true;
+        }
+        if dirty {
+            self.notify_ui(cx);
+        }
     }
 }
 
-pub(in crate::ui) fn ime_replace_text_in_range<H: TextFieldHost>(
-    host: &mut H,
-    range: Option<Range<usize>>,
-    text: &str,
-    w: &Window,
-    cx: &mut Context<H>,
-) {
-    let Some(s) = active_slot(host, w) else {
-        return;
-    };
-    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-    if let Some(i) = slot_mut(host, s) {
-        i.replace_utf16(range, &clean);
+impl EntityInputHandler for WindowShell {
+    fn text_for_range(
+        &mut self,
+        r16: Range<usize>,
+        adj: &mut Option<Range<usize>>,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let i = slot_ref(self, active_slot(self, w)?)?;
+        i.native_text_for_range(r16, adj)
     }
-    host.on_slot_edited(s, cx);
-}
 
-pub(in crate::ui) fn ime_replace_and_mark_text_in_range<H: TextFieldHost>(
-    host: &mut H,
-    range: Option<Range<usize>>,
-    text: &str,
-    sel: Option<Range<usize>>,
-    w: &Window,
-    cx: &mut Context<H>,
-) {
-    let Some(s) = active_slot(host, w) else {
-        return;
-    };
-    if let Some(i) = slot_mut(host, s) {
-        i.replace_and_mark_utf16(range, text, sel);
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let i = slot_ref(self, active_slot(self, w)?)?;
+        Some(UTF16Selection {
+            range: i.range_to_utf16(&i.selected_range),
+            reversed: i.selection_reversed,
+        })
     }
-    host.on_slot_edited(s, cx);
-}
 
-pub(in crate::ui) fn ime_character_index_for_point<H: TextFieldHost>(
-    host: &H,
-    w: &Window,
-) -> Option<usize> {
-    let i = slot_ref(host, active_slot(host, w)?)?;
-    Some(i.offset_to_utf16(i.text().len()))
+    fn marked_text_range(&self, w: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let i = slot_ref(self, active_slot(self, w)?)?;
+        i.marked_range.as_ref().map(|r| i.range_to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = active_slot(self, w)
+            && let Some(i) = slot_mut(self, s)
+        {
+            i.marked_range = None;
+            self.notify_ui(cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = active_slot(self, w) else {
+            return;
+        };
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if let Some(i) = slot_mut(self, s) {
+            i.replace_utf16(range, &clean);
+        }
+        on_slot_edited(self, s, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        sel: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = active_slot(self, w) else {
+            return;
+        };
+        if let Some(i) = slot_mut(self, s) {
+            i.replace_and_mark_utf16(range, text, sel);
+        }
+        on_slot_edited(self, s, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let slot = active_slot(self, w)?;
+        let state = slot_ref(self, slot)?;
+        let layout = self.text_inputs.active_layout.borrow();
+        let Some(layout) = layout
+            .as_ref()
+            .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
+        else {
+            return Some(bounds);
+        };
+        let range_u8 = state.range_from_utf16(&range_utf16);
+        let display_range = state.display_range(&range_u8);
+        let x0 = layout.painted.origin.x + layout.painted.line.x_for_index(display_range.start);
+        let x1 = layout.painted.origin.x + layout.painted.line.x_for_index(display_range.end);
+        let min_x = layout.painted.bounds.origin.x;
+        let max_x = (min_x + layout.painted.bounds.size.width).max(min_x);
+        let start_x = x0.clamp(min_x, max_x);
+        let end_x = x1.clamp(start_x, max_x);
+        Some(Bounds::new(
+            point(start_x, layout.painted.origin.y),
+            size((end_x - start_x).max(px(1.5)), layout.painted.line_height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point_px: Point<Pixels>,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let slot = active_slot(self, w)?;
+        let state = slot_ref(self, slot)?;
+        let layout = self.text_inputs.active_layout.borrow();
+        if let Some(layout) = layout
+            .as_ref()
+            .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
+        {
+            let local_x = (point_px.x - layout.painted.origin.x).max(px(0.));
+            let display_idx = layout.painted.line.closest_index_for_x(local_x);
+            let content_idx = state.content_offset_from_display(display_idx);
+            return Some(state.offset_to_utf16(content_idx));
+        }
+        Some(state.offset_to_utf16(state.text().len()))
+    }
 }

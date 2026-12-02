@@ -7,7 +7,7 @@
 //!    recording; reserved `⌘⌥⇧R` / `Ctrl+Alt+Shift+R` `ResetAppearance` still passes through).
 //! 2. **Active `TextInput`** (`KeyContext: Workspace + TextInput` on search, palette, modal, or
 //!    sidebar form field): `!TextInput` firewall blocks single-key and text-editing workspace
-//!    shortcuts while IME/typing owns the keystroke (`Esc` peels input/modal via `TextFieldHost`).
+//!    shortcuts while IME/typing owns the keystroke (`Esc` peels input/modal via `text_field`).
 //! 3. **Modal / Context-Menu / Palette / Overlay `Esc` & `!Modal` Stack** (`KeyContext: Workspace + Modal`
 //!    when consent, plugin modal, built-in dialog, settings, palette, context menu, or popover is open):
 //!    blocks background workspace chords while `handle_escape` peels exactly one top-most layer in
@@ -29,7 +29,6 @@ mod debug_cmd;
 mod dialogs;
 mod events;
 mod info;
-mod input_host;
 mod kit;
 mod palette;
 mod plugin_ctrl;

@@ -114,7 +114,7 @@ impl WidgetCx<'_> {
         &self,
         spec: InputSpec,
         modal_id: &str,
-        on_submit: FormEnterCallback<WindowShell>,
+        on_submit: FormEnterCallback,
         window: &Window,
     ) -> AnyElement {
         let t = self.t;
@@ -151,7 +151,7 @@ impl WidgetCx<'_> {
         let seed_sub = value.clone();
         let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
         let fk_sub = field_key.clone();
-        let submit_cb: FormEnterCallback<WindowShell> = Rc::new(move |this, w, cx| {
+        let submit_cb: FormEnterCallback = Rc::new(move |this, w, cx| {
             let had_modal = this.plugins().active_modal().is_some();
             let val = this
                 .text_inputs
