@@ -294,7 +294,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
     | | 应用 `parse_trusted_update_url` | 插件 `parse_trusted_github_url` |
     |---|---|---|
-    | URL 带 userinfo 凭据 | 不拒绝 | 拒绝 |
+    | URL 带 userinfo 凭据 | 拒绝 | 拒绝 |
     | 输入预处理 | 先 `trim`；主机名去掉末尾的点再比较 | 不 `trim`；主机名原样比较（忽略大小写） |
     | 回路例外（仅测试开启） | 只允许 IPv4 回路，且端口 ≥ 1024 | 允许 `127.0.0.1`、`localhost`、`[::1]`，不限端口 |
 

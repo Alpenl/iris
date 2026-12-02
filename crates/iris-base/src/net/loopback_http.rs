@@ -512,8 +512,10 @@ pub fn write_chunk_cancellable(
 }
 
 /// Returns `true` when `bytes` begins like an HLS (`#EXTM3U`) or XML/DASH (`<...`) manifest.
-pub fn is_adaptive_manifest(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+pub fn is_adaptive_manifest(mut bytes: &[u8]) -> bool {
+    while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        bytes = rest;
+    }
     let trimmed = bytes.trim_ascii_start();
     trimmed
         .get(..7)
@@ -526,14 +528,14 @@ pub fn is_adaptive_manifest(bytes: &[u8]) -> bool {
 
 /// Returns `true` while `bytes` is still too short to decide whether it begins with
 /// an adaptive manifest header.
-pub fn is_adaptive_prefix_undecided(bytes: &[u8]) -> bool {
+pub fn is_adaptive_prefix_undecided(mut bytes: &[u8]) -> bool {
+    while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        bytes = rest;
+    }
     if bytes.is_empty() || bytes == b"\xef" || bytes == b"\xef\xbb" {
         return true;
     }
-    let trimmed = bytes
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(bytes)
-        .trim_ascii_start();
+    let trimmed = bytes.trim_ascii_start();
     trimmed.is_empty()
         || (trimmed.len() < 7 && b"#EXTM3U"[..trimmed.len()].eq_ignore_ascii_case(trimmed))
         || (trimmed.len() < 2 && trimmed[0] == b'<')

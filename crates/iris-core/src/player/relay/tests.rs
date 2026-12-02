@@ -83,6 +83,12 @@ fn playlist_routes_bind_urls_extensions_and_playback_keys() {
     assert!(valid_range("bytes=128-255"));
     assert!(!valid_range("bytes=3-4,10-20"));
     assert!(is_hls(b"\xef\xbb\xbf#EXTM3U"));
+    assert!(is_hls(b"   \r\n\t#extm3u\n"));
+    assert!(!is_hls(b"  <?xml version=\"1.0\"?><MPD/>"));
+    let padded_hls = "\r\n   #EXTM3U\n#EXTINF:6.006006,\nsegment.ts\n";
+    let rewritten_padded = rewrite_playlist(padded_hls, &base, &key).unwrap();
+    assert!(rewritten_padded.starts_with("#EXTM3U\n"));
+    assert!(rewritten_padded.contains("#EXTINF:6.006006,\n"));
     assert!(
         rewrite_playlist(
             "#EXTM3U\n#EXT-X-DEFINE:NAME=\"a\",VALUE=\"b\"\n",

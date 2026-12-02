@@ -39,12 +39,32 @@ impl fmt::Display for HlsError {
 
 impl std::error::Error for HlsError {}
 
-/// Returns `true` when `prefix` starts with `#EXTM3U` (after an optional UTF-8 BOM).
+/// Returns `true` when `prefix` starts with `#EXTM3U` (case-insensitive) after
+/// optional UTF-8 BOM(s) and leading ASCII whitespace.
 pub fn has_hls_magic(prefix: &[u8]) -> bool {
-    prefix
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(prefix)
-        .starts_with(b"#EXTM3U")
+    let mut bytes = prefix;
+    while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        bytes = rest;
+    }
+    bytes
+        .trim_ascii_start()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"#EXTM3U"))
+}
+
+/// Returns `true` while `bytes` is still too short to decide whether it begins with
+/// an HLS `#EXTM3U` header (after optional UTF-8 BOM(s) and ASCII whitespace).
+pub fn is_hls_prefix_undecided(bytes: &[u8]) -> bool {
+    let mut cur = bytes;
+    while let Some(rest) = cur.strip_prefix(b"\xef\xbb\xbf") {
+        cur = rest;
+    }
+    if cur.is_empty() || cur == b"\xef" || cur == b"\xef\xbb" {
+        return true;
+    }
+    let trimmed = cur.trim_ascii_start();
+    trimmed.is_empty()
+        || (trimmed.len() < 7 && b"#EXTM3U"[..trimmed.len()].eq_ignore_ascii_case(trimmed))
 }
 
 /// Line-level lexical options controlling BOM stripping, whitespace trimming, and bounds.
@@ -139,7 +159,26 @@ pub fn parse_lines(input: &str, opts: HlsLineOptions) -> Result<ParsedHlsLines<'
         return Err(HlsError::InvalidSyntax("unsupported HLS playlist syntax"));
     }
     let mut lines = body.lines();
-    if lines.next() != Some("#EXTM3U") {
+    let header_ok = if opts.trim_ascii_whitespace {
+        loop {
+            match lines.next() {
+                Some(raw) => {
+                    if !raw.bytes().all(|b| b >= 0x20 || b == b'\t') {
+                        return Err(HlsError::InvalidSyntax("invalid HLS line"));
+                    }
+                    let trimmed = raw.trim_ascii();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    break trimmed.eq_ignore_ascii_case("#EXTM3U");
+                }
+                None => break false,
+            }
+        }
+    } else {
+        lines.next() == Some("#EXTM3U")
+    };
+    if !header_ok {
         return Err(HlsError::InvalidSyntax("invalid HLS playlist"));
     }
     Ok(ParsedHlsLines { body, lines, opts })
@@ -312,17 +351,18 @@ pub fn parse_attribute_map(
     Ok(map)
 }
 
-/// Parses `#EXT-X-VERSION:<n>`, requiring `1..=7`.
+/// Parses `#EXT-X-VERSION:<n>`, requiring `version >= 1`.
 pub fn parse_version(value: &str) -> Result<u64, HlsError> {
     let version =
         parse_decimal_u64(value).map_err(|_| HlsError::NumberInvalid("invalid HLS version"))?;
-    if !(1..=7).contains(&version) {
+    if version == 0 {
         return Err(HlsError::Unsupported("unsupported HLS version"));
     }
     Ok(version)
 }
 
-/// Parses `#EXTINF:<duration>,[<title>]` into `(duration_ms, title)` (`1..=86_400_000` ms, `<= 3` fractional digits).
+/// Parses `#EXTINF:<duration>,[<title>]` into `(duration_ms, title)` (`1..=86_400_000` ms).
+/// Sub-millisecond fractional digits (e.g. FFmpeg NTSC `6.006006`) are rounded half-up to ms.
 pub fn parse_extinf(value: &str, max_title_bytes: Option<usize>) -> Result<(u64, &str), HlsError> {
     let (seconds, title) = value
         .split_once(',')
@@ -334,25 +374,21 @@ pub fn parse_extinf(value: &str, max_title_bytes: Option<usize>) -> Result<(u64,
     if !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return Err(HlsError::InvalidSyntax("invalid EXTINF duration"));
     }
-    let fraction = fraction.trim_end_matches('0');
-    if fraction.len() > 3 {
-        return Err(HlsError::Unsupported(
-            "submillisecond EXTINF precision unsupported",
-        ));
-    }
     let whole =
         parse_decimal_u64(whole).map_err(|_| HlsError::NumberInvalid("invalid EXTINF seconds"))?;
-    let fraction_ms = if fraction.is_empty() {
-        0
-    } else {
-        parse_decimal_u64(fraction)
-            .map_err(|_| HlsError::NumberInvalid("invalid EXTINF fraction"))?
-            * 10u64.pow(3 - fraction.len() as u32)
-    };
-    let ms = whole
+    let bytes = fraction.as_bytes();
+    let d = |i: usize| -> u64 { bytes.get(i).map_or(0, |&b| u64::from(b - b'0')) };
+    let mut fraction_ms = d(0) * 100 + d(1) * 10 + d(2);
+    if d(3) >= 5 {
+        fraction_ms += 1;
+    }
+    let mut ms = whole
         .checked_mul(1000)
         .and_then(|n| n.checked_add(fraction_ms))
         .ok_or(HlsError::NumberInvalid("EXTINF duration overflow"))?;
+    if ms == 0 && bytes.iter().any(|&b| b != b'0') {
+        ms = 1;
+    }
     if ms == 0 || ms > 86_400_000 {
         return Err(HlsError::InvalidSyntax("EXTINF duration out of bounds"));
     }
@@ -410,17 +446,22 @@ pub fn parse_resolution(value: &str) -> Result<(u32, u32), HlsError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AttributeOptions, HlsError, HlsLine, HlsLineOptions, has_hls_magic, parse_attribute_map,
-        parse_attributes, parse_byterange, parse_extinf, parse_hex_iv_128, parse_lines,
-        parse_resolution, parse_version,
+        AttributeOptions, HlsError, HlsLine, HlsLineOptions, has_hls_magic,
+        is_hls_prefix_undecided, parse_attribute_map, parse_attributes, parse_byterange,
+        parse_extinf, parse_hex_iv_128, parse_lines, parse_resolution, parse_version,
     };
 
     #[test]
     fn line_and_attribute_options_preserve_core_and_remote_policies() {
         assert!(has_hls_magic(b"\xef\xbb\xbf#EXTM3U\n"));
+        assert!(has_hls_magic(b"\xef\xbb\xbf  \r\n\t#extm3u\n"));
         assert!(!has_hls_magic(b"#EXTINF:1,\n"));
+        assert!(!has_hls_magic(b"  <?xml version=\"1.0\"?><MPD/>"));
+        assert!(is_hls_prefix_undecided(b"   \r\n#EX"));
+        assert!(!is_hls_prefix_undecided(b"  <?xml version=\"1.0\"?>"));
+        assert!(!is_hls_prefix_undecided(b"   #EXTM3U\n"));
 
-        let padded = "#EXTM3U\n  #EXTINF:2.500,clip  \n\tseg0.ts  \n";
+        let padded = "\n  #EXTM3U  \n  #EXTINF:2.500,clip  \n\tseg0.ts  \n";
         let core_lines: Vec<_> = parse_lines(padded, HlsLineOptions::CORE_REWRITE)
             .unwrap()
             .collect::<Result<_, _>>()
@@ -436,7 +477,11 @@ mod tests {
                 HlsLine::Uri("seg0.ts"),
             ]
         );
-        let mut strict_lines = parse_lines(padded, HlsLineOptions::strict_remote(4096)).unwrap();
+        let mut strict_lines = parse_lines(
+            "#EXTM3U\n  #EXTINF:2.500,clip  \n",
+            HlsLineOptions::strict_remote(4096),
+        )
+        .unwrap();
         assert!(matches!(
             strict_lines.next(),
             Some(Err(HlsError::InvalidSyntax(_)))
@@ -453,14 +498,19 @@ mod tests {
         );
 
         assert_eq!(parse_version("7"), Ok(7));
-        assert!(matches!(parse_version("8"), Err(HlsError::Unsupported(_))));
+        assert_eq!(parse_version("8"), Ok(8));
+        assert_eq!(parse_version("12"), Ok(12));
+        assert!(matches!(parse_version("0"), Err(HlsError::Unsupported(_))));
         assert_eq!(
             parse_extinf("1.000000,title", Some(256)),
             Ok((1000, "title"))
         );
+        assert_eq!(parse_extinf("6.006006,ntsc", Some(256)), Ok((6006, "ntsc")));
+        assert_eq!(parse_extinf("0.999999,", Some(256)), Ok((1000, "")));
+        assert_eq!(parse_extinf("0.0001,", Some(256)), Ok((1, "")));
         assert!(matches!(
-            parse_extinf("0.999999,", Some(256)),
-            Err(HlsError::Unsupported(_))
+            parse_extinf("0.000000,", Some(256)),
+            Err(HlsError::InvalidSyntax(_))
         ));
         assert_eq!(parse_byterange("512@0"), Ok((512, Some(0))));
         assert!(matches!(

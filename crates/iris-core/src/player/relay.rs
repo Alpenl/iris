@@ -28,6 +28,7 @@ use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use url::Url;
 
+use iris_base::net::hls::is_hls_prefix_undecided;
 use iris_base::net::http_client::{
     HttpCancel, HttpStream, NetworkScope, Request, open_stream, validate_stream_url,
 };
@@ -682,10 +683,11 @@ impl Service {
             started: Instant::now(),
             outcome: "failed",
         };
+        let probe_range = format!("bytes=0-{}", MAX_ADAPTIVE_SNIFF - 1);
         let mut response = self.open(
             source.clone(),
             "GET",
-            Some("bytes=0-9"),
+            Some(&probe_range),
             Some(deadline),
             &self.cancel,
         )?;
@@ -698,14 +700,15 @@ impl Service {
             response.status
         );
         ensure_identity(&response)?;
-        let mut prefix = [0; 10];
+        let mut prefix = vec![0u8; MAX_ADAPTIVE_SNIFF];
         let mut used = 0;
-        while used < prefix.len() {
-            let n = response.body().read(&mut prefix[used..])?;
-            if n == 0 {
-                break;
+        while used < prefix.len() && is_hls_prefix_undecided(&prefix[..used]) {
+            match response.body().read(&mut prefix[used..]) {
+                Ok(0) => break,
+                Ok(n) => used += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
             }
-            used += n;
         }
         let hls = is_hls(&prefix[..used]);
         probe_timer.outcome = if hls { "hls" } else { "non_hls" };

@@ -302,7 +302,7 @@ fn seeded_plugin_parser_mutations() {
     assert_eq!(
         iris_base::net::http_client::parse_response_head(&http_206)
             .expect("valid http 206 seed")
-            .map(|(status, _, _)| status),
+            .map(|h| h.status),
         Some(206)
     );
     let loopback_req =

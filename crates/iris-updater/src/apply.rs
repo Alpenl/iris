@@ -102,9 +102,32 @@ try {
       exit 3
     }
   } else {
-    Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-      Remove-Item -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+    $backupDir = Join-Path (Split-Path -Parent $env:IRIS_UPD_DST) ('.iris-backup-' + $PID)
+    if (Test-Path -LiteralPath $backupDir) {
+      Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $backedUp = $false
+    try {
+      if (Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
+        Copy-Item -Path (Join-Path $env:IRIS_UPD_DST '*') -Destination $backupDir -Recurse -Force
+      }
+      $backedUp = $true
+      Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force
+      Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+      Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {
+      if ($backedUp -and (Test-Path -LiteralPath $backupDir)) {
+        try {
+          if (Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
+            Copy-Item -Path (Join-Path $backupDir '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+          }
+          Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        } catch { }
+      }
+      throw
+    }
   }
   if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
     Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue

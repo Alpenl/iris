@@ -18,19 +18,44 @@
 mod os_probe;
 
 use os_probe::probe_os_system_proxy;
+use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
 use super::super::CONNECT_TIMEOUT;
 use super::super::address::{AddressKind, address_kind};
-use super::{HttpCancel, SocketRegistration, TimedSocket, connect_tcp, remaining_timeout};
+use super::{
+    HttpCancel, NetworkScope, SocketRegistration, TimedSocket, connect_tcp, remaining_timeout,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HttpConnectRejected {
+    pub status: u16,
+}
+
+impl fmt::Display for HttpConnectRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "HTTP CONNECT proxy rejected tunnel with status {}",
+            self.status
+        )
+    }
+}
+
+impl std::error::Error for HttpConnectRejected {}
+
+pub(super) fn basic_proxy_auth_header(auth: &ProxyAuth) -> String {
+    let token = STANDARD.encode(format!("{}:{}", auth.username, auth.password));
+    format!("Basic {token}")
+}
 
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 const OS_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -96,6 +121,7 @@ struct ProxyInner {
 
 struct ProxyState {
     inner: Mutex<ProxyInner>,
+    probe_lock: Mutex<()>,
 }
 
 impl ProxyState {
@@ -105,6 +131,7 @@ impl ProxyState {
                 os_cache: None,
                 override_endpoint: None,
             }),
+            probe_lock: Mutex::new(()),
         }
     }
 
@@ -160,6 +187,10 @@ impl ProxyState {
     }
 
     fn cached_os_proxy(&self) -> OsProxySnapshot {
+        self.cached_os_proxy_with(probe_os_system_proxy)
+    }
+
+    fn cached_os_proxy_with(&self, probe: impl FnOnce() -> OsProxySnapshot) -> OsProxySnapshot {
         let now = Instant::now();
         {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -169,7 +200,21 @@ impl ProxyState {
                 return snap.clone();
             }
         }
-        let fresh = probe_os_system_proxy();
+        // Singleflight: serialize OS proxy probes so cache expiry never stampedes `scutil`/`reg.exe`.
+        let _probe_guard = self
+            .probe_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((expires, ref snap)) = guard.os_cache
+                && now < expires
+            {
+                return snap.clone();
+            }
+        }
+        let fresh = probe();
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.os_cache = Some((Instant::now() + OS_PROXY_CACHE_TTL, fresh.clone()));
         fresh
@@ -204,7 +249,10 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
     {
         return None;
     }
-    let port = parsed.port()?;
+    let port = match proto {
+        ProxyProto::HttpConnect => parsed.port_or_known_default()?,
+        ProxyProto::Socks5 => parsed.port()?,
+    };
     if port == 0 {
         return None;
     }
@@ -379,16 +427,14 @@ fn read_env_ci(upper_key: &str) -> Option<String> {
         })
 }
 
-pub(crate) fn connect_via_proxy(
+fn connect_proxy_socket(
     proxy: &ProxyEndpoint,
-    target_host: &str,
-    target_port: u16,
     idle_timeout: Duration,
     cancel: &HttpCancel,
     connect_deadline: Option<Instant>,
-    body_deadline: Option<Instant>,
+    scope: &NetworkScope,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let proxy_addrs = resolve_proxy_addrs(proxy)?;
+    let proxy_addrs = resolve_proxy_addrs(proxy, cancel, connect_deadline, scope)?;
     let mut connected = None;
     let mut all_refused = true;
     for addr in proxy_addrs {
@@ -399,9 +445,10 @@ pub(crate) fn connect_via_proxy(
             }
             Err(err) => {
                 if cancel.is_cancelled()
-                    || err
-                        .downcast_ref::<super::HttpClientError>()
-                        .is_some_and(|e| *e == super::HttpClientError::Cancelled)
+                    || matches!(
+                        err.downcast_ref::<super::HttpClientError>(),
+                        Some(super::HttpClientError::Cancelled | super::HttpClientError::Timeout)
+                    )
                 {
                     return Err(err);
                 }
@@ -434,10 +481,25 @@ pub(crate) fn connect_via_proxy(
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
-    let mut timed = TimedSocket {
-        tcp,
-        deadline: Some(handshake_end),
-        idle_timeout,
+    let timed = TimedSocket::new(tcp, Some(handshake_end), idle_timeout, timeout);
+    Ok(Some((timed, registration)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn connect_via_proxy(
+    proxy: &ProxyEndpoint,
+    target_host: &str,
+    target_port: u16,
+    idle_timeout: Duration,
+    cancel: &HttpCancel,
+    connect_deadline: Option<Instant>,
+    body_deadline: Option<Instant>,
+    scope: &NetworkScope,
+) -> Result<Option<(TimedSocket, SocketRegistration)>> {
+    let Some((mut timed, registration)) =
+        connect_proxy_socket(proxy, idle_timeout, cancel, connect_deadline, scope)?
+    else {
+        return Ok(None);
     };
 
     match proxy.proto {
@@ -452,22 +514,45 @@ pub(crate) fn connect_via_proxy(
     Ok(Some((timed, registration)))
 }
 
-fn resolve_proxy_addrs(proxy: &ProxyEndpoint) -> Result<Vec<SocketAddr>> {
+pub(super) fn connect_http_forward_proxy(
+    proxy: &ProxyEndpoint,
+    idle_timeout: Duration,
+    cancel: &HttpCancel,
+    connect_deadline: Option<Instant>,
+    body_deadline: Option<Instant>,
+    scope: &NetworkScope,
+) -> Result<Option<(TimedSocket, SocketRegistration)>> {
+    let Some((mut timed, registration)) =
+        connect_proxy_socket(proxy, idle_timeout, cancel, connect_deadline, scope)?
+    else {
+        return Ok(None);
+    };
+    timed.restore_deadline(cancel, body_deadline)?;
+    Ok(Some((timed, registration)))
+}
+
+fn resolve_proxy_addrs(
+    proxy: &ProxyEndpoint,
+    cancel: &HttpCancel,
+    connect_deadline: Option<Instant>,
+    scope: &NetworkScope,
+) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = proxy.host.parse::<IpAddr>() {
         if address_kind(ip) == AddressKind::Forbidden {
             bail!("proxy IP address is forbidden");
         }
         return Ok(vec![SocketAddr::new(ip, proxy.port)]);
     }
-    let resolved: Vec<SocketAddr> = (proxy.host.as_str(), proxy.port)
-        .to_socket_addrs()
-        .context("resolving proxy hostname")?
+    let ips = super::dns::resolve_system(&proxy.host, cancel, connect_deadline, scope)?;
+    let resolved: Vec<SocketAddr> = ips
+        .into_iter()
         .take(16)
-        .filter(|sa| {
-            let ip = sa.ip().to_canonical();
+        .filter(|ip| {
+            let ip = ip.to_canonical();
             address_kind(ip) != AddressKind::Forbidden
                 && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
         })
+        .map(|ip| SocketAddr::new(ip, proxy.port))
         .collect();
     if resolved.is_empty() {
         bail!("proxy hostname resolved to no usable addresses");
@@ -491,19 +576,18 @@ fn handshake_http_connect(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
     if let Some(auth) = &proxy.auth {
-        let token = STANDARD.encode(format!("{}:{}", auth.username, auth.password));
-        req.push_str("Proxy-Authorization: Basic ");
-        req.push_str(&token);
+        req.push_str("Proxy-Authorization: ");
+        req.push_str(&basic_proxy_auth_header(auth));
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    // Read strictly byte-by-byte up to `\r\n\r\n` so zero tunneled TLS/payload
-    // bytes are ever consumed ahead of the inner transport.
-    let mut buf = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
+    // Peek chunks and consume only up to `\r\n\r\n` so zero tunneled TLS/payload
+    // bytes are ever read ahead of the inner transport without 1-byte syscalls.
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 1024];
     while !buf.ends_with(b"\r\n\r\n") {
         if cancel.is_cancelled() {
             return Err(anyhow::Error::new(super::HttpClientError::Cancelled));
@@ -511,7 +595,8 @@ fn handshake_http_connect(
         if buf.len() >= MAX_CONNECT_HEADER_BYTES {
             bail!("HTTP CONNECT proxy response header exceeds 16 KiB");
         }
-        let n = stream.read(&mut byte)?;
+        let max_peek = (MAX_CONNECT_HEADER_BYTES - buf.len()).min(tmp.len());
+        let n = stream.peek(&mut tmp[..max_peek])?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -519,7 +604,17 @@ fn handshake_http_connect(
             )
             .into());
         }
-        buf.push(byte[0]);
+        let overlap = buf.len().min(3);
+        let mut window = Vec::with_capacity(overlap + n);
+        window.extend_from_slice(&buf[buf.len() - overlap..]);
+        window.extend_from_slice(&tmp[..n]);
+        let consume = window
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(n, |pos| pos + 4 - overlap);
+        let start = buf.len();
+        buf.resize(start + consume, 0);
+        stream.read_exact(&mut buf[start..])?;
     }
     let status_line_end = buf
         .windows(2)
@@ -534,7 +629,7 @@ fn handshake_http_connect(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!("malformed HTTP CONNECT status line"))?;
     if !proto.starts_with("HTTP/1.") || !(200..300).contains(&code) {
-        bail!("HTTP CONNECT proxy rejected tunnel with status {code}");
+        return Err(anyhow::Error::new(HttpConnectRejected { status: code }));
     }
     Ok(())
 }

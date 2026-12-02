@@ -186,6 +186,14 @@ fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
     assert!(parse_trusted_update_url("https://evil.example.com/latest.json", false).is_err());
     assert!(parse_trusted_update_url("http://127.0.0.1:18080/latest.json", false).is_err());
     assert!(parse_trusted_update_url("http://127.0.0.1:18080/latest.json", true).is_ok());
+    assert!(
+        parse_trusted_update_url(
+            "https://user:pass@github.com/Alpenl/iris/releases/latest/download/latest.json",
+            false
+        )
+        .is_err()
+    );
+    assert!(parse_trusted_update_url("http://user@127.0.0.1:18080/latest.json", true).is_err());
 
     let sha_a = "a".repeat(64);
     let sha_b = "b".repeat(64);
@@ -368,8 +376,22 @@ fn public_key_file_parsing_skips_comments_and_rejects_bad_lengths() {
     assert_eq!(super::embedded_manifest_keys(), committed);
 }
 
+static APP_UPDATER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn wait_for_app_updater_idle() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater) > 0 {
+        assert!(Instant::now() < deadline, "AppUpdater thread did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    wait_for_app_updater_idle();
     let dir = TestDir::new("updater-loopback-e2e");
     let zip_bytes = build_mock_mac_zip(&dir);
     let valid_sha = hex_sha256(&zip_bytes);
@@ -488,9 +510,12 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         manifest_keys: vec![public_key(&key)],
     };
     let run = |config: UpdaterConfig| {
+        wait_for_app_updater_idle();
         let (handle, mut rx) = UpdaterHandle::new(config);
         assert!(handle.start_check(true, true));
-        wait_for_terminal_state(&mut rx)
+        let state = wait_for_terminal_state(&mut rx);
+        wait_for_app_updater_idle();
+        state
     };
 
     // 1. Signed `latest.json` -> streaming download -> SHA-256 verified -> extracted `Iris.app`.
@@ -829,4 +854,91 @@ fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
     assert!(fixture.app.join("new.dll").is_file());
     assert!(!fixture.staged.staging_dir.exists());
     fixture.assert_restarted(true);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_portable_failure_restores_backup_and_preserves_staging() {
+    let fixture = WindowsSwapFixture::new(false);
+    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
+    std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
+    // Remove staged payload dir so Copy-Item fails after `old.dll` removal, exercising rollback.
+    std::fs::remove_dir_all(&fixture.staged.payload_path).unwrap();
+    let output = fixture.run("portable", 999_999_999);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("old.dll")).unwrap(),
+        "old dll"
+    );
+    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
+    fixture.assert_restarted(false);
+}
+
+#[test]
+fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block() {
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    wait_for_app_updater_idle();
+    // Use an unresponsive loopback socket so a running job stays alive until cancelled.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        }
+    });
+
+    let cfg = UpdaterConfig {
+        current_version: "0.0.4".into(),
+        latest_json_url: format!("http://{addr}/hang"),
+        github_api_latest_url: String::new(),
+        updates_root: None,
+        install_target: InstallTargetKind::Unsupported {
+            reason: "test".into(),
+        },
+        platform_target: None,
+        allow_loopback_http: true,
+        manifest_keys: Vec::new(),
+    };
+    let (handle, mut rx) = UpdaterHandle::new(cfg);
+    assert!(handle.start_check(true, false));
+    // Wait until the worker has connected so the AppUpdater thread slot is actively occupied.
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker connected");
+    // Drain the initial Checking event from job 1.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UpdaterEvent::StateChanged(UpdaterState::Checking {
+            manual: true
+        }))
+    ));
+
+    // Cancel job 1 and immediately try to start job 2 while the singleton thread slot may
+    // still be winding down (`WouldBlock`): if `start_check` returns `false`, it must NOT emit
+    // a spurious `Checking` event that wedges the UI.
+    handle.shutdown();
+    let started_second = handle.start_check(true, false);
+    if !started_second {
+        assert!(!handle.is_busy());
+        assert!(
+            rx.try_recv().is_err(),
+            "WouldBlock must not leave Checking stuck in channel"
+        );
+    } else {
+        handle.shutdown();
+    }
+    let _ = release_tx.send(());
+    let _ = server.join();
+    wait_for_app_updater_idle();
 }

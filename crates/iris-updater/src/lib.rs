@@ -10,6 +10,7 @@ mod signature;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -150,6 +151,7 @@ impl UpdaterConfig {
 }
 
 struct ActiveJob {
+    id: u64,
     cancel: CancelToken,
 }
 
@@ -158,6 +160,7 @@ pub struct UpdaterHandle {
     config: UpdaterConfig,
     tx: UnboundedSender<UpdaterEvent>,
     active: Arc<Mutex<Option<ActiveJob>>>,
+    next_job_id: AtomicU64,
 }
 
 impl UpdaterHandle {
@@ -168,6 +171,7 @@ impl UpdaterHandle {
                 config,
                 tx,
                 active: Arc::new(Mutex::new(None)),
+                next_job_id: AtomicU64::new(1),
             },
             rx,
         )
@@ -184,48 +188,70 @@ impl UpdaterHandle {
             .is_some()
     }
 
-    /// Starts a non-blocking release check (and optional background download + staging).
-    /// Returns `false` if an update check or download is already in flight.
-    pub fn start_check(&self, manual: bool, auto_download: bool) -> bool {
+    fn start_job<F>(
+        &self,
+        initial_state: UpdaterState,
+        spawn_err_prefix: &'static str,
+        manual: bool,
+        run: F,
+    ) -> bool
+    where
+        F: FnOnce(UpdaterConfig, CancelToken, UnboundedSender<UpdaterEvent>) -> UpdaterState
+            + Send
+            + 'static,
+    {
         let cancel = CancelToken::new();
+        let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.is_some() {
                 return false;
             }
             *guard = Some(ActiveJob {
+                id: job_id,
                 cancel: cancel.clone(),
             });
         }
         let config = self.config.clone();
         let tx = self.tx.clone();
         let active_slot = self.active.clone();
-        let _ = tx.unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual,
-        }));
 
+        // Spawn before emitting `initial_state` (emitted first by the worker to keep FIFO order)
+        // so `WouldBlock` never leaves the UI stuck in `Checking`/`Downloading`.
         let spawned = spawn_thread(ThreadRole::AppUpdater, move || {
-            let outcome =
-                run_check_and_optional_download(&config, auto_download, manual, &cancel, &tx);
-            active_slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
             if !cancel.is_cancelled() {
+                let _ = tx.unbounded_send(UpdaterEvent::StateChanged(initial_state));
+            }
+            let outcome = if cancel.is_cancelled() {
+                None
+            } else {
+                Some(run(config, cancel.clone(), tx.clone()))
+            };
+            {
+                let mut guard = active_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.as_ref().is_some_and(|job| job.id == job_id) {
+                    guard.take();
+                }
+            }
+            if let Some(outcome) = outcome
+                && !cancel.is_cancelled()
+            {
                 let _ = tx.unbounded_send(UpdaterEvent::StateChanged(outcome));
             }
         });
 
         if let Err(err) = spawned {
-            self.active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            {
+                let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.as_ref().is_some_and(|job| job.id == job_id) {
+                    guard.take();
+                }
+            }
             if err.kind() != io::ErrorKind::WouldBlock {
                 let _ = self
                     .tx
                     .unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Error {
-                        message: format!("无法启动后台更新线程：{err}"),
+                        message: format!("{spawn_err_prefix}：{err}"),
                         retry_info: None,
                         manual,
                     }));
@@ -235,56 +261,33 @@ impl UpdaterHandle {
         true
     }
 
+    /// Starts a non-blocking release check (and optional background download + staging).
+    /// Returns `false` if an update check or download is already in flight.
+    pub fn start_check(&self, manual: bool, auto_download: bool) -> bool {
+        self.start_job(
+            UpdaterState::Checking { manual },
+            "无法启动后台更新线程",
+            manual,
+            move |config, cancel, tx| {
+                run_check_and_optional_download(&config, auto_download, manual, &cancel, &tx)
+            },
+        )
+    }
+
     /// Starts downloading & staging an already-discovered [`ReleaseUpdateInfo`].
     pub fn start_download(&self, info: ReleaseUpdateInfo) -> bool {
-        let cancel = CancelToken::new();
-        {
-            let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.is_some() {
-                return false;
-            }
-            *guard = Some(ActiveJob {
-                cancel: cancel.clone(),
-            });
-        }
-        let config = self.config.clone();
-        let tx = self.tx.clone();
-        let active_slot = self.active.clone();
         let total_bytes = info.asset.as_ref().and_then(|a| a.size);
-        let _ = tx.unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Downloading {
+        let initial = UpdaterState::Downloading {
             info: info.clone(),
             downloaded_bytes: 0,
             total_bytes,
-        }));
-
-        let spawned = spawn_thread(ThreadRole::AppUpdater, move || {
-            let outcome = run_download_job(&config, info, true, &cancel, &tx);
-            active_slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if !cancel.is_cancelled() {
-                let _ = tx.unbounded_send(UpdaterEvent::StateChanged(outcome));
-            }
-        });
-
-        if let Err(err) = spawned {
-            self.active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if err.kind() != io::ErrorKind::WouldBlock {
-                let _ = self
-                    .tx
-                    .unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Error {
-                        message: format!("无法启动更新下载线程：{err}"),
-                        retry_info: None,
-                        manual: true,
-                    }));
-            }
-            return false;
-        }
-        true
+        };
+        self.start_job(
+            initial,
+            "无法启动更新下载线程",
+            true,
+            move |config, cancel, tx| run_download_job(&config, info, true, &cancel, &tx),
+        )
     }
 
     /// Cancels any active check/download worker immediately.

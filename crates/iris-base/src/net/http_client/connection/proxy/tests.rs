@@ -62,6 +62,19 @@ fn parses_normalizes_and_redacts_http_and_socks5_proxy_urls() {
         "http://127.0.0.1:7890"
     );
     assert_eq!(
+        parse_proxy_endpoint("http://proxy.corp")
+            .unwrap()
+            .canonical_string(),
+        "http://proxy.corp:80"
+    );
+    assert_eq!(
+        parse_proxy_endpoint("http://proxy.corp:80")
+            .unwrap()
+            .canonical_string(),
+        "http://proxy.corp:80"
+    );
+    assert!(parse_proxy_endpoint("socks5://proxy.corp").is_none());
+    assert_eq!(
         parse_proxy_endpoint("socks5h://127.0.0.1:7891/")
             .unwrap()
             .canonical_string(),
@@ -230,6 +243,7 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
     let closed_ep = parse_proxy_endpoint(&format!("http://127.0.0.1:{closed_port}")).unwrap();
     let cancel = HttpCancel::default();
     let deadline = Some(Instant::now() + Duration::from_secs(3));
+    let scope = NetworkScope::new(Url::parse("https://api.bilibili.com/").unwrap());
     assert!(
         connect_via_proxy(
             &closed_ep,
@@ -239,6 +253,7 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
             &cancel,
             deadline,
             deadline,
+            &scope,
         )
         .unwrap()
         .is_none()
@@ -267,6 +282,7 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
             &cancel,
             deadline,
             deadline,
+            &scope,
         )
         .is_err()
     );
@@ -313,6 +329,7 @@ fn socks5h_tunnel_sends_domain_atyp_03_with_rfc1929_auth_without_local_dns() {
     .unwrap();
     let cancel = HttpCancel::default();
     let deadline = Some(Instant::now() + Duration::from_secs(5));
+    let scope = NetworkScope::new(Url::parse("https://unresolvable.invalid/").unwrap());
     let (mut timed, _reg) = connect_via_proxy(
         &ep,
         "unresolvable.invalid",
@@ -321,6 +338,7 @@ fn socks5h_tunnel_sends_domain_atyp_03_with_rfc1929_auth_without_local_dns() {
         &cancel,
         deadline,
         deadline,
+        &scope,
     )
     .unwrap()
     .unwrap();
@@ -421,6 +439,7 @@ fn policy_proxy_denies_loopback_mixed_and_empty_dns_before_any_connection() {
                 &HttpCancel::default(),
                 None,
                 true,
+                false,
                 &|host, _, _, _| resolver(host),
             )
             .err()
@@ -456,6 +475,7 @@ fn policy_proxy_preserves_dns_errors_without_connecting() {
             &HttpCancel::default(),
             None,
             true,
+            false,
             &|host, _, _, _| resolver(host),
         )
         .err()
@@ -525,6 +545,7 @@ fn policy_proxy_keeps_domain_and_unrestricted_proxy_skips_target_dns() {
                 &HttpCancel::default(),
                 Some(Instant::now() + Duration::from_secs(5)),
                 true,
+                false,
                 &|host, _, _, _| resolver(host),
             )
             .unwrap();
@@ -567,6 +588,7 @@ fn policy_proxy_fallback_reuses_checked_addresses() {
         &HttpCancel::default(),
         Some(Instant::now() + Duration::from_secs(5)),
         true,
+        false,
         &|host, _, _, _| resolver(host),
     )
     .unwrap();
@@ -629,4 +651,106 @@ fn authorized_resolution_retains_direct_candidates_but_rejects_mixed_proxy_answe
     })
     .unwrap_err();
     assert!(err.downcast_ref::<std::io::Error>().is_some());
+}
+
+#[test]
+fn os_proxy_probe_singleflight_deduplicates_concurrent_cache_misses() {
+    let state = Arc::new(ProxyState::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let state = state.clone();
+        let calls = calls.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            state.cached_os_proxy_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                super::OsProxySnapshot {
+                    http: parse_proxy_endpoint("http://proxy.corp"),
+                    ..Default::default()
+                }
+            })
+        }));
+    }
+    for h in handles {
+        let snap = h.join().unwrap();
+        assert_eq!(snap.http.unwrap().port, 80);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn plain_http_falls_back_to_absolute_uri_proxy_forwarding_when_connect_is_rejected() {
+    use crate::net::http_client::{Request, open_stream};
+    use std::collections::BTreeMap;
+
+    let _guard = SERIAL_PROXY_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = ProxyReset;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        // 1st connection: reject CONNECT :80 with 403 (typical Squid/corporate proxy).
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut req1 = Vec::new();
+        let mut b = [0u8; 1];
+        while !req1.ends_with(b"\r\n\r\n") {
+            s1.read_exact(&mut b).unwrap();
+            req1.push(b[0]);
+        }
+        let s1_str = String::from_utf8(req1).unwrap();
+        assert!(s1_str.starts_with("CONNECT media.corp.example:80 HTTP/1.1\r\n"));
+        s1.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        drop(s1);
+
+        // 2nd connection: accept RFC 9110 absolute-URI GET with Proxy-Authorization.
+        let (mut s2, _) = listener.accept().unwrap();
+        let mut req2 = Vec::new();
+        while !req2.ends_with(b"\r\n\r\n") {
+            s2.read_exact(&mut b).unwrap();
+            req2.push(b[0]);
+        }
+        let s2_str = String::from_utf8(req2).unwrap();
+        assert!(
+            s2_str.starts_with("GET http://media.corp.example/clip.mp4?k=1 HTTP/1.1\r\n"),
+            "unexpected forward-proxy request: {s2_str}"
+        );
+        assert!(s2_str.contains("Host: media.corp.example\r\n"));
+        assert!(s2_str.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO")
+            .unwrap();
+    });
+
+    set_test_proxy(Some(&format!(
+        "http://user:pass@127.0.0.1:{}",
+        proxy_addr.port()
+    )));
+    let url = Url::parse("http://media.corp.example/clip.mp4?k=1").unwrap();
+    let scope = NetworkScope::new(url.clone());
+    let cancel = HttpCancel::default();
+    let headers = BTreeMap::new();
+    let mut stream = open_stream(
+        Request {
+            method: "GET",
+            url,
+            headers: &headers,
+            body: None,
+            range: None,
+        },
+        &scope,
+        &cancel,
+        Some(Instant::now() + Duration::from_secs(5)),
+    )
+    .unwrap();
+    assert_eq!(stream.status, 200);
+    let mut body = Vec::new();
+    stream.body().read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"HELLO");
+    server.join().unwrap();
 }
