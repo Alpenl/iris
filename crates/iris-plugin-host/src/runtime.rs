@@ -24,7 +24,6 @@ use iris_api::v2::{
 };
 use iris_base::rt::CancelToken;
 use std::{collections::BTreeSet, sync::Arc};
-pub(crate) use window::PreparedWindow;
 pub(super) use window::WindowState;
 
 struct LogRateLimiter {

@@ -133,7 +133,6 @@ impl Worker {
                             loading: None,
                             restart: enabled,
                             attached: None,
-                            preparing: None,
                         },
                     );
                 }

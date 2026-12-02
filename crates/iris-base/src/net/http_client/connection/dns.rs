@@ -25,13 +25,12 @@ struct LookupState {
 struct Lookup {
     state: Mutex<LookupState>,
     ready: Condvar,
-    worker_cancel: HttpCancel,
 }
 
 impl Lookup {
     fn try_join(&self, end: Instant) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.result.is_none() && !s.abandoned && !self.worker_cancel.is_cancelled() {
+        if s.result.is_none() && !s.abandoned {
             s.waiters += 1;
             s.deadline = s.deadline.max(end);
             true
@@ -52,18 +51,10 @@ impl Drop for DnsThreadGuard {
 struct LookupWaiter(Arc<Lookup>);
 impl Drop for LookupWaiter {
     fn drop(&mut self) {
-        let abandon = {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.waiters = state.waiters.saturating_sub(1);
-            if state.waiters == 0 && state.result.is_none() {
-                state.abandoned = true;
-                true
-            } else {
-                false
-            }
-        };
-        if abandon {
-            self.0.worker_cancel.cancel();
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters = state.waiters.saturating_sub(1);
+        if state.waiters == 0 && state.result.is_none() {
+            state.abandoned = true;
         }
     }
 }
@@ -87,9 +78,7 @@ pub(super) fn resolve_system(
     let now = Instant::now();
     pending.retain(|_, entry| {
         let s = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
-        s.result.is_none()
-            && (s.waiters > 0
-                || (!s.abandoned && !entry.worker_cancel.is_cancelled() && now < s.deadline))
+        s.result.is_none() && (s.waiters > 0 || (!s.abandoned && now < s.deadline))
     });
 
     let key = host.to_owned();
@@ -174,7 +163,6 @@ fn spawn_dns_lookup(
             deadline: end,
         }),
         ready: Condvar::new(),
-        worker_cancel: HttpCancel::default(),
     });
     let worker = lookup.clone();
     let pending_key = hostname.clone();
@@ -208,7 +196,7 @@ fn spawn_dns_lookup(
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpCancel, Lookup, LookupState, LookupWaiter};
+    use super::{Lookup, LookupState, LookupWaiter};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -219,10 +207,17 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .deadline
         }
+
+        fn is_abandoned(&self) -> bool {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .abandoned
+        }
     }
 
     #[test]
-    fn lookup_waiter_cancels_worker_only_when_last_waiter_leaves() {
+    fn lookup_waiter_abandons_lookup_only_when_last_waiter_leaves() {
         let lookup = Arc::new(Lookup {
             state: Mutex::new(LookupState {
                 result: None,
@@ -231,14 +226,13 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(5),
             }),
             ready: Condvar::new(),
-            worker_cancel: HttpCancel::default(),
         });
         let w1 = LookupWaiter(lookup.clone());
         let w2 = LookupWaiter(lookup.clone());
         drop(w1);
-        assert!(!lookup.worker_cancel.is_cancelled());
+        assert!(!lookup.is_abandoned());
         drop(w2);
-        assert!(lookup.worker_cancel.is_cancelled());
+        assert!(lookup.is_abandoned());
     }
 
     #[test]
@@ -254,7 +248,6 @@ mod tests {
                 deadline: short,
             }),
             ready: Condvar::new(),
-            worker_cancel: HttpCancel::default(),
         });
         let w1 = LookupWaiter(lookup.clone());
         assert_eq!(lookup.current_deadline(), short);
@@ -262,15 +255,15 @@ mod tests {
         assert!(lookup.try_join(extended));
         let w2 = LookupWaiter(lookup.clone());
         drop(w1);
-        assert!(!lookup.worker_cancel.is_cancelled());
+        assert!(!lookup.is_abandoned());
         assert_eq!(lookup.current_deadline(), extended);
         drop(w2);
-        assert!(lookup.worker_cancel.is_cancelled());
+        assert!(lookup.is_abandoned());
         assert!(!lookup.try_join(extended));
     }
 
     #[test]
-    fn try_join_rejects_lookup_marked_abandoned_before_worker_cancel_completes() {
+    fn try_join_rejects_lookup_marked_abandoned() {
         let lookup = Arc::new(Lookup {
             state: Mutex::new(LookupState {
                 result: None,
@@ -279,9 +272,8 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(10),
             }),
             ready: Condvar::new(),
-            worker_cancel: HttpCancel::default(),
         });
-        assert!(!lookup.worker_cancel.is_cancelled());
+        assert!(lookup.is_abandoned());
         assert!(!lookup.try_join(Instant::now() + Duration::from_secs(10)));
     }
 }

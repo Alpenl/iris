@@ -28,7 +28,7 @@ crates/
 5. 全仓生产代码禁止直接调用 `std::thread::spawn` 或未登记的 `std::thread::Builder`，所有 OS 线程必须通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，且每个角色的线程名必须记录在本文第 6 节；
 6. `devtools` 控制管道门禁（`iris`、`iris-app`、`iris-core`）与 `iris-plugin-host` 的 `test-support` 测试辅助特性均未被默认特性或普通发布版绕过；
 7. 全仓 `.rs` 有效代码行（SLOC，剥离注释与空白行）预算（生产代码超过 650 SLOC 提示、硬上限 850 SLOC，尾部内联 `#[cfg(test)] mod tests` 硬上限 400 SLOC，独立测试文件硬上限 1,500 SLOC）、`crates/*/src` 顶层模块环单向棘轮、本文与双语 `README` 的成员同步门禁，以及图标、官方嵌入插件源码摘要隔离与示例插件清单一致性；
-8. Guest 插件不能依赖 `iris-core`，所以复制的宿主策略由 `check-project.py` 比对防漂移：`iris-plugin-webdav/src/media.rs` 的视频 / 图片 / 音频扩展名必须与 `iris-core::library` 完全一致，字幕扩展名必须是宿主可加载集合的子集；`iris-plugin-sdk/src/json.rs` 与 `iris-core/src/bounded_json.rs` 的重复键 / 嵌套深度 / 有限数值 / 字节上限校验逐行一致（仅错误类型名不同），两边 `JSON_DEPTH_LIMIT` 必须相等。
+8. Guest 插件不能依赖宿主基础库，所以复制的宿主策略由 `check-project.py` 比对防漂移：`iris-plugin-webdav/src/media.rs` 的视频 / 图片 / 音频扩展名必须与 `iris-core::library` 完全一致，字幕扩展名必须是宿主可加载集合的子集；`iris-plugin-sdk/src/json.rs` 与 `iris-base/src/bounded_json.rs` 的重复键 / 嵌套深度 / 有限数值 / 字节上限校验逐行一致（仅错误类型名不同），两边 `JSON_DEPTH_LIMIT` 必须相等。
 
 ### 核心模块职责
 
@@ -37,7 +37,7 @@ crates/
 - `crates/iris-api/src/`（根模块公共类型 vs `v2/` 协议子模块边界）：常规依赖仅 `serde`，零宿主 I/O 与零中文 UI 文案。
   - **根模块（`lib.rs` 及 `{manifest, overlay, source, workbench}.rs`）**：承载不绑定单版线协议帧外壳的共享声明式值类型与纯校验函数，供宿主侧（`iris`、`iris-plugin-host`）与 Guest SDK 直接经 `iris_api::*` 复用，包括 `PROTOCOL_VERSION = 2`、命令与数据源声明规格（`CommandSpec`、`SourceProviderSpec`、`is_valid_id`）、媒体与流变体值类型（`MediaKind`、`SourceEntryKind`、`SourceManageAction`、`StreamVariant`）、视口矢量叠层节点（`OverlayNode`、`TextAlign`）以及参数化工作台组件树与主题/栏位规格（`Widget` 含 `PixelGrid`、`PluginModal`、`SidebarPanel`、`SidebarSection`、`UiThemeSpec`、`ChromeLayoutSpec`、`ViewTimer`、`Color`、`is_valid_hex_color`）。
   - **`v2/` 协议子模块（`src/v2/{mod, manifest, wire, integer, source, stream, task, task_result, enhance, crypto}.rs`）**：收敛 `ABI_VERSION = 2` 的宿主↔Guest 版本化线协议契约与配额常量（`MESSAGE_LIMIT`、`CHUNK_LIMIT`、`JSON_DEPTH_LIMIT`、`COMMAND_LIMIT`、`ErrorCode`），包括包清单与权限/网络规则（`Manifest`、`Capability`、`NetworkDeclaration`、`HostRule`）、双向控制消息与句柄/整数编码（`HostEvent`、`HostCommand` 含 `Log`、`Id`、`Generation`、`WireU64` 十进制/数值双兼容）、目录分页与播放快照（`SourcePage`、`PlaybackSnapshot`）、三模流契约（`DirectHttp` / `RandomAccess` / `VirtualHls`）、异步任务请求与结果载荷（`Task`、`StoreRead`/`StoreWrite` 等）、媒体增强（轨道、LUT、章节、标注）及密码学原语规格。
-- `crates/iris-base/src/{rt,net}/`：`rt` 收纳统一的取消令牌 `CancelToken`（无锁原子轮询快路径 + 嵌套子令牌与跨对象 `link` + TCP `shutdown(Both)` / `mio::Waker` / `Condvar` 唤醒回调）、单调截止时间 `Deadline` 与受管 OS 线程注册表（`ThreadRole`、`budget`、`spawn_thread` / `spawn_thread_named`）；`net` 收纳跟随系统代理与 DNS 的有界 HTTP 客户端、共用本地回环 HTTP 监听/Range 响应、WebSocket/原始 TCP 泵与零网络解析 `fuzz_net` 入口。
+- `crates/iris-base/src/{rt/,net/,bounded_json,fs_util,semver}.rs`：`rt` 收纳统一的取消令牌 `CancelToken`（无锁原子轮询快路径 + 嵌套子令牌与跨对象 `link` + TCP `shutdown(Both)` / `mio::Waker` / `Condvar` 唤醒回调）、单调截止时间 `Deadline` 与受管 OS 线程注册表（`ThreadRole`、`budget`、`spawn_thread` / `spawn_thread_named`）；`net` 收纳跟随系统代理与 DNS 的有界 HTTP 客户端、共用本地回环 HTTP 监听/Range 响应与零网络解析 `fuzz_net` 入口；并承载无业务依赖的共用原语（有界 JSON、原子文件写与文件锁、严格 `SemVer`）。
 - `crates/iris-core/src/player/`：
   - `machine.rs` + `machine/reduce.rs`：不依赖 `libmpv` 即可独立单测的纯状态机 `PlayerMachine`、穷尽生命周期变体 `MediaSourceState::{Idle, Opening, Loaded, Failed}`（收拢 `entry_id`、`OpeningTransport` / `LoadedTransport` / `FailedTransport`、`in_flight_adds`、`deferred_local_subs`、`dirty`、`reattach_on_load`、`FailedEnhancements` 与 `eof_paused`，令非法标志位组合不可表达）、声明式副作用 `MpvOp` 与批次属性合并纯函数 `coalesce_updates`。
   - `recovery.rs`：跨平台视频轨恢复状态机 `VideoRecoveryHandle`（由 `EventPump` 驱动异步 `vid` 查询，供渲染层在设备重建后恢复活跃视频轨）。
@@ -51,7 +51,7 @@ crates/
 - `crates/iris-plugin-host/src/`：显式 `PluginHost` 与 `WindowSession` 根部窄门面（`lib.rs` 顶层实现模块全部私有并开启 `#![deny(unreachable_pub, unnameable_types, private_interfaces, private_bounds)]`，由 `check-project.py` 禁止 `pub mod`；零全局单例，零 `Session` 依赖，支持同进程多宿主并行测试）、有界 Wasmtime Pulley64 字节码运行时、安装/能力授权、网络、三模流（`DirectHttp` / `RandomAccess` / `VirtualHls`）、轻量私有文件产物与哈希（`FileExecutor`）及媒体增强；`iris-plugin-sdk` 和两个官方插件 crate 使用同一套公开 Guest 入口。
 - `crates/iris-app/src/{catalog,model,playback,plugins,workbench}/`：无头应用编排层——`playback/`（`PlaybackController`）单一拥有 `Session`、`load_generation`、`PendingSubtitles`、加载态、统计缓存、延后 OSD 播报标志、NowPlaying 节流快照、一次性窄 `VideoAttachSlot` 令牌与幂等两阶段停机协调器 `WindowShutdownCoordinator`；`catalog/`（`CatalogController`）单一拥有本地与远程目录条目、筛选/排序/搜索状态、单调递增异步请求代数栅栏、跨源 `PlayQueue`、`LocationStore` 书签以及 `Store` 周期落盘意图/完成回执与退出同步刷盘状态机；`plugins/`（`PluginController`）单一拥有 `PluginHost`、`WindowSession`、模态框提交/错误状态、远程目录浏览与流解析请求表、插件播放列表与清晰度元数据、安装审核/Origin 授权状态、媒体增强/时间轴叠层与远程缩略图缓存状态；`workbench/`（`WorkbenchController` + 启动期 `StartupWorkbench`）单一拥有 `Settings`、`PresetManager`、`PresetRuntime` 与 `Keymap`；`model/`（`AppModel<S>`，内部 4 个子控制器字段全部为 `pub(crate)` 禁止外部越界直改）统一收敛跨领域命令、两阶段停机（`shutdown_with_coordinator`）与受 `#[cfg(any(debug_assertions, feature = "devtools"))]` 保护的窄诊断入口（`model/debug.rs`）。全 crate 对外仅输出纯领域变化摘要与最小平台副作用描述（不接收窗口可见性、不感知 GPUI 重绘策略）。
 - `crates/iris-core/src/photo/{mod,containers,heif,exif,icc}.rs`：魔数优先单遍照片头解析（JPEG/PNG/WebP/HEIF/TIFF 尺寸、方向、EXIF 摘要与内嵌 ICC 原色匹配）。
-- `crates/iris-core/src/{keymap/,bookmarks,legacy/,logging/,input,geometry,library,semver,settings,fs_util}.rs`：三方案键位目录与结构化 `ConflictTarget`、常驻位置书签与旧版数据兼容、单一集中脱敏日志与结构化事件流（`iris.log` + `events.jsonl`）、指针手势策略、几何变换、慢速共享盘优化扫描与共用稳定语义版本号解析（`semver.rs`）。
+- `crates/iris-core/src/{keymap/,bookmarks,legacy/,logging/,input,geometry,library,settings}.rs`：三方案键位目录与结构化 `ConflictTarget`、常驻位置书签与旧版数据兼容、单一集中脱敏日志与结构化事件流（`iris.log` + `events.jsonl`）、指针手势策略、几何变换与慢速共享盘优化扫描（并重新导出 `iris_base::{bounded_json, fs_util, semver}`）。
 - `crates/iris-updater/src/{lib,manifest,signature,apply}.rs`：客户端自动更新引擎——基于编译期内嵌 Ed25519 公钥（`update-signing.pub`）校验 `latest.json.sig` 清单签名（支持 GitHub Releases CDN 与 REST API 双通道验签回退；无有效签名仅提醒不自动下载安装）、流式 `SHA-256` 校验下载、安全解压暂存与跨平台原地无感替换。
 - `crates/iris/src/video/{mod,mac,windows}.rs`：跨平台共享的 `VideoSurfaceBackend` trait（`attach`、`set_bounds`、`set_scale`、`set_visible`），在 macOS（`MacVideoSurface`）与 Windows（`WinVideoSurface`）上由编译器验证统一签名，并通过 `VideoSurface` 新类型对窗口层隐藏平台差异。
 - `crates/iris/src/theme.rs` + `ui/`：GPUI `Global` `ThemeTokens` 引擎、通用控件库（`ui/kit/`）、按领域归集的中文文案表（`ui/strings/`），以及围绕持有无头 `iris_app::AppModel` 的 `WindowShell` 窗口壳、5 层输入优先级栈（`ShortcutRecorder > TextInput > Modal/Overlay Esc > Workspace/Viewport Keymap > Fullscreen Esc`）与单根视图 `IrisWindow` 构建的零副作用渲染树——窗口尺寸/焦点观察与字幕内边距同步均挂在观察器及帧后回调中，1–4Hz 播放进度与插件批处理更新经 `views.rs` 的纯布尔谓词过滤掉隐藏态无效帧后再经 `notify_ui` 通知根视图重绘。
@@ -284,9 +284,9 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | 安装门禁 | 原地替换前确认平台资产与版本；不能原地替换时改为打开更新设置 | 首次安装要用户确认权限；更新若扩大能力或网络范围，不会静默通过；锁定版本（`#tag` / `@tag`）时不自动更新（已知例外：已暂存的更新目前会绕过 `auto_update` / `pinned_tag`，见 #71） |
 
 两条通道共用的约定：
-- **版本比较**：`iris_core::semver`，由 `iris-updater` 重新导出。
-- **原子写入**：`iris_core::fs_util` 的原子写函数族（应用更新用 `atomic_write`，插件安装多用 `atomic_write_private`）。
-- **元数据大小上限**：都是 512 KiB。应用清单通过 `iris_core::bounded_json::decode` 解码；插件的 `latest.json` 由 `fetch_small_bytes` 按 `META_MAX_BYTES` 截断后再普通反序列化；插件包内清单走有界 JSON。
+- **版本比较**：`iris_base::semver`，由 `iris-updater` 和 `iris-core` 重新导出。
+- **原子写入**：`iris_base::fs_util` 的原子写函数族（应用更新用 `atomic_write`，插件安装多用 `atomic_write_private`）。
+- **元数据大小上限**：都是 512 KiB。两边都共用 `iris_base::net::http_client::read_bounded` 读取有界响应体；应用清单通过 `iris_base::bounded_json::decode` 解码；插件包内清单走有界 JSON。
 - **URL 与摘要校验**：可信 GitHub URL 解析和 SHA-256 规范化目前**两边各有一份实现**（`iris-updater` 的 `parse_trusted_update_url` / `normalize_sha256_hex`，宿主的 `parse_trusted_github_url` / `normalize_sha256`）。
   - SHA-256 规范化等价：去掉 `sha256:` 前缀，要求 64 位十六进制，转小写。
   - 生产路径的域名白名单相同：`github.com`、`api.github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`。

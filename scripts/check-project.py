@@ -651,27 +651,27 @@ def _bounded_json_validator(src: str, error_names: dict[str, str]) -> str:
     return "\n".join(line.strip() for line in body.splitlines() if line.strip())
 
 
-def check_bounded_json_in_sync(core_src: str, sdk_src: str, api_wire: str):
-    core_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", core_src)
+def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
+    base_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", base_src)
     api_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", api_wire)
-    _require(core_depth and api_depth, "JSON_DEPTH_LIMIT must be defined in iris-core and iris-api")
+    _require(base_depth and api_depth, "JSON_DEPTH_LIMIT must be defined in iris-base and iris-api")
     _require(
-        core_depth.group(1) == api_depth.group(1),
-        f"iris-core JSON_DEPTH_LIMIT {core_depth.group(1)} != iris-api {api_depth.group(1)}",
+        base_depth.group(1) == api_depth.group(1),
+        f"iris-base JSON_DEPTH_LIMIT {base_depth.group(1)} != iris-api {api_depth.group(1)}",
     )
-    core = _bounded_json_validator(
-        core_src,
+    base = _bounded_json_validator(
+        base_src,
         {"BoundedJsonError::QuotaExceeded": "LIMIT", "BoundedJsonError::Invalid": "INVALID", "BoundedJsonError": "ERR"},
     )
     sdk = _bounded_json_validator(
         sdk_src,
         {"ErrorCode::QuotaExceeded": "LIMIT", "ErrorCode::InvalidArgument": "INVALID", "ErrorCode": "ERR"},
     )
-    if core != sdk:
+    if base != sdk:
         diff = "\n".join(
-            difflib.unified_diff(core.splitlines(), sdk.splitlines(), "iris-core", "iris-plugin-sdk", lineterm="", n=1)
+            difflib.unified_diff(base.splitlines(), sdk.splitlines(), "iris-base", "iris-plugin-sdk", lineterm="", n=1)
         )
-        _require(False, f"bounded JSON validators drifted between iris-core and iris-plugin-sdk:\n{diff}")
+        _require(False, f"bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}")
 
 
 def main():
@@ -796,10 +796,10 @@ def main():
     _require(not (host_deps & forbidden_host), f"iris-plugin-host must stay headless and mpv-free, found {host_deps & forbidden_host}")
 
     updater_deps = {d["name"] for d in pkgs["iris-updater"]["dependencies"]}
-    forbidden_updater = forbidden_headless | {"iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"}
+    forbidden_updater = forbidden_headless | {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"}
     _require(
         not (updater_deps & forbidden_updater),
-        f"iris-updater must stay headless and plugin-free, found {updater_deps & forbidden_updater}",
+        f"iris-updater must stay headless, core-free, and plugin-free, found {updater_deps & forbidden_updater}",
     )
     _require("iris-updater" not in core_deps, "iris-core must not depend on iris-updater")
 
@@ -826,7 +826,7 @@ def main():
         (ROOT / "crates/iris-plugin-webdav/src/media.rs").read_text(encoding="utf-8"),
     )
     check_bounded_json_in_sync(
-        (ROOT / "crates/iris-core/src/bounded_json.rs").read_text(encoding="utf-8"),
+        (ROOT / "crates/iris-base/src/bounded_json.rs").read_text(encoding="utf-8"),
         (ROOT / "crates/iris-plugin-sdk/src/json.rs").read_text(encoding="utf-8"),
         (ROOT / "crates/iris-api/src/v2/mod.rs").read_text(encoding="utf-8"),
     )

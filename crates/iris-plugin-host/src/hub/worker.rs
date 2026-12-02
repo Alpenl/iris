@@ -29,7 +29,6 @@ pub(super) struct Plugin {
     pub loading: Option<(Id, CancelToken)>,
     pub restart: bool,
     pub attached: Option<Id>,
-    pub preparing: Option<Id>,
 }
 impl Plugin {
     pub(crate) fn stop(&mut self) {
@@ -43,7 +42,6 @@ impl Plugin {
             control.stop();
         }
         self.attached = None;
-        self.preparing = None;
         self.sources = None;
     }
     pub(crate) fn wants_control_reap(&self, has_window: bool) -> bool {
@@ -181,7 +179,6 @@ impl Worker {
                                 matches!(c.status(), Status::Ready | Status::Initializing)
                             })
                             && p.attached != Some(win.inbox.id)
-                            && p.preparing != Some(win.inbox.id)
                     })
                 });
             let timeout = if cleaning || pending_attach {
@@ -240,9 +237,6 @@ impl Worker {
                     && let Some(control) = &mut plugin.control
                 {
                     let _ = control.close_window(id);
-                }
-                if plugin.preparing == Some(id) {
-                    plugin.preparing = None;
                 }
             }
         }
@@ -422,7 +416,7 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|c| matches!(c.status(), Status::Ready | Status::Initializing))
             {
-                self.prepare_window(&id, window_id);
+                self.attach_window(&id, window_id);
             }
         }
     }
@@ -543,7 +537,6 @@ impl Worker {
             plugin.restart = false;
             plugin.status = PluginStatus::Failed(error);
             plugin.failure = Some(error);
-            plugin.preparing = None;
             plugin.sources = None;
             self.dirty = true;
             if let Ok(record) = &plugin.record {

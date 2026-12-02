@@ -334,8 +334,13 @@ impl WindowShell {
             && !self.chrome.scrub.dragging_volume
             && !over_dock
         {
-            let delay =
-                Duration::from_millis(self.settings().fullscreen_hide_ms.clamp(1000, 10000));
+            let hide_ms = self.settings().fullscreen_hide_ms;
+            debug_assert!(
+                (iris_core::settings::MIN_FULLSCREEN_HIDE_MS
+                    ..=iris_core::settings::MAX_FULLSCREEN_HIDE_MS)
+                    .contains(&hide_ms)
+            );
+            let delay = Duration::from_millis(hide_ms);
             let idle = self.chrome.last_activity.elapsed();
             if idle < delay {
                 return Some(delay - idle);

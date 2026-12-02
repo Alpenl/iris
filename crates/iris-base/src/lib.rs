@@ -1,6 +1,9 @@
-//! Shared managed runtime (`rt`: cancellation, deadlines, thread registry and budgets)
-//! and domain-free networking (`net`: HTTP/1.1 + rustls, system DNS, loopback HTTP,
-//! WebSocket/TCP framing, and parser fuzz entry points) for Iris.
+//! Shared managed runtime (`rt`: cancellation, deadlines, thread registry and budgets),
+//! domain-free utilities (`bounded_json`, `fs_util`, `semver`), and domain-free networking
+//! (`net`: HTTP/1.1 + rustls, system DNS, loopback HTTP, and parser fuzz entry points) for Iris.
 
+pub mod bounded_json;
+pub mod fs_util;
 pub mod net;
 pub mod rt;
+pub mod semver;

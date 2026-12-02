@@ -5,9 +5,9 @@ use super::{
 use crate::{
     installation::{GithubUpgradeDecision, Installed, Review},
     ledger::{Reservation, Resource},
-    runtime::{Control, PreparedWindow, Setup},
+    runtime::{Control, Setup},
 };
-use iris_api::v2::{ErrorCode, Generation, Id, Manifest};
+use iris_api::v2::{ErrorCode, Id, Manifest};
 use iris_base::rt::{CancelToken, Deadline};
 use std::{
     collections::BTreeSet,
@@ -34,12 +34,6 @@ pub(super) enum Work {
         plugin: String,
         ticket: Id,
         result: Result<Box<Control>, ErrorCode>,
-    },
-    Window {
-        plugin: String,
-        window: Id,
-        generation: Generation,
-        result: Result<PreparedWindow, ErrorCode>,
     },
     Reviewed {
         id: Id,
@@ -143,9 +137,9 @@ impl Worker {
             self.dirty = true;
         }
     }
-    pub(crate) fn prepare_window(&mut self, plugin: &str, window: Id) {
+    pub(crate) fn attach_window(&mut self, plugin: &str, window: Id) {
         let state = &self.plugins[plugin];
-        if state.attached == Some(window) || state.preparing == Some(window) {
+        if state.attached == Some(window) {
             return;
         }
         let Some(binding) = state.binding.clone().filter(|b| b.is_live()) else {
@@ -157,42 +151,45 @@ impl Worker {
         let inbox = win_state.inbox.clone();
         let generation = win_state.generation;
         let snapshot = win_state.snapshot.clone();
-        let browser_binding = binding;
+        let browser_inbox = inbox.clone();
         let browser = Arc::new(move |transaction, generation, url: &str| {
-            if !browser_binding.is_live() {
+            if !binding.is_live() {
                 return Err(ErrorCode::Cancelled);
             }
-            inbox.push(Notice::Browser {
-                binding: browser_binding.clone(),
+            browser_inbox.push(Notice::Browser {
+                binding: binding.clone(),
                 generation,
                 transaction,
                 url: url.into(),
             })
         });
-        let plan = state
-            .control
-            .as_ref()
-            .unwrap()
-            .window_preparation(window, generation, snapshot, browser);
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(ErrorCode::Backpressure | ErrorCode::QuotaExceeded) => return,
-            Err(error) => {
-                self.fail_plugin(plugin, error);
-                return;
-            }
+        let Some(state) = self.plugins.get_mut(plugin) else {
+            return;
         };
-        let id = plugin.to_owned();
-        if self
-            .submit(false, &format!("window-{window:?}"), move || Work::Window {
-                plugin: id,
-                window,
-                generation,
-                result: guarded(|| plan.prepare()),
-            })
-            .is_ok()
-        {
-            self.plugins.get_mut(plugin).unwrap().preparing = Some(window);
+        let Some(control) = &mut state.control else {
+            return;
+        };
+        match control.attach_window(window, generation, snapshot, browser) {
+            Ok(()) => {
+                state.attached = Some(window);
+                let access = control.window_access(window).ok();
+                let installation_id = control.installed().installation_id.clone();
+                {
+                    let mut inbox_state = inbox.lock();
+                    if let Some(access) = access {
+                        inbox_state.access.insert(access.owner.clone(), access);
+                    }
+                    inbox_state.ready.insert(installation_id);
+                }
+                inbox.notify();
+            }
+            Err(
+                ErrorCode::StaleHandle
+                | ErrorCode::Cancelled
+                | ErrorCode::Backpressure
+                | ErrorCode::QuotaExceeded,
+            ) => {}
+            Err(error) => self.fail_plugin(plugin, error),
         }
     }
     pub(crate) fn completed(&mut self, work: Work) {
@@ -205,53 +202,6 @@ impl Worker {
                 ticket,
                 result,
             } => self.loaded(&plugin, ticket, result.map(|control| *control)),
-            Work::Window {
-                plugin,
-                window,
-                generation,
-                result,
-            } => {
-                let current_window = self
-                    .active_window(window)
-                    .map(|w| (w.generation, w.inbox.clone()));
-                let Some(state) = self.plugins.get_mut(&plugin) else {
-                    return;
-                };
-                if state.preparing == Some(window) {
-                    state.preparing = None;
-                }
-                let Some((current_gen, inbox)) = current_window else {
-                    return;
-                };
-                if !state.enabled || generation != current_gen {
-                    return;
-                }
-                let Some(control) = &mut state.control else {
-                    return;
-                };
-                match result.and_then(|prepared| control.attach_window(prepared)) {
-                    Ok(()) => {
-                        state.attached = Some(window);
-                        let access = control.window_access(window).ok();
-                        let installation_id = control.installed().installation_id.clone();
-                        {
-                            let mut inbox_state = inbox.lock();
-                            if let Some(access) = access {
-                                inbox_state.access.insert(access.owner.clone(), access);
-                            }
-                            inbox_state.ready.insert(installation_id);
-                        }
-                        inbox.notify();
-                    }
-                    Err(
-                        ErrorCode::StaleHandle
-                        | ErrorCode::Cancelled
-                        | ErrorCode::Backpressure
-                        | ErrorCode::QuotaExceeded,
-                    ) => {}
-                    Err(error) => self.fail_plugin(&plugin, error),
-                }
-            }
             Work::Reviewed { id, result } => {
                 let Some(pending) = self.reviews.get_mut(&id) else {
                     self.review_slots.remove(&id);
@@ -333,7 +283,6 @@ impl Worker {
                                     loading: None,
                                     restart: true,
                                     attached: None,
-                                    preparing: None,
                                 },
                             );
                         }
@@ -450,7 +399,6 @@ impl Worker {
                         loading: None,
                         restart: enabled,
                         attached: None,
-                        preparing: None,
                     },
                 );
             }

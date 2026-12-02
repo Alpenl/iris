@@ -258,7 +258,7 @@ fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
 }
 
 #[test]
-fn zip_extractor_blocks_path_traversal_and_cleanup_removes_old_staging() {
+fn zip_extractor_blocks_path_traversal_and_detects_install_target() {
     let dir = TestDir::new("updater-zip-guard");
     let bad_zip_path = dir.join("bad.zip");
     {
@@ -275,17 +275,6 @@ fn zip_extractor_blocks_path_traversal_and_cleanup_removes_old_staging() {
     assert!(extract_zip_pure_rust(&bad_zip_path, &out_dir).is_err());
     assert!(!dir.join("escape.txt").exists());
 
-    let updates_root = dir.join("updates");
-    std::fs::create_dir_all(updates_root.join("v0.0.3")).unwrap();
-    std::fs::create_dir_all(updates_root.join("v0.0.4")).unwrap();
-    std::fs::create_dir_all(updates_root.join("v0.0.5")).unwrap();
-    std::fs::write(updates_root.join("orphan.zip.part"), b"partial").unwrap();
-    cleanup_stale_updates(&updates_root, "0.0.4");
-    assert!(!updates_root.join("v0.0.3").exists());
-    assert!(!updates_root.join("v0.0.4").exists());
-    assert!(updates_root.join("v0.0.5").exists());
-    assert!(!updates_root.join("orphan.zip.part").exists());
-
     assert_eq!(
         find_enclosing_mac_app_bundle(std::path::Path::new(
             "/Applications/Iris.app/Contents/MacOS/iris"
@@ -298,6 +287,25 @@ fn zip_extractor_blocks_path_traversal_and_cleanup_removes_old_staging() {
         ));
         assert!(!dmg.replacement_capability().0);
     }
+}
+
+#[test]
+fn cleanup_stale_updates_removes_only_current_and_older_version_dirs() {
+    let dir = TestDir::new("updater-cleanup");
+    let updates_root = dir.join("updates");
+    std::fs::create_dir_all(updates_root.join("v0.0.3")).unwrap();
+    std::fs::write(updates_root.join("v0.0.3/Iris.zip.part"), b"partial").unwrap();
+    std::fs::create_dir_all(updates_root.join("v0.0.4")).unwrap();
+    std::fs::create_dir_all(updates_root.join("v0.0.5")).unwrap();
+    std::fs::write(updates_root.join("v0.0.5/Iris.zip.part"), b"in-flight").unwrap();
+    std::fs::write(updates_root.join("unrelated.part"), b"keep").unwrap();
+
+    cleanup_stale_updates(&updates_root, "0.0.4");
+
+    assert!(!updates_root.join("v0.0.3").exists());
+    assert!(!updates_root.join("v0.0.4").exists());
+    assert!(updates_root.join("v0.0.5/Iris.zip.part").exists());
+    assert!(updates_root.join("unrelated.part").exists());
 }
 
 fn test_signing_key() -> Ed25519KeyPair {

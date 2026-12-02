@@ -17,40 +17,16 @@ pub(crate) struct WindowState {
     pub attachments: Arc<AttachmentRegistry>,
 }
 
-/// Lightweight window-open plan; actual artifact directories are created lazily.
-pub(crate) struct WindowPreparation {
-    control: Id,
-    window: Id,
-    generation: Generation,
-    event: Vec<u8>,
-    browser: BrowserOpen,
-}
-pub(crate) struct PreparedWindow {
-    control: Id,
-    window: Id,
-    generation: Generation,
-    event: Vec<u8>,
-    browser: BrowserOpen,
-}
-impl WindowPreparation {
-    pub(crate) fn prepare(self) -> Result<PreparedWindow, ErrorCode> {
-        Ok(PreparedWindow {
-            control: self.control,
-            window: self.window,
-            generation: self.generation,
-            event: self.event,
-            browser: self.browser,
-        })
-    }
-}
 impl Control {
-    pub(crate) fn window_preparation(
-        &self,
+    /// Synchronously attaches a window to this control actor (no filesystem,
+    /// compilation, or network waits; artifact directories are created lazily).
+    pub(crate) fn attach_window(
+        &mut self,
         window: Id,
         generation: Generation,
         snapshot: Option<PlaybackSnapshot>,
         browser: BrowserOpen,
-    ) -> Result<WindowPreparation, ErrorCode> {
+    ) -> Result<(), ErrorCode> {
         self.live()?;
         if let Some((active, _)) = &self.window {
             return Err(if *active == window {
@@ -69,34 +45,6 @@ impl Control {
             iris_api::v2::MESSAGE_LIMIT - 512,
         )
         .map_err(json_error)?;
-        Ok(WindowPreparation {
-            control: self.control_id,
-            window,
-            generation,
-            event,
-            browser,
-        })
-    }
-    /// No filesystem, compilation or network waits in this commit step.
-    pub(crate) fn attach_window(&mut self, prepared: PreparedWindow) -> Result<(), ErrorCode> {
-        self.live()?;
-        if prepared.control != self.control_id {
-            return Err(ErrorCode::StaleHandle);
-        }
-        let PreparedWindow {
-            window,
-            generation,
-            event,
-            browser,
-            ..
-        } = prepared;
-        if let Some((active, _)) = &self.window {
-            return Err(if *active == window {
-                ErrorCode::BadState
-            } else {
-                ErrorCode::Backpressure
-            });
-        }
         let files = self.services.open_window(window, generation, browser)?;
         if let Some(actor) = &self.actor
             && let Err(error) = actor.open_window_with_event(window, generation, event)

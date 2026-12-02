@@ -132,14 +132,11 @@ fn controls_share_global_budget_and_single_window_media_lifetime_tracks_reopen()
         ..Generation::default()
     };
     let browser: crate::auth::BrowserOpen = Arc::new(|_, _, _| Err(ErrorCode::Denied));
-    let plan = control
-        .window_preparation(a, gen_a, None, browser.clone())
+    control
+        .attach_window(a, gen_a, None, browser.clone())
         .unwrap();
-    control.attach_window(plan.prepare().unwrap()).unwrap();
     assert_eq!(
-        control
-            .window_preparation(b, gen_a, None, browser.clone())
-            .err(),
+        control.attach_window(b, gen_a, None, browser.clone()).err(),
         Some(ErrorCode::Backpressure)
     );
     let media_a = control.window.as_ref().unwrap().1.media.clone();
@@ -168,8 +165,7 @@ fn controls_share_global_budget_and_single_window_media_lifetime_tracks_reopen()
     assert!(media_a.is_cancelled());
     control.close_window(a).unwrap();
 
-    let plan_b = control.window_preparation(b, gen_a, None, browser).unwrap();
-    control.attach_window(plan_b.prepare().unwrap()).unwrap();
+    control.attach_window(b, gen_a, None, browser).unwrap();
     let media_b = control.window.as_ref().unwrap().1.media.clone();
     assert!(control.playback_permit(b, gen_a).is_ok());
     control.stop();
@@ -328,22 +324,14 @@ fn attach_window_rollback_on_saturated_actor_allows_clean_retry_with_same_window
 
     let second = Control::new_window_id().unwrap();
     for _ in 0..9 {
-        let plan = control
-            .window_preparation(second, gen0, None, browser.clone())
-            .unwrap();
         assert_eq!(
-            control.attach_window(plan.prepare().unwrap()),
+            control.attach_window(second, gen0, None, browser.clone()),
             Err(ErrorCode::QuotaExceeded)
         );
     }
     drop(hold);
 
-    let retry_plan = control
-        .window_preparation(second, gen0, None, browser)
-        .unwrap();
-    control
-        .attach_window(retry_plan.prepare().unwrap())
-        .unwrap();
+    control.attach_window(second, gen0, None, browser).unwrap();
 
     control.stop();
     wait(|| control.is_quiescent());

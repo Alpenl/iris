@@ -1,4 +1,4 @@
-//! Bounded JSON validation and serialization shared by host stores and protocol-2 runtime.
+//! Bounded JSON validation and serialization shared by host stores, updater, and protocol-2 runtime.
 //! Validates nesting depth, byte size, finite floats, and duplicate keys before decoding.
 
 use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
