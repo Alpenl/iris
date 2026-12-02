@@ -4,40 +4,98 @@
 //! `sidebar_visible`, `settings_open`, `palette_open`, `popover_open`) and free of GPUI
 //! repaint policies (those live exclusively in `crates/iris/src/ui/views.rs`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    AspectMode, Command, MediaStats, PlaybackState, Session, SessionEvent, SessionUpdate, Track,
-    TrackKind, coalesce_updates,
+    AspectMode, Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter,
+    PlaybackSnapshotInput, PlaybackState, PlayerActionError, ScopedPlayback, Session, SessionEvent,
+    SessionUpdate, Track, TrackKind, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
-/// Narrow headless port over [`Session`] enabling fast zero-libmpv unit tests of
-/// [`super::PlaybackOrchestrator`] alongside full [`Session`] integration tests.
-pub trait PlaybackSessionPort {
+/// Persistable playback position snapshot extracted from [`SessionPort`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerProgress {
+    Local {
+        path: PathBuf,
+        pos: f64,
+        dur: f64,
+        eof: bool,
+    },
+    Uri {
+        uri: String,
+        pos: f64,
+        dur: f64,
+        eof: bool,
+    },
+}
+
+/// Localized user-facing error description for player commands (`PlayerActionError` and fallbacks).
+pub fn player_action_error_label(err: &anyhow::Error) -> &'static str {
+    if let Some(action) = err.downcast_ref::<PlayerActionError>() {
+        return match action {
+            PlayerActionError::NotSeekable => "当前媒体不支持设置 A-B 循环",
+            PlayerActionError::InvalidAbRange => "A-B 循环区间无效或超出时长范围",
+            PlayerActionError::NoVisualMedia => "LUT 预览仅适用于已加载的视频或图片",
+            PlayerActionError::InvalidSubtitlePath => "本地字幕不支持远程或内部协议路径",
+            PlayerActionError::SubtitleFileNotFound => "字幕文件不存在或不可读取",
+            PlayerActionError::NonUnicodePath => "文件路径含有无法识别的字符，无法交给播放器",
+        };
+    }
+    "当前状态无法执行此操作"
+}
+
+/// Unified headless session port over [`Session`], shared by [`super::PlaybackOrchestrator`],
+/// [`crate::plugins::PluginController`], [`crate::catalog::CatalogController`], and [`crate::AppModel`].
+///
+/// Implemented once by [`Session`] in production and integration tests, and by deterministic
+/// in-memory doubles in headless unit tests without invoking `mpv_create`.
+pub trait SessionPort {
     type Update;
 
-    fn coalesce_updates(batch: Vec<Self::Update>) -> Vec<Self::Update>;
     fn state(&self) -> &PlaybackState;
-    fn kind(&self) -> Option<Kind>;
     fn current(&self) -> Option<&Path>;
-    fn current_uri(&self) -> Option<&str>;
     fn current_media_uri(&self) -> Option<MediaUri>;
     fn current_title(&self) -> Option<&str>;
     fn may_share_current_identity(&self) -> bool;
-    fn display_size(&self) -> (i64, i64);
-    fn display_rotation(&self) -> u16;
-    fn display_flips(&self) -> (bool, bool);
-    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track>;
-    fn selected_track(&self, kind: TrackKind) -> Option<&Track>;
-    fn media_stats(&self) -> MediaStats;
-    fn refresh_dynamic_stats(&self, stats: &mut MediaStats);
-    fn apply_update<'a>(&mut self, update: &'a Self::Update) -> Option<&'a SessionEvent>;
-    fn flush_deferred(&mut self);
     fn execute(&mut self, command: Command) -> Result<()>;
+
+    fn coalesce_updates(batch: Vec<Self::Update>) -> Vec<Self::Update> {
+        batch
+    }
+    fn kind(&self) -> Option<Kind> {
+        None
+    }
+    fn current_uri(&self) -> Option<&str> {
+        None
+    }
+    fn display_size(&self) -> (i64, i64) {
+        (0, 0)
+    }
+    fn display_rotation(&self) -> u16 {
+        0
+    }
+    fn display_flips(&self) -> (bool, bool) {
+        (false, false)
+    }
+    fn tracks_of(&self, _kind: TrackKind) -> Vec<&Track> {
+        Vec::new()
+    }
+    fn selected_track(&self, _kind: TrackKind) -> Option<&Track> {
+        None
+    }
+    fn media_stats(&self) -> MediaStats {
+        MediaStats::default()
+    }
+    fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
+    fn apply_update<'a>(&mut self, _update: &'a Self::Update) -> Option<&'a SessionEvent> {
+        None
+    }
+    fn flush_deferred(&mut self) {}
     fn set_hwdec(&mut self, _hwdec: Hwdec) {}
     fn set_sub_lang(&mut self, _sub_lang: SubLang) {}
     fn set_sub_scale(&mut self, _scale: f64) {}
@@ -47,11 +105,70 @@ pub trait PlaybackSessionPort {
         Ok(())
     }
     fn subtitle_inset(&mut self, _logical_inset: f64, _viewport_height: f64) {}
-    fn recover_unloaded_after_gpu_reset(&mut self, settings: &Settings, zoom: f64, pan: [f64; 2]);
-    fn shutdown(&self);
+    fn recover_unloaded_after_gpu_reset(
+        &mut self,
+        _settings: &Settings,
+        _zoom: f64,
+        _pan: [f64; 2],
+    ) {
+    }
+    fn shutdown(&self) {}
+
+    fn has_scoped_stream(&self) -> bool {
+        false
+    }
+    fn playback_snapshot_input(&self) -> PlaybackSnapshotInput {
+        let st = self.state();
+        PlaybackSnapshotInput {
+            kind: self.kind(),
+            media_uri: self.current_media_uri(),
+            local_file_name: self
+                .current()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned()),
+            current_title: self.current_title().map(str::to_owned),
+            private_identity: !self.may_share_current_identity(),
+            position: st.time_pos,
+            duration: st.duration,
+            paused: st.paused,
+            volume: st.volume,
+            muted: st.muted,
+            speed: st.speed,
+            current_chapter: st.current_chapter,
+            is_live: st.is_live,
+            buffering: st.buffering,
+        }
+    }
+    fn progress(&self) -> Option<PlayerProgress> {
+        None
+    }
+    fn open_scoped(
+        &mut self,
+        _scoped: Arc<ScopedPlayback>,
+        _uri: MediaUri,
+        _settings: &Settings,
+        _resume: f64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn set_private_identity(&mut self, _private: bool) {}
+    fn stop(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn release_scoped(&mut self) {}
+    fn set_plugin_timeline(&mut self, _owner: String, _chapters: &[Chapter]) -> Result<()> {
+        Ok(())
+    }
+    fn attach_plugin_track(&mut self, _track: Arc<dyn ExternalTrack>) -> Result<()> {
+        Ok(())
+    }
+    fn revoke_plugin_tracks(&mut self, _owner: &str) {}
+    fn set_monitor_lut(&mut self, _filter: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
+        Ok(())
+    }
 }
 
-impl PlaybackSessionPort for Session {
+impl SessionPort for Session {
     type Update = SessionUpdate;
 
     fn coalesce_updates(batch: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
@@ -160,6 +277,70 @@ impl PlaybackSessionPort for Session {
 
     fn shutdown(&self) {
         Session::shutdown(self);
+    }
+
+    fn has_scoped_stream(&self) -> bool {
+        Session::scoped_stream(self).is_some()
+    }
+
+    fn playback_snapshot_input(&self) -> PlaybackSnapshotInput {
+        Session::playback_snapshot_input(self)
+    }
+
+    fn progress(&self) -> Option<PlayerProgress> {
+        if let Some((path, pos, dur, eof)) = Session::progress(self) {
+            Some(PlayerProgress::Local {
+                path: path.to_path_buf(),
+                pos,
+                dur,
+                eof,
+            })
+        } else {
+            Session::uri_progress(self).map(|(uri, pos, dur, eof)| PlayerProgress::Uri {
+                uri: uri.to_owned(),
+                pos,
+                dur,
+                eof,
+            })
+        }
+    }
+
+    fn open_scoped(
+        &mut self,
+        scoped: Arc<ScopedPlayback>,
+        uri: MediaUri,
+        settings: &Settings,
+        resume: f64,
+    ) -> Result<()> {
+        Session::open_scoped(self, scoped, uri, settings, resume)
+    }
+
+    fn set_private_identity(&mut self, private: bool) {
+        Session::set_private_identity(self, private);
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        Session::stop(self)
+    }
+
+    fn release_scoped(&mut self) {
+        Session::release_scoped(self);
+    }
+
+    fn set_plugin_timeline(&mut self, owner: String, chapters: &[Chapter]) -> Result<()> {
+        Session::set_plugin_timeline(self, owner, chapters)
+    }
+
+    fn attach_plugin_track(&mut self, track: Arc<dyn ExternalTrack>) -> Result<()> {
+        Session::attach_plugin_track(self, track)
+    }
+
+    fn revoke_plugin_tracks(&mut self, owner: &str) {
+        Session::revoke_plugin_tracks(self, owner);
+    }
+
+    fn set_monitor_lut(&mut self, filter: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
+        Session::set_monitor_lut(self, filter)
     }
 }
 

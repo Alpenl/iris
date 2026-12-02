@@ -13,17 +13,17 @@ use iris_api::v2::Capability;
 use iris_api::{CommandSpec, UiThemeSpec};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter, PlaybackSnapshotInput,
-    PlaybackState, PlayerActionError, ScopedPlayback,
+    Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter, PlaybackState,
+    PlayerActionError, ScopedPlayback,
 };
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
+use crate::playback::{PlayerProgress, SessionPort};
 use crate::plugins::{
-    ActiveSource, PlayerProgress, PluginBatchOutcome, PluginContext, PluginController,
-    PluginPlayer, PluginSideEffect,
+    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginSideEffect,
 };
 
 pub(super) struct TempDir(pub PathBuf);
@@ -110,8 +110,14 @@ impl Default for FakePlayer {
     }
 }
 
-impl PluginPlayer for FakePlayer {
-    fn current_local_path(&self) -> Option<&Path> {
+impl SessionPort for FakePlayer {
+    type Update = ();
+
+    fn kind(&self) -> Option<iris_core::library::Kind> {
+        Some(iris_core::library::Kind::Video)
+    }
+
+    fn current(&self) -> Option<&Path> {
         self.local_path.as_deref()
     }
 
@@ -133,29 +139,6 @@ impl PluginPlayer for FakePlayer {
 
     fn has_scoped_stream(&self) -> bool {
         self.scoped.is_some()
-    }
-
-    fn playback_snapshot_input(&self) -> PlaybackSnapshotInput {
-        PlaybackSnapshotInput {
-            kind: Some(iris_core::library::Kind::Video),
-            media_uri: self.uri.clone(),
-            local_file_name: self
-                .local_path
-                .as_deref()
-                .and_then(Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned()),
-            current_title: self.title.clone(),
-            private_identity: !self.share_identity,
-            position: self.state.time_pos,
-            duration: self.state.duration,
-            paused: self.state.paused,
-            volume: self.state.volume,
-            muted: self.state.muted,
-            speed: self.state.speed,
-            current_chapter: self.state.current_chapter,
-            is_live: self.state.is_live,
-            buffering: self.state.buffering,
-        }
     }
 
     fn progress(&self) -> Option<PlayerProgress> {

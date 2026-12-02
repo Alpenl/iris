@@ -67,8 +67,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let mut d = outcome.domain;
-        self.app.reconcile_plugin_domain(&mut d);
+        let d = outcome.domain;
 
         let sidebar_plugins_visible =
             self.sidebar_is_visible() && self.catalog().sidebar_mode() == SidebarMode::Plugins;
@@ -91,10 +90,10 @@ impl WindowShell {
             self.sync_viewport_effects(cx);
         }
         if d.favorites_changed {
-            self.rebuild_directory_rows();
+            self.sync_favorite_scan_handle();
             self.scan_visible_favorites(cx);
         } else if d.catalog_changed {
-            self.rebuild_directory_rows();
+            self.sync_favorite_scan_handle();
             self.ensure_filmstrip_thumbnails(cx);
         }
 

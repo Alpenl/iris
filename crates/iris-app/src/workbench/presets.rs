@@ -48,7 +48,7 @@ impl WorkbenchController {
             .to_owned()
     }
 
-    pub fn switch_preset(
+    pub(crate) fn switch_preset(
         &mut self,
         id: &str,
         current_layout: PresetLayout,
@@ -81,7 +81,7 @@ impl WorkbenchController {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn capture_and_save_custom_preset(
+    pub(crate) fn capture_and_save_custom_preset(
         &mut self,
         name: String,
         description: String,
@@ -117,7 +117,7 @@ impl WorkbenchController {
         }
     }
 
-    pub fn update_custom_preset(
+    pub(crate) fn update_custom_preset(
         &mut self,
         id: &str,
         scope: PresetCaptureScope,
@@ -147,7 +147,7 @@ impl WorkbenchController {
         Some(WorkbenchDomainChanges::changed())
     }
 
-    pub fn delete_custom_preset(&mut self, id: &str) -> Option<PresetDeleteStep> {
+    pub(crate) fn delete_custom_preset(&mut self, id: &str) -> Option<PresetDeleteStep> {
         if !self.presets.delete_custom(id) {
             return None;
         }
@@ -167,7 +167,7 @@ impl WorkbenchController {
     }
 
     /// Commits the Graphite appearance reset into `Settings` and `PresetRuntime`.
-    pub fn finish_appearance_reset(&mut self) -> WorkbenchDomainChanges {
+    pub(crate) fn finish_appearance_reset(&mut self) -> WorkbenchDomainChanges {
         apply_appearance_reset_defaults(&mut self.settings);
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::theme()

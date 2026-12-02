@@ -126,7 +126,10 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn set_auto_update_mode(&mut self, mode: AutoUpdateMode) -> Option<WorkbenchDomainChanges> {
+    pub(crate) fn set_auto_update_mode(
+        &mut self,
+        mode: AutoUpdateMode,
+    ) -> Option<WorkbenchDomainChanges> {
         if self.settings.auto_update == mode {
             return None;
         }
@@ -164,7 +167,7 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
+    pub(crate) fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
         self.settings.on_eof = val;
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::changed()
@@ -182,7 +185,7 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn set_hwdec(&mut self, val: Hwdec) -> WorkbenchDomainChanges {
+    pub(crate) fn set_hwdec(&mut self, val: Hwdec) -> WorkbenchDomainChanges {
         self.settings.hwdec = val;
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::changed()
@@ -206,20 +209,20 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn set_sub_lang(&mut self, val: SubLang) -> WorkbenchDomainChanges {
+    pub(crate) fn set_sub_lang(&mut self, val: SubLang) -> WorkbenchDomainChanges {
         self.settings.sub_lang = val;
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn step_sub_scale(&mut self, delta: f64) -> (f64, WorkbenchDomainChanges) {
+    pub(crate) fn step_sub_scale(&mut self, delta: f64) -> (f64, WorkbenchDomainChanges) {
         let scale = (((self.settings.sub_scale + delta) * 100.).round() / 100.).clamp(0.5, 2.5);
         self.settings.sub_scale = scale;
         self.preset_rt.record_user_edit(&self.settings);
         (scale, WorkbenchDomainChanges::changed())
     }
 
-    pub fn reset_sub_scale(&mut self) -> (f64, WorkbenchDomainChanges) {
+    pub(crate) fn reset_sub_scale(&mut self) -> (f64, WorkbenchDomainChanges) {
         self.settings.sub_scale = 1.0;
         self.preset_rt.record_user_edit(&self.settings);
         (1.0, WorkbenchDomainChanges::changed())
@@ -231,7 +234,7 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn set_audio_device(&mut self, dev_name: String) -> WorkbenchDomainChanges {
+    pub(crate) fn set_audio_device(&mut self, dev_name: String) -> WorkbenchDomainChanges {
         self.settings.audio_device = dev_name;
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::changed()
@@ -264,7 +267,7 @@ impl WorkbenchController {
         )
     }
 
-    pub fn set_sort_preference(
+    pub(crate) fn set_sort_preference(
         &mut self,
         sort_by: SortBy,
         sort_order: SortOrder,
@@ -275,13 +278,13 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    pub fn set_plugin_enabled_preference(&mut self, id: &str, enabled: bool) {
+    pub(crate) fn set_plugin_enabled_preference(&mut self, id: &str, enabled: bool) {
         self.preset_rt
             .set_plugin_enabled(&mut self.settings, id, enabled);
     }
 
     /// Clears a plugin's disabled entry and falls back to `"graphite"` if that plugin owned `theme_id`.
-    pub fn on_plugin_uninstalled(&mut self, id: &str) -> WorkbenchDomainChanges {
+    pub(crate) fn on_plugin_uninstalled(&mut self, id: &str) -> WorkbenchDomainChanges {
         self.preset_rt
             .set_plugin_enabled(&mut self.settings, id, true);
         if self.settings.theme_id == format!("plugin:{id}") {
@@ -293,7 +296,10 @@ impl WorkbenchController {
     }
 
     /// Ensures `settings.theme_id` falls back to `"graphite"` if its backing `plugin:<id>` is missing.
-    pub fn ensure_valid_plugin_theme(&mut self, has_plugin: impl FnOnce(&str) -> bool) -> bool {
+    pub(crate) fn ensure_valid_plugin_theme(
+        &mut self,
+        has_plugin: impl FnOnce(&str) -> bool,
+    ) -> bool {
         if let Some(pid) = self.settings.theme_id.strip_prefix("plugin:")
             && !has_plugin(pid)
         {

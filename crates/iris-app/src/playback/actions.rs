@@ -8,12 +8,12 @@ use std::time::Instant;
 use iris_core::player::{AspectMode, Command, TrackKind, format_time, step_speed};
 
 use super::ports::{
-    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackSessionPort,
-    aspect_label, track_label,
+    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort, aspect_label,
+    track_label,
 };
 use super::state::PlaybackOrchestrator;
 
-impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
+impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub(crate) fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
         self.execute_with_osd(command, None)
     }
@@ -322,6 +322,23 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
     /// Requests an mpv screenshot. No OSD: the shell reports the outcome as a toast.
     pub fn screenshot(&mut self, path: PathBuf, with_subs: bool) -> PlaybackActionOutcome {
         self.execute_with_osd(Command::Screenshot { path, with_subs }, None)
+    }
+
+    pub fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<()> {
+        let cmd = if exact {
+            Command::SeekPercent(pct)
+        } else {
+            Command::SeekPercentFast(pct)
+        };
+        self.session.execute(cmd)
+    }
+
+    pub fn transform_view(&mut self, zoom: f64, pan: [f64; 2]) -> anyhow::Result<()> {
+        self.session.transform(zoom, pan)
+    }
+
+    pub fn set_subtitle_inset(&mut self, logical_inset: f64, viewport_height: f64) {
+        self.session.subtitle_inset(logical_inset, viewport_height);
     }
 
     /// Resolves a platform [`MediaKeyInput`] against current session state.

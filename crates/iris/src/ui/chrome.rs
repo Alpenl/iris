@@ -409,7 +409,7 @@ impl WindowShell {
     }
 
     pub(super) fn set_directory_side(&mut self, side: Side, cx: &mut Context<Self>) {
-        let Some(wb) = self.app.set_directory_side(side) else {
+        let Some(wb) = self.app.workbench_mut().set_directory_side(side) else {
             return;
         };
         self.apply_workbench_changes(wb, None, cx);
@@ -441,7 +441,7 @@ impl WindowShell {
             return;
         }
         let pct = (((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.;
-        if let Err(e) = self.app.seek_percent(pct, exact) {
+        if let Err(e) = self.app.playback_mut().seek_percent(pct, exact) {
             log::error!("seek: {e}");
         }
     }
@@ -454,7 +454,7 @@ impl WindowShell {
             return;
         }
         let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.).round();
-        let out = self.app.set_volume(vol, Instant::now());
+        let out = self.app.playback_mut().set_volume(vol, Instant::now());
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);
     }
@@ -578,7 +578,7 @@ impl WindowShell {
         }
         if let Some((start_x, start_w)) = self.chrome.resizing_dir {
             if ev.pressed_button == Some(MouseButton::Left) {
-                let wb = self.app.drag_sidebar_width(
+                let wb = self.app.workbench_mut().drag_sidebar_width(
                     f32::from(ev.position.x),
                     f32::from(window.viewport_size().width),
                     start_x,
@@ -587,7 +587,7 @@ impl WindowShell {
                 self.apply_workbench_changes(wb, None, cx);
             } else {
                 self.chrome.resizing_dir = None;
-                let wb = self.app.commit_directory_width();
+                let wb = self.app.workbench_mut().commit_directory_width();
                 self.apply_workbench_changes(wb, None, cx);
                 self.notify_ui(cx);
             }
@@ -685,7 +685,7 @@ impl WindowShell {
                         && this.playback().load_generation() == generation
                         && !this.input_context().overlay
                     {
-                        let out = this.app.toggle_pause();
+                        let out = this.app.playback_mut().toggle_pause();
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     }
@@ -694,7 +694,7 @@ impl WindowShell {
             .detach();
         }
         if self.chrome.resizing_dir.take().is_some() {
-            let wb = self.app.commit_directory_width();
+            let wb = self.app.workbench_mut().commit_directory_width();
             self.apply_workbench_changes(wb, None, cx);
             self.notify_ui(cx);
         }

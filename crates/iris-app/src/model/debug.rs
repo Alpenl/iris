@@ -15,9 +15,7 @@ use iris_core::settings::Side;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use super::AppModel;
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use crate::playback::PlaybackSessionPort;
-#[cfg(any(debug_assertions, feature = "devtools"))]
-use crate::plugins::PluginPlayer;
+use crate::playback::SessionPort;
 
 /// Parses a `filter <arg>` `IRIS_CONTROL` command token into a [`MediaFilter`].
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -72,20 +70,20 @@ pub struct DebugUiSnapshot<'a> {
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
-impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
-    /// Applies a `filter <arg>` debug command to the catalog and rebuilds directory rows.
+impl<S: SessionPort> AppModel<S> {
+    /// Applies a `filter <arg>` debug command to the catalog.
     pub fn debug_apply_filter(&mut self, arg: &str) -> MediaFilter {
         let filter = parse_debug_filter(arg);
         self.set_filter(filter);
-        self.rebuild_directory_rows();
         self.catalog.filter()
     }
 
     /// Captures the headless domain fields formatted by `[iris/control] state`.
     pub fn debug_state_snapshot(&self) -> DebugStateSnapshot<'_> {
         let session = self.playback.session();
-        let st = PlaybackSessionPort::state(session);
-        let favorite = PlaybackSessionPort::current_media_uri(session)
+        let st = session.state();
+        let favorite = session
+            .current_media_uri()
             .is_some_and(|u| self.catalog.store().is_favorite(&u));
         let s = &self.workbench.settings;
         DebugStateSnapshot {

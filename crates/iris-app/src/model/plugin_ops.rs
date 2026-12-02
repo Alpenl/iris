@@ -12,40 +12,52 @@ use iris_core::store::{AnnotationEdit, AnnotationSnapshot};
 use iris_plugin_host::Event as PluginEvent;
 
 use super::AppModel;
-use crate::playback::{NowPlayingSnapshot, PlaybackSessionPort};
+use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
-    OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginDomainChanges, PluginPlayer,
+    OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext, PluginController,
     PluginSideEffect,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
-impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
-    pub fn reconcile_plugin_domain(&mut self, domain: &mut PluginDomainChanges) {
-        if domain.locations_reloaded {
+impl<S: SessionPort> AppModel<S> {
+    /// Single-owner post-mutation reconciliation for every plugin batch outcome emitted by
+    /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
+    /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
+    pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) -> bool {
+        let prev_theme = out.domain.theme_changed;
+        if out.domain.locations_reloaded {
             self.catalog.reload_locations();
         }
-        if domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
-            domain.theme_changed = true;
+        if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
+            out.domain.theme_changed = true;
         }
+        if out.domain.catalog_changed || out.domain.favorites_changed {
+            self.rebuild_directory_rows();
+        }
+        !prev_theme && out.domain.theme_changed
+    }
+
+    fn run_plugin_outcome(
+        &mut self,
+        f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> PluginBatchOutcome,
+    ) -> PluginBatchOutcome {
+        let mut out = self.with_plugin_ctx(f);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn poll_plugins(&mut self, now: Instant) -> (PluginBatchOutcome, bool) {
         let mut out = self.with_plugin_ctx(|ctrl, ctx| ctrl.poll(ctx, now));
-        let prev_theme = out.domain.theme_changed;
-        self.reconcile_plugin_domain(&mut out.domain);
-        let theme_fallback = !prev_theme && out.domain.theme_changed;
-        if out.domain.catalog_changed || out.domain.favorites_changed {
-            self.rebuild_directory_rows();
-        }
+        let theme_fallback = self.reconcile_plugin_outcome(&mut out);
         (out, theme_fallback)
     }
 
     pub fn maybe_tick_plugins(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.maybe_tick(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.maybe_tick(ctx, now))
     }
 
     pub fn broadcast_plugin_state_changed(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.broadcast_state_changed(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_state_changed(ctx, now))
     }
 
     pub fn broadcast_plugin_event(
@@ -53,40 +65,45 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         event: PluginEvent,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.broadcast(ctx, event, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast(ctx, event, now))
     }
 
     pub fn announce_plugin_media_if_loaded(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.announce_media_if_loaded(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.announce_media_if_loaded(ctx, now))
     }
 
     pub fn reconcile_plugin_lifetimes(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.reconcile_lifetimes(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_lifetimes(ctx, now))
     }
 
     pub fn reconcile_plugin_enhancements(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.reconcile_enhancements(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_enhancements(ctx, now))
     }
 
     pub fn sync_overlay_clock(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.plugins
-            .sync_overlay_clock(self.playback.session(), now)
+        let mut out = self
+            .plugins
+            .sync_overlay_clock(self.playback.session(), now);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn advance_plugin_seek(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.advance_seek(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.advance_seek(ctx, now))
     }
 
     pub fn update_overlay_window(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.update_overlay_window(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.update_overlay_window(ctx, now))
     }
 
     pub fn step_timed_overlay_frame(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.step_timed_overlay_frame(ctx, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.step_timed_overlay_frame(ctx, now))
     }
 
     pub fn advance_plugin_media(&mut self) -> (bool, PluginBatchOutcome) {
-        self.plugins.advance_media(self.playback.session_mut())
+        let (ok, mut out) = self.plugins.advance_media(self.playback.session_mut());
+        self.reconcile_plugin_outcome(&mut out);
+        (ok, out)
     }
 
     /// Applies playback/catalog state transitions implied by a single [`PluginSideEffect`],
@@ -132,7 +149,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         variant: Option<String>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| {
+        self.run_plugin_outcome(|ctrl, ctx| {
             ctrl.resolve_entry(ctx, plugin_id, source_id, entry_id, title, variant, now)
         })
     }
@@ -142,7 +159,10 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         variant_id: &str,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.switch_stream_variant(ctx, variant_id, now))
+        let mut out =
+            self.with_plugin_ctx(|ctrl, ctx| ctrl.switch_stream_variant(ctx, variant_id, now))?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some(out)
     }
 
     pub fn open_user_url(
@@ -151,7 +171,10 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         selected: &str,
         now: Instant,
     ) -> (OpenUrlOutcome, PluginBatchOutcome) {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.open_user_url(ctx, url, selected, now))
+        let (res, mut out) =
+            self.with_plugin_ctx(|ctrl, ctx| ctrl.open_user_url(ctx, url, selected, now));
+        self.reconcile_plugin_outcome(&mut out);
+        (res, out)
     }
 
     pub fn on_source_request_timeout(
@@ -160,9 +183,11 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         request_id: Id,
     ) -> PluginBatchOutcome {
         let plugins = &mut self.plugins;
-        self.catalog.with_plugin_parts(|_, active_source| {
+        let mut out = self.catalog.with_plugin_parts(|_, active_source| {
             plugins.on_source_request_timeout(active_source, plugin_id, request_id)
-        })
+        });
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn invoke_plugin_command(
@@ -171,7 +196,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         command_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.invoke_command(ctx, plugin_id, command_id, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.invoke_command(ctx, plugin_id, command_id, now))
     }
 
     pub fn invoke_plugin_widget_action(
@@ -181,7 +206,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         value: Option<String>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| {
+        self.run_plugin_outcome(|ctrl, ctx| {
             ctrl.invoke_widget_action(ctx, plugin_id, action_id, value, now)
         })
     }
@@ -192,7 +217,9 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         action_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.fire_view_timer_tick(ctx, plugin_id, action_id, now))
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.fire_view_timer_tick(ctx, plugin_id, action_id, now)
+        })
     }
 
     pub fn submit_active_plugin_modal(
@@ -200,11 +227,13 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         collect_values: impl FnOnce(&str, &PluginModal) -> BTreeMap<String, String>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.submit_active_modal(ctx, collect_values, now))
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.submit_active_modal(ctx, collect_values, now))
     }
 
     pub fn cancel_active_plugin_modal(&mut self, now: Instant) -> Option<PluginBatchOutcome> {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.cancel_active_modal(ctx, now))
+        let mut out = self.with_plugin_ctx(|ctrl, ctx| ctrl.cancel_active_modal(ctx, now))?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some(out)
     }
 
     pub fn clear_plugin_modal_feedback(&mut self) {
@@ -220,14 +249,18 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn review_plugin_package(&mut self, path: PathBuf) -> PluginBatchOutcome {
-        self.plugins.review_package_path(path)
+        let mut out = self.plugins.review_package_path(path);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn install_plugin_from_github(
         &mut self,
         raw_spec: &str,
     ) -> Result<PluginBatchOutcome, String> {
-        self.plugins.install_plugin_from_github(raw_spec)
+        let mut out = self.plugins.install_plugin_from_github(raw_spec)?;
+        self.reconcile_plugin_outcome(&mut out);
+        Ok(out)
     }
 
     pub fn check_github_plugin_updates(
@@ -245,20 +278,29 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         auto_update: bool,
         unpin: bool,
     ) -> PluginBatchOutcome {
-        self.plugins
-            .set_plugin_github_policy(plugin_id, auto_update, unpin)
+        let mut out = self
+            .plugins
+            .set_plugin_github_policy(plugin_id, auto_update, unpin);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn open_plugin_github_review(&mut self, plugin_id: &str) -> PluginBatchOutcome {
-        self.plugins.open_plugin_github_review(plugin_id)
+        let mut out = self.plugins.open_plugin_github_review(plugin_id);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn approve_host_consent(&mut self) -> PluginBatchOutcome {
-        self.plugins.approve_host_consent()
+        let mut out = self.plugins.approve_host_consent();
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn cancel_host_consent(&mut self) -> PluginBatchOutcome {
-        self.plugins.cancel_host_consent()
+        let mut out = self.plugins.cancel_host_consent();
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn toggle_insecure_auth(&mut self, origin_id: Id) -> bool {
@@ -277,7 +319,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     ) -> (PluginBatchOutcome, WorkbenchDomainChanges) {
         self.workbench.set_plugin_enabled_preference(id, enabled);
         let out =
-            self.with_plugin_ctx(|ctrl, ctx| ctrl.toggle_plugin_enabled(ctx, id, enabled, now));
+            self.run_plugin_outcome(|ctrl, ctx| ctrl.toggle_plugin_enabled(ctx, id, enabled, now));
         let mut wb = WorkbenchDomainChanges::changed();
         if out.dirty_slots.theme || out.domain.theme_changed {
             wb.theme_changed = true;
@@ -295,18 +337,23 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         let (rejected, mut out) =
             self.with_plugin_ctx(|ctrl, ctx| ctrl.uninstall_plugin(ctx, id, keep_data, now));
         if rejected {
+            self.reconcile_plugin_outcome(&mut out);
             return (true, out, WorkbenchDomainChanges::empty());
         }
         let wb = self.workbench.on_plugin_uninstalled(id);
         if wb.theme_changed {
             out.domain.theme_changed = true;
         }
+        self.reconcile_plugin_outcome(&mut out);
         (false, out, wb)
     }
 
     pub fn reload_plugins(&mut self, now: Instant) -> (Vec<String>, PluginBatchOutcome) {
         let disabled = self.workbench.settings.disabled_plugins.clone();
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.reload_plugins(ctx, &disabled, now))
+        let (ids, mut out) =
+            self.with_plugin_ctx(|ctrl, ctx| ctrl.reload_plugins(ctx, &disabled, now));
+        self.reconcile_plugin_outcome(&mut out);
+        (ids, out)
     }
 
     pub fn manage_plugin_source(
@@ -316,15 +363,25 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         action: SourceManageAction,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.with_plugin_ctx(|ctrl, ctx| ctrl.manage_source(ctx, plugin_id, source_id, action, now))
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.manage_source(ctx, plugin_id, source_id, action, now)
+        })
     }
 
     pub fn begin_host_annotation(
         &mut self,
         edit: Option<AnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
-        self.catalog
+        match self
+            .catalog
             .begin_host_annotation(&mut self.plugins, self.playback.session(), edit)
+        {
+            Ok(v) => Ok(v),
+            Err(mut out) => {
+                self.reconcile_plugin_outcome(&mut out);
+                Err(out)
+            }
+        }
     }
 
     pub fn finish_host_annotation(
@@ -332,7 +389,10 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
     ) -> (bool, PluginBatchOutcome) {
-        self.catalog
-            .finish_host_annotation(&mut self.plugins, saving, result)
+        let (refresh, mut out) =
+            self.catalog
+                .finish_host_annotation(&mut self.plugins, saving, result);
+        self.reconcile_plugin_outcome(&mut out);
+        (refresh, out)
     }
 }

@@ -16,7 +16,7 @@ use iris_core::store::Store;
 use iris_plugin_host::{AcceptedPage, Binding, BrowseTarget, PluginStatus, WindowSession};
 
 use super::ports::{
-    OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginPlayer, PluginSideEffect,
+    OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginSideEffect, SessionPort,
     error_code_label,
 };
 
@@ -403,7 +403,7 @@ pub const fn should_record_progress(resume_playback: bool, scoped_released: bool
     resume_playback && !scoped_released
 }
 
-pub(super) fn save_player_progress_sync<P: PluginPlayer>(
+pub(super) fn save_player_progress_sync<P: SessionPort>(
     player: &P,
     store: &mut Store,
     resume_playback: bool,

@@ -107,7 +107,7 @@ impl WindowShell {
 
     pub(super) fn apply_image_view(&mut self, cx: &mut Context<Self>) {
         let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
-        if let Err(e) = self.app.transform_view(zoom, pan) {
+        if let Err(e) = self.app.playback_mut().transform_view(zoom, pan) {
             log::warn!("image transform failed: {e:#}");
             self.show_error_toast("画面缩放或平移失败", cx);
         }

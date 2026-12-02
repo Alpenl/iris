@@ -26,14 +26,15 @@ pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
 pub use playback::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
     PlaybackActionOutcome, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
-    PlaybackOrchestrator, PlaybackSessionPort, PlaybackView, SubtitleFlushOutcome, VideoAttachSlot,
-    WindowShutdownCoordinator, aspect_label, compute_now_playing, should_prevent_display_sleep,
-    should_recover_after_gpu_reset, split_open_paths, track_label,
+    PlaybackOrchestrator, PlaybackView, PlayerProgress, SessionPort, SubtitleFlushOutcome,
+    VideoAttachSlot, WindowShutdownCoordinator, aspect_label, compute_now_playing,
+    player_action_error_label, should_prevent_display_sleep, should_recover_after_gpu_reset,
+    split_open_paths, track_label,
 };
 pub use plugins::{
     ActiveSource, ActiveStreamMeta, OpenUrlOutcome, PLUGIN_AUTO_CHECK_INTERVAL,
-    PendingHostAnnotation, PlayerProgress, PluginBatchOutcome, PluginContext, PluginController,
-    PluginDomainChanges, PluginGithubCardState, PluginModalState, PluginPlayer, PluginSideEffect,
+    PendingHostAnnotation, PluginBatchOutcome, PluginContext, PluginController,
+    PluginDomainChanges, PluginGithubCardState, PluginModalState, PluginSideEffect,
     PluginSourceView, StartedThumbnailFetch, ThumbKey, ThumbnailCache, ViewTimerSlot,
     can_seek_skip_range, error_code_label, find_plugin_playlist_index, remote_search_query,
     resolve_playlist_current, run_view_timer, should_record_progress,

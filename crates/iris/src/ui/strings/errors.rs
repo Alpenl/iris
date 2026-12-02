@@ -1,7 +1,5 @@
 //! Localized user-facing error descriptions for mpv and player commands.
 
-use iris_core::player::PlayerActionError;
-
 pub(in crate::ui) fn mpv_error(code: i32) -> &'static str {
     match code {
         -13 => "无法打开或读取文件",
@@ -14,15 +12,5 @@ pub(in crate::ui) fn mpv_error(code: i32) -> &'static str {
 }
 
 pub(in crate::ui) fn player_action_error(err: &anyhow::Error) -> &'static str {
-    if let Some(action) = err.downcast_ref::<PlayerActionError>() {
-        return match action {
-            PlayerActionError::NotSeekable => "当前媒体不支持设置 A-B 循环",
-            PlayerActionError::InvalidAbRange => "A-B 循环区间无效或超出时长范围",
-            PlayerActionError::NoVisualMedia => "LUT 预览仅适用于已加载的视频或图片",
-            PlayerActionError::InvalidSubtitlePath => "本地字幕不支持远程或内部协议路径",
-            PlayerActionError::SubtitleFileNotFound => "字幕文件不存在或不可读取",
-            PlayerActionError::NonUnicodePath => "文件路径含有无法识别的字符，无法交给播放器",
-        };
-    }
-    "当前状态无法执行此操作"
+    iris_app::player_action_error_label(err)
 }

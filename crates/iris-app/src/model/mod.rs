@@ -22,10 +22,9 @@ use iris_updater::{UpdaterEvent, UpdaterState};
 
 use crate::catalog::CatalogController;
 use crate::playback::{
-    PlaybackOrchestrator, PlaybackSessionPort, PlaybackView, VideoAttachSlot,
-    WindowShutdownCoordinator,
+    PlaybackOrchestrator, PlaybackView, SessionPort, VideoAttachSlot, WindowShutdownCoordinator,
 };
-use crate::plugins::{PluginContext, PluginController, PluginPlayer};
+use crate::plugins::{PluginContext, PluginController};
 use crate::updater::{UpdateApplyAction, UpdaterController, UpdaterTransition};
 use crate::workbench::{StartupWorkbench, WorkbenchController};
 
@@ -151,10 +150,14 @@ impl<S> AppModel<S> {
         &self.playback
     }
 
+    pub fn playback_mut(&mut self) -> &mut PlaybackOrchestrator<S> {
+        &mut self.playback
+    }
+
     /// Read-only, non-blocking view of the playback session for renderers.
     pub fn playback_view(&self) -> PlaybackView<'_, S>
     where
-        S: PlaybackSessionPort,
+        S: SessionPort,
     {
         self.playback.view()
     }
@@ -169,6 +172,10 @@ impl<S> AppModel<S> {
 
     pub fn workbench(&self) -> &WorkbenchController {
         &self.workbench
+    }
+
+    pub fn workbench_mut(&mut self) -> &mut WorkbenchController {
+        &mut self.workbench
     }
 
     pub fn settings(&self) -> &Settings {
@@ -188,26 +195,23 @@ impl<S> AppModel<S> {
     }
 }
 
-impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
+impl<S: SessionPort> AppModel<S> {
     /// Applies restored startup settings, audio output device, volume, and remembered speed
     /// onto the underlying playback session.
     pub fn apply_startup_session_settings(&mut self) {
         let settings = self.workbench.settings.clone();
         let session = self.playback.session_mut();
-        PlaybackSessionPort::apply_settings(session, &settings);
+        session.apply_settings(&settings);
         if settings.audio_device != "auto" && !settings.audio_device.is_empty() {
-            let _ = PlaybackSessionPort::execute(
-                session,
-                Command::SetAudioDevice(settings.audio_device.clone()),
-            );
+            let _ = session.execute(Command::SetAudioDevice(settings.audio_device.clone()));
         }
         if let Some(vol) = settings.volume {
-            let _ = PlaybackSessionPort::execute(session, Command::SetVolume(vol));
+            let _ = session.execute(Command::SetVolume(vol));
         }
         if (settings.remember_speed || settings.active_preset != "default")
             && let Some(speed) = settings.speed
         {
-            let _ = PlaybackSessionPort::execute(session, Command::SetSpeed(speed));
+            let _ = session.execute(Command::SetSpeed(speed));
         }
     }
 
@@ -224,7 +228,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         window_size_to_save: Option<(f32, f32)>,
         now: Instant,
     ) {
-        let progress = PluginPlayer::progress(self.playback.session());
+        let progress = self.playback.session().progress();
         self.catalog.flush_on_shutdown(
             progress,
             self.workbench.settings.resume_playback,
@@ -232,7 +236,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
             now,
         );
         let (volume, speed) = {
-            let st = PlaybackSessionPort::state(self.playback.session());
+            let st = self.playback.session().state();
             (st.volume, st.speed)
         };
         self.workbench
@@ -282,14 +286,14 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
                 plugins.shutdown();
             },
             || {
-                let progress = PluginPlayer::progress(playback.session());
+                let progress = playback.session().progress();
                 catalog.flush_on_shutdown(
                     progress,
                     workbench.settings.resume_playback,
                     plugins.scoped_released(),
                     now,
                 );
-                let st = PlaybackSessionPort::state(playback.session());
+                let st = playback.session().state();
                 workbench.persist_shutdown_baseline(st.volume, st.speed, window_size_to_save);
             },
             drop_video_surface_first,

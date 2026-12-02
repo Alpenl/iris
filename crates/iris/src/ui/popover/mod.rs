@@ -211,7 +211,7 @@ impl WindowShell {
                 match kind {
                     PopoverKind::Speed => {
                         if let Some(&speed) = SPEED_STEPS.get(idx) {
-                            let out = self.app.set_speed(speed);
+                            let out = self.app.playback_mut().set_speed(speed);
                             self.overlays.popover = None;
                             self.overlays.popover_index = None;
                             self.apply_playback_action(out, cx);
@@ -258,7 +258,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            let out = this.app.set_speed(speed);
+            let out = this.app.playback_mut().set_speed(speed);
             this.overlays.popover = None;
             this.overlays.popover_index = None;
             this.apply_playback_action(out, cx);

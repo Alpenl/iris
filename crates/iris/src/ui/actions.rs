@@ -224,6 +224,7 @@ impl WindowShell {
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
         self.app
+            .workbench()
             .key_hint_string(action_id, platform::IS_MACOS)
             .map(SharedString::from)
     }

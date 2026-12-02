@@ -17,7 +17,7 @@ use iris_core::settings::Settings;
 
 use super::CatalogController;
 use crate::plugins::{
-    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlayer,
+    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SessionPort,
     remote_search_query,
 };
 
@@ -418,7 +418,7 @@ impl CatalogController {
     /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when non-empty,
     /// then active plugin playlist, and finally playable `CatalogItem`s in the active view.
     #[allow(clippy::too_many_arguments)]
-    pub fn step<P: PluginPlayer>(
+    pub fn step<P: SessionPort>(
         &mut self,
         plugins: &mut PluginController,
         player: &mut P,

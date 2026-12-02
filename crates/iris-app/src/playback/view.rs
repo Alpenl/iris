@@ -12,7 +12,7 @@ use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{Chapter, PlaybackState, Session, Track, TrackKind};
 
-use super::PlaybackSessionPort;
+use super::SessionPort;
 
 /// Borrowed, non-blocking read access to the current playback session.
 pub struct PlaybackView<'a, S = Session> {
@@ -27,7 +27,7 @@ impl<S> Clone for PlaybackView<'_, S> {
 
 impl<S> Copy for PlaybackView<'_, S> {}
 
-impl<'a, S: PlaybackSessionPort> PlaybackView<'a, S> {
+impl<'a, S: SessionPort> PlaybackView<'a, S> {
     pub(crate) const fn new(session: &'a S) -> Self {
         Self { session }
     }

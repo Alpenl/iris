@@ -12,7 +12,7 @@ use iris_plugin_host::{
 };
 
 use super::PluginController;
-use super::ports::{PluginBatchOutcome, PluginContext, PluginPlayer, error_code_label};
+use super::ports::{PluginBatchOutcome, PluginContext, SessionPort, error_code_label};
 
 pub const PLUGIN_AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -253,7 +253,7 @@ impl PluginController {
         );
     }
 
-    pub(super) fn is_plugin_actively_playing<P: PluginPlayer>(
+    pub(super) fn is_plugin_actively_playing<P: SessionPort>(
         &self,
         player: &P,
         plugin_id: &str,
@@ -272,7 +272,7 @@ impl PluginController {
         owns_uri || owns_stream
     }
 
-    pub(super) fn flush_idle_github_updates_ref<P: PluginPlayer>(
+    pub(super) fn flush_idle_github_updates_ref<P: SessionPort>(
         &mut self,
         player: &P,
     ) -> PluginBatchOutcome {
@@ -305,7 +305,7 @@ impl PluginController {
         out
     }
 
-    pub(super) fn drain_github_updater_events_ref<P: PluginPlayer>(
+    pub(super) fn drain_github_updater_events_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
     ) -> PluginBatchOutcome {

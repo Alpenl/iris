@@ -96,7 +96,7 @@ impl WindowShell {
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.app.set_sidebar_mode(mode);
         if !self.chrome.fullscreen {
-            if let Some(wb) = self.app.ensure_docked_directory_open() {
+            if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
                 self.apply_workbench_changes(wb, None, cx);
             }
         } else {
@@ -140,7 +140,7 @@ impl WindowShell {
         }
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(outcome.workbench, Some(window), cx);
-        self.rebuild_directory_rows();
+        self.sync_favorite_scan_handle();
         self.ensure_filmstrip_thumbnails(cx);
         self.overlays.popover = None;
         self.sync_view_timer(cx);
@@ -174,7 +174,7 @@ impl WindowShell {
         }
         self.apply_plugin_outcome(saved.switched.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(saved.switched.workbench, Some(window), cx);
-        self.rebuild_directory_rows();
+        self.sync_favorite_scan_handle();
         self.ensure_filmstrip_thumbnails(cx);
         self.overlays.popover = None;
         self.sync_view_timer(cx);
@@ -217,7 +217,7 @@ impl WindowShell {
                 self.show_error_toast(super::strings::errors::player_action_error(err), cx);
             }
             self.apply_plugin_outcome(switched.plugin_outcome, Some(window), cx);
-            self.rebuild_directory_rows();
+            self.sync_favorite_scan_handle();
             self.ensure_filmstrip_thumbnails(cx);
             self.sync_view_timer(cx);
         }

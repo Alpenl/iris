@@ -9,15 +9,15 @@ use iris_core::player::{Command, SessionEvent, TrackKind};
 use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
 use super::ports::{
-    EofOutcome, NowPlayingSnapshot, PlaybackDomainChanges, PlaybackEventReport,
-    PlaybackSessionPort, SubtitleFlushOutcome, track_label,
+    EofOutcome, NowPlayingSnapshot, PlaybackDomainChanges, PlaybackEventReport, SessionPort,
+    SubtitleFlushOutcome, track_label,
 };
 use super::state::{
     NOW_PLAYING_MIN_INTERVAL, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW,
     compute_now_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
 
-impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
+impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Applies a batch of session updates and returns pure domain changes, target
     /// sleep-preventer / NowPlaying updates, EOF outcome, and deferred OSD messages.
     pub fn process_session_updates(

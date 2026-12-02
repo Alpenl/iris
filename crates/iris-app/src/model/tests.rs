@@ -17,8 +17,8 @@ use iris_core::bookmarks::LocationStore;
 use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
-    PlaybackState, ScopedPlayback, SessionEvent, Track, TrackKind,
+    Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackState, ScopedPlayback,
+    SessionEvent, Track, TrackKind,
 };
 use iris_core::preset::{PresetCaptureScope, SidebarMode};
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
@@ -28,11 +28,13 @@ use iris_plugin_host::PluginHost;
 
 use super::AppModel;
 use crate::catalog::CatalogController;
-use crate::playback::{PlaybackOrchestrator, PlaybackSessionPort, WindowShutdownCoordinator};
+use crate::playback::{
+    PlaybackOrchestrator, PlayerProgress, SessionPort, WindowShutdownCoordinator,
+};
 use crate::plugins::{
-    ActiveStreamMeta, PlayerProgress, PluginController, PluginModalState, PluginPlayer,
-    find_plugin_playlist_index, remote_search_query, resolve_playlist_current,
-    should_record_progress, should_suppress_playback_error_toast,
+    ActiveStreamMeta, PluginController, PluginModalState, find_plugin_playlist_index,
+    remote_search_query, resolve_playlist_current, should_record_progress,
+    should_suppress_playback_error_toast,
 };
 use crate::workbench::StartupWorkbench;
 
@@ -101,7 +103,7 @@ impl MockAppSession {
     }
 }
 
-impl PlaybackSessionPort for MockAppSession {
+impl SessionPort for MockAppSession {
     type Update = SessionEvent;
 
     fn coalesce_updates(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {
@@ -221,45 +223,9 @@ impl PlaybackSessionPort for MockAppSession {
         self.shutdown_count.set(self.shutdown_count.get() + 1);
         self.trace.borrow_mut().push("session_shutdown");
     }
-}
-
-impl PluginPlayer for MockAppSession {
-    fn current_local_path(&self) -> Option<&Path> {
-        self.local_path.as_deref()
-    }
-
-    fn current_media_uri(&self) -> Option<MediaUri> {
-        self.local_path.clone().map(MediaUri::Local)
-    }
-
-    fn current_title(&self) -> Option<&str> {
-        self.title.as_deref()
-    }
-
-    fn may_share_current_identity(&self) -> bool {
-        !self.private_identity
-    }
-
-    fn state(&self) -> &PlaybackState {
-        &self.state
-    }
 
     fn has_scoped_stream(&self) -> bool {
         self.has_scoped
-    }
-
-    fn playback_snapshot_input(&self) -> PlaybackSnapshotInput {
-        PlaybackSnapshotInput {
-            kind: self.kind,
-            media_uri: self.local_path.clone().map(MediaUri::Local),
-            current_title: self.title.clone(),
-            position: self.state.time_pos,
-            duration: self.state.duration,
-            paused: self.state.paused,
-            volume: self.state.volume,
-            speed: self.state.speed,
-            ..Default::default()
-        }
     }
 
     fn progress(&self) -> Option<PlayerProgress> {
@@ -269,10 +235,6 @@ impl PluginPlayer for MockAppSession {
             dur: self.state.duration,
             eof: self.state.ended,
         })
-    }
-
-    fn execute(&mut self, command: Command) -> Result<()> {
-        PlaybackSessionPort::execute(self, command)
     }
 
     fn open_scoped(
@@ -312,8 +274,6 @@ impl PluginPlayer for MockAppSession {
     fn set_monitor_lut(&mut self, _filter: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
         Ok(())
     }
-
-    fn flush_deferred(&mut self) {}
 }
 
 fn build_test_app_model(
@@ -400,9 +360,9 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
         1.0,
         "deleting active custom preset rolls speed back to personal baseline"
     );
-    assert!(app.set_speed(1.25).error.is_none());
+    assert!(app.playback_mut().set_speed(1.25).error.is_none());
 
-    // 3.Playback & track settings forward to `PlaybackSessionPort` AND persist clean baseline.
+    // 3. Playback & track settings forward to `SessionPort` AND persist clean baseline.
     app.set_hwdec(Hwdec::Off);
     app.set_sub_lang(SubLang::En);
     app.step_sub_scale(0.1);
@@ -418,8 +378,8 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
     assert!(now_fav);
 
     // 4. `ResetAppearance` restores Graphite defaults and keeps `WindowSession` healthy.
-    app.set_theme_id("oled");
-    app.toggle_floating_dock();
+    app.workbench_mut().set_theme_id("oled");
+    app.workbench_mut().toggle_floating_dock();
     let reset = app.reset_appearance(now);
     assert!(reset.workbench.theme_changed);
     assert_eq!(app.settings().theme_id, "graphite");

@@ -42,7 +42,7 @@ pub(super) fn render_sub_popover(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            let out = this.app.select_subtitle(id);
+            let out = this.app.playback_mut().select_subtitle(id);
             this.overlays.popover = None;
             this.apply_playback_action(out, cx);
             this.notify_ui(cx);
@@ -73,7 +73,7 @@ pub(super) fn render_sub_popover(
             .border_b_1()
             .border_color(t.line)
             .on_click(model_listener(model, |this, _, _, cx| {
-                let out = this.app.toggle_subtitles();
+                let out = this.app.playback_mut().toggle_subtitles();
                 this.apply_playback_action(out, cx);
                 this.overlays.popover = None;
                 this.notify_ui(cx);
@@ -101,17 +101,17 @@ pub(super) fn render_sub_popover(
                     delay.abs() > 0.001,
                     t,
                     model_listener(model, |this, _, _, cx| {
-                        let out = this.app.adjust_sub_delay(-0.1);
+                        let out = this.app.playback_mut().adjust_sub_delay(-0.1);
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     }),
                     model_listener(model, |this, _, _, cx| {
-                        let out = this.app.adjust_sub_delay(0.1);
+                        let out = this.app.playback_mut().adjust_sub_delay(0.1);
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     }),
                     model_listener(model, |this, _, _, cx| {
-                        let out = this.app.reset_sub_delay();
+                        let out = this.app.playback_mut().reset_sub_delay();
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     }),
@@ -166,7 +166,7 @@ pub(super) fn render_audio_popover(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            let out = this.app.select_audio(id);
+            let out = this.app.playback_mut().select_audio(id);
             this.overlays.popover = None;
             this.apply_playback_action(out, cx);
             this.notify_ui(cx);

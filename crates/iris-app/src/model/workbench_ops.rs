@@ -1,18 +1,19 @@
-//! Workbench settings, sparse preset switching, `ResetAppearance`, effective chrome
-//! queries, and shortcut recording commands on [`super::AppModel`].
+//! Cross-controller workbench coordination on [`super::AppModel`]: sparse preset
+//! switching, `ResetAppearance`, effective chrome overrides, and settings synced to
+//! playback/updater. Single-controller workbench mutations live on
+//! [`crate::workbench::WorkbenchController`] via [`AppModel::workbench_mut`].
 
 use std::time::Instant;
 
 use iris_api::UiThemeSpec;
-use iris_core::keymap::KeymapScheme;
 use iris_core::player::Command;
 use iris_core::preset::{PresetCaptureScope, PresetLayout, SidebarMode};
-use iris_core::settings::{AutoUpdateMode, Hwdec, OnEof, PhotoDefault, Side, SubLang, VideoWheel};
+use iris_core::settings::{AutoUpdateMode, Hwdec, OnEof, SubLang};
 
 use super::AppModel;
-use crate::playback::{PlaybackActionOutcome, PlaybackSessionPort};
-use crate::plugins::{PluginBatchOutcome, PluginPlayer};
-use crate::workbench::{ShortcutRecordOutcome, WorkbenchDomainChanges};
+use crate::playback::{PlaybackActionOutcome, SessionPort};
+use crate::plugins::PluginBatchOutcome;
+use crate::workbench::WorkbenchDomainChanges;
 
 /// Combined multi-domain outcome of switching workspace presets (`activate_preset`).
 #[derive(Debug)]
@@ -105,83 +106,12 @@ impl<S> AppModel<S> {
         })
     }
 
-    pub fn next_preset_id(&self) -> String {
-        self.workbench.next_preset_id()
-    }
-
-    pub fn key_hint_string(&self, action_id: &str, is_macos: bool) -> Option<String> {
-        self.workbench.key_hint_string(action_id, is_macos)
-    }
-
-    pub fn set_theme_id(&mut self, theme_id: &str) -> WorkbenchDomainChanges {
-        self.workbench.set_theme_id(theme_id)
-    }
-
-    pub fn step_ui_font_scale(&mut self, delta: f32) -> WorkbenchDomainChanges {
-        self.workbench.step_ui_font_scale(delta)
-    }
-
-    pub fn reset_ui_font_scale(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.reset_ui_font_scale()
-    }
-
-    pub fn set_directory_side(&mut self, side: Side) -> Option<WorkbenchDomainChanges> {
-        self.workbench.set_directory_side(side)
-    }
-
-    pub fn step_directory_width(&mut self, delta: f32) -> WorkbenchDomainChanges {
-        self.workbench.step_directory_width(delta)
-    }
-
-    pub fn reset_directory_width(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.reset_directory_width()
-    }
-
-    pub fn drag_sidebar_width(
-        &mut self,
-        pointer_x: f32,
-        viewport_w: f32,
-        start_x: f32,
-        start_w: f32,
-    ) -> WorkbenchDomainChanges {
-        self.workbench
-            .drag_sidebar_width(pointer_x, viewport_w, start_x, start_w)
-    }
-
-    pub fn commit_directory_width(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.commit_directory_width()
-    }
-
-    pub fn toggle_docked_directory(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.workbench.toggle_docked_directory()
-    }
-
-    pub fn ensure_docked_directory_open(&mut self) -> Option<WorkbenchDomainChanges> {
-        self.workbench.ensure_docked_directory_open()
-    }
-
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
         self.catalog.set_sidebar_mode(mode);
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
         self.catalog.cycle_sidebar_mode()
-    }
-
-    pub fn toggle_floating_dock(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_floating_dock()
-    }
-
-    pub fn toggle_compact_controls(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_compact_controls()
-    }
-
-    pub fn toggle_show_titlebar_meta(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_show_titlebar_meta()
-    }
-
-    pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_remember_window_size()
     }
 
     pub fn set_auto_update_mode(
@@ -205,104 +135,9 @@ impl<S> AppModel<S> {
         }
         Some(changes)
     }
-
-    pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.workbench.toggle_always_on_top()
-    }
-
-    pub fn toggle_dock_button_visibility(&mut self, button_id: &str) -> WorkbenchDomainChanges {
-        self.workbench.toggle_dock_button_visibility(button_id)
-    }
-
-    pub fn set_seek_step(&mut self, secs: f64) -> WorkbenchDomainChanges {
-        self.workbench.set_seek_step(secs)
-    }
-
-    pub fn toggle_single_click_pause(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_single_click_pause()
-    }
-
-    pub fn toggle_resume_playback(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_resume_playback()
-    }
-
-    pub fn toggle_remember_speed(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_remember_speed()
-    }
-
-    pub fn toggle_screenshot_subs(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.toggle_screenshot_subs()
-    }
-
-    pub fn set_video_wheel(&mut self, val: VideoWheel) -> WorkbenchDomainChanges {
-        self.workbench.set_video_wheel(val)
-    }
-
-    pub fn set_fullscreen_hide_ms(&mut self, ms: u64) -> WorkbenchDomainChanges {
-        self.workbench.set_fullscreen_hide_ms(ms)
-    }
-
-    pub fn set_photo_default(&mut self, val: PhotoDefault) -> WorkbenchDomainChanges {
-        self.workbench.set_photo_default(val)
-    }
-
-    pub fn set_photo_double_click_actual(&mut self, val: bool) -> WorkbenchDomainChanges {
-        self.workbench.set_photo_double_click_actual(val)
-    }
-
-    pub fn toggle_photo_filmstrip(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.workbench.toggle_photo_filmstrip()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_shortcut_keystroke(
-        &mut self,
-        target_id: &str,
-        context_pred: &str,
-        key: &str,
-        modifiers_cmd: bool,
-        modifiers_ctrl: bool,
-        modifiers_alt: bool,
-        modifiers_shift: bool,
-        is_macos: bool,
-    ) -> ShortcutRecordOutcome {
-        self.workbench.record_shortcut_keystroke(
-            target_id,
-            context_pred,
-            key,
-            modifiers_cmd,
-            modifiers_ctrl,
-            modifiers_alt,
-            modifiers_shift,
-            is_macos,
-        )
-    }
-
-    pub fn record_normalized_shortcut(
-        &mut self,
-        target_id: &str,
-        context_pred: &str,
-        spec: &str,
-        is_macos: bool,
-    ) -> ShortcutRecordOutcome {
-        self.workbench
-            .record_normalized_shortcut(target_id, context_pred, spec, is_macos)
-    }
-
-    pub fn reset_shortcut_binding(&mut self, target_id: &str) -> WorkbenchDomainChanges {
-        self.workbench.reset_shortcut_binding(target_id)
-    }
-
-    pub fn reset_all_shortcuts(&mut self) -> WorkbenchDomainChanges {
-        self.workbench.reset_all_shortcuts()
-    }
-
-    pub fn set_keymap_scheme(&mut self, scheme: KeymapScheme) -> WorkbenchDomainChanges {
-        self.workbench.set_keymap_scheme(scheme)
-    }
 }
 
-impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
+impl<S: SessionPort> AppModel<S> {
     pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
         let changes = self.workbench.set_on_eof(val);
         self.playback.session_mut().set_on_eof_loop(val);
@@ -408,8 +243,8 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
                 self.workbench.settings.sort_order,
             )
         {
-            let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
-            let cur_local = PlaybackSessionPort::current(self.playback.session());
+            let cur_uri = self.playback.session().current_media_uri();
+            let cur_local = self.playback.session().current();
             self.catalog.set_sort(
                 self.workbench.settings.sort_by,
                 self.workbench.settings.sort_order,
@@ -432,6 +267,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
 
         let active_settings = self.workbench.settings.clone();
         self.playback.session_mut().apply_settings(&active_settings);
+        self.reconcile_plugin_outcome(&mut plugin_outcome);
         let mut workbench = step.changes;
         if plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed {
             workbench.theme_changed = true;
@@ -460,7 +296,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         now: Instant,
     ) -> PresetSaveOutcome {
         let (speed, aspect) = {
-            let st = PlaybackSessionPort::state(self.playback.session());
+            let st = self.playback.session().state();
             (st.speed, st.aspect)
         };
         let saved = self.workbench.capture_and_save_custom_preset(
@@ -490,7 +326,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         window_size: Option<(f32, f32)>,
     ) -> Option<WorkbenchDomainChanges> {
         let (speed, aspect) = {
-            let st = PlaybackSessionPort::state(self.playback.session());
+            let st = self.playback.session().state();
             (st.speed, st.aspect)
         };
         self.workbench.update_custom_preset(
@@ -533,10 +369,11 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         let plugins = &mut self.plugins;
         let player = self.playback.session_mut();
         let settings = &mut self.workbench.settings;
-        let (cleared_sidebar_plugins, plugin_outcome) =
+        let (cleared_sidebar_plugins, mut plugin_outcome) =
             self.catalog.with_plugin_parts(|store, active_source| {
                 plugins.reset_theme_plugins_and_modals(player, store, settings, active_source, now)
             });
+        self.reconcile_plugin_outcome(&mut plugin_outcome);
         let workbench = self.workbench.finish_appearance_reset();
         ResetAppearanceOutcome {
             cleared_sidebar_plugins,

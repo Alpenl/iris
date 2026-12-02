@@ -18,7 +18,7 @@ use iris_plugin_host::{
     PluginHost, PollReport, ReadyEffect, WindowSession, annotation_error_code,
 };
 
-use super::ports::{PluginBatchOutcome, PluginPlayer, PluginSideEffect, error_code_label};
+use super::ports::{PluginBatchOutcome, PluginSideEffect, SessionPort, error_code_label};
 
 /// Prepared arguments needed to spawn a background host annotation job on a UI executor.
 pub type PendingHostAnnotation = (
@@ -53,7 +53,7 @@ impl AnnotationJobState {
     pub fn begin(
         &mut self,
         host: &PluginHost,
-        player: &impl PluginPlayer,
+        player: &impl SessionPort,
         store: &Store,
         edit: Option<StoreAnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
@@ -136,7 +136,7 @@ pub(super) enum EnhancementStep {
     NestedReports(Vec<PollReport>, PluginBatchOutcome),
 }
 
-pub(super) fn execute_enhancement_step<P: PluginPlayer>(
+pub(super) fn execute_enhancement_step<P: SessionPort>(
     window: &mut WindowSession,
     player: &P,
     store: &Store,
@@ -172,7 +172,7 @@ pub(super) fn execute_enhancement_step<P: PluginPlayer>(
     }
 }
 
-pub(super) fn apply_ready_effect_step<P: PluginPlayer>(
+pub(super) fn apply_ready_effect_step<P: SessionPort>(
     window: &mut WindowSession,
     player: &mut P,
     store: &mut Store,

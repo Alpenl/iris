@@ -377,7 +377,7 @@ impl WindowShell {
                 cx,
             ),
             PaletteTarget::Theme(id) => {
-                let wb = self.app.set_theme_id(id);
+                let wb = self.app.workbench_mut().set_theme_id(id);
                 self.apply_workbench_changes(wb, Some(window), cx);
             }
             PaletteTarget::OpenUrl => {

@@ -44,7 +44,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.cycle_ab_loop();
+        let out = self.app.playback_mut().cycle_ab_loop();
         self.apply_playback_action(out, cx);
     }
 
@@ -54,12 +54,12 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.clear_ab_loop();
+        let out = self.app.playback_mut().clear_ab_loop();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.toggle_pause();
+        let out = self.app.playback_mut().toggle_pause();
         self.apply_playback_action(out, cx);
     }
 
@@ -104,7 +104,7 @@ impl WindowShell {
     }
 
     pub(super) fn frame_back(&mut self, _: &FrameBack, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.frame_step(false);
+        let out = self.app.playback_mut().frame_step(false);
         self.apply_playback_action(out, cx);
     }
 
@@ -114,7 +114,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.frame_step(true);
+        let out = self.app.playback_mut().frame_step(true);
         self.apply_playback_action(out, cx);
     }
 
@@ -127,43 +127,47 @@ impl WindowShell {
     }
 
     pub(super) fn adjust_volume_by(&mut self, delta: f64, cx: &mut Context<Self>) {
-        if let Err(error) = self.app.adjust_volume_by(delta, Instant::now()) {
+        if let Err(error) = self
+            .app
+            .playback_mut()
+            .adjust_volume_by(delta, Instant::now())
+        {
             self.show_toast(format!("操作失败 · {error}"), cx);
         }
     }
 
     pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.toggle_mute();
+        let out = self.app.playback_mut().toggle_mute();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn speed_down(&mut self, _: &SpeedDown, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.step_speed(-1);
+        let out = self.app.playback_mut().step_speed(-1);
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn speed_up(&mut self, _: &SpeedUp, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.step_speed(1);
+        let out = self.app.playback_mut().step_speed(1);
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn reset_speed(&mut self, _: &ResetSpeed, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.reset_speed();
+        let out = self.app.playback_mut().reset_speed();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn toggle_loop(&mut self, _: &ToggleLoop, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.toggle_loop();
+        let out = self.app.playback_mut().toggle_loop();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn toggle_subs(&mut self, _: &ToggleSubs, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.toggle_subtitles();
+        let out = self.app.playback_mut().toggle_subtitles();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn cycle_sub(&mut self, _: &CycleSub, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.cycle_subtitle_track();
+        let out = self.app.playback_mut().cycle_subtitle_track();
         self.apply_playback_action(out, cx);
     }
 
@@ -173,7 +177,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.seek_subtitle_cue(false);
+        let out = self.app.playback_mut().seek_subtitle_cue(false);
         self.apply_playback_action(out, cx);
     }
 
@@ -183,7 +187,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.seek_subtitle_cue(true);
+        let out = self.app.playback_mut().seek_subtitle_cue(true);
         self.apply_playback_action(out, cx);
     }
 
@@ -193,7 +197,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.adjust_sub_delay(-0.1);
+        let out = self.app.playback_mut().adjust_sub_delay(-0.1);
         self.apply_playback_action(out, cx);
     }
 
@@ -203,7 +207,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.adjust_sub_delay(0.1);
+        let out = self.app.playback_mut().adjust_sub_delay(0.1);
         self.apply_playback_action(out, cx);
     }
 
@@ -213,22 +217,22 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.reset_sub_delay();
+        let out = self.app.playback_mut().reset_sub_delay();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn cycle_audio(&mut self, _: &CycleAudio, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.cycle_audio_track();
+        let out = self.app.playback_mut().cycle_audio_track();
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn prev_chapter(&mut self, _: &PrevChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.step_chapter(false);
+        let out = self.app.playback_mut().step_chapter(false);
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn next_chapter(&mut self, _: &NextChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.step_chapter(true);
+        let out = self.app.playback_mut().step_chapter(true);
         self.apply_playback_action(out, cx);
     }
 

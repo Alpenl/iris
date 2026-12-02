@@ -134,15 +134,6 @@ impl WindowShell {
                 false
             }
             OpenUrlOutcome::OpenDirect { url } => {
-                let trimmed = url.trim();
-                if trimmed.contains("://")
-                    && iris_base::net::http_client::validate_stream_url(trimmed).is_err()
-                {
-                    self.overlays.dialog_error =
-                        Some("仅支持合法的 http:// 或 https:// 媒体地址".into());
-                    self.notify_ui(cx);
-                    return false;
-                }
                 self.open_direct_stream_url(&url, None, cx);
                 true
             }

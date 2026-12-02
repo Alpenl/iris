@@ -14,7 +14,7 @@ use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, Store}
 use super::CatalogController;
 use crate::plugins::{
     DEFAULT_PLUGIN_MEDIA_TITLE, PendingHostAnnotation, PlayerProgress, PluginBatchOutcome,
-    PluginController, PluginPlayer, should_record_progress,
+    PluginController, SessionPort, should_record_progress,
 };
 
 /// Interval between periodic background progress flushes during active playback.
@@ -316,7 +316,7 @@ impl CatalogController {
         }
     }
 
-    pub fn begin_host_annotation<P: PluginPlayer>(
+    pub fn begin_host_annotation<P: SessionPort>(
         &self,
         plugins: &mut PluginController,
         player: &P,
