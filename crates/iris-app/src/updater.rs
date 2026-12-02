@@ -14,11 +14,11 @@ use iris_updater::{
 
 pub const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
-/// Pure domain delta produced when an [`UpdaterEvent`] updates [`UpdaterController`].
+/// Domain delta produced when an [`UpdaterEvent`] updates [`UpdaterController`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdaterTransition {
-    pub titlebar_changed: bool,
-    pub settings_changed: bool,
+    pub titlebar_visible_changed: bool,
+    pub state_changed: bool,
     pub toast: Option<(String, bool)>,
 }
 
@@ -129,9 +129,9 @@ impl UpdaterController {
     /// Applies an incoming worker event onto `self.state` and computes minimal UI invalidations.
     pub fn apply_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
         let UpdaterEvent::StateChanged(next) = event;
-        let was_titlebar_visible = shows_in_titlebar(&self.state);
-        let next_titlebar_visible = shows_in_titlebar(&next);
-        let titlebar_changed = was_titlebar_visible || next_titlebar_visible || self.state != next;
+        let state_changed = self.state != next;
+        let titlebar_visible_changed =
+            state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
 
         let toast = match &next {
             UpdaterState::UpToDate {
@@ -191,8 +191,8 @@ impl UpdaterController {
 
         self.state = next;
         UpdaterTransition {
-            titlebar_changed,
-            settings_changed: true,
+            titlebar_visible_changed,
+            state_changed,
             toast,
         }
     }
@@ -298,14 +298,21 @@ mod tests {
             staging_dir: PathBuf::from("/tmp/iris-upd-v0.0.5"),
             payload_path: PathBuf::from("/tmp/iris-upd-v0.0.5/extracted/Iris.app"),
         };
+        // Background check transitions that never appear in the titlebar must not trigger titlebar repaints.
+        let hidden = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
+            manual: false,
+        }));
+        assert!(!hidden.titlebar_visible_changed);
+        assert!(hidden.state_changed);
+
         let delta = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::ReadyToRestart {
             info,
             staged: staged.clone(),
             can_replace_in_place: false,
             fallback_reason: Some("只读测试目录".into()),
         }));
-        assert!(delta.titlebar_changed);
-        assert!(delta.settings_changed);
+        assert!(delta.titlebar_visible_changed);
+        assert!(delta.state_changed);
         assert!(delta.toast.is_some());
 
         assert_eq!(

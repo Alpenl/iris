@@ -14,7 +14,7 @@ use iris_core::library::Kind;
 use iris_core::player::{self, SessionUpdate};
 
 use super::WindowShell;
-use super::views::{DirtyRegions, dirty_regions_for_playback};
+use super::views::should_repaint_playback;
 use crate::platform;
 
 const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
@@ -24,7 +24,6 @@ impl WindowShell {
         let now = Instant::now();
         let report = self.app.process_session_updates(batch, now);
         let changes = report.changes;
-        let mut plugin_dirty = DirtyRegions::NONE;
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
 
@@ -35,7 +34,7 @@ impl WindowShell {
             self.advance_plugin_seek(cx);
         }
         if changes.loaded_or_reconfigured {
-            plugin_dirty = plugin_dirty.union(self.announce_plugin_media_if_loaded(cx));
+            self.announce_plugin_media_if_loaded(cx);
         }
         if changes.seeked || changes.loaded_or_reconfigured {
             self.reconcile_enhancements(cx);
@@ -97,7 +96,7 @@ impl WindowShell {
             }
             if self.plugins().has_state_listeners() {
                 let out = self.app.maybe_tick_plugins(now);
-                plugin_dirty = plugin_dirty.union(self.apply_plugin_outcome(out, None, cx));
+                self.apply_plugin_outcome(out, None, cx);
             }
         }
 
@@ -140,7 +139,7 @@ impl WindowShell {
 
         if changes.pause_or_speed_changed {
             let out = self.app.broadcast_plugin_state_changed(now);
-            plugin_dirty = plugin_dirty.union(self.apply_plugin_outcome(out, None, cx));
+            self.apply_plugin_outcome(out, None, cx);
         }
 
         match report.eof_outcome {
@@ -165,11 +164,15 @@ impl WindowShell {
             );
         }
 
-        let playback_dirty =
-            dirty_regions_for_playback(&changes, tick_dirty, stats_refreshed, self.ui_visibility());
-        let final_dirty = playback_dirty.union(plugin_dirty);
-        if final_dirty.any() {
-            self.notify_regions(final_dirty, cx);
+        if should_repaint_playback(
+            &changes,
+            tick_dirty,
+            stats_refreshed,
+            self.chrome_shown(),
+            self.overlays.settings_open,
+            self.overlays.popover.is_some(),
+        ) {
+            self.notify_ui(cx);
         }
     }
 
@@ -219,7 +222,7 @@ impl WindowShell {
         self.scroll_directory_to_current();
         self.ensure_filmstrip_thumbnails(cx);
         self.sync_now_playing(true);
-        let _ = self.announce_plugin_media_if_loaded(cx);
+        self.announce_plugin_media_if_loaded(cx);
         if self.overlays.info_open {
             self.app.refresh_cached_stats(true, Instant::now());
         }
@@ -266,7 +269,7 @@ impl WindowShell {
         }
         self.active_mut().image.reset();
         self.sync_viewport_effects(cx);
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -326,14 +329,7 @@ impl WindowShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.app.maybe_show_loading_indicator(generation) {
-                    this.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            viewport: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    this.notify_ui(cx);
                 }
             });
         })
@@ -415,7 +411,7 @@ impl WindowShell {
                     let changed = this.catalog_ui.thumbs.finish(batch_gen, path, decoded);
                     this.pump_thumbnail_queue(cx);
                     if changed && this.chrome_shown() && this.settings().photo_filmstrip {
-                        this.notify_viewport(cx);
+                        this.notify_ui(cx);
                     }
                 });
             })

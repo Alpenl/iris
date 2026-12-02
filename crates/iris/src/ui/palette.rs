@@ -20,7 +20,7 @@ use super::actions::{
 use super::kit::badge_pill;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::state::{BuiltinDialog, SettingsTab};
-use super::views::{DirtyRegions, model_listener};
+use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{BUILTIN_THEMES, FONT_MONO, ThemeTokens};
@@ -297,7 +297,7 @@ impl WindowShell {
         let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
         self.overlays.palette_index = next;
         self.overlays.palette_scroll.scroll_to_item(next);
-        self.notify_root(cx);
+        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn execute_palette_selected(
@@ -323,14 +323,7 @@ impl WindowShell {
         self.overlays.palette_open = false;
         self.text_inputs.palette_input.clear();
         self.focus.focus(window);
-        self.notify_regions(
-            DirtyRegions {
-                root: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
 
         match target {
             PaletteTarget::Host(id) => match id {
@@ -354,39 +347,15 @@ impl WindowShell {
                 "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
                 "settings" => {
                     self.overlays.open_settings(None);
-                    self.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            settings: true,
-                            dock: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    self.notify_ui(cx);
                 }
                 "shortcuts" => {
                     self.overlays.open_settings(Some(SettingsTab::Shortcuts));
-                    self.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            settings: true,
-                            dock: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    self.notify_ui(cx);
                 }
                 "plugins" => {
                     self.overlays.open_settings(Some(SettingsTab::Plugins));
-                    self.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            settings: true,
-                            dock: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    self.notify_ui(cx);
                 }
                 "check_updates" => self.trigger_manual_update_check(cx),
                 "apply_update" => self.apply_ready_update_and_restart(cx),
@@ -409,8 +378,7 @@ impl WindowShell {
             ),
             PaletteTarget::Theme(id) => {
                 let wb = self.app.set_theme_id(id);
-                let regions = self.apply_workbench_changes(wb, Some(window), cx);
-                self.notify_regions(regions, cx);
+                self.apply_workbench_changes(wb, Some(window), cx);
             }
             PaletteTarget::OpenUrl => {
                 self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
@@ -465,14 +433,7 @@ pub(super) fn render_command_palette(
                 this.text_inputs.palette_input.clear();
                 this.focus.focus(w);
                 cx.stop_propagation();
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }),
         )
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

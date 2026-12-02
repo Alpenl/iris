@@ -116,13 +116,6 @@ impl WorkbenchController {
     }
 
     const fn keymap_domain_changes() -> WorkbenchDomainChanges {
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            keymap_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::keymap()
     }
 }

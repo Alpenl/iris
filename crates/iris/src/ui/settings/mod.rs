@@ -1,4 +1,4 @@
-//! In-window centered modal settings center (`SettingsPanel`) built on
+//! In-window centered modal settings center built on
 //! `kit::modal::modal_shell` with a 7-tab left navigation rail.
 
 mod appearance;
@@ -19,7 +19,7 @@ use super::WindowShell;
 use super::kit::list_row::select_row;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::state::SettingsTab;
-use super::views::{DirtyRegions, model_listener};
+use super::views::model_listener;
 use crate::theme::ThemeTokens;
 
 const NAV_TABS: &[(SettingsTab, &str)] = &[
@@ -32,11 +32,11 @@ const NAV_TABS: &[(SettingsTab, &str)] = &[
     (SettingsTab::Shortcuts, "快捷键"),
 ];
 
-pub(in crate::ui) fn render_settings_entity(
+pub(in crate::ui) fn render_settings(
     model: &Entity<WindowShell>,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
@@ -108,14 +108,7 @@ pub(in crate::ui) fn render_settings_entity(
                     this.focus.focus(w);
                 }
                 this.overlays.settings_tab = tab;
-                this.notify_regions(
-                    DirtyRegions {
-                        root: was_recording,
-                        settings: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }))
         }));
 
@@ -156,14 +149,7 @@ pub(in crate::ui) fn render_settings_entity(
         this.overlays.settings_open = false;
         this.focus.focus(w);
         this.bump_activity(cx);
-        this.notify_regions(
-            DirtyRegions {
-                root: true,
-                settings: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        this.notify_ui(cx);
     });
 
     modal_shell(

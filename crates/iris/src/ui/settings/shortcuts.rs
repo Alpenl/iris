@@ -12,7 +12,7 @@ use iris_core::keymap::{self, KeymapScheme};
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented};
 use super::super::kit::{badge_pill, section_label};
-use super::super::views::{DirtyRegions, model_listener};
+use super::super::views::model_listener;
 use crate::platform::IS_MACOS;
 use crate::theme::{FONT_MONO, FONT_UI, ThemeTokens};
 
@@ -61,14 +61,7 @@ impl WindowShell {
                 self.overlays.shortcut_conflict = None;
                 self.focus.focus(w);
                 cx.stop_propagation();
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        settings: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                self.notify_ui(cx);
                 return;
             }
             ShortcutRecordOutcome::PassThroughReserved(_) => return,
@@ -77,15 +70,14 @@ impl WindowShell {
                     super::super::strings::actions::describe_conflict(&target, self.presets());
                 let warn = format!("无法绑定 {display}：与「{other}」冲突，请选择其他按键");
                 self.overlays.shortcut_conflict = Some(warn.clone());
-                self.notify_settings(cx);
+                self.notify_ui(cx);
                 self.show_error_toast(warn, cx);
             }
             ShortcutRecordOutcome::Bound { display, changes } => {
                 self.overlays.recording_shortcut = None;
                 self.overlays.shortcut_conflict = None;
                 self.focus.focus(w);
-                let regions = self.apply_workbench_changes(changes, Some(w), cx);
-                self.notify_regions(regions, cx);
+                self.apply_workbench_changes(changes, Some(w), cx);
                 self.show_toast(format!("已绑定快捷键 · {display}"), cx);
             }
         }
@@ -191,8 +183,7 @@ fn scheme_header(
                     this.overlays.shortcut_conflict = None;
                     let wb = this.app.reset_all_shortcuts();
                     this.focus.focus(w);
-                    let regions = this.apply_workbench_changes(wb, Some(w), cx);
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, Some(w), cx);
                     this.show_toast("已将全部快捷键恢复为当前方案默认值", cx);
                 }),
             ),
@@ -213,8 +204,7 @@ fn scheme_header(
             }
             this.overlays.shortcut_conflict = None;
             let wb = this.app.set_keymap_scheme(scheme);
-            let regions = this.apply_workbench_changes(wb, Some(w), cx);
-            this.notify_regions(regions, cx);
+            this.apply_workbench_changes(wb, Some(w), cx);
             this.show_toast(
                 format!(
                     "已切换快捷键方案 · {}",
@@ -250,14 +240,7 @@ fn recording_banner(
                 |this, _, w, cx| {
                     this.overlays.recording_shortcut = None;
                     this.focus.focus(w);
-                    this.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            settings: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    this.notify_ui(cx);
                 },
             )),
         )
@@ -271,7 +254,7 @@ fn conflict_banner(model: &Entity<WindowShell>, msg: String, t: ThemeTokens) -> 
                 model,
                 |this, _, _, cx| {
                     this.overlays.shortcut_conflict = None;
-                    this.notify_settings(cx);
+                    this.notify_ui(cx);
                 },
             )),
         )
@@ -452,8 +435,7 @@ fn render_shortcut_recorder_row(
                                     this.focus.focus(w);
                                 }
                                 let wb = this.app.reset_shortcut_binding(&id_reset);
-                                let regions = this.apply_workbench_changes(wb, Some(w), cx);
-                                this.notify_regions(regions, cx);
+                                this.apply_workbench_changes(wb, Some(w), cx);
                             },
                         )),
                     )
@@ -506,14 +488,7 @@ fn render_shortcut_recorder_row(
                                     Some((id_rec.clone(), context_pred.clone()));
                                 this.text_inputs.recorder_focus.focus(w);
                             }
-                            this.notify_regions(
-                                DirtyRegions {
-                                    root: true,
-                                    settings: true,
-                                    ..DirtyRegions::NONE
-                                },
-                                cx,
-                            );
+                            this.notify_ui(cx);
                         }))
                         .child(key_text),
                 ),

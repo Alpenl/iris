@@ -96,27 +96,18 @@ impl WindowShell {
 
     pub(super) fn advance_plugin_media(&mut self, cx: &mut Context<Self>) -> bool {
         let (ok, out) = self.app.advance_plugin_media();
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
         ok
     }
 
     pub(super) fn advance_plugin_seek(&mut self, cx: &mut Context<Self>) {
         let out = self.app.advance_plugin_seek(Instant::now());
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
-    pub(super) fn announce_plugin_media_if_loaded(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> super::views::DirtyRegions {
+    pub(super) fn announce_plugin_media_if_loaded(&mut self, cx: &mut Context<Self>) {
         let out = self.app.announce_plugin_media_if_loaded(Instant::now());
-        self.apply_plugin_outcome(out, None, cx)
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     fn desired_view_timers(&self) -> BTreeMap<ViewTimerSlot, (String, u32)> {
@@ -163,10 +154,7 @@ impl WindowShell {
                                 &expected_spec.0,
                                 Instant::now(),
                             );
-                            let regions = this.apply_plugin_outcome(out, None, cx);
-                            if regions.any() {
-                                this.notify_regions(regions, cx);
-                            }
+                            this.apply_plugin_outcome(out, None, cx);
                             true
                         })
                         .unwrap_or(false)

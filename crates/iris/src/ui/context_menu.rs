@@ -17,7 +17,7 @@ use super::actions::{
 };
 use super::kit::modal::{menu_divider, menu_row};
 use super::state::BuiltinDialog;
-use super::views::{DirtyRegions, model_listener};
+use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::REVEAL_IN_FILE_MANAGER_LABEL;
 use crate::theme::ThemeTokens;
@@ -94,7 +94,7 @@ pub(super) fn render_context_menu(
                 )
                 .on_click(model_listener(model, move |this, _, window, cx| {
                     this.overlays.context_menu = None;
-                    this.notify_root(cx);
+                    this.notify_ui(cx);
                     this.invoke_plugin_command(&pid, &cid, window, cx);
                 }))
                 .into_any_element(),
@@ -116,7 +116,7 @@ pub(super) fn render_context_menu(
             model_listener(model, |this, _, _, cx| {
                 this.overlays.context_menu = None;
                 cx.stop_propagation();
-                this.notify_root(cx);
+                this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
@@ -124,7 +124,7 @@ pub(super) fn render_context_menu(
             model_listener(model, |this, _, _, cx| {
                 this.overlays.context_menu = None;
                 cx.stop_propagation();
-                this.notify_root(cx);
+                this.notify_ui(cx);
             }),
         )
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -175,7 +175,7 @@ fn viewport_context_items(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 this.toggle_pause(&TogglePause, w, cx);
             }))
             .into_any_element(),
@@ -195,7 +195,7 @@ fn viewport_context_items(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 this.toggle_loop(&ToggleLoop, w, cx);
             }))
             .into_any_element(),
@@ -212,7 +212,7 @@ fn viewport_context_items(
                 )
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.overlays.context_menu = None;
-                    this.notify_root(cx);
+                    this.notify_ui(cx);
                     this.cycle_ab_loop(&CycleAbLoop, w, cx);
                 }))
                 .into_any_element(),
@@ -229,7 +229,7 @@ fn viewport_context_items(
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.overlays.context_menu = None;
-                        this.notify_root(cx);
+                        this.notify_ui(cx);
                         this.clear_ab_loop(&ClearAbLoop, w, cx);
                     }))
                     .into_any_element(),
@@ -254,7 +254,7 @@ fn viewport_context_items(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 this.cycle_aspect(&CycleAspect, w, cx);
             }))
             .into_any_element(),
@@ -272,7 +272,7 @@ fn viewport_context_items(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 this.rotate_cw(&RotateCw, w, cx);
             }))
             .into_any_element(),
@@ -288,7 +288,7 @@ fn viewport_context_items(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 this.take_screenshot(&TakeScreenshot, w, cx);
             }))
             .into_any_element(),
@@ -306,7 +306,7 @@ fn viewport_context_items(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 this.toggle_info(&ToggleInfo, w, cx);
             }))
             .into_any_element(),
@@ -325,7 +325,7 @@ fn viewport_context_items(
         )
         .on_click(model_listener(model, |this, _, w, cx| {
             this.overlays.context_menu = None;
-            this.notify_root(cx);
+            this.notify_ui(cx);
             this.open_file(&OpenFile, w, cx);
         }))
         .into_any_element(),
@@ -395,7 +395,7 @@ fn viewport_context_items(
             .on_click(model_listener(model, move |this, _, _, cx| {
                 this.overlays.context_menu = None;
                 cx.reveal_path(&p);
-                this.notify_root(cx);
+                this.notify_ui(cx);
             }))
             .into_any_element(),
         );
@@ -452,7 +452,7 @@ fn media_context_items(
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
                 this.overlays.context_menu = None;
-                this.notify_root(cx);
+                this.notify_ui(cx);
                 if is_folder {
                     match &u {
                         MediaUri::Local(p) => this.open_path(p, cx),
@@ -503,15 +503,7 @@ fn media_context_items(
                         .push_queue_item(QueueItem::new(u_q.clone(), ttl_q.clone(), k));
                     this.show_toast("已加入播放队列", cx);
                 }
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        sidebar: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }))
             .into_any_element(),
         );
@@ -523,14 +515,7 @@ fn media_context_items(
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.overlays.context_menu = None;
                     this.pin_bookmark(ttl_bm.clone(), u_bm.clone(), folder_id.clone(), cx);
-                    this.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            sidebar: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    this.notify_ui(cx);
                 }))
                 .into_any_element(),
         );
@@ -559,15 +544,7 @@ fn media_context_items(
                     this.catalog_ui.favorite_scan = None;
                 }
                 this.scan_visible_favorites(cx);
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        sidebar: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }))
             .into_any_element(),
         );
@@ -587,14 +564,7 @@ fn media_context_items(
             .on_click(model_listener(model, move |this, _, _, cx| {
                 this.overlays.context_menu = None;
                 this.app.reset_progress(&u_rst);
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        sidebar: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }))
             .into_any_element(),
         );
@@ -615,7 +585,7 @@ fn media_context_items(
             .on_click(model_listener(model, move |this, _, _, cx| {
                 this.overlays.context_menu = None;
                 cx.reveal_path(&p);
-                this.notify_root(cx);
+                this.notify_ui(cx);
             }))
             .into_any_element(),
         );

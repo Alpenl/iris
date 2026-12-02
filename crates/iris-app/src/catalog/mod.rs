@@ -4,7 +4,7 @@
 //! and [`Store`] persistence (`last_save`, flush intents, and completion receipts).
 //!
 //! Intentionally free of `gpui` types (`RenderImage`, `Task`, `UniformListScrollHandle`),
-//! window visibility flags, and `DirtyRegions` UI invalidation policies.
+//! window visibility flags, and UI repaint scheduling policies.
 
 mod navigation;
 mod persistence;

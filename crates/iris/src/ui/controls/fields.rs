@@ -17,7 +17,7 @@ use super::super::kit::{
     tip,
 };
 use super::super::state::PopoverKind;
-use super::super::views::{DirtyRegions, model_listener};
+use super::super::views::model_listener;
 use super::{anchor_wrap, dock_sep, render_volume};
 use crate::assets::Icon;
 use crate::theme::{FONT_MONO, ThemeTokens};
@@ -201,14 +201,7 @@ fn speed_button(
                     this.overlays.popover = None;
                     let out = this.app.reset_speed();
                     this.apply_playback_action(out, cx);
-                    this.notify_regions(
-                        DirtyRegions {
-                            root: true,
-                            dock: true,
-                            ..DirtyRegions::NONE
-                        },
-                        cx,
-                    );
+                    this.notify_ui(cx);
                     cx.stop_propagation();
                 }),
             )
@@ -219,7 +212,7 @@ fn speed_button(
                     if step != 0 {
                         let out = this.app.step_speed(step.signum());
                         this.apply_playback_action(out, cx);
-                        this.notify_dock(cx);
+                        this.notify_ui(cx);
                     }
                     cx.stop_propagation();
                 },
@@ -280,7 +273,7 @@ pub(super) fn video_transport(
             .tooltip(tip(tip_lbl, None))
             .on_click(model_listener(model, |this, _, _, cx| {
                 this.chrome.show_remaining = !this.chrome.show_remaining;
-                this.notify_dock(cx);
+                this.notify_ui(cx);
             }))
             .child(div().text_color(t.text).child(format_time(shown_pos)))
             .when(!tiny, |d| {

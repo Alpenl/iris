@@ -1,6 +1,5 @@
 //! Main `IrisWindow` shell and `WindowShell` GPUI adapter around [`iris_app::AppModel`]:
-//! regional GPUI entity wiring, window/focus lifecycle observers, two-phase native shutdown,
-//! and side-effect-free `Render`.
+//! window/focus lifecycle observers, two-phase native shutdown, and side-effect-free `Render`.
 //!
 //! ## Five-Layer Input Priority Stack
 //! 1. **`ShortcutRecorder`** (`KeyContext: ShortcutRecorder + TextInput` when Settings Shortcuts
@@ -56,7 +55,7 @@ use futures::StreamExt;
 use gpui::{
     App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     InteractiveElement, IntoElement, KeyContext, ParentElement, Point, Render, Styled,
-    Subscription, Task, Window, div, prelude::FluentBuilder, px,
+    Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::{
     AppModel, CatalogController, MediaKeyInput, MediaKeyOutcome, PlaybackController, PlaybackView,
@@ -66,7 +65,7 @@ use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
 use iris_core::player::Session;
-use iris_core::preset::{PresetManager, SidebarMode};
+use iris_core::preset::PresetManager;
 use iris_core::settings::{Settings, Side};
 
 pub(crate) use actions::{
@@ -80,10 +79,7 @@ use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
 use state::{CatalogUiState, OverlayState, PopoverKind};
 use viewport::Viewport;
-use views::{
-    DirtyRegions, DockView, PluginPanel, SettingsPanel, Sidebar, UiVisibility, ViewHandles,
-    ViewportView, model_listener,
-};
+use views::model_listener;
 
 use crate::platform::{self, MediaKey, MediaKeyBridge, PinchMonitor, SleepPreventer};
 use crate::theme::{FONT_UI, ThemeTokens};
@@ -103,7 +99,7 @@ pub(in crate::ui) struct WindowShell {
     sleep_preventer: SleepPreventer,
     _pinch_monitor: Option<PinchMonitor>,
     media_keys: Option<MediaKeyBridge>,
-    views: ViewHandles,
+    root_view: Option<WeakEntity<IrisWindow>>,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
     _plugin_events: Task<()>,
@@ -158,7 +154,7 @@ impl WindowShell {
                                 zoom,
                                 pan,
                             ) {
-                                this.notify_viewport_and_dock(cx);
+                                this.notify_ui(cx);
                             }
                         })
                         .is_err()
@@ -358,7 +354,7 @@ impl WindowShell {
             sleep_preventer: SleepPreventer::new(),
             _pinch_monitor: pinch_monitor,
             media_keys,
-            views: ViewHandles::default(),
+            root_view: None,
             _subscriptions: subscriptions,
             _events: events,
             _plugin_events: plugin_events,
@@ -434,67 +430,11 @@ impl WindowShell {
         &mut self.viewport
     }
 
-    pub(in crate::ui) fn ui_visibility(&self) -> UiVisibility {
-        UiVisibility {
-            dock_visible: self.chrome_shown(),
-            sidebar_plugins_visible: self.sidebar_is_visible()
-                && self.catalog().sidebar_mode() == SidebarMode::Plugins,
-            settings_open: self.overlays.settings_open,
-            palette_open: self.overlays.palette_open,
-            popover_open: self.overlays.popover.is_some(),
+    #[inline]
+    pub(in crate::ui) fn notify_ui(&self, cx: &mut App) {
+        if let Some(root) = self.root_view.as_ref().and_then(WeakEntity::upgrade) {
+            cx.notify(root.entity_id());
         }
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_regions(&self, regions: DirtyRegions, cx: &mut App) {
-        self.views.notify(regions, cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_all(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::ALL, cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_root(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::root_only(), cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_sidebar(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::sidebar_only(), cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_plugin_panel(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::plugin_panel_only(), cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_settings(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::settings_only(), cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_viewport(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::viewport_only(), cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_dock(&self, cx: &mut App) {
-        self.notify_regions(DirtyRegions::dock_only(), cx);
-    }
-
-    #[inline]
-    pub(in crate::ui) fn notify_viewport_and_dock(&self, cx: &mut App) {
-        self.notify_regions(
-            DirtyRegions {
-                viewport: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
     }
 
     pub(in crate::ui) fn sync_viewport_effects(&mut self, cx: &mut Context<Self>) {
@@ -509,7 +449,7 @@ impl WindowShell {
                 .toggle_actual_size(viewport, media, scale);
             let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
             let _ = self.app.transform_view(zoom, pan);
-            self.notify_viewport_and_dock(cx);
+            self.notify_ui(cx);
         }
         let t = ThemeTokens::of(cx);
         let floating_dock = self.effective_floating_dock();
@@ -588,10 +528,6 @@ impl Drop for WindowShell {
 
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
-    viewport_view: Entity<ViewportView>,
-    dock_view: Entity<DockView>,
-    sidebar_view: Entity<Sidebar>,
-    settings_view: Entity<SettingsPanel>,
 }
 
 impl IrisWindow {
@@ -604,56 +540,12 @@ impl IrisWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let model = cx.new(|cx| WindowShell::new(session, plugin_host, startup, window, cx));
-        let plugin_panel = cx.new(|_| PluginPanel {
-            model: model.clone(),
-        });
-        let sidebar_view = cx.new(|_| Sidebar {
-            model: model.clone(),
-            plugin_panel: plugin_panel.clone(),
-            floating: false,
-        });
-        let floating_sidebar = cx.new(|_| Sidebar {
-            model: model.clone(),
-            plugin_panel: plugin_panel.clone(),
-            floating: true,
-        });
-        let dock_view = cx.new(|_| DockView {
-            model: model.clone(),
-            floating: false,
-        });
-        let floating_dock = cx.new(|_| DockView {
-            model: model.clone(),
-            floating: true,
-        });
-        let viewport_view = cx.new(|_| ViewportView {
-            model: model.clone(),
-            floating_sidebar: floating_sidebar.clone(),
-            floating_dock: floating_dock.clone(),
-        });
-        let settings_view = cx.new(|_| SettingsPanel {
-            model: model.clone(),
-        });
-        let handles = ViewHandles {
-            root: Some(cx.weak_entity()),
-            docked_sidebar: Some(sidebar_view.downgrade()),
-            floating_sidebar: Some(floating_sidebar.downgrade()),
-            plugin_panel: Some(plugin_panel.downgrade()),
-            settings: Some(settings_view.downgrade()),
-            viewport: Some(viewport_view.downgrade()),
-            docked_dock: Some(dock_view.downgrade()),
-            floating_dock: Some(floating_dock.downgrade()),
-        };
+        let root_view = Some(cx.weak_entity());
         model.update(cx, |m, cx| {
-            m.views = handles;
+            m.root_view = root_view;
             m.finish_startup(initial, window, cx);
         });
-        Self {
-            model,
-            viewport_view,
-            dock_view,
-            sidebar_view,
-            settings_view,
-        }
+        Self { model }
     }
 
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -753,12 +645,8 @@ impl Render for IrisWindow {
                     {
                         return;
                     }
-                    if let Some(prev) = this.text_inputs.active_form_key.take() {
-                        if prev.starts_with("sb:") {
-                            this.notify_plugin_panel(cx);
-                        } else {
-                            this.notify_root(cx);
-                        }
+                    if this.text_inputs.active_form_key.take().is_some() {
+                        this.notify_ui(cx);
                     }
                     this.focus.focus(window);
                 },
@@ -791,17 +679,18 @@ impl Render for IrisWindow {
                 d.child(titlebar::render_titlebar(&self.model, false, cx))
             })
             .child({
-                let sidebar =
-                    (!fullscreen && dir_open).then(|| self.sidebar_view.clone().into_any_element());
+                let sidebar = (!fullscreen && dir_open).then(|| {
+                    sidebar::render_sidebar(&self.model, false, window, cx).into_any_element()
+                });
                 let player = div()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.viewport_view.clone())
+                    .child(viewport::render_viewport(&self.model, window, cx))
                     .when(!fullscreen && !floating_dock, |d| {
-                        d.child(self.dock_view.clone())
+                        d.child(controls::render_dock(&self.model, false, window, cx))
                     })
                     .into_any_element();
                 let row = div().flex_1().min_h(px(0.)).flex();
@@ -841,8 +730,10 @@ impl Render for IrisWindow {
                     cx,
                 ))
             })
-            // Layer 3: modal shells (`SettingsPanel` is an isolated GPUI entity)
-            .when(settings_open, |d| d.child(self.settings_view.clone()))
+            // Layer 3: modal shells
+            .when(settings_open, |d| {
+                d.child(settings::render_settings(&self.model, window, cx))
+            })
             .when(palette_open, |d| {
                 d.child(palette::render_command_palette(&self.model, window, cx))
             })

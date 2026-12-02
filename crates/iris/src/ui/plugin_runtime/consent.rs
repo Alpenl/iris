@@ -4,7 +4,7 @@ use super::super::{
         form::checkbox,
         modal::{ModalCallback, ModalShellSpec, modal_shell},
     },
-    views::{DirtyRegions, model_listener},
+    views::model_listener,
 };
 use crate::theme::ThemeTokens;
 use gpui::{
@@ -21,10 +21,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn review_plugin_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let out = self.app.review_plugin_package(path);
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(in crate::ui) fn choose_plugin_package(&mut self, cx: &mut Context<Self>) {
@@ -55,19 +52,17 @@ impl WindowShell {
         let had_focus_pending = self.plugins().modal().focus_pending();
         let out = self.app.cancel_host_consent();
         let focus_handled = self.plugins().modal().focus_pending();
-        let _ = self.apply_plugin_outcome(out, Some(window), cx);
+        self.apply_plugin_outcome(out, Some(window), cx);
         if !had_focus_pending && !focus_handled {
             self.focus.focus(window);
         }
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn approve_host_consent(&mut self, cx: &mut Context<Self>) {
         let out = self.app.approve_host_consent();
-        let regions = self
-            .apply_plugin_outcome(out, None, cx)
-            .union(DirtyRegions::root_only());
-        self.notify_regions(regions, cx);
+        self.apply_plugin_outcome(out, None, cx);
+        self.notify_ui(cx);
     }
 }
 
@@ -129,7 +124,7 @@ pub(in crate::ui) fn render_host_consent(
                 t,
                 model_listener(model, move |this, _, _, cx| {
                     if this.app.toggle_insecure_auth(origin_id) {
-                        this.notify_root(cx);
+                        this.notify_ui(cx);
                     }
                 }),
             ));
@@ -190,7 +185,7 @@ pub(in crate::ui) fn render_host_consent(
                     t,
                     model_listener(model, move |this, _, _, cx| {
                         if this.app.toggle_keep_identity(review_id) {
-                            this.notify_root(cx);
+                            this.notify_ui(cx);
                         }
                     }),
                 ));
@@ -214,7 +209,7 @@ pub(in crate::ui) fn render_host_consent(
                     t,
                     model_listener(model, move |this, _, _, cx| {
                         if this.app.toggle_keep_identity(review_id) {
-                            this.notify_root(cx);
+                            this.notify_ui(cx);
                         }
                     }),
                 ));

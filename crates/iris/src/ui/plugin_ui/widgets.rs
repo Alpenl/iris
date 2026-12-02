@@ -141,7 +141,7 @@ fn dispatch_widget_value(
         if let Some(act) = explicit_act {
             this.invoke_plugin_widget_action(pid, act, Some(next_val), w, cx);
         } else {
-            this.notify_root(cx);
+            this.notify_ui(cx);
         }
     } else {
         this.invoke_plugin_widget_action(pid, explicit_act.unwrap_or(id), Some(next_val), w, cx);

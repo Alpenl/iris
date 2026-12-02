@@ -63,10 +63,7 @@ pub(in crate::ui) fn render_source_filters(
                                     this.text_inputs.search_open,
                                     Instant::now(),
                                 ) {
-                                    let regions = this.apply_plugin_outcome(out, None, cx);
-                                    if regions.any() {
-                                        this.notify_regions(regions, cx);
-                                    }
+                                    this.apply_plugin_outcome(out, None, cx);
                                 }
                             },
                         ))
@@ -114,7 +111,7 @@ pub(in crate::ui) fn render_url_resolver_choice(
                         model_listener(model, move |this, _, _, cx| {
                             this.set_form_value("url-resolver", &id);
                             this.overlays.dialog_error = None;
-                            this.notify_root(cx);
+                            this.notify_ui(cx);
                         }),
                     )
                 })),
@@ -129,14 +126,11 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let (outcome, batch) = self.app.open_user_url(url, selected, Instant::now());
-        let regions = self.apply_plugin_outcome(batch, None, cx);
+        self.apply_plugin_outcome(batch, None, cx);
         match outcome {
             OpenUrlOutcome::ValidationError(msg) => {
                 self.overlays.dialog_error = Some(msg.into());
-                self.notify_regions(
-                    regions.union(super::super::views::DirtyRegions::root_only()),
-                    cx,
-                );
+                self.notify_ui(cx);
                 false
             }
             OpenUrlOutcome::OpenDirect { url } => {
@@ -146,20 +140,14 @@ impl WindowShell {
                 {
                     self.overlays.dialog_error =
                         Some("仅支持合法的 http:// 或 https:// 媒体地址".into());
-                    self.notify_regions(
-                        regions.union(super::super::views::DirtyRegions::root_only()),
-                        cx,
-                    );
+                    self.notify_ui(cx);
                     return false;
-                }
-                if regions.any() {
-                    self.notify_regions(regions, cx);
                 }
                 self.open_direct_stream_url(&url, None, cx);
                 true
             }
             OpenUrlOutcome::ResolvedByPlugin => {
-                self.notify_all(cx);
+                self.notify_ui(cx);
                 true
             }
         }

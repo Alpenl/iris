@@ -19,7 +19,7 @@ use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FONT_MONO, ThemeTokens};
 
-pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoElement {
+pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoElement + use<> {
     let session = m.playback_view();
     let st = session.state();
     let name = session
@@ -267,7 +267,7 @@ pub(super) fn render_empty_state(
                                     .on_click(model_listener(model, |this, _, _, cx| {
                                         if this.confirm_destructive("clear-recent", cx) {
                                             this.app.clear_recent();
-                                            this.notify_viewport(cx);
+                                            this.notify_ui(cx);
                                             this.show_toast("已清除最近打开记录", cx);
                                         }
                                     })),

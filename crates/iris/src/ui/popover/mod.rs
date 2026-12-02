@@ -13,7 +13,7 @@ use iris_core::player::SPEED_STEPS;
 use super::WindowShell;
 use super::kit::list_row::select_row;
 use super::state::PopoverKind;
-use super::views::{DirtyRegions, model_listener};
+use super::views::model_listener;
 use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
 
 pub(super) fn popover_header(
@@ -159,14 +159,7 @@ pub(super) fn render_popover(
             model_listener(model, |this, _, _, cx| {
                 this.overlays.popover = None;
                 cx.stop_propagation();
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
@@ -174,14 +167,7 @@ pub(super) fn render_popover(
             model_listener(model, |this, _, _, cx| {
                 this.overlays.popover = None;
                 cx.stop_propagation();
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }),
         )
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -215,7 +201,7 @@ impl WindowShell {
                     None => len - 1,
                 };
                 self.overlays.popover_index = Some(next);
-                self.notify_root(cx);
+                self.notify_ui(cx);
                 true
             }
             "enter" => {
@@ -229,7 +215,7 @@ impl WindowShell {
                             self.overlays.popover = None;
                             self.overlays.popover_index = None;
                             self.apply_playback_action(out, cx);
-                            self.notify_dock(cx);
+                            self.notify_ui(cx);
                         }
                     }
                     PopoverKind::Variants => {
@@ -242,7 +228,7 @@ impl WindowShell {
                             self.switch_stream_variant(&vid, cx);
                             self.overlays.popover_index = None;
                             self.show_osd(format!("清晰度 · {vlabel}"), cx);
-                            self.notify_dock(cx);
+                            self.notify_ui(cx);
                         }
                     }
                     _ => return false,
@@ -276,7 +262,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
             this.overlays.popover = None;
             this.overlays.popover_index = None;
             this.apply_playback_action(out, cx);
-            this.notify_dock(cx);
+            this.notify_ui(cx);
         }))
     });
 
@@ -333,7 +319,7 @@ fn render_variants_popover(
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.switch_stream_variant(&vid, cx);
             this.show_osd(format!("清晰度 · {vlabel}"), cx);
-            this.notify_dock(cx);
+            this.notify_ui(cx);
         }))
     });
 

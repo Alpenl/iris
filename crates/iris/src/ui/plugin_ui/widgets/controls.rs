@@ -163,7 +163,7 @@ impl WidgetCx<'_> {
                 this.text_inputs.active_form_key = None;
                 this.focus.focus(w);
             }
-            this.notify_plugin_panel(cx);
+            this.notify_ui(cx);
         });
         let btn_cb = submit_cb.clone();
         let spec =

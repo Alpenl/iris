@@ -20,7 +20,7 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, icon, vstack,
 };
 use super::super::state::{BuiltinDialog, SettingsTab};
-use super::super::views::{DirtyRegions, model_listener};
+use super::super::views::model_listener;
 use super::popover_header;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
@@ -38,7 +38,7 @@ const ASPECT_OPTIONS: &[(&str, AspectMode)] = &[
 impl WindowShell {
     fn apply_video_eq(&mut self, out: PlaybackActionOutcome, cx: &mut Context<Self>) {
         self.apply_playback_action(out, cx);
-        self.notify_dock(cx);
+        self.notify_ui(cx);
     }
 }
 
@@ -143,14 +143,7 @@ fn render_chapter_section(
                 let out = this.app.select_chapter(i);
                 this.overlays.popover = None;
                 this.apply_playback_action(out, cx);
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             }))
             .into_any_element()
         })
@@ -251,7 +244,7 @@ pub(super) fn render_more_popover(
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.overlays.popover = None;
                     this.take_screenshot(&TakeScreenshot, w, cx);
-                    this.notify_dock(cx);
+                    this.notify_ui(cx);
                 })),
             )
         })
@@ -265,7 +258,7 @@ pub(super) fn render_more_popover(
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.overlays.popover = None;
                 this.toggle_info(&ToggleInfo, w, cx);
-                this.notify_root(cx);
+                this.notify_ui(cx);
             })),
         );
 
@@ -291,7 +284,7 @@ pub(super) fn render_more_popover(
                 |this, m, _, cx| {
                     let out = this.app.set_aspect(m);
                     this.apply_playback_action(out, cx);
-                    this.notify_dock(cx);
+                    this.notify_ui(cx);
                 },
             ))
     });
@@ -451,15 +444,7 @@ pub(super) fn render_presets_popover(
                         model,
                         |this, _, _, cx| {
                             this.overlays.open_settings(Some(SettingsTab::Presets));
-                            this.notify_regions(
-                                DirtyRegions {
-                                    root: true,
-                                    settings: true,
-                                    dock: true,
-                                    ..DirtyRegions::NONE
-                                },
-                                cx,
-                            );
+                            this.notify_ui(cx);
                         },
                     )),
                 ),

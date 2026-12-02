@@ -16,12 +16,7 @@ impl WorkbenchController {
         let next = if clean.is_empty() { "graphite" } else { clean };
         self.settings.theme_id = next.to_owned();
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            theme_changed: true,
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::theme()
     }
 
     pub fn step_ui_font_scale(&mut self, delta: f32) -> WorkbenchDomainChanges {
@@ -29,21 +24,13 @@ impl WorkbenchController {
             / 100.)
             .clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            theme_changed: true,
-            settings_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::theme()
     }
 
     pub fn reset_ui_font_scale(&mut self) -> WorkbenchDomainChanges {
         self.settings.ui_font_scale = DEFAULT_UI_FONT_SCALE;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            theme_changed: true,
-            settings_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::theme()
     }
 
     pub fn set_directory_side(&mut self, side: Side) -> Option<WorkbenchDomainChanges> {
@@ -52,42 +39,20 @@ impl WorkbenchController {
         }
         self.settings.directory_side = side;
         self.preset_rt.record_user_edit(&self.settings);
-        Some(WorkbenchDomainChanges {
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            viewport_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        })
+        Some(WorkbenchDomainChanges::layout())
     }
 
     pub fn step_directory_width(&mut self, delta: f32) -> WorkbenchDomainChanges {
         self.settings.directory_width =
             (self.settings.directory_width + delta).clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn reset_directory_width(&mut self) -> WorkbenchDomainChanges {
         self.settings.directory_width = DEFAULT_DIRECTORY_WIDTH;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     /// Updates `directory_width` interactively during drag without disk I/O; call
@@ -111,24 +76,12 @@ impl WorkbenchController {
             MAX_DIRECTORY_WIDTH
         };
         self.settings.directory_width = (start_w + signed).clamp(MIN_DIRECTORY_WIDTH, max);
-        WorkbenchDomainChanges {
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn commit_directory_width(&mut self) -> WorkbenchDomainChanges {
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn toggle_docked_directory(&mut self) -> (bool, WorkbenchDomainChanges) {
@@ -136,14 +89,7 @@ impl WorkbenchController {
         self.preset_rt.record_user_edit(&self.settings);
         (
             self.settings.directory_open,
-            WorkbenchDomainChanges {
-                settings_changed: true,
-                root_layout_changed: true,
-                sidebar_changed: true,
-                dock_changed: true,
-                titlebar_changed: true,
-                ..WorkbenchDomainChanges::empty()
-            },
+            WorkbenchDomainChanges::layout(),
         )
     }
 
@@ -153,54 +99,31 @@ impl WorkbenchController {
         }
         self.settings.directory_open = true;
         self.preset_rt.record_user_edit(&self.settings);
-        Some(WorkbenchDomainChanges {
-            settings_changed: true,
-            root_layout_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        })
+        Some(WorkbenchDomainChanges::layout())
     }
 
     pub fn toggle_floating_dock(&mut self) -> WorkbenchDomainChanges {
         self.settings.floating_dock = !self.settings.floating_dock;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            root_layout_changed: true,
-            viewport_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn toggle_compact_controls(&mut self) -> WorkbenchDomainChanges {
         self.settings.compact_controls = !self.settings.compact_controls;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn toggle_show_titlebar_meta(&mut self) -> WorkbenchDomainChanges {
         self.settings.show_titlebar_meta = !self.settings.show_titlebar_meta;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
         self.settings.remember_window_size = !self.settings.remember_window_size;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_auto_update_mode(&mut self, mode: AutoUpdateMode) -> Option<WorkbenchDomainChanges> {
@@ -209,7 +132,7 @@ impl WorkbenchController {
         }
         self.settings.auto_update = mode;
         self.preset_rt.record_user_edit(&self.settings);
-        Some(WorkbenchDomainChanges::settings_only())
+        Some(WorkbenchDomainChanges::changed())
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {
@@ -219,8 +142,7 @@ impl WorkbenchController {
         (
             pinned,
             WorkbenchDomainChanges {
-                settings_changed: true,
-                titlebar_changed: true,
+                changed: true,
                 always_on_top_changed: Some(pinned),
                 ..WorkbenchDomainChanges::empty()
             },
@@ -239,138 +161,98 @@ impl WorkbenchController {
             self.settings.hidden_dock_buttons.push(button_id.to_owned());
         }
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
         self.settings.on_eof = val;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_seek_step(&mut self, secs: f64) -> WorkbenchDomainChanges {
         self.settings.seek_step = secs.clamp(1.0, 60.0);
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn toggle_single_click_pause(&mut self) -> WorkbenchDomainChanges {
         self.settings.single_click_pause = !self.settings.single_click_pause;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_hwdec(&mut self, val: Hwdec) -> WorkbenchDomainChanges {
         self.settings.hwdec = val;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn toggle_resume_playback(&mut self) -> WorkbenchDomainChanges {
         self.settings.resume_playback = !self.settings.resume_playback;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn toggle_remember_speed(&mut self) -> WorkbenchDomainChanges {
         self.settings.remember_speed = !self.settings.remember_speed;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn toggle_screenshot_subs(&mut self) -> WorkbenchDomainChanges {
         self.settings.screenshot_subs = !self.settings.screenshot_subs;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_sub_lang(&mut self, val: SubLang) -> WorkbenchDomainChanges {
         self.settings.sub_lang = val;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn step_sub_scale(&mut self, delta: f64) -> (f64, WorkbenchDomainChanges) {
         let scale = (((self.settings.sub_scale + delta) * 100.).round() / 100.).clamp(0.5, 2.5);
         self.settings.sub_scale = scale;
         self.preset_rt.record_user_edit(&self.settings);
-        (
-            scale,
-            WorkbenchDomainChanges {
-                settings_changed: true,
-                titlebar_changed: true,
-                ..WorkbenchDomainChanges::empty()
-            },
-        )
+        (scale, WorkbenchDomainChanges::changed())
     }
 
     pub fn reset_sub_scale(&mut self) -> (f64, WorkbenchDomainChanges) {
         self.settings.sub_scale = 1.0;
         self.preset_rt.record_user_edit(&self.settings);
-        (
-            1.0,
-            WorkbenchDomainChanges {
-                settings_changed: true,
-                titlebar_changed: true,
-                ..WorkbenchDomainChanges::empty()
-            },
-        )
+        (1.0, WorkbenchDomainChanges::changed())
     }
 
     pub fn set_video_wheel(&mut self, val: VideoWheel) -> WorkbenchDomainChanges {
         self.settings.video_wheel = val;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_audio_device(&mut self, dev_name: String) -> WorkbenchDomainChanges {
         self.settings.audio_device = dev_name;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            dock_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_fullscreen_hide_ms(&mut self, ms: u64) -> WorkbenchDomainChanges {
         self.settings.fullscreen_hide_ms = ms.clamp(1000, 10000);
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_photo_default(&mut self, val: PhotoDefault) -> WorkbenchDomainChanges {
         self.settings.photo_default = val;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            titlebar_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn set_photo_double_click_actual(&mut self, val: bool) -> WorkbenchDomainChanges {
         self.settings.photo_double_click_actual = val;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     pub fn toggle_photo_filmstrip(&mut self) -> (bool, WorkbenchDomainChanges) {
@@ -378,13 +260,7 @@ impl WorkbenchController {
         self.preset_rt.record_user_edit(&self.settings);
         (
             self.settings.photo_filmstrip,
-            WorkbenchDomainChanges {
-                settings_changed: true,
-                viewport_changed: true,
-                dock_changed: true,
-                titlebar_changed: true,
-                ..WorkbenchDomainChanges::empty()
-            },
+            WorkbenchDomainChanges::layout(),
         )
     }
 
@@ -396,14 +272,7 @@ impl WorkbenchController {
         self.settings.sort_by = sort_by;
         self.settings.sort_order = sort_order;
         self.preset_rt.record_user_edit(&self.settings);
-        WorkbenchDomainChanges {
-            settings_changed: true,
-            sidebar_changed: true,
-            dock_changed: true,
-            titlebar_changed: true,
-            viewport_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        }
+        WorkbenchDomainChanges::layout()
     }
 
     pub fn set_plugin_enabled_preference(&mut self, id: &str, enabled: bool) {
@@ -418,14 +287,9 @@ impl WorkbenchController {
         if self.settings.theme_id == format!("plugin:{id}") {
             self.settings.theme_id = "graphite".into();
             self.preset_rt.record_user_edit(&self.settings);
-            return WorkbenchDomainChanges {
-                theme_changed: true,
-                settings_changed: true,
-                titlebar_changed: true,
-                ..WorkbenchDomainChanges::empty()
-            };
+            return WorkbenchDomainChanges::theme();
         }
-        WorkbenchDomainChanges::settings_only()
+        WorkbenchDomainChanges::changed()
     }
 
     /// Ensures `settings.theme_id` falls back to `"graphite"` if its backing `plugin:<id>` is missing.

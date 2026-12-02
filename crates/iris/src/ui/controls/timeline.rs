@@ -233,7 +233,7 @@ pub(super) fn render_timeline(
         .cursor_pointer()
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
             this.chrome.scrub.timeline_hover = *hovered;
-            this.notify_dock(cx);
+            this.notify_ui(cx);
         }))
         .on_mouse_down(
             MouseButton::Left,
@@ -249,7 +249,7 @@ pub(super) fn render_timeline(
                 this.update_seek_preview(ev.position.x);
                 this.seek_to_x(ev.position.x, true);
                 cx.stop_propagation();
-                this.notify_dock(cx);
+                this.notify_ui(cx);
             }),
         )
         .child(

@@ -14,7 +14,6 @@ use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
-use super::super::WindowShell;
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
     MediaRowSpec, folder_row, media_row, row_action_icon, thin_scrollbar,
@@ -22,7 +21,8 @@ use super::super::kit::list_row::{
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{bordered_button, icon, tab_strip, tab_strip_item};
 use super::super::plugin_runtime::sources::render_source_filters;
-use super::super::views::{DirtyRegions, Sidebar, model_listener};
+use super::super::views::model_listener;
+use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
@@ -176,7 +176,7 @@ fn filter_tabs(
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.app.set_filter(f);
             this.scan_visible_favorites(cx);
-            this.notify_sidebar(cx);
+            this.notify_ui(cx);
         }))
     }))
 }
@@ -212,7 +212,7 @@ fn context_menu_listener(
         });
         this.reconcile_input_focus(w, cx);
         cx.stop_propagation();
-        this.notify_root(cx);
+        this.notify_ui(cx);
     })
 }
 
@@ -252,14 +252,7 @@ fn favorite_star(
                 this.catalog_ui.favorite_scan = None;
             }
             this.scan_visible_favorites(cx);
-            this.notify_regions(
-                DirtyRegions {
-                    sidebar: true,
-                    dock: true,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            this.notify_ui(cx);
         }))
         .into_any_element()
 }
@@ -346,100 +339,97 @@ fn render_dir_row(
     }
 }
 
-impl Sidebar {
-    pub(super) fn render_sidebar_files(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let model = self.model.clone();
-        let m = model.read(cx);
-        let t = ThemeTokens::of(cx);
-        let filter = m.catalog().filter();
-        let row_count = m.catalog().rows().len();
-        let counts = m.catalog().counts();
-        let favorite_count = counts.favorite;
-        let tab_counts = [
-            counts.total_media(),
-            counts.video,
-            counts.photo,
-            favorite_count,
-        ];
-        let favorites_loading = filter == MediaFilter::FavoritesOnly
-            && m.catalog().favorite_items().is_empty()
-            && favorite_count > 0;
-        let dir_scroll = m.catalog_ui.dir_scroll.clone();
-        let has_source_filters = !m.plugins().source_filters().is_empty();
+pub(super) fn render_sidebar_files(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &mut Context<IrisWindow>,
+) -> impl IntoElement + use<> {
+    let m = model.read(cx);
+    let t = ThemeTokens::of(cx);
+    let filter = m.catalog().filter();
+    let row_count = m.catalog().rows().len();
+    let counts = m.catalog().counts();
+    let favorite_count = counts.favorite;
+    let tab_counts = [
+        counts.total_media(),
+        counts.video,
+        counts.photo,
+        favorite_count,
+    ];
+    let favorites_loading = filter == MediaFilter::FavoritesOnly
+        && m.catalog().favorite_items().is_empty()
+        && favorite_count > 0;
+    let dir_scroll = m.catalog_ui.dir_scroll.clone();
+    let has_source_filters = !m.plugins().source_filters().is_empty();
 
-        let banner = match m.catalog().active_source() {
-            ActiveSource::Local => None,
-            ActiveSource::Plugin(ps) => Some(source_banner(&model, ps, has_source_filters, t, cx)),
-        };
-        let search = m
-            .text_inputs
-            .search_open
-            .then(|| search_bar(&model, window, t, cx));
+    let banner = match m.catalog().active_source() {
+        ActiveSource::Local => None,
+        ActiveSource::Plugin(ps) => Some(source_banner(model, ps, has_source_filters, t, cx)),
+    };
+    let search = m
+        .text_inputs
+        .search_open
+        .then(|| search_bar(model, window, t, cx));
 
-        let scrollbar = thin_scrollbar(&dir_scroll, t);
-        let list = uniform_list(
-            "sidebar-files-list",
-            row_count,
-            cx.processor(|sidebar, range: Range<usize>, window, cx| {
-                let model = sidebar.model.clone();
-                let m = model.read(cx);
-                let t = ThemeTokens::of(cx);
-                let cur_uri = m.playback_view().current_media_uri();
-                let mut missing_thumbs: Vec<MediaUri> = Vec::new();
+    let scrollbar = thin_scrollbar(&dir_scroll, t);
+    let list = uniform_list(
+        "sidebar-files-list",
+        row_count,
+        cx.processor(|win: &mut IrisWindow, range: Range<usize>, window, cx| {
+            let model = win.model.clone();
+            let m = model.read(cx);
+            let t = ThemeTokens::of(cx);
+            let cur_uri = m.playback_view().current_media_uri();
+            let mut missing_thumbs: Vec<MediaUri> = Vec::new();
 
-                let elements: Vec<AnyElement> = range
-                    .map(|ix| match m.catalog().rows().get(ix).cloned() {
-                        Some(row) => render_dir_row(
-                            &model,
-                            ix,
-                            row,
-                            cur_uri.as_ref(),
-                            &mut missing_thumbs,
-                            t,
-                            cx,
-                        ),
-                        None => div().into_any_element(),
-                    })
-                    .collect();
+            let elements: Vec<AnyElement> = range
+                .map(|ix| match m.catalog().rows().get(ix).cloned() {
+                    Some(row) => render_dir_row(
+                        &model,
+                        ix,
+                        row,
+                        cur_uri.as_ref(),
+                        &mut missing_thumbs,
+                        t,
+                        cx,
+                    ),
+                    None => div().into_any_element(),
+                })
+                .collect();
 
-                if !missing_thumbs.is_empty() {
-                    let weak = sidebar.model.downgrade();
-                    window.on_next_frame(move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.request_plugin_thumbnails(missing_thumbs, cx);
-                        });
+            if !missing_thumbs.is_empty() {
+                let weak = win.model.downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.request_plugin_thumbnails(missing_thumbs, cx);
                     });
-                }
-                elements
-            }),
-        )
-        .track_scroll(dir_scroll)
-        .size_full();
+                });
+            }
+            elements
+        }),
+    )
+    .track_scroll(dir_scroll)
+    .size_full();
 
-        let empty_hint = if favorites_loading {
-            "正在加载收藏…"
-        } else {
-            "暂无匹配的目录条目"
-        };
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .children(banner)
-            .children(search)
-            .child(filter_tabs(&model, filter, tab_counts, t))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .when(row_count == 0, |d| d.child(empty_list_hint(empty_hint, t)))
-                    .when(row_count > 0, |d| d.child(list).children(scrollbar)),
-            )
-    }
+    let empty_hint = if favorites_loading {
+        "正在加载收藏…"
+    } else {
+        "暂无匹配的目录条目"
+    };
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .children(banner)
+        .children(search)
+        .child(filter_tabs(model, filter, tab_counts, t))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .when(row_count == 0, |d| d.child(empty_list_hint(empty_hint, t)))
+                .when(row_count > 0, |d| d.child(list).children(scrollbar)),
+        )
 }

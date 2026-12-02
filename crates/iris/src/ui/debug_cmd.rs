@@ -6,7 +6,6 @@ use std::path::Path;
 use gpui::{Context, Window, px, size};
 
 use super::WindowShell;
-use super::views::DirtyRegions;
 use crate::platform;
 
 pub(super) fn parse_mouse_command(line: &str) -> Option<(&str, f32, f32)> {
@@ -48,15 +47,7 @@ impl WindowShell {
                 self.rebuild_directory_rows();
                 self.scan_visible_favorites(cx);
                 eprintln!("[iris/control] filter {:?}", applied);
-                self.notify_regions(
-                    DirtyRegions {
-                        sidebar: true,
-                        viewport: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                self.notify_ui(cx);
             }
             "state" => {
                 let snap = self.app.debug_state_snapshot();

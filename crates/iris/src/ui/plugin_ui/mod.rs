@@ -1,5 +1,5 @@
 //! Host-owned renderers for the plugin UI workbench:
-//! - Independent `PluginPanel` entity renderer (`render_plugin_sidebar_entity`)
+//! - Sidebar plugin panels (`render_plugin_sidebar`)
 //! - Control bar status badge slot (`render_plugin_status_slot`)
 //! - Declarative `PluginModal` built on `kit::modal::modal_shell` with async validation
 
@@ -79,11 +79,11 @@ pub(in crate::ui) fn render_plugin_status_slot(
     ))
 }
 
-pub(in crate::ui) fn render_plugin_sidebar_entity(
+pub(in crate::ui) fn render_plugin_sidebar(
     model: &Entity<WindowShell>,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let panels: Vec<(String, SidebarPanel)> = m
         .plugins()

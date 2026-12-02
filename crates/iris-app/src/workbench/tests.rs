@@ -154,14 +154,7 @@ fn preset_switching_custom_crud_and_appearance_reset_preserve_clean_personal_bas
         ),
         ShortcutRecordOutcome::Bound {
             display: "Alt+9".into(),
-            changes: crate::workbench::WorkbenchDomainChanges {
-                settings_changed: true,
-                sidebar_changed: true,
-                dock_changed: true,
-                titlebar_changed: true,
-                keymap_changed: true,
-                ..crate::workbench::WorkbenchDomainChanges::empty()
-            },
+            changes: crate::workbench::WorkbenchDomainChanges::keymap(),
         }
     );
     wb.step_directory_width(40.0);

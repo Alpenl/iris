@@ -10,7 +10,7 @@ use iris_core::player::TrackKind;
 use super::super::WindowShell;
 use super::super::kit::form::stepper;
 use super::super::kit::list_row::select_row;
-use super::super::views::{DirtyRegions, model_listener};
+use super::super::views::model_listener;
 use super::popover_header;
 use crate::theme::ThemeTokens;
 
@@ -45,7 +45,7 @@ pub(super) fn render_sub_popover(
             let out = this.app.select_subtitle(id);
             this.overlays.popover = None;
             this.apply_playback_action(out, cx);
-            this.notify_dock(cx);
+            this.notify_ui(cx);
         }))
     });
 
@@ -76,14 +76,7 @@ pub(super) fn render_sub_popover(
                 let out = this.app.toggle_subtitles();
                 this.apply_playback_action(out, cx);
                 this.overlays.popover = None;
-                this.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
             })),
         )
         .child(
@@ -110,17 +103,17 @@ pub(super) fn render_sub_popover(
                     model_listener(model, |this, _, _, cx| {
                         let out = this.app.adjust_sub_delay(-0.1);
                         this.apply_playback_action(out, cx);
-                        this.notify_root(cx);
+                        this.notify_ui(cx);
                     }),
                     model_listener(model, |this, _, _, cx| {
                         let out = this.app.adjust_sub_delay(0.1);
                         this.apply_playback_action(out, cx);
-                        this.notify_root(cx);
+                        this.notify_ui(cx);
                     }),
                     model_listener(model, |this, _, _, cx| {
                         let out = this.app.reset_sub_delay();
                         this.apply_playback_action(out, cx);
-                        this.notify_root(cx);
+                        this.notify_ui(cx);
                     }),
                 )),
         )
@@ -176,7 +169,7 @@ pub(super) fn render_audio_popover(
             let out = this.app.select_audio(id);
             this.overlays.popover = None;
             this.apply_playback_action(out, cx);
-            this.notify_dock(cx);
+            this.notify_ui(cx);
         }))
     });
 
@@ -203,10 +196,8 @@ pub(super) fn render_audio_popover(
                     this.apply_playback_action(playback_out, cx);
                     this.overlays.popover = None;
                     this.show_osd(format!("音频输出 · {osd_label}"), cx);
-                    let regions = this
-                        .apply_workbench_changes(wb, None, cx)
-                        .union(DirtyRegions::root_only());
-                    this.notify_regions(regions, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
                 }))
         });
 

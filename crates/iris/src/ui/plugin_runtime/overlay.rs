@@ -44,28 +44,19 @@ impl WindowShell {
 
     pub(in crate::ui) fn reconcile_enhancements(&mut self, cx: &mut Context<Self>) {
         let out = self.app.reconcile_plugin_enhancements(Instant::now());
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(in crate::ui) fn update_overlay_window(&mut self, cx: &mut Context<Self>) {
         let out = self.app.update_overlay_window(Instant::now());
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 
-    /// Advances timed overlay cues outside `render()`, scheduling wake timers and notifying
-    /// `ViewportView` only when the active cue frame changes.
+    /// Advances timed overlay cues outside `render()`, scheduling wake timers and repainting
+    /// only when the active cue frame changes.
     pub(in crate::ui) fn step_timed_overlay_frame(&mut self, cx: &mut Context<Self>) {
         let out = self.app.step_timed_overlay_frame(Instant::now());
-        let regions = self.apply_plugin_outcome(out, None, cx);
-        if regions.any() {
-            self.notify_regions(regions, cx);
-        }
+        self.apply_plugin_outcome(out, None, cx);
     }
 }
 

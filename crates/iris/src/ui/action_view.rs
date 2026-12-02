@@ -18,7 +18,6 @@ use super::actions::{
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
-use super::views::DirtyRegions;
 use crate::platform;
 
 fn format_screenshot_stamp() -> String {
@@ -68,15 +67,7 @@ impl WindowShell {
             self.catalog_ui.favorite_scan = None;
         }
         self.scan_visible_favorites(cx);
-        self.notify_regions(
-            DirtyRegions {
-                sidebar: true,
-                viewport: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
         self.show_toast(
             if added {
                 "已收藏"
@@ -143,8 +134,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let (pinned, wb) = self.app.toggle_always_on_top();
-        let regions = self.apply_workbench_changes(wb, Some(window), cx);
-        self.notify_regions(regions, cx);
+        self.apply_workbench_changes(wb, Some(window), cx);
         self.show_toast(
             if pinned {
                 "窗口已置顶"
@@ -161,7 +151,7 @@ impl WindowShell {
             self.app.refresh_cached_stats(true, Instant::now());
             self.refresh_annotations(cx);
         }
-        self.notify_viewport_and_dock(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn take_screenshot(
@@ -235,15 +225,7 @@ impl WindowShell {
             self.sync_view_timer(cx);
             self.reconcile_input_focus(window, cx);
             self.bump_activity(cx);
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    viewport: true,
-                    dock: true,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            self.notify_ui(cx);
             return;
         }
         let (dir_open, wb) = self.app.toggle_docked_directory();
@@ -254,8 +236,7 @@ impl WindowShell {
         } else {
             self.show_toast("侧栏已收起", cx);
         }
-        let regions = self.apply_workbench_changes(wb, Some(window), cx);
-        self.notify_regions(regions, cx);
+        self.apply_workbench_changes(wb, Some(window), cx);
     }
 
     pub(super) fn toggle_search(
@@ -267,18 +248,11 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
-        let mut regions = DirtyRegions {
-            root: true,
-            sidebar: true,
-            viewport: true,
-            dock: true,
-            ..DirtyRegions::NONE
-        };
         if self.chrome.fullscreen {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.bump_activity(cx);
         } else if let Some(wb) = self.app.ensure_docked_directory_open() {
-            regions = regions.union(self.apply_workbench_changes(wb, Some(window), cx));
+            self.apply_workbench_changes(wb, Some(window), cx);
         }
         self.app.set_sidebar_mode(SidebarMode::Files);
         self.sync_view_timer(cx);
@@ -290,7 +264,7 @@ impl WindowShell {
             self.filter_directory_rows();
             self.focus.focus(window);
         }
-        self.notify_regions(regions, cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn refresh_directory(
@@ -326,15 +300,7 @@ impl WindowShell {
                 this.catalog_ui.directory_refresh = None;
                 this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
-                this.notify_regions(
-                    DirtyRegions {
-                        sidebar: true,
-                        viewport: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                this.notify_ui(cx);
                 this.show_toast("目录已刷新", cx);
             });
         }));
@@ -356,15 +322,7 @@ impl WindowShell {
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
         self.bump_activity(cx);
-        self.notify_regions(
-            DirtyRegions {
-                root: true,
-                settings: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
     }
 
     pub(super) fn open_command_palette(
@@ -387,14 +345,7 @@ impl WindowShell {
             self.focus.focus(window);
         }
         self.bump_activity(cx);
-        self.notify_regions(
-            DirtyRegions {
-                root: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
     }
 
     pub(super) fn toggle_fullscreen(
@@ -431,99 +382,36 @@ impl WindowShell {
             EscapeStep::CancelRecording => {
                 self.focus.focus(window);
                 self.bump_activity(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        settings: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                self.notify_ui(cx);
             }
-            EscapeStep::CloseContextMenu => {
+            EscapeStep::CloseContextMenu | EscapeStep::CloseInfo => {
                 self.bump_activity(cx);
-                self.notify_root(cx);
-            }
-            EscapeStep::CloseInfo => {
-                self.bump_activity(cx);
-                self.notify_viewport_and_dock(cx);
+                self.notify_ui(cx);
             }
             EscapeStep::CancelPluginModal => {
                 self.cancel_active_plugin_modal(Some(window), cx);
             }
             EscapeStep::CloseBuiltinDialog
             | EscapeStep::ClosePalette
-            | EscapeStep::ClosePopover => {
+            | EscapeStep::ClosePopover
+            | EscapeStep::CloseSettings
+            | EscapeStep::CloseDirPopup
+            | EscapeStep::BlurSidebarForm => {
                 self.sync_view_timer(cx);
                 self.focus.focus(window);
                 self.bump_activity(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
-            }
-            EscapeStep::CloseSettings => {
-                self.sync_view_timer(cx);
-                self.focus.focus(window);
-                self.bump_activity(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        settings: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
-            }
-            EscapeStep::CloseDirPopup => {
-                self.sync_view_timer(cx);
-                self.focus.focus(window);
-                self.bump_activity(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        viewport: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
-            }
-            EscapeStep::BlurSidebarForm => {
-                self.sync_view_timer(cx);
-                self.focus.focus(window);
-                self.bump_activity(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        plugin_panel: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                self.notify_ui(cx);
             }
             EscapeStep::ClearSearchText => {
                 self.filter_directory_rows();
                 self.bump_activity(cx);
-                self.notify_sidebar(cx);
+                self.notify_ui(cx);
             }
             EscapeStep::CloseSearch => {
                 self.filter_directory_rows();
                 self.focus.focus(window);
                 self.bump_activity(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        root: true,
-                        sidebar: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen => window.toggle_fullscreen(),
             EscapeStep::Noop => {}
@@ -607,8 +495,7 @@ impl WindowShell {
     ) {
         let (_, wb) = self.app.toggle_photo_filmstrip();
         self.ensure_filmstrip_thumbnails(cx);
-        let regions = self.apply_workbench_changes(wb, None, cx);
-        self.notify_regions(regions, cx);
+        self.apply_workbench_changes(wb, None, cx);
     }
 
     pub(super) fn zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {

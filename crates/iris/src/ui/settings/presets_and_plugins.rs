@@ -18,7 +18,7 @@ use super::super::kit::{
     vstack,
 };
 use super::super::state::BuiltinDialog;
-use super::super::views::{DirtyRegions, model_listener};
+use super::super::views::model_listener;
 use crate::theme::{FONT_MONO, ThemeTokens};
 
 fn render_preset_card(
@@ -468,8 +468,7 @@ fn render_plugin_card(
                                 chip_button(("plugin-theme", i), "应用主题", false, t).on_click(
                                     model_listener(model, move |this, _, _, cx| {
                                         let wb = this.app.set_theme_id(&format!("plugin:{theme}"));
-                                        let regions = this.apply_workbench_changes(wb, None, cx);
-                                        this.notify_regions(regions, cx);
+                                        this.apply_workbench_changes(wb, None, cx);
                                     }),
                                 ),
                             )
@@ -630,14 +629,7 @@ fn render_plugin_source_row(
                             move |this, _, w, cx| {
                                 this.overlays.settings_open = false;
                                 this.focus.focus(w);
-                                this.notify_regions(
-                                    DirtyRegions {
-                                        root: true,
-                                        settings: true,
-                                        ..DirtyRegions::NONE
-                                    },
-                                    cx,
-                                );
+                                this.notify_ui(cx);
                                 this.browse_plugin_source(&pid_s, &sid_s, None, None, None, cx);
                             },
                         )),

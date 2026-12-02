@@ -236,8 +236,7 @@ pub(super) fn render_update_section(
                 model,
                 |this, next_mode, _, cx| {
                     if let Some(wb) = this.app.set_auto_update_mode(next_mode, Instant::now()) {
-                        let regions = this.apply_workbench_changes(wb, None, cx);
-                        this.notify_regions(regions, cx);
+                        this.apply_workbench_changes(wb, None, cx);
                     }
                 },
             ),

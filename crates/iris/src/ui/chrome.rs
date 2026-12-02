@@ -14,7 +14,7 @@ use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
-use super::views::{DirtyRegions, model_listener};
+use super::views::model_listener;
 use crate::platform;
 use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
 
@@ -219,7 +219,7 @@ pub(super) fn render_top_pill(
                     this.chrome.toast = None;
                     this.chrome.toast_is_error = false;
                     this.chrome.toast_seq += 1;
-                    this.notify_root(cx);
+                    this.notify_ui(cx);
                 }))
         })
         .child(div().flex_none().size(px(6.)).bg(dot_color))
@@ -252,21 +252,14 @@ impl WindowShell {
     pub(super) fn toggle_popover(&mut self, kind: PopoverKind, cx: &mut Context<Self>) {
         self.overlays.toggle_popover(kind);
         self.bump_activity(cx);
-        self.notify_regions(
-            DirtyRegions {
-                root: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            },
-            cx,
-        );
+        self.notify_ui(cx);
     }
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.overlays.close_all();
         self.sync_view_timer(cx);
         self.bump_activity(cx);
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn chrome_shown(&self) -> bool {
@@ -302,7 +295,7 @@ impl WindowShell {
             }
         }
         self.sync_viewport_effects(cx);
-        self.notify_all(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn bump_activity(&mut self, cx: &mut Context<Self>) {
@@ -310,15 +303,7 @@ impl WindowShell {
         if !self.chrome.chrome_visible {
             self.chrome.chrome_visible = true;
             self.sync_viewport_effects(cx);
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    viewport: true,
-                    dock: true,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            self.notify_ui(cx);
         }
         self.arm_fullscreen_hide(cx);
     }
@@ -361,15 +346,7 @@ impl WindowShell {
                 self.chrome.last_pointer_pos = Some(pos);
             }
             self.sync_viewport_effects(cx);
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    viewport: true,
-                    dock: true,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            self.notify_ui(cx);
         }
         self.chrome.hide_armed = false;
         None
@@ -404,12 +381,12 @@ impl WindowShell {
                 if this.chrome.toast_seq == seq {
                     this.chrome.toast = None;
                     this.chrome.toast_is_error = false;
-                    this.notify_root(cx);
+                    this.notify_ui(cx);
                 }
             });
         })
         .detach();
-        self.notify_root(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn show_osd(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -423,20 +400,19 @@ impl WindowShell {
             let _ = this.update(cx, |this, cx| {
                 if this.chrome.osd_seq == seq {
                     this.chrome.osd = None;
-                    this.notify_root(cx);
+                    this.notify_ui(cx);
                 }
             });
         })
         .detach();
-        self.notify_root(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn set_directory_side(&mut self, side: Side, cx: &mut Context<Self>) {
         let Some(wb) = self.app.set_directory_side(side) else {
             return;
         };
-        let regions = self.apply_workbench_changes(wb, None, cx);
-        self.notify_regions(regions, cx);
+        self.apply_workbench_changes(wb, None, cx);
         self.show_toast(
             if side == Side::Left {
                 "侧栏移到左侧"
@@ -480,7 +456,7 @@ impl WindowShell {
         let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.).round();
         let out = self.app.set_volume(vol, Instant::now());
         self.apply_playback_action(out, cx);
-        self.notify_dock(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn damped_volume_delta(&mut self, ev: &ScrollWheelEvent) -> f64 {
@@ -531,26 +507,18 @@ impl WindowShell {
         self.chrome.mouse_pos = None;
         let tb_changed = std::mem::take(&mut self.chrome.titlebar_hover);
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
-        let mut dirty = DirtyRegions {
-            root: tb_changed,
-            dock: tl_changed,
-            ..DirtyRegions::NONE
-        };
+        let mut dirty = tb_changed || tl_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.sync_view_timer(cx);
             self.bump_activity(cx);
-            dirty = dirty.union(DirtyRegions {
-                viewport: true,
-                dock: true,
-                ..DirtyRegions::NONE
-            });
+            dirty = true;
         } else if self.chrome.fullscreen && self.chrome.chrome_visible {
             self.arm_fullscreen_hide(cx);
         }
-        if dirty.any() {
-            self.notify_regions(dirty, cx);
+        if dirty {
+            self.notify_ui(cx);
         }
     }
 
@@ -591,14 +559,7 @@ impl WindowShell {
             if next != self.overlays.dir_popup {
                 self.overlays.dir_popup = next;
                 self.sync_view_timer(cx);
-                self.notify_regions(
-                    DirtyRegions {
-                        viewport: true,
-                        dock: true,
-                        ..DirtyRegions::NONE
-                    },
-                    cx,
-                );
+                self.notify_ui(cx);
             }
         }
         let hot_h = f32::from(t.titlebar_h) + 8.;
@@ -612,31 +573,24 @@ impl WindowShell {
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
             if self.effective_hide_titlebar() {
-                self.notify_root(cx);
+                self.notify_ui(cx);
             }
         }
         if let Some((start_x, start_w)) = self.chrome.resizing_dir {
             if ev.pressed_button == Some(MouseButton::Left) {
-                let _ = self.app.drag_sidebar_width(
+                let wb = self.app.drag_sidebar_width(
                     f32::from(ev.position.x),
                     f32::from(window.viewport_size().width),
                     start_x,
                     start_w,
                 );
+                self.apply_workbench_changes(wb, None, cx);
             } else {
                 self.chrome.resizing_dir = None;
-                let _ = self.app.commit_directory_width();
+                let wb = self.app.commit_directory_width();
+                self.apply_workbench_changes(wb, None, cx);
+                self.notify_ui(cx);
             }
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    sidebar: true,
-                    plugin_panel: true,
-                    dock: true,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
             return;
         }
         if self.chrome.scrub.dragging_volume {
@@ -644,7 +598,7 @@ impl WindowShell {
                 self.set_volume_from_x(ev.position.x, cx);
             } else {
                 self.chrome.scrub.dragging_volume = false;
-                self.notify_dock(cx);
+                self.notify_ui(cx);
             }
             return;
         }
@@ -659,9 +613,9 @@ impl WindowShell {
             } else {
                 self.finish_seek(ev.position.x, cx);
             }
-            self.notify_dock(cx);
+            self.notify_ui(cx);
         } else if self.chrome_shown() && self.chrome.scrub.timeline_hover {
-            self.notify_dock(cx);
+            self.notify_ui(cx);
         }
         if ev.pressed_button == Some(MouseButton::Left) {
             if self
@@ -696,7 +650,7 @@ impl WindowShell {
             self.active_mut().pending_win_drag_origin = None;
             self.active_mut().pending_click_origin = None;
             if self.active_mut().drag_origin.take().is_some() {
-                self.notify_viewport(cx);
+                self.notify_ui(cx);
             }
         }
         if self.chrome.fullscreen && wake_fullscreen {
@@ -733,31 +687,23 @@ impl WindowShell {
                     {
                         let out = this.app.toggle_pause();
                         this.apply_playback_action(out, cx);
-                        this.notify_dock(cx);
+                        this.notify_ui(cx);
                     }
                 });
             })
             .detach();
         }
         if self.chrome.resizing_dir.take().is_some() {
-            let _ = self.app.commit_directory_width();
-            self.notify_regions(
-                DirtyRegions {
-                    root: true,
-                    sidebar: true,
-                    plugin_panel: true,
-                    dock: true,
-                    ..DirtyRegions::NONE
-                },
-                cx,
-            );
+            let wb = self.app.commit_directory_width();
+            self.apply_workbench_changes(wb, None, cx);
+            self.notify_ui(cx);
         }
         if self.chrome.scrub.dragging_volume {
             self.chrome.scrub.dragging_volume = false;
-            self.notify_dock(cx);
+            self.notify_ui(cx);
         }
         if self.active_mut().drag_origin.take().is_some() {
-            self.notify_viewport(cx);
+            self.notify_ui(cx);
         }
         self.finish_seek(ev.position.x, cx);
     }
@@ -779,11 +725,11 @@ impl WindowShell {
                 if !this.chrome.scrub.seeking
                     && this.chrome.scrub.seek_preview_ratio.take().is_some()
                 {
-                    this.notify_dock(cx);
+                    this.notify_ui(cx);
                 }
             });
         }));
-        self.notify_dock(cx);
+        self.notify_ui(cx);
     }
 }
 

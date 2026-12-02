@@ -1,8 +1,8 @@
 //! Headless playback session port and UI-decoupled domain change DTOs.
 //!
 //! Intentionally free of window/chrome visibility flags (`fullscreen`, `chrome_visible`,
-//! `sidebar_visible`, `settings_open`, `palette_open`, `popover_open`) and free of UI
-//! region names (`DirtyRegions` mapping belongs exclusively to `crates/iris/src/ui/views.rs`).
+//! `sidebar_visible`, `settings_open`, `palette_open`, `popover_open`) and free of GPUI
+//! repaint policies (those live exclusively in `crates/iris/src/ui/views.rs`).
 
 use std::path::Path;
 

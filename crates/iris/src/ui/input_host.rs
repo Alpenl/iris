@@ -1,5 +1,5 @@
 //! `WindowShell` text-input host integration: `TextFieldHost`, `EntityInputHandler`
-//! IME bridge, and focus-out reconciliation across regional GPUI views.
+//! IME bridge, and focus-out reconciliation.
 
 use std::ops::Range;
 
@@ -13,7 +13,6 @@ use super::kit::text_field::{
     ime_replace_and_mark_text_in_range, ime_replace_text_in_range, ime_selected_text_range,
     ime_text_for_range, ime_unmark_text,
 };
-use super::views::{DirtyRegions, dirty_regions_for_slot_edit};
 
 impl WindowShell {
     pub(in crate::ui) fn is_form_key_visible(&self, key: &str) -> bool {
@@ -38,15 +37,11 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut dirty = DirtyRegions::NONE;
+        let mut dirty = false;
         if !self.text_inputs.form_focus.is_focused(window)
-            && let Some(prev) = self.text_inputs.active_form_key.take()
+            && self.text_inputs.active_form_key.take().is_some()
         {
-            dirty = dirty.union(if prev.starts_with("sb:") {
-                DirtyRegions::plugin_panel_only()
-            } else {
-                DirtyRegions::root_only()
-            });
+            dirty = true;
         }
         let modal_visible = self.has_host_consent() || self.plugins().active_modal().is_some();
         let files_visible = self.sidebar_is_visible()
@@ -58,21 +53,13 @@ impl WindowShell {
             .active_form_key
             .as_deref()
             .is_some_and(|key| self.is_form_key_visible(key));
-        if !form_visible && let Some(prev) = self.text_inputs.active_form_key.take() {
-            dirty = dirty.union(if prev.starts_with("sb:") {
-                DirtyRegions::plugin_panel_only()
-            } else {
-                DirtyRegions::root_only()
-            });
+        if !form_visible && self.text_inputs.active_form_key.take().is_some() {
+            dirty = true;
         }
         let recorder_focused = self.text_inputs.recorder_focus.is_focused(window);
         let recording = self.overlays.is_recording(recorder_focused);
         if !recording && self.overlays.recording_shortcut.take().is_some() {
-            dirty = dirty.union(DirtyRegions {
-                root: true,
-                settings: true,
-                ..DirtyRegions::NONE
-            });
+            dirty = true;
         }
         if (!files_visible && self.text_inputs.search_focus.is_focused(window))
             || (!self.overlays.palette_open && self.text_inputs.palette_focus.is_focused(window))
@@ -80,10 +67,10 @@ impl WindowShell {
             || (!recording && recorder_focused)
         {
             self.focus.focus(window);
-            dirty = dirty.union(DirtyRegions::root_only());
+            dirty = true;
         }
-        if dirty.any() {
-            self.notify_regions(dirty, cx);
+        if dirty {
+            self.notify_ui(cx);
         }
     }
 }
@@ -117,15 +104,11 @@ impl TextFieldHost for WindowShell {
                 self.overlays.dialog_error = None;
             }
         }
-        let regions =
-            dirty_regions_for_slot_edit(slot, self.text_inputs.active_form_key.as_deref());
-        self.notify_regions(regions, cx);
+        self.notify_ui(cx);
     }
 
-    fn on_slot_visual_change(&mut self, slot: ActiveSlot, cx: &mut Context<Self>) {
-        let regions =
-            dirty_regions_for_slot_edit(slot, self.text_inputs.active_form_key.as_deref());
-        self.notify_regions(regions, cx);
+    fn on_slot_visual_change(&mut self, _slot: ActiveSlot, cx: &mut Context<Self>) {
+        self.notify_ui(cx);
     }
 
     fn on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {

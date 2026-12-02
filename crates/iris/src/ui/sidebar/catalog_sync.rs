@@ -17,12 +17,9 @@ impl WindowShell {
             String::new()
         };
         if let Some((_, out)) = self.app.submit_directory_search(query, Instant::now()) {
-            let regions = self.apply_plugin_outcome(out, None, cx);
-            if regions.any() {
-                self.notify_regions(regions, cx);
-            }
+            self.apply_plugin_outcome(out, None, cx);
         } else {
-            self.notify_sidebar(cx);
+            self.notify_ui(cx);
         }
     }
 
@@ -58,7 +55,7 @@ impl WindowShell {
                 if this.app.finish_favorite_scan(completed) {
                     this.catalog_ui.favorite_scan = None;
                     if this.catalog().filter() == MediaFilter::FavoritesOnly {
-                        this.notify_sidebar(cx);
+                        this.notify_ui(cx);
                     }
                 }
             });
