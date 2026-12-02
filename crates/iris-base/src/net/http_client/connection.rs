@@ -53,12 +53,15 @@ pub trait ConnectionPolicy: Send + Sync {
     }
 }
 
+type UrlCheck = dyn Fn(&Url) -> Result<()> + Send + Sync;
+
 /// Private destinations are limited to the selected host's original addresses.
 /// Public origins never acquire permission for a private destination via redirect or DNS.
 pub struct NetworkScope {
     pub(super) source: Url,
     private_peers: OnceLock<Vec<IpAddr>>,
     policy: Option<Arc<dyn ConnectionPolicy>>,
+    url_check: Option<Arc<UrlCheck>>,
 }
 
 impl NetworkScope {
@@ -67,7 +70,17 @@ impl NetworkScope {
             source,
             private_peers: OnceLock::new(),
             policy: None,
+            url_check: None,
         }
+    }
+
+    /// Adds a URL check before each connection without changing transport policy.
+    pub fn with_url_check(
+        mut self,
+        check: impl Fn(&Url) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.url_check = Some(Arc::new(check));
+        self
     }
 
     pub fn source(&self) -> &Url {
@@ -80,6 +93,7 @@ impl NetworkScope {
             source,
             private_peers: OnceLock::new(),
             policy: Some(policy),
+            url_check: None,
         })
     }
 
@@ -402,6 +416,9 @@ fn connect_authorized_with_resolver(
     negotiate_tls: bool,
     resolve: &impl Fn(&str, &HttpCancel, Option<Instant>, &NetworkScope) -> Result<Vec<IpAddr>>,
 ) -> Result<(Transport, SocketRegistration)> {
+    if let Some(check) = &scope.url_check {
+        check(url).map_err(|error| error.context(HttpClientError::Denied))?;
+    }
     if let Some(policy) = &scope.policy {
         policy.check_url(url)?;
         policy.cancel().link(cancel)?;
