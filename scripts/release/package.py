@@ -931,7 +931,7 @@ def main():
         for name in required:
             if not os.environ.get(name):
                 raise RuntimeError("Signed release requires " + name)
-    artifact = f"Iris-{args.version}-{manifest['target']}-{args.mode}"
+    artifact = f"Iris-{args.version}-{manifest['target']}"
     stage = output / "stage"
     payload = stage / ("Iris" if windows else "Iris.app")
     packaged_notices = payload / ("compliance" if windows else "Contents/Resources/compliance")
@@ -956,7 +956,10 @@ def main():
                 shutil.copy2(file, packaged_notices / name)
         else:
             (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
-                "Download these exact source archives alongside the Iris distribution:\n"
+                "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
+                "build configuration are embedded in this compliance/ directory.\n"
+                "Corresponding source archives produced by this release build (archived in CI build\n"
+                "artifacts and reproducible from the tagged repository + sources.lock.json):\n"
                 + "".join(f"{sha(sources[name])}  {filename}\n" for name, filename in sorted(source_names.items())),
                 encoding="utf-8",
                 newline="\n",
@@ -1007,12 +1010,6 @@ def main():
     if args.source_mode == "sidecar":
         for name, file in sources.items():
             shutil.copy2(file, output / source_names[name])
-    licenses = output / (artifact + ".licenses.tar.gz")
-    if not completed_file(state, licenses):
-        with tarfile.open(licenses, "w:gz") as archive:
-            archive.add(packaged_notices, arcname="compliance",
-                        filter=lambda entry: None if entry.name.removeprefix("compliance/") in sources else entry)
-        record_file(state, checkpoint, licenses)
     for binary in (zip_path, setup):
         bundle = {**package, "binary_sha256": state["distributions"][binary.name], "media_build": manifest,
                   "corresponding_source": source_names if args.source_mode == "sidecar" else "embedded"}

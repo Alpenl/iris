@@ -16,7 +16,7 @@
 Iris is a desktop media player for macOS and Windows. Playback is handled by [libmpv](https://mpv.io), the UI is written in Rust with [GPUI](https://www.gpui.rs), and decoding and color management stay in a native video layer. A sandboxed WebAssembly plugin system adds remote storage, UI customization and viewport overlays without touching the core.
 
 > [!WARNING]
-> Iris is in early development (**v0.0.6**). Expect breaking changes. No signed or notarized release builds are published yet.
+> Iris is in early development (**v0.0.7**). Expect breaking changes. No signed or notarized release builds are published yet.
 
 ## Table of contents
 
@@ -255,6 +255,6 @@ The Iris application is dual-licensed under either of the following, at your opt
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-Distributed builds dynamically link source-built LGPL media libraries. The corresponding source, build configuration and third-party licenses ship with each artifact. See [Decisions § Licensing](docs/DECISIONS.md).
+Distributed builds dynamically link source-built LGPL media libraries. Third-party licenses, build configuration, and pinned upstream source revisions (`sources.lock.json`) are embedded inside each package's `compliance/` directory, with full reproducible build recipes in this repository and corresponding source archives retained in CI build artifacts. See [Decisions § Licensing](docs/DECISIONS.md).
 
 Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.

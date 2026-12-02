@@ -1640,20 +1640,29 @@ class LatestManifestScriptTests(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         with tempfile.TemporaryDirectory() as directory:
-            assets_dir = Path(directory)
-            mac_zip = assets_dir / "Iris-0.0.5-macos-arm64-local.zip"
-            win_setup = assets_dir / "Iris-0.0.5-windows-x86_64-local-setup.exe"
-            src_tar = assets_dir / "Iris-0.0.5-macos-arm64-local.corresponding-source.tar.gz"
-            build_json = assets_dir / "Iris-0.0.5-macos-arm64-local.zip.build-manifest.json"
+            root = Path(directory)
+            assets_dir = root / "assets"
+            assets_dir.mkdir()
+            mac_arm_dmg = assets_dir / "Iris-0.0.7-macos-arm64.dmg"
+            mac_arm_zip = assets_dir / "Iris-0.0.7-macos-arm64.zip"
+            mac_x64_dmg = assets_dir / "Iris-0.0.7-macos-x86_64.dmg"
+            mac_x64_zip = assets_dir / "Iris-0.0.7-macos-x86_64.zip"
+            win_setup = assets_dir / "Iris-0.0.7-windows-x86_64-setup.exe"
+            src_tar = assets_dir / "Iris-0.0.7-macos-arm64.corresponding-source.tar.gz"
+            build_json = assets_dir / "Iris-0.0.7-macos-arm64.zip.build-manifest.json"
 
-            mac_zip.write_bytes(b"mac-zip-payload")
+            mac_arm_dmg.write_bytes(b"mac-arm-dmg-payload")
+            mac_arm_zip.write_bytes(b"mac-arm-zip-payload")
+            mac_x64_dmg.write_bytes(b"mac-x64-dmg-payload")
+            mac_x64_zip.write_bytes(b"mac-x64-zip-payload")
             win_setup.write_bytes(b"MZ-setup-payload")
             src_tar.write_bytes(b"lgpl-source")
             build_json.write_bytes(b"{}")
 
-            sums_file = assets_dir / "SHA256SUMS.txt"
+            # SHA256SUMS.txt lives outside assets_dir (matching publish job staging).
+            sums_file = root / "SHA256SUMS.txt"
             sums_lines = []
-            for p in (mac_zip, win_setup, src_tar, build_json):
+            for p in (mac_arm_dmg, mac_arm_zip, mac_x64_dmg, mac_x64_zip, win_setup, src_tar, build_json):
                 digest = hashlib.sha256(p.read_bytes()).hexdigest()
                 sums_lines.append(f"{digest}  {p.name}\n")
             sums_file.write_text("".join(sums_lines), encoding="utf-8")
@@ -1662,30 +1671,42 @@ class LatestManifestScriptTests(unittest.TestCase):
                 assets_dir=assets_dir,
                 sums_file=sums_file,
                 repo="Alpenl/iris",
-                version="0.0.5",
+                version="0.0.7",
                 notes="Auto-update test",
             )
             self.assertEqual(doc["schema"], 1)
-            self.assertEqual(doc["version"], "0.0.5")
-            self.assertEqual(doc["tag"], "v0.0.5")
+            self.assertEqual(doc["version"], "0.0.7")
+            self.assertEqual(doc["tag"], "v0.0.7")
             self.assertEqual(
                 [a["name"] for a in doc["assets"]],
                 [
-                    "Iris-0.0.5-macos-arm64-local.zip",
-                    "Iris-0.0.5-windows-x86_64-local-setup.exe",
+                    "Iris-0.0.7-macos-arm64.dmg",
+                    "Iris-0.0.7-macos-arm64.zip",
+                    "Iris-0.0.7-macos-x86_64.dmg",
+                    "Iris-0.0.7-macos-x86_64.zip",
+                    "Iris-0.0.7-windows-x86_64-setup.exe",
                 ],
             )
-            self.assertEqual(doc["assets"][0]["size"], len(b"mac-zip-payload"))
+            self.assertEqual(doc["assets"][1]["size"], len(b"mac-arm-zip-payload"))
 
             # Tampering an on-disk binary after SHA256SUMS generation must raise ValueError.
-            mac_zip.write_bytes(b"tampered")
+            mac_arm_zip.write_bytes(b"tampered")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 mod.build_latest_manifest(
                     assets_dir=assets_dir,
                     sums_file=sums_file,
                     repo="Alpenl/iris",
-                    version="0.0.5",
+                    version="0.0.7",
                 )
+
+    def test_release_packaging_uses_clean_names_and_omits_redundant_license_tarball(self):
+        pkg_src = (RELEASE_DIR / "package.py").read_text(encoding="utf-8")
+        self.assertIn('artifact = f"Iris-{args.version}-{manifest[\'target\']}"', pkg_src)
+        self.assertNotIn("{args.mode}", pkg_src)
+        self.assertNotIn(".licenses.tar.gz", pkg_src)
+        workflow = (RELEASE_DIR.parents[1] / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        self.assertNotIn("-${IRIS_MODE}", workflow)
+        self.assertIn('--sums-file "$SUMS"', workflow)
 
 
 def _openssl_with_ed25519_rawin():
