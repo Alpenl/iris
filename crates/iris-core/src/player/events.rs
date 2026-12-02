@@ -186,7 +186,7 @@ impl Session {
                             "is_live": self.machine.state.is_live,
                         }),
                     );
-                    self.fail_current_playback();
+                    self.cleanup_failed_playback();
                     Ok(())
                 }
             };
@@ -203,11 +203,16 @@ impl Session {
     }
 
     fn fail_current_playback(&mut self) {
+        self.machine.transition_to_failed(Default::default());
+        self.cleanup_failed_playback();
+    }
+
+    fn cleanup_failed_playback(&mut self) {
         let snapshot = self.snapshot_failed_enhancements();
         self.retire_active_lut();
         self.enhancements.loading_luts.clear();
         self.enhancements.tracks.on_end_file();
-        self.machine.transition_to_failed(snapshot);
+        self.machine.attach_failed_enhancements(snapshot);
         match &self.machine.source {
             MediaSourceState::Failed {
                 transport: super::machine::FailedTransport::StoppedRemote { .. },

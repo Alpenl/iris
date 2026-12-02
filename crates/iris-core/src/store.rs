@@ -37,8 +37,14 @@ const MAX_RECORD_KEY: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 // Two fixed-point f64 fields (up to 313 bytes each), flag and separators.
 const MAX_RECORD_FIELDS: usize = 640;
+const MAX_EXTRA_COLUMNS_BYTES: usize = 4096;
 
 type Records = BTreeMap<String, Record>;
+type ExtraColumns = BTreeMap<String, String>;
+
+fn valid_extra_tail(tail: &str) -> bool {
+    tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
+}
 
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
@@ -64,7 +70,8 @@ impl ProgressFlush {
         }
         let path = self.dir.join("records.tsv");
         let mut records = Records::new();
-        let (_, scrub) = Store::read_records(&path, &mut records).ok()?;
+        let mut extras = ExtraColumns::new();
+        let (_, scrub) = Store::read_records(&path, &mut records, &mut extras).ok()?;
         let mut changed = scrub;
         let mut applied = BTreeMap::new();
         for (key, edit) in &self.edits {
@@ -92,7 +99,7 @@ impl ProgressFlush {
             if self.cancel.is_cancelled() {
                 return None;
             }
-            Store::write_records(&path, &records).ok()?;
+            Store::write_records(&path, &records, &extras).ok()?;
         }
         Some(applied)
     }
@@ -161,13 +168,20 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // Each canonical file is atomically replaced. Read the last complete
                 // snapshots now, and defer any migration or writes until we own the lock.
-                if let Err(e) = Self::read_records(&dir.join("records.tsv"), &mut store.records) {
+                let mut ignored_extras = ExtraColumns::new();
+                if let Err(e) = Self::read_records(
+                    &dir.join("records.tsv"),
+                    &mut store.records,
+                    &mut ignored_extras,
+                ) {
                     log::error!("reading records during lock contention: {e}");
                 }
+                let mut ignored_recent_extras = ExtraColumns::new();
                 if let Err(e) = read_recent(
                     &dir.join("recent.tsv"),
                     &mut store.recent,
                     &mut store.recent_titles,
+                    &mut ignored_recent_extras,
                 ) {
                     log::error!("reading recent list during lock contention: {e}");
                 }
@@ -208,11 +222,15 @@ impl Store {
             .collect()
     }
 
-    fn read_records(path: &Path, out: &mut Records) -> io::Result<(bool, bool)> {
+    fn read_records(
+        path: &Path,
+        out: &mut Records,
+        extras: &mut ExtraColumns,
+    ) -> io::Result<(bool, bool)> {
         let mut bytes = record_bytes(out);
         read_tsv(path, |line| {
-            let mut fields = line.split('\t');
-            let (Some(raw), Some(favorite @ ("0" | "1")), Some(position), Some(duration), None) = (
+            let mut fields = line.splitn(5, '\t');
+            let (Some(raw), Some(favorite @ ("0" | "1")), Some(position), Some(duration), tail) = (
                 fields.next(),
                 fields.next(),
                 fields.next(),
@@ -241,6 +259,16 @@ impl Store {
                 return true;
             }
             let mut scrub = !canonical_hex_matches(raw, &key);
+            if let Some(extra) = tail {
+                if valid_extra_tail(extra) {
+                    extras.insert(key.clone(), extra.to_owned());
+                } else {
+                    extras.remove(&key);
+                    scrub = true;
+                }
+            } else {
+                extras.remove(&key);
+            }
             let cost = key.len() * 2 + MAX_RECORD_FIELDS;
             if out
                 .insert(
@@ -394,13 +422,14 @@ impl Store {
         let path = dir.join("records.tsv");
         let legacy_path = dir.join("uri_records.tsv");
         let mut records = Records::new();
-        let (legacy, _) = Self::read_records(&legacy_path, &mut records)?;
-        let (_, scrub) = Self::read_records(&path, &mut records)?;
+        let mut extras = ExtraColumns::new();
+        let (legacy, _) = Self::read_records(&legacy_path, &mut records, &mut extras)?;
+        let (_, scrub) = Self::read_records(&path, &mut records, &mut extras)?;
         if legacy {
             // Commit the merged base and retire the old file before accepting deletes.
             // Repeating this pair after interruption is idempotent.
             prune_records(&mut records, &self.edits);
-            Self::write_records(&path, &records)?;
+            Self::write_records(&path, &records, &extras)?;
             fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
         }
         let mut changed = scrub && !legacy;
@@ -434,7 +463,7 @@ impl Store {
         }
         changed |= prune_records(&mut records, &self.edits);
         if changed {
-            Self::write_records(&path, &records)?;
+            Self::write_records(&path, &records, &extras)?;
         }
         self.records = records;
         self.edits.clear();
@@ -444,17 +473,22 @@ impl Store {
         Ok(())
     }
 
-    fn write_records(path: &Path, records: &Records) -> io::Result<()> {
+    fn write_records(path: &Path, records: &Records, extras: &ExtraColumns) -> io::Result<()> {
         let mut text = String::with_capacity(records.len() * 96);
         for (k, r) in records {
             push_hex(k.as_bytes(), &mut text);
-            let _ = writeln!(
+            let _ = write!(
                 text,
                 "\t{}\t{:.3}\t{:.3}",
                 u8::from(r.favorite),
                 r.position,
                 r.duration
             );
+            if let Some(tail) = extras.get(k) {
+                text.push('\t');
+                text.push_str(tail);
+            }
+            text.push('\n');
         }
         fs_util::atomic_write(path, text)
     }

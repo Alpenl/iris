@@ -49,7 +49,9 @@ impl Guides {
                 body,
             } => {
                 if self.windows.len() >= 4 && !self.windows.contains_key(&window) {
-                    return Err(ErrorCode::QuotaExceeded);
+                    // Ignore extra windows gracefully instead of returning an error
+                    // that causes the host to quarantine the entire plugin control actor.
+                    return Ok(Vec::new());
                 }
                 let state = self.windows.entry(window).or_default();
                 if state.generation != generation {

@@ -1,8 +1,6 @@
-//! Safe high-level guest helpers and shared strict wire validation.
-//!
-//! Note: [`iris_api::v2::crypto::CryptoSpec`] and the `iris_v2.host_crypto` Wasm
-//! import remain part of the ABI v2 specification for low-level / non-Rust guests,
-//! while this SDK focuses on typed event dispatch, tasks, blobs, and bounded JSON.
+//! Safe high-level guest helpers and shared strict wire validation for ABI v2
+//! plugins (typed event dispatch, tasks, blobs, stream replies, host crypto,
+//! clocks, randomness, and bounded JSON).
 pub use iris_api as api;
 pub use serde_json;
 pub mod client;
@@ -40,7 +38,7 @@ macro_rules! export_plugin {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
         pub extern "C" fn iris_abi_version() -> i32 {
-            2
+            $crate::api::v2::ABI_VERSION as i32
         }
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
@@ -80,7 +78,7 @@ macro_rules! export_typed_plugin {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
         pub extern "C" fn iris_abi_version() -> i32 {
-            2
+            $crate::api::v2::ABI_VERSION as i32
         }
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]

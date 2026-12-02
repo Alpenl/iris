@@ -129,6 +129,9 @@ pub(crate) fn resolve_github_plugin_release(
     // 1. Primary CDN path (`SHA256SUMS` / `SHA256SUMS.txt` / `latest.json` on `github.com`),
     // avoiding `api.github.com` 60 req/hr shared-IP rate limits.
     for tag_opt in &tag_candidates {
+        if cancel.is_cancelled() {
+            return Err("请求已取消".into());
+        }
         let dl_prefix = match tag_opt {
             None => format!(
                 "{web_trimmed}/{}/{}/releases/latest/download",
@@ -154,6 +157,9 @@ pub(crate) fn resolve_github_plugin_release(
     // 2. Fallback to GitHub Releases REST API (`api.github.com`).
     let mut last_api_err = None;
     for tag_opt in &tag_candidates {
+        if cancel.is_cancelled() {
+            return Err("请求已取消".into());
+        }
         let api_url = match tag_opt {
             None => format!(
                 "{api_trimmed}/repos/{}/{}/releases/latest",
@@ -174,6 +180,7 @@ pub(crate) fn resolve_github_plugin_release(
         ) {
             Ok(Some(resolved)) => return Ok(resolved),
             Ok(None) => {}
+            Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
             Err(err) => last_api_err = Some(err),
         }
     }
@@ -208,10 +215,15 @@ fn try_resolve_via_cdn(
     cancel: &CancelToken,
 ) -> Result<Option<ResolvedPluginRelease>, String> {
     for sums_name in ["SHA256SUMS", "SHA256SUMS.txt"] {
+        if cancel.is_cancelled() {
+            return Err("请求已取消".into());
+        }
         let sums_url = format!("{dl_prefix}/{sums_name}");
-        let Ok((status, bytes)) = fetch_small_bytes(&sums_url, false, allow_loopback_http, cancel)
-        else {
-            continue;
+        let (status, bytes) = match fetch_small_bytes(&sums_url, false, allow_loopback_http, cancel)
+        {
+            Ok(res) => res,
+            Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
+            Err(_) => continue,
         };
         if status != 200 {
             continue;
@@ -259,46 +271,53 @@ fn try_resolve_via_cdn(
         }));
     }
 
+    if cancel.is_cancelled() {
+        return Err("请求已取消".into());
+    }
     let manifest_url = format!("{dl_prefix}/latest.json");
-    if let Ok((200, bytes)) = fetch_small_bytes(&manifest_url, false, allow_loopback_http, cancel)
-        && let Ok(doc) = serde_json::from_slice::<LatestPluginManifest>(&bytes)
-    {
-        let mut candidates = Vec::new();
-        for a in doc.assets {
-            if is_safe_irisplugin_filename(&a.name)
-                && let Some(sha) = normalize_sha256(&a.sha256)
-                && parse_trusted_github_url(&a.url, allow_loopback_http).is_ok()
-            {
-                candidates.push(CandidateEntry {
-                    name: a.name,
-                    url: a.url,
-                    sha256: sha,
-                });
+    match fetch_small_bytes(&manifest_url, false, allow_loopback_http, cancel) {
+        Ok((200, bytes)) => {
+            if let Ok(doc) = serde_json::from_slice::<LatestPluginManifest>(&bytes) {
+                let mut candidates = Vec::new();
+                for a in doc.assets {
+                    if is_safe_irisplugin_filename(&a.name)
+                        && let Some(sha) = normalize_sha256(&a.sha256)
+                        && parse_trusted_github_url(&a.url, allow_loopback_http).is_ok()
+                    {
+                        candidates.push(CandidateEntry {
+                            name: a.name,
+                            url: a.url,
+                            sha256: sha,
+                        });
+                    }
+                }
+                if !candidates.is_empty() {
+                    let chosen = select_plugin_candidate(
+                        &candidates,
+                        spec.asset_hint.as_deref(),
+                        expected_plugin_id,
+                        &spec.owner,
+                        &spec.repo,
+                    )?;
+                    let inferred_version = parse_semver(&doc.version)
+                        .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+                        .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
+                    let release_tag = (!doc.tag.trim().is_empty())
+                        .then(|| doc.tag.trim().to_owned())
+                        .or_else(|| known_tag.map(str::to_owned));
+                    return Ok(Some(ResolvedPluginRelease {
+                        owner: spec.owner.clone(),
+                        repo: spec.repo.clone(),
+                        release_tag,
+                        download_url: chosen.url,
+                        sha256: chosen.sha256,
+                        inferred_version,
+                    }));
+                }
             }
         }
-        if !candidates.is_empty() {
-            let chosen = select_plugin_candidate(
-                &candidates,
-                spec.asset_hint.as_deref(),
-                expected_plugin_id,
-                &spec.owner,
-                &spec.repo,
-            )?;
-            let inferred_version = parse_semver(&doc.version)
-                .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
-                .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
-            let release_tag = (!doc.tag.trim().is_empty())
-                .then(|| doc.tag.trim().to_owned())
-                .or_else(|| known_tag.map(str::to_owned));
-            return Ok(Some(ResolvedPluginRelease {
-                owner: spec.owner.clone(),
-                repo: spec.repo.clone(),
-                release_tag,
-                download_url: chosen.url,
-                sha256: chosen.sha256,
-                inferred_version,
-            }));
-        }
+        Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
+        _ => {}
     }
 
     Ok(None)

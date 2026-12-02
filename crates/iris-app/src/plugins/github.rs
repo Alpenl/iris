@@ -31,8 +31,21 @@ pub enum PluginGithubCardState {
 
 struct StagedIdleUpdate {
     version: String,
+    download_url: String,
     bytes: Vec<u8>,
     source: GithubSourceRecord,
+}
+
+#[derive(Clone)]
+struct PendingGithubReviewMeta {
+    download_url: String,
+    source: GithubSourceRecord,
+}
+
+#[derive(Clone)]
+struct EscalatedGithubUpgrade {
+    card: PluginGithubCardState,
+    meta: Option<PendingGithubReviewMeta>,
 }
 
 pub(super) struct GithubPluginOrchestrator {
@@ -41,8 +54,10 @@ pub(super) struct GithubPluginOrchestrator {
     pub checking_updates: bool,
     pub last_auto_check: Option<Instant>,
     deferred_idle: BTreeMap<String, StagedIdleUpdate>,
+    in_flight_upgrade_meta: BTreeMap<String, PendingGithubReviewMeta>,
     blocked_auto_updates: BTreeSet<String>,
-    escalated: BTreeMap<String, PluginGithubCardState>,
+    escalated: BTreeMap<String, EscalatedGithubUpgrade>,
+    fetching_review: BTreeMap<String, EscalatedGithubUpgrade>,
 }
 
 impl Default for GithubPluginOrchestrator {
@@ -53,8 +68,10 @@ impl Default for GithubPluginOrchestrator {
             checking_updates: false,
             last_auto_check: None,
             deferred_idle: BTreeMap::new(),
+            in_flight_upgrade_meta: BTreeMap::new(),
             blocked_auto_updates: BTreeSet::new(),
             escalated: BTreeMap::new(),
+            fetching_review: BTreeMap::new(),
         }
     }
 }
@@ -81,7 +98,7 @@ impl PluginController {
 
     pub fn github_card_state(&self, plugin_id: &str) -> Option<PluginGithubCardState> {
         if let Some(esc) = self.github.escalated.get(plugin_id) {
-            return Some(esc.clone());
+            return Some(esc.card.clone());
         }
         self.github.deferred_idle.get(plugin_id).map(|st| {
             PluginGithubCardState::PendingPlaybackIdle {
@@ -196,16 +213,29 @@ impl PluginController {
 
     pub fn open_plugin_github_review(&mut self, plugin_id: &str) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        match self.window.open_github_review(plugin_id) {
+        let Some(entry) = self.github.escalated.remove(plugin_id) else {
+            out.push_toast("当前没有待审核的插件权限升级，请重新检查更新", true);
+            return out;
+        };
+        let Some(meta) = entry.meta.clone() else {
+            self.github.escalated.insert(plugin_id.to_owned(), entry);
+            out.push_toast("无法打开插件升级权限审核，请重新检查更新", true);
+            return out;
+        };
+        match self.github.handle.start_review_fetch(
+            plugin_id.to_owned(),
+            meta.download_url,
+            meta.source,
+        ) {
             Ok(()) => {
-                self.github.escalated.remove(plugin_id);
+                self.github
+                    .fetching_review
+                    .insert(plugin_id.to_owned(), entry);
                 out.status_changed = true;
             }
             Err(err) => {
-                out.push_toast(
-                    format!("无法打开插件升级权限审核 · {}", error_code_label(err)),
-                    true,
-                );
+                self.github.escalated.insert(plugin_id.to_owned(), entry);
+                out.push_toast(format!("无法打开插件升级权限审核 · {err}"), true);
             }
         }
         out
@@ -226,13 +256,17 @@ impl PluginController {
     pub(super) fn on_plugin_installed_github(&mut self, plugin_id: &str) {
         self.github.blocked_auto_updates.remove(plugin_id);
         self.github.deferred_idle.remove(plugin_id);
+        self.github.in_flight_upgrade_meta.remove(plugin_id);
         self.github.escalated.remove(plugin_id);
+        self.github.fetching_review.remove(plugin_id);
     }
 
     pub(super) fn on_plugin_uninstalled_github(&mut self, plugin_id: &str) {
         self.github.blocked_auto_updates.remove(plugin_id);
         self.github.deferred_idle.remove(plugin_id);
+        self.github.in_flight_upgrade_meta.remove(plugin_id);
         self.github.escalated.remove(plugin_id);
+        self.github.fetching_review.remove(plugin_id);
     }
 
     pub(super) fn record_github_escalated(
@@ -243,12 +277,25 @@ impl PluginController {
         network_changed: bool,
     ) {
         self.github.deferred_idle.remove(&plugin_id);
+        let meta = self
+            .github
+            .in_flight_upgrade_meta
+            .remove(&plugin_id)
+            .or_else(|| {
+                self.github
+                    .escalated
+                    .get(&plugin_id)
+                    .and_then(|e| e.meta.clone())
+            });
         self.github.escalated.insert(
             plugin_id,
-            PluginGithubCardState::PendingPermissionReview {
-                version,
-                new_permissions,
-                network_changed,
+            EscalatedGithubUpgrade {
+                card: PluginGithubCardState::PendingPermissionReview {
+                    version,
+                    new_permissions,
+                    network_changed,
+                },
+                meta,
             },
         );
     }
@@ -289,10 +336,18 @@ impl PluginController {
             .collect();
         for pid in ready_ids {
             if let Some(staged) = self.github.deferred_idle.remove(&pid) {
+                self.github.in_flight_upgrade_meta.insert(
+                    pid.clone(),
+                    PendingGithubReviewMeta {
+                        download_url: staged.download_url,
+                        source: staged.source.clone(),
+                    },
+                );
                 if let Err(err) =
                     self.window
                         .apply_github_update(staged.bytes, staged.source, false)
                 {
+                    self.github.in_flight_upgrade_meta.remove(&pid);
                     log::warn!("GitHub deferred update submission failed for {pid}: {err:?}");
                     out.push_toast(
                         format!("应用 {pid} 更新失败 · {}", error_code_label(err)),
@@ -347,6 +402,7 @@ impl PluginController {
                     plugin_id,
                     plugin_name,
                     new_version,
+                    download_url,
                     bytes,
                     source,
                     manual,
@@ -370,6 +426,7 @@ impl PluginController {
                             plugin_id,
                             StagedIdleUpdate {
                                 version: new_version.clone(),
+                                download_url,
                                 bytes,
                                 source,
                             },
@@ -378,13 +435,52 @@ impl PluginController {
                         log::info!(
                             "github plugin {plugin_name} v{new_version} staged until active playback ends"
                         );
-                    } else if let Err(err) = self.window.apply_github_update(bytes, source, manual)
-                    {
-                        log::warn!("GitHub update submission failed for {plugin_id}: {err:?}");
-                        out.push_toast(
-                            format!("应用 {plugin_name} 更新失败 · {}", error_code_label(err)),
-                            true,
+                    } else {
+                        self.github.in_flight_upgrade_meta.insert(
+                            plugin_id.clone(),
+                            PendingGithubReviewMeta {
+                                download_url,
+                                source: source.clone(),
+                            },
                         );
+                        if let Err(err) = self.window.apply_github_update(bytes, source, manual) {
+                            self.github.in_flight_upgrade_meta.remove(&plugin_id);
+                            log::warn!("GitHub update submission failed for {plugin_id}: {err:?}");
+                            out.push_toast(
+                                format!("应用 {plugin_name} 更新失败 · {}", error_code_label(err)),
+                                true,
+                            );
+                        }
+                    }
+                }
+                PluginUpdaterEvent::ReviewFetched { plugin_id, result } => {
+                    let entry = self.github.fetching_review.remove(&plugin_id);
+                    match result {
+                        Ok((bytes, source)) => {
+                            if let Some(meta) = entry.as_ref().and_then(|e| e.meta.clone()) {
+                                self.github
+                                    .in_flight_upgrade_meta
+                                    .insert(plugin_id.clone(), meta);
+                            }
+                            if let Err(err) = self.window.apply_github_update(bytes, source, true) {
+                                self.github.in_flight_upgrade_meta.remove(&plugin_id);
+                                if let Some(entry) = entry {
+                                    self.github.escalated.insert(plugin_id.clone(), entry);
+                                }
+                                out.status_changed = true;
+                                out.push_toast(
+                                    format!("无法打开插件升级权限审核 · {}", error_code_label(err)),
+                                    true,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(entry) = entry {
+                                self.github.escalated.insert(plugin_id, entry);
+                            }
+                            out.status_changed = true;
+                            out.push_toast(format!("重新下载插件升级包失败 · {err}"), true);
+                        }
                     }
                 }
                 PluginUpdaterEvent::PluginCheckFailed {
@@ -449,6 +545,9 @@ mod tests {
                 "test.github".into(),
                 StagedIdleUpdate {
                     version: "2".into(),
+                    download_url:
+                        "https://github.com/Owner/Repo/releases/download/v2/test.github.irisplugin"
+                            .into(),
                     bytes: vec![],
                     source,
                 },

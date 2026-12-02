@@ -12,7 +12,8 @@ use crate::fs_util;
 use crate::media_uri::MediaUri;
 
 use super::{
-    MAX_RECORD_KEY, Store, canonical_hex_matches, decode_any_media_uri, push_hex, read_tsv,
+    ExtraColumns, MAX_RECORD_KEY, Store, canonical_hex_matches, decode_any_media_uri, push_hex,
+    read_tsv, valid_extra_tail,
 };
 
 pub(super) const MAX_RECENT: usize = 20;
@@ -79,9 +80,10 @@ pub(super) fn read_recent(
     path: &Path,
     out: &mut Vec<MediaUri>,
     titles: &mut BTreeMap<String, String>,
+    extras: &mut ExtraColumns,
 ) -> io::Result<(bool, bool)> {
     read_tsv(path, |line| {
-        let mut fields = line.split('\t');
+        let mut fields = line.splitn(3, '\t');
         let (Some(raw_uri), opt_title, extra) = (fields.next(), fields.next(), fields.next())
         else {
             return true;
@@ -99,10 +101,24 @@ pub(super) fn read_recent(
         {
             return true;
         }
-        let mut scrub = extra.is_some() || !canonical_hex_matches(raw_uri, &key);
+        let mut scrub = !canonical_hex_matches(raw_uri, &key);
+        let mut has_extra = false;
+        if let Some(tail) = extra {
+            if valid_extra_tail(tail) {
+                extras.entry(key.clone()).or_insert_with(|| tail.to_owned());
+                has_extra = true;
+            } else {
+                scrub = true;
+            }
+        }
         if let Some(raw_title) = opt_title {
             let raw_title = raw_title.trim();
-            if let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
+            if raw_title.is_empty() {
+                // An empty title slot is valid as a placeholder before future extra columns.
+                if !has_extra {
+                    scrub = true;
+                }
+            } else if let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
                 .and_then(|s| sanitize_recent_title(&s))
             {
                 if !canonical_hex_matches(raw_title, &decoded) {
@@ -122,16 +138,23 @@ pub(super) fn write_recent(
     path: &Path,
     recent: &[MediaUri],
     titles: &BTreeMap<String, String>,
+    extras: &ExtraColumns,
 ) -> io::Result<()> {
     let mut text = String::with_capacity(recent.len() * 96);
     for uri in recent {
         let key = uri.to_uri_string();
         push_hex(key.as_bytes(), &mut text);
-        if let Some(title) = titles.get(&key)
-            && !title.is_empty()
-        {
+        let title = titles.get(&key).filter(|t| !t.is_empty());
+        let extra = extras.get(&key);
+        if title.is_some() || extra.is_some() {
             text.push('\t');
-            push_hex(title.as_bytes(), &mut text);
+            if let Some(title) = title {
+                push_hex(title.as_bytes(), &mut text);
+            }
+            if let Some(extra) = extra {
+                text.push('\t');
+                text.push_str(extra);
+            }
         }
         text.push('\n');
     }
@@ -261,16 +284,18 @@ pub(super) fn sync_recent_files(
     let legacy_path = dir.join("recent_uris.tsv");
     let mut recent = Vec::new();
     let mut titles = BTreeMap::new();
-    let (_, scrub) = read_recent(&path, &mut recent, &mut titles)?;
-    let (legacy, _) = read_recent(&legacy_path, &mut recent, &mut titles)?;
+    let mut extras = ExtraColumns::new();
+    let (_, scrub) = read_recent(&path, &mut recent, &mut titles, &mut extras)?;
+    let (legacy, _) = read_recent(&legacy_path, &mut recent, &mut titles, &mut extras)?;
     if legacy {
-        write_recent(&path, &recent, &titles)?;
+        write_recent(&path, &recent, &titles, &extras)?;
         fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
     }
     let mut changed = scrub && !legacy;
     if clear_all_recent && (!recent.is_empty() || !titles.is_empty()) {
         recent.clear();
         titles.clear();
+        extras.clear();
         changed = true;
     }
     for (uri, title) in pushes.iter().rev() {
@@ -281,7 +306,7 @@ pub(super) fn sync_recent_files(
     }
     prune_recent_titles(&recent, &mut titles);
     if changed {
-        write_recent(&path, &recent, &titles)?;
+        write_recent(&path, &recent, &titles, &extras)?;
     }
     Ok((recent, titles))
 }

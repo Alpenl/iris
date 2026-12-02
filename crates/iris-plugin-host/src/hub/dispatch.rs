@@ -238,11 +238,6 @@ impl Worker {
                     self.error(window, None, None, error, None);
                 }
             }
-            Command::OpenGithubReview { window, plugin } => {
-                if let Err(error) = self.open_github_review(window, &plugin) {
-                    self.error(window, Some(plugin), None, error, None);
-                }
-            }
             Command::SetGithubPolicy {
                 window,
                 plugin,

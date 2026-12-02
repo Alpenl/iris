@@ -183,6 +183,12 @@ impl Client {
         };
         let mut state = inbox.lock();
         state.wake_pending = false;
+        if std::mem::take(&mut state.lifecycle_overflow) {
+            log::warn!(
+                "plugin window inbox overflowed while delivering lifecycle notices (cap={}); some lifecycle notices were dropped",
+                super::INBOX_TOTAL_LIMIT
+            );
+        }
         let generation = state.generation;
         let mut out = Vec::new();
         let mut command_count = 0usize;
@@ -656,15 +662,6 @@ impl Client {
             bytes,
             github,
             manual,
-        })
-    }
-
-    pub(crate) fn open_github_review(&self, plugin: &str) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
-        self.queue(Command::OpenGithubReview {
-            window: inbox.id,
-            plugin: plugin.into(),
         })
     }
 

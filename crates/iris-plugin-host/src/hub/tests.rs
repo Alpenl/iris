@@ -960,4 +960,62 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
     wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
 }
 
+#[test]
+fn inbox_reserves_lifecycle_slots_and_tracks_overflow() {
+    let mut f = Fixture::new();
+    f.install("test.inbox");
+    let hub = f.hub();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    wait(|| ready(&client, "test.inbox"));
+    let _ = client.poll();
+    let binding = client.catalog().plugins[0].binding.clone().unwrap();
+    let inbox = client_inbox(&client);
+    let generation = inbox.generation();
+
+    // Fill all 24 normal slots with non-lifecycle notices (`Browser`).
+    for i in 0..INBOX_NORMAL_LIMIT {
+        assert_eq!(
+            inbox.push(Notice::Browser {
+                binding: binding.clone(),
+                generation,
+                transaction: Id(i as u64 + 1),
+                url: "https://example.test".into(),
+            }),
+            Ok(())
+        );
+    }
+    // 25th normal notice is rejected with Backpressure without setting lifecycle_overflow.
+    assert_eq!(
+        inbox.push(Notice::Browser {
+            binding: binding.clone(),
+            generation,
+            transaction: Id(999),
+            url: "https://example.test".into(),
+        }),
+        Err(ErrorCode::Backpressure)
+    );
+    assert!(!inbox.lock().lifecycle_overflow);
+
+    // Reserved 8 slots (24..32) still accept lifecycle notices.
+    for i in 0..(INBOX_TOTAL_LIMIT - INBOX_NORMAL_LIMIT) {
+        assert_eq!(inbox.push(Notice::OriginClosed(Id(i as u64 + 1))), Ok(()));
+    }
+    assert!(!inbox.lock().lifecycle_overflow);
+
+    // 33rd lifecycle notice hits total cap and sets sticky lifecycle_overflow.
+    assert_eq!(
+        inbox.push(Notice::OriginClosed(Id(9999))),
+        Err(ErrorCode::Backpressure)
+    );
+    assert!(inbox.lock().lifecycle_overflow);
+
+    // Draining notices clears the sticky overflow flag after logging.
+    let drained = client.poll();
+    assert!(!drained.is_empty());
+    assert!(!inbox.lock().lifecycle_overflow);
+
+    drop((drained, client, binding, hub));
+    wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
 mod control_recovery;

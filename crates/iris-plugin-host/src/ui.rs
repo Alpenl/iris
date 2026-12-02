@@ -241,10 +241,6 @@ impl WindowSession {
         self.client.apply_github_update(bytes, github, manual)
     }
 
-    pub fn open_github_review(&self, plugin: &str) -> Result<(), ErrorCode> {
-        self.client.open_github_review(plugin)
-    }
-
     pub fn set_github_policy(
         &self,
         plugin: &str,

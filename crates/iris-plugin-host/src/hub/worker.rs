@@ -78,7 +78,6 @@ pub(super) struct Worker {
     pub reviews: BTreeMap<Id, PendingReview>,
     pub review_slots: BTreeSet<Id>,
     pub official_reviews: BTreeMap<String, Review>,
-    pub github_reviews: BTreeMap<String, Review>,
     pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
     pub origin_slots: BTreeSet<Id>,
     pub retiring: Vec<Control>,
@@ -106,7 +105,6 @@ impl Worker {
             reviews: BTreeMap::new(),
             review_slots: BTreeSet::new(),
             official_reviews: BTreeMap::new(),
-            github_reviews: BTreeMap::new(),
             origins: BTreeMap::new(),
             origin_slots: BTreeSet::new(),
             retiring: Vec::new(),
@@ -498,13 +496,15 @@ impl Worker {
         code: ErrorCode,
         message: Option<String>,
     ) {
-        if let Some(window) = self.active_window(window) {
-            let _ = window.inbox.push(Notice::Error {
+        if let Some(window) = self.active_window(window)
+            && let Err(err) = window.inbox.push(Notice::Error {
                 plugin,
                 request,
                 code,
                 message,
-            });
+            })
+        {
+            log::warn!("failed to deliver plugin error notice ({code:?}): {err:?}");
         }
     }
 

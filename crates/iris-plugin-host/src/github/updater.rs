@@ -62,9 +62,14 @@ pub enum PluginUpdaterEvent {
         plugin_id: String,
         plugin_name: String,
         new_version: String,
+        download_url: String,
         bytes: Vec<u8>,
         source: GithubSourceRecord,
         manual: bool,
+    },
+    ReviewFetched {
+        plugin_id: String,
+        result: Result<(Vec<u8>, GithubSourceRecord), String>,
     },
     PluginCheckFailed {
         plugin_id: String,
@@ -85,6 +90,11 @@ enum PendingJob {
     Check {
         manual: bool,
         targets: Vec<GithubCheckTarget>,
+    },
+    ReviewFetch {
+        plugin_id: String,
+        download_url: String,
+        source: GithubSourceRecord,
     },
 }
 
@@ -192,6 +202,34 @@ impl PluginUpdaterHandle {
             q.jobs.push_back(PendingJob::Check { manual, targets });
         }
         self.ensure_worker_spawned().is_ok()
+    }
+
+    /// Re-fetches and SHA-256-verifies a previously escalated GitHub plugin release
+    /// on demand when the user opens the permission review dialog.
+    pub fn start_review_fetch(
+        &self,
+        plugin_id: String,
+        download_url: String,
+        source: GithubSourceRecord,
+    ) -> Result<(), String> {
+        if !self.is_enabled() {
+            return Err("当前插件更新器未启用".into());
+        }
+        if source.archive_sha256.as_deref().is_none_or(str::is_empty) {
+            return Err("缺少插件包 SHA-256 摘要，请重新检查更新".into());
+        }
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.jobs.len() >= 8 {
+                return Err("后台插件下载队列繁忙，请稍候重试".into());
+            }
+            q.jobs.push_back(PendingJob::ReviewFetch {
+                plugin_id,
+                download_url,
+                source,
+            });
+        }
+        self.ensure_worker_spawned()
     }
 
     pub fn shutdown(&self) {
@@ -313,7 +351,7 @@ fn run_worker_loop(
                     }
                     checked += 1;
                     match execute_single_update_check(&target, &config, &cancel) {
-                        Ok(Some((new_version, bytes, source))) => {
+                        Ok(Some(fetched)) => {
                             updates_found += 1;
                             push_event(
                                 &queue,
@@ -321,9 +359,10 @@ fn run_worker_loop(
                                 PluginUpdaterEvent::PluginUpdateFetched {
                                     plugin_id: target.plugin_id,
                                     plugin_name: target.plugin_name,
-                                    new_version,
-                                    bytes,
-                                    source,
+                                    new_version: fetched.version,
+                                    download_url: fetched.download_url,
+                                    bytes: fetched.bytes,
+                                    source: fetched.source,
                                     manual,
                                 },
                             );
@@ -361,8 +400,41 @@ fn run_worker_loop(
                     );
                 }
             }
+            PendingJob::ReviewFetch {
+                plugin_id,
+                download_url,
+                source,
+            } => {
+                let result = execute_review_fetch(&download_url, source, &config, &cancel);
+                if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                    push_event(
+                        &queue,
+                        &waker,
+                        PluginUpdaterEvent::ReviewFetched { plugin_id, result },
+                    );
+                }
+            }
         }
     }
+}
+
+fn execute_review_fetch(
+    download_url: &str,
+    source: GithubSourceRecord,
+    config: &PluginUpdaterConfig,
+    cancel: &CancelToken,
+) -> Result<(Vec<u8>, GithubSourceRecord), String> {
+    let expected_sha256 = source
+        .archive_sha256
+        .as_deref()
+        .ok_or_else(|| "插件包缺少 SHA-256 摘要".to_owned())?;
+    let bytes = download_verified_plugin_bytes(
+        download_url,
+        expected_sha256,
+        config.allow_loopback_http,
+        cancel,
+    )?;
+    Ok((bytes, source))
 }
 
 fn execute_install_fetch(
@@ -406,11 +478,19 @@ fn execute_install_fetch(
     Ok((bytes, record))
 }
 
+#[derive(Debug)]
+struct FetchedUpdate {
+    version: String,
+    download_url: String,
+    bytes: Vec<u8>,
+    source: GithubSourceRecord,
+}
+
 fn execute_single_update_check(
     target: &GithubCheckTarget,
     config: &PluginUpdaterConfig,
     cancel: &CancelToken,
-) -> Result<Option<(String, Vec<u8>, GithubSourceRecord)>, String> {
+) -> Result<Option<FetchedUpdate>, String> {
     if target.source.is_pinned() {
         return Ok(None);
     }
@@ -465,7 +545,12 @@ fn execute_single_update_check(
         .or_else(|| Some(format!("v{}", manifest.version)));
     updated_source.archive_sha256 = Some(resolved.sha256);
 
-    Ok(Some((manifest.version, bytes, updated_source)))
+    Ok(Some(FetchedUpdate {
+        version: manifest.version,
+        download_url: resolved.download_url,
+        bytes,
+        source: updated_source,
+    }))
 }
 
 fn package_error(error: ErrorCode) -> String {

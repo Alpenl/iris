@@ -50,14 +50,21 @@ impl RotatingFile {
             if let Some(mut f) = guard.file.take() {
                 let _ = f.flush();
             }
-            rotate_backups(&self.path, self.max_backups);
-            let f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&self.path)?;
+            let rotated = rotate_backups(&self.path, self.max_backups);
+            let mut opts = OpenOptions::new();
+            opts.create(true);
+            if rotated {
+                opts.truncate(true).write(true);
+            } else {
+                opts.append(true);
+            }
+            let f = opts.open(&self.path)?;
+            guard.written = if rotated {
+                0
+            } else {
+                f.metadata().map(|m| m.len()).unwrap_or(guard.written)
+            };
             guard.file = Some(f);
-            guard.written = 0;
         }
         if guard.file.is_none() {
             let f = OpenOptions::new()
@@ -95,10 +102,13 @@ pub(super) fn backup_path(base: &Path, index: usize) -> PathBuf {
     base.with_file_name(file_name)
 }
 
-fn rotate_backups(base: &Path, max_backups: usize) {
+fn rotate_backups(base: &Path, max_backups: usize) -> bool {
     if max_backups == 0 {
-        let _ = fs::remove_file(base);
-        return;
+        return match fs::remove_file(base) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
     }
     let oldest = backup_path(base, max_backups);
     let _ = fs::remove_file(&oldest);
@@ -113,6 +123,8 @@ fn rotate_backups(base: &Path, max_backups: usize) {
     if base.exists() {
         let first = backup_path(base, 1);
         let _ = fs::remove_file(&first);
-        let _ = fs::rename(base, &first);
+        fs::rename(base, &first).is_ok()
+    } else {
+        true
     }
 }

@@ -1,6 +1,8 @@
 //! These are guest-local pointers. The Wasm sandbox, not Rust references, is the
 //! host isolation boundary. No guest memory borrow survives a host callback.
-use iris_api::v2::{CHUNK_LIMIT, ErrorCode, Id, MESSAGE_LIMIT, Reply, task::Task};
+use iris_api::v2::{
+    CHUNK_LIMIT, ErrorCode, Id, MESSAGE_LIMIT, Reply, crypto::CryptoSpec, task::Task,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 #[link(wasm_import_module = "iris_v2")]
@@ -12,6 +14,14 @@ unsafe extern "C" {
     fn host_close(handle: i64) -> i32;
     fn host_stream_reply(request: i64, blob: i64, flags: i32) -> i64;
     fn host_stream_fail(request: i64, code: i32) -> i32;
+    fn host_crypto(
+        spec_ptr: u32,
+        spec_len: u32,
+        in_ptr: u32,
+        in_len: u32,
+        out_ptr: u32,
+        out_cap: u32,
+    ) -> i64;
     fn host_random(dst: u32, len: u32) -> i32;
     fn host_clock(kind: i32) -> i64;
 }
@@ -128,6 +138,30 @@ pub fn fail_stream(request: Id, error: ErrorCode) -> Result<(), ErrorCode> {
     let id = i64::try_from(request.0).map_err(|_| ErrorCode::InvalidArgument)?;
     // SAFETY: integer-only import.
     result(unsafe { host_stream_fail(id, error as i32) } as i64).map(|_| ())
+}
+
+pub fn crypto(spec: &CryptoSpec, input: &[u8], out_cap: usize) -> Result<Vec<u8>, ErrorCode> {
+    if input.len() > CHUNK_LIMIT + 16 || out_cap > CHUNK_LIMIT + 16 {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    let spec_bytes = crate::json::encode(spec, MESSAGE_LIMIT)?;
+    let mut out = vec![0u8; out_cap];
+    // SAFETY: spec, input, and out buffers remain live and exclusively owned for the call.
+    let written = result(unsafe {
+        host_crypto(
+            spec_bytes.as_ptr() as u32,
+            spec_bytes.len() as u32,
+            input.as_ptr() as u32,
+            input.len() as u32,
+            out.as_mut_ptr() as u32,
+            out.len() as u32,
+        )
+    })? as usize;
+    if written > out.len() {
+        return Err(ErrorCode::Internal);
+    }
+    out.truncate(written);
+    Ok(out)
 }
 
 pub fn random(bytes: &mut [u8]) -> Result<(), ErrorCode> {

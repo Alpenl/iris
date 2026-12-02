@@ -139,6 +139,32 @@ pub enum Notice {
     },
 }
 
+/// Normal notices (UI commands, browse pages, playback, browser opens) cap at 24
+/// slots so the remaining 8 slots (24..32) stay reserved for lifecycle/status
+/// notices (`Installed`, `Uninstalled`, `Review`, `Origin*`, `Github*`, `Error`).
+const INBOX_NORMAL_LIMIT: usize = 24;
+const INBOX_TOTAL_LIMIT: usize = 32;
+
+impl Notice {
+    pub(super) fn is_lifecycle(&self) -> bool {
+        match self {
+            Self::Review(_)
+            | Self::Origin(_)
+            | Self::OriginClosed(_)
+            | Self::Installed(_)
+            | Self::Uninstalled(_)
+            | Self::GithubUpdated { .. }
+            | Self::GithubEscalated { .. }
+            | Self::GithubPolicyUpdated(_)
+            | Self::Error { .. } => true,
+            Self::Commands(_)
+            | Self::Page { .. }
+            | Self::Playback { .. }
+            | Self::Browser { .. } => false,
+        }
+    }
+}
+
 /// Consistent single-lock snapshot of [`InboxState`].
 pub(super) struct InboxSnapshot {
     pub generation: Generation,
@@ -154,6 +180,7 @@ pub(super) struct InboxState {
     pub cancelled: BTreeMap<String, BTreeSet<Id>>,
     pub faults: BTreeMap<String, ErrorCode>,
     pub notices: VecDeque<Notice>,
+    pub lifecycle_overflow: bool,
     pub closed: bool,
     pub wake_pending: bool,
 }
@@ -204,7 +231,16 @@ impl Inbox {
             if state.closed {
                 return Err(ErrorCode::Cancelled);
             }
-            if state.notices.len() >= 32 {
+            let lifecycle = notice.is_lifecycle();
+            let limit = if lifecycle {
+                INBOX_TOTAL_LIMIT
+            } else {
+                INBOX_NORMAL_LIMIT
+            };
+            if state.notices.len() >= limit {
+                if lifecycle {
+                    state.lifecycle_overflow = true;
+                }
                 return Err(ErrorCode::Backpressure);
             }
             state.notices.push_back(notice);
@@ -277,10 +313,6 @@ enum Command {
         bytes: Vec<u8>,
         github: GithubSourceRecord,
         manual: bool,
-    },
-    OpenGithubReview {
-        window: Id,
-        plugin: String,
     },
     SetGithubPolicy {
         window: Id,
@@ -410,6 +442,7 @@ impl Hub {
                 cancelled: BTreeMap::new(),
                 faults: BTreeMap::new(),
                 notices: VecDeque::new(),
+                lifecycle_overflow: false,
                 closed: false,
                 wake_pending: false,
             }),

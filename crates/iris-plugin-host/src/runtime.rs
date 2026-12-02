@@ -146,8 +146,8 @@ impl Control {
             .transpose()?;
         if let Some(actor) = &actor {
             let event = HostEvent::<serde_json::Value>::Init {
-                protocol: 2,
-                abi: 2,
+                protocol: iris_api::PROTOCOL_VERSION,
+                abi: iris_api::v2::ABI_VERSION,
                 host_version: env!("CARGO_PKG_VERSION").into(),
                 role: Role::Control,
                 generation: Generation::default(),

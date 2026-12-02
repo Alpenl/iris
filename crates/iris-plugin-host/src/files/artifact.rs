@@ -49,6 +49,14 @@ struct Cleanup {
     _activities: Vec<ActivityLease>,
 }
 
+/// Fail-closed ledger and activity holds for artifacts that could not be removed
+/// during shutdown. Releases the open directory handles (`TempDirHandle`) and
+/// filename immediately, and drops cleanly when the cleaner itself is dropped.
+struct RetainedQuota {
+    _leases: Vec<Reservation>,
+    _activities: Vec<ActivityLease>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DrainPolicy {
     pub poll_interval: Duration,
@@ -84,6 +92,7 @@ enum Phase {
 struct CleanerState {
     phase: Phase,
     pending: Vec<Cleanup>,
+    retained: Vec<RetainedQuota>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -101,6 +110,7 @@ impl CleanerShared {
             state: Mutex::new(CleanerState {
                 phase: Phase::Idle,
                 pending: Vec::new(),
+                retained: Vec::new(),
                 worker: None,
             }),
             changed: Condvar::new(),
@@ -108,6 +118,22 @@ impl CleanerShared {
             policy,
             remover: None,
         })
+    }
+
+    fn retain_quota(&self, job: Cleanup) {
+        let Cleanup {
+            dir,
+            name,
+            _leases,
+            _activities,
+        } = job;
+        drop(dir);
+        drop(name);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.retained.push(RetainedQuota {
+            _leases,
+            _activities,
+        });
     }
 
     fn try_remove_ok(&self, job: &Cleanup) -> std::io::Result<()> {
@@ -128,7 +154,7 @@ impl CleanerShared {
                 "post-shutdown synchronous artifact cleanup failed for `{}`: {err}; retaining file and ledger quota",
                 job.name
             );
-            std::mem::forget(job);
+            self.retain_quota(job);
         }
     }
 
@@ -276,7 +302,7 @@ fn drain_on_shutdown(shared: &CleanerShared, batch: &mut Vec<Cleanup>) {
         );
     }
     for job in batch.drain(..) {
-        std::mem::forget(job);
+        shared.retain_quota(job);
     }
 }
 
@@ -292,7 +318,7 @@ fn retain_undeleted(shared: &CleanerShared, batch: &mut Vec<Cleanup>) {
         }
     });
     for job in batch.drain(..) {
-        std::mem::forget(job);
+        shared.retain_quota(job);
     }
 }
 
@@ -662,6 +688,7 @@ mod tests {
                 state: Mutex::new(CleanerState {
                     phase: Phase::Idle,
                     pending: Vec::new(),
+                    retained: Vec::new(),
                     worker: None,
                 }),
                 changed: Condvar::new(),

@@ -102,7 +102,7 @@ pub enum Task {
 }
 
 impl Task {
-    pub fn capability(&self) -> Option<Capability> {
+    fn capability(&self) -> Option<Capability> {
         Some(match self {
             Self::StateRead { .. } | Self::StateWrite { .. } => return None,
             Self::SecretRead { .. } | Self::SecretWrite { .. } => Capability::Secrets,

@@ -189,7 +189,7 @@ impl Slots {
             }
             HostCommand::SetTheme { theme, chrome } => {
                 dirty.theme |= self.theme() != theme.as_deref() || self.chrome() != chrome.as_ref();
-                self.theme = Some(slot());
+                self.theme = (theme.is_some() || chrome.is_some()).then(slot);
             }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.

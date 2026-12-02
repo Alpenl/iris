@@ -24,7 +24,7 @@ pub(crate) enum GithubUpgradeDecision {
         new_permissions: Vec<Capability>,
         network_changed: bool,
         prior_manifest_unavailable: bool,
-        review: Box<Review>,
+        review: Option<Box<Review>>,
     },
     UpToDate,
 }
@@ -133,16 +133,25 @@ impl Installer {
         if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
             let version = package.manifest.version.clone();
             drop(package);
-            let mut review = Review::from_github(bytes, updated_github, self, resources, cancel)?;
-            // Bind the synthesized policy to the same snapshot checked at commit.
-            review.bind_github_upgrade_previous(prior);
+            // Only build and retain a compiled Review when the user explicitly opened
+            // the upgrade (manual=true). Background checks emit lightweight metadata and
+            // re-download + verify SHA-256 on demand so unopened upgrades hold zero bytes.
+            let review = if manual {
+                let mut review =
+                    Review::from_github(bytes, updated_github, self, resources, cancel)?;
+                // Bind the synthesized policy to the same snapshot checked at commit.
+                review.bind_github_upgrade_previous(prior);
+                Some(Box::new(review))
+            } else {
+                None
+            };
             return Ok(GithubUpgradeDecision::Escalated {
                 plugin_id,
                 version,
                 new_permissions,
                 network_changed,
                 prior_manifest_unavailable,
-                review: Box::new(review),
+                review,
             });
         }
 

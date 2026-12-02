@@ -48,12 +48,9 @@ const SENSITIVE_KEYS: &[&str] = &[
     "passwd",
     "secret",
     "signature",
-    "sign",
-    "sig",
     "api_key",
     "api-key",
     "apikey",
-    "key",
 ];
 
 /// Registers plugin-declared sensitive field/cookie/parameter names for log redaction.

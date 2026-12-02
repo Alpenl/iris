@@ -26,6 +26,8 @@ pub struct LocationStore {
     pub bookmarks: Vec<PinnedBookmark>,
     #[serde(skip)]
     backing_path: Option<PathBuf>,
+    #[serde(skip)]
+    write_blocked: bool,
 }
 
 impl PartialEq for LocationStore {
@@ -48,10 +50,32 @@ impl LocationStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut store = fs_util::retry_sharing_violation(|| std::fs::read_to_string(path))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
-            .unwrap_or_default();
+        let mut store = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    log::warn!(
+                        "parsing locations from {} failed ({e}); keeping file intact and blocking writes",
+                        path.display()
+                    );
+                    Self {
+                        write_blocked: true,
+                        ..Self::default()
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                log::warn!(
+                    "reading locations from {} failed ({e}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                Self {
+                    write_blocked: true,
+                    ..Self::default()
+                }
+            }
+        };
         store.backing_path = Some(path.to_path_buf());
         store
     }
@@ -60,15 +84,30 @@ impl LocationStore {
         let target = self.backing_path.clone().or_else(Self::file_path);
         let Some(path) = target else { return };
         match fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) {
-            Ok(text) => {
-                if let Ok(disk) = serde_json::from_str::<Self>(&text) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(disk) => {
                     self.bookmarks = disk.bookmarks;
+                    self.write_blocked = false;
                 }
-            }
+                Err(e) => {
+                    log::warn!(
+                        "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
+                        path.display()
+                    );
+                    self.write_blocked = true;
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.bookmarks.clear();
+                self.write_blocked = false;
             }
-            Err(_) => {}
+            Err(e) => {
+                log::warn!(
+                    "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                self.write_blocked = true;
+            }
         }
         if self.backing_path.is_none() {
             self.backing_path = Some(path);
@@ -116,6 +155,10 @@ impl LocationStore {
     }
 
     pub fn save(&self) {
+        if self.write_blocked {
+            log::warn!("refusing to overwrite unreadable or corrupt locations.json");
+            return;
+        }
         let target = self.backing_path.clone().or_else(Self::file_path);
         let Some(path) = target else { return };
         if let Err(e) = self.save_to(&path) {
@@ -311,5 +354,23 @@ mod tests {
                 entry_id: "/Movies".into(),
             }
         );
+    }
+
+    #[test]
+    fn corrupt_locations_file_blocks_writes_instead_of_overwriting() {
+        let dir = crate::test_util::TestDir::new("loc-store-corrupt");
+        let file = dir.join("locations.json");
+        let corrupt = r#"{ "bookmarks": [ broken json "#;
+        std::fs::write(&file, corrupt).unwrap();
+
+        let mut store = LocationStore::load_from(&file);
+        assert!(store.bookmarks.is_empty());
+        store.add_bookmark(PinnedBookmark {
+            id: "bm-new".into(),
+            name: "Should Not Clobber".into(),
+            uri: MediaUri::from(dir.join("local")),
+            folder_id: None,
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
     }
 }

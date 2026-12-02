@@ -391,8 +391,9 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
     assert_eq!(refresh, vec![MpvOp::RefreshTracks, MpvOp::RefreshChapters]);
     assert!(machine.take_deferred_refresh_ops().is_empty());
 
-    // Error preserves live PluginScoped stream inside MediaSourceState::Failed.
-    machine.transition_to_failed(Default::default());
+    // Error event directly transitions PlayerMachine into Failed and emits LogError.
+    let (err_ops, _) = machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());
+    assert_eq!(err_ops, vec![MpvOp::LogError(-13)]);
     assert!(!machine.state.loaded);
     assert!(matches!(
         &machine.source,
@@ -401,6 +402,45 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
             ..
         }
     ));
+
+    // VolumeBy updates volume optimistically and unmutes asynchronously without blocking mpv IPC.
+    machine.state.volume = 50.0;
+    machine.state.muted = true;
+    let vol_ops = machine
+        .reduce_pure_command(&Command::VolumeBy(15.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 65.0);
+    assert!(!machine.state.muted);
+    assert_eq!(
+        vol_ops,
+        vec![
+            MpvOp::cmd_async(&["set", "mute", "no"]),
+            MpvOp::SetPropertyF64Async {
+                name: "volume".into(),
+                value: 65.0,
+            },
+        ]
+    );
+    let vol_ops_2 = machine
+        .reduce_pure_command(&Command::VolumeBy(50.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 100.0);
+    assert_eq!(
+        vol_ops_2,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "volume".into(),
+            value: 100.0,
+        }]
+    );
+    assert!(
+        machine
+            .reduce_pure_command(&Command::VolumeBy(f64::NAN))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 
     // Coalescing collapses intermediate Position updates within a segment while keeping Seek barrier order.
     let coalesced = coalesce_updates(vec![

@@ -390,6 +390,7 @@ pub struct Keymap {
     pub scheme: KeymapScheme,
     pub overrides: BTreeMap<String, String>,
     backing_path: Option<PathBuf>,
+    write_blocked: bool,
 }
 
 impl Keymap {
@@ -404,32 +405,54 @@ impl Keymap {
             scheme: KeymapScheme::default(),
             overrides: BTreeMap::new(),
             backing_path: Some(path.to_path_buf()),
+            write_blocked: false,
         };
-        if let Ok(raw) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(path))
-            && let Ok(parsed) = serde_json::from_str::<PersistedKeymap>(&raw)
-        {
-            km.scheme = parsed.scheme;
-            for (k, v) in parsed.overrides {
-                let k = k.trim();
-                if k.is_empty() || k.chars().any(char::is_control) {
-                    continue;
-                }
-                let v = v.trim();
-                if v.is_empty() {
-                    if find_action(k).is_some() {
-                        km.overrides.insert(k.to_string(), String::new());
+        match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+            Ok(raw) => match serde_json::from_str::<PersistedKeymap>(&raw) {
+                Ok(parsed) => {
+                    km.scheme = parsed.scheme;
+                    for (k, v) in parsed.overrides {
+                        let k = k.trim();
+                        if k.is_empty() || k.chars().any(char::is_control) {
+                            continue;
+                        }
+                        let v = v.trim();
+                        if v.is_empty() {
+                            if find_action(k).is_some() {
+                                km.overrides.insert(k.to_string(), String::new());
+                            }
+                        } else if let Some(spec) = canonical_binding(v)
+                            && reserved_shortcut(&spec).is_none()
+                        {
+                            km.overrides.insert(k.to_string(), spec);
+                        }
                     }
-                } else if let Some(spec) = canonical_binding(v)
-                    && reserved_shortcut(&spec).is_none()
-                {
-                    km.overrides.insert(k.to_string(), spec);
                 }
+                Err(e) => {
+                    log::warn!(
+                        "parsing keymap from {} failed ({e}); keeping file intact and blocking writes",
+                        path.display()
+                    );
+                    km.write_blocked = true;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                log::warn!(
+                    "reading keymap from {} failed ({e}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                km.write_blocked = true;
             }
         }
         km
     }
 
     pub fn save(&self) {
+        if self.write_blocked {
+            log::warn!("refusing to overwrite unreadable or corrupt keymap.json");
+            return;
+        }
         let Some(p) = self.backing_path.clone().or_else(keymap_path) else {
             return;
         };
@@ -605,6 +628,7 @@ mod tests {
                 scheme,
                 overrides: BTreeMap::new(),
                 backing_path: None,
+                write_blocked: false,
             };
             for is_macos in [true, false] {
                 for entry in ACTIONS {
@@ -802,5 +826,19 @@ mod tests {
                 .map(String::as_str),
             Some("")
         );
+    }
+
+    #[test]
+    fn corrupt_keymap_file_blocks_writes_instead_of_overwriting() {
+        let dir = TestDir::new("keymap-corrupt");
+        let file = dir.join("keymap.json");
+        let corrupt = r#"{ "scheme": "mpv", "overrides": { broken "#;
+        std::fs::write(&file, corrupt).unwrap();
+
+        let mut km = Keymap::load_from(&file);
+        assert_eq!(km.scheme, KeymapScheme::IrisDefault);
+        km.set_scheme(KeymapScheme::MpvClassic);
+        km.set_binding("toggle_favorite", "shift-f".into());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
     }
 }

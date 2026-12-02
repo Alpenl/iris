@@ -572,6 +572,12 @@ impl PlayerMachine {
         self.state.loaded = false;
     }
 
+    pub fn attach_failed_enhancements(&mut self, next: FailedEnhancements) {
+        if let MediaSourceState::Failed { enhancements, .. } = &mut self.source {
+            *enhancements = next;
+        }
+    }
+
     /// Promotes [`MediaSourceState::Opening`] to [`MediaSourceState::Loaded`] and returns
     /// the attachment commands (`sub-add` / `audio-add`) and tracks to reattach.
     pub fn promote_opening_to_loaded(&mut self) -> (Vec<MpvOp>, Vec<Arc<dyn ExternalTrack>>) {

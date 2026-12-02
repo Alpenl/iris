@@ -75,7 +75,7 @@ pub struct Manifest {
     #[serde(default)]
     pub url_patterns: Vec<String>,
     /// Plugin-specific secret/cookie/parameter names redacted by the host logger.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub sensitive_keys: Vec<String>,
 }
 

@@ -255,7 +255,6 @@ impl Worker {
                 self.review_slots.remove(&id);
                 match result {
                     Ok((record, manifest)) => {
-                        self.github_reviews.remove(&record.plugin_id);
                         if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
                             state.stop();
                             if let Some(control) = state.control.take()
@@ -288,8 +287,10 @@ impl Worker {
                         }
                         self.config.disabled.remove(&record.plugin_id);
                         self.dirty = true;
-                        if let Some(window) = self.active_window(window) {
-                            let _ = window.inbox.push(Notice::Installed(record));
+                        if let Some(window) = self.active_window(window)
+                            && let Err(err) = window.inbox.push(Notice::Installed(record))
+                        {
+                            log::warn!("failed to deliver Installed notice: {err:?}");
                         }
                     }
                     Err(error) => self.error(window, None, Some(id), error, None),
@@ -301,7 +302,6 @@ impl Worker {
                 result,
             } => {
                 self.uninstalling.remove(&plugin);
-                self.github_reviews.remove(&plugin);
                 match result {
                     Ok(()) => {
                         if let Some(mut state) = self.plugins.remove(&plugin) {
@@ -314,8 +314,10 @@ impl Worker {
                         }
                         self.config.disabled.remove(&plugin);
                         self.dirty = true;
-                        if let Some(win) = self.active_window(window) {
-                            let _ = win.inbox.push(Notice::Uninstalled(plugin));
+                        if let Some(win) = self.active_window(window)
+                            && let Err(err) = win.inbox.push(Notice::Uninstalled(plugin))
+                        {
+                            log::warn!("failed to deliver Uninstalled notice: {err:?}");
                         }
                     }
                     Err(error) => {

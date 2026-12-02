@@ -116,3 +116,24 @@ fn persisted_modes_are_window_scoped_and_late_reads_cannot_override_actions() {
             .any(|c| matches!(c, HostCommand::SetOverlay { nodes } if nodes.is_empty()))
     );
 }
+
+#[test]
+fn extra_windows_past_cap_are_ignored_without_failing_plugin() {
+    let mut plugin = Guides::default();
+    let mut host = Mock::default();
+    for id in 1..=4 {
+        plugin
+            .event(
+                scoped(id, 0, HostEvent::WindowOpened { snapshot: None }),
+                &mut host,
+            )
+            .unwrap();
+    }
+    let fifth = plugin
+        .event(
+            scoped(5, 0, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .expect("5th window must not fail control actor with fatal error");
+    assert!(fifth.is_empty());
+}

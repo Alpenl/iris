@@ -327,6 +327,7 @@ impl Preparation {
     }
 }
 pub(crate) const ADAPTIVE_PROBE_LIMIT: usize = 4096;
+#[cfg(test)]
 pub(crate) fn probe_prefix<R: Reader + ?Sized>(
     reader: &Arc<R>,
     limit: usize,
