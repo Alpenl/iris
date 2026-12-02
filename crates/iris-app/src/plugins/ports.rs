@@ -1,24 +1,18 @@
-//! Headless player port, execution context, and pure domain change / side-effect
+//! Headless execution context and pure domain change / side-effect
 //! descriptors for [`super::PluginController`].
 //!
 //! Intentionally free of window-visibility flags and GPUI repaint predicates
 //! (those live exclusively in `crates/iris`).
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use iris_api::v2::{ErrorCode, Id};
-use iris_core::media_uri::MediaUri;
-use iris_core::player::{
-    Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter, PlaybackSnapshotInput,
-    PlaybackState, ScopedPlayback, Session,
-};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::DirtySlots;
 
 use super::sources::ActiveSource;
+pub use crate::playback::{PlayerProgress, SessionPort};
 
 /// Canonical fallback title when a plugin resolves a stream without providing a title.
 pub const DEFAULT_PLUGIN_MEDIA_TITLE: &str = "插件媒体";
@@ -43,151 +37,8 @@ pub const fn error_code_label(code: ErrorCode) -> &'static str {
     }
 }
 
-/// Persistable playback position snapshot extracted from [`PluginPlayer`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum PlayerProgress {
-    Local {
-        path: PathBuf,
-        pos: f64,
-        dur: f64,
-        eof: bool,
-    },
-    Uri {
-        uri: String,
-        pos: f64,
-        dur: f64,
-        eof: bool,
-    },
-}
-
-/// Narrow player port consumed by [`super::PluginController`].
-///
-/// Implemented directly by [`Session`] in production and integration tests, and by
-/// deterministic in-memory doubles in headless unit tests without invoking `mpv_create`.
-pub trait PluginPlayer {
-    fn current_local_path(&self) -> Option<&Path>;
-    fn current_media_uri(&self) -> Option<MediaUri>;
-    fn current_title(&self) -> Option<&str>;
-    fn may_share_current_identity(&self) -> bool;
-    fn state(&self) -> &PlaybackState;
-    fn has_scoped_stream(&self) -> bool;
-    fn playback_snapshot_input(&self) -> PlaybackSnapshotInput;
-    fn progress(&self) -> Option<PlayerProgress>;
-    fn execute(&mut self, command: PlayerCommand) -> anyhow::Result<()>;
-    fn open_scoped(
-        &mut self,
-        scoped: Arc<ScopedPlayback>,
-        uri: MediaUri,
-        settings: &Settings,
-        resume: f64,
-    ) -> anyhow::Result<()>;
-    fn set_private_identity(&mut self, private: bool);
-    fn stop(&mut self) -> anyhow::Result<()>;
-    fn release_scoped(&mut self);
-    fn set_plugin_timeline(&mut self, owner: String, chapters: &[Chapter]) -> anyhow::Result<()>;
-    fn attach_plugin_track(&mut self, track: Arc<dyn ExternalTrack>) -> anyhow::Result<()>;
-    fn revoke_plugin_tracks(&mut self, owner: &str);
-    fn set_monitor_lut(&mut self, filter: Option<Arc<dyn MonitorLutFilter>>) -> anyhow::Result<()>;
-    fn flush_deferred(&mut self);
-}
-
-impl PluginPlayer for Session {
-    fn current_local_path(&self) -> Option<&Path> {
-        self.current()
-    }
-
-    fn current_media_uri(&self) -> Option<MediaUri> {
-        self.current_media_uri()
-    }
-
-    fn current_title(&self) -> Option<&str> {
-        self.current_title()
-    }
-
-    fn may_share_current_identity(&self) -> bool {
-        self.may_share_current_identity()
-    }
-
-    fn state(&self) -> &PlaybackState {
-        self.state()
-    }
-
-    fn has_scoped_stream(&self) -> bool {
-        self.scoped_stream().is_some()
-    }
-
-    fn playback_snapshot_input(&self) -> PlaybackSnapshotInput {
-        self.playback_snapshot_input()
-    }
-
-    fn progress(&self) -> Option<PlayerProgress> {
-        if let Some((path, pos, dur, eof)) = self.progress() {
-            Some(PlayerProgress::Local {
-                path: path.to_path_buf(),
-                pos,
-                dur,
-                eof,
-            })
-        } else {
-            self.uri_progress()
-                .map(|(uri, pos, dur, eof)| PlayerProgress::Uri {
-                    uri: uri.to_owned(),
-                    pos,
-                    dur,
-                    eof,
-                })
-        }
-    }
-
-    fn execute(&mut self, command: PlayerCommand) -> anyhow::Result<()> {
-        self.execute(command)
-    }
-
-    fn open_scoped(
-        &mut self,
-        scoped: Arc<ScopedPlayback>,
-        uri: MediaUri,
-        settings: &Settings,
-        resume: f64,
-    ) -> anyhow::Result<()> {
-        self.open_scoped(scoped, uri, settings, resume)
-    }
-
-    fn set_private_identity(&mut self, private: bool) {
-        self.set_private_identity(private);
-    }
-
-    fn stop(&mut self) -> anyhow::Result<()> {
-        self.stop()
-    }
-
-    fn release_scoped(&mut self) {
-        self.release_scoped();
-    }
-
-    fn set_plugin_timeline(&mut self, owner: String, chapters: &[Chapter]) -> anyhow::Result<()> {
-        self.set_plugin_timeline(owner, chapters)
-    }
-
-    fn attach_plugin_track(&mut self, track: Arc<dyn ExternalTrack>) -> anyhow::Result<()> {
-        self.attach_plugin_track(track)
-    }
-
-    fn revoke_plugin_tracks(&mut self, owner: &str) {
-        self.revoke_plugin_tracks(owner);
-    }
-
-    fn set_monitor_lut(&mut self, filter: Option<Arc<dyn MonitorLutFilter>>) -> anyhow::Result<()> {
-        self.set_monitor_lut(filter)
-    }
-
-    fn flush_deferred(&mut self) {
-        self.flush_deferred();
-    }
-}
-
 /// Disjoint sibling domain state borrowed while executing [`super::PluginController`] operations.
-pub struct PluginContext<'a, P: PluginPlayer> {
+pub struct PluginContext<'a, P: SessionPort> {
     pub player: &'a mut P,
     pub store: &'a mut Store,
     pub settings: &'a Settings,

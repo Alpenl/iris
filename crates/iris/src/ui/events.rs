@@ -62,11 +62,11 @@ impl WindowShell {
         }
 
         if changes.loaded_or_reconfigured && self.overlays.info_open {
-            self.app.refresh_cached_stats(true, now);
+            self.app.playback_mut().refresh_cached_stats(true, now);
             stats_refreshed = true;
         }
         if let Some(t) = report.position {
-            if self.overlays.info_open && self.app.refresh_stats_if_due(now) {
+            if self.overlays.info_open && self.app.playback_mut().refresh_stats_if_due(now) {
                 stats_refreshed = true;
                 tick_dirty = true;
             }
@@ -217,14 +217,16 @@ impl WindowShell {
         self.chrome.scrub.seek_preview_ratio = None;
         self.chrome.scrub.seek_preview_timeout = None;
         self.chrome.scrub.timeline_hover = false;
-        self.rebuild_directory_rows();
+        self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
         self.ensure_filmstrip_thumbnails(cx);
         self.sync_now_playing(true);
         self.announce_plugin_media_if_loaded(cx);
         if self.overlays.info_open {
-            self.app.refresh_cached_stats(true, Instant::now());
+            self.app
+                .playback_mut()
+                .refresh_cached_stats(true, Instant::now());
         }
         self.sync_viewport_effects(cx);
     }
@@ -240,6 +242,7 @@ impl WindowShell {
                 queued_count,
                 flush_idle_subtitles,
             } => {
+                self.active_mut().image.reset();
                 self.on_media_opened_ui(cx);
                 if flush_idle_subtitles {
                     self.flush_pending_subtitles(cx);
@@ -251,15 +254,14 @@ impl WindowShell {
             MediaOpenCommit::Failed {
                 message,
                 is_error_toast,
-                rebuild_rows,
                 now_playing,
             } => {
                 if let Some(snapshot) = now_playing {
                     self.apply_now_playing_snapshot(snapshot);
                 }
-                if rebuild_rows {
-                    self.rebuild_directory_rows();
-                }
+                self.sync_favorite_scan_handle();
+                self.active_mut().image.reset();
+                self.sync_viewport_effects(cx);
                 if is_error_toast {
                     self.show_error_toast(message, cx);
                 } else {
@@ -267,8 +269,6 @@ impl WindowShell {
                 }
             }
         }
-        self.active_mut().image.reset();
-        self.sync_viewport_effects(cx);
         self.notify_ui(cx);
     }
 
@@ -283,7 +283,11 @@ impl WindowShell {
             OpenMediaBatchAction::MultiQueue(paths) => self.open_multi_queue(paths, cx),
         }
         let pending = self.media_load_pending();
-        if self.app.enqueue_subtitles(plan.subtitles, pending) {
+        if self
+            .app
+            .playback_mut()
+            .enqueue_subtitles(plan.subtitles, pending)
+        {
             self.flush_pending_subtitles(cx);
         }
     }
@@ -293,7 +297,7 @@ impl WindowShell {
     }
 
     fn flush_pending_subtitles(&mut self, cx: &mut Context<Self>) {
-        match self.app.flush_pending_subtitles() {
+        match self.app.playback_mut().flush_pending_subtitles() {
             SubtitleFlushOutcome::Empty => {}
             SubtitleFlushOutcome::MediaNotReady => {
                 self.show_toast("请先打开视频或音频，再加载字幕", cx);
@@ -328,7 +332,11 @@ impl WindowShell {
                 .timer(Duration::from_millis(150))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.app.maybe_show_loading_indicator(generation) {
+                if this
+                    .app
+                    .playback_mut()
+                    .maybe_show_loading_indicator(generation)
+                {
                     this.notify_ui(cx);
                 }
             });
@@ -420,7 +428,11 @@ impl WindowShell {
     }
 
     pub(super) fn sync_now_playing(&mut self, force: bool) {
-        if let Some(snapshot) = self.app.poll_now_playing(force, Instant::now()) {
+        if let Some(snapshot) = self
+            .app
+            .playback_mut()
+            .poll_now_playing(force, Instant::now())
+        {
             self.apply_now_playing_snapshot(snapshot);
         }
     }

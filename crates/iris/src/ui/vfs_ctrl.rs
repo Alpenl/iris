@@ -252,7 +252,7 @@ impl WindowShell {
                     self.plugin_ui.thumbnails.reset();
                 }
                 self.overlays.close_variants_popover();
-                self.rebuild_directory_rows();
+                self.sync_favorite_scan_handle();
                 self.open_remote_media(*req, cx);
             }
         }

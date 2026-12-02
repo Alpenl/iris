@@ -13,7 +13,8 @@ use iris_core::preset::SidebarMode;
 use iris_plugin_host::catalog_item_from_source_entry;
 
 use super::{CatalogController, DirRow};
-use crate::plugins::{ActiveSource, PluginController, PluginPlayer};
+use crate::playback::SessionPort;
+use crate::plugins::{ActiveSource, PluginController};
 
 /// Background favorite-URI metadata resolution job fenced by monotonic `generation`.
 #[derive(Clone, Debug)]
@@ -105,14 +106,14 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
 }
 
 impl CatalogController {
-    /// Convenience wrapper rebuilding rows from a [`PluginPlayer`] reference.
-    pub fn rebuild_rows_for_player<P: PluginPlayer>(
+    /// Convenience wrapper rebuilding rows from a [`SessionPort`] reference.
+    pub fn rebuild_rows_for_player<S: SessionPort>(
         &mut self,
         plugins: &PluginController,
-        player: &P,
+        player: &S,
     ) {
         let current_uri = player.current_media_uri();
-        let current_local = player.current_local_path();
+        let current_local = player.current();
         self.rebuild_rows(plugins, current_uri.as_ref(), current_local);
     }
 

@@ -467,7 +467,10 @@ fn render_plugin_card(
                             d.child(
                                 chip_button(("plugin-theme", i), "应用主题", false, t).on_click(
                                     model_listener(model, move |this, _, _, cx| {
-                                        let wb = this.app.set_theme_id(&format!("plugin:{theme}"));
+                                        let wb = this
+                                            .app
+                                            .workbench_mut()
+                                            .set_theme_id(&format!("plugin:{theme}"));
                                         this.apply_workbench_changes(wb, None, cx);
                                     }),
                                 ),

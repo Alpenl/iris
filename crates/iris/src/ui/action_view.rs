@@ -99,7 +99,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
-        let next = self.app.next_preset_id();
+        let next = self.app.workbench().next_preset_id();
         self.activate_preset(&next, window, cx);
     }
 
@@ -133,7 +133,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (pinned, wb) = self.app.toggle_always_on_top();
+        let (pinned, wb) = self.app.workbench_mut().toggle_always_on_top();
         self.apply_workbench_changes(wb, Some(window), cx);
         self.show_toast(
             if pinned {
@@ -148,7 +148,9 @@ impl WindowShell {
     pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
         self.overlays.info_open = !self.overlays.info_open;
         if self.overlays.info_open {
-            self.app.refresh_cached_stats(true, Instant::now());
+            self.app
+                .playback_mut()
+                .refresh_cached_stats(true, Instant::now());
             self.refresh_annotations(cx);
         }
         self.notify_ui(cx);
@@ -192,7 +194,12 @@ impl WindowShell {
         let out = platform::default_screenshot_dir()
             .join(format!("Iris-{stem}-{}.png", format_screenshot_stamp()));
         let with_subs = self.settings().screenshot_subs;
-        if let Some(e) = self.app.screenshot(out.clone(), with_subs).error {
+        if let Some(e) = self
+            .app
+            .playback_mut()
+            .screenshot(out.clone(), with_subs)
+            .error
+        {
             log::warn!("screenshot failed: {e:#}");
             self.show_error_toast("截图失败，请稍后重试", cx);
             return;
@@ -202,7 +209,7 @@ impl WindowShell {
     }
 
     pub(super) fn cycle_aspect(&mut self, _: &CycleAspect, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.cycle_aspect();
+        let out = self.app.playback_mut().cycle_aspect();
         self.apply_playback_action(out, cx);
     }
 
@@ -228,7 +235,7 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         }
-        let (dir_open, wb) = self.app.toggle_docked_directory();
+        let (dir_open, wb) = self.app.workbench_mut().toggle_docked_directory();
         self.sync_view_timer(cx);
         self.reconcile_input_focus(window, cx);
         if dir_open {
@@ -251,7 +258,7 @@ impl WindowShell {
         if self.chrome.fullscreen {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.bump_activity(cx);
-        } else if let Some(wb) = self.app.ensure_docked_directory_open() {
+        } else if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
             self.apply_workbench_changes(wb, Some(window), cx);
         }
         self.app.set_sidebar_mode(SidebarMode::Files);
@@ -470,7 +477,7 @@ impl WindowShell {
     }
 
     fn rotate_media(&mut self, degrees: i64, label: &'static str, cx: &mut Context<Self>) {
-        let out = self.app.rotate_media(degrees, label);
+        let out = self.app.playback_mut().rotate_media(degrees, label);
         self.apply_playback_action(out, cx);
     }
 
@@ -483,7 +490,7 @@ impl WindowShell {
     }
 
     fn flip_display_axis(&mut self, horizontal: bool, cx: &mut Context<Self>) {
-        let out = self.app.flip_display_axis(horizontal);
+        let out = self.app.playback_mut().flip_display_axis(horizontal);
         self.apply_playback_action(out, cx);
     }
 
@@ -493,7 +500,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (_, wb) = self.app.toggle_photo_filmstrip();
+        let (_, wb) = self.app.workbench_mut().toggle_photo_filmstrip();
         self.ensure_filmstrip_thumbnails(cx);
         self.apply_workbench_changes(wb, None, cx);
     }

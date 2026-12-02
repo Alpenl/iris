@@ -75,7 +75,7 @@ fn render_theme_card(
         .border_color(if active { t.accent } else { t.line })
         .hover(|st| st.bg(t.hover))
         .on_click(model_listener(model, move |this, _, _, cx| {
-            let wb = this.app.set_theme_id(tid);
+            let wb = this.app.workbench_mut().set_theme_id(tid);
             this.apply_workbench_changes(wb, None, cx);
             this.show_toast(format!("已切换主题 · {tname}"), cx);
         }))
@@ -228,28 +228,28 @@ fn layout_rows(model: &Entity<WindowShell>, s: &Settings, t: ThemeTokens) -> Vec
             "窗口模式下也将底部播放控制栏悬浮在画面上方",
             "set-floating-dock",
             s.floating_dock,
-            |this| this.app.toggle_floating_dock(),
+            |this| this.app.workbench_mut().toggle_floating_dock(),
         ),
         (
             "紧凑控制栏模式",
             "收紧底栏按钮间距与尺寸，为迷你小窗留出更多画面空间",
             "set-compact-controls",
             s.compact_controls,
-            |this| this.app.toggle_compact_controls(),
+            |this| this.app.workbench_mut().toggle_compact_controls(),
         ),
         (
             "标题栏显示编码元信息",
             "在顶部标题栏右侧展示分辨率、硬解状态或色彩空间",
             "set-titlebar-meta",
             s.show_titlebar_meta,
-            |this| this.app.toggle_show_titlebar_meta(),
+            |this| this.app.workbench_mut().toggle_show_titlebar_meta(),
         ),
         (
             "记住窗口尺寸",
             "退出时保存当前窗口宽高，下次启动自动恢复",
             "set-win-size",
             s.remember_window_size,
-            |this| this.app.toggle_remember_window_size(),
+            |this| this.app.workbench_mut().toggle_remember_window_size(),
         ),
     ];
 
@@ -262,9 +262,13 @@ fn layout_rows(model: &Entity<WindowShell>, s: &Settings, t: ThemeTokens) -> Vec
                 format!("{:.0}%", ui_scale * 100.),
                 (ui_scale - DEFAULT_UI_FONT_SCALE).abs() > 0.01,
                 t,
-                workbench_listener(model, |this| this.app.step_ui_font_scale(-0.05)),
-                workbench_listener(model, |this| this.app.step_ui_font_scale(0.05)),
-                workbench_listener(model, |this| this.app.reset_ui_font_scale()),
+                workbench_listener(model, |this| {
+                    this.app.workbench_mut().step_ui_font_scale(-0.05)
+                }),
+                workbench_listener(model, |this| {
+                    this.app.workbench_mut().step_ui_font_scale(0.05)
+                }),
+                workbench_listener(model, |this| this.app.workbench_mut().reset_ui_font_scale()),
             ),
             t,
         ),
@@ -289,9 +293,15 @@ fn layout_rows(model: &Entity<WindowShell>, s: &Settings, t: ThemeTokens) -> Vec
                 format!("{dir_w:.0} px"),
                 (dir_w - DEFAULT_DIRECTORY_WIDTH).abs() > 1.,
                 t,
-                workbench_listener(model, |this| this.app.step_directory_width(-20.)),
-                workbench_listener(model, |this| this.app.step_directory_width(20.)),
-                workbench_listener(model, |this| this.app.reset_directory_width()),
+                workbench_listener(model, |this| {
+                    this.app.workbench_mut().step_directory_width(-20.)
+                }),
+                workbench_listener(model, |this| {
+                    this.app.workbench_mut().step_directory_width(20.)
+                }),
+                workbench_listener(model, |this| {
+                    this.app.workbench_mut().reset_directory_width()
+                }),
             ),
             t,
         ),
@@ -303,7 +313,7 @@ fn layout_rows(model: &Entity<WindowShell>, s: &Settings, t: ThemeTokens) -> Vec
                 s.directory_open,
                 t,
                 model_listener(model, |this, _, w, cx| {
-                    let (dir_open, wb) = this.app.toggle_docked_directory();
+                    let (dir_open, wb) = this.app.workbench_mut().toggle_docked_directory();
                     this.sync_view_timer(cx);
                     this.reconcile_input_focus(w, cx);
                     if dir_open {
@@ -361,7 +371,9 @@ fn dock_buttons_section(
                 label,
                 t,
                 workbench_listener(model, move |this| {
-                    this.app.toggle_dock_button_visibility(btn_id)
+                    this.app
+                        .workbench_mut()
+                        .toggle_dock_button_visibility(btn_id)
                 }),
             )
         });

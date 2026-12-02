@@ -18,7 +18,7 @@ use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
 use super::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
-    PlaybackDomainChanges, PlaybackOrchestrator, PlaybackSessionPort, STATS_REFRESH_INTERVAL,
+    PlaybackDomainChanges, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, SessionPort,
     SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
 };
@@ -80,7 +80,7 @@ impl Default for FakeSession {
     }
 }
 
-impl PlaybackSessionPort for FakeSession {
+impl SessionPort for FakeSession {
     type Update = SessionEvent;
 
     fn coalesce_updates(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {

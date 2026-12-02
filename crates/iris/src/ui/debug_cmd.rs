@@ -44,7 +44,7 @@ impl WindowShell {
             "open" => self.open_path(Path::new(arg), cx),
             "filter" => {
                 let applied = self.app.debug_apply_filter(arg);
-                self.rebuild_directory_rows();
+                self.sync_favorite_scan_handle();
                 self.scan_visible_favorites(cx);
                 eprintln!("[iris/control] filter {:?}", applied);
                 self.notify_ui(cx);

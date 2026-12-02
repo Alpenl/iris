@@ -11,7 +11,7 @@ use iris_plugin_host::{
 
 use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhancement_step};
 use super::ports::{
-    DEFAULT_PLUGIN_MEDIA_TITLE, PluginBatchOutcome, PluginContext, PluginPlayer, PluginSideEffect,
+    DEFAULT_PLUGIN_MEDIA_TITLE, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
     error_code_label,
 };
 use super::sources::{
@@ -23,7 +23,7 @@ use super::{PluginController, TICK_MIN_INTERVAL};
 impl PluginController {
     /// Drains bounded `WindowSession` events, reconciles lifetimes, applies actions/effects/notices
     /// in deterministic order, and dispatches ready deferred commands.
-    pub fn poll<P: PluginPlayer>(
+    pub fn poll<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -37,7 +37,7 @@ impl PluginController {
         out
     }
 
-    pub fn broadcast<P: PluginPlayer>(
+    pub fn broadcast<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         event: PluginEvent,
@@ -48,7 +48,7 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub fn announce_media_if_loaded<P: PluginPlayer>(
+    pub fn announce_media_if_loaded<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -65,7 +65,7 @@ impl PluginController {
     }
 
     /// Emits `HostEvent::Tick` at most at 5Hz (`200ms`) when state-listening plugins are active.
-    pub fn maybe_tick<P: PluginPlayer>(
+    pub fn maybe_tick<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -88,7 +88,7 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub fn broadcast_state_changed<P: PluginPlayer>(
+    pub fn broadcast_state_changed<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -103,7 +103,7 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub fn apply_poll_report<P: PluginPlayer>(
+    pub fn apply_poll_report<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         report: PollReport,
@@ -112,7 +112,7 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub(super) fn apply_poll_report_ref<P: PluginPlayer>(
+    pub(super) fn apply_poll_report_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         report: PollReport,
@@ -171,7 +171,7 @@ impl PluginController {
         out
     }
 
-    fn execute_window_action_ref<P: PluginPlayer>(
+    fn execute_window_action_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         action: WindowAction,
@@ -184,7 +184,7 @@ impl PluginController {
                 out.domain.playback_changed = true;
                 if let Err(err) = ctx.player.execute(cmd) {
                     log::warn!("player command failed: {err:#}");
-                    out.push_toast(player_command_error_label(&err), true);
+                    out.push_toast(crate::playback::player_action_error_label(&err), true);
                 }
             }
             ActionKind::StepQueue { delta } => {
@@ -247,7 +247,7 @@ impl PluginController {
         out
     }
 
-    fn apply_notice_ref<P: PluginPlayer>(
+    fn apply_notice_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         notice: Notice,
@@ -587,19 +587,4 @@ impl PluginController {
         }
         out
     }
-}
-
-fn player_command_error_label(err: &anyhow::Error) -> &'static str {
-    use iris_core::player::PlayerActionError;
-    if let Some(action) = err.downcast_ref::<PlayerActionError>() {
-        return match action {
-            PlayerActionError::NotSeekable => "当前媒体不支持设置 A-B 循环",
-            PlayerActionError::InvalidAbRange => "A-B 循环区间无效或超出时长范围",
-            PlayerActionError::NoVisualMedia => "LUT 预览仅适用于已加载的视频或图片",
-            PlayerActionError::InvalidSubtitlePath => "本地字幕不支持远程或内部协议路径",
-            PlayerActionError::SubtitleFileNotFound => "字幕文件不存在或不可读取",
-            PlayerActionError::NonUnicodePath => "文件路径含有无法识别的字符，无法交给播放器",
-        };
-    }
-    "当前状态无法执行此操作"
 }

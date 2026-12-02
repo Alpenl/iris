@@ -1,4 +1,4 @@
-//! Thin GPUI catalog synchronization bridge (`rebuild_directory_rows`,
+//! Thin GPUI catalog synchronization bridge (`sync_favorite_scan_handle`,
 //! `scroll_directory_to_current`, `scan_visible_favorites`, `submit_directory_search`)
 //! delegating domain row & generation management to [`iris_app::AppModel`].
 
@@ -32,13 +32,7 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn rebuild_directory_rows(&mut self) {
-        let query = if self.text_inputs.search_open {
-            self.text_inputs.search_input.text().to_owned()
-        } else {
-            String::new()
-        };
-        self.app.reset_search_and_rebuild(query);
+    pub(in crate::ui) fn sync_favorite_scan_handle(&mut self) {
         if !self.catalog().is_favorite_scan_in_flight() {
             self.catalog_ui.favorite_scan = None;
         }

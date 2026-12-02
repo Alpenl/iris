@@ -18,8 +18,8 @@ use crate::catalog::{
     BookmarkAction, CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, StepAction,
     StoreFlushIntent, StoreFlushReceipt,
 };
-use crate::playback::{NowPlayingSnapshot, PlaybackSessionPort};
-use crate::plugins::{PluginBatchOutcome, PluginPlayer};
+use crate::playback::{NowPlayingSnapshot, SessionPort};
+use crate::plugins::PluginBatchOutcome;
 use crate::workbench::WorkbenchDomainChanges;
 
 /// Outcome of committing an asynchronous local, multi-queue, or direct remote media open.
@@ -36,12 +36,11 @@ pub enum MediaOpenCommit {
     Failed {
         message: String,
         is_error_toast: bool,
-        rebuild_rows: bool,
         now_playing: Option<Option<NowPlayingSnapshot>>,
     },
 }
 
-impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
+impl<S: SessionPort> AppModel<S> {
     pub fn has_media_load_pending(&self) -> bool {
         self.playback.pending_path().is_some()
             || self.catalog.has_remote_load()
@@ -62,7 +61,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn save_current_progress_sync(&mut self, now: Instant) {
-        let progress = PluginPlayer::progress(self.playback.session());
+        let progress = self.playback.session().progress();
         self.catalog.save_progress_sync(
             progress,
             self.workbench.settings.resume_playback,
@@ -72,7 +71,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn maybe_periodic_store_flush(&mut self, now: Instant) -> Option<StoreFlushIntent> {
-        let progress = PluginPlayer::progress(self.playback.session());
+        let progress = self.playback.session().progress();
         self.catalog.maybe_periodic_flush(
             progress,
             self.workbench.settings.resume_playback,
@@ -92,9 +91,9 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         let (cur_uri, share_identity, title) = {
             let session = self.playback.session();
             (
-                PlaybackSessionPort::current_media_uri(session),
-                PlaybackSessionPort::may_share_current_identity(session),
-                PlaybackSessionPort::current_title(session).map(str::to_owned),
+                session.current_media_uri(),
+                session.may_share_current_identity(),
+                session.current_title().map(str::to_owned),
             )
         };
         self.catalog
@@ -124,9 +123,12 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn prepare_direct_remote_entry(&mut self) -> PluginBatchOutcome {
-        let out = self.catalog.close_plugin_browse(&mut self.plugins);
+        let mut out = self.catalog.close_plugin_browse(&mut self.plugins);
         self.plugins.clear_active_stream_meta();
-        self.rebuild_directory_rows();
+        self.reconcile_plugin_outcome(&mut out);
+        if !out.domain.catalog_changed && !out.domain.favorites_changed {
+            self.rebuild_directory_rows();
+        }
         out
     }
 
@@ -136,8 +138,8 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
             .pending_path()
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
-            .or_else(|| PlaybackSessionPort::current_media_uri(self.playback.session()));
-        self.catalog.step(
+            .or_else(|| self.playback.session().current_media_uri());
+        let mut action = self.catalog.step(
             &mut self.plugins,
             self.playback.session_mut(),
             &self.workbench.settings,
@@ -145,7 +147,11 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
             delta,
             wrap,
             now,
-        )
+        );
+        if let StepAction::PluginPlaylist(ref mut out) = action {
+            self.reconcile_plugin_outcome(out);
+        }
+        action
     }
 
     pub fn can_step_media(&self, delta: isize) -> bool {
@@ -154,14 +160,14 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
             .pending_path()
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
-            .or_else(|| PlaybackSessionPort::current_media_uri(self.playback.session()));
+            .or_else(|| self.playback.session().current_media_uri());
         self.catalog
             .can_step_media(&self.plugins, cur.as_ref(), delta)
     }
 
     pub fn cycle_sort(&mut self) -> (SortBy, SortOrder, WorkbenchDomainChanges) {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
-        let cur_local = PlaybackSessionPort::current(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
+        let cur_local = self.playback.session().current();
         let (next_by, next_ord) =
             self.catalog
                 .cycle_sort(&self.plugins, cur_uri.as_ref(), cur_local);
@@ -170,18 +176,13 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter) {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_filter(filter, cur_uri.as_ref());
     }
 
     pub fn set_search_query(&mut self, query: String) {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_search_query(query, cur_uri.as_ref());
-    }
-
-    pub fn reset_search_and_rebuild(&mut self, query: String) {
-        self.catalog.set_search_query(query, None);
-        self.rebuild_directory_rows();
     }
 
     pub fn rebuild_directory_rows(&mut self) {
@@ -194,10 +195,13 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         query: String,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_search_query(query, cur_uri.as_ref());
-        self.catalog
-            .submit_directory_search(&mut self.plugins, cur_uri.as_ref(), now)
+        let (started, mut out) =
+            self.catalog
+                .submit_directory_search(&mut self.plugins, cur_uri.as_ref(), now)?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some((started, out))
     }
 
     pub fn refresh_plugin_source(
@@ -209,13 +213,15 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
         self.set_search_query(query);
-        self.catalog.refresh_plugin_source(
+        let (started, mut out) = self.catalog.refresh_plugin_source(
             &mut self.plugins,
             plugin_id,
             source_id,
             search_open,
             now,
-        )
+        )?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some((started, out))
     }
 
     pub fn select_plugin_source_filter(
@@ -227,13 +233,15 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
         self.set_search_query(query);
-        self.catalog.select_plugin_source_filter(
+        let (started, mut out) = self.catalog.select_plugin_source_filter(
             &mut self.plugins,
             filter_id,
             value,
             search_open,
             now,
-        )
+        )?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some((started, out))
     }
 
     pub fn browse_plugin_source(
@@ -245,7 +253,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
         query: Option<String>,
         now: Instant,
     ) -> (bool, PluginBatchOutcome) {
-        self.catalog.browse_plugin_source(
+        let (started, mut out) = self.catalog.browse_plugin_source(
             &mut self.plugins,
             plugin_id,
             source_id,
@@ -253,18 +261,25 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
             page,
             query,
             now,
-        )
+        );
+        self.reconcile_plugin_outcome(&mut out);
+        (started, out)
     }
 
     pub fn browse_local_source(&mut self) -> PluginBatchOutcome {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
-        let cur_local = PlaybackSessionPort::current(self.playback.session());
-        self.catalog
-            .browse_local_source(&mut self.plugins, cur_uri.as_ref(), cur_local)
+        let cur_uri = self.playback.session().current_media_uri();
+        let cur_local = self.playback.session().current();
+        let mut out =
+            self.catalog
+                .browse_local_source(&mut self.plugins, cur_uri.as_ref(), cur_local);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn close_plugin_browse(&mut self) -> PluginBatchOutcome {
-        self.catalog.close_plugin_browse(&mut self.plugins)
+        let mut out = self.catalog.close_plugin_browse(&mut self.plugins);
+        self.reconcile_plugin_outcome(&mut out);
+        out
     }
 
     pub fn begin_local_directory_refresh(&mut self) -> Option<(LocalRefreshTicket, u64)> {
@@ -283,8 +298,8 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     ) -> bool {
         let media_pending = self.playback.load_generation() != load_gen_at_start
             || self.playback.pending_path().is_some();
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
-        let cur_local = PlaybackSessionPort::current(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
+        let cur_local = self.playback.session().current();
         self.catalog.finish_local_directory_refresh(
             ticket,
             scan,
@@ -300,21 +315,21 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn finish_favorite_scan(&mut self, completed: CompletedFavoriteScan) -> bool {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
         self.catalog
             .finish_favorite_scan(completed, cur_uri.as_ref())
     }
 
     pub fn toggle_favorite(&mut self, uri: &MediaUri) -> bool {
-        let cur_uri = PlaybackSessionPort::current_media_uri(self.playback.session());
-        let cur_local = PlaybackSessionPort::current(self.playback.session());
+        let cur_uri = self.playback.session().current_media_uri();
+        let cur_local = self.playback.session().current();
         self.catalog
             .toggle_favorite(uri, &self.plugins, cur_uri.as_ref(), cur_local)
     }
 
     pub fn toggle_current_favorite(&mut self) -> Option<(MediaUri, bool)> {
-        let uri = PlaybackSessionPort::current_media_uri(self.playback.session())?;
-        let cur_local = PlaybackSessionPort::current(self.playback.session());
+        let uri = self.playback.session().current_media_uri()?;
+        let cur_local = self.playback.session().current();
         let now_fav = self
             .catalog
             .toggle_favorite(&uri, &self.plugins, Some(&uri), cur_local);
@@ -378,7 +393,7 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     }
 
     pub fn prioritized_filmstrip_window(&self) -> Vec<PathBuf> {
-        let is_photo = PlaybackSessionPort::kind(self.playback.session()) == Some(Kind::Photo);
+        let is_photo = self.playback.session().kind() == Some(Kind::Photo);
         self.catalog
             .prioritized_filmstrip_window(is_photo, self.workbench.settings.photo_filmstrip)
     }
@@ -416,7 +431,6 @@ impl AppModel<Session> {
                 MediaOpenCommit::Failed {
                     message: format!("无法打开 · {error}"),
                     is_error_toast: false,
-                    rebuild_rows: true,
                     now_playing,
                 }
             }
@@ -438,7 +452,6 @@ impl AppModel<Session> {
             return MediaOpenCommit::Failed {
                 message: "所选项目中没有可播放的媒体".into(),
                 is_error_toast: false,
-                rebuild_rows: true,
                 now_playing,
             };
         };
@@ -466,7 +479,6 @@ impl AppModel<Session> {
                 MediaOpenCommit::Failed {
                     message: format!("无法打开 · {error}"),
                     is_error_toast: false,
-                    rebuild_rows: true,
                     now_playing,
                 }
             }
@@ -508,7 +520,6 @@ impl AppModel<Session> {
                 MediaOpenCommit::Failed {
                     message: "无法打开远程流，请检查地址与网络状态".into(),
                     is_error_toast: true,
-                    rebuild_rows: false,
                     now_playing,
                 }
             }

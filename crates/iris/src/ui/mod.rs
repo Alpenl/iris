@@ -285,7 +285,7 @@ impl WindowShell {
                             MediaKey::Prev => MediaKeyInput::Prev,
                             MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
                         };
-                        match this.app.handle_media_key(input) {
+                        match this.app.playback_mut().handle_media_key(input) {
                             MediaKeyOutcome::Ignored | MediaKeyOutcome::Executed => {}
                             MediaKeyOutcome::StepQueue { delta } => this.step(delta, true, cx),
                             MediaKeyOutcome::Failed(e) => {
@@ -373,7 +373,8 @@ impl WindowShell {
         }
         self.sync_plugin_modal_focus(window);
         self.sync_theme_tokens(cx);
-        self.rebuild_directory_rows();
+        self.app.rebuild_directory_rows();
+        self.sync_favorite_scan_handle();
         self.open_paths(initial, cx);
         self.sync_view_timer(cx);
         self.sync_window_and_viewport(window, cx);
@@ -440,7 +441,7 @@ impl WindowShell {
     pub(in crate::ui) fn sync_viewport_effects(&mut self, cx: &mut Context<Self>) {
         if self.playback_view().kind() == Some(Kind::Photo)
             && self.image_geometry_ready()
-            && self.app.take_pending_photo_actual()
+            && self.app.playback_mut().take_pending_photo_actual()
         {
             let (viewport, media) = self.image_geometry();
             let scale = self.chrome.last_scale;
@@ -448,7 +449,7 @@ impl WindowShell {
                 .image
                 .toggle_actual_size(viewport, media, scale);
             let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
-            let _ = self.app.transform_view(zoom, pan);
+            let _ = self.app.playback_mut().transform_view(zoom, pan);
             self.notify_ui(cx);
         }
         let t = ThemeTokens::of(cx);
@@ -464,7 +465,7 @@ impl WindowShell {
         } else {
             rect_h
         };
-        self.app.set_subtitle_inset(inset, height);
+        self.app.playback_mut().set_subtitle_inset(inset, height);
     }
 
     pub(in crate::ui) fn sync_window_and_viewport(

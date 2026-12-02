@@ -37,7 +37,7 @@ pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
 pub use ports::{
     DEFAULT_PLUGIN_MEDIA_TITLE, OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext,
-    PluginDomainChanges, PluginPlayer, PluginSideEffect, error_code_label,
+    PluginDomainChanges, PluginSideEffect, SessionPort, error_code_label,
 };
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
@@ -310,11 +310,7 @@ impl PluginController {
         timeline_ranges_view(&self.window)
     }
 
-    pub fn playback_snapshot<P: PluginPlayer>(
-        &self,
-        player: &P,
-        store: &Store,
-    ) -> PlaybackSnapshot {
+    pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
         let fav = player
             .current_media_uri()
             .is_some_and(|u| store.is_favorite(&u));
@@ -322,8 +318,8 @@ impl PluginController {
             .playback_snapshot(&player.playback_snapshot_input(), fav)
     }
 
-    pub fn bind_current_file<P: PluginPlayer>(&self, player: &P) {
-        let path = player.current_local_path().map(std::path::Path::to_owned);
+    pub fn bind_current_file<P: SessionPort>(&self, player: &P) {
+        let path = player.current().map(std::path::Path::to_owned);
         self.window.set_current_local_file(path);
     }
 
@@ -373,7 +369,7 @@ impl PluginController {
     }
 
     /// Synchronizes plugin stream ownership after a non-plugin or plugin media open finishes.
-    pub fn sync_media_open_state<P: PluginPlayer>(&mut self, player: &P) {
+    pub fn sync_media_open_state<P: SessionPort>(&mut self, player: &P) {
         self.stream.scoped_released = false;
         if !player.has_scoped_stream() {
             self.window.clear_active_stream();
@@ -444,7 +440,7 @@ impl PluginController {
 
     /// Advances the media generation, releasing any active `ScopedStream`, dismissing stale Origin
     /// consent, and resetting timed overlays.
-    pub fn advance_media<P: PluginPlayer>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
+    pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
         self.annotations.cancel_in_flight();
         let connected = self.window.is_connected();
         let mut out = PluginBatchOutcome::default();
@@ -490,7 +486,7 @@ impl PluginController {
         out
     }
 
-    pub fn sync_overlay_clock<P: PluginPlayer>(
+    pub fn sync_overlay_clock<P: SessionPort>(
         &mut self,
         player: &P,
         now: Instant,
@@ -509,7 +505,7 @@ impl PluginController {
         out
     }
 
-    pub fn advance_seek<P: PluginPlayer>(
+    pub fn advance_seek<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -526,7 +522,7 @@ impl PluginController {
         out
     }
 
-    pub fn reconcile_enhancements<P: PluginPlayer>(
+    pub fn reconcile_enhancements<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -534,7 +530,7 @@ impl PluginController {
         self.reconcile_enhancements_ref(&mut ctx, now)
     }
 
-    fn reconcile_enhancements_ref<P: PluginPlayer>(
+    fn reconcile_enhancements_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
@@ -571,7 +567,7 @@ impl PluginController {
         out
     }
 
-    pub fn update_overlay_window<P: PluginPlayer>(
+    pub fn update_overlay_window<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -584,7 +580,7 @@ impl PluginController {
         out
     }
 
-    pub fn step_timed_overlay_frame<P: PluginPlayer>(
+    pub fn step_timed_overlay_frame<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -592,7 +588,7 @@ impl PluginController {
         self.step_timed_overlay_frame_ref(&mut ctx, now)
     }
 
-    fn step_timed_overlay_frame_ref<P: PluginPlayer>(
+    fn step_timed_overlay_frame_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
@@ -606,7 +602,7 @@ impl PluginController {
         out
     }
 
-    pub fn reconcile_lifetimes<P: PluginPlayer>(
+    pub fn reconcile_lifetimes<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -614,7 +610,7 @@ impl PluginController {
         self.reconcile_lifetimes_ref(&mut ctx, now)
     }
 
-    fn reconcile_lifetimes_ref<P: PluginPlayer>(
+    fn reconcile_lifetimes_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,

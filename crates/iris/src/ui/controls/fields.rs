@@ -199,7 +199,7 @@ fn speed_button(
                 MouseButton::Right,
                 model_listener(model, |this, _, _, cx| {
                     this.overlays.popover = None;
-                    let out = this.app.reset_speed();
+                    let out = this.app.playback_mut().reset_speed();
                     this.apply_playback_action(out, cx);
                     this.notify_ui(cx);
                     cx.stop_propagation();
@@ -210,7 +210,7 @@ fn speed_button(
                 |this, ev: &ScrollWheelEvent, _, cx| {
                     let step = this.damped_wheel_steps(ev, 36.);
                     if step != 0 {
-                        let out = this.app.step_speed(step.signum());
+                        let out = this.app.playback_mut().step_speed(step.signum());
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     }

@@ -55,7 +55,7 @@ pub(super) fn settings_playback(
                 t,
                 model,
                 |this, val, _, cx| {
-                    let wb = this.app.set_seek_step(val as f64);
+                    let wb = this.app.workbench_mut().set_seek_step(val as f64);
                     this.apply_workbench_changes(wb, None, cx);
                 },
             ),
@@ -69,7 +69,7 @@ pub(super) fn settings_playback(
                 s.single_click_pause,
                 t,
                 model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.toggle_single_click_pause();
+                    let wb = this.app.workbench_mut().toggle_single_click_pause();
                     this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
@@ -99,7 +99,7 @@ pub(super) fn settings_playback(
                 s.resume_playback,
                 t,
                 model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.toggle_resume_playback();
+                    let wb = this.app.workbench_mut().toggle_resume_playback();
                     this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
@@ -113,7 +113,7 @@ pub(super) fn settings_playback(
                 s.remember_speed,
                 t,
                 model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.toggle_remember_speed();
+                    let wb = this.app.workbench_mut().toggle_remember_speed();
                     this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
@@ -127,7 +127,7 @@ pub(super) fn settings_playback(
                 s.screenshot_subs,
                 t,
                 model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.toggle_screenshot_subs();
+                    let wb = this.app.workbench_mut().toggle_screenshot_subs();
                     this.apply_workbench_changes(wb, None, cx);
                 }),
             ),
@@ -219,7 +219,7 @@ pub(super) fn settings_tracks(
                 t,
                 model,
                 |this, val, _, cx| {
-                    let wb = this.app.set_video_wheel(val);
+                    let wb = this.app.workbench_mut().set_video_wheel(val);
                     this.apply_workbench_changes(wb, None, cx);
                 },
             ),
@@ -328,7 +328,7 @@ pub(super) fn settings_view(
                 t,
                 model,
                 |this, val, _, cx| {
-                    let wb = this.app.set_fullscreen_hide_ms(val);
+                    let wb = this.app.workbench_mut().set_fullscreen_hide_ms(val);
                     this.apply_workbench_changes(wb, None, cx);
                 },
             ),
@@ -347,7 +347,7 @@ pub(super) fn settings_view(
                 t,
                 model,
                 |this, val, _, cx| {
-                    let wb = this.app.set_photo_default(val);
+                    let wb = this.app.workbench_mut().set_photo_default(val);
                     this.apply_workbench_changes(wb, None, cx);
                 },
             ),
@@ -363,7 +363,7 @@ pub(super) fn settings_view(
                 t,
                 model,
                 |this, val, _, cx| {
-                    let wb = this.app.set_photo_double_click_actual(val);
+                    let wb = this.app.workbench_mut().set_photo_double_click_actual(val);
                     this.apply_workbench_changes(wb, None, cx);
                 },
             ),

@@ -65,7 +65,7 @@ fn render_eq_section(
                 .hover(|s| s.text_color(t.text))
                 .child("重置均衡")
                 .on_click(model_listener(model, |this, _, _, cx| {
-                    let out = this.app.reset_video_eq();
+                    let out = this.app.playback_mut().reset_video_eq();
                     this.apply_video_eq(out, cx);
                 })),
         );
@@ -92,15 +92,15 @@ fn render_eq_section(
                     val != 0,
                     t,
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.step_video_eq(ch, -5);
+                        let out = this.app.playback_mut().step_video_eq(ch, -5);
                         this.apply_video_eq(out, cx);
                     }),
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.step_video_eq(ch, 5);
+                        let out = this.app.playback_mut().step_video_eq(ch, 5);
                         this.apply_video_eq(out, cx);
                     }),
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.set_video_eq(ch, 0);
+                        let out = this.app.playback_mut().set_video_eq(ch, 0);
                         this.apply_video_eq(out, cx);
                     }),
                 ))
@@ -140,7 +140,7 @@ fn render_chapter_section(
             )
             .text_size(t.text_sm)
             .on_click(model_listener(model, move |this, _, _, cx| {
-                let out = this.app.select_chapter(i);
+                let out = this.app.playback_mut().select_chapter(i);
                 this.overlays.popover = None;
                 this.apply_playback_action(out, cx);
                 this.notify_ui(cx);
@@ -282,7 +282,7 @@ pub(super) fn render_more_popover(
                 t,
                 model,
                 |this, m, _, cx| {
-                    let out = this.app.set_aspect(m);
+                    let out = this.app.playback_mut().set_aspect(m);
                     this.apply_playback_action(out, cx);
                     this.notify_ui(cx);
                 },

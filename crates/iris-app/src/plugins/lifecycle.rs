@@ -15,7 +15,7 @@ use iris_plugin_host::PluginStatus;
 use super::PluginController;
 use super::consent::HostConsentState;
 use super::enhance::PendingHostAnnotation;
-use super::ports::{PluginBatchOutcome, PluginContext, PluginPlayer};
+use super::ports::{PluginBatchOutcome, PluginContext, SessionPort};
 use super::sources::ActiveSource;
 
 impl PluginController {
@@ -33,7 +33,7 @@ impl PluginController {
             .cancel_front(&self.window, has_modal, &mut self.modal)
     }
 
-    pub fn submit_active_modal<P: PluginPlayer>(
+    pub fn submit_active_modal<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         collect_values: impl FnOnce(&str, &PluginModal) -> BTreeMap<String, String>,
@@ -66,7 +66,7 @@ impl PluginController {
         out
     }
 
-    pub fn cancel_active_modal<P: PluginPlayer>(
+    pub fn cancel_active_modal<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
@@ -85,7 +85,7 @@ impl PluginController {
         Some(out)
     }
 
-    pub fn grant_current_annotations<P: PluginPlayer>(
+    pub fn grant_current_annotations<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
@@ -94,7 +94,7 @@ impl PluginController {
         self.grant_current_annotations_ref(&mut ctx, plugin_id, now)
     }
 
-    pub(super) fn grant_current_annotations_ref<P: PluginPlayer>(
+    pub(super) fn grant_current_annotations_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         plugin_id: &str,
@@ -114,7 +114,7 @@ impl PluginController {
         self.apply_poll_report_ref(ctx, report, now)
     }
 
-    pub fn begin_host_annotation<P: PluginPlayer>(
+    pub fn begin_host_annotation<P: SessionPort>(
         &mut self,
         player: &P,
         store: &Store,
@@ -132,7 +132,7 @@ impl PluginController {
         self.annotations.finish(store, saving, result)
     }
 
-    pub fn invoke_command<P: PluginPlayer>(
+    pub fn invoke_command<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
@@ -142,7 +142,7 @@ impl PluginController {
         self.invoke_command_ref(&mut ctx, plugin_id, command_id, now)
     }
 
-    pub(super) fn invoke_command_ref<P: PluginPlayer>(
+    pub(super) fn invoke_command_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         plugin_id: &str,
@@ -162,7 +162,7 @@ impl PluginController {
         out
     }
 
-    pub fn invoke_widget_action<P: PluginPlayer>(
+    pub fn invoke_widget_action<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
@@ -184,7 +184,7 @@ impl PluginController {
         out
     }
 
-    pub fn fire_view_timer_tick<P: PluginPlayer>(
+    pub fn fire_view_timer_tick<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
@@ -203,7 +203,7 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub fn queue_deferred_commands<P: PluginPlayer>(
+    pub fn queue_deferred_commands<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         commands: Vec<(String, String)>,
@@ -213,7 +213,7 @@ impl PluginController {
         self.run_deferred_commands_ref(&mut ctx, now)
     }
 
-    pub(super) fn run_deferred_commands_ref<P: PluginPlayer>(
+    pub(super) fn run_deferred_commands_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
@@ -236,7 +236,7 @@ impl PluginController {
         out
     }
 
-    pub fn toggle_plugin_enabled<P: PluginPlayer>(
+    pub fn toggle_plugin_enabled<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         id: &str,
@@ -254,7 +254,7 @@ impl PluginController {
         out
     }
 
-    pub fn uninstall_plugin<P: PluginPlayer>(
+    pub fn uninstall_plugin<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         id: &str,
@@ -274,7 +274,7 @@ impl PluginController {
         (false, out)
     }
 
-    pub fn reload_plugins<P: PluginPlayer>(
+    pub fn reload_plugins<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         disabled_plugins: &[String],
@@ -296,7 +296,7 @@ impl PluginController {
         (enabled_ids, out)
     }
 
-    pub fn manage_source<P: PluginPlayer>(
+    pub fn manage_source<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
@@ -326,7 +326,7 @@ impl PluginController {
         out
     }
 
-    pub fn send_exit_commands<P: PluginPlayer>(
+    pub fn send_exit_commands<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         commands: Vec<(String, String)>,
@@ -349,7 +349,7 @@ impl PluginController {
 
     /// Disables all active `UiTheme` plugins, dismisses all plugin modals, and updates
     /// `settings.disabled_plugins` during `ResetAppearance`.
-    pub fn reset_theme_plugins_and_modals<P: PluginPlayer>(
+    pub fn reset_theme_plugins_and_modals<P: SessionPort>(
         &mut self,
         player: &mut P,
         store: &mut Store,

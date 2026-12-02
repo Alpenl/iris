@@ -42,7 +42,7 @@ impl WindowShell {
             return;
         };
         let mods = ev.keystroke.modifiers;
-        match self.app.record_shortcut_keystroke(
+        match self.app.workbench_mut().record_shortcut_keystroke(
             &target_id,
             &ctx_pred,
             ev.keystroke.key.as_str(),
@@ -181,7 +181,7 @@ fn scheme_header(
                 model_listener(model, |this, _, w, cx| {
                     this.overlays.recording_shortcut = None;
                     this.overlays.shortcut_conflict = None;
-                    let wb = this.app.reset_all_shortcuts();
+                    let wb = this.app.workbench_mut().reset_all_shortcuts();
                     this.focus.focus(w);
                     this.apply_workbench_changes(wb, Some(w), cx);
                     this.show_toast("已将全部快捷键恢复为当前方案默认值", cx);
@@ -203,7 +203,7 @@ fn scheme_header(
                 this.focus.focus(w);
             }
             this.overlays.shortcut_conflict = None;
-            let wb = this.app.set_keymap_scheme(scheme);
+            let wb = this.app.workbench_mut().set_keymap_scheme(scheme);
             this.apply_workbench_changes(wb, Some(w), cx);
             this.show_toast(
                 format!(
@@ -434,7 +434,7 @@ fn render_shortcut_recorder_row(
                                     this.overlays.recording_shortcut = None;
                                     this.focus.focus(w);
                                 }
-                                let wb = this.app.reset_shortcut_binding(&id_reset);
+                                let wb = this.app.workbench_mut().reset_shortcut_binding(&id_reset);
                                 this.apply_workbench_changes(wb, Some(w), cx);
                             },
                         )),

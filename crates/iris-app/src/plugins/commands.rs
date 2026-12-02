@@ -9,7 +9,7 @@ use iris_core::media_uri::MediaUri;
 
 use super::PluginController;
 use super::ports::{
-    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginPlayer, PluginSideEffect,
+    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
     error_code_label,
 };
 use super::sources::{
@@ -184,7 +184,7 @@ impl PluginController {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_entry<P: PluginPlayer>(
+    pub fn resolve_entry<P: SessionPort>(
         &mut self,
         ctx: PluginContext<'_, P>,
         plugin_id: &str,
@@ -261,7 +261,7 @@ impl PluginController {
         out
     }
 
-    pub fn switch_stream_variant<P: PluginPlayer>(
+    pub fn switch_stream_variant<P: SessionPort>(
         &mut self,
         ctx: PluginContext<'_, P>,
         variant_id: &str,
@@ -310,7 +310,7 @@ impl PluginController {
         validate_resolve_args(&target.source_id, &target.entry_id, None)
     }
 
-    pub fn step_playlist<P: PluginPlayer>(
+    pub fn step_playlist<P: SessionPort>(
         &mut self,
         ctx: PluginContext<'_, P>,
         current: Option<&MediaUri>,
@@ -349,7 +349,7 @@ impl PluginController {
         ))
     }
 
-    pub fn open_user_url<P: PluginPlayer>(
+    pub fn open_user_url<P: SessionPort>(
         &mut self,
         ctx: PluginContext<'_, P>,
         url: &str,
@@ -418,7 +418,7 @@ impl PluginController {
         }
     }
 
-    pub fn cleanup_playback<P: PluginPlayer>(
+    pub fn cleanup_playback<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         pid: Option<&str>,
@@ -427,7 +427,7 @@ impl PluginController {
         self.cleanup_playback_ref(&mut ctx, pid, sid)
     }
 
-    pub(super) fn cleanup_playback_ref<P: PluginPlayer>(
+    pub(super) fn cleanup_playback_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         pid: Option<&str>,

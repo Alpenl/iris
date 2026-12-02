@@ -214,7 +214,7 @@ impl WorkbenchController {
 
     /// Persists user-edited `volume`, `speed`, and optional windowed `(width, height)` into the
     /// clean personal baseline during graceful window shutdown.
-    pub fn persist_shutdown_baseline(
+    pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
         speed: f64,
