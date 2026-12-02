@@ -27,7 +27,6 @@ iris-base = { path = "../iris-base" }
 iris-core = { path = "../iris-core" }
 log.workspace = true
 md-5 = "0.10"
-miniz_oxide.workspace = true
 mio = { workspace = true, features = ["net", "os-poll"] }
 percent-encoding.workspace = true
 ring.workspace = true
@@ -35,6 +34,7 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha1 = "0.10"
+tungstenite = { workspace = true, features = ["handshake"] }
 url.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "cranelift", "pulley", "std"] }
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
@@ -47,5 +47,4 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 iris-plugin-host = { path = ".", features = ["test-support"] }
-tungstenite = { workspace = true, features = ["handshake"] }
 wat = "1"

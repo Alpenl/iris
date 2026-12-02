@@ -7,7 +7,7 @@ use anyhow::Result;
 use iris_mpv::{Format, Mpv};
 
 use crate::library::Kind;
-use crate::settings::{Hwdec, OnEof, Settings, SubLang};
+use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
 use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest};
@@ -158,7 +158,7 @@ impl Session {
         Self::log_mpv_err(
             "set sub-scale",
             self.mpv
-                .set_property_f64_async("sub-scale", scale.clamp(0.5, 2.5)),
+                .set_property_f64_async("sub-scale", scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)),
         );
     }
 

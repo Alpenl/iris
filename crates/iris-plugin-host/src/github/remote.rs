@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use iris_base::net::http_client::{NetworkScope, Request, open_stream};
+use iris_base::net::http_client::{NetworkScope, Request, open_stream, read_bounded};
 use iris_base::rt::CancelToken;
 use iris_core::semver::parse_semver;
 use ring::digest::{Context as ShaContext, SHA256};
@@ -602,29 +602,8 @@ fn fetch_small_bytes(
     if status != 200 {
         return Ok((status, Vec::new()));
     }
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if cancel.is_cancelled() {
-            return Err("请求已取消".into());
-        }
-        let remain = META_MAX_BYTES.saturating_add(1).saturating_sub(out.len());
-        if remain == 0 {
-            return Err("响应体超出大小上限".into());
-        }
-        let cap = remain.min(buf.len());
-        let n = stream
-            .body()
-            .read(&mut buf[..cap])
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    if out.len() > META_MAX_BYTES {
-        return Err("响应体超出大小上限".into());
-    }
+    let out = read_bounded(&mut stream, META_MAX_BYTES, false, cancel, deadline)
+        .map_err(|e| e.to_string())?;
     Ok((200, out))
 }
 

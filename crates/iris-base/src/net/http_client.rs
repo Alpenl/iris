@@ -577,12 +577,17 @@ fn open_stream_with_credentials(
     bail!("HTTP redirect loop")
 }
 
-fn read_bounded(
+/// Reads at most `max` bytes from an open [`HttpStream`] under `cancel` and `deadline`.
+/// Enforces `Content-Encoding: identity` (or absent), validates any declared `Content-Length`,
+/// and when `truncate` is `false` fails if the body exceeds `max`.
+pub fn read_bounded(
     stream: &mut HttpStream,
     max: usize,
     truncate: bool,
+    cancel: &HttpCancel,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
+    ensure_identity_headers(&stream.headers)?;
     let declared = stream
         .headers
         .get("content-length")
@@ -594,6 +599,9 @@ fn read_bounded(
     let mut out = Vec::new();
     let mut buf = [0; 8192];
     while out.len() < limit {
+        if cancel.is_cancelled() {
+            bail!("HTTP request cancelled");
+        }
         if Instant::now() >= deadline {
             bail!("HTTP request deadline exceeded");
         }
@@ -637,8 +645,7 @@ pub fn fetch_subtitle_bytes(
     if response.status != 200 {
         bail!("subtitle HTTP fetch failed with status {}", response.status);
     }
-    ensure_identity_headers(&response.headers)?;
-    read_bounded(&mut response, 8 * 1024 * 1024, false, deadline)
+    read_bounded(&mut response, 8 * 1024 * 1024, false, cancel, deadline)
 }
 
 pub fn fetch_range(
@@ -669,7 +676,10 @@ pub fn fetch_range(
     )?;
     ensure_identity_headers(&response.headers)?;
     if response.status == 200 && start == 0 {
-        return Ok((read_bounded(&mut response, len, true, deadline)?, None));
+        return Ok((
+            read_bounded(&mut response, len, true, cancel, deadline)?,
+            None,
+        ));
     }
     if response.status != 206 {
         bail!("range request returned HTTP {}", response.status);
@@ -692,7 +702,7 @@ pub fn fetch_range(
         bail!("unexpected Content-Range");
     }
     let size = (last - first + 1) as usize;
-    let data = read_bounded(&mut response, size, false, deadline)?;
+    let data = read_bounded(&mut response, size, false, cancel, deadline)?;
     if data.len() != size {
         bail!("truncated byte range");
     }
@@ -704,9 +714,8 @@ mod tests {
     mod url_check;
 
     use super::{
-        CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, ensure_identity_headers,
-        fetch_range, open_stream, origin_headers, read_bounded, validate_request_headers,
-        validate_stream_url,
+        CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, fetch_range, open_stream,
+        origin_headers, read_bounded, validate_request_headers, validate_stream_url,
     };
     use anyhow::{Result, bail};
     use std::collections::BTreeMap;
@@ -782,6 +791,7 @@ mod tests {
         let url = validate_stream_url(url)?;
         let scope = NetworkScope::new(url.clone());
         let deadline = Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT;
+        let cancel = HttpCancel::default();
         let mut resp = open_stream(
             Request {
                 method: "GET",
@@ -791,14 +801,11 @@ mod tests {
                 range: Some(&range),
             },
             &scope,
-            &HttpCancel::default(),
+            &cancel,
             Some(deadline),
         )?;
         match resp.status {
-            200 | 206 => {
-                ensure_identity_headers(&resp.headers)?;
-                read_bounded(&mut resp, max_bytes, true, deadline)
-            }
+            200 | 206 => read_bounded(&mut resp, max_bytes, true, &cancel, deadline),
             416 => Ok(Vec::new()),
             s => bail!("upstream HTTP status {s}"),
         }

@@ -139,17 +139,14 @@ impl WatFixture {
     }
 
     fn open_window(&self, control: &mut Control, win: Id) {
-        let prepared = control
-            .window_preparation(
+        control
+            .attach_window(
                 win,
                 Generation::default(),
                 None,
                 Arc::new(|_, _, _| Err(ErrorCode::Denied)),
             )
-            .unwrap()
-            .prepare()
             .unwrap();
-        control.attach_window(prepared).unwrap();
     }
 
     fn load(&self) -> Control {

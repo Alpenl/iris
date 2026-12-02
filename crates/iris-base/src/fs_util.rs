@@ -189,8 +189,31 @@ mod tests {
         atomic_write, atomic_write_private, lock_file_shared_with_timeout, lock_file_with_timeout,
     };
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "iris-base-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -212,7 +235,7 @@ mod tests {
 
     #[test]
     fn shared_file_locks_allow_concurrent_readers_and_block_writers() {
-        let dir = crate::test_util::TestDir::new("fs-shared-lock");
+        let dir = TestDir::new("fs-shared-lock");
         let lock_path = dir.join("vault.lock");
         let r1 = lock_file_shared_with_timeout(&lock_path, Duration::from_millis(50)).unwrap();
         let r2 = lock_file_shared_with_timeout(&lock_path, Duration::from_millis(50)).unwrap();
@@ -224,7 +247,7 @@ mod tests {
 
     #[test]
     fn atomic_write_and_private_mode_roundtrip() {
-        let dir = crate::test_util::TestDir::new("fs-util");
+        let dir = TestDir::new("fs-util");
 
         let pub_file = dir.join("nested/public.txt");
         atomic_write(&pub_file, "hello").unwrap();

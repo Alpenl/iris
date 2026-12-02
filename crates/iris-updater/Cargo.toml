@@ -15,7 +15,6 @@ anyhow.workspace = true
 base64.workspace = true
 futures.workspace = true
 iris-base = { path = "../iris-base" }
-iris-core = { path = "../iris-core" }
 log.workspace = true
 ring.workspace = true
 serde = { workspace = true, features = ["derive"] }

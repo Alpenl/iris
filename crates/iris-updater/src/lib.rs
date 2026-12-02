@@ -21,7 +21,7 @@ pub use apply::{
     InstallTargetKind, cleanup_stale_updates, inspect_current_install_target,
     spawn_in_place_relaunch,
 };
-pub use iris_core::semver::{SemVer, parse_semver};
+pub use iris_base::semver::{SemVer, parse_semver};
 pub use manifest::{
     DEFAULT_GITHUB_API_LATEST_URL, DEFAULT_LATEST_JSON_URL, PlatformTarget,
     current_platform_target, select_asset_for_target,
@@ -131,7 +131,7 @@ pub struct UpdaterConfig {
 
 impl UpdaterConfig {
     pub fn production() -> Self {
-        let updates_root = iris_core::fs_util::data_dir().map(|d| d.join("updates"));
+        let updates_root = iris_base::fs_util::data_dir().map(|d| d.join("updates"));
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
         if let Some(ref root) = updates_root {
             cleanup_stale_updates(root, &current_version);

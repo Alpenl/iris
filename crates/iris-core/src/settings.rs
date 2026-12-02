@@ -12,6 +12,14 @@ use crate::library::{SortBy, SortOrder};
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
 
+pub const DEFAULT_SUB_SCALE: f64 = 1.0;
+pub const MIN_SUB_SCALE: f64 = 0.5;
+pub const MAX_SUB_SCALE: f64 = 2.5;
+
+pub const DEFAULT_FULLSCREEN_HIDE_MS: u64 = 2000;
+pub const MIN_FULLSCREEN_HIDE_MS: u64 = 1000;
+pub const MAX_FULLSCREEN_HIDE_MS: u64 = 10_000;
+
 pub const DEFAULT_DIRECTORY_WIDTH: f32 = 288.;
 pub const MIN_DIRECTORY_WIDTH: f32 = 220.;
 pub const MAX_DIRECTORY_WIDTH: f32 = 520.;
@@ -195,11 +203,11 @@ impl Default for Settings {
             hwdec: Hwdec::AutoSafe,
             resume_playback: true,
             sub_lang: SubLang::ZhHans,
-            sub_scale: 1.0,
+            sub_scale: DEFAULT_SUB_SCALE,
             video_wheel: VideoWheel::Volume,
             single_click_pause: true,
             photo_double_click_actual: true,
-            fullscreen_hide_ms: 2000,
+            fullscreen_hide_ms: DEFAULT_FULLSCREEN_HIDE_MS,
             photo_default: PhotoDefault::Fit,
             sort_by: SortBy::Name,
             sort_order: SortOrder::Asc,
@@ -477,20 +485,20 @@ const FIELDS: &[Field] = &[
     field!(sub_scale:
         load = |s, v| {
             if let Some(scale) = parse_finite::<f64>(v) {
-                s.sub_scale = scale.clamp(0.5, 2.5);
+                s.sub_scale = scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE);
             }
         },
-        save = |s| Some(format!("{:.2}", s.sub_scale.clamp(0.5, 2.5)))),
+        save = |s| Some(format!("{:.2}", s.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)))),
     field!(video_wheel: enum),
     field!(single_click_pause: bool),
     field!(photo_double_click_actual: bool),
     field!(fullscreen_hide_ms:
         load = |s, v| {
             if let Ok(ms) = v.parse::<u64>() {
-                s.fullscreen_hide_ms = ms.clamp(1000, 10000);
+                s.fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS);
             }
         },
-        save = |s| Some(s.fullscreen_hide_ms.clamp(1000, 10000).to_string())),
+        save = |s| Some(s.fullscreen_hide_ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS).to_string())),
     field!(photo_default: enum),
     field!(sort_by: enum),
     field!(sort_order: enum),

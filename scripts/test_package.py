@@ -1526,17 +1526,17 @@ class GuestPolicyDriftTests(unittest.TestCase):
             check_project.check_webdav_media_extensions(core, webdav.replace('"ass"', '"ass" | "smi"'))
 
     def test_bounded_json_validators_stay_identical_and_drift_is_rejected(self):
-        core = self.read("crates/iris-core/src/bounded_json.rs")
+        base = self.read("crates/iris-base/src/bounded_json.rs")
         sdk = self.read("crates/iris-plugin-sdk/src/json.rs")
         api = self.read("crates/iris-api/src/v2/mod.rs")
-        check_project.check_bounded_json_in_sync(core, sdk, api)
+        check_project.check_bounded_json_in_sync(base, sdk, api)
         with self.assertRaisesRegex(AssertionError, "drifted"):
             check_project.check_bounded_json_in_sync(
-                core, sdk.replace('Err(de::Error::custom("duplicate key"))', "Ok(())"), api
+                base, sdk.replace('Err(de::Error::custom("duplicate key"))', "Ok(())"), api
             )
         with self.assertRaisesRegex(AssertionError, "JSON_DEPTH_LIMIT"):
             check_project.check_bounded_json_in_sync(
-                core.replace("JSON_DEPTH_LIMIT: usize = 32", "JSON_DEPTH_LIMIT: usize = 64"), sdk, api
+                base.replace("JSON_DEPTH_LIMIT: usize = 32", "JSON_DEPTH_LIMIT: usize = 64"), sdk, api
             )
 
 

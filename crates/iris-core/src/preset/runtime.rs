@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use crate::player::AspectMode;
 use crate::settings::{
-    self, MAX_DIRECTORY_WIDTH, MAX_SPEED, MIN_DIRECTORY_WIDTH, MIN_SPEED, Settings,
+    self, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED,
+    MIN_SUB_SCALE, Settings,
 };
 
 use super::{
@@ -102,7 +103,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
         put! {
             (pb.on_eof, on_eof, ON_EOF),
             (pb.seek_step.map(|s| s.clamp(1.0, 60.0)), seek_step, SEEK_STEP),
-            (pb.sub_scale.map(|s| s.clamp(0.5, 2.5)), sub_scale, SUB_SCALE),
+            (pb.sub_scale.map(|s| s.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)), sub_scale, SUB_SCALE),
             (pb.photo_default, photo_default, PHOTO_DEF),
             (pb.single_click_pause, single_click_pause, CLICK_PAUSE),
         }

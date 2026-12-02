@@ -249,7 +249,7 @@ fn probe_dir_writable(dir: &Path) -> bool {
 }
 
 /// Removes stale `<updates_root>/v*` directories whose version is `<= current_version`
-/// as well as any orphaned `.part` temporary downloads.
+/// (along with any partial downloads staged inside them).
 pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
     let Some(cur_semver) = parse_semver(current_version) else {
         return;
@@ -262,10 +262,6 @@ pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.ends_with(".part") {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
         if let Some(ver_str) = name.strip_prefix('v')
             && let Some(dir_ver) = parse_semver(ver_str)
             && dir_ver <= cur_semver
@@ -332,7 +328,7 @@ pub(super) fn download_and_stage_update(
         let _ = fs::remove_file(&part_path);
         return Err(err);
     }
-    iris_core::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
+    iris_base::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
         .context("重命名已校验更新包失败")?;
 
     let payload_rel = match asset.kind {
@@ -362,7 +358,7 @@ pub(super) fn download_and_stage_update(
         kind: asset.kind,
         payload_rel: payload_rel.clone(),
     };
-    iris_core::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
+    iris_base::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
         .context("写入更新就绪标记失败")?;
 
     let payload_path = stage_dir.join(&payload_rel);

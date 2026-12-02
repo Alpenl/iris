@@ -4,11 +4,10 @@
 //! announces the new version.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use iris_base::net::http_client::{HttpCancel, NetworkScope, Request, open_stream};
+use iris_base::net::http_client::{HttpCancel, NetworkScope, Request, open_stream, read_bounded};
 use iris_base::rt::CancelToken;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
@@ -195,7 +194,7 @@ fn parse_manifest_release_info(
     bytes: &[u8],
     signed: bool,
 ) -> Result<ReleaseUpdateInfo> {
-    let doc: LatestManifestDoc = iris_core::bounded_json::decode(bytes, MANIFEST_MAX_BYTES)
+    let doc: LatestManifestDoc = iris_base::bounded_json::decode(bytes, MANIFEST_MAX_BYTES)
         .map_err(|_| anyhow::anyhow!("解析 latest.json 失败"))?;
     if doc.schema != 1 {
         bail!("不支持的 latest.json schema 版本：{}", doc.schema);
@@ -257,7 +256,7 @@ fn fetch_from_github_api(
     let mut headers = BTreeMap::new();
     headers.insert("Accept".into(), "application/vnd.github+json".into());
     let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
-    let rel: GithubReleaseResponse = iris_core::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
+    let rel: GithubReleaseResponse = iris_base::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
         .map_err(|_| anyhow::anyhow!("解析 GitHub Releases 响应失败"))?;
     if rel.draft || rel.prerelease {
         bail!("最新响应为草稿或预览版，已忽略");
@@ -408,28 +407,5 @@ fn fetch_bounded_bytes(
     if stream.status != 200 {
         bail!("HTTP {}", stream.status);
     }
-    let mut out = Vec::with_capacity(4096);
-    let mut buf = [0u8; 8192];
-    loop {
-        if cancel.is_cancelled() {
-            bail!("已取消");
-        }
-        if Instant::now() >= deadline {
-            bail!("读取更新清单超时");
-        }
-        let remain = (MANIFEST_MAX_BYTES + 1).saturating_sub(out.len());
-        if remain == 0 {
-            bail!("更新清单体积超过上限");
-        }
-        let cap = remain.min(buf.len());
-        let n = stream.body().read(&mut buf[..cap])?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    if out.len() > MANIFEST_MAX_BYTES {
-        bail!("更新清单体积超过 512 KiB 上限");
-    }
-    Ok(out)
+    read_bounded(&mut stream, MANIFEST_MAX_BYTES, false, cancel, deadline)
 }

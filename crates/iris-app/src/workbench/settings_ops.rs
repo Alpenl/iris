@@ -3,9 +3,10 @@
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH,
-    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_UI_FONT_SCALE, OnEof, PhotoDefault, Side, SubLang,
-    VideoWheel,
+    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_UI_FONT_SCALE, Hwdec,
+    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE,
+    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, OnEof,
+    PhotoDefault, Side, SubLang, VideoWheel,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -216,16 +217,17 @@ impl WorkbenchController {
     }
 
     pub(crate) fn step_sub_scale(&mut self, delta: f64) -> (f64, WorkbenchDomainChanges) {
-        let scale = (((self.settings.sub_scale + delta) * 100.).round() / 100.).clamp(0.5, 2.5);
+        let scale = (((self.settings.sub_scale + delta) * 100.).round() / 100.)
+            .clamp(MIN_SUB_SCALE, MAX_SUB_SCALE);
         self.settings.sub_scale = scale;
         self.preset_rt.record_user_edit(&self.settings);
         (scale, WorkbenchDomainChanges::changed())
     }
 
     pub(crate) fn reset_sub_scale(&mut self) -> (f64, WorkbenchDomainChanges) {
-        self.settings.sub_scale = 1.0;
+        self.settings.sub_scale = DEFAULT_SUB_SCALE;
         self.preset_rt.record_user_edit(&self.settings);
-        (1.0, WorkbenchDomainChanges::changed())
+        (DEFAULT_SUB_SCALE, WorkbenchDomainChanges::changed())
     }
 
     pub fn set_video_wheel(&mut self, val: VideoWheel) -> WorkbenchDomainChanges {
@@ -241,7 +243,7 @@ impl WorkbenchController {
     }
 
     pub fn set_fullscreen_hide_ms(&mut self, ms: u64) -> WorkbenchDomainChanges {
-        self.settings.fullscreen_hide_ms = ms.clamp(1000, 10000);
+        self.settings.fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS);
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::changed()
     }

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::fs_util;
 use crate::player::AspectMode;
 use crate::settings::{
-    DEFAULT_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH, MAX_SPEED, MIN_DIRECTORY_WIDTH, MIN_SPEED, OnEof,
-    PhotoDefault, Settings, Side,
+    DEFAULT_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
+    MIN_SPEED, MIN_SUB_SCALE, OnEof, PhotoDefault, Settings, Side,
 };
 
 pub use runtime::PresetRuntime;
@@ -245,7 +245,7 @@ fn sanitize_preset(preset: &mut WorkspacePreset) {
     if let Some(pb) = &mut preset.playback {
         pb.speed = clamp_opt(pb.speed, MIN_SPEED, MAX_SPEED);
         pb.seek_step = clamp_opt(pb.seek_step, 1.0, 60.0);
-        pb.sub_scale = clamp_opt(pb.sub_scale, 0.5, 2.5);
+        pb.sub_scale = clamp_opt(pb.sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE);
     }
     if let Some(pl) = &mut preset.plugins {
         sanitize_id_list(&mut pl.enable_plugins);
@@ -402,7 +402,7 @@ impl PresetManager {
             .unwrap_or(1.0);
         let playback = scope.playback.then(|| some_struct! { PlaybackPatch {
             speed: eff_sp.clamp(MIN_SPEED, MAX_SPEED), on_eof: s.on_eof,
-            seek_step: s.seek_step.clamp(1.0, 60.0), sub_scale: s.sub_scale.clamp(0.5, 2.5),
+            seek_step: s.seek_step.clamp(1.0, 60.0), sub_scale: s.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE),
             aspect: asp, photo_default: s.photo_default, single_click_pause: s.single_click_pause,
         }});
         let plugins = scope
