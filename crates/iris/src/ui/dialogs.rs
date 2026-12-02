@@ -220,7 +220,7 @@ struct DialogCx<'a> {
     window: &'a Window,
     cx: &'a App,
     t: ThemeTokens,
-    on_enter: FormEnterCallback<WindowShell>,
+    on_enter: FormEnterCallback,
 }
 
 impl DialogCx<'_> {

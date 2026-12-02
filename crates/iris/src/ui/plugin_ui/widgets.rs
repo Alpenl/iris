@@ -31,7 +31,7 @@ pub(super) enum WidgetSurface<'a> {
     },
     Modal {
         modal_id: &'a str,
-        on_submit: FormEnterCallback<WindowShell>,
+        on_submit: FormEnterCallback,
         window: &'a Window,
     },
 }

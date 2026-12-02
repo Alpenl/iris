@@ -12,6 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(in crate::ui) struct TextInputState {
     content: String,
     pub(in crate::ui) selected_range: Range<usize>,
+    pub(in crate::ui) selection_reversed: bool,
     pub(in crate::ui) marked_range: Option<Range<usize>>,
     // A plugin can refresh a field spec while its edit buffer is still alive.
     // Once classified as secret, retained text must never become readable on refresh.
@@ -26,6 +27,7 @@ impl TextInputState {
         Self {
             content,
             selected_range: len..len,
+            selection_reversed: false,
             marked_range: None,
             secret: Cell::new(false),
         }
@@ -46,11 +48,50 @@ impl TextInputState {
     pub(in crate::ui) fn clear(&mut self) {
         self.content.clear();
         self.selected_range = 0..0;
+        self.selection_reversed = false;
         self.marked_range = None;
     }
 
     pub(in crate::ui) fn select_all(&mut self) {
+        self.marked_range = None;
         self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+    }
+
+    pub(in crate::ui) fn caret(&self) -> usize {
+        let range = self.clamped_range(self.selected_range.clone());
+        if self.selection_reversed {
+            range.start
+        } else {
+            range.end
+        }
+    }
+
+    fn anchor(&self) -> usize {
+        let range = self.clamped_range(self.selected_range.clone());
+        if self.selection_reversed {
+            range.end
+        } else {
+            range.start
+        }
+    }
+
+    fn move_to(&mut self, pos: usize, extend: bool) {
+        let pos = self.clamped_boundary(pos);
+        self.marked_range = None;
+        if extend {
+            let anchor = self.anchor();
+            if pos < anchor {
+                self.selected_range = pos..anchor;
+                self.selection_reversed = true;
+            } else {
+                self.selected_range = anchor..pos;
+                self.selection_reversed = false;
+            }
+        } else {
+            self.selected_range = pos..pos;
+            self.selection_reversed = false;
+        }
     }
 
     /// Copy without a selection copies the whole field. Cut requires a selection.
@@ -81,35 +122,31 @@ impl TextInputState {
         Some(self.content[range].to_owned())
     }
 
-    pub(in crate::ui) fn move_left(&mut self) {
-        self.marked_range = None;
-        let p = if !self.selected_range.is_empty() {
-            self.selected_range.start
+    pub(in crate::ui) fn move_left(&mut self, extend: bool) {
+        if !extend && !self.selected_range.is_empty() {
+            self.move_to(self.selected_range.start, false);
         } else {
-            self.prev_grapheme_boundary(self.selected_range.start)
-        };
-        self.selected_range = p..p;
+            let next = self.prev_grapheme_boundary(self.caret());
+            self.move_to(next, extend);
+        }
     }
 
-    pub(in crate::ui) fn move_right(&mut self) {
-        self.marked_range = None;
-        let p = if !self.selected_range.is_empty() {
-            self.selected_range.end
+    pub(in crate::ui) fn move_right(&mut self, extend: bool) {
+        if !extend && !self.selected_range.is_empty() {
+            self.move_to(self.selected_range.end, false);
         } else {
-            self.next_grapheme_boundary(self.selected_range.end)
-        };
-        self.selected_range = p..p;
+            let next = self.next_grapheme_boundary(self.caret());
+            self.move_to(next, extend);
+        }
     }
 
-    pub(in crate::ui) fn move_home(&mut self) {
-        self.marked_range = None;
-        self.selected_range = 0..0;
+    pub(in crate::ui) fn move_home(&mut self, extend: bool) {
+        self.move_to(0, extend);
     }
 
-    pub(in crate::ui) fn move_end(&mut self) {
-        self.marked_range = None;
+    pub(in crate::ui) fn move_end(&mut self, extend: bool) {
         let len = self.content.len();
-        self.selected_range = len..len;
+        self.move_to(len, extend);
     }
 
     pub(in crate::ui) fn backspace(&mut self) {
@@ -149,39 +186,22 @@ impl TextInputState {
         self.content.replace_range(range.clone(), new_text);
         let pos = range.start + new_text.len();
         self.selected_range = pos..pos;
+        self.selection_reversed = false;
         self.marked_range = None;
     }
 
-    pub(super) fn display_text(&self, focused: bool) -> String {
-        let cursor = focused.then(|| self.clamped_boundary(self.selected_range.end));
+    /// Plain display text without any synthetic cursor glyph; the caret and selection
+    /// highlight are painted independently from `ShapedLine` metrics.
+    pub(super) fn display_text(&self) -> String {
         if self.secret.get() {
-            let mask_bytes = self.content.graphemes(true).count() * '•'.len_utf8();
-            let cursor_bytes = if focused { '▏'.len_utf8() } else { 0 };
-            let mut masked = String::with_capacity(mask_bytes + cursor_bytes);
-            let cursor = cursor.map(|p| self.grapheme_start(p));
-            for (offset, _) in self.content.grapheme_indices(true) {
-                if cursor == Some(offset) {
-                    masked.push('▏');
-                }
-                masked.push('•');
-            }
-            if cursor == Some(self.content.len()) {
-                masked.push('▏');
-            }
-            masked
-        } else if let Some(cursor) = cursor {
-            let mut shown = String::with_capacity(self.content.len() + '▏'.len_utf8());
-            shown.push_str(&self.content[..cursor]);
-            shown.push('▏');
-            shown.push_str(&self.content[cursor..]);
-            shown
+            "•".repeat(self.content.graphemes(true).count())
         } else {
             self.content.clone()
         }
     }
 
-    pub(super) fn display_caret_index(&self) -> usize {
-        let cursor = self.clamped_boundary(self.selected_range.end);
+    pub(super) fn display_offset(&self, content_byte: usize) -> usize {
+        let cursor = self.clamped_boundary(content_byte);
         if self.secret.get() {
             self.content
                 .grapheme_indices(true)
@@ -191,6 +211,52 @@ impl TextInputState {
         } else {
             cursor
         }
+    }
+
+    pub(super) fn display_range(&self, content_range: &Range<usize>) -> Range<usize> {
+        let range = self.clamped_range(content_range.clone());
+        self.display_offset(range.start)..self.display_offset(range.end)
+    }
+
+    pub(super) fn display_caret_index(&self) -> usize {
+        self.display_offset(self.caret())
+    }
+
+    /// Maps a UTF-8 byte index in [`Self::display_text`] back to a grapheme boundary
+    /// in `self.content`.
+    pub(super) fn content_offset_from_display(&self, display_byte: usize) -> usize {
+        if self.secret.get() {
+            let mask_len = '•'.len_utf8();
+            let target_grapheme = display_byte.saturating_add(mask_len / 2) / mask_len;
+            self.content
+                .grapheme_indices(true)
+                .nth(target_grapheme)
+                .map_or(self.content.len(), |(idx, _)| idx)
+        } else {
+            let clamped = self.clamped_boundary(display_byte);
+            if clamped == 0 || clamped == self.content.len() {
+                return clamped;
+            }
+            if self
+                .content
+                .grapheme_indices(true)
+                .any(|(i, _)| i == clamped)
+            {
+                return clamped;
+            }
+            let prev = self.prev_grapheme_boundary(clamped);
+            let next = self.next_grapheme_boundary(clamped);
+            if clamped - prev <= next - clamped {
+                prev
+            } else {
+                next
+            }
+        }
+    }
+
+    pub(super) fn set_cursor_from_display(&mut self, display_byte: usize, extend: bool) {
+        let pos = self.content_offset_from_display(display_byte);
+        self.move_to(pos, extend);
     }
 
     pub(in crate::ui) fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
@@ -229,6 +295,7 @@ impl TextInputState {
         self.content.replace_range(range.clone(), new_text);
         let pos = range.start + new_text.len();
         self.selected_range = pos..pos;
+        self.selection_reversed = false;
         self.marked_range = None;
     }
 
@@ -260,6 +327,7 @@ impl TextInputState {
             (range.start + filtered_offset(r.start))
                 ..(range.start + filtered_offset(r.end.max(r.start)))
         });
+        self.selection_reversed = false;
     }
 
     fn clamped_boundary(&self, pos: usize) -> usize {
@@ -514,13 +582,14 @@ mod tests {
         assert_eq!(input.marked_range, Some(0..2));
         input.replace_utf16(None, "你好🎬a");
         assert_eq!(input.offset_to_utf16(input.content.len()), 5);
-        input.move_left();
-        input.move_left();
-        assert_eq!(input.display_text(true), "••▏••");
+        input.move_left(false);
+        input.move_left(false);
+        assert_eq!(input.display_text(), "••••");
+        assert_eq!(input.display_caret_index(), 2 * '•'.len_utf8());
         input.delete_forward();
         assert_eq!(input.text(), "你好a");
-        assert_eq!(input.display_text(true), "••▏•");
-        assert_eq!(input.display_text(false), "•••");
+        assert_eq!(input.display_text(), "•••");
+        assert_eq!(input.display_caret_index(), 2 * '•'.len_utf8());
     }
 
     #[test]
@@ -528,7 +597,7 @@ mod tests {
         let mut input = TextInputState::with_text("e\u{301}🇨🇳👩‍👩‍👧‍👦");
         input.backspace();
         assert_eq!(input.text(), "e\u{301}🇨🇳");
-        input.move_left();
+        input.move_left(false);
         input.delete_forward();
         assert_eq!(input.text(), "e\u{301}");
         input.backspace();
@@ -538,6 +607,40 @@ mod tests {
         assert_eq!(input.text(), "你🎬好");
         assert_eq!(input.range_to_utf16(&input.selected_range), 1..3);
     }
+
+    #[test]
+    fn display_hit_testing_and_shift_selection_work_for_plain_cjk_and_secret() {
+        let mut plain = TextInputState::with_text("a你b");
+        assert_eq!(plain.display_text(), "a你b");
+        // Clicking at display byte 1 lands right before '你'; Shift+Right extends over '你'.
+        plain.set_cursor_from_display(1, false);
+        assert_eq!(plain.selected_range, 1..1);
+        plain.move_right(true);
+        assert_eq!(plain.selected_range, 1..4);
+        assert!(!plain.selection_reversed);
+        assert_eq!(plain.display_range(&plain.selected_range), 1..4);
+        // Shift+Home reverses selection to start of buffer while anchoring at byte 1.
+        plain.move_home(true);
+        assert_eq!(plain.selected_range, 0..1);
+        assert!(plain.selection_reversed);
+        assert_eq!(plain.caret(), 0);
+        // Clicking mid-grapheme snaps to a valid boundary.
+        plain.set_cursor_from_display(2, false);
+        assert_eq!(plain.selected_range, 1..1);
+
+        let mut secret = TextInputState::with_text("你🔑a");
+        secret.mark_secret();
+        assert_eq!(secret.display_text(), "•••");
+        secret.set_cursor_from_display('•'.len_utf8(), false);
+        assert_eq!(secret.selected_range, 3..3);
+        secret.set_cursor_from_display(2 * '•'.len_utf8(), true);
+        assert_eq!(secret.selected_range, 3..7);
+        assert_eq!(
+            secret.display_range(&secret.selected_range),
+            '•'.len_utf8()..(2 * '•'.len_utf8())
+        );
+    }
+
     #[test]
     fn secret_composition_and_selection_are_editable_but_cannot_be_read_back() {
         let mut input = TextInputState::with_text("前🔑後");
@@ -556,7 +659,8 @@ mod tests {
         assert_eq!(marked, 1..4);
         assert_eq!(input.native_text_for_range(marked, &mut actual), None);
         assert_eq!(input.clipboard_text(false), None);
-        assert_eq!(input.display_text(true), "•••▏•");
+        assert_eq!(input.display_text(), "••••");
+        assert_eq!(input.display_caret_index(), 3 * '•'.len_utf8());
 
         input.replace_utf16(None, "鍵");
         assert_eq!(input.text(), "前鍵後");
@@ -627,7 +731,7 @@ mod tests {
         *secret = false;
         buffers.sync_plugin_modal(Some(("plugin", &modal)));
         let retained = &buffers.form_fields[&key];
-        assert_eq!(retained.display_text(false), "•••••");
+        assert_eq!(retained.display_text(), "•••••");
         assert_eq!(retained.clipboard_text(true), None);
         assert_eq!(retained.native_text_for_range(0..5, &mut None), None);
         assert_eq!(
