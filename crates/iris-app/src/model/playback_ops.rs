@@ -5,20 +5,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
-use iris_core::player::Command;
+use iris_core::player::{AspectMode, Command};
 
 use super::AppModel;
 use crate::playback::{
-    MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PlaybackActionOutcome, PlaybackEventReport,
-    PlaybackSessionPort, SubtitleFlushOutcome,
+    EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PlaybackActionOutcome,
+    PlaybackEventReport, PlaybackSessionPort, SubtitleFlushOutcome,
 };
 use crate::plugins::PluginPlayer;
 
 impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
-    pub fn execute_player_command(&mut self, cmd: Command) -> PlaybackActionOutcome {
-        self.playback.execute_command(cmd)
-    }
-
     pub fn cycle_ab_loop(&mut self) -> PlaybackActionOutcome {
         self.playback.cycle_ab_loop()
     }
@@ -39,6 +35,10 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
     pub fn seek_relative_large(&mut self, forward: bool) -> PlaybackActionOutcome {
         self.playback
             .seek_relative_large(self.workbench.settings.seek_step, forward)
+    }
+
+    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
+        self.playback.seek_absolute(seconds)
     }
 
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
@@ -107,6 +107,26 @@ impl<S: PlaybackSessionPort + PluginPlayer> AppModel<S> {
 
     pub fn step_chapter(&mut self, forward: bool) -> PlaybackActionOutcome {
         self.playback.step_chapter(forward)
+    }
+
+    pub fn set_aspect(&mut self, mode: AspectMode) -> PlaybackActionOutcome {
+        self.playback.set_aspect(mode)
+    }
+
+    pub fn set_video_eq(&mut self, channel: EqChannel, value: i64) -> PlaybackActionOutcome {
+        self.playback.set_video_eq(channel, value)
+    }
+
+    pub fn step_video_eq(&mut self, channel: EqChannel, delta: i64) -> PlaybackActionOutcome {
+        self.playback.step_video_eq(channel, delta)
+    }
+
+    pub fn reset_video_eq(&mut self) -> PlaybackActionOutcome {
+        self.playback.reset_video_eq()
+    }
+
+    pub fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
+        self.playback.select_chapter(index)
     }
 
     pub fn cycle_aspect(&mut self) -> PlaybackActionOutcome {

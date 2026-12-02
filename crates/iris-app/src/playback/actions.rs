@@ -5,16 +5,16 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use iris_core::player::{Command, TrackKind, format_time, step_speed};
+use iris_core::player::{AspectMode, Command, TrackKind, format_time, step_speed};
 
 use super::ports::{
-    MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackSessionPort, aspect_label,
-    track_label,
+    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackSessionPort,
+    aspect_label, track_label,
 };
 use super::state::PlaybackOrchestrator;
 
 impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
-    pub fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
+    pub(crate) fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
         self.execute_with_osd(command, None)
     }
 
@@ -68,6 +68,10 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
     pub fn seek_relative_large(&mut self, base_step: f64, forward: bool) -> PlaybackActionOutcome {
         let step = (base_step * 6.).clamp(15., 120.);
         self.seek_relative_step(step, forward)
+    }
+
+    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
+        self.execute_with_osd(Command::SeekAbsolute(seconds), None)
     }
 
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
@@ -221,6 +225,44 @@ impl<S: PlaybackSessionPort> PlaybackOrchestrator<S> {
             (Command::PrevChapter, "上一章节")
         };
         self.execute_with_osd(cmd, Some(label.into()))
+    }
+
+    pub fn set_aspect(&mut self, mode: AspectMode) -> PlaybackActionOutcome {
+        self.execute_with_osd(
+            Command::SetAspect(mode),
+            Some(format!("画面比例 · {}", aspect_label(mode))),
+        )
+    }
+
+    /// Sets one EQ channel to `value` (clamped to mpv's −100..=100), carrying the
+    /// other three over from current state so callers never assemble `SetVideoEq`.
+    pub fn set_video_eq(&mut self, channel: EqChannel, value: i64) -> PlaybackActionOutcome {
+        let clamped = value.clamp(-100, 100);
+        let st = self.session.state();
+        let pick = |ch: EqChannel| {
+            if ch == channel { clamped } else { ch.value(st) }
+        };
+        let command = Command::SetVideoEq {
+            brightness: pick(EqChannel::Brightness),
+            contrast: pick(EqChannel::Contrast),
+            saturation: pick(EqChannel::Saturation),
+            gamma: pick(EqChannel::Gamma),
+        };
+        let osd = format!("{} · {clamped:+}", channel.label());
+        self.execute_with_osd(command, Some(osd))
+    }
+
+    pub fn step_video_eq(&mut self, channel: EqChannel, delta: i64) -> PlaybackActionOutcome {
+        let current = channel.value(self.session.state());
+        self.set_video_eq(channel, current.saturating_add(delta))
+    }
+
+    pub fn reset_video_eq(&mut self) -> PlaybackActionOutcome {
+        self.execute_with_osd(Command::ResetVideoEq, Some("画面均衡已重置".into()))
+    }
+
+    pub fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
+        self.execute_with_osd(Command::SelectChapter(index), None)
     }
 
     pub fn cycle_aspect(&mut self) -> PlaybackActionOutcome {

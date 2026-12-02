@@ -5,7 +5,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px, relative,
 };
 use iris_app::can_seek_skip_range;
-use iris_core::player::Command;
 
 pub(in crate::ui) fn plugin_timeline_ranges(
     model: &Entity<WindowShell>,
@@ -67,7 +66,8 @@ pub(in crate::ui) fn plugin_timeline_ranges(
                             this.plugins().generation(),
                             this.plugins().timeline_ranges().is_some(),
                         ) {
-                            this.command(Command::SeekAbsolute(target), cx);
+                            let out = this.app.seek_absolute(target);
+                            this.apply_playback_action(out, cx);
                         }
                     }),
                 )

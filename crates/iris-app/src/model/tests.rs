@@ -400,11 +400,7 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
         1.0,
         "deleting active custom preset rolls speed back to personal baseline"
     );
-    assert!(
-        app.execute_player_command(Command::SetSpeed(1.25))
-            .error
-            .is_none()
-    );
+    assert!(app.set_speed(1.25).error.is_none());
 
     // 3.Playback & track settings forward to `PlaybackSessionPort` AND persist clean baseline.
     app.set_hwdec(Hwdec::Off);

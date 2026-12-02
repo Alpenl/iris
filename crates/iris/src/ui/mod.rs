@@ -65,7 +65,7 @@ use iris_app::{
 use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
-use iris_core::player::{Command, Session};
+use iris_core::player::Session;
 use iris_core::preset::{PresetManager, SidebarMode};
 use iris_core::settings::{Settings, Side};
 
@@ -549,13 +549,6 @@ impl WindowShell {
         }
         self.reconcile_input_focus(window, cx);
         self.sync_viewport_effects(cx);
-    }
-
-    pub(super) fn command(&mut self, command: Command, cx: &mut Context<Self>) {
-        if let Some(e) = self.app.execute_player_command(command).error {
-            log::warn!("player command failed: {e:#}");
-            self.show_error_toast(strings::errors::player_action_error(&e), cx);
-        }
     }
 
     /// Single explicit window shutdown coordinator used by window close, frameless close buttons,

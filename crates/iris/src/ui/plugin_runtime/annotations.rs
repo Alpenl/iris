@@ -127,7 +127,8 @@ pub(in crate::ui) fn render_personal_annotations(
                     t,
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.command(iris_core::player::Command::SeekAbsolute(time), cx);
+                    let out = this.app.seek_absolute(time);
+                    this.apply_playback_action(out, cx);
                 })),
             )
             .child(
