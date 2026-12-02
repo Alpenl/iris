@@ -1014,7 +1014,7 @@ fn inbox_reserves_lifecycle_slots_and_tracks_overflow() {
     assert!(!drained.is_empty());
     assert!(!inbox.lock().lifecycle_overflow);
 
-    drop((client, binding, hub));
+    drop((drained, client, binding, hub));
     wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
 }
 
