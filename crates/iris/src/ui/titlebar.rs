@@ -2,8 +2,8 @@
 //! media info, workspace preset pill with `· 已微调` baseline badge, and pin toggle.
 
 use gpui::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, canvas, div,
+    AnyElement, App, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Stateful, StatefulInteractiveElement, Styled, canvas, div,
     prelude::FluentBuilder, px,
 };
 use iris_app::UpdaterState;
@@ -24,6 +24,91 @@ pub(super) fn render_titlebar(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
+    let modal_open = m.has_active_modal();
+    let drag_area = drag_area(model, m, modal_open, t);
+
+    let bar = div()
+        .h(t.titlebar_h)
+        .w_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .bg(if overlay_mode { t.overlay } else { t.window_bg })
+        .border_b_1()
+        .border_color(t.line)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    if platform::IS_MACOS {
+        bar.child(mac_buttons(model, t)).child(drag_area)
+    } else {
+        bar.child(drag_area).child(win_buttons(model, t))
+    }
+}
+
+/// Draggable middle of the bar: brand, folder / file breadcrumb, media meta and pills.
+fn drag_area(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    let meta_info = m
+        .effective_show_titlebar_meta()
+        .then(|| m.playback().media_info())
+        .flatten();
+    let update_pill = render_update_pill(model, m.app.updater_state(), modal_open, t);
+
+    div()
+        .id("drag")
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .pl(px(if platform::IS_MACOS { 12. } else { 14. }))
+        .pr(px(10.))
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, |this, ev: &MouseDownEvent, window, _| {
+                if ev.click_count >= 2 {
+                    this.active_mut().pending_win_drag_origin = None;
+                    platform::titlebar_double_click(window);
+                } else if platform::IS_MACOS {
+                    platform::begin_window_drag(window);
+                } else {
+                    this.active_mut().pending_win_drag_origin = Some(ev.position);
+                }
+            }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::BOLD)
+                .text_size(t.text_lg)
+                .child("IRIS"),
+        )
+        .child(div().flex_none().w(px(1.)).h(px(14.)).bg(t.line))
+        .child(media_breadcrumb(m, t))
+        .when_some(meta_info, |d, info| {
+            d.child(
+                div()
+                    .flex_shrink()
+                    .min_w(px(0.))
+                    .max_w(px(180.))
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(info),
+            )
+        })
+        .when_some(update_pill, |d, pill| d.child(pill))
+        .child(preset_pill(model, m, modal_open, t))
+        .child(pin_button(model, m, modal_open, t))
+}
+
+/// `folder / file` breadcrumb; the folder is accent-coloured for remote sources.
+fn media_breadcrumb(m: &WindowShell, t: ThemeTokens) -> impl IntoElement {
     let session = m.playback_view();
     let file = session
         .current()
@@ -34,9 +119,42 @@ pub(super) fn render_titlebar(
     let folder = m
         .catalog()
         .titlebar_folder_label(session.current_uri().is_some());
-    let pinned = m.settings().always_on_top;
-    let modal_open = m.has_active_modal();
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .font_family(FONT_MONO)
+        .text_size(t.text_sm)
+        .child(
+            div()
+                .flex_shrink()
+                .min_w(px(0.))
+                .max_w(px(140.))
+                .truncate()
+                .text_color(if remote_badge { t.accent } else { t.text_dim })
+                .child(folder),
+        )
+        .when_some(file, |d, file| {
+            d.child(div().flex_none().text_color(t.text_faint).child("/"))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(t.text)
+                        .child(file),
+                )
+        })
+}
 
+/// Workspace preset pill with the `· 已微调` badge; also anchors the presets popover.
+fn preset_pill(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> impl IntoElement {
     let preset_open = m.overlays.popover == Some(PopoverKind::Presets);
     let non_default =
         !m.settings().active_preset.is_empty() && m.settings().active_preset != "default";
@@ -51,32 +169,8 @@ pub(super) fn render_titlebar(
     };
     let preset_slot = m.chrome.probes.anchor_presets.clone();
     let cycle_preset_hint = m.key_hint("cycle_preset");
-    let pin_hint = m.key_hint("toggle_always_on_top");
 
-    let win_btn = |id: &'static str, glyph: Icon, label: &'static str, danger_hover: bool| {
-        div()
-            .id(id)
-            .group(id)
-            .size(px(22.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(t.radius_md)
-            .border_1()
-            .border_color(t.line)
-            .cursor_pointer()
-            .tooltip(tip(label, None))
-            .when(danger_hover, |d| {
-                d.hover(|s| s.bg(t.danger).border_color(t.danger))
-            })
-            .when(!danger_hover, |d| {
-                d.hover(|s| s.bg(t.hover).border_color(t.line_strong))
-            })
-            .child(icon(glyph, 11., t.text_dim).group_hover(id, move |s| s.text_color(t.text)))
-    };
-
-    let preset_pill = div()
+    div()
         .relative()
         .flex_shrink()
         .min_w(px(0.))
@@ -144,9 +238,18 @@ pub(super) fn render_titlebar(
             canvas(move |b, _, _| preset_slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()
                 .size_full(),
-        );
+        )
+}
 
-    let pin_btn = div()
+fn pin_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    let pinned = m.settings().always_on_top;
+    let pin_hint = m.key_hint("toggle_always_on_top");
+    div()
         .id(("win-pin", usize::from(pinned)))
         .group("win-pin")
         .size(px(22.))
@@ -181,156 +284,82 @@ pub(super) fn render_titlebar(
                 .group_hover("win-pin", move |s| {
                     s.text_color(if pinned { t.accent } else { t.text })
                 }),
-        );
-
-    let mac_buttons = || {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .pl(px(10.))
-            .child(
-                win_btn("win-close", Icon::Close, "关闭", true).on_click(model_listener(
-                    model,
-                    |this, _, window, _| {
-                        this.shutdown();
-                        window.remove_window();
-                    },
-                )),
-            )
-            .child(
-                win_btn("win-min", Icon::Minimize, "最小化", false)
-                    .on_click(|_, window, _| window.minimize_window()),
-            )
-            .child(
-                win_btn("win-full", Icon::Maximize, "全屏", false)
-                    .on_click(|_, window, _| window.toggle_fullscreen()),
-            )
-    };
-
-    let win_buttons = || {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .pr(px(10.))
-            .child(
-                win_btn("win-min", Icon::Minimize, "最小化", false)
-                    .on_click(|_, window, _| window.minimize_window()),
-            )
-            .child(
-                win_btn("win-max", Icon::Maximize, "最大化 / 还原", false)
-                    .on_click(|_, window, _| platform::toggle_maximize(window)),
-            )
-            .child(
-                win_btn("win-close", Icon::Close, "关闭", true).on_click(model_listener(
-                    model,
-                    |this, _, window, _| {
-                        this.shutdown();
-                        window.remove_window();
-                    },
-                )),
-            )
-    };
-
-    let meta_info = m
-        .effective_show_titlebar_meta()
-        .then(|| m.playback().media_info())
-        .flatten();
-    let update_pill = render_update_pill(model, m.app.updater_state(), modal_open, t);
-
-    let drag_area = div()
-        .id("drag")
-        .flex_1()
-        .min_w(px(0.))
-        .h_full()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .pl(px(if platform::IS_MACOS { 12. } else { 14. }))
-        .pr(px(10.))
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, |this, ev: &MouseDownEvent, window, _| {
-                if ev.click_count >= 2 {
-                    this.active_mut().pending_win_drag_origin = None;
-                    platform::titlebar_double_click(window);
-                } else if platform::IS_MACOS {
-                    platform::begin_window_drag(window);
-                } else {
-                    this.active_mut().pending_win_drag_origin = Some(ev.position);
-                }
-            }),
         )
-        .child(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::BOLD)
-                .text_size(t.text_lg)
-                .child("IRIS"),
-        )
-        .child(div().flex_none().w(px(1.)).h(px(14.)).bg(t.line))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .font_family(FONT_MONO)
-                .text_size(t.text_sm)
-                .child(
-                    div()
-                        .flex_shrink()
-                        .min_w(px(0.))
-                        .max_w(px(140.))
-                        .truncate()
-                        .text_color(if remote_badge { t.accent } else { t.text_dim })
-                        .child(folder),
-                )
-                .when_some(file, |d, file| {
-                    d.child(div().flex_none().text_color(t.text_faint).child("/"))
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_color(t.text)
-                                .child(file),
-                        )
-                }),
-        )
-        .when_some(meta_info, |d, info| {
-            d.child(
-                div()
-                    .flex_shrink()
-                    .min_w(px(0.))
-                    .max_w(px(180.))
-                    .truncate()
-                    .font_family(FONT_MONO)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(info),
-            )
-        })
-        .when_some(update_pill, |d, pill| d.child(pill))
-        .child(preset_pill)
-        .child(pin_btn);
+}
 
-    let bar = div()
-        .h(t.titlebar_h)
-        .w_full()
+/// One 22px window-control button (close / minimize / maximize / fullscreen).
+fn win_btn(
+    id: &'static str,
+    glyph: Icon,
+    label: &'static str,
+    danger_hover: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .group(id)
+        .size(px(22.))
         .flex_none()
         .flex()
         .items_center()
-        .bg(if overlay_mode { t.overlay } else { t.window_bg })
-        .border_b_1()
+        .justify_center()
+        .rounded(t.radius_md)
+        .border_1()
         .border_color(t.line)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    if platform::IS_MACOS {
-        bar.child(mac_buttons()).child(drag_area)
-    } else {
-        bar.child(drag_area).child(win_buttons())
-    }
+        .cursor_pointer()
+        .tooltip(tip(label, None))
+        .when(danger_hover, |d| {
+            d.hover(|s| s.bg(t.danger).border_color(t.danger))
+        })
+        .when(!danger_hover, |d| {
+            d.hover(|s| s.bg(t.hover).border_color(t.line_strong))
+        })
+        .child(icon(glyph, 11., t.text_dim).group_hover(id, move |s| s.text_color(t.text)))
+}
+
+fn close_btn(model: &Entity<WindowShell>, t: ThemeTokens) -> impl IntoElement {
+    win_btn("win-close", Icon::Close, "关闭", true, t).on_click(model_listener(
+        model,
+        |this, _, window, _| {
+            this.shutdown();
+            window.remove_window();
+        },
+    ))
+}
+
+fn minimize_btn(t: ThemeTokens) -> impl IntoElement {
+    win_btn("win-min", Icon::Minimize, "最小化", false, t)
+        .on_click(|_, window, _| window.minimize_window())
+}
+
+/// macOS traffic-light order: close, minimize, fullscreen.
+fn mac_buttons(model: &Entity<WindowShell>, t: ThemeTokens) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .pl(px(10.))
+        .child(close_btn(model, t))
+        .child(minimize_btn(t))
+        .child(
+            win_btn("win-full", Icon::Maximize, "全屏", false, t)
+                .on_click(|_, window, _| window.toggle_fullscreen()),
+        )
+}
+
+/// Windows / Linux order: minimize, maximize, close.
+fn win_buttons(model: &Entity<WindowShell>, t: ThemeTokens) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .pr(px(10.))
+        .child(minimize_btn(t))
+        .child(
+            win_btn("win-max", Icon::Maximize, "最大化 / 还原", false, t)
+                .on_click(|_, window, _| platform::toggle_maximize(window)),
+        )
+        .child(close_btn(model, t))
 }
 
 fn render_update_pill(

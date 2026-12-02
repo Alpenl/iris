@@ -5,10 +5,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_api::Widget;
+use iris_core::preset::PresetCaptureScope;
 
 use super::WindowShell;
 use super::kit::form::{checkbox, chip_button};
@@ -237,6 +238,240 @@ impl WindowShell {
     }
 }
 
+/// Title, submit-button label and body of one built-in dialog.
+type DialogParts = (&'static str, &'static str, AnyElement);
+
+/// Shared render inputs for the built-in dialog bodies.
+struct DialogCx<'a> {
+    model: &'a Entity<WindowShell>,
+    window: &'a Window,
+    cx: &'a App,
+    t: ThemeTokens,
+    on_enter: FormEnterCallback<WindowShell>,
+}
+
+impl DialogCx<'_> {
+    fn input(&self, id: &'static str, key: &'static str, placeholder: &'static str) -> AnyElement {
+        render_text_field(
+            self.model,
+            TextFieldSpec {
+                id: id.into(),
+                kind: TextFieldKind::Form {
+                    key: key.into(),
+                    seed: None,
+                    secret: false,
+                    on_enter: Some(self.on_enter.clone()),
+                },
+                placeholder: placeholder.into(),
+                height: px(30.),
+                leading_icon: None,
+                borderless: false,
+            },
+            Some(self.window),
+            self.cx,
+        )
+    }
+
+    fn open_url(&self) -> DialogParts {
+        let t = self.t;
+        let inp = self.input(
+            "dlg-open-url",
+            "url",
+            "https://example.com/live/stream.m3u8 或 video.mp4",
+        );
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(
+                "支持 HTTP / HTTPS 视频、HLS (.m3u8)、音频与远程图片直链",
+                t.text_sm,
+                t.text_dim,
+            ))
+            .child(inp)
+            .child(super::plugin_runtime::sources::render_url_resolver_choice(
+                self.model, self.cx,
+            ))
+            .into_any_element();
+        (
+            super::strings::chrome::OPEN_STREAM_DIALOG_TITLE,
+            "打开播放",
+            content,
+        )
+    }
+
+    fn install_github_plugin(&self, cur_val: &str) -> DialogParts {
+        let t = self.t;
+        let inp = self.input(
+            "dlg-gh-plugin-spec",
+            "github_plugin_spec",
+            "Alpenl/iris-plugin-youtube 或 github:owner/repo#v0.0.2",
+        );
+        let presets = [
+            ("Bilibili", "Alpenl/iris-plugin-bilibili"),
+            ("YouTube", "Alpenl/iris-plugin-youtube"),
+            ("百度网盘", "Alpenl/iris-plugin-baidupan"),
+        ];
+        let quick_row =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(presets.into_iter().enumerate().map(|(ix, (label, spec))| {
+                    let active = cur_val.trim().eq_ignore_ascii_case(spec);
+                    chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
+                        model_listener(self.model, move |this, _, w, cx| {
+                            this.set_form_value("github_plugin_spec", spec);
+                            this.overlays.dialog_error = None;
+                            this.text_inputs.active_form_key = Some("github_plugin_spec".into());
+                            this.text_inputs.form_focus.focus(w);
+                            this.notify_root(cx);
+                        }),
+                    )
+                }));
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(
+                "支持 npm 风格简写（owner/repo、github:owner/repo）、#tag 或 @tag 版本锁定，以及完整 GitHub 仓库/Release 链接。",
+                t.text_sm,
+                t.text_dim,
+            ))
+            .child(inp)
+            .child(note("常用社区插件快捷填入：", t.text_xs, t.text_faint))
+            .child(quick_row)
+            .child(note(
+                "将从仓库 GitHub Releases 下载预编译 .irisplugin 并强校验 SHA-256，首次安装需确认权限；未锁版本时后续自动更新并保留登录态。",
+                t.text_xs,
+                t.text_faint,
+            ))
+            .into_any_element();
+        ("从 GitHub 安装插件", "拉取并审核", content)
+    }
+
+    fn save_preset(&self, scope: PresetCaptureScope) -> DialogParts {
+        let t = self.t;
+        let name_inp = self.input("dlg-preset-name", "preset_name", "例如：夜间审片工作区");
+        let desc_inp = self.input("dlg-preset-desc", "preset_desc", "可选简短说明");
+        let labeled = |label: &'static str, field: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(note(label, t.text_sm, t.text_muted))
+                .child(field)
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(labeled("预设名称", name_inp))
+            .child(labeled("备注说明", desc_inp))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .pt(px(4.))
+                    .child(note("包含配置范围", t.text_sm, t.text_dim))
+                    .child(self.scope_checkbox(
+                        "sp-layout",
+                        scope,
+                        scope.layout,
+                        "界面布局与主题外观",
+                        |s| s.layout = !s.layout,
+                    ))
+                    .child(self.scope_checkbox(
+                        "sp-playback",
+                        scope,
+                        scope.playback,
+                        "播放倍速、画面比例与播完动作",
+                        |s| s.playback = !s.playback,
+                    ))
+                    .child(self.scope_checkbox(
+                        "sp-plugins",
+                        scope,
+                        scope.plugins,
+                        "当前插件启停组合",
+                        |s| s.plugins = !s.plugins,
+                    )),
+            )
+            .into_any_element();
+        ("保存当前状态为工作区预设", "保存预设", content)
+    }
+
+    fn scope_checkbox(
+        &self,
+        id: &'static str,
+        scope: PresetCaptureScope,
+        checked: bool,
+        label: &'static str,
+        toggle: fn(&mut PresetCaptureScope),
+    ) -> impl IntoElement {
+        checkbox(
+            id,
+            checked,
+            label,
+            self.t,
+            model_listener(self.model, move |this, _, _, cx| {
+                let mut next = scope;
+                toggle(&mut next);
+                this.overlays.dialog = Some(BuiltinDialog::SavePreset { scope: next });
+                this.notify_root(cx);
+            }),
+        )
+    }
+
+    fn confirm_uninstall(
+        &self,
+        plugin_id: String,
+        plugin_name: String,
+        keep_data: bool,
+    ) -> DialogParts {
+        let t = self.t;
+        let pid_toggle = plugin_id.clone();
+        let name_toggle = plugin_name.clone();
+        let desc = if keep_data {
+            "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。"
+        } else {
+            "将立即停止该插件并彻底清除其安装包、登录凭据、本地状态与网络授权记录。"
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(
+                format!("确定要删除插件「{plugin_name}」吗？"),
+                t.text_md,
+                t.text,
+            ))
+            .child(note(plugin_id, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
+            .child(checkbox(
+                "uninstall-keep-data",
+                keep_data,
+                "保留登录凭据与偏好设置（供后续重装恢复）",
+                t,
+                model_listener(self.model, move |this, _, _, cx| {
+                    this.overlays.dialog = Some(BuiltinDialog::ConfirmUninstallPlugin {
+                        plugin_id: pid_toggle.clone(),
+                        plugin_name: name_toggle.clone(),
+                        keep_data: !keep_data,
+                    });
+                    this.notify_root(cx);
+                }),
+            ))
+            .child(note(desc, t.text_sm, t.text_dim))
+            .into_any_element();
+        ("删除插件", "确认删除", content)
+    }
+}
+
+/// One line of dialog copy at the given size and colour.
+fn note(text: impl Into<SharedString>, size: Pixels, color: Rgba) -> Div {
+    div().text_size(size).text_color(color).child(text.into())
+}
+
 pub(super) fn render_builtin_dialog(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -262,293 +497,24 @@ pub(super) fn render_builtin_dialog(
         this.submit_builtin_dialog(w, cx);
     });
 
+    let dcx = DialogCx {
+        model,
+        window,
+        cx,
+        t,
+        on_enter: submit_cb.clone(),
+    };
     let (title, submit_label, body) = match dialog {
-        BuiltinDialog::OpenUrl => {
-            let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();
-            let inp = render_text_field(
-                model,
-                TextFieldSpec {
-                    id: "dlg-open-url".into(),
-                    kind: TextFieldKind::Form {
-                        key: "url".into(),
-                        seed: None,
-                        secret: false,
-                        on_enter: Some(enter_cb),
-                    },
-                    placeholder: "https://example.com/live/stream.m3u8 或 video.mp4".into(),
-                    height: px(30.),
-                    leading_icon: None,
-                    borderless: false,
-                },
-                Some(window),
-                cx,
-            );
-            let content = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child("支持 HTTP / HTTPS 视频、HLS (.m3u8)、音频与远程图片直链"),
-                )
-                .child(inp)
-                .child(super::plugin_runtime::sources::render_url_resolver_choice(
-                    model, cx,
-                ))
-                .into_any_element();
-            (
-                super::strings::chrome::OPEN_STREAM_DIALOG_TITLE,
-                "打开播放",
-                content,
-            )
-        }
+        BuiltinDialog::OpenUrl => dcx.open_url(),
         BuiltinDialog::InstallGithubPlugin => {
-            let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();
-            let inp = render_text_field(
-                model,
-                TextFieldSpec {
-                    id: "dlg-gh-plugin-spec".into(),
-                    kind: TextFieldKind::Form {
-                        key: "github_plugin_spec".into(),
-                        seed: None,
-                        secret: false,
-                        on_enter: Some(enter_cb),
-                    },
-                    placeholder: "Alpenl/iris-plugin-youtube 或 github:owner/repo#v0.0.2".into(),
-                    height: px(30.),
-                    leading_icon: None,
-                    borderless: false,
-                },
-                Some(window),
-                cx,
-            );
-            let presets = [
-                ("Bilibili", "Alpenl/iris-plugin-bilibili"),
-                ("YouTube", "Alpenl/iris-plugin-youtube"),
-                ("百度网盘", "Alpenl/iris-plugin-baidupan"),
-            ];
-            let cur_val = m.form_value("github_plugin_spec");
-            let quick_row =
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(presets.into_iter().enumerate().map(|(ix, (label, spec))| {
-                        let active = cur_val.trim().eq_ignore_ascii_case(spec);
-                        chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t)
-                            .on_click(model_listener(model, move |this, _, w, cx| {
-                                this.set_form_value("github_plugin_spec", spec);
-                                this.overlays.dialog_error = None;
-                                this.text_inputs.active_form_key =
-                                    Some("github_plugin_spec".into());
-                                this.text_inputs.form_focus.focus(w);
-                                this.notify_root(cx);
-                            }))
-                    }));
-            let content = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child("支持 npm 风格简写（owner/repo、github:owner/repo）、#tag 或 @tag 版本锁定，以及完整 GitHub 仓库/Release 链接。"),
-                )
-                .child(inp)
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child("常用社区插件快捷填入："),
-                )
-                .child(quick_row)
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child("将从仓库 GitHub Releases 下载预编译 .irisplugin 并强校验 SHA-256，首次安装需确认权限；未锁版本时后续自动更新并保留登录态。"),
-                )
-                .into_any_element();
-            ("从 GitHub 安装插件", "拉取并审核", content)
+            dcx.install_github_plugin(m.form_value("github_plugin_spec"))
         }
-        BuiltinDialog::SavePreset { scope } => {
-            let enter_cb: FormEnterCallback<WindowShell> = submit_cb.clone();
-            let name_inp = render_text_field(
-                model,
-                TextFieldSpec {
-                    id: "dlg-preset-name".into(),
-                    kind: TextFieldKind::Form {
-                        key: "preset_name".into(),
-                        seed: None,
-                        secret: false,
-                        on_enter: Some(enter_cb.clone()),
-                    },
-                    placeholder: "例如：夜间审片工作区".into(),
-                    height: px(30.),
-                    leading_icon: None,
-                    borderless: false,
-                },
-                Some(window),
-                cx,
-            );
-            let desc_inp = render_text_field(
-                model,
-                TextFieldSpec {
-                    id: "dlg-preset-desc".into(),
-                    kind: TextFieldKind::Form {
-                        key: "preset_desc".into(),
-                        seed: None,
-                        secret: false,
-                        on_enter: Some(enter_cb),
-                    },
-                    placeholder: "可选简短说明".into(),
-                    height: px(30.),
-                    leading_icon: None,
-                    borderless: false,
-                },
-                Some(window),
-                cx,
-            );
-            let content = div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_muted)
-                                .child("预设名称"),
-                        )
-                        .child(name_inp),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_muted)
-                                .child("备注说明"),
-                        )
-                        .child(desc_inp),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .pt(px(4.))
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child("包含配置范围"),
-                        )
-                        .child(checkbox(
-                            "sp-layout",
-                            scope.layout,
-                            "界面布局与主题外观",
-                            t,
-                            model_listener(model, move |this, _, _, cx| {
-                                let mut next = scope;
-                                next.layout = !next.layout;
-                                this.overlays.dialog =
-                                    Some(BuiltinDialog::SavePreset { scope: next });
-                                this.notify_root(cx);
-                            }),
-                        ))
-                        .child(checkbox(
-                            "sp-playback",
-                            scope.playback,
-                            "播放倍速、画面比例与播完动作",
-                            t,
-                            model_listener(model, move |this, _, _, cx| {
-                                let mut next = scope;
-                                next.playback = !next.playback;
-                                this.overlays.dialog =
-                                    Some(BuiltinDialog::SavePreset { scope: next });
-                                this.notify_root(cx);
-                            }),
-                        ))
-                        .child(checkbox(
-                            "sp-plugins",
-                            scope.plugins,
-                            "当前插件启停组合",
-                            t,
-                            model_listener(model, move |this, _, _, cx| {
-                                let mut next = scope;
-                                next.plugins = !next.plugins;
-                                this.overlays.dialog =
-                                    Some(BuiltinDialog::SavePreset { scope: next });
-                                this.notify_root(cx);
-                            }),
-                        )),
-                )
-                .into_any_element();
-            ("保存当前状态为工作区预设", "保存预设", content)
-        }
+        BuiltinDialog::SavePreset { scope } => dcx.save_preset(scope),
         BuiltinDialog::ConfirmUninstallPlugin {
             plugin_id,
             plugin_name,
             keep_data,
-        } => {
-            let pid_toggle = plugin_id.clone();
-            let name_toggle = plugin_name.clone();
-            let desc = if keep_data {
-                "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。"
-            } else {
-                "将立即停止该插件并彻底清除其安装包、登录凭据、本地状态与网络授权记录。"
-            };
-            let content = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(format!("确定要删除插件「{plugin_name}」吗？")),
-                )
-                .child(
-                    div()
-                        .font_family(crate::theme::FONT_MONO)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
-                        .child(plugin_id),
-                )
-                .child(checkbox(
-                    "uninstall-keep-data",
-                    keep_data,
-                    "保留登录凭据与偏好设置（供后续重装恢复）",
-                    t,
-                    model_listener(model, move |this, _, _, cx| {
-                        this.overlays.dialog = Some(BuiltinDialog::ConfirmUninstallPlugin {
-                            plugin_id: pid_toggle.clone(),
-                            plugin_name: name_toggle.clone(),
-                            keep_data: !keep_data,
-                        });
-                        this.notify_root(cx);
-                    }),
-                ))
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(desc),
-                )
-                .into_any_element();
-            ("删除插件", "确认删除", content)
-        }
+        } => dcx.confirm_uninstall(plugin_id, plugin_name, keep_data),
     };
 
     Some(modal_shell(

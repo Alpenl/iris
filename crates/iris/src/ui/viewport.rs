@@ -6,8 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    Context, CursorStyle, InteractiveElement, IntoElement, KeyContext, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Styled, Window, canvas, div, prelude::FluentBuilder, px,
+    Bounds, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, KeyContext,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollWheelEvent, Styled, Window,
+    canvas, div, prelude::FluentBuilder, px,
 };
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
@@ -16,7 +17,7 @@ use iris_core::settings::{Side, VideoWheel};
 
 use super::WindowShell;
 use super::context_menu::{ContextMenu, ContextTarget};
-use super::views::{ViewportView, model_listener};
+use super::views::{DockView, ViewportView, model_listener};
 use crate::platform;
 use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
 use crate::video::VideoSurface;
@@ -146,9 +147,237 @@ impl WindowShell {
             photo_double_click_actual: self.settings().photo_double_click_actual,
         }
     }
+
+    fn on_viewport_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
+        if raw_y == 0. {
+            return;
+        }
+        match input::resolve_pointer_input(PointerInput::Wheel(raw_y / 240.), self.input_context())
+        {
+            Some(PointerCommand::Zoom(delta)) => {
+                let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
+                self.zoom_at(delta * scale, Some(ev.position), cx);
+                cx.stop_propagation();
+            }
+            Some(PointerCommand::VolumeBy(_)) => {
+                let delta = self.damped_volume_delta(ev);
+                if delta.abs() >= 0.5 {
+                    self.adjust_volume_by(delta, cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_viewport_right_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.open_context_menu(ContextMenu {
+            pos: ev.position,
+            target: ContextTarget::Viewport,
+        });
+        self.reconcile_input_focus(window, cx);
+        cx.stop_propagation();
+        self.notify_all(cx);
+    }
+
+    fn on_viewport_left_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chrome.fullscreen && (ev.modifiers.alt || ev.modifiers.secondary()) {
+            self.chrome.scrub.click_seq += 1;
+            let vp = self.active_mut();
+            vp.drag_origin = None;
+            vp.pending_win_drag_origin = None;
+            vp.pending_click_origin = None;
+            platform::begin_window_drag(window);
+            cx.stop_propagation();
+            return;
+        }
+        let ctx = self.input_context();
+        if ev.click_count >= 2 {
+            self.chrome.scrub.click_seq += 1;
+            self.active_mut().pending_win_drag_origin = None;
+            self.active_mut().pending_click_origin = None;
+            match input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
+                Some(PointerCommand::CloseOverlay) => self.close_overlays(cx),
+                Some(PointerCommand::ToggleFullscreen) => window.toggle_fullscreen(),
+                Some(PointerCommand::ToggleActualAtCursor) => {
+                    self.toggle_image_size_at(ev.position, window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if !self.chrome.fullscreen && self.effective_hide_titlebar() && !ctx.zoomed && !ctx.overlay
+        {
+            self.active_mut().pending_win_drag_origin = Some(ev.position);
+        }
+        if let Some(PointerCommand::CloseOverlay) =
+            input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
+        {
+            self.close_overlays(cx);
+        } else if let Some(PointerCommand::BeginPan) =
+            input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
+        {
+            self.active_mut().drag_origin = Some(ev.position);
+            self.notify_viewport(cx);
+        } else if let Some(PointerCommand::TogglePlayback) =
+            input::resolve_pointer_input(PointerInput::SingleClick, ctx)
+        {
+            self.active_mut().pending_click_origin = Some(ev.position);
+        }
+    }
+}
+
+/// Invisible canvas that reports the viewport's pixel bounds to the native video
+/// surface and installs the window-level capture listeners for pointer drags.
+fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement {
+    let last_rect = vp.rect.clone();
+    let video = vp.video.clone();
+    let model_weak = model.downgrade();
+    let on_move = model_listener(model, WindowShell::on_root_mouse_move);
+    let on_up = model_listener(model, WindowShell::on_root_mouse_up);
+    let on_exit = model_listener(model, |this, _: &gpui::MouseExitEvent, window, cx| {
+        this.on_window_pointer_exit(window, cx);
+    });
+    canvas(
+        move |bounds, window, _| {
+            let r = VideoRect([
+                f32::from(bounds.origin.x) as f64,
+                f32::from(bounds.origin.y) as f64,
+                f32::from(bounds.size.width) as f64,
+                f32::from(bounds.size.height) as f64,
+            ]);
+            if last_rect.get() == Some(r) {
+                return;
+            }
+            last_rect.set(Some(r));
+            if let Some(v) = video.borrow().as_ref() {
+                let [x, y, w, h] = r.0;
+                v.set_frame(x, y, w, h);
+            }
+            let weak = model_weak.clone();
+            window.on_next_frame(move |w, cx| {
+                let _ = weak.update(cx, |this, cx| this.sync_window_and_viewport(w, cx));
+            });
+        },
+        move |_, _, window, _| {
+            // Scrims occlude sibling hitboxes and native drag release may be outside
+            // the client area. Both still belong to the window pointer state machine.
+            window.on_mouse_event(move |event, phase, window, cx| {
+                if phase.capture() {
+                    on_move(event, window, cx);
+                }
+            });
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase.capture() && event.button == MouseButton::Left {
+                    on_up(event, window, cx);
+                }
+            });
+            window.on_mouse_event(move |event, phase, window, cx| {
+                if phase.capture() {
+                    on_exit(event, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Fullscreen file-name chip, pinned to the side opposite the directory panel.
+fn fullscreen_name_chip(name: String, info: Option<String>, dir_side: Side, t: ThemeTokens) -> Div {
+    let chip = div()
+        .absolute()
+        .top(px(FLOAT_GAP))
+        .max_w(px(520.))
+        .h(t.control_h_md)
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(t.radius_lg)
+        .bg(t.overlay)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(t.text_md)
+                .child(name),
+        )
+        .when_some(info, |d, info| {
+            d.child(
+                div()
+                    .flex_none()
+                    .font_family(FONT_MONO)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(info),
+            )
+        });
+    if dir_side == Side::Left {
+        chip.right(px(FLOAT_GAP))
+    } else {
+        chip.left(px(FLOAT_GAP))
+    }
+}
+
+/// Bottom dock bar overlaid on the media while the dock floats.
+fn floating_dock_bar(
+    slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    kind: Option<Kind>,
+    dock: Entity<DockView>,
+    t: ThemeTokens,
+) -> Div {
+    let seam = matches!(kind, Some(Kind::Video | Kind::Audio));
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(t.dock_h)
+        .bg(t.overlay)
+        .border_color(t.line)
+        .when(!seam, |d| d.border_t_1())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(
+            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .child(dock)
 }
 
 impl ViewportView {
+    /// Fullscreen directory popup above the dock, on the configured side.
+    fn fullscreen_dir_popup(&self, dir_side: Side, dock_h: f32) -> Div {
+        let popup = div()
+            .absolute()
+            .top_0()
+            .bottom(px(dock_h))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(self.floating_sidebar.clone());
+        if dir_side == Side::Left {
+            popup.left_0()
+        } else {
+            popup.right_0()
+        }
+    }
+
     pub(in crate::ui) fn render_viewport_entity(
         &mut self,
         window: &Window,
@@ -157,57 +386,7 @@ impl ViewportView {
         let t = ThemeTokens::of(cx);
         let m = self.model.read(cx);
         let vp = m.active();
-        let last_rect = vp.rect.clone();
-        let video = vp.video.clone();
-        let model_weak = self.model.downgrade();
-        let on_move = model_listener(&self.model, WindowShell::on_root_mouse_move);
-        let on_up = model_listener(&self.model, WindowShell::on_root_mouse_up);
-        let on_exit = model_listener(&self.model, |this, _: &gpui::MouseExitEvent, window, cx| {
-            this.on_window_pointer_exit(window, cx);
-        });
-        let probe = canvas(
-            move |bounds, window, _| {
-                let r = VideoRect([
-                    f32::from(bounds.origin.x) as f64,
-                    f32::from(bounds.origin.y) as f64,
-                    f32::from(bounds.size.width) as f64,
-                    f32::from(bounds.size.height) as f64,
-                ]);
-                if last_rect.get() == Some(r) {
-                    return;
-                }
-                last_rect.set(Some(r));
-                if let Some(v) = video.borrow().as_ref() {
-                    let [x, y, w, h] = r.0;
-                    v.set_frame(x, y, w, h);
-                }
-                let weak = model_weak.clone();
-                window.on_next_frame(move |w, cx| {
-                    let _ = weak.update(cx, |this, cx| this.sync_window_and_viewport(w, cx));
-                });
-            },
-            move |_, _, window, _| {
-                // Scrims occlude sibling hitboxes and native drag release may be outside
-                // the client area. Both still belong to the window pointer state machine.
-                window.on_mouse_event(move |event, phase, window, cx| {
-                    if phase.capture() {
-                        on_move(event, window, cx);
-                    }
-                });
-                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
-                    if phase.capture() && event.button == MouseButton::Left {
-                        on_up(event, window, cx);
-                    }
-                });
-                window.on_mouse_event(move |event, phase, window, cx| {
-                    if phase.capture() {
-                        on_exit(event, window, cx);
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full();
+        let probe = bounds_probe(&self.model, vp);
 
         let session = m.playback_view();
         let kind = session.kind();
@@ -273,95 +452,14 @@ impl ViewportView {
             .child(probe)
             .key_context(kc)
             .track_focus(&focus)
-            .on_scroll_wheel(model_listener(
-                &self.model,
-                |this, ev: &gpui::ScrollWheelEvent, _, cx| {
-                    let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
-                    if raw_y == 0. {
-                        return;
-                    }
-                    match input::resolve_pointer_input(
-                        PointerInput::Wheel(raw_y / 240.),
-                        this.input_context(),
-                    ) {
-                        Some(PointerCommand::Zoom(delta)) => {
-                            let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
-                            this.zoom_at(delta * scale, Some(ev.position), cx);
-                            cx.stop_propagation();
-                        }
-                        Some(PointerCommand::VolumeBy(_)) => {
-                            let delta = this.damped_volume_delta(ev);
-                            if delta.abs() >= 0.5 {
-                                this.adjust_volume_by(delta, cx);
-                            }
-                            cx.stop_propagation();
-                        }
-                        _ => {}
-                    }
-                },
-            ))
+            .on_scroll_wheel(model_listener(&self.model, WindowShell::on_viewport_wheel))
             .on_mouse_down(
                 MouseButton::Right,
-                model_listener(&self.model, |this, ev: &MouseDownEvent, window, cx| {
-                    this.overlays.open_context_menu(ContextMenu {
-                        pos: ev.position,
-                        target: ContextTarget::Viewport,
-                    });
-                    this.reconcile_input_focus(window, cx);
-                    cx.stop_propagation();
-                    this.notify_all(cx);
-                }),
+                model_listener(&self.model, WindowShell::on_viewport_right_down),
             )
             .on_mouse_down(
                 MouseButton::Left,
-                model_listener(&self.model, |this, ev: &MouseDownEvent, window, cx| {
-                    if !this.chrome.fullscreen && (ev.modifiers.alt || ev.modifiers.secondary()) {
-                        this.chrome.scrub.click_seq += 1;
-                        let vp = this.active_mut();
-                        vp.drag_origin = None;
-                        vp.pending_win_drag_origin = None;
-                        vp.pending_click_origin = None;
-                        platform::begin_window_drag(window);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let ctx = this.input_context();
-                    if ev.click_count >= 2 {
-                        this.chrome.scrub.click_seq += 1;
-                        this.active_mut().pending_win_drag_origin = None;
-                        this.active_mut().pending_click_origin = None;
-                        match input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
-                            Some(PointerCommand::CloseOverlay) => this.close_overlays(cx),
-                            Some(PointerCommand::ToggleFullscreen) => window.toggle_fullscreen(),
-                            Some(PointerCommand::ToggleActualAtCursor) => {
-                                this.toggle_image_size_at(ev.position, window, cx);
-                            }
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if !this.chrome.fullscreen
-                        && this.effective_hide_titlebar()
-                        && !ctx.zoomed
-                        && !ctx.overlay
-                    {
-                        this.active_mut().pending_win_drag_origin = Some(ev.position);
-                    }
-                    if let Some(PointerCommand::CloseOverlay) =
-                        input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
-                    {
-                        this.close_overlays(cx);
-                    } else if let Some(PointerCommand::BeginPan) =
-                        input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
-                    {
-                        this.active_mut().drag_origin = Some(ev.position);
-                        this.notify_viewport(cx);
-                    } else if let Some(PointerCommand::TogglePlayback) =
-                        input::resolve_pointer_input(PointerInput::SingleClick, ctx)
-                    {
-                        this.active_mut().pending_click_origin = Some(ev.position);
-                    }
-                }),
+                model_listener(&self.model, WindowShell::on_viewport_left_down),
             )
             // Layer 0: media surface fallbacks (audio card / empty state)
             .children(audio_card)
@@ -383,41 +481,7 @@ impl ViewportView {
                 cx,
             ))
             .when_some(fs_chip_data, |d, (name, info)| {
-                let chip = div()
-                    .absolute()
-                    .top(px(FLOAT_GAP))
-                    .max_w(px(520.))
-                    .h(t.control_h_md)
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(t.radius_lg)
-                    .bg(t.overlay)
-                    .border_1()
-                    .border_color(t.line)
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(t.text_md)
-                            .child(name),
-                    )
-                    .when_some(info, |d, info| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .font_family(FONT_MONO)
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(info),
-                        )
-                    });
-                d.child(if dir_side == Side::Left {
-                    chip.right(px(FLOAT_GAP))
-                } else {
-                    chip.left(px(FLOAT_GAP))
-                })
+                d.child(fullscreen_name_chip(name, info, dir_side, t))
             })
             .when(info_open && has_media, |d| {
                 d.child(super::info::render_info_overlay(
@@ -436,42 +500,15 @@ impl ViewportView {
                 ))
             })
             .when(fullscreen && dir_popup_open, |d| {
-                let popup = div()
-                    .absolute()
-                    .top_0()
-                    .bottom(px(dock_h))
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .child(self.floating_sidebar.clone());
-                d.child(if dir_side == Side::Left {
-                    popup.left_0()
-                } else {
-                    popup.right_0()
-                })
+                d.child(self.fullscreen_dir_popup(dir_side, dock_h))
             })
             .when(floating_dock && chrome_visible, |d| {
-                let slot = dock_bounds_slot;
-                let seam = matches!(kind, Some(Kind::Video | Kind::Audio));
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(t.dock_h)
-                        .bg(t.overlay)
-                        .border_color(t.line)
-                        .when(!seam, |d| d.border_t_1())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                                .absolute()
-                                .size_full(),
-                        )
-                        .child(self.floating_dock.clone()),
-                )
+                d.child(floating_dock_bar(
+                    dock_bounds_slot,
+                    kind,
+                    self.floating_dock.clone(),
+                    t,
+                ))
             })
     }
 }
