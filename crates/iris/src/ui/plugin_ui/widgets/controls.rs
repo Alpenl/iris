@@ -8,7 +8,6 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px,
 };
 
-use super::super::super::WindowShell;
 use super::super::super::kit::form::{check_indicator, chip_button, stepper_box};
 use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
