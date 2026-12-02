@@ -379,7 +379,7 @@ fn failed_log_rotation_appends_instead_of_truncating_active_log() {
     std::fs::create_dir(&first_backup).unwrap();
     std::fs::write(first_backup.join("blocker"), b"keep").unwrap();
 
-    let writer = RotatingFile::open(path.clone(), 1024, 2).unwrap();
+    let writer = RotatingFile::open(path.clone(), 1024, 1).unwrap();
     writer.write_bytes(&vec![b'a'; 900], true).unwrap();
     // Crossing max_bytes fails to rename over the non-empty backup dir and must append rather than truncate.
     writer.write_bytes(&vec![b'b'; 300], true).unwrap();
