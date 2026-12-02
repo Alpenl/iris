@@ -22,18 +22,27 @@ const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+const MACOS_WAIT_TICKS: u32 = 150; // 150 x 100 ms = 15 seconds.
+#[cfg(target_os = "windows")]
+const WINDOWS_WAIT_TICKS: u32 = 200; // 200 x 100 ms = 20 seconds.
+
 pub(super) const MACOS_SWAP_SCRIPT: &str = r#"set -eu
 PID="$1"
 TARGET_APP="$2"
 STAGED_APP="$3"
 STAGE_DIR="$4"
 RELAUNCH_MODE="$5"
+WAIT_TICKS="$6"
 
 i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt "$WAIT_TICKS" ]; do
   sleep 0.1
   i=$((i + 1))
 done
+if kill -0 "$PID" 2>/dev/null; then
+  echo "Update aborted: PID $PID still running after $((i / 10)).$((i % 10)) seconds; installation directory unchanged; staging directory: $STAGE_DIR" >&2
+  exit 2
+fi
 
 BACKUP_APP="${TARGET_APP}.old.$$"
 STAGE_LOCAL="${TARGET_APP}.new.$$"
@@ -60,6 +69,7 @@ if mv "$STAGE_LOCAL" "$TARGET_APP"; then
     /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
   fi
 else
+  echo "Update replacement failed; restoring $BACKUP_APP to $TARGET_APP" >&2
   if [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
     mv "$BACKUP_APP" "$TARGET_APP" || true
   fi
@@ -71,23 +81,44 @@ fi
 #[cfg(target_os = "windows")]
 const WINDOWS_SWAP_PS1: &str = r#"
 $ErrorActionPreference = 'Stop'
-$targetPid = [int]$env:IRIS_UPD_PID
-for ($i = 0; $i -lt 200; $i++) {
-  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 100
+try {
+  $targetPid = [int]$env:IRIS_UPD_PID
+  $waitTicks = [int]$env:IRIS_UPD_WAIT_TICKS
+  for ($i = 0; $i -lt $waitTicks; $i++) {
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {
+    [Console]::Error.WriteLine(('Update aborted: PID {0} still running after {1} seconds; installation directory unchanged; staging directory: {2}' -f $targetPid, ($i / 10.0), $env:IRIS_UPD_STAGE))
+    exit 2
+  }
+  if ($env:IRIS_UPD_MODE -eq 'inno') {
+    $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34))
+    $installer = Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $installerArgs -Wait -PassThru -WindowStyle Hidden
+    $installerExitCode = $installer.ExitCode
+    if ($null -eq $installerExitCode -or $installerExitCode -ne 0) {
+      $codeText = if ($null -eq $installerExitCode) { 'null' } else { [string]$installerExitCode }
+      [Console]::Error.WriteLine(('Inno installer failed with exit code {0}; staging directory preserved: {1}' -f $codeText, $env:IRIS_UPD_STAGE))
+      exit 3
+    }
+  } else {
+    Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
+      Remove-Item -Force -ErrorAction SilentlyContinue
+    Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+  }
+  if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
+    Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  Start-Process -FilePath $env:IRIS_UPD_EXE
+} catch {
+  if ($env:IRIS_UPD_MODE -eq 'portable') {
+    [Console]::Error.WriteLine(('Portable update failed: {0}; installation directory may be incomplete; staged package path: {1}; download the full package again from the release page.' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
+  } else {
+    [Console]::Error.WriteLine(('Update failed: {0}; staged package path: {1}' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
+  }
+  exit 1
 }
-if ($env:IRIS_UPD_MODE -eq 'inno') {
-  $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=' + $env:IRIS_UPD_DST))
-  Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $args -Wait -WindowStyle Hidden
-} else {
-  Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-    Remove-Item -Force -ErrorAction SilentlyContinue
-  Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
-}
-if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
-  Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
-}
-Start-Process -FilePath $env:IRIS_UPD_EXE
+exit 0
 "#;
 
 /// Detected installation layout of the currently running Iris executable.
@@ -696,6 +727,33 @@ pub(super) fn spawn_macos_swap_helper(
     stage_dir: &Path,
     relaunch_open: bool,
 ) -> Result<()> {
+    let mut cmd = macos_swap_command(
+        wait_pid,
+        target_app,
+        staged_app,
+        stage_dir,
+        relaunch_open,
+        MACOS_WAIT_TICKS,
+    );
+    let log_path = set_swap_stdio(&mut cmd, stage_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().context("启动 macOS 原地替换后台进程失败")?;
+    log::info!("Update swap helper started; log: {}", log_path.display());
+    Ok(())
+}
+
+pub(super) fn macos_swap_command(
+    wait_pid: u32,
+    target_app: &Path,
+    staged_app: &Path,
+    stage_dir: &Path,
+    relaunch_open: bool,
+    wait_ticks: u32,
+) -> Command {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(MACOS_SWAP_SCRIPT)
@@ -705,16 +763,23 @@ pub(super) fn spawn_macos_swap_helper(
         .arg(staged_app)
         .arg(stage_dir)
         .arg(if relaunch_open { "open" } else { "none" })
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        .arg(wait_ticks.to_string());
+    cmd
+}
+
+fn set_swap_stdio(cmd: &mut Command, stage_dir: &Path) -> PathBuf {
+    let log_path = stage_dir.parent().unwrap_or(stage_dir).join("swap.log");
+    cmd.stdin(Stdio::null());
+    match File::create(&log_path).and_then(|file| Ok((file.try_clone()?, file))) {
+        Ok((stdout, stderr)) => {
+            cmd.stdout(stdout).stderr(stderr);
+        }
+        Err(err) => {
+            log::warn!("Cannot open swap log {}: {err}", log_path.display());
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
     }
-    cmd.spawn().context("启动 macOS 原地替换后台进程失败")?;
-    Ok(())
+    log_path
 }
 
 #[cfg(target_os = "windows")]
@@ -727,8 +792,25 @@ fn spawn_windows_swap_helper(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let mut cmd = windows_swap_command(
+        mode,
+        app_dir,
+        exe_path,
+        staged,
+        std::process::id(),
+        WINDOWS_WAIT_TICKS,
+    );
+    let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
+    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .context("启动 Windows 原地更新辅助进程失败")?;
+    log::info!("Update swap helper started; log: {}", log_path.display());
+    Ok(())
+}
 
-    let ps_exe = std::env::var_os("SystemRoot")
+#[cfg(target_os = "windows")]
+fn powershell_exe() -> PathBuf {
+    std::env::var_os("SystemRoot")
         .map(|root| {
             PathBuf::from(root)
                 .join("System32")
@@ -737,32 +819,37 @@ fn spawn_windows_swap_helper(
                 .join("powershell.exe")
         })
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
 
-    Command::new(ps_exe)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            WINDOWS_SWAP_PS1,
-        ])
-        .env("IRIS_UPD_MODE", mode)
-        .env("IRIS_UPD_PID", std::process::id().to_string())
-        .env("IRIS_UPD_SRC", &staged.payload_path)
-        .env("IRIS_UPD_DST", app_dir)
-        .env("IRIS_UPD_EXE", exe_path)
-        .env("IRIS_UPD_STAGE", &staged.staging_dir)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("启动 Windows 原地更新辅助进程失败")?;
-    Ok(())
+#[cfg(target_os = "windows")]
+pub(super) fn windows_swap_command(
+    mode: &str,
+    app_dir: &Path,
+    exe_path: &Path,
+    staged: &StagedUpdate,
+    wait_pid: u32,
+    wait_ticks: u32,
+) -> Command {
+    let mut cmd = Command::new(powershell_exe());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        WINDOWS_SWAP_PS1,
+    ])
+    .env("IRIS_UPD_MODE", mode)
+    .env("IRIS_UPD_PID", wait_pid.to_string())
+    .env("IRIS_UPD_WAIT_TICKS", wait_ticks.to_string())
+    .env("IRIS_UPD_SRC", &staged.payload_path)
+    .env("IRIS_UPD_DST", app_dir)
+    .env("IRIS_UPD_EXE", exe_path)
+    .env("IRIS_UPD_STAGE", &staged.staging_dir);
+    cmd
 }
 
 #[cfg(not(target_os = "windows"))]
