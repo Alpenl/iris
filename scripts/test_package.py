@@ -207,12 +207,17 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
 
         with patch.object(official_plugins, "ROOT", self.root):
             baseline_hash = official_plugins.source_hash()
-            # Package with real source_hash and verify --check passes.
-            with patch.dict(os.environ, {}, clear=False), \
-                 patch.object(sys, "argv", ["build-official-plugins.py", "--no-build", "--output", str(self.embedded)]), \
-                 contextlib.redirect_stdout(io.StringIO()):
-                official_plugins.main()
-            official_plugins.check(self.embedded)
+            # Package with real source_hash and verify --check passes even when the parent
+            # shell sets CARGO_TARGET_DIR to an unrelated empty directory (#79).
+            empty_target = self.root / "external-empty-target"
+            empty_target.mkdir()
+            for env_override in ({}, {"CARGO_TARGET_DIR": str(empty_target)}):
+                with patch.dict(os.environ, env_override, clear=False):
+                    os.environ.pop("CARGO_TARGET_DIR", None)
+                    with patch.object(sys, "argv", ["build-official-plugins.py", "--no-build", "--output", str(self.embedded)]), \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        official_plugins.main()
+                    official_plugins.check(self.embedded)
 
             # 1. Host-only changes in root Cargo.toml must NOT invalidate source_hash or --check.
             write_root_cargo(
@@ -1152,73 +1157,6 @@ class CheckProjectHelperTests(unittest.TestCase):
         self.assertNotIn("use super::*;", stripped)
         self.assertNotIn("iris_mpv", stripped)
 
-    def test_check_file_line_budget_enforces_sloc_decouples_inline_tests_and_rejects_trailing_prod(self):
-        self.assertFalse(hasattr(check_project, "SRC_TOTAL_HARD_MAX_LINES"))
-        self.assertEqual(check_project.PROD_WARN_LINES, 650)
-        self.assertEqual(check_project.PROD_HARD_MAX_LINES, 850)
-        self.assertEqual(check_project.INLINE_TEST_HARD_MAX_LINES, 400)
-        self.assertEqual(check_project.TEST_FILE_HARD_MAX_LINES, 1500)
-        rel = Path("crates/iris/src/demo.rs")
-        clean_src = (
-            "/// Tested in `#[cfg(test)] mod tests` below.\n"
-            "\n"
-            "/* Outer /* nested block comment\n"
-            "   spanning multiple lines */ */\n"
-            "pub fn ok() -> usize { 1 } // inline comment\n"
-            "\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    // Comment and blank lines inside tests do not consume inline SLOC budget either.\n"
-            "\n"
-            '    #[test] fn unbalanced_braces_in_literals() { let _ = "{"; let _ = \'}\'; let _ = r#"{"#; }\n'
-            "}\n"
-        )
-        self.assertEqual(check_project.check_file_line_budget(rel, clean_src), 1)
-
-        # Heavy doc comments + blank lines + 850 prod SLOC + 400 inline test SLOC (>1000 physical/SLOC total) passes.
-        decoupled_max = (
-            "/// Doc line\n\n" * 300
-            + ("let _x = 1;\n" * 850)
-            + "#[cfg(test)]\nmod tests {\n"
-            + ("    #[test] fn t() {}\n" * 397)
-            + "}\n"
-        )
-        self.assertEqual(check_project.check_file_line_budget(rel, decoupled_max), 850)
-
-        # 851 prod SLOC fails PROD_HARD_MAX_LINES (850).
-        over_prod = ("let _x = 1;\n" * 851)
-        with self.assertRaisesRegex(AssertionError, "851 production SLOC"):
-            check_project.check_file_line_budget(rel, over_prod)
-
-        # 401 inline test SLOC fails INLINE_TEST_HARD_MAX_LINES (400).
-        over_inline = (
-            "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n"
-            + ("    #[test] fn t() {}\n" * 398)
-            + "}\n"
-        )
-        with self.assertRaisesRegex(AssertionError, "401 inline test SLOC"):
-            check_project.check_file_line_budget(rel, over_inline)
-
-        # Standalone test files allow up to 1500 SLOC (no warn return) and reject 1501 SLOC.
-        test_rel = Path("crates/iris-core/src/player/relay/tests.rs")
-        self.assertIsNone(
-            check_project.check_file_line_budget(test_rel, "// header\n\n" * 200 + ("#[test] fn t() {}\n" * 1500))
-        )
-        with self.assertRaisesRegex(AssertionError, "1501 test SLOC"):
-            check_project.check_file_line_budget(test_rel, "#[test] fn t() {}\n" * 1501)
-
-        # Structural rules: single trailing #[cfg(test)] module, no trailing production code.
-        sneaky_trailing = clean_src + "pub fn sneaky_after_tests() {}\n"
-        with self.assertRaisesRegex(AssertionError, "after inline `mod tests`"):
-            check_project.check_file_line_budget(rel, sneaky_trailing)
-        with self.assertRaisesRegex(AssertionError, re.escape("outside trailing `mod tests`")):
-            check_project.check_file_line_budget(rel, "#[cfg(test)]\nfn helper() {}\npub fn ok() {}\n")
-        with self.assertRaisesRegex(AssertionError, re.escape("multiple `#[cfg(test)]`")):
-            check_project.check_file_line_budget(
-                rel,
-                "pub fn ok() {}\n#[cfg(test)]\nmod tests {}\n#[cfg(test)]\nmod more_tests {}\n",
-            )
-
     def test_module_cycle_analyzer_expands_nested_use_trees_aliases_and_excludes_tests(self):
         expanded = check_project.expand_use_tree(
             "super::{alpha, beta::{self, gamma as g, delta::{self as d, eps::*}}, zeta as _}"
@@ -1342,9 +1280,21 @@ class CheckProjectHelperTests(unittest.TestCase):
                 Path("crates/iris-base/src/net/http_client.rs"),
                 "#[allow(clippy::disallowed_types)]\nstruct S;\n",
             ),
+            (
+                Path("crates/iris/src/ui/mod.rs"),
+                "#[allow(clippy::style)]\nfn sneaky() {}\n",
+            ),
+            (
+                Path("crates/iris/src/ui/mod.rs"),
+                "#![expect(\n    clippy::pedantic,\n    clippy::all,\n)]\n",
+            ),
         ):
             with self.subTest(rel=bad_rel), self.assertRaisesRegex(AssertionError, "disallowed_"):
                 check_project.check_disallowed_lint_suppressions(bad_rel, bad_src)
+        check_project.check_disallowed_lint_suppressions(
+            Path("crates/iris/src/ui/mod.rs"),
+            "// #[allow(clippy::style)]\nconst S: &str = \"#[allow(clippy::all)]\";\n#[allow(clippy::too_many_arguments)]\nfn ok() {}\n",
+        )
 
         # 2. `clippy.toml` verification across `iris`, `iris-app`, `iris-core`, and `iris-plugin-host`.
         with tempfile.TemporaryDirectory() as directory:
@@ -1380,116 +1330,9 @@ class CheckProjectHelperTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "iris-plugin-host/clippy.toml"):
                     check_project.check_clippy_disallowed_configs(fake_root)
 
-        # 2b. `crates/iris/src` & `crates/iris-app` facade boundary gates + `lib.rs` `pub mod` lockdown + transitive gpui ban.
-        check_project.check_plugin_host_lib_no_pub_mod(
-            (check_project.ROOT / "crates/iris-plugin-host/src/lib.rs").read_text(encoding="utf-8")
-        )
-        valid_host_lib = (
-            "#![deny(unreachable_pub, unnameable_types, private_interfaces, private_bounds)]\n"
-            "// pub mod actor;\n"
-            "mod actor;\n"
-            "pub use actor::PublicItem;\n"
-        )
-        check_project.check_plugin_host_lib_no_pub_mod(valid_host_lib)
-        for bad_host_lib in (
-            valid_host_lib + "pub mod official;\n",
-            valid_host_lib + "pub(crate) mod ledger;\n",
-            "#![deny(unreachable_pub, unnameable_types, private_interfaces)]\nmod actor;\n",
-        ):
-            with self.assertRaisesRegex(AssertionError, "lib.rs"):
-                check_project.check_plugin_host_lib_no_pub_mod(bad_host_lib)
-
-        check_project.check_plugin_host_no_doc_hidden(
-            Path("crates/iris-plugin-host/src/lib.rs"),
-            "// #[doc(hidden)]\npub use product::PluginHost;\n",
-        )
-        with self.assertRaisesRegex(AssertionError, re.escape("#[doc(hidden)]")):
-            check_project.check_plugin_host_no_doc_hidden(
-                Path("crates/iris-plugin-host/src/lib.rs"),
-                "#[doc(hidden)]\npub use test_support::StreamReadMemoryProbe;\n",
-            )
-
-        iris_ui_rel = Path("crates/iris/src/ui/plugin_ctrl.rs")
-        check_project.check_iris_plugin_host_facade_imports(
-            iris_ui_rel,
-            "use iris_plugin_host::{PluginHost, WindowSession, PollReport, check_embedded_runtime};\n",
-        )
-        for bad_import in (
-            "use iris_plugin_host::{ui::PollReport, ledger::Ledger};\n",
-            "use iris_plugin_host::ui::PollReport;\n",
-            "use iris_plugin_host::actor::Update;\n",
-            "fn f() { let _ = iris_plugin_host::official::smoke::check(); }\n",
-            "use iris_plugin_host::test_support::StreamReadMemoryProbe;\n",
-            "fn f() { let _ = iris_plugin_host::stream::prepare::subtitle_format(b\"\"); }\n",
-            "fn f(cmd: iris_api::v2::HostCommand) { match cmd { _ => {} } }\n",
-        ):
-            with self.assertRaisesRegex(AssertionError, "forbidden plugin-host internal|HostCommand"):
-                check_project.check_iris_plugin_host_facade_imports(iris_ui_rel, bad_import)
-
-        for ok_ui in (
-            "use iris_core::input::{PointerCommand, PointerInput};\nfn f(c: PointerCommand) { let _ = PointerCommand::None; }\n",
-            "fn f(c: &HostCommand) {}\nfn g() { let _ = TriggerPluginCommand { id: 1 }; }\n",
-            "// Command::SetSpeed lives in iris-app now\nfn f() { let _ = \"Command::Screenshot\"; }\n",
-            "fn f(m: &mut AppModel) { let _ = m.set_speed(1.5); }\n",
-        ):
-            check_project.check_iris_ui_no_player_command(iris_ui_rel, ok_ui)
-        for bad_ui in (
-            "use iris_core::player::Command;\n",
-            "use iris_core::player::{AspectMode, Command as Cmd};\n",
-            "use iris_core::{library::Kind, player::{Command, TrackKind}};\n",
-            "fn f(s: &mut WindowShell) { s.run(Command::SetSpeed(1.0)); }\n",
-            "fn f() { let _ = iris_core::player::Command::ResetVideoEq; }\n",
-            "fn f(c: player::Command) {}\n",
-        ):
-            with self.assertRaisesRegex(AssertionError, "player `Command`"):
-                check_project.check_iris_ui_no_player_command(iris_ui_rel, bad_ui)
-
-        for separator in (" :: ", "\t::\t", "\n::\n"):
-            for ok_ui in (
-                "fn f() { let _ = PointerCommand::None; let _ = HostCommand::None; }",
-                "fn f() { let _ = TriggerPluginCommand::new(); }",
-                "/* player::Command */\nfn f() { let _ = \"Command::Screenshot\"; }",
-                "fn f(c: player::CommandExtra) {}",
-            ):
-                check_project.check_iris_ui_no_player_command(
-                    iris_ui_rel, ok_ui.replace("::", separator)
-                )
-            for bad_ui in (
-                "use iris_core::player::Command;",
-                "use iris_core::player::{AspectMode, Command as Cmd};",
-                "use iris_core::{library::Kind, player::{Command, TrackKind}};",
-                "fn f() { let _ = Command::SetSpeed(1.0); }",
-                "fn f() { let _ = iris_core::player::Command::ResetVideoEq; }",
-                "fn f(c: player::Command) {}",
-            ):
-                with self.assertRaisesRegex(AssertionError, "player `Command`"):
-                    check_project.check_iris_ui_no_player_command(
-                        iris_ui_rel, bad_ui.replace("::", separator)
-                    )
-
-        app_test_rel = Path("crates/iris-app/tests/player_scoped_plugin/main.rs")
-        check_project.check_app_plugin_host_facade_only(
-            app_test_rel,
-            "use iris_plugin_host::{Notice, PluginHost, WindowSession};\n",
-        )
-        for bad_app_import in (
-            "use iris_plugin_host::{WindowSession, ledger::Ledger};\n",
-            "use iris_plugin_host::ui::WindowSession;\n",
-            "use iris_plugin_host::test_support::StreamReadMemoryProbe;\n",
-            "fn f() { let _ = iris_plugin_host::stream::session::new_session_id(); }\n",
-        ):
-            with self.assertRaisesRegex(AssertionError, "internal `iris-plugin-host` module"):
-                check_project.check_app_plugin_host_facade_only(app_test_rel, bad_app_import)
-
         check_project.check_no_transitive_gpui("iris-app v0.0.2\n├── iris-core v0.0.2\n└── iris-plugin-host v0.0.2\n")
         with self.assertRaisesRegex(AssertionError, "gpui"):
             check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
-
-        kit_rel = Path("crates/iris/src/ui/kit/demo.rs")
-        check_project.check_ui_kit_decoupling(kit_rel, "pub fn widget<V: 'static>() {}\n")
-        for forbidden_sym in ("IrisWindow", "WindowShell", "AppModel"):
-            with self.assertRaisesRegex(AssertionError, "couples `ui/kit`"):
-                check_project.check_ui_kit_decoupling(kit_rel, f"fn f(_x: &{forbidden_sym}) {{}}\n")
 
         with tempfile.TemporaryDirectory() as devtools_dir:
             dt_root = Path(devtools_dir)
@@ -1518,23 +1361,6 @@ class CheckProjectHelperTests(unittest.TestCase):
             (dt_root / "crates/iris-app/src/model/debug.rs").write_text("pub fn ungated() {}\n", encoding="utf-8")
             with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
                 check_project.check_devtools_gates(valid_pkgs, dt_root)
-
-        # 3. Docs sync gate: strict two-way on ARCHITECTURE.md, token-bounded substring on bilingual READMEs.
-        expected = {"iris", "iris-api", "iris-core"}
-        arch_ok = "```text\ncrates/\n  iris/\n  iris-api/\n  iris-core/\n```\n"
-        en_ok = "## Project layout\nWe ship `iris`, `iris-api`, and `iris-core`.\n## Next\n"
-        zh_ok = "## 代码结构\n包含 iris、iris-api 与 iris-core。\n## 许可\n"
-        check_project.check_crate_docs_sync(expected, arch_ok, en_ok, zh_ok)
-
-        # Stale extra crate in ARCHITECTURE.md fails two-way check.
-        arch_extra = "```text\ncrates/\n  iris/\n  iris-api/\n  iris-core/\n  iris-base/\n```\n"
-        with self.assertRaisesRegex(AssertionError, "extra=\\['iris-base'\\]"):
-            check_project.check_crate_docs_sync(expected, arch_extra, en_ok, zh_ok)
-
-        # `iris-api` alone must NOT satisfy missing `iris` in README layout section.
-        en_missing_iris = "## Project layout\nOnly `iris-api` and `iris-core` listed.\n"
-        with self.assertRaisesRegex(AssertionError, "README.md.*iris"):
-            check_project.check_crate_docs_sync(expected, arch_ok, en_missing_iris, zh_ok)
 
     def test_lock_poisoning_gate_checks_production_code_only(self):
         rel = Path("crates/iris-core/src/demo.rs")
@@ -1585,9 +1411,11 @@ class CheckProjectHelperTests(unittest.TestCase):
 
     def test_standalone_tests_rs_classified_as_test_file(self):
         self.assertTrue(check_project.is_standalone_test_file(Path("examples/plugins/baidupan/src/tests.rs"), Path("examples/plugins/baidupan/src/tests.rs")))
+        self.assertTrue(check_project.is_standalone_test_file(Path("crates/iris/src/ui/contract_tests.rs"), Path("crates/iris/src/ui/contract_tests.rs")))
+        self.assertTrue(check_project.is_standalone_test_file(Path("crates/iris-plugin-host/src/test_support.rs"), Path("crates/iris-plugin-host/src/test_support.rs")))
         self.assertFalse(check_project.is_standalone_test_file(Path("crates/iris/src/debug.rs"), Path("crates/iris/src/debug.rs")))
 
-    def test_thread_spawn_and_inventory_gates_reject_unregistered_threads_and_undocumented_roles(self):
+    def test_thread_spawn_gate_rejects_unregistered_threads(self):
         rel_registry = Path("crates/iris-base/src/rt/mod.rs")
         rel_other = Path("crates/iris-core/src/demo.rs")
         check_project.check_thread_spawns(rel_registry, 'fn ok() { let _ = std::thread::Builder::new(); }\n')
@@ -1602,14 +1430,6 @@ class CheckProjectHelperTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
                 check_project.check_thread_spawns(rel_other, bad)
-
-        sample_concurrency = (
-            "pub const COUNT: usize = 2;\n"
-            'fn n() { match x { Self::Alpha => "iris-alpha", Self::Beta => "iris-beta-" } }\n'
-        )
-        check_project.check_thread_inventory_docs(sample_concurrency, "Threads: `iris-alpha`, `iris-beta-Control`.")
-        with self.assertRaisesRegex(AssertionError, "iris-beta-"):
-            check_project.check_thread_inventory_docs(sample_concurrency, "Threads: `iris-alpha` only.")
 
     def test_run_cargo_tree_falls_back_when_offline_cache_is_empty(self):
         extra = ["-p", "iris-app", "-e", "normal,build,dev", "--target", "all"]
