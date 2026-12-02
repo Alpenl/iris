@@ -1,10 +1,17 @@
 //! Small native window, power, gesture, media-key and thumbnail helpers,
 //! isolated by operating system.
 
+mod file_associations;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+
+pub(crate) use file_associations::{
+    FileAssociationStatus, FileAssociationSupport, file_association_status,
+    file_association_support, open_default_apps_settings, register_file_associations,
+    unregister_file_associations,
+};
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{

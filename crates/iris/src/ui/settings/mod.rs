@@ -2,6 +2,7 @@
 //! `kit::modal::modal_shell` with a 7-tab left navigation rail.
 
 mod appearance;
+mod file_associations;
 mod playback_and_view;
 mod plugin_github;
 mod presets_and_plugins;
@@ -108,6 +109,10 @@ pub(in crate::ui) fn render_settings(
                     this.focus.focus(w);
                 }
                 this.overlays.settings_tab = tab;
+                if tab == SettingsTab::Appearance {
+                    this.overlays.file_association_status =
+                        Some(crate::platform::file_association_status());
+                }
                 this.notify_ui(cx);
             }))
         }));

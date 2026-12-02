@@ -4,6 +4,7 @@ import argparse
 from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,8 +29,19 @@ CAPABILITIES = r"Software\Iris\Capabilities"
 PROGID = "Iris.Media"
 CLASSES = r"Software\Classes"
 UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1"
-# Exercise one extension from each advertised media category.
-OPEN_WITH = [rf"{CLASSES}\.{ext}\OpenWithProgids" for ext in ("mkv", "png", "flac")]
+
+
+def _installer_extensions():
+    iss = Path(__file__).resolve().parent / "release/windows-installer.iss"
+    match = re.search(r'(?m)^#define Extensions "([^"]+)"', iss.read_text(encoding="utf-8"))
+    if not match or not match.group(1).endswith(" "):
+        raise RuntimeError(f"Malformed Extensions definition in {iss}")
+    return tuple(match.group(1).split())
+
+
+EXTENSIONS = _installer_extensions()
+# Exercise every advertised media extension from the installer manifest.
+OPEN_WITH = [rf"{CLASSES}\.{ext}\OpenWithProgids" for ext in EXTENSIONS]
 
 
 def value(key, name=None):

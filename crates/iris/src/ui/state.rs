@@ -12,6 +12,7 @@ use iris_core::preset::PresetCaptureScope;
 use super::chrome::DirectoryPopup;
 use super::context_menu::ContextMenu;
 use super::kit::text_buffer::TextInputBuffers;
+use crate::platform::FileAssociationStatus;
 
 /// Cap in-memory decoded thumbnails to keep RAM usage tiny.
 pub(super) const MAX_THUMB_CACHE: usize = 80;
@@ -101,6 +102,7 @@ pub(super) struct OverlayState {
     pub(super) recording_shortcut: Option<(String, String)>,
     pub(super) shortcut_conflict: Option<String>,
     pub(super) pending_confirm: Option<(String, Instant)>,
+    pub(super) file_association_status: Option<FileAssociationStatus>,
 }
 
 impl Default for OverlayState {
@@ -121,6 +123,7 @@ impl Default for OverlayState {
             recording_shortcut: None,
             shortcut_conflict: None,
             pending_confirm: None,
+            file_association_status: None,
         }
     }
 }
@@ -184,6 +187,7 @@ impl OverlayState {
         self.dialog_error = None;
         self.recording_shortcut = None;
         self.pending_confirm = None;
+        self.file_association_status = None;
     }
 
     pub(super) fn open_settings(&mut self, tab: Option<SettingsTab>) {
@@ -191,6 +195,7 @@ impl OverlayState {
         if let Some(t) = tab {
             self.settings_tab = t;
         }
+        self.file_association_status = Some(crate::platform::file_association_status());
         self.settings_open = true;
     }
 
