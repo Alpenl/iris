@@ -45,7 +45,7 @@ pub(in crate::ui) fn preset_description(preset: &WorkspacePreset) -> &str {
         return match preset.id.as_str() {
             "default" => "回到个人日常基线布局与播放偏好",
             "cinema" => "收起侧栏、悬浮控制栏、OLED 暗房主题并自动连播下一集",
-            "review" => "右侧宽目录、开启照片缩略图条、胶片暖灰主题并开启三分构图线",
+            "review" => "右侧宽目录、开启照片缩略图条、胶片暖灰主题",
             "study" => "左侧插件面板就绪、3 秒精细回退、1.25× 大字幕",
             "pip" => "560×320 迷你窗口、自动置顶、隐藏冗余按钮与目录栏",
             _ => preset.description.trim(),
