@@ -200,7 +200,18 @@ impl PresetRuntime {
         if let Some(path) = &self.settings_path
             && path.is_file()
         {
-            let mut latest = Settings::load_from(path).disabled_plugins;
+            let mut latest = match Settings::try_load_from(path) {
+                Ok(disk) => disk.disabled_plugins,
+                Err(e) => {
+                    // Saving now would replace the disk's plugin flags with
+                    // defaults. Keep the local changes for the next save.
+                    log::warn!(
+                        "reading settings from {} failed ({e}); baseline not saved",
+                        path.display()
+                    );
+                    return;
+                }
+            };
             let ids: BTreeSet<_> = self
                 .persisted_plugins
                 .iter()
@@ -234,9 +245,17 @@ impl PresetRuntime {
         if let Some(path) = &self.settings_path
             && path.is_file()
         {
-            self.baseline.disabled_plugins = Settings::load_from(path).disabled_plugins;
-            self.persisted_plugins
-                .clone_from(&self.baseline.disabled_plugins);
+            match Settings::try_load_from(path) {
+                Ok(disk) => {
+                    self.baseline.disabled_plugins = disk.disabled_plugins;
+                    self.persisted_plugins
+                        .clone_from(&self.baseline.disabled_plugins);
+                }
+                Err(e) => log::warn!(
+                    "reading settings from {} failed ({e}); keeping in-memory plugin flags",
+                    path.display()
+                ),
+            }
         }
         active
             .disabled_plugins
@@ -368,9 +387,17 @@ impl PresetRuntime {
         if let Some(path) = &self.settings_path
             && path.is_file()
         {
-            self.baseline.disabled_plugins = Settings::load_from(path).disabled_plugins;
-            self.persisted_plugins
-                .clone_from(&self.baseline.disabled_plugins);
+            match Settings::try_load_from(path) {
+                Ok(disk) => {
+                    self.baseline.disabled_plugins = disk.disabled_plugins;
+                    self.persisted_plugins
+                        .clone_from(&self.baseline.disabled_plugins);
+                }
+                Err(e) => log::warn!(
+                    "reading settings from {} failed ({e}); keeping in-memory plugin flags",
+                    path.display()
+                ),
+            }
         }
         // A click is explicit even if a stale local settings snapshot already
         // happens to contain that value. It also releases a preset's ownership.
