@@ -368,6 +368,10 @@ fn render_plugin_card(
             )
         });
     let has_theme_spec = manifest.is_some_and(|m| m.theme.is_some() || m.chrome.is_some());
+    // Plugins may only emit `HostCommand::SetTheme` at runtime; the granted capability is enough
+    // to offer the global theme slot to them.
+    let can_apply_theme = has_theme_spec
+        || installed_rec.is_some_and(|ins| ins.grants.contains(&Capability::UiTheme));
     let source_tag = if is_official {
         "官方 Wasm"
     } else if manifest.is_some_and(|m| m.entry.is_none()) {
@@ -435,7 +439,9 @@ fn render_plugin_card(
                                 .child(format!("v{}", version)),
                         )
                         .child(badge_pill(source_tag, false, t))
-                        .when(has_theme_spec, |d| d.child(badge_pill("主题皮肤", true, t)))
+                        .when(can_apply_theme, |d| {
+                            d.child(badge_pill("主题皮肤", true, t))
+                        })
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -462,10 +468,16 @@ fn render_plugin_card(
                                 )),
                             )
                         })
-                        .when(has_theme_spec && enabled, |d| {
+                        .when(can_apply_theme && enabled, |d| {
                             let theme = pid.clone();
+                            let current = m.settings().theme_id == format!("plugin:{pid}");
+                            let label = if current {
+                                "当前主题"
+                            } else {
+                                "应用主题"
+                            };
                             d.child(
-                                chip_button(("plugin-theme", i), "应用主题", false, t).on_click(
+                                chip_button(("plugin-theme", i), label, current, t).on_click(
                                     model_listener(model, move |this, _, _, cx| {
                                         let wb = this
                                             .app

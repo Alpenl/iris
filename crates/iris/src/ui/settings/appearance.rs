@@ -165,7 +165,12 @@ fn bordered_section(t: ThemeTokens) -> Div {
     vstack(8.).pb(px(12.)).border_b_1().border_color(t.line)
 }
 
-fn is_active_theme(theme_id: &str, th: &BuiltinThemeInfo) -> bool {
+fn is_active_theme(theme_id: &str, plugin_theme_active: bool, th: &BuiltinThemeInfo) -> bool {
+    // A plugin theme in effect owns the single theme slot; no built-in card is current. A selected
+    // but disabled/missing plugin theme falls back to graphite, so highlight that as usual.
+    if plugin_theme_active {
+        return false;
+    }
     theme_id.eq_ignore_ascii_case(th.id)
         || (th.id == "graphite"
             && !BUILTIN_THEMES
@@ -176,12 +181,14 @@ fn is_active_theme(theme_id: &str, th: &BuiltinThemeInfo) -> bool {
 fn theme_section(
     model: &Entity<WindowShell>,
     theme_id: &str,
+    plugin_theme_active: bool,
     has_plugin_override: bool,
     t: ThemeTokens,
 ) -> AnyElement {
     let theme_rows = BUILTIN_THEMES.chunks(2).enumerate().map(|(ri, pair)| {
         let cards = pair.iter().enumerate().map(|(ci, th)| {
-            render_theme_card(ri * 2 + ci, th, is_active_theme(theme_id, th), t, model)
+            let active = is_active_theme(theme_id, plugin_theme_active, th);
+            render_theme_card(ri * 2 + ci, th, active, t, model)
         });
         div().flex().gap(px(6.)).children(cards)
     });
@@ -484,7 +491,13 @@ pub(super) fn settings_appearance(
     let has_plugin_override = ovr_theme.is_some() || ovr_chrome.is_some();
 
     vstack(14.)
-        .child(theme_section(model, &s.theme_id, has_plugin_override, t))
+        .child(theme_section(
+            model,
+            &s.theme_id,
+            ovr_theme.is_some(),
+            has_plugin_override,
+            t,
+        ))
         .children(layout_rows(model, s, t))
         .child(dock_buttons_section(model, &s.hidden_dock_buttons, t))
         .child(render_update_section(
@@ -504,4 +517,30 @@ pub(super) fn settings_appearance(
             m.is_confirming("clear-progress"),
             t,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUILTIN_THEMES, is_active_theme};
+
+    fn active(theme_id: &str, plugin_theme_active: bool) -> Vec<&'static str> {
+        BUILTIN_THEMES
+            .iter()
+            .filter(|th| is_active_theme(theme_id, plugin_theme_active, th))
+            .map(|th| th.id)
+            .collect()
+    }
+
+    #[test]
+    fn plugin_theme_in_effect_does_not_highlight_a_builtin_theme() {
+        assert_eq!(active("oled", false), vec!["oled"]);
+        assert_eq!(active("no-such-theme", false), vec!["graphite"]);
+        assert!(active("plugin:acme.dynamic", true).is_empty());
+    }
+
+    #[test]
+    fn inactive_plugin_theme_selection_highlights_graphite_fallback() {
+        // Disabled, uninstalled or stale `plugin:<id>`: the host renders graphite.
+        assert_eq!(active("plugin:acme.disabled", false), vec!["graphite"]);
+    }
 }
