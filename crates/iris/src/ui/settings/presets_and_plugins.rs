@@ -439,7 +439,9 @@ fn render_plugin_card(
                                 .child(format!("v{}", version)),
                         )
                         .child(badge_pill(source_tag, false, t))
-                        .when(has_theme_spec, |d| d.child(badge_pill("主题皮肤", true, t)))
+                        .when(can_apply_theme, |d| {
+                            d.child(badge_pill("主题皮肤", true, t))
+                        })
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -468,8 +470,14 @@ fn render_plugin_card(
                         })
                         .when(can_apply_theme && enabled, |d| {
                             let theme = pid.clone();
+                            let current = m.settings().theme_id == format!("plugin:{pid}");
+                            let label = if current {
+                                "当前主题"
+                            } else {
+                                "应用主题"
+                            };
                             d.child(
-                                chip_button(("plugin-theme", i), "应用主题", false, t).on_click(
+                                chip_button(("plugin-theme", i), label, current, t).on_click(
                                     model_listener(model, move |this, _, _, cx| {
                                         let wb = this
                                             .app
