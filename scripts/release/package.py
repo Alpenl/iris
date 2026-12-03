@@ -958,8 +958,8 @@ def main():
             (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
                 "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
                 "build configuration are embedded in this compliance/ directory.\n"
-                "Corresponding source archives produced by this release build (archived in CI build\n"
-                "artifacts and reproducible from the tagged repository + sources.lock.json):\n"
+                "Download these exact corresponding source archives from the same GitHub Release as\n"
+                "this Iris distribution:\n"
                 + "".join(f"{sha(sources[name])}  {filename}\n" for name, filename in sorted(source_names.items())),
                 encoding="utf-8",
                 newline="\n",

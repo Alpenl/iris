@@ -451,11 +451,22 @@ jobs:
             "Iris-${IRIS_VERSION}-macos-x86_64.zip"
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
           )
+          EXPECTED_SOURCES=(
+            "Iris-${IRIS_VERSION}-macos-arm64.corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-arm64.rust-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-arm64.iris-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-x86_64.corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-x86_64.rust-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-x86_64.iris-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-windows-x86_64.corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-windows-x86_64.rust-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-windows-x86_64.iris-corresponding-source.tar.gz"
+          )
           : > "$SUMS"
-          for name in "${EXPECTED_BINARIES[@]}"; do
+          for name in "${EXPECTED_BINARIES[@]}" "${EXPECTED_SOURCES[@]}"; do
             matches=("$RUNNER_TEMP"/release-downloads/Iris-*/"$name")
             if [[ ${#matches[@]} -ne 1 || ! -f "${matches[0]}" ]]; then
-              echo "Expected exactly one release binary for $name" >&2
+              echo "Expected exactly one release asset for $name" >&2
               exit 1
             fi
             cp -f "${matches[0]}" "$ASSETS/$name"
@@ -482,7 +493,7 @@ jobs:
             echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-setup.exe\` (Installer)"
             echo "- **Signed Update Manifest**: \`latest.json\` + \`latest.json.sig\` (Ed25519 signature & SHA-256 digests)"
             echo ""
-            echo "Third-party license notices, pinned upstream media revisions (\`sources.lock.json\`), and build metadata are embedded in each package's \`compliance/\` directory; full reproducible build recipes live in \`scripts/release/\` at tag \`${TAG}\`."
+            echo "Corresponding source archives for each target (\`*.corresponding-source.tar.gz\` for the LGPL media libraries, \`*.rust-corresponding-source.tar.gz\`, \`*.iris-corresponding-source.tar.gz\`) are attached to this release. Third-party license notices, pinned upstream media revisions (\`sources.lock.json\`), build metadata, and the source archive digests (\`CORRESPONDING-SOURCE.txt\`) are embedded in each package's \`compliance/\` directory; full reproducible build recipes live in \`scripts/release/\` at tag \`${TAG}\`."
             if [[ "$IRIS_MODE" == "local" ]]; then
               echo ""
               echo "> [!NOTE]"
@@ -523,6 +534,15 @@ jobs:
             "Iris-${IRIS_VERSION}-macos-x86_64.dmg"
             "Iris-${IRIS_VERSION}-macos-x86_64.zip"
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
+            "Iris-${IRIS_VERSION}-macos-arm64.corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-arm64.rust-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-arm64.iris-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-x86_64.corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-x86_64.rust-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-macos-x86_64.iris-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-windows-x86_64.corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-windows-x86_64.rust-corresponding-source.tar.gz"
+            "Iris-${IRIS_VERSION}-windows-x86_64.iris-corresponding-source.tar.gz"
             "latest.json"
             "latest.json.sig"
           )
