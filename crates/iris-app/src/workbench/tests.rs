@@ -294,3 +294,67 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     wb.reset_all_shortcuts();
     assert!(wb.keymap().overrides.is_empty());
 }
+
+#[test]
+fn unreadable_settings_run_on_defaults_without_overwriting_the_file() {
+    let dir = TempWorkbenchDir::new("settings-fail-closed");
+    let settings_file = dir.join("settings.conf");
+    let original: &[u8] = b"seek_step = 10\nfuture_hdr_mode = pq\n\xff\xfe\n";
+    std::fs::write(&settings_file, original).unwrap();
+
+    let mut wb = StartupWorkbench::from_paths(
+        settings_file.clone(),
+        dir.join("presets.json"),
+        dir.join("keymap.json"),
+    )
+    .workbench;
+    assert_eq!(wb.settings(), &Settings::default());
+    wb.set_seek_step(15.0);
+    wb.switch_preset("cinema", PresetLayout::default()).unwrap();
+    wb.persist_shutdown_baseline(30.0, 1.5, Some((1280.0, 720.0)));
+    assert_eq!(std::fs::read(&settings_file).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_unreadable_at_startup_stay_unwritten_after_the_file_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempWorkbenchDir::new("settings-transient");
+    let settings_file = dir.join("settings.conf");
+    let original = "seek_step = 10\nfuture_hdr_mode = pq\n";
+    std::fs::write(&settings_file, original).unwrap();
+    std::fs::set_permissions(&settings_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&settings_file).is_ok() {
+        // Running as root: permission bits cannot make the file unreadable.
+        return;
+    }
+
+    let mut wb = StartupWorkbench::from_paths(
+        settings_file.clone(),
+        dir.join("presets.json"),
+        dir.join("keymap.json"),
+    )
+    .workbench;
+    std::fs::set_permissions(&settings_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    wb.set_seek_step(15.0);
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), original);
+}
+
+#[test]
+fn missing_settings_file_is_created_on_first_save() {
+    let dir = TempWorkbenchDir::new("settings-missing");
+    let settings_file = dir.join("settings.conf");
+    let mut wb = StartupWorkbench::from_paths(
+        settings_file.clone(),
+        dir.join("presets.json"),
+        dir.join("keymap.json"),
+    )
+    .workbench;
+    assert_eq!(wb.settings(), &Settings::default());
+    wb.set_seek_step(15.0);
+    assert_eq!(
+        Settings::try_load_from(&settings_file).unwrap().seek_step,
+        15.0
+    );
+}

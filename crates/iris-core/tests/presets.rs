@@ -440,3 +440,45 @@ fn presets_json_sanitizes_control_and_comma_characters_in_plugin_and_dock_fields
     assert_eq!(pl.plugin_commands, vec![("good.a".into(), "run".into())]);
     assert_eq!(pl.on_exit_commands, vec![("good.a".into(), "stop".into())]);
 }
+
+#[cfg(unix)]
+#[test]
+fn briefly_unreadable_settings_keep_disabled_plugins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("plugins-transient");
+    let file = dir.join("settings.conf");
+    let disk = Settings {
+        disabled_plugins: vec!["ext.a".into(), "ext.b".into()],
+        ..Settings::default()
+    };
+    disk.save_to(&file).unwrap();
+    let manager = PresetManager::load_from(&dir.join("presets.json"));
+    let (mut active, mut rt, _) = PresetRuntime::restore_on_startup_with_path(
+        &manager,
+        Settings::load_from(&file),
+        Some(file.clone()),
+    );
+    let original = std::fs::read(&file).unwrap();
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&file).is_ok() {
+        // Running as root: permission bits cannot make the file unreadable.
+        return;
+    }
+    rt.switch_preset(&manager, "study", &mut active, PresetLayout::default());
+    assert_eq!(active.disabled_plugins, ["ext.a", "ext.b"]);
+    rt.set_plugin_enabled(&mut active, "ext.c", false);
+    assert_eq!(rt.baseline().disabled_plugins, ["ext.a", "ext.b", "ext.c"]);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+
+    // The first save after recovery merges the click made during the outage
+    // into the disk list instead of losing it or the existing entries.
+    active.directory_width = 333.;
+    rt.record_user_edit(&active);
+    assert_eq!(
+        Settings::load_from(&file).disabled_plugins,
+        ["ext.a", "ext.b", "ext.c"]
+    );
+}

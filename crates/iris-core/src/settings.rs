@@ -244,10 +244,27 @@ impl Settings {
         path().map(|p| Self::load_from(&p)).unwrap_or_default()
     }
 
+    /// Lenient read for callers that never write the result back: any read
+    /// failure yields defaults. Writers must use [`Self::try_load_from`].
     pub fn load_from(path: &Path) -> Self {
+        Self::try_load_from(path).unwrap_or_else(|e| {
+            log::warn!(
+                "reading settings from {} failed ({e}); using defaults",
+                path.display()
+            );
+            Self::default()
+        })
+    }
+
+    /// A missing file yields defaults. Any other read failure (non-UTF-8 text,
+    /// permissions, a lasting sharing violation) is returned so the caller can
+    /// run on defaults without ever writing them back over the original file.
+    pub fn try_load_from(path: &Path) -> std::io::Result<Self> {
         let mut s = Self::default();
-        let Ok(text) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) else {
-            return s;
+        let text = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(s),
+            Err(e) => return Err(e),
         };
         for line in text.lines() {
             let line = line.trim();
@@ -263,7 +280,7 @@ impl Settings {
                 (field.load)(&mut s, v.trim());
             }
         }
-        s
+        Ok(s)
     }
 
     pub fn save(&self) {
@@ -283,7 +300,7 @@ impl Settings {
                 text.push('\n');
             }
         }
-        for (key, value) in preserved_unknown_entries(path) {
+        for (key, value) in preserved_unknown_entries(path)? {
             text.push_str(&key);
             text.push_str(" = ");
             text.push_str(&value);
@@ -308,11 +325,15 @@ fn is_valid_unknown_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn preserved_unknown_entries(path: &Path) -> Vec<(String, String)> {
+/// Fails when an existing file cannot be read, so `save_to` never replaces a
+/// file whose unknown keys it could not carry over.
+fn preserved_unknown_entries(path: &Path) -> std::io::Result<Vec<(String, String)>> {
     const MAX_UNKNOWN_ENTRIES: usize = 256;
     const MAX_UNKNOWN_VALUE_BYTES: usize = 4096;
-    let Ok(existing) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) else {
-        return Vec::new();
+    let existing = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut entries: Vec<(String, String)> = Vec::new();
     for line in existing.lines() {
@@ -340,7 +361,7 @@ fn preserved_unknown_entries(path: &Path) -> Vec<(String, String)> {
             entries.push((key.to_owned(), value));
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Conf-file spelling of an enum setting. Every listed name is accepted on load;
@@ -858,5 +879,33 @@ mod tests {
         assert!(saved.contains("future_flag = true\n"));
         assert!(!saved.contains("proxy_mode"));
         assert!(!saved.contains("doh_resolvers"));
+    }
+
+    #[test]
+    fn unreadable_file_fails_closed_and_missing_file_uses_defaults() {
+        let dir = crate::test_util::TestDir::new("settings-fail-closed");
+
+        let missing = dir.join("missing.conf");
+        assert_eq!(
+            Settings::try_load_from(&missing).unwrap(),
+            Settings::default()
+        );
+        Settings::default().save_to(&missing).unwrap();
+        assert!(
+            std::fs::read_to_string(&missing)
+                .unwrap()
+                .starts_with("directory_side = left\n")
+        );
+        assert_eq!(Settings::load_from(&missing), Settings::default());
+
+        let corrupt = dir.join("settings.conf");
+        let original: &[u8] = b"volume = 42\nfuture_hdr_mode = pq\n\xff\xfe\n";
+        std::fs::write(&corrupt, original).unwrap();
+        let err = Settings::try_load_from(&corrupt).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let fallback = Settings::load_from(&corrupt);
+        assert_eq!(fallback, Settings::default());
+        assert!(fallback.save_to(&corrupt).is_err());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), original);
     }
 }
