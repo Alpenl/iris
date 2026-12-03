@@ -179,6 +179,10 @@ fn icon_pill_button(
 /// ISO/IEC 18004 requires at least 4 modules of pure-white quiet zone on every side.
 const QR_QUIET_MODULES: usize = 4;
 
+/// Largest PixelGrid side the host accepts (QR Version 40 = 177 modules); keep in step with
+/// the `Widget::PixelGrid` limit in `crates/iris-plugin-host/src/validation/ui.rs`.
+const MAX_PIXEL_GRID_MODULES: usize = 177;
+
 struct QrMatrix {
     width: usize,
     height: usize,
@@ -190,8 +194,13 @@ impl QrMatrix {
         let grid: Vec<Vec<bool>> = matrix
             .iter()
             .filter(|r| !r.is_empty())
-            .take(96)
-            .map(|row| row.chars().take(96).map(is_qr_dark_module).collect())
+            .take(MAX_PIXEL_GRID_MODULES)
+            .map(|row| {
+                row.chars()
+                    .take(MAX_PIXEL_GRID_MODULES)
+                    .map(is_qr_dark_module)
+                    .collect()
+            })
             .collect();
         let (mut min_r, mut max_r) = (usize::MAX, 0usize);
         let (mut min_c, mut max_c) = (usize::MAX, 0usize);
@@ -623,8 +632,8 @@ pub(super) fn render_plugin_widget(
 #[cfg(test)]
 mod tests {
     use super::{
-        QR_QUIET_MODULES, QrMatrix, finite_value, qr_canvas_metrics, sanitize_range, step_clamped,
-        widget_element_id,
+        MAX_PIXEL_GRID_MODULES, QR_QUIET_MODULES, QrMatrix, finite_value, qr_canvas_metrics,
+        sanitize_range, step_clamped, widget_element_id,
     };
 
     #[test]
@@ -698,6 +707,28 @@ mod tests {
             assert_eq!(mod_dev, mod_dev.floor());
             assert!(mod_dev >= 1.0);
             let expected = (29 + QR_QUIET_MODULES * 2) as f32 * mod_dev;
+            assert!((total_logical * scale - expected).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn qr_matrix_keeps_every_module_of_a_version_40_grid() {
+        let n = MAX_PIXEL_GRID_MODULES;
+        let rows: Vec<String> = (0..n)
+            .map(|r| {
+                (0..n)
+                    .map(|c| if r == c || r + c == n - 1 { '1' } else { '0' })
+                    .collect()
+            })
+            .collect();
+        let qr = QrMatrix::from_lines(&rows).expect("valid qr");
+        assert_eq!((qr.width, qr.height), (n, n));
+        assert_eq!(qr.dark_runs[n - 1], vec![(0, 1), (n - 1, n)]);
+
+        for (max_logical, scale) in [(156.0_f32, 1.0_f32), (256.0, 1.0), (156.0, 2.0)] {
+            let (mod_dev, total_logical) = qr_canvas_metrics(n, max_logical, scale);
+            assert!(mod_dev >= 1.0);
+            let expected = (n + QR_QUIET_MODULES * 2) as f32 * mod_dev;
             assert!((total_logical * scale - expected).abs() < 1e-3);
         }
     }
