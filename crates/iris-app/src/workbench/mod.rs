@@ -124,29 +124,32 @@ impl StartupWorkbench {
     pub fn load() -> Self {
         let keymap = Keymap::load();
         let presets = PresetManager::load();
-        let loaded_settings = Settings::load();
-        Self::from_loaded(
-            loaded_settings,
-            presets,
-            keymap,
-            iris_core::settings::path(),
-        )
+        Self::from_loaded(presets, keymap, iris_core::settings::path())
     }
 
     /// Deterministic constructor using explicit backing paths.
     pub fn from_paths(settings_path: PathBuf, presets_path: PathBuf, keymap_path: PathBuf) -> Self {
         let keymap = Keymap::load_from(&keymap_path);
         let presets = PresetManager::load_from(&presets_path);
-        let loaded_settings = Settings::load_from(&settings_path);
-        Self::from_loaded(loaded_settings, presets, keymap, Some(settings_path))
+        Self::from_loaded(presets, keymap, Some(settings_path))
     }
 
-    fn from_loaded(
-        loaded_settings: Settings,
-        presets: PresetManager,
-        keymap: Keymap,
-        settings_path: Option<PathBuf>,
-    ) -> Self {
+    fn from_loaded(presets: PresetManager, keymap: Keymap, settings_path: Option<PathBuf>) -> Self {
+        // An unreadable `settings.conf` runs on defaults with no backing path, so
+        // the runtime never writes those defaults over the user's file.
+        let (loaded_settings, settings_path) = match settings_path {
+            Some(path) => match Settings::try_load_from(&path) {
+                Ok(loaded) => (loaded, Some(path)),
+                Err(e) => {
+                    log::warn!(
+                        "reading settings from {} failed ({e}); keeping file intact and blocking writes",
+                        path.display()
+                    );
+                    (Settings::default(), None)
+                }
+            },
+            None => (Settings::default(), None),
+        };
         let (active_settings, preset_rt, deferred_plugin_commands) =
             PresetRuntime::restore_on_startup_with_path(&presets, loaded_settings, settings_path);
         let workbench = WorkbenchController::new(active_settings, presets, preset_rt, keymap);
