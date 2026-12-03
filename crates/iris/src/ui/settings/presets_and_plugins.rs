@@ -368,6 +368,10 @@ fn render_plugin_card(
             )
         });
     let has_theme_spec = manifest.is_some_and(|m| m.theme.is_some() || m.chrome.is_some());
+    // Plugins may only emit `HostCommand::SetTheme` at runtime; the granted capability is enough
+    // to offer the global theme slot to them.
+    let can_apply_theme = has_theme_spec
+        || installed_rec.is_some_and(|ins| ins.grants.contains(&Capability::UiTheme));
     let source_tag = if is_official {
         "官方 Wasm"
     } else if manifest.is_some_and(|m| m.entry.is_none()) {
@@ -462,7 +466,7 @@ fn render_plugin_card(
                                 )),
                             )
                         })
-                        .when(has_theme_spec && enabled, |d| {
+                        .when(can_apply_theme && enabled, |d| {
                             let theme = pid.clone();
                             d.child(
                                 chip_button(("plugin-theme", i), "应用主题", false, t).on_click(

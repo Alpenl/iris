@@ -166,6 +166,10 @@ fn bordered_section(t: ThemeTokens) -> Div {
 }
 
 fn is_active_theme(theme_id: &str, th: &BuiltinThemeInfo) -> bool {
+    // A selected plugin theme (`plugin:<id>`) owns the single theme slot; no built-in card is current.
+    if theme_id.starts_with("plugin:") {
+        return false;
+    }
     theme_id.eq_ignore_ascii_case(th.id)
         || (th.id == "graphite"
             && !BUILTIN_THEMES
@@ -504,4 +508,24 @@ pub(super) fn settings_appearance(
             m.is_confirming("clear-progress"),
             t,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUILTIN_THEMES, is_active_theme};
+
+    fn active(theme_id: &str) -> Vec<&'static str> {
+        BUILTIN_THEMES
+            .iter()
+            .filter(|th| is_active_theme(theme_id, th))
+            .map(|th| th.id)
+            .collect()
+    }
+
+    #[test]
+    fn plugin_theme_selection_does_not_highlight_a_builtin_theme() {
+        assert_eq!(active("oled"), vec!["oled"]);
+        assert_eq!(active("no-such-theme"), vec!["graphite"]);
+        assert!(active("plugin:acme.dynamic").is_empty());
+    }
 }
