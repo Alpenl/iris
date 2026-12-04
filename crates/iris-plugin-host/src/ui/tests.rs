@@ -751,6 +751,25 @@ fn build_plugin_zip_with_theme(
     zip.finish().unwrap().into_inner()
 }
 
+fn build_declarative_theme_zip(id: &str, theme: &iris_api::UiThemeSpec) -> Vec<u8> {
+    let manifest = serde_json::json!({
+        "id": id,
+        "name": id,
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": [Capability::UiTheme],
+        "theme": theme,
+    });
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 fn command_two_reply_wat(reply_a: &str, reply_b: &str) -> String {
     assert!(reply_a.len() < 4096 && reply_b.len() < 4096);
     let encode = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
@@ -998,26 +1017,14 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
         preferred_chrome_style: Some(ChromeStyle::DualRow),
         ..Default::default()
     };
-    let noop = serde_json::to_string(&Reply::<HostCommand>::Ok { ok: Vec::new() }).unwrap();
-
-    // 2 theme plugins
+    // 2 declarative theme-only plugins (0 WasmBytes, leaving 7 Wasm control actors <= 1024 MiB cap)
     install_approved(
         &mut installer,
-        &build_plugin_zip_with_theme(
-            "test.t1",
-            &[Capability::UiTheme],
-            Some(&theme_1),
-            &single_reply_wat(&noop),
-        ),
+        &build_declarative_theme_zip("test.t1", &theme_1),
     );
     install_approved(
         &mut installer,
-        &build_plugin_zip_with_theme(
-            "test.t2",
-            &[Capability::UiTheme],
-            Some(&theme_2),
-            &single_reply_wat(&noop),
-        ),
+        &build_declarative_theme_zip("test.t2", &theme_2),
     );
 
     // 3 toolbar plugins contributing 2 buttons each (6 total)
