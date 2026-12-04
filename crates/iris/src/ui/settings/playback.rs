@@ -355,7 +355,7 @@ pub(super) fn settings_playback(
                 .pt(px(8.))
                 .border_t_1()
                 .border_color(t.line)
-                .child(section_label(loc.pick("照片浏览", "Photo Browsing"), t))
+                .child(section_label(s_media::photo_browsing_section_title(loc), t))
                 .child(setting_row(
                     photo_def_t,
                     photo_def_h,

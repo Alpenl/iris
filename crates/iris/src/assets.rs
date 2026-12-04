@@ -235,10 +235,15 @@ mod tests {
         }
     }
 
+    static OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn theme_svg_icon_overrides_use_versioned_paths_and_clear_cleanly() {
         use std::collections::BTreeMap;
 
+        let _guard = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut map = BTreeMap::new();
         let custom_svg = r#"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
         map.insert("play".to_string(), custom_svg.to_string());
@@ -257,6 +262,9 @@ mod tests {
     fn theme_svg_icon_overrides_accept_case_insensitive_svg_tags() {
         use std::collections::BTreeMap;
 
+        let _guard = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut map = BTreeMap::new();
         let upper_svg = r#"<SVG viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></SVG>"#;
         let mixed_svg =
