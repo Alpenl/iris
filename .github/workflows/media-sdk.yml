@@ -42,15 +42,16 @@ jobs:
           TEST_ONLY: ${{ inputs.test_runtime_only }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
+          ARGS=(
+            fetch
+            --target "$TARGET"
+            --output "$RUNNER_TEMP/media-sdk.tar.gz"
+            --github-output "$GITHUB_OUTPUT"
+          )
           if [[ "$TEST_ONLY" == true ]]; then
-            EXTRA_ARGS+=(--test-runtime-only)
+            ARGS+=(--test-runtime-only)
           fi
-          python -B scripts/release/fetch-media-sdk.py fetch \
-            --target "$TARGET" \
-            --output "$RUNNER_TEMP/media-sdk.tar.gz" \
-            --github-output "$GITHUB_OUTPUT" \
-            "${EXTRA_ARGS[@]}"
+          python -B scripts/release/fetch-media-sdk.py "${ARGS[@]}"
       - name: Build source-locked media runtime
         if: (inputs.force_source_build || steps.prebuilt.outputs.reused != 'true') && (!inputs.test_runtime_only || steps.cache.outputs.cache-hit != 'true')
         shell: bash
