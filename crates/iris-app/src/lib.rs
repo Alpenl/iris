@@ -34,9 +34,12 @@ pub use playback::{
     PlaybackActionOutcome, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
     PlaybackOrchestrator, PlaybackView, PlayerProgress, SessionPort, SlideshowContext,
     SlideshowInterval, SlideshowState, SlideshowTick, SubtitleFlushOutcome, VideoAttachSlot,
-    WindowShutdownCoordinator, aspect_label, aspect_label_for, compute_now_playing,
-    player_action_error_label, player_action_error_label_for, should_prevent_display_sleep,
-    should_recover_after_gpu_reset, split_open_paths, track_label, track_label_for,
+    WindowShutdownCoordinator, aspect_label, aspect_label_for, audio_channels_label,
+    audio_channels_label_for, audio_eq_preset_label, audio_eq_preset_label_for,
+    compute_now_playing, deinterlace_label, deinterlace_label_for, player_action_error_label,
+    player_action_error_label_for, should_prevent_display_sleep, should_recover_after_gpu_reset,
+    split_open_paths, track_label, track_label_for, video_eq_profile_label,
+    video_eq_profile_label_for,
 };
 pub use plugins::{
     ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, CapabilityAuditEntry,
