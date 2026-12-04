@@ -49,6 +49,10 @@ _webp_spec = spec_from_file_location("make_webp_test_media", RELEASE_DIR.parent 
 make_webp_test_media = module_from_spec(_webp_spec)
 _webp_spec.loader.exec_module(make_webp_test_media)
 
+_fetch_sdk_spec = spec_from_file_location("fetch_media_sdk", RELEASE_DIR / "fetch-media-sdk.py")
+fetch_media_sdk = module_from_spec(_fetch_sdk_spec)
+_fetch_sdk_spec.loader.exec_module(fetch_media_sdk)
+
 
 class OfficialPluginVerificationTests(unittest.TestCase):
     def setUp(self):
@@ -2067,6 +2071,298 @@ class ReleaseGateScriptTests(unittest.TestCase):
         self.assertRegex(macos, r"runner: \[macos-15, macos-15-intel\]")
         self.assertRegex(check, r"(?m)^  windows-media:\n    uses: \./\.github/workflows/media-sdk\.yml$")
         self.assertRegex(media, r"(?m)^  build:$")
+
+
+class PrebuiltMediaSdkTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.sources_lock = self.root / "sources.lock.json"
+        self.build_media = self.root / "build-media.py"
+        self.sources_lock.write_text('{"schema": 1}\n', encoding="utf-8", newline="\n")
+        self.build_media.write_text("# media build recipe\n", encoding="utf-8", newline="\n")
+
+    def make_sdk_tarball(self, path: Path, *, include_import_lib: bool = True, extra_members=()) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(path, "w:gz") as tf:
+            files = [
+                ("media-sdk/prefix/bin/libmpv-2.dll", b"dll-bytes"),
+                ("media-sdk/prefix/include/mpv/client.h", b"/* header */"),
+                ("media-sdk/compliance/corresponding-source.tar.gz", b"lgpl-source"),
+            ]
+            if include_import_lib:
+                files.append(("media-sdk/prefix/lib/mpv.lib", b"import-lib"))
+            for name, payload in files:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            for item in extra_members:
+                if item[0] == "file":
+                    _, name, payload = item
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                elif item[0] == "symlink":
+                    _, name, target = item
+                    info = tarfile.TarInfo(name=name)
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = target
+                    tf.addfile(info)
+        return path
+
+    def make_valid_assets_and_lock(self, tag: str = "media-sdk-v1") -> tuple[Path, dict]:
+        assets_dir = self.root / "assets"
+        for target in fetch_media_sdk.TARGETS:
+            self.make_sdk_tarball(assets_dir / f"media-sdk-{target}.tar.gz")
+        doc = fetch_media_sdk.build_lock_document(
+            tag,
+            "Alpenl/iris",
+            assets_dir,
+            sources_lock=self.sources_lock,
+            build_media=self.build_media,
+        )
+        return assets_dir, doc
+
+    def test_validate_prebuilt_lock_accepts_unpinned_and_pinned(self):
+        unpinned = {
+            "schema": 1,
+            "release_tag": "",
+            "sources_lock_sha256": "",
+            "build_media_sha256": "",
+            "targets": {},
+        }
+        fetch_media_sdk.validate_prebuilt_lock(unpinned)
+        _, doc = self.make_valid_assets_and_lock()
+        fetch_media_sdk.validate_prebuilt_lock(doc)
+
+    def test_validate_prebuilt_lock_rejects_invalid_inputs(self):
+        _, valid = self.make_valid_assets_and_lock()
+        cases = []
+
+        bad_schema = json.loads(json.dumps(valid))
+        bad_schema["schema"] = 2
+        cases.append(("schema", bad_schema))
+
+        extra_key = json.loads(json.dumps(valid))
+        extra_key["extra"] = True
+        cases.append(("extra_key", extra_key))
+
+        bad_tag = json.loads(json.dumps(valid))
+        bad_tag["release_tag"] = "v0.0.11"
+        cases.append(("bad_tag", bad_tag))
+
+        bad_target = json.loads(json.dumps(valid))
+        bad_target["targets"]["linux-x86_64"] = bad_target["targets"]["macos-arm64"]
+        cases.append(("bad_target", bad_target))
+
+        http_url = json.loads(json.dumps(valid))
+        http_url["targets"]["macos-arm64"]["url"] = http_url["targets"]["macos-arm64"]["url"].replace("https://", "http://")
+        cases.append(("http_url", http_url))
+
+        evil_host = json.loads(json.dumps(valid))
+        evil_host["targets"]["macos-arm64"]["url"] = "https://evil.example/Alpenl/iris/releases/download/media-sdk-v1/media-sdk-macos-arm64.tar.gz"
+        cases.append(("evil_host", evil_host))
+
+        query_url = json.loads(json.dumps(valid))
+        query_url["targets"]["macos-arm64"]["url"] += "?token=abc"
+        cases.append(("query_url", query_url))
+
+        wrong_suffix = json.loads(json.dumps(valid))
+        wrong_suffix["targets"]["macos-arm64"]["url"] = wrong_suffix["targets"]["macos-x86_64"]["url"]
+        cases.append(("wrong_suffix", wrong_suffix))
+
+        bad_sha = json.loads(json.dumps(valid))
+        bad_sha["targets"]["macos-arm64"]["sha256"] = "not-a-sha256"
+        cases.append(("bad_sha", bad_sha))
+
+        missing_recipe_sha = json.loads(json.dumps(valid))
+        missing_recipe_sha["sources_lock_sha256"] = ""
+        cases.append(("missing_recipe_sha", missing_recipe_sha))
+
+        for label, doc in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(RuntimeError):
+                    fetch_media_sdk.validate_prebuilt_lock(doc)
+
+    def test_freshness_reason_tracks_recipe_hashes_with_crlf_normalization(self):
+        _, doc = self.make_valid_assets_and_lock()
+        self.assertIsNone(
+            fetch_media_sdk.freshness_reason(
+                doc, "windows-x86_64", sources_lock=self.sources_lock, build_media=self.build_media
+            )
+        )
+        # Rewriting with Windows CRLF line endings must keep the same recipe hash.
+        self.sources_lock.write_bytes(b'{"schema": 1}\r\n')
+        self.build_media.write_bytes(b"# media build recipe\r\n")
+        self.assertIsNone(
+            fetch_media_sdk.freshness_reason(
+                doc, "windows-x86_64", sources_lock=self.sources_lock, build_media=self.build_media
+            )
+        )
+
+        # Updating sources.lock.json invalidates the pin.
+        self.sources_lock.write_text('{"schema": 1, "bump": true}\n', encoding="utf-8", newline="\n")
+        reason = fetch_media_sdk.freshness_reason(
+            doc, "windows-x86_64", sources_lock=self.sources_lock, build_media=self.build_media
+        )
+        self.assertIn("sources.lock.json changed", reason)
+
+        # Updating build-media.py invalidates the pin.
+        self.sources_lock.write_text('{"schema": 1}\n', encoding="utf-8", newline="\n")
+        self.build_media.write_text("# updated recipe\n", encoding="utf-8", newline="\n")
+        reason = fetch_media_sdk.freshness_reason(
+            doc, "windows-x86_64", sources_lock=self.sources_lock, build_media=self.build_media
+        )
+        self.assertIn("build-media.py changed", reason)
+
+        # Removing a target falls back cleanly.
+        self.build_media.write_text("# media build recipe\n", encoding="utf-8", newline="\n")
+        doc["targets"].pop("windows-x86_64")
+        reason = fetch_media_sdk.freshness_reason(
+            doc, "windows-x86_64", sources_lock=self.sources_lock, build_media=self.build_media
+        )
+        self.assertIn("no prebuilt pin configured", reason)
+
+    def test_fetch_prebuilt_falls_back_when_unpinned_or_stale_without_network(self):
+        lock_path = self.root / "prebuilt.lock.json"
+        lock_path.write_text(
+            json.dumps({
+                "schema": 1,
+                "release_tag": "",
+                "sources_lock_sha256": "",
+                "build_media_sha256": "",
+                "targets": {},
+            }),
+            encoding="utf-8",
+            newline="\n",
+        )
+        gh_out = self.root / "github_output.txt"
+        out_archive = self.root / "out/media-sdk.tar.gz"
+        with patch.object(fetch_media_sdk.urllib.request, "build_opener", side_effect=AssertionError("no network")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            reused = fetch_media_sdk.fetch_prebuilt(
+                "macos-arm64",
+                out_archive,
+                lock_path=lock_path,
+                sources_lock=self.sources_lock,
+                build_media=self.build_media,
+                github_output=gh_out,
+            )
+        self.assertFalse(reused)
+        self.assertFalse(out_archive.exists())
+        self.assertEqual(gh_out.read_text(encoding="utf-8"), "reused=false\n")
+
+    def test_fetch_prebuilt_downloads_verifies_and_fails_closed_on_digest_mismatch(self):
+        assets_dir, doc = self.make_valid_assets_and_lock()
+        lock_path = self.root / "prebuilt.lock.json"
+        lock_path.write_text(json.dumps(doc), encoding="utf-8", newline="\n")
+        expected_bytes = (assets_dir / "media-sdk-macos-arm64.tar.gz").read_bytes()
+
+        class FakeOpener:
+            def __init__(self, payload: bytes):
+                self.payload = payload
+
+            def open(self, req, timeout=None):
+                return io.BytesIO(self.payload)
+
+        out_archive = self.root / "out/media-sdk.tar.gz"
+        gh_out = self.root / "gh_ok.txt"
+        with patch.object(fetch_media_sdk.urllib.request, "build_opener", return_value=FakeOpener(expected_bytes)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            reused = fetch_media_sdk.fetch_prebuilt(
+                "macos-arm64",
+                out_archive,
+                lock_path=lock_path,
+                sources_lock=self.sources_lock,
+                build_media=self.build_media,
+                github_output=gh_out,
+            )
+        self.assertTrue(reused)
+        self.assertEqual(out_archive.read_bytes(), expected_bytes)
+        self.assertEqual(gh_out.read_text(encoding="utf-8"), "reused=true\n")
+
+        # Corrupted payload must fail closed rather than silently falling back.
+        bad_out = self.root / "out/corrupt.tar.gz"
+        bad_gh_out = self.root / "gh_bad.txt"
+        with patch.object(fetch_media_sdk.urllib.request, "build_opener", return_value=FakeOpener(b"tampered")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                fetch_media_sdk.fetch_prebuilt(
+                    "macos-arm64",
+                    bad_out,
+                    lock_path=lock_path,
+                    sources_lock=self.sources_lock,
+                    build_media=self.build_media,
+                    github_output=bad_gh_out,
+                )
+        self.assertFalse(bad_out.exists())
+        self.assertFalse(bad_gh_out.exists())
+
+        # Redirect host allowlist enforcement.
+        fetch_media_sdk.trusted_https_url(
+            "https://objects.githubusercontent.com/bucket/media-sdk.tar.gz?sig=1", allow_redirect_hosts=True
+        )
+        fetch_media_sdk.trusted_https_url(
+            "https://release-assets.githubusercontent.com/bucket/media-sdk.tar.gz?sig=1", allow_redirect_hosts=True
+        )
+        with self.assertRaises(RuntimeError):
+            fetch_media_sdk.trusted_https_url("https://evil.example/media-sdk.tar.gz", allow_redirect_hosts=True)
+
+    def test_repack_test_runtime_filters_normalizes_and_rejects_unsafe_members(self):
+        full = self.make_sdk_tarball(
+            self.root / "full.tar.gz",
+            extra_members=[("file", "./media-sdk/prefix/bin/avcodec-61.dll", b"codec")],
+        )
+        slim = self.root / "slim.tar.gz"
+        fetch_media_sdk.repack_test_runtime(full, slim)
+        with tarfile.open(slim, "r:gz") as tf:
+            names = sorted(tf.getnames())
+        self.assertEqual(
+            names,
+            [
+                "media-sdk/prefix/bin/avcodec-61.dll",
+                "media-sdk/prefix/bin/libmpv-2.dll",
+                "media-sdk/prefix/lib/mpv.lib",
+            ],
+        )
+
+        # Missing mpv.lib must fail closed.
+        missing_lib = self.make_sdk_tarball(self.root / "missing-lib.tar.gz", include_import_lib=False)
+        out_missing = self.root / "out-missing.tar.gz"
+        with self.assertRaisesRegex(RuntimeError, "missing expected Windows test runtime files"):
+            fetch_media_sdk.repack_test_runtime(missing_lib, out_missing)
+        self.assertFalse(out_missing.exists())
+
+        # Path traversal member must be rejected.
+        traversal = self.make_sdk_tarball(
+            self.root / "traversal.tar.gz",
+            extra_members=[("file", "media-sdk/prefix/bin/../../evil.dll", b"bad")],
+        )
+        with self.assertRaisesRegex(RuntimeError, "Unsafe tar member path"):
+            fetch_media_sdk.repack_test_runtime(traversal, self.root / "out-traversal.tar.gz")
+
+        # Symlink inside runtime bin must be rejected.
+        symlinked = self.make_sdk_tarball(
+            self.root / "symlink.tar.gz",
+            extra_members=[("symlink", "media-sdk/prefix/bin/link.dll", "/etc/passwd")],
+        )
+        with self.assertRaisesRegex(RuntimeError, "Unexpected symlink"):
+            fetch_media_sdk.repack_test_runtime(symlinked, self.root / "out-symlink.tar.gz")
+
+    def test_media_sdk_release_workflow_and_lock_contracts(self):
+        root = Path(__file__).resolve().parents[1]
+        release_wf = (root / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8")
+        policy_wf = (root / ".github/workflows/release-policy.yml").read_text(encoding="utf-8")
+        self.assertIn("'media-sdk-v*'", release_wf)
+        self.assertIn("uses: ./.github/workflows/media-sdk.yml", release_wf)
+        self.assertIn("force_source_build: true", release_wf)
+        self.assertIn("--prerelease", release_wf)
+        self.assertIn("--latest=false", release_wf)
+        self.assertIn(".github/workflows/media-sdk*.yml", policy_wf)
+        self.assertIn("fetch-media-sdk.py validate", policy_wf)
+        lock = json.loads((root / "scripts/release/media-sdk-prebuilt.lock.json").read_text(encoding="utf-8"))
+        fetch_media_sdk.validate_prebuilt_lock(lock)
 
 
 if __name__ == "__main__":

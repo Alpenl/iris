@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Fetch, verify, and generate pinned prebuilt LGPL media SDK lock manifests.
+
+Allows normal Iris releases and CI jobs to reuse checksum-pinned prebuilt
+`media-sdk-<target>.tar.gz` archives instead of recompiling 20 C/C++ upstream
+sources on every release, while automatically falling back to a clean source
+build whenever `sources.lock.json` or `build-media.py` changes.
+"""
+import argparse
+import copy
+import hashlib
+import http.client
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parents[2]
+PREBUILT_LOCK = ROOT / "scripts/release/media-sdk-prebuilt.lock.json"
+SOURCES_LOCK = ROOT / "scripts/release/sources.lock.json"
+BUILD_MEDIA = ROOT / "scripts/release/build-media.py"
+TARGETS = ("macos-arm64", "macos-x86_64", "windows-x86_64")
+TRUSTED_REDIRECT_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_RETRY_SECONDS = 10
+RELEASE_TAG_RE = re.compile(r"^media-sdk-v[0-9A-Za-z._-]+$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TOP_KEYS = frozenset({"schema", "release_tag", "sources_lock_sha256", "build_media_sha256", "targets"})
+TARGET_KEYS = frozenset({"url", "sha256"})
+
+
+def normalized_sha256(path: Path) -> str:
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def trusted_https_url(value: str, *, allow_redirect_hosts: bool = False) -> urllib.parse.SplitResult:
+    if not isinstance(value, str) or not value:
+        raise RuntimeError(f"Expected non-empty HTTPS URL, got {value!r}")
+    url = urllib.parse.urlsplit(value)
+    host = (url.hostname or "").lower()
+    allowed_hosts = TRUSTED_REDIRECT_HOSTS if allow_redirect_hosts else frozenset({"github.com"})
+    if (
+        url.scheme != "https"
+        or host not in allowed_hosts
+        or url.username is not None
+        or url.password is not None
+        or url.fragment
+    ):
+        raise RuntimeError(f"Untrusted or non-HTTPS media SDK URL: {value!r}")
+    return url
+
+
+def validate_prebuilt_lock(lock: dict) -> None:
+    if not isinstance(lock, dict):
+        raise RuntimeError("Prebuilt media SDK lock must be a JSON object")
+    unknown_top = set(lock.keys()) - TOP_KEYS
+    missing_top = TOP_KEYS - set(lock.keys())
+    if unknown_top or missing_top:
+        raise RuntimeError(
+            f"Prebuilt media SDK lock keys mismatch (unknown={sorted(unknown_top)}, missing={sorted(missing_top)})"
+        )
+    if lock["schema"] != 1:
+        raise RuntimeError(f"Unsupported prebuilt media SDK lock schema: {lock['schema']!r}")
+    targets = lock["targets"]
+    if not isinstance(targets, dict):
+        raise RuntimeError("Prebuilt media SDK lock `targets` must be an object")
+    unknown_targets = set(targets.keys()) - set(TARGETS)
+    if unknown_targets:
+        raise RuntimeError(f"Unknown prebuilt media SDK targets: {sorted(unknown_targets)}")
+
+    tag = lock["release_tag"]
+    sources_hash = lock["sources_lock_sha256"]
+    build_hash = lock["build_media_sha256"]
+    if not targets:
+        if tag != "" and not RELEASE_TAG_RE.fullmatch(str(tag)):
+            raise RuntimeError(f"Invalid prebuilt media SDK release_tag: {tag!r}")
+        for field_name, val in (("sources_lock_sha256", sources_hash), ("build_media_sha256", build_hash)):
+            if val != "" and not SHA256_RE.fullmatch(str(val)):
+                raise RuntimeError(f"Invalid {field_name}: {val!r}")
+        return
+
+    if not isinstance(tag, str) or not RELEASE_TAG_RE.fullmatch(tag):
+        raise RuntimeError(f"Invalid prebuilt media SDK release_tag: {tag!r}")
+    for field_name, val in (("sources_lock_sha256", sources_hash), ("build_media_sha256", build_hash)):
+        if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
+            raise RuntimeError(f"Invalid {field_name}: {val!r}")
+
+    for target, pin in targets.items():
+        if not isinstance(pin, dict) or set(pin.keys()) != TARGET_KEYS:
+            raise RuntimeError(f"Invalid prebuilt target pin for {target}")
+        if not isinstance(pin["sha256"], str) or not SHA256_RE.fullmatch(pin["sha256"]):
+            raise RuntimeError(f"Invalid SHA-256 digest for prebuilt target {target}")
+        url = trusted_https_url(pin["url"], allow_redirect_hosts=False)
+        expected_suffix = f"/releases/download/{tag}/media-sdk-{target}.tar.gz"
+        if not url.path.endswith(expected_suffix) or url.query:
+            raise RuntimeError(
+                f"Prebuilt URL for {target} must end with {expected_suffix!r}: {pin['url']!r}"
+            )
+
+
+def freshness_reason(
+    lock: dict,
+    target: str,
+    *,
+    sources_lock: Path = SOURCES_LOCK,
+    build_media: Path = BUILD_MEDIA,
+) -> str | None:
+    """Return `None` when `lock` has a valid, fresh pin for `target`; else a human-readable miss reason."""
+    validate_prebuilt_lock(lock)
+    if target not in TARGETS:
+        raise RuntimeError(f"Unsupported media SDK target: {target!r}")
+    if target not in lock["targets"]:
+        return f"no prebuilt pin configured for {target}"
+    cur_sources = normalized_sha256(sources_lock)
+    if lock["sources_lock_sha256"] != cur_sources:
+        return (
+            f"sources.lock.json changed (locked {lock['sources_lock_sha256'][:12]} "
+            f"!= current {cur_sources[:12]})"
+        )
+    cur_build = normalized_sha256(build_media)
+    if lock["build_media_sha256"] != cur_build:
+        return (
+            f"build-media.py changed (locked {lock['build_media_sha256'][:12]} "
+            f"!= current {cur_build[:12]})"
+        )
+    return None
+
+
+class _TrustedHttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        trusted_https_url(newurl, allow_redirect_hosts=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429) or exc.code >= 500
+    return isinstance(exc, (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError))
+
+
+def _download_verified(url: str, expected_sha256: str, destination: Path) -> None:
+    trusted_https_url(url, allow_redirect_hosts=False)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_suffix(destination.suffix + ".part")
+    opener = urllib.request.build_opener(_TrustedHttpsRedirect())
+
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        partial.unlink(missing_ok=True)
+        try:
+            hasher = hashlib.sha256()
+            size = 0
+            request = urllib.request.Request(url, headers={"User-Agent": "iris-media-sdk-fetch"})
+            with opener.open(request, timeout=180) as response, partial.open("wb") as out:
+                while chunk := response.read(1 << 20):
+                    size += len(chunk)
+                    if size > MAX_ARCHIVE_BYTES:
+                        raise RuntimeError(f"Prebuilt media SDK exceeds {MAX_ARCHIVE_BYTES} bytes limit")
+                    hasher.update(chunk)
+                    out.write(chunk)
+            actual = hasher.hexdigest()
+            if actual != expected_sha256:
+                raise RuntimeError(
+                    f"Prebuilt media SDK SHA-256 mismatch for {url}: got {actual}, expected {expected_sha256}"
+                )
+            partial.replace(destination)
+            return
+        except BaseException as exc:
+            partial.unlink(missing_ok=True)
+            if attempt == DOWNLOAD_ATTEMPTS or not _is_transient_error(exc):
+                raise
+            delay = DOWNLOAD_RETRY_SECONDS * attempt
+            print(
+                f"Prebuilt media SDK download attempt {attempt}/{DOWNLOAD_ATTEMPTS} failed: {exc}; "
+                f"retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+
+
+def _normalize_member_name(member_name: str) -> str:
+    normalized = member_name.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _is_test_runtime_member(member_name: str) -> bool:
+    normalized = _normalize_member_name(member_name)
+    parts = PurePosixPath(normalized).parts
+    if not parts or parts[0] == "/" or ".." in parts:
+        raise RuntimeError(f"Unsafe tar member path in prebuilt media SDK: {member_name!r}")
+    if len(parts) < 3 or parts[0] != "media-sdk" or parts[1] != "prefix":
+        return False
+    if parts[2] == "bin":
+        return True
+    return parts[2:] == ("lib", "mpv.lib")
+
+
+def repack_test_runtime(full_archive: Path, output_archive: Path) -> None:
+    """Extract only `media-sdk/prefix/bin` and `media-sdk/prefix/lib/mpv.lib` for CI test runtime."""
+    output_archive.parent.mkdir(parents=True, exist_ok=True)
+    kept = 0
+    has_import_lib = False
+    with tarfile.open(full_archive, "r:gz") as src, tarfile.open(output_archive, "w:gz") as dst:
+        for member in src.getmembers():
+            if not _is_test_runtime_member(member.name):
+                continue
+            if member.issym() or member.islnk():
+                raise RuntimeError(f"Unexpected symlink in Windows test runtime: {member.name!r}")
+            normalized = _normalize_member_name(member.name)
+            if normalized == "media-sdk/prefix/lib/mpv.lib":
+                has_import_lib = True
+            info = copy.copy(member)
+            info.name = normalized
+            fileobj = src.extractfile(member) if member.isfile() else None
+            dst.addfile(info, fileobj)
+            kept += 1
+    if kept == 0 or not has_import_lib:
+        output_archive.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Prebuilt media SDK {full_archive} missing expected Windows test runtime files (kept={kept}, mpv.lib={has_import_lib})"
+        )
+
+
+def _write_github_output(github_output: Path | None, reused: bool) -> None:
+    if github_output is None:
+        return
+    with github_output.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"reused={'true' if reused else 'false'}\n")
+
+
+def fetch_prebuilt(
+    target: str,
+    output: Path,
+    *,
+    lock_path: Path = PREBUILT_LOCK,
+    sources_lock: Path = SOURCES_LOCK,
+    build_media: Path = BUILD_MEDIA,
+    test_runtime_only: bool = False,
+    github_output: Path | None = None,
+) -> bool:
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    reason = freshness_reason(lock, target, sources_lock=sources_lock, build_media=build_media)
+    if reason is not None:
+        print(f"Prebuilt media SDK not reused for {target}: {reason}; falling back to source build.", flush=True)
+        _write_github_output(github_output, False)
+        return False
+
+    pin = lock["targets"][target]
+    print(f"Reusing pinned prebuilt media SDK {lock['release_tag']} for {target} ({pin['sha256'][:12]}...)", flush=True)
+    if test_runtime_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / f"media-sdk-{target}.tar.gz"
+            _download_verified(pin["url"], pin["sha256"], full)
+            repack_test_runtime(full, output)
+    else:
+        _download_verified(pin["url"], pin["sha256"], output)
+    _write_github_output(github_output, True)
+    return True
+
+
+def build_lock_document(
+    release_tag: str,
+    repo: str,
+    assets_dir: Path,
+    *,
+    sources_lock: Path = SOURCES_LOCK,
+    build_media: Path = BUILD_MEDIA,
+) -> dict:
+    if not RELEASE_TAG_RE.fullmatch(release_tag):
+        raise RuntimeError(f"Release tag must match media-sdk-v*: {release_tag!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise RuntimeError(f"Invalid GitHub repository slug: {repo!r}")
+    targets = {}
+    for target in TARGETS:
+        archive = assets_dir / f"media-sdk-{target}.tar.gz"
+        if not archive.is_file():
+            raise RuntimeError(f"Missing media SDK archive for {target}: {archive}")
+        targets[target] = {
+            "url": f"https://github.com/{repo}/releases/download/{release_tag}/media-sdk-{target}.tar.gz",
+            "sha256": file_sha256(archive),
+        }
+    doc = {
+        "schema": 1,
+        "release_tag": release_tag,
+        "sources_lock_sha256": normalized_sha256(sources_lock),
+        "build_media_sha256": normalized_sha256(build_media),
+        "targets": targets,
+    }
+    validate_prebuilt_lock(doc)
+    return doc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate", help="Validate prebuilt media SDK lock syntax and pins")
+    p_val.add_argument("--lock", type=Path, default=PREBUILT_LOCK)
+
+    p_fetch = sub.add_parser("fetch", help="Download verified prebuilt SDK if fresh, else signal fallback")
+    p_fetch.add_argument("--target", required=True, choices=TARGETS)
+    p_fetch.add_argument("--output", type=Path, required=True)
+    p_fetch.add_argument("--lock", type=Path, default=PREBUILT_LOCK)
+    p_fetch.add_argument("--test-runtime-only", action="store_true")
+    p_fetch.add_argument("--github-output", type=Path, default=None)
+
+    p_write = sub.add_parser("write-lock", help="Generate media-sdk-prebuilt.lock.json from built tarballs")
+    p_write.add_argument("--release-tag", required=True)
+    p_write.add_argument("--repo", required=True)
+    p_write.add_argument("--assets-dir", type=Path, required=True)
+    p_write.add_argument("--output", type=Path, required=True)
+
+    args = parser.parse_args(argv)
+    if args.command == "validate":
+        lock = json.loads(args.lock.read_text(encoding="utf-8"))
+        validate_prebuilt_lock(lock)
+        print(f"Prebuilt media SDK lock valid ({len(lock['targets'])} target(s), tag={lock['release_tag'] or 'unpinned'})")
+        return 0
+    if args.command == "fetch":
+        fetch_prebuilt(
+            args.target,
+            args.output,
+            lock_path=args.lock,
+            test_runtime_only=args.test_runtime_only,
+            github_output=args.github_output,
+        )
+        return 0
+    if args.command == "write-lock":
+        doc = build_lock_document(args.release_tag, args.repo, args.assets_dir)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"Wrote {args.output} for {args.release_tag}")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
