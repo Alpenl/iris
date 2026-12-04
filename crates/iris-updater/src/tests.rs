@@ -1019,6 +1019,90 @@ fn windows_portable_failure_restores_backup_and_preserves_staging() {
     fixture.assert_restarted(false);
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
+    let fixture = WindowsSwapFixture::new(true);
+    std::fs::write(
+        &fixture.staged.payload_path,
+        format!(
+            "@echo off\r\n>\"{}\" echo(%*\r\nexit 0\r\n",
+            fixture.args.display(),
+        ),
+    )
+    .unwrap();
+    let log_path = super::apply::spawn_windows_swap_helper_with_pid(
+        "inno",
+        &fixture.app,
+        &fixture.relaunch,
+        &fixture.staged,
+        999_999_999,
+        3,
+    )
+    .unwrap();
+    fixture.assert_restarted(true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("Inno installer exited with code: 0")
+            && log.contains("Relaunching updated application:")
+            && !fixture.staged.staging_dir.exists()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "production swap helper did not complete cleanly; swap.log={log:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let args = std::fs::read_to_string(&fixture.args).unwrap();
+    assert!(
+        args.contains(&format!("/DIR=\"{}\"", fixture.app.display())),
+        "{args}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_spawn_helper_writes_stderr_to_truncated_swap_log_on_failure() {
+    let fixture = WindowsSwapFixture::new(true);
+    let log_path = fixture
+        .staged
+        .staging_dir
+        .parent()
+        .unwrap()
+        .join("swap.log");
+    std::fs::write(&log_path, "previous log sentinel").unwrap();
+    std::fs::write(&fixture.staged.payload_path, "@echo off\r\nexit 3\r\n").unwrap();
+    let returned_log = super::apply::spawn_windows_swap_helper_with_pid(
+        "inno",
+        &fixture.app,
+        &fixture.relaunch,
+        &fixture.staged,
+        999_999_999,
+        3,
+    )
+    .unwrap();
+    assert_eq!(returned_log, log_path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("Inno installer failed with exit code 3") {
+            assert!(!log.contains("previous log sentinel"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stderr missing from swap.log: {log:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(fixture.staged.staging_dir.is_dir());
+    assert!(fixture.staged.payload_path.is_file());
+    fixture.assert_restarted(false);
+}
+
 #[test]
 fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block() {
     let _serial = APP_UPDATER_TEST_LOCK

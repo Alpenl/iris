@@ -84,6 +84,7 @@ $ErrorActionPreference = 'Stop'
 try {
   $targetPid = [int]$env:IRIS_UPD_PID
   $waitTicks = [int]$env:IRIS_UPD_WAIT_TICKS
+  [Console]::Out.WriteLine(('Starting Windows update swap (mode={0}, pid={1}, dst={2})' -f $env:IRIS_UPD_MODE, $targetPid, $env:IRIS_UPD_DST))
   for ($i = 0; $i -lt $waitTicks; $i++) {
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 100
@@ -92,10 +93,19 @@ try {
     [Console]::Error.WriteLine(('Update aborted: PID {0} still running after {1} seconds; installation directory unchanged; staging directory: {2}' -f $targetPid, ($i / 10.0), $env:IRIS_UPD_STAGE))
     exit 2
   }
+  Start-Sleep -Milliseconds 150
   if ($env:IRIS_UPD_MODE -eq 'inno') {
     $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34))
-    $installer = Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $installerArgs -Wait -PassThru -WindowStyle Hidden
+    [Console]::Out.WriteLine(('Running Inno installer: {0}' -f $env:IRIS_UPD_SRC))
+    $installer = Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $installerArgs -PassThru -WindowStyle Hidden
+    if ($null -eq $installer) {
+      [Console]::Error.WriteLine(('Inno installer failed to start (no process handle); staging directory preserved: {0}' -f $env:IRIS_UPD_STAGE))
+      exit 3
+    }
+    $null = $installer.Handle
+    $installer.WaitForExit()
     $installerExitCode = $installer.ExitCode
+    [Console]::Out.WriteLine(('Inno installer exited with code: {0}' -f $installerExitCode))
     if ($null -eq $installerExitCode -or $installerExitCode -ne 0) {
       $codeText = if ($null -eq $installerExitCode) { 'null' } else { [string]$installerExitCode }
       [Console]::Error.WriteLine(('Inno installer failed with exit code {0}; staging directory preserved: {1}' -f $codeText, $env:IRIS_UPD_STAGE))
@@ -132,7 +142,8 @@ try {
   if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
     Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Start-Process -FilePath $env:IRIS_UPD_EXE
+  [Console]::Out.WriteLine(('Relaunching updated application: {0}' -f $env:IRIS_UPD_EXE))
+  Start-Process -FilePath $env:IRIS_UPD_EXE -WorkingDirectory $env:IRIS_UPD_DST
 } catch {
   if ($env:IRIS_UPD_MODE -eq 'portable') {
     [Console]::Error.WriteLine(('Portable update failed: {0}; installation directory may be incomplete; staged package path: {1}; download the full package again from the release page.' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
@@ -808,23 +819,39 @@ fn spawn_windows_swap_helper(
     exe_path: &Path,
     staged: &StagedUpdate,
 ) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    let mut cmd = windows_swap_command(
+    let log_path = spawn_windows_swap_helper_with_pid(
         mode,
         app_dir,
         exe_path,
         staged,
         std::process::id(),
         WINDOWS_WAIT_TICKS,
-    );
-    let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
-    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .context("启动 Windows 原地更新辅助进程失败")?;
+    )?;
     log::info!("Update swap helper started; log: {}", log_path.display());
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn spawn_windows_swap_helper_with_pid(
+    mode: &str,
+    app_dir: &Path,
+    exe_path: &Path,
+    staged: &StagedUpdate,
+    wait_pid: u32,
+    wait_ticks: u32,
+) -> Result<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    // Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS: Win32 ignores CREATE_NO_WINDOW
+    // when DETACHED_PROCESS is set, and Windows PowerShell 5.1 exits silently with empty
+    // output when started without a console host under DETACHED_PROCESS.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let mut cmd = windows_swap_command(mode, app_dir, exe_path, staged, wait_pid, wait_ticks);
+    let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .context("启动 Windows 原地更新辅助进程失败")?;
+    Ok(log_path)
 }
 
 #[cfg(target_os = "windows")]
