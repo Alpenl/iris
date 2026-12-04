@@ -260,8 +260,7 @@ fn qr_canvas_metrics(dim: usize, max_logical: f32, scale_factor: f32) -> (f32, f
 fn render_pixel_grid_widget(
     model: &Entity<WindowShell>,
     scope: &str,
-    max_logical_side: f32,
-    scale_factor: f32,
+    (max_logical_side, scale_factor): (f32, f32),
     (label, rows, copy_text, caption): (String, Vec<String>, Option<String>, Option<String>),
     loc: UiLocale,
     t: ThemeTokens,
@@ -622,8 +621,7 @@ pub(super) fn render_plugin_widget(
             render_pixel_grid_widget(
                 model,
                 &ctx.scope,
-                max_logical_side,
-                window.scale_factor(),
+                (max_logical_side, window.scale_factor()),
                 (label, rows, copy_text, caption),
                 loc,
                 t,
