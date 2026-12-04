@@ -6,6 +6,9 @@ use iris_api::{
     v2::{Capability, HostCommand},
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MIN_THEME_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirtySlots {
@@ -69,6 +72,7 @@ pub(super) struct Slots {
     overlay: Option<Slot>,
     modal: Option<Slot>,
     theme: Option<Slot>,
+    last_theme_update: Option<Instant>,
     pub modal_order: u64,
 }
 impl Slots {
@@ -81,6 +85,7 @@ impl Slots {
             overlay: None,
             modal: None,
             theme: None,
+            last_theme_update: None,
             modal_order: 0,
         }
     }
@@ -188,7 +193,22 @@ impl Slots {
                 }
             }
             HostCommand::SetTheme { theme, chrome } => {
-                dirty.theme |= self.theme() != theme.as_deref() || self.chrome() != chrome.as_ref();
+                let changed = self.theme() != theme.as_deref() || self.chrome() != chrome.as_ref();
+                if changed {
+                    let now = Instant::now();
+                    if self
+                        .last_theme_update
+                        .is_some_and(|prev| now.duration_since(prev) < MIN_THEME_UPDATE_INTERVAL)
+                    {
+                        log::warn!(
+                            "rate-limiting rapid SetTheme updates from plugin {}",
+                            self.binding.manifest.id
+                        );
+                        return true;
+                    }
+                    self.last_theme_update = Some(now);
+                    dirty.theme = true;
+                }
                 self.theme = (theme.is_some() || chrome.is_some()).then(slot);
             }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
@@ -204,6 +224,14 @@ impl Slots {
             | HostCommand::ToggleFavorite
             | HostCommand::SetAbLoop { .. }
             | HostCommand::ClearAbLoop
+            | HostCommand::SelectSubtitleTrack { .. }
+            | HostCommand::SelectAudioTrack { .. }
+            | HostCommand::ToggleSubtitles
+            | HostCommand::SetSubtitleDelay { .. }
+            | HostCommand::CycleAspect
+            | HostCommand::TakeScreenshot
+            | HostCommand::ToggleFullscreen
+            | HostCommand::ActivatePreset { .. }
             | HostCommand::ShowToast { .. }
             | HostCommand::SetSources { .. }
             | HostCommand::RefreshSource { .. }

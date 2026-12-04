@@ -7,13 +7,14 @@ use std::rc::Rc;
 
 use gpui::{
     Bounds, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, KeyContext,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollWheelEvent, Styled, Window,
-    canvas, div, prelude::FluentBuilder, px,
+    MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point,
+    ScrollWheelEvent, Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
+use iris_api::{BarPlacement, BarSpec, TimelineStyle};
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
-use iris_core::settings::{Side, VideoWheel};
+use iris_core::settings::Side;
 
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::views::model_listener;
@@ -109,7 +110,11 @@ impl WindowShell {
         let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
         if let Err(e) = self.app.playback_mut().transform_view(zoom, pan) {
             log::warn!("image transform failed: {e:#}");
-            self.show_error_toast("画面缩放或平移失败", cx);
+            let loc = self.ui_locale();
+            self.show_error_toast(
+                loc.pick("画面缩放或平移失败", "Failed to zoom or pan view"),
+                cx,
+            );
         }
         self.notify_ui(cx);
     }
@@ -138,23 +143,86 @@ impl WindowShell {
     }
 
     pub(super) fn input_context(&self) -> InputContext {
+        let s = self.settings();
         InputContext {
             media: self.playback_view().kind(),
             zoomed: self.image_can_pan(),
             overlay: self.has_blocking_overlay() || self.overlays.dir_popup.is_open(),
-            video_wheel_volume: self.settings().video_wheel == VideoWheel::Volume,
-            single_click_pause: self.settings().single_click_pause,
-            photo_double_click_actual: self.settings().photo_double_click_actual,
+            video_wheel: s.video_wheel,
+            ctrl_wheel: s.ctrl_wheel,
+            shift_wheel: s.shift_wheel,
+            middle_click: s.middle_click,
+            video_double_click: s.video_double_click,
+            side_buttons: s.side_buttons,
+            single_click_pause: s.single_click_pause,
+            photo_double_click_actual: s.photo_double_click_actual,
         }
     }
 
-    fn on_viewport_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn execute_pointer_command(
+        &mut self,
+        cmd: PointerCommand,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            PointerCommand::CloseOverlay => self.close_overlays(cx),
+            PointerCommand::TogglePlayback => {
+                self.dispatch_action_id("toggle_pause", window, cx);
+            }
+            PointerCommand::ToggleFullscreen => window.toggle_fullscreen(),
+            PointerCommand::ToggleMute => {
+                self.dispatch_action_id("toggle_mute", window, cx);
+            }
+            PointerCommand::ToggleAlwaysOnTop => {
+                self.dispatch_action_id("toggle_always_on_top", window, cx);
+            }
+            PointerCommand::OpenPalette => {
+                self.dispatch_action_id("open_palette", window, cx);
+            }
+            PointerCommand::OpenPrevMedia => self.step(-1, true, cx),
+            PointerCommand::OpenNextMedia => self.step(1, true, cx),
+            PointerCommand::ToggleActualAtCursor => {
+                self.toggle_image_size_at(pos, window, cx);
+            }
+            PointerCommand::SeekStep(dir) => {
+                let out = self.app.seek_relative_step(dir >= 0.);
+                self.apply_playback_action(out, cx);
+            }
+            PointerCommand::SpeedStep(dir) => {
+                let out = self.app.playback_mut().step_speed(dir as isize);
+                self.apply_playback_action(out, cx);
+            }
+            PointerCommand::VolumeBy(delta) => self.adjust_volume_by(delta, cx),
+            PointerCommand::Zoom(delta) => self.zoom_at(delta, Some(pos), cx),
+            PointerCommand::BeginPan => {
+                self.active_mut().drag_origin = Some(pos);
+                self.notify_ui(cx);
+            }
+        }
+    }
+
+    fn on_viewport_wheel(
+        &mut self,
+        ev: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
         if raw_y == 0. {
             return;
         }
-        match input::resolve_pointer_input(PointerInput::Wheel(raw_y / 240.), self.input_context())
-        {
+        let ctrl = ev.modifiers.control || ev.modifiers.platform;
+        let shift = ev.modifiers.shift;
+        match input::resolve_pointer_input(
+            PointerInput::Wheel {
+                delta: raw_y / 240.,
+                ctrl,
+                shift,
+            },
+            self.input_context(),
+        ) {
             Some(PointerCommand::Zoom(delta)) => {
                 let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
                 self.zoom_at(delta * scale, Some(ev.position), cx);
@@ -167,7 +235,63 @@ impl WindowShell {
                 }
                 cx.stop_propagation();
             }
+            Some(PointerCommand::SeekStep(_)) => {
+                let steps = self.damped_wheel_steps(ev, 36.);
+                if steps != 0 {
+                    self.execute_pointer_command(
+                        PointerCommand::SeekStep(steps as f64),
+                        ev.position,
+                        window,
+                        cx,
+                    );
+                }
+                cx.stop_propagation();
+            }
+            Some(PointerCommand::SpeedStep(_)) => {
+                let steps = self.damped_wheel_steps(ev, 48.);
+                if steps != 0 {
+                    self.execute_pointer_command(
+                        PointerCommand::SpeedStep(steps.signum() as i32),
+                        ev.position,
+                        window,
+                        cx,
+                    );
+                }
+                cx.stop_propagation();
+            }
             _ => {}
+        }
+    }
+
+    fn on_viewport_middle_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) =
+            input::resolve_pointer_input(PointerInput::MiddleClick, self.input_context())
+        {
+            self.execute_pointer_command(cmd, ev.position, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_viewport_side_down(
+        &mut self,
+        back: bool,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inp = if back {
+            PointerInput::SideBack
+        } else {
+            PointerInput::SideForward
+        };
+        if let Some(cmd) = input::resolve_pointer_input(inp, self.input_context()) {
+            self.execute_pointer_command(cmd, ev.position, window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -207,13 +331,8 @@ impl WindowShell {
             self.chrome.scrub.click_seq += 1;
             self.active_mut().pending_win_drag_origin = None;
             self.active_mut().pending_click_origin = None;
-            match input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
-                Some(PointerCommand::CloseOverlay) => self.close_overlays(cx),
-                Some(PointerCommand::ToggleFullscreen) => window.toggle_fullscreen(),
-                Some(PointerCommand::ToggleActualAtCursor) => {
-                    self.toggle_image_size_at(ev.position, window, cx);
-                }
-                _ => {}
+            if let Some(cmd) = input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
+                self.execute_pointer_command(cmd, ev.position, window, cx);
             }
             return;
         }
@@ -333,23 +452,58 @@ fn fullscreen_name_chip(name: String, info: Option<String>, dir_side: Side, t: T
     }
 }
 
-/// Bottom dock bar overlaid on the media while the dock floats.
+/// Floating dock bar overlaid on the media (supports top/bottom placement and centered capsule).
 fn floating_dock_bar(
     slot: Rc<Cell<Option<Bounds<Pixels>>>>,
     kind: Option<Kind>,
+    bar: &BarSpec,
+    dock_h: f32,
     dock: impl IntoElement,
     t: ThemeTokens,
 ) -> Div {
-    let seam = matches!(kind, Some(Kind::Video | Kind::Audio));
+    let is_top = matches!(
+        bar.placement,
+        BarPlacement::TopFloating | BarPlacement::TopDocked
+    );
+    let seam = matches!(kind, Some(Kind::Video | Kind::Audio))
+        && bar.timeline_style == TimelineStyle::Seam;
+    let max_w = bar.floating_max_width;
+    if let Some(cap_w) = max_w {
+        let outer = div()
+            .absolute()
+            .left(px(12.))
+            .right(px(12.))
+            .flex()
+            .justify_center()
+            .when(is_top, |d| d.top(px(12.)))
+            .when(!is_top, |d| d.bottom(px(14.)));
+        return outer.child(
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(cap_w))
+                .h(px(dock_h))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
+                .child(dock),
+        );
+    }
     div()
         .absolute()
-        .bottom_0()
+        .when(is_top, |d| d.top_0())
+        .when(!is_top, |d| d.bottom_0())
         .left_0()
         .right_0()
-        .h(t.dock_h)
+        .h(px(dock_h))
         .bg(t.overlay)
         .border_color(t.line)
-        .when(!seam, |d| d.border_t_1())
+        .when(!seam && !is_top, |d| d.border_t_1())
+        .when(!seam && is_top, |d| d.border_b_1())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(
@@ -398,12 +552,18 @@ pub(in crate::ui) fn render_viewport(
     let fullscreen = m.chrome.fullscreen;
     let chrome_visible = m.chrome.chrome_visible;
     let chrome_shown = m.chrome_shown();
-    let floating_dock = fullscreen || m.effective_floating_dock();
-    let dock_h = f32::from(t.dock_h);
+    let active_dock = m.effective_active_dock();
+    let floating_dock = active_dock.visible
+        && (fullscreen
+            || matches!(
+                active_dock.placement,
+                BarPlacement::BottomFloating | BarPlacement::TopFloating
+            ));
+    let dock_h = m.effective_dock_height(t);
     let has_media = session.current().is_some() || session.current_uri().is_some();
     let has_visual_surface =
         has_media && session.state().loaded && matches!(kind, Some(Kind::Video | Kind::Photo));
-    let is_photo_zoomed = kind == Some(Kind::Photo) && m.image_can_pan();
+    let is_visual_zoomed = matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
     let show_empty =
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
@@ -448,10 +608,10 @@ pub(in crate::ui) fn render_viewport(
         .w_full()
         .overflow_hidden()
         .when(!has_visual_surface, |d| d.bg(t.window_bg))
-        .when(chrome_shown && is_photo_zoomed && panning, |d| {
+        .when(chrome_shown && is_visual_zoomed && panning, |d| {
             d.cursor(CursorStyle::ClosedHand)
         })
-        .when(chrome_shown && is_photo_zoomed && !panning, |d| {
+        .when(chrome_shown && is_visual_zoomed && !panning, |d| {
             d.cursor(CursorStyle::OpenHand)
         })
         .child(probe)
@@ -465,6 +625,22 @@ pub(in crate::ui) fn render_viewport(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, WindowShell::on_viewport_left_down),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            model_listener(model, WindowShell::on_viewport_middle_down),
+        )
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Back),
+            model_listener(model, |this, ev, w, cx| {
+                this.on_viewport_side_down(true, ev, w, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Forward),
+            model_listener(model, |this, ev, w, cx| {
+                this.on_viewport_side_down(false, ev, w, cx);
+            }),
         )
         // Layer 0: media surface fallbacks (audio card / empty state)
         .children(audio_card)
@@ -496,6 +672,8 @@ pub(in crate::ui) fn render_viewport(
             d.child(floating_dock_bar(
                 dock_bounds_slot,
                 kind,
+                &active_dock,
+                dock_h,
                 super::controls::render_dock(model, true, window, cx),
                 t,
             ))

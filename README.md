@@ -16,7 +16,7 @@
 Iris is a desktop media player for macOS and Windows. Playback is handled by [libmpv](https://mpv.io), the UI is written in Rust with [GPUI](https://www.gpui.rs), and decoding and color management stay in a native video layer. A sandboxed WebAssembly plugin system adds remote storage, UI customization and viewport overlays without touching the core.
 
 > [!WARNING]
-> Iris is in early development (**v0.0.7**). Expect breaking changes. No signed or notarized release builds are published yet.
+> Iris is in early development (**v0.0.11** — see [CHANGELOG.md](CHANGELOG.md)). Expect breaking changes. No signed or notarized release builds are published yet.
 
 ## Table of contents
 
@@ -35,9 +35,10 @@ Iris is a desktop media player for macOS and Windows. Playback is handled by [li
 
 ### Playback
 
-- Hardware decoding through libmpv (VideoToolbox on macOS, D3D11VA on Windows), with a software fallback.
-- Precise and coarse seeking, frame stepping, chapters (MKV/MP4), 0.25×–4.00× speed and end-of-file policies.
-- Resume position for local and remote media alike, keyed by a single `MediaUri`.
+- Hardware decoding through libmpv (VideoToolbox on macOS, D3D11VA on Windows), with a software fallback and configurable deinterlacing (`Auto / On / Off`).
+- Precise and coarse seeking, jump-to-time (`MM:SS` / `HH:MM:SS`), frame stepping, chapters (MKV/MP4), A-B loop, 0.25×–4.00× speed and end-of-file policies.
+- Pro subtitle styling (custom font, outline, shadow, background opacity, ASS override mode), audio channel downmix (`Auto / Stereo / Mono`), static `lavfi` audio EQ presets, 5 one-click video EQ profiles, and read-only HDR/color-space inspection in Media Info.
+- Resume position for local and remote media alike, keyed by a single `MediaUri`, with per-item progress reset/removal and safe missing-local-file pruning (never touching slow SMB/UNC shares).
 - Network streams with buffered-range display, live mode, and quality and mirror switching.
 - Aspect ratio and crop-to-fill, temporary rotation and mirroring, and a picture equalizer (brightness, contrast, saturation, gamma).
 - Live audio output device switching, frame screenshots and sleep prevention during playback.
@@ -46,22 +47,25 @@ Iris is a desktop media player for macOS and Windows. Playback is handled by [li
 ### Photos
 
 - Wide-gamut photo viewing with embedded ICC profiles, EXIF metadata and HEIC orientation.
-- Cursor-anchored zoom (scroll wheel or trackpad pinch), panning, fit-to-window, 1:1 and a thumbnail strip.
+- Cursor-anchored zoom (scroll wheel or trackpad/Windows `WM_GESTURE` pinch), panning, fit-to-window, 1:1, configurable slideshow mode and a thumbnail strip.
 - Remote photos load lazily: Iris reads the first 256 KiB, then uses HTTP Range requests for trailing metadata. Each photo is capped at 16 requests and 5 MiB in total.
 
 ### Library and remote sources
 
-- One sidebar with four views: **Catalog**, **Sources**, **Queue** and **Plugins**.
-- The play queue is separate from browsing, so you can queue items across folders and remote sources.
+- One sidebar with four reorderable views: **Catalog**, **Sources**, **Queue** and **Plugins**.
+- The play queue is separate from browsing and persists fail-closed to `queue.json`; supports local `.m3u/.m3u8` playlist import/export and personal `TimeMarker` editing, Markdown/FFmetadata export, and Command Palette quick-jump.
 - Location bookmarks, plus a fast scanner for slow SMB/UNC shares that avoids `stat` storms.
 - Built-in WebDAV source (`iris.webdav`): multiple servers, no OS mount needed, external subtitles, and credentials kept in the system keychain.
 - HTTP(S) streams go through a host-side session forwarder that sends credentials only to the source they belong to.
 
 ### Customization
 
+- **Declarative Toolbar & Shell Layout (`layout.json`).** Reorder, add, group, or remove controls across the titlebar and media/fullscreen docks using built-in templates (**Iris**, **IINA Floating**, **PotPlayer Dual-Row**, **Minimal**) or the visual **Settings → Toolbar & Layout** editor, with responsive overflow priority and adaptive Popover anchoring.
+- **Theme v2 & Safe SVG Icon Packs.** Built-in light and dark palettes, custom UI/mono fonts, 85%–135% scaling, and zero-code theme packages with validated static SVG icon overrides — while keeping security dialogs on native high-contrast styling.
+- **Bilingual UI (`简体中文` / `English`).** Follow OS locale or live-switch in Settings across UI chrome, settings, and native menus.
 - **Workspace presets.** Five built-in presets (Default, Cinema, Review, Listening, Mini Player) and user-defined ones. Switching presets never overwrites your personal baseline in `settings.conf`, and each switch reverts the previous preset's changes.
-- **Keymaps.** Three conflict-free built-in schemes (Iris, mpv-style, PotPlayer-style), plus per-action key recording. Single-key shortcuts are suppressed while you type in text fields.
-- **Themes.** Four built-in palettes and UI scaling from 85% to 135%.
+- **Keymaps & Mouse Mapping.** Four built-in schemes (Iris, mpv, PotPlayer, IINA), live search, per-action recording/unbinding, conflict override/locate, JSON import/export, and configurable mouse button / modifier-wheel gestures. Single-key shortcuts are suppressed while you type in text fields.
+- **Portable Config Backup & Restore.** Export or restore `settings.conf`, custom presets, `layout.json`, `keymap.json`, and optional bookmarks (`ProfileBundle`, `<= 2 MiB`) via file or clipboard — strictly excluding credentials, plugin secrets, watch history, and queue data, and refusing writes fail-closed if any target config file is write-blocked.
 
 ## Platform support
 
@@ -150,7 +154,7 @@ Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) s
 - Draw interactive vector HUDs over the viewport. There are 7 overlay node types.
 - Write structured logs, which the host rate-limits and redacts.
 
-Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides). Community plugins can be installed directly from GitHub Releases using npm-style specifiers (`owner/repo`, `github:owner/repo`, or `owner/repo#v0.0.2` to pin a tag — e.g. `Alpenl/iris-plugin-bilibili`, `Alpenl/iris-plugin-youtube`, `Alpenl/iris-plugin-baidupan`) with streaming `SHA-256` verification and automatic background updates that preserve plugin credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory includes a declarative theme with no Wasm code, watch-time stats, and a virtual audio stream.
+Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides). Community themes and plugins can be discovered via the built-in read-only **Community Plugin & Theme Directory** (`examples/registry.json`, [Registry Spec](docs/PLUGIN_REGISTRY.md)) or installed directly from GitHub Releases using npm-style specifiers (`owner/repo`, `github:owner/repo`, or `owner/repo#v0.0.2` to pin a tag) with streaming `SHA-256` verification, native permission review, a grouped **Capability Audit Summary**, per-plugin diagnostics/quota drawers, and automatic background updates that preserve credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory includes four zero-Wasm declarative Theme v2 packs (`daylight-studio`, `nordic-glass`, `pot-studio`, `cinema-ui`) plus `watch-stats` and `virtual-audio` Wasm SDK examples, alongside the zero-dependency `scripts/iris-plugin.py` scaffolding and packaging CLI.
 
 Start with the [Plugin Development Guide](docs/PLUGINS.md).
 
@@ -168,10 +172,13 @@ Iris never writes to your local or remote media. All personal data lives in the 
 
 | Path | Contents |
 |---|---|
-| `settings.conf` | Personal baseline preferences and the active preset ID |
-| `presets.json` | User-defined workspace presets |
-| `keymap.json` | Keymap scheme and custom bindings |
-| `locations.json` | Location bookmarks |
+| `settings.conf` | Personal baseline preferences and the active preset ID (fail-closed) |
+| `presets.json` | User-defined workspace presets (fail-closed) |
+| `layout.json` | Custom declarative toolbar and shell slot layout overrides (fail-closed) |
+| `keymap.json` | Keymap scheme and custom bindings (fail-closed) |
+| `locations.json` | Location bookmarks (fail-closed) |
+| `queue.json` | Persistent play queue (fail-closed) |
+| `annotations.json` | Personal time markers, ratings and color labels |
 | `records.tsv`, `recent.tsv` | Favorites, resume positions and recent items. HTTP(S) URLs that carry user info, a query or a fragment are kept for the current session only. |
 | `credential_index.json` | Scopes and key names of stored credentials. Secrets themselves stay in the system credential store. |
 | `plugins-v2/` | Approved Wasm packages and install grants (override with `IRIS_PLUGINS_V2` during development) |
@@ -214,8 +221,10 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` / `iris
 
 | Document | Description |
 |---|---|
+| [Changelog](CHANGELOG.md) | Release and continuous development history (`v0.0.7`–`v0.0.11`) |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, rendering stack, data flow |
 | [Plugin Development Guide](docs/PLUGINS.md) | Writing and packaging plugins |
+| [Community Plugin Registry](docs/PLUGIN_REGISTRY.md) | Read-only `registry.json` schema, security model, capability audit & CI/hardware playbook |
 | [Plugin V2 Architecture](docs/PLUGIN_V2_ARCHITECTURE.md) | Full plugin contract, quotas and acceptance criteria |
 | [Plugin V2 Decisions](docs/PLUGIN_V2_DECISIONS.md) | Design decisions behind the plugin system |
 | [Decisions & Roadmap](docs/DECISIONS.md) | Technical direction, licensing and open questions |

@@ -14,7 +14,10 @@ use iris_core::player::{
     AspectMode, AudioDevice, Chapter, Command, MediaStats, PlaybackState, PlayerActionError,
     SessionEvent, Track, TrackKind,
 };
-use iris_core::settings::{OnEof, PhotoDefault, Settings};
+use iris_core::settings::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, OnEof, PhotoDefault, Settings,
+    VideoEqProfile,
+};
 
 use super::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
@@ -174,6 +177,16 @@ impl SessionPort for FakeSession {
                     }
                 }
             }
+            SessionEvent::SecondarySubtitleTrack(raw_id) => {
+                if raw_id == "no" {
+                    self.state.secondary_sub.clear();
+                } else {
+                    self.state.secondary_sub.clone_from(raw_id);
+                }
+            }
+            SessionEvent::SecondarySubtitles(vis) => self.state.secondary_subs_visible = *vis,
+            SessionEvent::AudioDelay(d) => self.state.audio_delay = *d,
+            SessionEvent::SubPos(pos) => self.state.sub_pos = *pos,
             _ => {}
         }
         Some(ev)
@@ -283,10 +296,71 @@ impl SessionPort for FakeSession {
                     "SetVideoEq({brightness},{contrast},{saturation},{gamma})"
                 ));
             }
+            Command::ApplyVideoEqProfile(profile) => {
+                let (b, c, s, g) = profile.eq_values();
+                self.state.eq_brightness = b;
+                self.state.eq_contrast = c;
+                self.state.eq_saturation = s;
+                self.state.eq_gamma = g;
+                self.commands
+                    .push(format!("ApplyVideoEqProfile({profile:?})"));
+            }
             Command::ResetVideoEq => self.commands.push("ResetVideoEq".into()),
             Command::SelectChapter(i) => self.commands.push(format!("SelectChapter({i})")),
             Command::SelectSubtitle(id) => self.commands.push(format!("SelectSubtitle({id:?})")),
+            Command::SelectSecondarySubtitle(id) => {
+                self.state.secondary_sub = id.map(|v| v.to_string()).unwrap_or_default();
+                self.commands
+                    .push(format!("SelectSecondarySubtitle({id:?})"));
+            }
+            Command::ToggleSecondarySubtitles => {
+                self.state.secondary_subs_visible = !self.state.secondary_subs_visible;
+                self.commands.push("ToggleSecondarySubtitles".into());
+            }
+            Command::SetSubPos(pos) => {
+                self.state.sub_pos = *pos;
+                self.commands.push(format!("SetSubPos({pos})"));
+            }
             Command::SelectAudio(id) => self.commands.push(format!("SelectAudio({id:?})")),
+            Command::SetAudioDelay(d) => {
+                self.state.audio_delay = *d;
+                self.commands.push(format!("SetAudioDelay({d:.2})"));
+            }
+            Command::AudioDelayBy(d) => {
+                self.state.audio_delay =
+                    (((self.state.audio_delay + d) * 100.).round() / 100.).clamp(-10., 10.);
+                self.commands.push(format!("AudioDelayBy({d:.2})"));
+            }
+            Command::SetVolumeBoost(en) => {
+                self.state.max_volume = if *en { 150. } else { 100. };
+                self.commands.push(format!("SetVolumeBoost({en})"));
+            }
+            Command::SetAudioPitchCorrection(en) => {
+                self.commands.push(format!("SetAudioPitchCorrection({en})"));
+            }
+            Command::SetDeinterlace(mode) => {
+                self.state.deinterlace = *mode;
+                self.commands.push(format!("SetDeinterlace({mode:?})"));
+            }
+            Command::SetAudioChannels(mode) => {
+                self.state.audio_channels = *mode;
+                self.commands.push(format!("SetAudioChannels({mode:?})"));
+            }
+            Command::SetAudioEqPreset(preset) => {
+                self.state.audio_eq_preset = *preset;
+                self.commands.push(format!("SetAudioEqPreset({preset:?})"));
+            }
+            Command::SetSubStyle {
+                font,
+                border_size,
+                shadow_offset,
+                back_opacity,
+                ass_override,
+            } => {
+                self.commands.push(format!(
+                    "SetSubStyle({font},{border_size:.1},{shadow_offset:.1},{back_opacity},{ass_override:?})"
+                ));
+            }
             Command::Screenshot { path, with_subs } => self.commands.push(format!(
                 "Screenshot({}, {with_subs})",
                 path.file_name().unwrap().to_string_lossy()
@@ -991,4 +1065,162 @@ fn window_shutdown_coordinator_enforces_video_surface_before_session_across_clos
         assert_eq!(*log.borrow(), expected);
         assert_eq!(ctrl.session().shutdowns.get(), 1);
     }
+}
+
+#[test]
+fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end() {
+    let t0 = Instant::now();
+    let session = FakeSession {
+        tracks: vec![
+            Track {
+                id: 1,
+                kind: TrackKind::Sub,
+                title: "CHS".into(),
+                lang: "zh".into(),
+                codec: "ass".into(),
+                external: false,
+                selected: true,
+            },
+            Track {
+                id: 2,
+                kind: TrackKind::Sub,
+                title: "ENG".into(),
+                lang: "en".into(),
+                codec: "srt".into(),
+                external: true,
+                selected: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut ctrl = PlaybackOrchestrator::new(session, t0);
+
+    let sec = ctrl.select_secondary_subtitle(Some(2));
+    assert_eq!(sec.osd.as_deref(), Some("副字幕 · ENG · en · SRT [外挂]"));
+    assert_eq!(ctrl.session().state().secondary_sub, "2");
+
+    let toggle = ctrl.toggle_secondary_subtitles();
+    assert_eq!(toggle.osd.as_deref(), Some("副字幕已隐藏"));
+    let clear = ctrl.select_secondary_subtitle(None);
+    assert_eq!(clear.osd.as_deref(), Some("副字幕已关闭"));
+    assert!(ctrl.session().state().secondary_sub.is_empty());
+
+    for _ in 0..3 {
+        let _ = ctrl.adjust_audio_delay(0.05);
+    }
+    assert_eq!(ctrl.session().state().audio_delay, 0.15);
+    assert_eq!(
+        ctrl.adjust_audio_delay(-0.05).osd.as_deref(),
+        Some("音画同步 · +0.10s")
+    );
+    assert_eq!(
+        ctrl.adjust_audio_delay(20.0).osd.as_deref(),
+        Some("音画同步 · +10.00s")
+    );
+    assert_eq!(
+        ctrl.reset_audio_delay().osd.as_deref(),
+        Some("音画同步 · 0.00s")
+    );
+
+    assert_eq!(
+        ctrl.set_sub_pos(120).osd.as_deref(),
+        Some("字幕位置 · 100%")
+    );
+    assert_eq!(ctrl.set_sub_pos(85).osd.as_deref(), Some("字幕位置 · 85%"));
+
+    assert!(ctrl.set_volume_boost(true).error.is_none());
+    assert_eq!(ctrl.session().state().max_volume, 150.0);
+    assert!(ctrl.set_audio_pitch_correction(false).error.is_none());
+    assert_eq!(
+        ctrl.session().commands,
+        vec![
+            "SelectSecondarySubtitle(Some(2))",
+            "ToggleSecondarySubtitles",
+            "SelectSecondarySubtitle(None)",
+            "SetAudioDelay(0.05)",
+            "SetAudioDelay(0.10)",
+            "SetAudioDelay(0.15)",
+            "SetAudioDelay(0.10)",
+            "SetAudioDelay(10.00)",
+            "SetAudioDelay(0.00)",
+            "SetSubPos(100)",
+            "SetSubPos(85)",
+            "SetVolumeBoost(true)",
+            "SetAudioPitchCorrection(false)",
+        ]
+    );
+}
+
+#[test]
+fn pro_video_eq_profiles_deinterlace_audio_processing_and_sub_style_dispatch_cleanly() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+
+    // 1. One-click Video EQ profile updates all 4 channels and emits localized OSD.
+    let cinema = ctrl.apply_video_eq_profile(VideoEqProfile::Cinema);
+    assert!(cinema.error.is_none());
+    assert_eq!(cinema.osd.as_deref(), Some("画面预设 · 影院"));
+    assert_eq!(
+        (
+            ctrl.session().state().eq_brightness,
+            ctrl.session().state().eq_contrast,
+            ctrl.session().state().eq_saturation,
+            ctrl.session().state().eq_gamma,
+        ),
+        VideoEqProfile::Cinema.eq_values()
+    );
+    assert_eq!(
+        ctrl.apply_video_eq_profile(VideoEqProfile::Night)
+            .osd
+            .as_deref(),
+        Some("画面预设 · 夜间")
+    );
+
+    // 2. Deinterlace, audio channels, and audio EQ preset commands & OSD.
+    let deint = ctrl.set_deinterlace(DeinterlaceMode::Yes);
+    assert_eq!(deint.osd.as_deref(), Some("去隔行 · 开启"));
+    assert_eq!(ctrl.session().state().deinterlace, DeinterlaceMode::Yes);
+
+    let ch = ctrl.set_audio_channels(AudioChannelsMode::Stereo);
+    assert_eq!(ch.osd.as_deref(), Some("声道 · 立体声"));
+    assert_eq!(
+        ctrl.session().state().audio_channels,
+        AudioChannelsMode::Stereo
+    );
+
+    let eq = ctrl.set_audio_eq_preset(AudioEqPreset::LateNight);
+    assert_eq!(eq.osd.as_deref(), Some("音效 · 夜间"));
+    assert_eq!(
+        ctrl.session().state().audio_eq_preset,
+        AudioEqPreset::LateNight
+    );
+
+    // 3. Subtitle styling dispatch from Settings.
+    let settings = Settings {
+        sub_font: "Noto Sans".into(),
+        sub_border_size: 2.5,
+        sub_shadow_offset: 1.5,
+        sub_back_opacity: 40,
+        sub_ass_override: AssOverride::Force,
+        ..Default::default()
+    };
+    let sub = ctrl.apply_sub_style(&settings, Some("字幕样式已更新".into()));
+    assert_eq!(sub.osd.as_deref(), Some("字幕样式已更新"));
+    assert!(sub.error.is_none());
+
+    // 4. Failed command suppresses OSD.
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    let failed = ctrl.set_audio_eq_preset(AudioEqPreset::Voice);
+    assert!(failed.error.is_some() && failed.osd.is_none());
+
+    assert_eq!(
+        ctrl.session().commands,
+        vec![
+            "ApplyVideoEqProfile(Cinema)",
+            "ApplyVideoEqProfile(Night)",
+            "SetDeinterlace(Yes)",
+            "SetAudioChannels(Stereo)",
+            "SetAudioEqPreset(LateNight)",
+            "SetSubStyle(Noto Sans,2.5,1.5,40,Force)",
+        ]
+    );
 }

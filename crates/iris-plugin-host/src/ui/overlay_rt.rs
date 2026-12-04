@@ -272,6 +272,51 @@ impl WindowSession {
         if access.check(generation, Capability::MediaSource).is_err() {
             return Ok(None);
         }
+        Self::spawn_thumbnail_worker(access, binding, resource, parent_cancel, decode)
+    }
+
+    /// Schedules a bounded background remote thumbnail fetch for a `Widget::ListItem`
+    /// inside a plugin sidebar panel or modal. Enforces a live `Binding`, `Capability::NetHttp`,
+    /// and (`Capability::UiSidebar` or `Capability::UiModal`), reusing the same `RemoteFactory`
+    /// network grant and `Ledger` reservations as `SourcePage` thumbnails.
+    pub fn spawn_widget_thumbnail_fetch<T: Send + 'static>(
+        &self,
+        plugin_id: &str,
+        binding: Arc<Binding>,
+        resource: RemoteResource,
+        parent_cancel: &HttpCancel,
+        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+    ) -> Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode> {
+        crate::validation::remote(&resource)?;
+        if !binding.is_live()
+            || !self
+                .binding(plugin_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &binding))
+            || !self.client.is_ready(plugin_id)
+        {
+            return Ok(None);
+        }
+        let Ok(access) = self.client.access(plugin_id) else {
+            return Ok(None);
+        };
+        if !widget_thumbnail_authorized(&access.capabilities)
+            || access
+                .check(access.generation, Capability::NetHttp)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        Self::spawn_thumbnail_worker(access, binding, resource, parent_cancel, decode)
+    }
+
+    fn spawn_thumbnail_worker<T: Send + 'static>(
+        access: WindowAccess,
+        binding: Arc<Binding>,
+        resource: RemoteResource,
+        parent_cancel: &HttpCancel,
+        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+    ) -> Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode> {
+        let generation = access.generation;
         let Ok(cancel) = access.request_cancel(parent_cancel) else {
             return Ok(None);
         };
@@ -299,5 +344,63 @@ impl WindowSession {
             Ok(retained)
         })?;
         Ok(Some((generation, rx)))
+    }
+}
+
+fn widget_thumbnail_authorized(grants: &std::collections::BTreeSet<Capability>) -> bool {
+    grants.contains(&Capability::NetHttp)
+        && (grants.contains(&Capability::UiSidebar) || grants.contains(&Capability::UiModal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::widget_thumbnail_authorized;
+    use iris_api::v2::{Capability, ErrorCode, stream::RemoteResource};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn widget_thumbnail_requires_net_http_and_ui_surface_grant() {
+        assert!(!widget_thumbnail_authorized(&BTreeSet::new()));
+        assert!(!widget_thumbnail_authorized(&BTreeSet::from([
+            Capability::UiSidebar,
+            Capability::UiModal,
+        ])));
+        assert!(!widget_thumbnail_authorized(&BTreeSet::from([
+            Capability::NetHttp,
+            Capability::MediaSource,
+        ])));
+        assert!(widget_thumbnail_authorized(&BTreeSet::from([
+            Capability::NetHttp,
+            Capability::UiSidebar,
+        ])));
+        assert!(widget_thumbnail_authorized(&BTreeSet::from([
+            Capability::NetHttp,
+            Capability::UiModal,
+        ])));
+    }
+
+    #[test]
+    fn widget_thumbnail_remote_validation_rejects_non_http_and_injected_headers() {
+        let bad_scheme = RemoteResource {
+            url: "file:///etc/passwd".into(),
+            headers: Vec::new(),
+            origin_grant: None,
+        };
+        assert_eq!(
+            crate::validation::remote(&bad_scheme),
+            Err(ErrorCode::InvalidArgument)
+        );
+        let bad_header = RemoteResource {
+            url: "https://cdn.example.com/a.jpg".into(),
+            headers: vec![("Cookie".into(), "a=1\r\nX-Evil: 2".into())],
+            origin_grant: None,
+        };
+        assert!(crate::validation::remote(&bad_header).is_err());
+        let ok = RemoteResource {
+            url: "https://cdn.example.com/a.jpg".into(),
+            headers: vec![("Referer".into(), "https://example.com/".into())],
+            origin_grant: None,
+        };
+        assert_eq!(crate::validation::remote(&ok), Ok(()));
     }
 }

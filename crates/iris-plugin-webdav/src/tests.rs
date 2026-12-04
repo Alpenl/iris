@@ -1,53 +1,19 @@
 use super::*;
-use iris_plugin_sdk::api::v2::{Role, task::CredentialBucket};
+use iris_plugin_sdk::{
+    api::v2::{
+        Generation, Role,
+        task::{CredentialBucket, Task},
+    },
+    testing::{MockHost, init_event, scoped_event},
+};
 use serde_json::json;
-use std::collections::VecDeque;
 
 mod regressions;
 
-#[derive(Default)]
-struct Mock {
-    next: u64,
-    tasks: VecDeque<(Id, Task)>,
-    closed: Vec<Id>,
-    blobs: BTreeMap<Id, Vec<u8>>,
-}
-impl Mock {
-    fn pop(&mut self) -> (Id, Task) {
-        self.tasks.pop_front().expect("expected asynchronous task")
-    }
-}
-impl Host for Mock {
-    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
-        self.next += 1;
-        let id = Id(self.next);
-        self.tasks.push_back((id, task.clone()));
-        Ok(id)
-    }
-    fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
-        self.next += 1;
-        let id = Id(self.next);
-        self.blobs.insert(id, bytes.to_vec());
-        Ok(id)
-    }
-    fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
-        self.blobs.remove(&id).ok_or(ErrorCode::StaleHandle)
-    }
-    fn close(&mut self, id: Id) {
-        self.closed.push(id);
-        self.blobs.remove(&id);
-    }
-    fn random(&mut self, bytes: &mut [u8]) -> Result<(), ErrorCode> {
-        bytes.fill(42);
-        Ok(())
-    }
-}
+type Mock = MockHost;
+
 fn scoped(window: u64, body: HostEvent<Value>) -> HostEvent<Value> {
-    HostEvent::Window {
-        window: Id(window),
-        generation: Generation::default(),
-        body: Box::new(body),
-    }
+    scoped_event(window, Generation::default(), body)
 }
 fn done(id: Id, result: Value) -> HostEvent<Value> {
     HostEvent::Completed {
@@ -58,22 +24,8 @@ fn done(id: Id, result: Value) -> HostEvent<Value> {
 }
 fn fixture(endpoint: &str) -> (WebDav, Mock) {
     let mut plugin = WebDav::default();
-    let mut host = Mock::default();
-    plugin
-        .event(
-            HostEvent::Init {
-                protocol: 2,
-                abi: 2,
-                host_version: "0.0.1".into(),
-                role: Role::Control,
-                generation: Generation::default(),
-                capabilities: Default::default(),
-                features: Default::default(),
-                snapshot: None,
-            },
-            &mut host,
-        )
-        .unwrap();
+    let mut host = MockHost::with_random_fill(42);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
     let (id, task) = host.pop();
     assert!(matches!(task, Task::StateRead { key } if key == "servers"));
     let servers = json!([{"id":"nas", "name":"NAS", "endpoint":endpoint,"auth":{"kind":"basic","username":"test"},"allow_insecure_auth":true}]).to_string();

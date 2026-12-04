@@ -10,7 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
-devtools = ["iris-core/devtools"]
+devtools = ["iris-core/devtools", "iris-plugin-host/devtools"]
 
 [dependencies]
 anyhow.workspace = true

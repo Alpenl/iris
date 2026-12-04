@@ -9,7 +9,7 @@ use std::time::Instant;
 use iris_api::v2::{ErrorCode, Id};
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::store::{AnnotationEdit, AnnotationSnapshot};
-use iris_plugin_host::Event as PluginEvent;
+use iris_plugin_host::{Event as PluginEvent, PluginDiagnosticsSnapshot, RegistryKind};
 
 use super::AppModel;
 use crate::playback::{NowPlayingSnapshot, SessionPort};
@@ -54,6 +54,10 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn maybe_tick_plugins(&mut self, now: Instant) -> PluginBatchOutcome {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.maybe_tick(ctx, now))
+    }
+
+    pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
+        self.plugins.set_window_fullscreen(fullscreen);
     }
 
     pub fn broadcast_plugin_state_changed(&mut self, now: Instant) -> PluginBatchOutcome {
@@ -263,6 +267,34 @@ impl<S: SessionPort> AppModel<S> {
         Ok(out)
     }
 
+    pub fn refresh_plugin_directory(&mut self) -> bool {
+        self.plugins.refresh_plugin_directory()
+    }
+
+    pub fn set_plugin_directory_expanded(&mut self, expanded: bool) {
+        self.plugins.set_plugin_directory_expanded(expanded);
+    }
+
+    pub fn set_plugin_audit_expanded(&mut self, expanded: bool) {
+        self.plugins.set_plugin_audit_expanded(expanded);
+    }
+
+    pub fn set_plugin_directory_category(&mut self, category: Option<RegistryKind>) {
+        self.plugins.set_plugin_directory_category(category);
+    }
+
+    pub fn install_registry_entry(
+        &mut self,
+        entry_id: &str,
+        host_version: &str,
+    ) -> Result<PluginBatchOutcome, String> {
+        let mut out = self
+            .plugins
+            .install_registry_entry(entry_id, host_version)?;
+        self.reconcile_plugin_outcome(&mut out);
+        Ok(out)
+    }
+
     pub fn check_github_plugin_updates(
         &mut self,
         manual: bool,
@@ -354,6 +386,18 @@ impl<S: SessionPort> AppModel<S> {
             self.with_plugin_ctx(|ctrl, ctx| ctrl.reload_plugins(ctx, &disabled, now));
         self.reconcile_plugin_outcome(&mut out);
         (ids, out)
+    }
+
+    pub fn plugin_diagnostics(&self, plugin_id: &str) -> PluginDiagnosticsSnapshot {
+        self.plugins.plugin_diagnostics(plugin_id)
+    }
+
+    pub fn clear_plugin_diagnostics(&self, plugin_id: &str) {
+        self.plugins.clear_plugin_diagnostics(plugin_id);
+    }
+
+    pub fn format_plugin_diagnostics(&self, plugin_id: &str) -> String {
+        self.plugins.format_plugin_diagnostics(plugin_id)
     }
 
     pub fn manage_plugin_source(

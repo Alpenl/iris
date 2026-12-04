@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
+use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 use iris_updater::{
     UpdaterConfig, UpdaterEvent, UpdaterHandle, UpdaterState, spawn_in_place_relaunch,
@@ -38,6 +39,7 @@ pub struct UpdaterController {
     handle: Option<UpdaterHandle>,
     rx: Option<UnboundedReceiver<UpdaterEvent>>,
     last_auto_check: Option<Instant>,
+    locale: UiLocale,
 }
 
 impl UpdaterController {
@@ -48,6 +50,7 @@ impl UpdaterController {
             handle: None,
             rx: None,
             last_auto_check: None,
+            locale: UiLocale::default(),
         }
     }
 
@@ -64,7 +67,12 @@ impl UpdaterController {
             handle: Some(handle),
             rx: Some(rx),
             last_auto_check: None,
+            locale: UiLocale::default(),
         }
+    }
+
+    pub fn set_locale(&mut self, locale: UiLocale) {
+        self.locale = locale;
     }
 
     pub fn take_receiver(&mut self) -> Option<UnboundedReceiver<UpdaterEvent>> {
@@ -133,53 +141,69 @@ impl UpdaterController {
         let titlebar_visible_changed =
             state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
 
+        let loc = self.locale;
         let toast = match &next {
             UpdaterState::UpToDate {
                 current_version,
                 manual: true,
-            } => Some((format!("当前已是最新版本 v{current_version}"), false)),
+            } => Some((
+                match loc {
+                    UiLocale::ZhHans => format!("当前已是最新版本 v{current_version}"),
+                    UiLocale::En => format!("Already up to date (v{current_version})"),
+                },
+                false,
+            )),
             UpdaterState::Available {
                 info,
                 can_replace_in_place,
                 ..
             } => {
-                if *can_replace_in_place {
-                    Some((
-                        format!(
-                            "发现新版本 v{}，可在标题栏或设置中一键下载更新",
-                            info.version
+                let ver = &info.version;
+                let msg = if *can_replace_in_place {
+                    match loc {
+                        UiLocale::ZhHans => {
+                            format!("发现新版本 v{ver}，可在标题栏或设置中一键下载更新")
+                        }
+                        UiLocale::En => format!(
+                            "Version v{ver} is available — download from the titlebar or Settings"
                         ),
-                        false,
-                    ))
+                    }
                 } else {
-                    Some((
-                        format!("发现新版本 v{}，可在设置中查看更新详情", info.version),
-                        false,
-                    ))
-                }
+                    match loc {
+                        UiLocale::ZhHans => format!("发现新版本 v{ver}，可在设置中查看更新详情"),
+                        UiLocale::En => {
+                            format!("Version v{ver} is available — check Settings for details")
+                        }
+                    }
+                };
+                Some((msg, false))
             }
             UpdaterState::ReadyToRestart {
                 info,
                 can_replace_in_place,
                 ..
             } => {
-                if *can_replace_in_place {
-                    Some((
-                        format!(
-                            "新版本 v{} 已准备就绪，点击标题栏即可重启完成更新",
-                            info.version
+                let ver = &info.version;
+                let msg = if *can_replace_in_place {
+                    match loc {
+                        UiLocale::ZhHans => {
+                            format!("新版本 v{ver} 已准备就绪，点击标题栏即可重启完成更新")
+                        }
+                        UiLocale::En => format!(
+                            "Version v{ver} is ready — click the titlebar to restart and update"
                         ),
-                        false,
-                    ))
+                    }
                 } else {
-                    Some((
-                        format!(
-                            "新版本 v{} 已下载校验完成，请在设置中定位更新包",
-                            info.version
+                    match loc {
+                        UiLocale::ZhHans => {
+                            format!("新版本 v{ver} 已下载校验完成，请在设置中定位更新包")
+                        }
+                        UiLocale::En => format!(
+                            "Version v{ver} verified — reveal the package in Settings to install"
                         ),
-                        false,
-                    ))
-                }
+                    }
+                };
+                Some((msg, false))
             }
             UpdaterState::Error {
                 message,
@@ -199,6 +223,7 @@ impl UpdaterController {
 
     /// Spawns the detached OS replacement helper when `ReadyToRestart` is active.
     pub fn prepare_relaunch(&self) -> UpdateApplyAction {
+        let loc = self.locale;
         let UpdaterState::ReadyToRestart {
             info,
             staged,
@@ -206,24 +231,37 @@ impl UpdaterController {
             fallback_reason,
         } = &self.state
         else {
-            return UpdateApplyAction::Unavailable("当前没有已就绪的更新包".into());
+            return UpdateApplyAction::Unavailable(
+                loc.pick("当前没有已就绪的更新包", "No staged update is ready")
+                    .into(),
+            );
         };
         if !can_replace_in_place {
             return UpdateApplyAction::RevealStaged {
                 path: staged.payload_path.clone(),
-                reason: fallback_reason
-                    .clone()
-                    .unwrap_or_else(|| "已定位下载完成的更新包，请手动完成替换".into()),
+                reason: fallback_reason.clone().unwrap_or_else(|| {
+                    loc.pick(
+                        "已定位下载完成的更新包，请手动完成替换",
+                        "Update package revealed; please replace the app manually",
+                    )
+                    .into()
+                }),
             };
         }
         let Some(ref handle) = self.handle else {
-            return UpdateApplyAction::Unavailable("更新服务未启用".into());
+            return UpdateApplyAction::Unavailable(
+                loc.pick("更新服务未启用", "Update service is disabled")
+                    .into(),
+            );
         };
         match spawn_in_place_relaunch(&handle.config().install_target, staged) {
             Ok(()) => UpdateApplyAction::SpawnedInPlace {
                 version: info.version.clone(),
             },
-            Err(err) => UpdateApplyAction::Unavailable(format!("启动原地更新失败：{err}")),
+            Err(err) => UpdateApplyAction::Unavailable(match loc {
+                UiLocale::ZhHans => format!("启动原地更新失败：{err}"),
+                UiLocale::En => format!("Failed to start in-place update: {err}"),
+            }),
         }
     }
 

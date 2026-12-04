@@ -17,6 +17,7 @@ pub enum ShortcutRecordOutcome {
     /// Chord conflicts with an existing reserved/action/preset/plugin shortcut in overlapping scope.
     Conflict {
         display: String,
+        canonical: String,
         target: ConflictTarget,
     },
     /// Chord bound and persisted to `keymap.json`; caller should rebind GPUI keys.
@@ -90,6 +91,7 @@ impl WorkbenchController {
         {
             return ShortcutRecordOutcome::Conflict {
                 display,
+                canonical,
                 target: conflict,
             };
         }
@@ -98,6 +100,39 @@ impl WorkbenchController {
             display,
             changes: Self::keymap_domain_changes(),
         }
+    }
+
+    pub fn unbind_shortcut(&mut self, target_id: &str) -> WorkbenchDomainChanges {
+        self.keymap.unbind(target_id);
+        Self::keymap_domain_changes()
+    }
+
+    pub fn force_override_shortcut(
+        &mut self,
+        target_id: &str,
+        context_pred: &str,
+        canonical: &str,
+    ) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .force_set_binding(target_id, context_pred, canonical.to_string())
+            .then(Self::keymap_domain_changes)
+    }
+
+    pub fn export_keymap_json(&self) -> Result<String, String> {
+        let prefix = self
+            .locale
+            .pick("导出快捷键失败", "Failed to export shortcuts");
+        self.keymap
+            .export_json()
+            .map_err(|e| format!("{prefix}: {e}"))
+    }
+
+    pub fn import_keymap_json(
+        &mut self,
+        raw: &str,
+    ) -> Result<(usize, WorkbenchDomainChanges), String> {
+        let count = self.keymap.import_json(raw)?;
+        Ok((count, Self::keymap_domain_changes()))
     }
 
     pub fn reset_shortcut_binding(&mut self, target_id: &str) -> WorkbenchDomainChanges {

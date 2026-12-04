@@ -1,10 +1,15 @@
 //! npm-style GitHub plugin installation specifiers, dual-channel GitHub Release
 //! resolution (`SHA256SUMS` CDN + REST API fallback), and background update checks.
 
+mod registry;
 mod remote;
 mod spec;
 mod updater;
 
+pub use registry::{
+    DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PluginRegistry,
+    RegistryEntry, RegistryKind, parse_registry_json,
+};
 pub use spec::{
     GithubPluginSpec, GithubPluginTarget, GithubSourceRecord, parse_github_plugin_spec,
 };

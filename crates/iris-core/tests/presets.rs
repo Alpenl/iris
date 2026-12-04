@@ -1,9 +1,11 @@
 use iris_core::player::AspectMode;
 use iris_core::preset::{
-    DEFAULT_WINDOW_SIZE, PluginPatch, PresetCaptureScope, PresetLayout, PresetManager,
-    PresetRuntime, SidebarMode, WorkspacePreset,
+    DEFAULT_WINDOW_SIZE, PlaybackPatch, PluginPatch, PresetCaptureScope, PresetLayout,
+    PresetManager, PresetRuntime, SidebarMode, WorkspacePreset,
 };
-use iris_core::settings::{Settings, Side};
+use iris_core::settings::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, Settings, Side,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,13 +79,26 @@ fn sparse_revert_user_edit_promotion_crash_restart_and_custom_crud() {
     assert_eq!(mgr.list().len(), 5);
     assert!(!mgr.delete_custom("cinema"));
 
-    // Built-in presets never hardcode external/official plugin enable lists or commands.
+    // Only the built-in `review` preset couples to the bundled `iris.guides` plugin;
+    // all other built-ins must stay plugin-free.
     for b in mgr.list() {
-        assert!(
-            b.plugins.is_none(),
-            "builtin preset {} must not couple to plugins",
-            b.id
-        );
+        if b.id == "review" {
+            assert_eq!(
+                b.plugins.as_ref(),
+                Some(&PluginPatch {
+                    enable_plugins: vec!["iris.guides".into()],
+                    disable_plugins: Vec::new(),
+                    plugin_commands: vec![("iris.guides".into(), "thirds".into())],
+                    on_exit_commands: vec![("iris.guides".into(), "off".into())],
+                })
+            );
+        } else {
+            assert!(
+                b.plugins.is_none(),
+                "builtin preset {} must not couple to plugins",
+                b.id
+            );
+        }
     }
 
     // User's personal habit: 10s seek_step, 1.0x sub_scale, and disabled "ext.noise".
@@ -400,7 +415,7 @@ fn updating_active_or_inactive_preset_keeps_revert_and_plugin_scopes_isolated() 
 }
 
 #[test]
-fn presets_json_sanitizes_control_and_comma_characters_in_plugin_and_dock_fields() {
+fn presets_json_sanitizes_control_and_comma_characters_in_plugin_and_layout_fields() {
     let dir = TempDir::new("sanitize");
     let presets_file = dir.join("presets.json");
     std::fs::write(
@@ -410,7 +425,7 @@ fn presets_json_sanitizes_control_and_comma_characters_in_plugin_and_dock_fields
             "name": "My\nPreset\r\t",
             "description": "desc\u0000ok",
             "layout": {
-                "hidden_dock_buttons": ["loop", "bad,btn", "ctrl\nbtn", "  "]
+                "layout_template": "minimal\n"
             },
             "plugins": {
                 "enable_plugins": ["good.a", "bad,b", "bad\nc"],
@@ -426,17 +441,132 @@ fn presets_json_sanitizes_control_and_comma_characters_in_plugin_and_dock_fields
     assert_eq!(preset.name, "MyPreset");
     assert_eq!(preset.description, "descok");
     assert_eq!(
-        preset
-            .layout
-            .as_ref()
-            .unwrap()
-            .hidden_dock_buttons
-            .as_deref(),
-        Some(&["loop".to_string()][..])
+        preset.layout.as_ref().unwrap().layout_template.as_deref(),
+        Some("minimal")
     );
     let pl = preset.plugins.as_ref().unwrap();
     assert_eq!(pl.enable_plugins, vec!["good.a"]);
     assert_eq!(pl.disable_plugins, vec!["good.d"]);
     assert_eq!(pl.plugin_commands, vec![("good.a".into(), "run".into())]);
     assert_eq!(pl.on_exit_commands, vec![("good.a".into(), "stop".into())]);
+}
+
+#[test]
+fn playback_patch_av_pro_fields_apply_promote_and_revert_cleanly() {
+    let dir = TempDir::new("av-pro-runtime");
+    let settings_file = dir.join("settings.conf");
+    let presets_file = dir.join("presets.json");
+
+    let mut mgr = PresetManager::load_from(&presets_file);
+    let initial = Settings {
+        speed: Some(1.0),
+        sub_font: "PingFang SC".into(),
+        sub_border_size: 2.0,
+        sub_shadow_offset: 0.5,
+        sub_back_opacity: 20,
+        sub_ass_override: AssOverride::Scale,
+        deinterlace: DeinterlaceMode::Auto,
+        audio_channels: AudioChannelsMode::AutoSafe,
+        audio_eq_preset: AudioEqPreset::Flat,
+        ..Default::default()
+    };
+    initial.save_to(&settings_file).unwrap();
+
+    let (mut active, mut rt, _) = PresetRuntime::restore_on_startup_with_path(
+        &mgr,
+        Settings::load_from(&settings_file),
+        Some(settings_file.clone()),
+    );
+    let layout = PresetLayout {
+        sidebar_mode: SidebarMode::Files,
+        window_size: Some((1280., 720.)),
+    };
+
+    let preset_id = mgr.save_custom(WorkspacePreset {
+        id: "night-av".into(),
+        name: "Night AV".into(),
+        description: String::new(),
+        builtin: false,
+        layout: None,
+        playback: Some(PlaybackPatch {
+            sub_font: Some("Noto\u{202E}Sans".into()),
+            sub_border_size: Some(4.0),
+            sub_shadow_offset: Some(2.0),
+            sub_back_opacity: Some(60),
+            sub_ass_override: Some(AssOverride::Force),
+            deinterlace: Some(DeinterlaceMode::Yes),
+            audio_channels: Some(AudioChannelsMode::Stereo),
+            audio_eq_preset: Some(AudioEqPreset::LateNight),
+            ..Default::default()
+        }),
+        plugins: None,
+    });
+
+    // 1. Entering `night-av` applies all 8 sparse fields while keeping baseline untouched.
+    rt.switch_preset(&mgr, &preset_id, &mut active, layout);
+    assert!(!rt.is_modified(&active));
+    assert_eq!(active.sub_font, "NotoSans");
+    assert_eq!(active.sub_border_size, 4.0);
+    assert_eq!(active.sub_shadow_offset, 2.0);
+    assert_eq!(active.sub_back_opacity, 60);
+    assert_eq!(active.sub_ass_override, AssOverride::Force);
+    assert_eq!(active.deinterlace, DeinterlaceMode::Yes);
+    assert_eq!(active.audio_channels, AudioChannelsMode::Stereo);
+    assert_eq!(active.audio_eq_preset, AudioEqPreset::LateNight);
+    assert_eq!(rt.baseline().sub_font, "PingFang SC");
+    assert_eq!(rt.baseline().audio_eq_preset, AudioEqPreset::Flat);
+
+    // 2. Manual tweaks to 2 fields promote them into baseline and mark preset modified.
+    active.audio_eq_preset = AudioEqPreset::Voice;
+    active.sub_back_opacity = 80;
+    rt.record_user_edit(&active);
+    assert!(rt.is_modified(&active));
+    assert_eq!(rt.baseline().audio_eq_preset, AudioEqPreset::Voice);
+    assert_eq!(rt.baseline().sub_back_opacity, 80);
+    assert_eq!(rt.baseline().sub_font, "PingFang SC");
+    assert_eq!(rt.baseline().deinterlace, DeinterlaceMode::Auto);
+
+    // 3. Switching back to `default` reverts untouched preset fields while keeping promoted edits.
+    rt.switch_preset(&mgr, "default", &mut active, layout);
+    assert_eq!(active.sub_font, "PingFang SC");
+    assert_eq!(active.sub_border_size, 2.0);
+    assert_eq!(active.sub_shadow_offset, 0.5);
+    assert_eq!(active.sub_ass_override, AssOverride::Scale);
+    assert_eq!(active.deinterlace, DeinterlaceMode::Auto);
+    assert_eq!(active.audio_channels, AudioChannelsMode::AutoSafe);
+    assert_eq!(active.audio_eq_preset, AudioEqPreset::Voice);
+    assert_eq!(active.sub_back_opacity, 80);
+
+    // 4. Re-entering `night-av`, editing `deinterlace`, and syncing merges cleanly.
+    rt.switch_preset(&mgr, &preset_id, &mut active, layout);
+    active.deinterlace = DeinterlaceMode::No;
+    rt.record_user_edit(&active);
+    assert!(rt.is_modified(&active));
+    let playback_only = PresetCaptureScope {
+        layout: false,
+        playback: true,
+        plugins: false,
+    };
+    assert!(mgr.update_from_current(
+        &preset_id,
+        playback_only,
+        &active,
+        &rt,
+        SidebarMode::Files,
+        None,
+        1.0,
+        AspectMode::Original,
+    ));
+    let updated = mgr.get(&preset_id).unwrap().clone();
+    let updated_pb = updated.playback.as_ref().unwrap();
+    assert_eq!(updated_pb.deinterlace, Some(DeinterlaceMode::No));
+    assert_eq!(updated_pb.sub_font.as_deref(), Some("NotoSans"));
+    assert_eq!(updated_pb.audio_eq_preset, Some(AudioEqPreset::LateNight));
+    rt.sync_updated_active_preset(&updated, &active);
+    assert!(!rt.is_modified(&active));
+    assert_eq!(rt.baseline().deinterlace, DeinterlaceMode::Auto);
+    rt.switch_preset(&mgr, "default", &mut active, layout);
+    assert_eq!(active.deinterlace, DeinterlaceMode::Auto);
+    rt.switch_preset(&mgr, &preset_id, &mut active, layout);
+    assert_eq!(active.deinterlace, DeinterlaceMode::No);
 }

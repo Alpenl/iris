@@ -8,15 +8,16 @@ use std::time::Instant;
 use anyhow::Result;
 use iris_base::net::http_client::HttpCancel;
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{MediaFilter, QueueItem};
+use iris_core::catalog::{MediaFilter, QueueItem, QueueOrder};
 use iris_core::library::{Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{Prepared, PreparedQueue, RemoteMediaRequest, Session};
 
 use super::AppModel;
 use crate::catalog::{
-    BookmarkAction, CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, StepAction,
-    StoreFlushIntent, StoreFlushReceipt,
+    BookmarkAction, CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket,
+    PlaylistImportOutcome, StepAction, StoreFlushIntent, StoreFlushReceipt,
+    default_playlist_export_dir,
 };
 use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::PluginBatchOutcome;
@@ -344,6 +345,18 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.clear_recent();
     }
 
+    pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
+        self.catalog.remove_recent(uri)
+    }
+
+    pub fn prune_missing_local_records(&mut self) -> usize {
+        let pruned = self.catalog.prune_missing_local_records();
+        if pruned > 0 {
+            self.rebuild_directory_rows();
+        }
+        pruned
+    }
+
     pub fn clear_progress(&mut self) -> usize {
         self.catalog.clear_progress()
     }
@@ -366,22 +379,69 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn clear_queue(&mut self) {
         self.catalog.clear_queue();
+        let _ = self.catalog.save_queue();
+    }
+
+    pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
+        let moved = self.catalog.move_queue_item(from, to);
+        if moved {
+            let _ = self.catalog.save_queue();
+        }
+        moved
+    }
+
+    pub fn insert_queue_next(&mut self, item: QueueItem) -> usize {
+        let cur = self.playback.session().current_media_uri();
+        let ix = self.catalog.insert_queue_next(cur.as_ref(), item);
+        let _ = self.catalog.save_queue();
+        ix
+    }
+
+    pub fn queue_order(&self) -> QueueOrder {
+        self.catalog.queue_order()
+    }
+
+    pub fn set_queue_order(&mut self, order: QueueOrder) {
+        self.catalog.set_queue_order(order);
+        let _ = self.catalog.save_queue();
+    }
+
+    pub fn cycle_queue_order(&mut self) -> QueueOrder {
+        let next = self.catalog.cycle_queue_order();
+        let _ = self.catalog.save_queue();
+        next
     }
 
     pub fn remove_queue_at(&mut self, ix: usize) -> Option<QueueItem> {
-        self.catalog.remove_queue_at(ix)
+        let removed = self.catalog.remove_queue_at(ix);
+        if removed.is_some() {
+            let _ = self.catalog.save_queue();
+        }
+        removed
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
-        self.catalog.remove_queue_uri(uri)
+        let removed = self.catalog.remove_queue_uri(uri);
+        if removed {
+            let _ = self.catalog.save_queue();
+        }
+        removed
     }
 
     pub fn push_queue_item(&mut self, item: QueueItem) -> bool {
-        self.catalog.push_queue_item(item)
+        let pushed = self.catalog.push_queue_item(item);
+        if pushed {
+            let _ = self.catalog.save_queue();
+        }
+        pushed
     }
 
     pub fn extend_queue_from_catalog(&mut self) -> usize {
-        self.catalog.extend_queue_from_catalog()
+        let added = self.catalog.extend_queue_from_catalog();
+        if added > 0 {
+            let _ = self.catalog.save_queue();
+        }
+        added
     }
 
     pub fn extend_queue_with_idle_check(
@@ -389,7 +449,28 @@ impl<S: SessionPort> AppModel<S> {
         items: Vec<QueueItem>,
         idle: bool,
     ) -> (usize, Option<QueueItem>) {
-        self.catalog.extend_queue_with_idle_check(items, idle)
+        let out = self.catalog.extend_queue_with_idle_check(items, idle);
+        if out.0 > 0 {
+            let _ = self.catalog.save_queue();
+        }
+        out
+    }
+
+    pub fn import_playlist_items(
+        &mut self,
+        items: Vec<QueueItem>,
+        skipped: usize,
+        idle: bool,
+    ) -> PlaylistImportOutcome {
+        self.catalog.import_playlist_items(items, skipped, idle)
+    }
+
+    pub fn queue_items_snapshot(&self) -> Vec<QueueItem> {
+        self.catalog.queue_items_snapshot()
+    }
+
+    pub fn default_playlist_export_dir(&self) -> PathBuf {
+        default_playlist_export_dir(self.catalog.local_dir().folder())
     }
 
     pub fn prioritized_filmstrip_window(&self) -> Vec<PathBuf> {
@@ -428,8 +509,9 @@ impl AppModel<Session> {
             Err(error) => {
                 let now_playing = self.playback.on_media_open_failed(now);
                 self.rebuild_directory_rows();
+                let prefix = self.active_locale.pick("无法打开", "Unable to open");
                 MediaOpenCommit::Failed {
-                    message: format!("无法打开 · {error}"),
+                    message: format!("{prefix} · {error}"),
                     is_error_toast: false,
                     now_playing,
                 }
@@ -450,13 +532,20 @@ impl AppModel<Session> {
             let now_playing = self.playback.on_media_open_failed(now);
             self.rebuild_directory_rows();
             return MediaOpenCommit::Failed {
-                message: "所选项目中没有可播放的媒体".into(),
+                message: self
+                    .active_locale
+                    .pick(
+                        "所选项目中没有可播放的媒体",
+                        "No playable media in selection",
+                    )
+                    .into(),
                 is_error_toast: false,
                 now_playing,
             };
         };
         let count = prepared.entries().len();
         self.catalog.replace_queue_from_entries(prepared.entries());
+        let _ = self.catalog.save_queue();
         let resume = self
             .catalog
             .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
@@ -476,8 +565,9 @@ impl AppModel<Session> {
             Err(error) => {
                 let now_playing = self.playback.on_media_open_failed(now);
                 self.rebuild_directory_rows();
+                let prefix = self.active_locale.pick("无法打开", "Unable to open");
                 MediaOpenCommit::Failed {
-                    message: format!("无法打开 · {error}"),
+                    message: format!("{prefix} · {error}"),
                     is_error_toast: false,
                     now_playing,
                 }
@@ -518,7 +608,13 @@ impl AppModel<Session> {
                 log::warn!("open_remote failed: {error:#}");
                 let now_playing = self.playback.on_media_open_failed(now);
                 MediaOpenCommit::Failed {
-                    message: "无法打开远程流，请检查地址与网络状态".into(),
+                    message: self
+                        .active_locale
+                        .pick(
+                            "无法打开远程流，请检查地址与网络状态",
+                            "Failed to open stream; check the URL and network connection",
+                        )
+                        .into(),
                     is_error_toast: true,
                     now_playing,
                 }

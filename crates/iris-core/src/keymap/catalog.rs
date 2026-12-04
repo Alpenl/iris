@@ -12,6 +12,7 @@ pub enum KeymapScheme {
     IrisDefault,
     MpvClassic,
     PotPlayer,
+    Iina,
 }
 
 impl KeymapScheme {
@@ -19,6 +20,7 @@ impl KeymapScheme {
         KeymapScheme::IrisDefault,
         KeymapScheme::MpvClassic,
         KeymapScheme::PotPlayer,
+        KeymapScheme::Iina,
     ];
 }
 
@@ -42,6 +44,7 @@ pub struct ActionEntry {
     pub default_key: &'static str,
     pub mpv_key: &'static str,
     pub pot_key: &'static str,
+    pub iina_key: &'static str,
 }
 
 impl ActionEntry {
@@ -50,6 +53,7 @@ impl ActionEntry {
             KeymapScheme::IrisDefault => self.default_key,
             KeymapScheme::MpvClassic => self.mpv_key,
             KeymapScheme::PotPlayer => self.pot_key,
+            KeymapScheme::Iina => self.iina_key,
         }
     }
 
@@ -68,12 +72,30 @@ impl ActionEntry {
             return &[];
         }
         match self.id {
-            "toggle_pause" | "seek_back" | "seek_forward" | "seek_back_large"
-            | "seek_forward_large" | "volume_up" | "volume_down" | "toggle_mute" | "speed_down"
-            | "speed_up" | "reset_speed" | "toggle_loop" | "cycle_ab_loop" | "clear_ab_loop" => {
-                &["Viewport && media == video", "Viewport && media == audio"]
-            }
-            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" => {
+            "toggle_pause"
+            | "seek_back"
+            | "seek_forward"
+            | "seek_back_large"
+            | "seek_forward_large"
+            | "volume_up"
+            | "volume_down"
+            | "toggle_mute"
+            | "speed_down"
+            | "speed_up"
+            | "reset_speed"
+            | "toggle_loop"
+            | "cycle_ab_loop"
+            | "clear_ab_loop"
+            | "audio_delay_back"
+            | "audio_delay_forward"
+            | "audio_delay_reset"
+            | "load_subtitle"
+            | "jump_to_time"
+            | "add_time_marker"
+            | "prev_time_marker"
+            | "next_time_marker" => &["Viewport && media == video", "Viewport && media == audio"],
+            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" | "fit_image"
+            | "zoom_in" | "zoom_out" => {
                 &["Viewport && media == video", "Viewport && media == image"]
             }
             "quit" | "open_settings" => {
@@ -98,6 +120,7 @@ impl ActionEntry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn act(
     id: &'static str,
     category: ActionCategory,
@@ -105,6 +128,7 @@ const fn act(
     default_key: &'static str,
     mpv_key: &'static str,
     pot_key: &'static str,
+    iina_key: &'static str,
 ) -> ActionEntry {
     ActionEntry {
         id,
@@ -113,6 +137,7 @@ const fn act(
         default_key,
         mpv_key,
         pot_key,
+        iina_key,
     }
 }
 
@@ -132,9 +157,25 @@ const CTX_WS_SAFE: &str = "Workspace && !TextInput";
 /// Complete catalog of bindable core player actions.
 pub const ACTIONS: &[ActionEntry] = &[
     // Playback & timeline
-    act("toggle_pause", C_PLAY, CTX_VID, "space", "space", "space"),
-    act("seek_back", C_PLAY, CTX_VID, "left", "left", "left"),
-    act("seek_forward", C_PLAY, CTX_VID, "right", "right", "right"),
+    act(
+        "toggle_pause",
+        C_PLAY,
+        CTX_VID,
+        "space",
+        "space",
+        "space",
+        "space",
+    ),
+    act("seek_back", C_PLAY, CTX_VID, "left", "left", "left", "left"),
+    act(
+        "seek_forward",
+        C_PLAY,
+        CTX_VID,
+        "right",
+        "right",
+        "right",
+        "right",
+    ),
     act(
         "seek_back_large",
         C_PLAY,
@@ -142,6 +183,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-left",
         "down",
         "alt-left",
+        "shift-left",
     ),
     act(
         "seek_forward_large",
@@ -150,11 +192,12 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-right",
         "up",
         "alt-right",
+        "shift-right",
     ),
-    act("frame_back", C_PLAY, CTX_VID, ",", ",", "d"),
-    act("frame_forward", C_PLAY, CTX_VID, ".", ".", "f"),
-    act("speed_down", C_PLAY, CTX_VID, "[", "[", "x"),
-    act("speed_up", C_PLAY, CTX_VID, "]", "]", "c"),
+    act("frame_back", C_PLAY, CTX_VID, ",", ",", "d", ","),
+    act("frame_forward", C_PLAY, CTX_VID, ".", ".", "f", "."),
+    act("speed_down", C_PLAY, CTX_VID, "[", "[", "x", "["),
+    act("speed_up", C_PLAY, CTX_VID, "]", "]", "c", "]"),
     act(
         "reset_speed",
         C_PLAY,
@@ -162,12 +205,22 @@ pub const ACTIONS: &[ActionEntry] = &[
         "backspace",
         "backspace",
         "z",
+        "backspace",
     ),
-    act("toggle_loop", C_PLAY, CTX_VID, "l", "shift-l", "alt-l"),
+    act(
+        "toggle_loop",
+        C_PLAY,
+        CTX_VID,
+        "l",
+        "shift-l",
+        "alt-l",
+        "secondary-l",
+    ),
     act(
         "cycle_ab_loop",
         C_PLAY,
         CTX_VID,
+        "ctrl-shift-l",
         "ctrl-shift-l",
         "ctrl-shift-l",
         "ctrl-shift-l",
@@ -179,6 +232,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         "ctrl-alt-shift-l",
         "ctrl-alt-shift-l",
         "ctrl-alt-shift-l",
+        "ctrl-alt-shift-l",
     ),
     act(
         "prev_chapter",
@@ -187,6 +241,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-[",
         "pageup",
         "shift-pageup",
+        "shift-[",
     ),
     act(
         "next_chapter",
@@ -195,19 +250,57 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-]",
         "pagedown",
         "shift-pagedown",
+        "shift-]",
+    ),
+    act(
+        "jump_to_time",
+        C_PLAY,
+        CTX_VID,
+        "secondary-g",
+        "secondary-g",
+        "g",
+        "secondary-g",
+    ),
+    act(
+        "add_time_marker",
+        C_PLAY,
+        CTX_VID,
+        "shift-m",
+        "shift-m",
+        "shift-m",
+        "shift-m",
+    ),
+    act(
+        "prev_time_marker",
+        C_PLAY,
+        CTX_VID,
+        "alt-[",
+        "alt-[",
+        "alt-[",
+        "alt-[",
+    ),
+    act(
+        "next_time_marker",
+        C_PLAY,
+        CTX_VID,
+        "alt-]",
+        "alt-]",
+        "alt-]",
+        "alt-]",
     ),
     // Audio & subtitles
-    act("volume_up", C_AV, CTX_VID, "up", "0", "up"),
-    act("volume_down", C_AV, CTX_VID, "down", "9", "down"),
-    act("toggle_mute", C_AV, CTX_VID, "m", "m", "m"),
-    act("toggle_subs", C_AV, CTX_VID, "v", "v", "alt-h"),
-    act("cycle_sub", C_AV, CTX_VID, "j", "j", "l"),
+    act("volume_up", C_AV, CTX_VID, "up", "0", "up", "up"),
+    act("volume_down", C_AV, CTX_VID, "down", "9", "down", "down"),
+    act("toggle_mute", C_AV, CTX_VID, "m", "m", "m", "m"),
+    act("toggle_subs", C_AV, CTX_VID, "v", "v", "alt-h", "v"),
+    act("cycle_sub", C_AV, CTX_VID, "j", "j", "l", "shift-s"),
     act(
         "sub_seek_prev",
         C_AV,
         CTX_VID,
         "shift-,",
         "ctrl-left",
+        "shift-,",
         "shift-,",
     ),
     act(
@@ -217,9 +310,10 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-.",
         "ctrl-right",
         "shift-.",
+        "shift-.",
     ),
-    act("sub_delay_back", C_AV, CTX_VID, "z", "z", ","),
-    act("sub_delay_forward", C_AV, CTX_VID, "x", "x", "."),
+    act("sub_delay_back", C_AV, CTX_VID, "z", "z", ",", "z"),
+    act("sub_delay_forward", C_AV, CTX_VID, "x", "x", ".", "x"),
     act(
         "sub_delay_reset",
         C_AV,
@@ -227,11 +321,48 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-z",
         "ctrl-shift-z",
         "/",
+        "shift-z",
     ),
-    act("cycle_audio", C_AV, CTX_VID, "a", "3", "a"),
+    act("cycle_audio", C_AV, CTX_VID, "a", "3", "a", "a"),
+    act(
+        "audio_delay_back",
+        C_AV,
+        CTX_VID,
+        "alt-z",
+        "ctrl--",
+        "alt-,",
+        "alt-z",
+    ),
+    act(
+        "audio_delay_forward",
+        C_AV,
+        CTX_VID,
+        "alt-x",
+        "ctrl-=",
+        "alt-.",
+        "alt-x",
+    ),
+    act(
+        "audio_delay_reset",
+        C_AV,
+        CTX_VID,
+        "alt-shift-z",
+        "ctrl-shift-0",
+        "alt-/",
+        "alt-shift-z",
+    ),
+    act(
+        "load_subtitle",
+        C_AV,
+        CTX_VID,
+        "secondary-shift-o",
+        "secondary-shift-o",
+        "secondary-shift-o",
+        "secondary-shift-o",
+    ),
     // Video view & transform
-    act("cycle_aspect", C_VIEW, CTX_VID, "c", "shift-a", "f6"),
-    act("rotate_cw", C_VIEW, CTX_VID, "r", "alt-right", "alt-k"),
+    act("cycle_aspect", C_VIEW, CTX_VID, "c", "shift-a", "f6", "c"),
+    act("rotate_cw", C_VIEW, CTX_VID, "r", "alt-right", "alt-k", "r"),
     act(
         "rotate_ccw",
         C_VIEW,
@@ -239,19 +370,61 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-r",
         "alt-left",
         "alt-j",
+        "shift-r",
     ),
-    act("toggle_hflip", C_VIEW, CTX_VID, "h", "alt-h", "alt-m"),
-    act("toggle_vflip", C_VIEW, CTX_VID, "shift-h", "alt-v", "alt-v"),
+    act("toggle_hflip", C_VIEW, CTX_VID, "h", "alt-h", "alt-m", "h"),
+    act(
+        "toggle_vflip",
+        C_VIEW,
+        CTX_VID,
+        "shift-h",
+        "alt-v",
+        "alt-v",
+        "shift-h",
+    ),
     // Photo viewer
-    act("photo_prev", C_PHOTO, CTX_IMG, "left", "left", "left"),
-    act("photo_next", C_PHOTO, CTX_IMG, "right", "right", "right"),
-    act("toggle_image_size", C_PHOTO, CTX_IMG, "space", "1", "space"),
-    act("fit_image", C_PHOTO, CTX_IMG, "0", "0", "0"),
-    act("zoom_in", C_PHOTO, CTX_IMG, "=", "=", "="),
-    act("zoom_out", C_PHOTO, CTX_IMG, "-", "-", "-"),
-    act("toggle_filmstrip", C_PHOTO, CTX_IMG, "g", "g", "g"),
+    act(
+        "photo_prev",
+        C_PHOTO,
+        CTX_IMG,
+        "left",
+        "left",
+        "left",
+        "left",
+    ),
+    act(
+        "photo_next",
+        C_PHOTO,
+        CTX_IMG,
+        "right",
+        "right",
+        "right",
+        "right",
+    ),
+    act(
+        "toggle_image_size",
+        C_PHOTO,
+        CTX_IMG,
+        "space",
+        "1",
+        "space",
+        "space",
+    ),
+    act("fit_image", C_PHOTO, CTX_IMG, "0", "alt-0", "0", "0"),
+    act("zoom_in", C_PHOTO, CTX_IMG, "=", "=", "=", "="),
+    act("zoom_out", C_PHOTO, CTX_IMG, "-", "-", "-", "-"),
+    act("toggle_filmstrip", C_PHOTO, CTX_IMG, "g", "g", "g", "g"),
+    act("toggle_slideshow", C_PHOTO, CTX_IMG, "p", "p", "p", "p"),
     // Files & list
-    act("open_prev", C_FILE, CTX_VP, "pageup", "shift-,", "pageup"),
+    act(
+        "open_prev",
+        C_FILE,
+        CTX_VP,
+        "pageup",
+        "shift-,",
+        "pageup",
+        "secondary-left",
+    ),
     act(
         "open_next",
         C_FILE,
@@ -259,6 +432,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         "pagedown",
         "shift-.",
         "pagedown",
+        "secondary-right",
     ),
     act(
         "open_file",
@@ -267,11 +441,13 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-o",
         "secondary-o",
         "f3",
+        "secondary-o",
     ),
     act(
         "open_url",
         C_FILE,
         CTX_WS,
+        "secondary-u",
         "secondary-u",
         "secondary-u",
         "secondary-u",
@@ -283,6 +459,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-r",
         "secondary-r",
         "secondary-r",
+        "secondary-r",
     ),
     act(
         "toggle_search",
@@ -291,8 +468,9 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-f",
         "secondary-f",
         "secondary-f",
+        "secondary-f",
     ),
-    act("toggle_favorite", C_FILE, CTX_VP, "s", "shift-f", "b"),
+    act("toggle_favorite", C_FILE, CTX_VP, "s", "shift-f", "b", "b"),
     act(
         "take_screenshot",
         C_FILE,
@@ -300,10 +478,27 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-s",
         "s",
         "secondary-e",
+        "secondary-s",
     ),
     // Window & workspace
-    act("toggle_directory", C_WIN, CTX_WS_SAFE, "tab", "tab", "f7"),
-    act("toggle_fullscreen", C_WIN, CTX_WS_SAFE, "f", "f", "enter"),
+    act(
+        "toggle_directory",
+        C_WIN,
+        CTX_WS_SAFE,
+        "tab",
+        "tab",
+        "f7",
+        "tab",
+    ),
+    act(
+        "toggle_fullscreen",
+        C_WIN,
+        CTX_WS_SAFE,
+        "f",
+        "f",
+        "enter",
+        "f",
+    ),
     act(
         "toggle_always_on_top",
         C_WIN,
@@ -311,12 +506,14 @@ pub const ACTIONS: &[ActionEntry] = &[
         "t",
         "shift-t",
         "t",
+        "secondary-shift-t",
     ),
-    act("toggle_info", C_WIN, CTX_VP, "i", "i", "tab"),
+    act("toggle_info", C_WIN, CTX_VP, "i", "i", "tab", "i"),
     act(
         "open_palette",
         C_WIN,
         CTX_WS,
+        "secondary-p",
         "secondary-p",
         "secondary-p",
         "secondary-p",
@@ -328,9 +525,26 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-,",
         "secondary-,",
         "f5",
+        "secondary-,",
     ),
-    act("cycle_preset", C_WIN, CTX_WS, "alt-w", "alt-w", "alt-w"),
-    act("quit", C_WIN, CTX_WS, "secondary-q", "q", "secondary-q"),
+    act(
+        "cycle_preset",
+        C_WIN,
+        CTX_WS,
+        "alt-w",
+        "alt-w",
+        "alt-w",
+        "alt-w",
+    ),
+    act(
+        "quit",
+        C_WIN,
+        CTX_WS,
+        "secondary-q",
+        "q",
+        "secondary-q",
+        "secondary-q",
+    ),
 ];
 
 pub fn actions() -> &'static [ActionEntry] {

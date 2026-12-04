@@ -8,13 +8,48 @@ use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::SPEED_STEPS;
+use iris_core::library::Kind;
+use iris_core::player::{SPEED_STEPS, TrackKind};
+use iris_core::preset::PresetCaptureScope;
 
 use super::WindowShell;
+use super::actions::{
+    AddTimeMarker, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip, ToggleInfo, ToggleSlideshow,
+    ToggleVFlip,
+};
 use super::kit::list_row::select_row;
-use super::state::PopoverKind;
+use super::nav::ListCursor;
+use super::state::{BuiltinDialog, PopoverKind, SettingsTab};
 use super::views::model_listener;
 use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
+
+enum PopoverAction {
+    ToggleSubtitles,
+    SelectSubtitle(i64),
+    LoadExternalSubtitle,
+    SelectAudioTrack(i64),
+    SelectAudioDevice { name: String, osd_label: String },
+    SetSpeed(f64),
+    SelectVariant { id: String, label: String },
+    ActivatePreset(String),
+    SaveNewPreset,
+    UpdateCurrentPreset(String),
+    ManagePresets,
+    ToggleSlideshow,
+    RotateCw,
+    ToggleHFlip,
+    ToggleVFlip,
+    JumpToTime,
+    AddTimeMarker,
+    TakeScreenshot,
+    ToggleInfo,
+    SelectChapter(usize),
+}
+
+struct PopoverEntry {
+    label: SharedString,
+    action: PopoverAction,
+}
 
 pub(super) fn popover_header(
     title: &'static str,
@@ -57,7 +92,6 @@ pub(super) fn render_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let is_top_anchored = kind == PopoverKind::Presets;
 
     let base_pop_w: f32 = match kind {
         PopoverKind::Speed => 172.,
@@ -76,11 +110,15 @@ pub(super) fn render_popover(
     let vh = f32::from(win_sz.height);
     let pop_w = base_pop_w.min((vw - 16.).max(140.));
 
-    let anchor = if is_top_anchored && fullscreen {
+    let anchor = if kind == PopoverKind::Presets && fullscreen {
         None
     } else {
         m.popover_anchor(kind)
     };
+    let is_top_anchored = anchor.map_or(kind == PopoverKind::Presets, |ab| {
+        let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
+        center_y < vh * 0.5
+    });
     let left_px = anchor.map(|ab| {
         let btn_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
         let max_l = (vw - pop_w - 8.).max(8.);
@@ -117,6 +155,16 @@ pub(super) fn render_popover(
         PopoverKind::Variants => render_variants_popover(model, t, cx).into_any_element(),
     };
 
+    let kb_bar = if matches!(kind, PopoverKind::Speed | PopoverKind::Variants)
+        || m.overlays.popover_index.is_none()
+    {
+        None
+    } else {
+        let entries = m.popover_entries(kind);
+        ListCursor::clamp(m.overlays.popover_index, entries.len())
+            .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
+    };
+
     let mut base = div()
         .id("popover")
         .absolute()
@@ -132,7 +180,39 @@ pub(super) fn render_popover(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(content);
+        .child(content)
+        .when_some(kb_bar, |d, (ix, total, label)| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .bg(t.hover)
+                    .border_t_1()
+                    .border_color(t.accent)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(t.text_sm)
+                            .text_color(t.text)
+                            .child(format!("▸ {label}")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(t.text_xs)
+                            .text_color(t.accent)
+                            .child(format!("{}/{total} · Enter", ix + 1)),
+                    ),
+            )
+        });
 
     let panel = if is_top_anchored {
         base = base.top(px(margin_v));
@@ -158,6 +238,7 @@ pub(super) fn render_popover(
             MouseButton::Left,
             model_listener(model, |this, _, _, cx| {
                 this.overlays.popover = None;
+                this.overlays.popover_index = None;
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -166,6 +247,7 @@ pub(super) fn render_popover(
             MouseButton::Right,
             model_listener(model, |this, _, _, cx| {
                 this.overlays.popover = None;
+                this.overlays.popover_index = None;
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -175,64 +257,333 @@ pub(super) fn render_popover(
 }
 
 impl WindowShell {
-    pub(super) fn handle_popover_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    fn popover_entries(&self, kind: PopoverKind) -> Vec<PopoverEntry> {
+        let loc = self.ui_locale();
+        let mut out = Vec::new();
+        match kind {
+            PopoverKind::Subtitles => {
+                let session = self.playback_view();
+                let visible = session.state().subs_visible;
+                out.push(PopoverEntry {
+                    label: if visible {
+                        loc.pick("隐藏字幕", "Hide Subtitles")
+                    } else {
+                        loc.pick("字幕已关闭", "Subtitles Off")
+                    }
+                    .into(),
+                    action: PopoverAction::ToggleSubtitles,
+                });
+                for tr in session.tracks_of(TrackKind::Sub) {
+                    out.push(PopoverEntry {
+                        label: super::strings::chrome::track_label(loc, tr).into(),
+                        action: PopoverAction::SelectSubtitle(tr.id),
+                    });
+                }
+                out.push(PopoverEntry {
+                    label: loc
+                        .pick("+ 加载外挂字幕…", "+ Load External Subtitle…")
+                        .into(),
+                    action: PopoverAction::LoadExternalSubtitle,
+                });
+            }
+            PopoverKind::Audio => {
+                let session = self.playback_view();
+                for tr in session.tracks_of(TrackKind::Audio) {
+                    out.push(PopoverEntry {
+                        label: super::strings::chrome::track_label(loc, tr).into(),
+                        action: PopoverAction::SelectAudioTrack(tr.id),
+                    });
+                }
+                for dev in self.playback().audio_devices() {
+                    let label = super::strings::chrome::audio_device_label(loc, dev, false);
+                    out.push(PopoverEntry {
+                        label: label.clone().into(),
+                        action: PopoverAction::SelectAudioDevice {
+                            name: dev.name.clone(),
+                            osd_label: label,
+                        },
+                    });
+                }
+            }
+            PopoverKind::Speed => {
+                for &speed in SPEED_STEPS {
+                    out.push(PopoverEntry {
+                        label: format!("{speed:.2}×").into(),
+                        action: PopoverAction::SetSpeed(speed),
+                    });
+                }
+            }
+            PopoverKind::Variants => {
+                if let Some(meta) = self.plugins().active_stream_meta() {
+                    for v in &meta.variants {
+                        out.push(PopoverEntry {
+                            label: v.label.clone().into(),
+                            action: PopoverAction::SelectVariant {
+                                id: v.id.clone(),
+                                label: v.label.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+            PopoverKind::Presets => {
+                let active_id = if self.settings().active_preset.trim().is_empty() {
+                    "default".to_string()
+                } else {
+                    self.settings().active_preset.clone()
+                };
+                let active_is_custom = self.presets().get(&active_id).is_some_and(|p| !p.builtin);
+                for p in self.presets().list() {
+                    out.push(PopoverEntry {
+                        label: super::strings::presets::preset_name(loc, p)
+                            .to_string()
+                            .into(),
+                        action: PopoverAction::ActivatePreset(p.id.clone()),
+                    });
+                }
+                out.push(PopoverEntry {
+                    label: loc
+                        .pick(
+                            "+ 将当前状态保存为新预设…",
+                            "+ Save Current State as New Preset…",
+                        )
+                        .into(),
+                    action: PopoverAction::SaveNewPreset,
+                });
+                if active_is_custom {
+                    out.push(PopoverEntry {
+                        label: loc
+                            .pick(
+                                "↻ 将当前变更更新到此预设",
+                                "↻ Update This Preset from Current",
+                            )
+                            .into(),
+                        action: PopoverAction::UpdateCurrentPreset(active_id),
+                    });
+                }
+                out.push(PopoverEntry {
+                    label: loc.pick("管理全部预设…", "Manage All Presets…").into(),
+                    action: PopoverAction::ManagePresets,
+                });
+            }
+            PopoverKind::More => {
+                let session = self.playback_view();
+                let state = session.state();
+                let is_video = session.kind() == Some(Kind::Video);
+                let is_photo = session.kind() == Some(Kind::Photo);
+                let can_jump_time = matches!(session.kind(), Some(Kind::Video | Kind::Audio))
+                    && state.loaded
+                    && !state.is_live
+                    && state.duration.is_finite()
+                    && state.duration > 0.;
+                if is_photo {
+                    let active = self.catalog_ui.slideshow.is_active();
+                    out.push(PopoverEntry {
+                        label: if active {
+                            loc.pick("暂停幻灯片", "Pause Slideshow")
+                        } else {
+                            loc.pick("开始幻灯片", "Start Slideshow")
+                        }
+                        .into(),
+                        action: PopoverAction::ToggleSlideshow,
+                    });
+                }
+                out.push(PopoverEntry {
+                    label: super::strings::actions::action_title(loc, "rotate_cw").into(),
+                    action: PopoverAction::RotateCw,
+                });
+                out.push(PopoverEntry {
+                    label: super::strings::actions::action_title(loc, "toggle_hflip").into(),
+                    action: PopoverAction::ToggleHFlip,
+                });
+                out.push(PopoverEntry {
+                    label: super::strings::actions::action_title(loc, "toggle_vflip").into(),
+                    action: PopoverAction::ToggleVFlip,
+                });
+                if can_jump_time {
+                    out.push(PopoverEntry {
+                        label: super::strings::actions::action_title(loc, "jump_to_time").into(),
+                        action: PopoverAction::JumpToTime,
+                    });
+                    out.push(PopoverEntry {
+                        label: super::strings::actions::action_title(loc, "add_time_marker").into(),
+                        action: PopoverAction::AddTimeMarker,
+                    });
+                }
+                if is_video {
+                    out.push(PopoverEntry {
+                        label: super::strings::actions::action_title(loc, "take_screenshot").into(),
+                        action: PopoverAction::TakeScreenshot,
+                    });
+                }
+                out.push(PopoverEntry {
+                    label: super::strings::chrome::media_info_label(loc).into(),
+                    action: PopoverAction::ToggleInfo,
+                });
+                for (i, ch) in state.chapters.iter().enumerate() {
+                    out.push(PopoverEntry {
+                        label: super::strings::chrome::chapter_title(loc, i, &ch.title).into(),
+                        action: PopoverAction::SelectChapter(i),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn execute_popover_action(
+        &mut self,
+        action: PopoverAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PopoverAction::ToggleSubtitles => {
+                let out = self.app.playback_mut().toggle_subtitles();
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::SelectSubtitle(id) => {
+                let out = self.app.playback_mut().select_subtitle(id);
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::LoadExternalSubtitle => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.notify_ui(cx);
+                self.prompt_load_subtitles(cx);
+            }
+            PopoverAction::SelectAudioTrack(id) => {
+                let out = self.app.playback_mut().select_audio(id);
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::SelectAudioDevice { name, osd_label } => {
+                let loc = self.ui_locale();
+                let (out, wb) = self.app.set_audio_device(name);
+                self.apply_playback_action(out, cx);
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.show_osd(
+                    format!("{} · {osd_label}", loc.pick("音频输出", "Audio Output")),
+                    cx,
+                );
+                self.apply_workbench_changes(wb, None, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::SetSpeed(speed) => {
+                let out = self.app.playback_mut().set_speed(speed);
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::SelectVariant { id, label } => {
+                let loc = self.ui_locale();
+                self.switch_stream_variant(&id, cx);
+                self.overlays.popover_index = None;
+                self.show_osd(format!("{} · {label}", loc.pick("清晰度", "Quality")), cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::ActivatePreset(id) => {
+                self.overlays.popover_index = None;
+                self.activate_preset(&id, window, cx);
+            }
+            PopoverAction::SaveNewPreset => {
+                let scope = PresetCaptureScope::default();
+                self.open_builtin_dialog(BuiltinDialog::SavePreset { scope }, window, cx);
+            }
+            PopoverAction::UpdateCurrentPreset(id) => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                let scope = PresetCaptureScope::default();
+                self.update_preset_from_current(&id, scope, window, cx);
+            }
+            PopoverAction::ManagePresets => {
+                self.overlays.open_settings(Some(SettingsTab::Presets));
+                self.notify_ui(cx);
+            }
+            PopoverAction::ToggleSlideshow => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.toggle_slideshow(&ToggleSlideshow, window, cx);
+            }
+            PopoverAction::RotateCw => self.rotate_cw(&RotateCw, window, cx),
+            PopoverAction::ToggleHFlip => self.toggle_hflip(&ToggleHFlip, window, cx),
+            PopoverAction::ToggleVFlip => self.toggle_vflip(&ToggleVFlip, window, cx),
+            PopoverAction::JumpToTime => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.jump_to_time(&JumpToTime, window, cx);
+            }
+            PopoverAction::AddTimeMarker => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.add_time_marker(&AddTimeMarker, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::TakeScreenshot => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.take_screenshot(&TakeScreenshot, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::ToggleInfo => {
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.toggle_info(&ToggleInfo, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::SelectChapter(i) => {
+                let out = self.app.playback_mut().select_chapter(i);
+                self.overlays.popover = None;
+                self.overlays.popover_index = None;
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn handle_popover_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(kind) = self.overlays.popover else {
             return false;
         };
-        let len = match kind {
-            PopoverKind::Speed => SPEED_STEPS.len(),
-            PopoverKind::Variants => self
-                .plugins()
-                .active_stream_meta()
-                .map_or(0, |m| m.variants.len()),
-            _ => return false,
-        };
+        let mut entries = self.popover_entries(kind);
+        let len = entries.len();
         if len == 0 {
             return false;
         }
         match key {
             "up" | "down" => {
-                let next = match self.overlays.popover_index {
-                    Some(i) => {
-                        let d: isize = if key == "down" { 1 } else { -1 };
-                        (i as isize + d).rem_euclid(len as isize) as usize
-                    }
-                    None if key == "down" => 0,
-                    None => len - 1,
-                };
-                self.overlays.popover_index = Some(next);
+                let delta = if key == "down" { 1 } else { -1 };
+                self.overlays.popover_index =
+                    ListCursor::move_by(self.overlays.popover_index, delta, len);
+                self.notify_ui(cx);
+                true
+            }
+            "home" | "end" => {
+                self.overlays.popover_index = ListCursor::edge(key == "end", len);
                 self.notify_ui(cx);
                 true
             }
             "enter" => {
-                let Some(idx) = self.overlays.popover_index else {
+                let Some(idx) = ListCursor::clamp(self.overlays.popover_index, len) else {
                     return false;
                 };
-                match kind {
-                    PopoverKind::Speed => {
-                        if let Some(&speed) = SPEED_STEPS.get(idx) {
-                            let out = self.app.playback_mut().set_speed(speed);
-                            self.overlays.popover = None;
-                            self.overlays.popover_index = None;
-                            self.apply_playback_action(out, cx);
-                            self.notify_ui(cx);
-                        }
-                    }
-                    PopoverKind::Variants => {
-                        let chosen = self
-                            .plugins()
-                            .active_stream_meta()
-                            .and_then(|m| m.variants.get(idx))
-                            .map(|v| (v.id.clone(), v.label.clone()));
-                        if let Some((vid, vlabel)) = chosen {
-                            self.switch_stream_variant(&vid, cx);
-                            self.overlays.popover_index = None;
-                            self.show_osd(format!("清晰度 · {vlabel}"), cx);
-                            self.notify_ui(cx);
-                        }
-                    }
-                    _ => return false,
-                }
+                let entry = entries.swap_remove(idx);
+                self.execute_popover_action(entry.action, window, cx);
                 true
             }
             _ => false,
@@ -242,6 +593,7 @@ impl WindowShell {
 
 fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let current = m.playback_view().state().speed;
     let focused_ix = m.overlays.popover_index;
     let speed_hint = m.key_hint("speed_up");
@@ -272,7 +624,11 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .child(popover_header("播放速度", speed_hint, t))
+        .child(popover_header(
+            loc.pick("播放速度", "Playback Speed"),
+            speed_hint,
+            t,
+        ))
         .child(
             div()
                 .id("speed-list")
@@ -292,6 +648,7 @@ fn render_variants_popover(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let (variants, active_var) = match m.plugins().active_stream_meta() {
         Some(meta) => (meta.variants.clone(), meta.active_variant.clone()),
         None => (Vec::new(), None),
@@ -317,8 +674,10 @@ fn render_variants_popover(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
+            let loc = this.ui_locale();
             this.switch_stream_variant(&vid, cx);
-            this.show_osd(format!("清晰度 · {vlabel}"), cx);
+            this.overlays.popover_index = None;
+            this.show_osd(format!("{} · {vlabel}", loc.pick("清晰度", "Quality")), cx);
             this.notify_ui(cx);
         }))
     });
@@ -329,7 +688,11 @@ fn render_variants_popover(
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .child(popover_header("清晰度与线路", None, t))
+        .child(popover_header(
+            loc.pick("清晰度与线路", "Quality & Stream"),
+            None,
+            t,
+        ))
         .child(
             div()
                 .id("variants-list")
@@ -348,7 +711,10 @@ fn render_variants_popover(
                             .py(px(8.))
                             .text_size(t.text_sm)
                             .text_color(t.text_faint)
-                            .child("当前流没有可切换的清晰度档位"),
+                            .child(loc.pick(
+                                "当前流没有可切换的清晰度档位",
+                                "No switchable quality variants for this stream",
+                            )),
                     )
                 }),
         )

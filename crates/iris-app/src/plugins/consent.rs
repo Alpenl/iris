@@ -10,7 +10,7 @@ use iris_api::v2::{ErrorCode, Generation, Id};
 use iris_plugin_host::{OriginSummary, ReviewSummary, WindowSession};
 
 use super::modal::PluginModalState;
-use super::ports::{PluginBatchOutcome, error_code_label};
+use super::ports::PluginBatchOutcome;
 
 /// Maximum duration an unapproved package installation review remains open before auto-dismissal.
 pub const REVIEW_EXPIRY: Duration = Duration::from_secs(300);
@@ -57,21 +57,38 @@ impl HostConsentState {
         true
     }
 
-    pub fn review_package(window: &WindowSession, path: PathBuf) -> PluginBatchOutcome {
+    pub fn review_package(
+        window: &WindowSession,
+        path: PathBuf,
+        locale: iris_core::locale::UiLocale,
+    ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if path
             .extension()
             .is_none_or(|e| !e.eq_ignore_ascii_case("irisplugin"))
         {
-            out.push_toast("请选择 .irisplugin 插件包", false);
+            out.push_toast(
+                locale.pick(
+                    "请选择 .irisplugin 插件包",
+                    "Please choose an .irisplugin package",
+                ),
+                false,
+            );
             return out;
         }
         match window.review_package(path) {
-            Ok(_) => out.push_toast("正在验证插件包…", false),
+            Ok(_) => out.push_toast(
+                locale.pick("正在验证插件包…", "Verifying plugin package…"),
+                false,
+            ),
             Err(error) => {
                 log::warn!("plugin review rejected: {error:?}");
+                let prefix = locale.pick("无法审核插件包", "Cannot review plugin package");
                 out.push_toast(
-                    format!("无法审核插件包 · {}", error_code_label(error)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(locale, error)
+                    ),
                     true,
                 );
             }
@@ -151,6 +168,7 @@ impl HostConsentState {
         plugin_id: &str,
         has_active_modal: bool,
         modal: &mut PluginModalState,
+        locale: iris_core::locale::UiLocale,
     ) -> PluginBatchOutcome {
         if let Some(old) = self.review.take() {
             self.consent_busy.remove(&old.id);
@@ -162,7 +180,11 @@ impl HostConsentState {
             modal.mark_focus_pending();
             out.domain.modal_changed = true;
         }
-        out.push_toast(format!("已安装 {plugin_id}"), false);
+        let msg = match locale {
+            iris_core::locale::UiLocale::ZhHans => format!("已安装 {plugin_id}"),
+            iris_core::locale::UiLocale::En => format!("Installed {plugin_id}"),
+        };
+        out.push_toast(msg, false);
         out
     }
 
@@ -230,7 +252,11 @@ impl HostConsentState {
         out
     }
 
-    pub fn approve_front(&mut self, window: &WindowSession) -> PluginBatchOutcome {
+    pub fn approve_front(
+        &mut self,
+        window: &WindowSession,
+        locale: iris_core::locale::UiLocale,
+    ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let (target_id, result) = if let Some(origin) = &self.origin {
             if self.consent_busy.contains(&origin.id) {
@@ -263,7 +289,14 @@ impl HostConsentState {
             Err(error) => {
                 log::warn!("host consent submit failed: {error:?}");
                 out.domain.consent_changed = true;
-                out.push_toast(format!("授权未提交 · {}", error_code_label(error)), true);
+                let prefix = locale.pick("授权未提交", "Authorization not submitted");
+                out.push_toast(
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(locale, error)
+                    ),
+                    true,
+                );
             }
         }
         out

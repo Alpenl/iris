@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{RenderImage, ScrollHandle, SharedString, UniformListScrollHandle};
+use iris_app::LayoutZone;
+use iris_core::keymap::ConflictTarget;
 use iris_core::preset::PresetCaptureScope;
+use iris_core::store::ColorLabel;
 
 use super::chrome::DirectoryPopup;
 use super::context_menu::ContextMenu;
@@ -31,6 +34,7 @@ pub(crate) enum PopoverKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsTab {
     Appearance,
+    Layout,
     Presets,
     Playback,
     Tracks,
@@ -39,10 +43,17 @@ pub(crate) enum SettingsTab {
     Shortcuts,
 }
 
-/// Host built-in lightweight modals (`OpenUrl`, `InstallGithubPlugin`, `SavePreset`, `ConfirmUninstallPlugin`).
+/// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `SavePreset`, `ConfirmUninstallPlugin`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
     OpenUrl,
+    JumpToTime,
+    EditTimeMarker {
+        id: String,
+        position_ms: u64,
+        label: String,
+        color: Option<ColorLabel>,
+    },
     InstallGithubPlugin,
     SavePreset {
         scope: PresetCaptureScope,
@@ -79,10 +90,67 @@ pub(super) enum EscapeStep {
 pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
+    pub(in crate::ui) dir_focus_index: Option<usize>,
+    pub(in crate::ui) queue_scroll: UniformListScrollHandle,
+    pub(in crate::ui) recent_history_collapsed: bool,
+    pub(in crate::ui) slideshow: iris_app::SlideshowState,
+    pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
+}
+
+/// Structured shortcut recording conflict kept alive until dismissed or resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutConflictInfo {
+    pub(super) message: String,
+    pub(super) target_id: String,
+    pub(super) context_pred: String,
+    pub(super) canonical: String,
+    pub(super) display: String,
+    pub(super) conflict_target: ConflictTarget,
+}
+
+/// Action picker tab in the Layout Editor's visual `ActionButton` builder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LayoutActionCategory {
+    #[default]
+    Playback,
+    AudioSub,
+    View,
+    Photo,
+    Files,
+    Window,
+    Plugins,
+}
+
+/// Working draft for creating or editing a custom `LayoutItem::ActionButton`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LayoutActionDraft {
+    pub(super) editing_slot: Option<usize>,
+    pub(super) action: String,
+    pub(super) alt_action: Option<String>,
+    pub(super) icon: Option<String>,
+    pub(super) label_seed: String,
+    pub(super) priority: u8,
+    pub(super) picking_alt: bool,
+    pub(super) category: LayoutActionCategory,
+}
+
+impl Default for LayoutActionDraft {
+    fn default() -> Self {
+        Self {
+            editing_slot: None,
+            action: "take_screenshot".to_string(),
+            alt_action: None,
+            icon: Some("camera".to_string()),
+            label_seed: String::new(),
+            priority: 1,
+            picking_alt: false,
+            category: LayoutActionCategory::Playback,
+        }
+    }
 }
 
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
@@ -90,17 +158,25 @@ pub(super) struct OverlayState {
     pub(super) dir_popup: DirectoryPopup,
     pub(super) settings_open: bool,
     pub(super) settings_tab: SettingsTab,
+    pub(super) settings_search_index: Option<usize>,
+    pub(super) settings_tab_kb_focused: bool,
+    pub(super) layout_editor_zone: LayoutZone,
+    pub(super) layout_editor_row: usize,
+    pub(super) layout_editor_selected_slot: Option<usize>,
+    pub(super) layout_action_builder_open: bool,
+    pub(super) layout_action_draft: LayoutActionDraft,
     pub(super) info_open: bool,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
     pub(super) context_menu: Option<ContextMenu>,
+    pub(super) context_menu_index: Option<usize>,
     pub(super) palette_open: bool,
     pub(super) palette_index: usize,
     pub(super) palette_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
     pub(super) dialog_error: Option<SharedString>,
     pub(super) recording_shortcut: Option<(String, String)>,
-    pub(super) shortcut_conflict: Option<String>,
+    pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
 }
@@ -111,10 +187,18 @@ impl Default for OverlayState {
             dir_popup: DirectoryPopup::Hidden,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
+            settings_search_index: None,
+            settings_tab_kb_focused: false,
+            layout_editor_zone: LayoutZone::DockVideo,
+            layout_editor_row: 0,
+            layout_editor_selected_slot: None,
+            layout_action_builder_open: false,
+            layout_action_draft: LayoutActionDraft::default(),
             info_open: false,
             popover: None,
             popover_index: None,
             context_menu: None,
+            context_menu_index: None,
             palette_open: false,
             palette_index: 0,
             palette_scroll: ScrollHandle::new(),
@@ -145,6 +229,7 @@ impl OverlayState {
         self.popover = None;
         self.popover_index = None;
         self.context_menu = None;
+        self.context_menu_index = None;
     }
 
     pub(super) fn close_variants_popover(&mut self) {
@@ -181,8 +266,12 @@ impl OverlayState {
         self.popover = None;
         self.popover_index = None;
         self.settings_open = false;
+        self.settings_search_index = None;
+        self.settings_tab_kb_focused = false;
+        self.layout_action_builder_open = false;
         self.palette_open = false;
         self.context_menu = None;
+        self.context_menu_index = None;
         self.dialog = None;
         self.dialog_error = None;
         self.recording_shortcut = None;
@@ -202,6 +291,9 @@ impl OverlayState {
     pub(super) fn toggle_settings(&mut self) -> bool {
         if self.settings_open {
             self.settings_open = false;
+            self.settings_search_index = None;
+            self.settings_tab_kb_focused = false;
+            self.layout_action_builder_open = false;
             self.recording_shortcut = None;
         } else {
             self.open_settings(None);
@@ -221,6 +313,7 @@ impl OverlayState {
 
     pub(super) fn toggle_popover(&mut self, kind: PopoverKind) {
         self.context_menu = None;
+        self.context_menu_index = None;
         self.palette_open = false;
         self.dialog = None;
         self.dialog_error = None;
@@ -230,6 +323,8 @@ impl OverlayState {
         } else {
             self.popover = Some(kind);
             self.settings_open = false;
+            self.settings_search_index = None;
+            self.settings_tab_kb_focused = false;
             self.recording_shortcut = None;
         }
     }
@@ -239,9 +334,12 @@ impl OverlayState {
         self.popover_index = None;
         self.palette_open = false;
         self.settings_open = false;
+        self.settings_search_index = None;
+        self.settings_tab_kb_focused = false;
         self.dialog = None;
         self.dialog_error = None;
         self.recording_shortcut = None;
+        self.context_menu_index = None;
         self.context_menu = Some(menu);
     }
 
@@ -255,6 +353,7 @@ impl OverlayState {
         self.popover = None;
         self.popover_index = None;
         self.context_menu = None;
+        self.context_menu_index = None;
         self.palette_open = false;
         self.recording_shortcut = None;
         self.dialog_error = None;
@@ -283,11 +382,34 @@ impl OverlayState {
             buffers.palette_input.clear();
             EscapeStep::ClosePalette
         } else if self.settings_open {
-            self.settings_open = false;
-            EscapeStep::CloseSettings
+            if let Some(key) = buffers
+                .active_form_key
+                .clone()
+                .filter(|k| k.starts_with("settings:"))
+            {
+                if (key == "settings:global-search" || key == "settings:shortcut-filter")
+                    && let Some(st) = buffers.form_fields.get_mut(&key)
+                    && !st.is_empty()
+                {
+                    st.clear();
+                    if key == "settings:global-search" {
+                        self.settings_search_index = None;
+                    }
+                } else {
+                    buffers.active_form_key = None;
+                }
+                EscapeStep::BlurSidebarForm
+            } else {
+                self.settings_open = false;
+                self.settings_search_index = None;
+                self.settings_tab_kb_focused = false;
+                EscapeStep::CloseSettings
+            }
         } else if self.context_menu.take().is_some() {
+            self.context_menu_index = None;
             EscapeStep::CloseContextMenu
         } else if self.popover.take().is_some() {
+            self.popover_index = None;
             EscapeStep::ClosePopover
         } else if self.info_open {
             self.info_open = false;
@@ -316,7 +438,21 @@ impl OverlayState {
     }
 }
 
-/// Timeline scrubbing, volume dragging, wheel damping, and double-click debounce.
+/// Which virtualized sidebar list owns an active pointer scrollbar drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum ScrollbarTarget {
+    Files,
+    Queue,
+}
+
+/// Active window-captured pointer drag state for a virtual list scrollbar thumb.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct ScrollbarDrag {
+    pub(in crate::ui) target: ScrollbarTarget,
+    pub(in crate::ui) grab_offset: f32,
+}
+
+/// Timeline scrubbing, volume/scrollbar dragging, wheel damping, and double-click debounce.
 pub(super) struct ScrubState {
     pub(super) timeline_hover: bool,
     pub(super) seeking: bool,
@@ -325,6 +461,7 @@ pub(super) struct ScrubState {
     pub(super) seek_preview_timeout: Option<gpui::Task<()>>,
     pub(super) last_seek_drag: Instant,
     pub(super) dragging_volume: bool,
+    pub(in crate::ui) scrollbar_drag: Option<ScrollbarDrag>,
     pub(super) wheel_accum: f64,
     pub(super) click_seq: u64,
 }
@@ -339,6 +476,7 @@ impl Default for ScrubState {
             seek_preview_timeout: None,
             last_seek_drag: Instant::now(),
             dragging_volume: false,
+            scrollbar_drag: None,
             wheel_accum: 0.,
             click_seq: 0,
         }

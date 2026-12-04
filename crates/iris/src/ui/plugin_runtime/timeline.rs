@@ -16,6 +16,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         return Vec::new();
     }
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let Some((heat, skip)) = m.plugins().timeline_ranges() else {
         return Vec::new();
     };
@@ -56,7 +57,10 @@ pub(in crate::ui) fn plugin_timeline_ranges(
                 .h(px(4.))
                 .bg(t.text_muted)
                 .cursor_pointer()
-                .tooltip(crate::ui::kit::tip(format!("跳过 · {}", range.label), None))
+                .tooltip(crate::ui::kit::tip(
+                    format!("{} · {}", loc.pick("跳过", "Skip"), range.label),
+                    None,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     model_listener(model, move |this, _, _, cx| {

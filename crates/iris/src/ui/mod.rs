@@ -30,6 +30,7 @@ mod dialogs;
 mod events;
 mod info;
 mod kit;
+mod nav;
 mod palette;
 mod plugin_ctrl;
 mod plugin_runtime;
@@ -56,6 +57,7 @@ use gpui::{
     InteractiveElement, IntoElement, KeyContext, ParentElement, Point, Render, Styled,
     Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
+use iris_api::BarPlacement;
 use iris_app::{
     AppModel, CatalogController, MediaKeyInput, MediaKeyOutcome, PlaybackController, PlaybackView,
     PluginController, StartupWorkbench, WindowShutdownCoordinator,
@@ -63,16 +65,12 @@ use iris_app::{
 use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
+use iris_core::locale::UiLocale;
 use iris_core::player::Session;
 use iris_core::preset::PresetManager;
 use iris_core::settings::{Settings, Side};
 
-pub(crate) use actions::{
-    CycleAspect, CyclePreset, NextChapter, OpenCommandPalette, OpenFile, OpenNextMedia,
-    OpenPreviousMedia, OpenSettings, OpenStreamUrl, PrevChapter, Quit, RefreshDirectory,
-    ResetAppearance, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFullscreen,
-    ToggleInfo, ToggleLoop, ToggleMute, TogglePause, ToggleSearch, rebind_keys,
-};
+pub(crate) use actions::{Quit, app_menus, rebind_keys};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
@@ -81,7 +79,7 @@ use viewport::Viewport;
 use views::model_listener;
 
 use crate::platform::{self, MediaKey, MediaKeyBridge, PinchMonitor, SleepPreventer};
-use crate::theme::{FONT_UI, ThemeTokens};
+use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
 /// Window-owned GPUI shell pairing headless [`iris_app::AppModel`] (whose internal fields are all
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
@@ -117,6 +115,8 @@ impl WindowShell {
         let (mut app, mut rx, mut plugin_wake_rx) =
             AppModel::open_window(session, plugin_host, startup, now)
                 .expect("open window app model");
+        let ui_locale = app.set_system_locale_tag(platform::system_locale_tag());
+        cx.set_global(ActiveLocale(ui_locale));
         let attach_slot = app
             .take_video_attach_slot()
             .expect("initial window video attach slot");
@@ -289,7 +289,11 @@ impl WindowShell {
                             MediaKeyOutcome::StepQueue { delta } => this.step(delta, true, cx),
                             MediaKeyOutcome::Failed(e) => {
                                 log::warn!("media key command failed: {e:#}");
-                                this.show_error_toast(strings::errors::player_action_error(&e), cx);
+                                let loc = this.ui_locale();
+                                this.show_error_toast(
+                                    strings::errors::player_action_error(loc, &e),
+                                    cx,
+                                );
                             }
                         }
                     });
@@ -401,6 +405,11 @@ impl WindowShell {
     }
 
     #[inline]
+    pub(in crate::ui) fn ui_locale(&self) -> UiLocale {
+        self.app.active_ui_locale()
+    }
+
+    #[inline]
     pub(in crate::ui) fn settings(&self) -> &Settings {
         self.app.settings()
     }
@@ -452,9 +461,20 @@ impl WindowShell {
             self.notify_ui(cx);
         }
         let t = ThemeTokens::of(cx);
-        let floating_dock = self.effective_floating_dock();
-        let inset = if (self.chrome.fullscreen || floating_dock) && self.chrome.chrome_visible {
-            (f32::from(t.dock_h) + 8.) as f64
+        let active_dock = self.effective_active_dock();
+        let bottom_floating = active_dock.visible
+            && (self.chrome.fullscreen || active_dock.placement == BarPlacement::BottomFloating)
+            && !matches!(
+                active_dock.placement,
+                BarPlacement::TopDocked | BarPlacement::TopFloating
+            );
+        let inset = if bottom_floating && self.chrome.chrome_visible {
+            let extra = if active_dock.floating_max_width.is_some() {
+                18.
+            } else {
+                8.
+            };
+            (self.effective_dock_height(t) + extra) as f64
         } else {
             0.
         };
@@ -584,7 +604,13 @@ impl Render for IrisWindow {
         let t = ThemeTokens::of(cx);
         let fullscreen = m.chrome.fullscreen;
         let hide_tb = m.effective_hide_titlebar();
-        let floating_dock = m.effective_floating_dock();
+        let active_dock = m.effective_active_dock();
+        let dock_visible = active_dock.visible;
+        let dock_placement = active_dock.placement;
+        let dock_top_docked =
+            !fullscreen && dock_visible && dock_placement == BarPlacement::TopDocked;
+        let dock_bottom_docked =
+            !fullscreen && dock_visible && dock_placement == BarPlacement::BottomDocked;
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
 
@@ -606,35 +632,7 @@ impl Render for IrisWindow {
             .key_context(root_ctx)
             .on_key_down(model_listener(
                 &self.model,
-                |this, ev: &gpui::KeyDownEvent, window, cx| {
-                    let mods = ev.keystroke.modifiers;
-                    if mods.alt
-                        || mods.control
-                        || mods.platform
-                        || mods.shift
-                        || this.overlays.recording_shortcut.is_some()
-                        || this.text_inputs.is_any_focused(window)
-                    {
-                        return;
-                    }
-                    let key = ev.keystroke.key.as_str();
-                    if this.handle_popover_key(key, cx) {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if key == "enter" {
-                        if this.has_host_consent() {
-                            this.approve_host_consent(cx);
-                            cx.stop_propagation();
-                        } else if this.plugins().active_modal().is_some() {
-                            this.submit_active_plugin_modal(window, cx);
-                            cx.stop_propagation();
-                        } else if this.overlays.dialog.is_some() {
-                            this.submit_builtin_dialog(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }
-                },
+                WindowShell::handle_root_key_down,
             ))
             .on_any_mouse_down(model_listener(
                 &self.model,
@@ -654,7 +652,7 @@ impl Render for IrisWindow {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(FONT_UI)
+            .font_family(ThemeFonts::of(cx).ui)
             .text_color(t.text);
 
         let resizing = m.chrome.resizing_dir.is_some();
@@ -676,7 +674,7 @@ impl Render for IrisWindow {
             .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
             .when(hide_cursor, |d| d.cursor(CursorStyle::None))
             .when(!fullscreen && !hide_tb, |d| {
-                d.child(titlebar::render_titlebar(&self.model, false, cx))
+                d.child(titlebar::render_titlebar(&self.model, false, window, cx))
             })
             .child({
                 let sidebar = (!fullscreen && dir_open).then(|| {
@@ -688,8 +686,11 @@ impl Render for IrisWindow {
                     .h_full()
                     .flex()
                     .flex_col()
+                    .when(dock_top_docked, |d| {
+                        d.child(controls::render_dock(&self.model, false, window, cx))
+                    })
                     .child(viewport::render_viewport(&self.model, window, cx))
-                    .when(!fullscreen && !floating_dock, |d| {
+                    .when(dock_bottom_docked, |d| {
                         d.child(controls::render_dock(&self.model, false, window, cx))
                     })
                     .into_any_element();
@@ -709,7 +710,7 @@ impl Render for IrisWindow {
                         .left_0()
                         .right_0()
                         .occlude()
-                        .child(titlebar::render_titlebar(&self.model, true, cx)),
+                        .child(titlebar::render_titlebar(&self.model, true, window, cx)),
                 )
             })
             // Layer 2: anchored overlays (Popover & ContextMenu) on #root

@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::fs_util;
 use crate::player::AspectMode;
 use crate::settings::{
-    DEFAULT_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
-    MIN_SPEED, MIN_SUB_SCALE, OnEof, PhotoDefault, Settings, Side,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
+    MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_SCALE,
+    MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault,
+    Settings, Side, sanitize_sub_font,
 };
 
 pub use runtime::PresetRuntime;
@@ -56,9 +59,12 @@ pub struct LayoutPatch {
     pub photo_filmstrip: Option<bool>,
     pub theme_id: Option<String>,
     pub floating_dock: Option<bool>,
+    pub hide_titlebar: Option<bool>,
     pub show_titlebar_meta: Option<bool>,
     pub compact_controls: Option<bool>,
-    pub hidden_dock_buttons: Option<Vec<String>>,
+    pub layout_template: Option<String>,
+    pub osd_anchor: Option<OsdAnchor>,
+    pub shell_layout: Option<serde_json::Value>,
 }
 
 /// Sparse playback policy patch.
@@ -69,6 +75,14 @@ pub struct PlaybackPatch {
     pub on_eof: Option<OnEof>,
     pub seek_step: Option<f64>,
     pub sub_scale: Option<f64>,
+    pub sub_font: Option<String>,
+    pub sub_border_size: Option<f64>,
+    pub sub_shadow_offset: Option<f64>,
+    pub sub_back_opacity: Option<u8>,
+    pub sub_ass_override: Option<AssOverride>,
+    pub deinterlace: Option<DeinterlaceMode>,
+    pub audio_channels: Option<AudioChannelsMode>,
+    pub audio_eq_preset: Option<AudioEqPreset>,
     pub aspect: Option<AspectMode>,
     pub photo_default: Option<PhotoDefault>,
     pub single_click_pause: Option<bool>,
@@ -135,13 +149,23 @@ def_preset_bits! {
     (7, FLOAT_DOCK, |a, b| a.floating_dock == b.floating_dock, |d, s| d.floating_dock = s.floating_dock),
     (8, TITLE_META, |a, b| a.show_titlebar_meta == b.show_titlebar_meta, |d, s| d.show_titlebar_meta = s.show_titlebar_meta),
     (9, COMPACT, |a, b| a.compact_controls == b.compact_controls, |d, s| d.compact_controls = s.compact_controls),
-    (10, HIDDEN_BTNS, |a, b| a.hidden_dock_buttons == b.hidden_dock_buttons, |d, s| d.hidden_dock_buttons.clone_from(&s.hidden_dock_buttons)),
+    (10, HIDE_TITLEBAR, |a, b| a.hide_titlebar == b.hide_titlebar, |d, s| d.hide_titlebar = s.hide_titlebar),
     (11, SPEED, |a, b| a.speed.zip(b.speed).map_or(a.speed.is_none() && b.speed.is_none(), |(x, y)| (x - y).abs() <= 1e-4), |d, s| d.speed = s.speed),
     (12, ON_EOF, |a, b| a.on_eof == b.on_eof, |d, s| d.on_eof = s.on_eof),
     (13, SEEK_STEP, |a, b| (a.seek_step - b.seek_step).abs() <= 1e-4, |d, s| d.seek_step = s.seek_step),
     (14, SUB_SCALE, |a, b| (a.sub_scale - b.sub_scale).abs() <= 1e-4, |d, s| d.sub_scale = s.sub_scale),
     (15, PHOTO_DEF, |a, b| a.photo_default == b.photo_default, |d, s| d.photo_default = s.photo_default),
     (16, CLICK_PAUSE, |a, b| a.single_click_pause == b.single_click_pause, |d, s| d.single_click_pause = s.single_click_pause),
+    (17, LAYOUT_TPL, |a, b| a.layout_template == b.layout_template, |d, s| d.layout_template.clone_from(&s.layout_template)),
+    (18, OSD_ANCHOR, |a, b| a.osd_anchor == b.osd_anchor, |d, s| d.osd_anchor = s.osd_anchor),
+    (19, SUB_FONT, |a, b| a.sub_font == b.sub_font, |d, s| d.sub_font.clone_from(&s.sub_font)),
+    (20, SUB_BORDER, |a, b| (a.sub_border_size - b.sub_border_size).abs() <= 1e-4, |d, s| d.sub_border_size = s.sub_border_size),
+    (21, SUB_SHADOW, |a, b| (a.sub_shadow_offset - b.sub_shadow_offset).abs() <= 1e-4, |d, s| d.sub_shadow_offset = s.sub_shadow_offset),
+    (22, SUB_BACK_OP, |a, b| a.sub_back_opacity == b.sub_back_opacity, |d, s| d.sub_back_opacity = s.sub_back_opacity),
+    (23, SUB_ASS_OVR, |a, b| a.sub_ass_override == b.sub_ass_override, |d, s| d.sub_ass_override = s.sub_ass_override),
+    (24, DEINTERLACE, |a, b| a.deinterlace == b.deinterlace, |d, s| d.deinterlace = s.deinterlace),
+    (25, AUDIO_CH, |a, b| a.audio_channels == b.audio_channels, |d, s| d.audio_channels = s.audio_channels),
+    (26, AUDIO_EQ, |a, b| a.audio_eq_preset == b.audio_eq_preset, |d, s| d.audio_eq_preset = s.audio_eq_preset),
 }
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440., 900.);
@@ -170,7 +194,7 @@ pub fn presets_path() -> Option<PathBuf> {
         .or_else(|| fs_util::data_dir().map(|d| d.join("presets.json")))
 }
 
-fn is_valid_slug(id: &str) -> bool {
+pub(crate) fn is_valid_slug(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -219,7 +243,7 @@ fn sanitize_command_pairs(pairs: &mut Vec<(String, String)>) {
         .collect();
 }
 
-fn sanitize_preset(preset: &mut WorkspacePreset) {
+pub(crate) fn sanitize_preset(preset: &mut WorkspacePreset) {
     preset.builtin = false;
     preset.name = sanitize_control_text(&preset.name);
     preset.description = sanitize_control_text(&preset.description);
@@ -238,14 +262,26 @@ fn sanitize_preset(preset: &mut WorkspacePreset) {
             let clean = sanitize_control_text(t);
             (!clean.is_empty()).then_some(clean)
         });
-        if let Some(buttons) = &mut l.hidden_dock_buttons {
-            sanitize_id_list(buttons);
-        }
+        l.layout_template = l.layout_template.as_ref().and_then(|t| {
+            let clean = sanitize_control_text(t);
+            (!clean.is_empty()).then_some(clean)
+        });
     }
     if let Some(pb) = &mut preset.playback {
         pb.speed = clamp_opt(pb.speed, MIN_SPEED, MAX_SPEED);
         pb.seek_step = clamp_opt(pb.seek_step, 1.0, 60.0);
         pb.sub_scale = clamp_opt(pb.sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE);
+        pb.sub_font = pb.sub_font.as_deref().map(sanitize_sub_font);
+        pb.sub_border_size =
+            clamp_opt(pb.sub_border_size, MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE);
+        pb.sub_shadow_offset = clamp_opt(
+            pb.sub_shadow_offset,
+            MIN_SUB_SHADOW_OFFSET,
+            MAX_SUB_SHADOW_OFFSET,
+        );
+        pb.sub_back_opacity = pb
+            .sub_back_opacity
+            .map(|v| v.clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY));
     }
     if let Some(pl) = &mut preset.plugins {
         sanitize_id_list(&mut pl.enable_plugins);
@@ -283,10 +319,6 @@ macro_rules! builtin_list {
 
 impl PresetManager {
     pub fn builtin_presets() -> Vec<WorkspacePreset> {
-        let pip_hidden = ["screenshot", "loop", "aspect", "info", "favorite"]
-            .into_iter()
-            .map(String::from)
-            .collect();
         builtin_list! {
             ("default", None, None, None),
             ("cinema",
@@ -294,12 +326,18 @@ impl PresetManager {
                 Some(PlaybackPatch { on_eof: Some(OnEof::Next), ..Default::default() }), None),
             ("review",
                 Some(LayoutPatch { theme_id: Some("studio".into()), directory_side: Some(Side::Right), directory_width: Some(360.0), directory_open: Some(true), photo_filmstrip: Some(true), ..Default::default() }),
-                Some(PlaybackPatch { on_eof: Some(OnEof::Pause), ..Default::default() }), None),
+                Some(PlaybackPatch { on_eof: Some(OnEof::Pause), ..Default::default() }),
+                Some(PluginPatch {
+                    enable_plugins: vec!["iris.guides".into()],
+                    disable_plugins: Vec::new(),
+                    plugin_commands: vec![("iris.guides".into(), "thirds".into())],
+                    on_exit_commands: vec![("iris.guides".into(), "off".into())],
+                })),
             ("study",
                 Some(LayoutPatch { directory_side: Some(Side::Left), directory_open: Some(true), sidebar_mode: Some(SidebarMode::Plugins), ..Default::default() }),
                 Some(PlaybackPatch { seek_step: Some(3.0), sub_scale: Some(1.25), ..Default::default() }), None),
             ("pip",
-                Some(LayoutPatch { window_size: Some((560.0, 320.0)), always_on_top: Some(true), directory_open: Some(false), show_titlebar_meta: Some(false), compact_controls: Some(true), hidden_dock_buttons: Some(pip_hidden), ..Default::default() }),
+                Some(LayoutPatch { window_size: Some((560.0, 320.0)), always_on_top: Some(true), directory_open: Some(false), show_titlebar_meta: Some(false), compact_controls: Some(true), layout_template: Some("minimal".into()), ..Default::default() }),
                 None, None),
         }
     }
@@ -367,6 +405,10 @@ impl PresetManager {
         fs_util::atomic_write(path, json.as_bytes())
     }
 
+    pub fn is_write_blocked(&self) -> bool {
+        self.write_blocked
+    }
+
     pub fn list(&self) -> &[WorkspacePreset] {
         &self.presets
     }
@@ -410,25 +452,43 @@ impl PresetManager {
             .directory_width
             .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
         let ws = win.or_else(|| s.window_width.zip(s.window_height));
-        let layout = scope.layout.then(|| {
-            let mut l = some_struct! { LayoutPatch {
-                directory_side: s.directory_side, directory_width: w, directory_open: s.directory_open,
-                sidebar_mode: mode, always_on_top: s.always_on_top, photo_filmstrip: s.photo_filmstrip,
-                theme_id: s.theme_id.clone(), floating_dock: s.floating_dock,
-                show_titlebar_meta: s.show_titlebar_meta, compact_controls: s.compact_controls,
-                hidden_dock_buttons: s.hidden_dock_buttons.clone(), window_size: (0., 0.),
-            }};
-            l.window_size = ws;
-            l
+        let layout = scope.layout.then(|| LayoutPatch {
+            directory_side: Some(s.directory_side),
+            directory_width: Some(w),
+            directory_open: Some(s.directory_open),
+            sidebar_mode: Some(mode),
+            window_size: ws,
+            always_on_top: Some(s.always_on_top),
+            photo_filmstrip: Some(s.photo_filmstrip),
+            theme_id: Some(s.theme_id.clone()),
+            floating_dock: Some(s.floating_dock),
+            hide_titlebar: Some(s.hide_titlebar),
+            show_titlebar_meta: Some(s.show_titlebar_meta),
+            compact_controls: Some(s.compact_controls),
+            layout_template: Some(s.layout_template.clone()),
+            osd_anchor: Some(s.osd_anchor),
+            shell_layout: None,
         });
         let eff_sp = Some(sp)
             .filter(|v| v.is_finite() && *v > 0.0)
             .or(s.speed)
             .unwrap_or(1.0);
         let playback = scope.playback.then(|| some_struct! { PlaybackPatch {
-            speed: eff_sp.clamp(MIN_SPEED, MAX_SPEED), on_eof: s.on_eof,
-            seek_step: s.seek_step.clamp(1.0, 60.0), sub_scale: s.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE),
-            aspect: asp, photo_default: s.photo_default, single_click_pause: s.single_click_pause,
+            speed: eff_sp.clamp(MIN_SPEED, MAX_SPEED),
+            on_eof: s.on_eof,
+            seek_step: s.seek_step.clamp(1.0, 60.0),
+            sub_scale: s.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE),
+            sub_font: sanitize_sub_font(&s.sub_font),
+            sub_border_size: s.sub_border_size.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE),
+            sub_shadow_offset: s.sub_shadow_offset.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET),
+            sub_back_opacity: s.sub_back_opacity.clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY),
+            sub_ass_override: s.sub_ass_override,
+            deinterlace: s.deinterlace,
+            audio_channels: s.audio_channels,
+            audio_eq_preset: s.audio_eq_preset,
+            aspect: asp,
+            photo_default: s.photo_default,
+            single_click_pause: s.single_click_pause,
         }});
         let plugins = scope
             .plugins
@@ -512,11 +572,50 @@ impl PresetManager {
         self.save();
         true
     }
+
+    /// Returns a cloned snapshot of all user-defined (non-builtin) presets.
+    pub fn custom_presets(&self) -> Vec<WorkspacePreset> {
+        self.presets
+            .iter()
+            .filter(|p| !p.builtin)
+            .cloned()
+            .collect()
+    }
+
+    /// Replaces all custom presets with validated `incoming` entries and saves `presets.json`.
+    /// Refuses mutation when `presets.json` is write-blocked.
+    pub fn replace_custom_presets(
+        &mut self,
+        incoming: Vec<WorkspacePreset>,
+    ) -> Result<usize, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let mut next = Self::builtin_presets();
+        let mut count = 0usize;
+        for mut preset in incoming {
+            let id = preset.id.trim().to_string();
+            if !is_valid_slug(&id) {
+                return Err(format!("invalid preset id: {id:?}"));
+            }
+            if next.iter().any(|existing| existing.id == id) {
+                return Err(format!("duplicate or built-in preset id: {id}"));
+            }
+            preset.id = id;
+            sanitize_preset(&mut preset);
+            next.push(preset);
+            count += 1;
+        }
+        self.presets = next;
+        self.save();
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PresetManager, WorkspacePreset};
+    use super::{PlaybackPatch, PresetManager, WorkspacePreset};
+    use crate::settings::{AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode};
     use crate::test_util::TestDir;
 
     #[test]
@@ -538,5 +637,72 @@ mod tests {
             plugins: None,
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn playback_patch_serde_roundtrip_and_sanitization_preserve_sparse_fields() {
+        // Legacy sparse JSON omits all v0.0.10 fields and deserializes them as None.
+        let legacy: PlaybackPatch = serde_json::from_str(r#"{"speed": 1.25}"#).unwrap();
+        assert_eq!(legacy.speed, Some(1.25));
+        assert_eq!(legacy.sub_font, None);
+        assert_eq!(legacy.sub_border_size, None);
+        assert_eq!(legacy.sub_shadow_offset, None);
+        assert_eq!(legacy.sub_back_opacity, None);
+        assert_eq!(legacy.sub_ass_override, None);
+        assert_eq!(legacy.deinterlace, None);
+        assert_eq!(legacy.audio_channels, None);
+        assert_eq!(legacy.audio_eq_preset, None);
+
+        // Full v0.0.10 PlaybackPatch roundtrips via serde snake_case.
+        let full = PlaybackPatch {
+            sub_font: Some("Noto Sans".into()),
+            sub_border_size: Some(2.5),
+            sub_shadow_offset: Some(1.0),
+            sub_back_opacity: Some(60),
+            sub_ass_override: Some(AssOverride::Force),
+            deinterlace: Some(DeinterlaceMode::Yes),
+            audio_channels: Some(AudioChannelsMode::Stereo),
+            audio_eq_preset: Some(AudioEqPreset::LateNight),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(json.contains(r#""sub_ass_override":"force""#));
+        assert!(json.contains(r#""deinterlace":"yes""#));
+        assert!(json.contains(r#""audio_channels":"stereo""#));
+        assert!(json.contains(r#""audio_eq_preset":"late_night""#));
+        let decoded: PlaybackPatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, full);
+
+        // PresetManager::load_from sanitizes adversarial sub_font and clamps out-of-range fields.
+        let dir = TestDir::new("presets-av-pro");
+        let file = dir.join("presets.json");
+        std::fs::write(
+            &file,
+            r#"[{
+                "id": "night-cinema",
+                "name": "Night Cinema",
+                "playback": {
+                    "sub_font": "  Inter\u202e\nBold  ",
+                    "sub_border_size": 99.0,
+                    "sub_shadow_offset": -3.0,
+                    "sub_back_opacity": 250,
+                    "sub_ass_override": "strip",
+                    "deinterlace": "no",
+                    "audio_channels": "mono",
+                    "audio_eq_preset": "bass_boost"
+                }
+            }]"#,
+        )
+        .unwrap();
+        let mgr = PresetManager::load_from(&file);
+        let pb = mgr.get("night-cinema").unwrap().playback.as_ref().unwrap();
+        assert_eq!(pb.sub_font.as_deref(), Some("InterBold"));
+        assert_eq!(pb.sub_border_size, Some(6.0));
+        assert_eq!(pb.sub_shadow_offset, Some(0.0));
+        assert_eq!(pb.sub_back_opacity, Some(100));
+        assert_eq!(pb.sub_ass_override, Some(AssOverride::Strip));
+        assert_eq!(pb.deinterlace, Some(DeinterlaceMode::No));
+        assert_eq!(pb.audio_channels, Some(AudioChannelsMode::Mono));
+        assert_eq!(pb.audio_eq_preset, Some(AudioEqPreset::BassBoost));
     }
 }

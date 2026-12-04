@@ -8,6 +8,8 @@
 
 mod navigation;
 mod persistence;
+mod photo_prefetch;
+mod playlist;
 mod sync;
 
 use std::path::{Path, PathBuf};
@@ -16,19 +18,31 @@ use std::time::Instant;
 
 use iris_base::net::http_client::HttpCancel;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
+pub use iris_core::catalog::QueueOrder;
 use iris_core::catalog::{CatalogItem, LocalDirectory, MediaFilter, PlayQueue};
 use iris_core::library::{ScanResult, SortBy, SortOrder};
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::preset::SidebarMode;
-use iris_core::store::Store;
+use iris_core::store::{QueueStore, Store};
 
 use crate::plugins::{ActiveSource, PluginController};
 
 pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
-    can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
+    can_step_queue, parse_direct_stream_input, parse_direct_stream_input_for, plan_open_paths,
+    resolve_queue_paths,
 };
 pub use persistence::{SAVE_EVERY, StoreFlushIntent, StoreFlushReceipt};
+pub use photo_prefetch::{
+    CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchPlan, PhotoPrefetchRole,
+    PhotoPrefetchSlot, compute_photo_prefetch_plan,
+};
+pub use playlist::{
+    PlaylistExportOutcome, PlaylistImportOutcome, default_playlist_export_dir,
+    ensure_m3u8_extension, export_queue_to_m3u8_file, load_playlist_from_path,
+    playlist_entries_to_queue_items,
+};
 pub use sync::{
     CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, fav_uri_to_catalog_item,
 };
@@ -103,10 +117,12 @@ pub struct CatalogController {
     remote_load: Option<RemoteLoadCancel>,
     remote_work_slot: Arc<futures::lock::Mutex<()>>,
     queue: PlayQueue,
+    queue_store: QueueStore,
     locations: LocationStore,
     store: Store,
     last_save: Instant,
     flush_state: StoreFlushState,
+    locale: UiLocale,
 }
 
 impl CatalogController {
@@ -139,6 +155,11 @@ impl CatalogController {
     ) -> Self {
         let favorites = store.favorites();
         let favorite_count = favorites.len();
+        let queue_store = store
+            .backing_dir()
+            .map(|dir| QueueStore::load_from(&dir.join("queue.json")))
+            .unwrap_or_else(QueueStore::in_memory);
+        let queue = queue_store.to_play_queue();
         Self {
             sidebar_mode,
             active_source: ActiveSource::Local,
@@ -166,12 +187,22 @@ impl CatalogController {
             favorite_scan_in_flight: None,
             remote_load: None,
             remote_work_slot: Arc::new(futures::lock::Mutex::new(())),
-            queue: PlayQueue::new(),
+            queue,
+            queue_store,
             locations,
             store,
             last_save: now,
             flush_state: StoreFlushState::default(),
+            locale: UiLocale::default(),
         }
+    }
+
+    pub fn set_locale(&mut self, locale: UiLocale) {
+        self.locale = locale;
+    }
+
+    pub const fn locale(&self) -> UiLocale {
+        self.locale
     }
 
     pub fn sidebar_mode(&self) -> SidebarMode {

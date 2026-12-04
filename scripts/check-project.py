@@ -594,11 +594,29 @@ def check_devtools_gates(pkgs: dict, root: Path):
     for crate_name in ("iris", "iris-core", "iris-app"):
         default_feats = pkgs[crate_name]["features"].get("default", [])
         _require("devtools" not in default_feats, f"{crate_name} enables devtools by default: {default_feats}")
-    for gated_rel in (
+    gated_rels = [
         "crates/iris/src/debug.rs",
         "crates/iris-core/src/player/mod.rs",
         "crates/iris-app/src/model/debug.rs",
-    ):
+    ]
+    if "iris-plugin-host" in pkgs:
+        host_default_feats = pkgs["iris-plugin-host"]["features"].get("default", [])
+        _require(
+            "devtools" not in host_default_feats,
+            f"iris-plugin-host enables devtools by default: {host_default_feats}",
+        )
+        app_devtools = pkgs["iris-app"]["features"].get("devtools", [])
+        _require(
+            "iris-plugin-host/devtools" in app_devtools,
+            f"iris-app devtools feature must forward iris-plugin-host/devtools: {app_devtools}",
+        )
+        gated_rels.extend(
+            (
+                "crates/iris-plugin-host/src/installation/dev.rs",
+                "crates/iris-plugin-host/src/hub/dev_ops.rs",
+            )
+        )
+    for gated_rel in gated_rels:
         gated_file = root / gated_rel
         _require(
             gated_file.is_file() and 'feature = "devtools"' in gated_file.read_text(encoding="utf-8"),
@@ -730,14 +748,15 @@ def main():
         if base.is_dir():
             for script in sorted(base.rglob("*.py")):
                 ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
-    subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", "scripts/test_package.py"],
-        cwd=ROOT,
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    for unit_suite in ("scripts/test_package.py", "scripts/test_iris_plugin_cli.py"):
+        subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", unit_suite],
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
 
     # 2. Boundary checks: clippy.toml libmpv rules, disallowed suppressions, UI target_os
     iris_src = ROOT / "crates/iris/src"

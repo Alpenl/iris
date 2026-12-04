@@ -1,6 +1,6 @@
 //! Window, preset, sidebar, overlay, screenshot, and photo-view action handlers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
@@ -10,11 +10,11 @@ use iris_core::preset::SidebarMode;
 
 use super::WindowShell;
 use super::actions::{
-    ActivatePreset, CycleAspect, CyclePreset, ExitFullscreen, FitImage, OpenCommandPalette,
-    OpenFile, OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
-    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
-    ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip, TriggerPluginCommand,
-    ZoomIn, ZoomOut,
+    ActivatePreset, CycleAspect, CyclePreset, ExitFullscreen, FitImage, JumpToTime,
+    OpenCommandPalette, OpenFile, OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw,
+    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
+    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip,
+    TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
@@ -56,8 +56,15 @@ impl WindowShell {
         if self.playback_view().current_media_uri().is_none() {
             return;
         }
+        let loc = self.ui_locale();
         if !self.playback_view().may_share_current_identity() {
-            self.show_toast("此链接仅用于本次播放，无法收藏", cx);
+            self.show_toast(
+                loc.pick(
+                    "此链接仅用于本次播放，无法收藏",
+                    "This session-only link cannot be favorited",
+                ),
+                cx,
+            );
             return;
         }
         let Some((_, added)) = self.app.toggle_current_favorite() else {
@@ -70,9 +77,9 @@ impl WindowShell {
         self.notify_ui(cx);
         self.show_toast(
             if added {
-                "已收藏"
+                loc.pick("已收藏", "Added to Favorites")
             } else {
-                "已取消收藏"
+                loc.pick("已取消收藏", "Removed from Favorites")
             },
             cx,
         );
@@ -88,6 +95,41 @@ impl WindowShell {
             return;
         }
         self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
+    }
+
+    pub(super) fn jump_to_time(
+        &mut self,
+        _: &JumpToTime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        let (kind, loaded, is_live, duration) = {
+            let view = self.playback_view();
+            let st = view.state();
+            (view.kind(), st.loaded, st.is_live, st.duration)
+        };
+        let loc = self.ui_locale();
+        if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded {
+            self.show_toast(
+                loc.pick("请先打开视频或音频", "Open a video or audio file first"),
+                cx,
+            );
+            return;
+        }
+        if is_live || !duration.is_finite() || duration <= 0. {
+            self.show_toast(
+                loc.pick(
+                    "当前媒体不支持按时间跳转",
+                    "Current media does not support seeking to time",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.open_builtin_dialog(BuiltinDialog::JumpToTime, window, cx);
     }
 
     pub(super) fn cycle_preset_action(
@@ -135,11 +177,12 @@ impl WindowShell {
     ) {
         let (pinned, wb) = self.app.workbench_mut().toggle_always_on_top();
         self.apply_workbench_changes(wb, Some(window), cx);
+        let loc = self.ui_locale();
         self.show_toast(
             if pinned {
-                "窗口已置顶"
+                loc.pick("窗口已置顶", "Always on Top Enabled")
             } else {
-                "已取消窗口置顶"
+                loc.pick("已取消窗口置顶", "Always on Top Disabled")
             },
             cx,
         );
@@ -163,8 +206,15 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let session = self.playback_view();
+        let loc = self.ui_locale();
         if session.kind() == Some(Kind::Audio) {
-            self.show_toast("当前为音频文件，无法截图", cx);
+            self.show_toast(
+                loc.pick(
+                    "当前为音频文件，无法截图",
+                    "Screenshots are unavailable for audio",
+                ),
+                cx,
+            );
             return;
         }
         if session.current().is_none() && session.current_uri().is_none() {
@@ -191,8 +241,22 @@ impl WindowShell {
             );
         }
         let stem = if stem.is_empty() { "iris" } else { &stem };
-        let out = platform::default_screenshot_dir()
-            .join(format!("Iris-{stem}-{}.png", format_screenshot_stamp()));
+        let custom_dir = self.settings().screenshot_dir.trim();
+        let dir = if !custom_dir.is_empty() {
+            let candidate = PathBuf::from(custom_dir);
+            if candidate.is_absolute()
+                && (candidate.is_dir() || std::fs::create_dir_all(&candidate).is_ok())
+            {
+                candidate
+            } else {
+                log::warn!("custom screenshot dir unavailable; falling back to default");
+                platform::default_screenshot_dir()
+            }
+        } else {
+            platform::default_screenshot_dir()
+        };
+        let ext = self.settings().screenshot_format.extension();
+        let out = dir.join(format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp()));
         let with_subs = self.settings().screenshot_subs;
         if let Some(e) = self
             .app
@@ -201,11 +265,15 @@ impl WindowShell {
             .error
         {
             log::warn!("screenshot failed: {e:#}");
-            self.show_error_toast("截图失败，请稍后重试", cx);
+            self.show_error_toast(
+                loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry"),
+                cx,
+            );
             return;
         }
         let name = out.file_name().unwrap_or_default().to_string_lossy();
-        self.show_toast(format!("已请求截图 · {name}"), cx);
+        let prefix = loc.pick("已请求截图", "Screenshot requested");
+        self.show_toast(format!("{prefix} · {name}"), cx);
     }
 
     pub(super) fn cycle_aspect(&mut self, _: &CycleAspect, _: &mut Window, cx: &mut Context<Self>) {
@@ -241,7 +309,8 @@ impl WindowShell {
         if dir_open {
             self.scroll_directory_to_current();
         } else {
-            self.show_toast("侧栏已收起", cx);
+            let loc = self.ui_locale();
+            self.show_toast(loc.pick("侧栏已收起", "Sidebar Hidden"), cx);
         }
         self.apply_workbench_changes(wb, Some(window), cx);
     }
@@ -308,7 +377,8 @@ impl WindowShell {
                 this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
-                this.show_toast("目录已刷新", cx);
+                let loc = this.ui_locale();
+                this.show_toast(loc.pick("目录已刷新", "Folder Refreshed"), cx);
             });
         }));
     }
@@ -469,11 +539,13 @@ impl WindowShell {
     }
 
     pub(super) fn rotate_cw(&mut self, _: &RotateCw, _: &mut Window, cx: &mut Context<Self>) {
-        self.rotate_media(90, "顺时针旋转 90°", cx);
+        let label = self.ui_locale().pick("顺时针旋转 90°", "Rotate 90° CW");
+        self.rotate_media(90, label, cx);
     }
 
     pub(super) fn rotate_ccw(&mut self, _: &RotateCcw, _: &mut Window, cx: &mut Context<Self>) {
-        self.rotate_media(-90, "逆时针旋转 90°", cx);
+        let label = self.ui_locale().pick("逆时针旋转 90°", "Rotate 90° CCW");
+        self.rotate_media(-90, label, cx);
     }
 
     fn rotate_media(&mut self, degrees: i64, label: &'static str, cx: &mut Context<Self>) {
@@ -517,16 +589,61 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        let loc = self.ui_locale();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true,
             multiple: true,
-            prompt: Some("打开".into()),
+            prompt: Some(loc.pick("打开", "Open").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |this, cx| this.open_paths(paths, cx));
             }
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn prompt_screenshot_dir(&mut self, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                loc.pick("选择截图保存目录", "Choose Screenshot Folder")
+                    .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let Some(utf8) = dir.to_str().map(str::to_owned) else {
+                let _ = this.update(cx, |this, cx| {
+                    let loc = this.ui_locale();
+                    this.show_error_toast(
+                        loc.pick(
+                            "所选目录路径包含无法识别的字符",
+                            "Selected folder path contains invalid characters",
+                        ),
+                        cx,
+                    );
+                });
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let wb = this.app.set_screenshot_dir(&utf8);
+                this.apply_workbench_changes(wb, None, cx);
+                let loc = this.ui_locale();
+                this.show_toast(
+                    loc.pick("已更新截图保存目录", "Screenshot folder updated"),
+                    cx,
+                );
+            });
         })
         .detach();
     }

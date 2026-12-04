@@ -1,118 +1,253 @@
-//! Localized labels for keymap schemes, action categories, bindable actions,
-//! reserved shortcuts, and conflict descriptions.
+//! Bilingual (`zh-Hans` / `en`) labels for keymap schemes, action categories,
+//! bindable actions, reserved shortcuts, and conflict descriptions.
 
 use iris_core::keymap::{ActionCategory, ConflictTarget, KeymapScheme};
+use iris_core::locale::UiLocale;
 use iris_core::preset::PresetManager;
 
-use super::chrome::{MEDIA_INFO_LABEL, OPEN_STREAM_LABEL};
+use super::chrome::{media_info_label, open_stream_label};
 use super::presets::preset_name;
 
-pub(in crate::ui) fn keymap_scheme_label(scheme: KeymapScheme) -> &'static str {
+pub(in crate::ui) const fn keymap_scheme_label(
+    locale: UiLocale,
+    scheme: KeymapScheme,
+) -> &'static str {
     match scheme {
-        KeymapScheme::IrisDefault => "Iris 默认",
-        KeymapScheme::MpvClassic => "mpv 经典",
-        KeymapScheme::PotPlayer => "PotPlayer 风格",
+        KeymapScheme::IrisDefault => locale.pick("Iris 默认", "Iris Default"),
+        KeymapScheme::MpvClassic => locale.pick("mpv 经典", "mpv Classic"),
+        KeymapScheme::PotPlayer => locale.pick("PotPlayer 风格", "PotPlayer"),
+        KeymapScheme::Iina => locale.pick("IINA 风格", "IINA"),
     }
 }
 
-pub(in crate::ui) fn keymap_scheme_description(scheme: KeymapScheme) -> &'static str {
+pub(in crate::ui) const fn keymap_scheme_description(
+    locale: UiLocale,
+    scheme: KeymapScheme,
+) -> &'static str {
     match scheme {
-        KeymapScheme::IrisDefault => "兼顾视频播放、逐帧审片与照片浏览的现代默认键位",
-        KeymapScheme::MpvClassic => "沿用 mpv 9/0 音量、[/] 倍速、</> 切集与 S 截图习惯",
-        KeymapScheme::PotPlayer => "沿用 PotPlayer Z/X/C 倍速、D/F 逐帧、Enter 全屏与 F5 设置习惯",
+        KeymapScheme::IrisDefault => locale.pick(
+            "兼顾视频播放、逐帧审片与照片浏览的现代默认键位",
+            "Modern defaults balanced for video playback, frame review, and photo browsing",
+        ),
+        KeymapScheme::MpvClassic => locale.pick(
+            "沿用 mpv 9/0 音量、[/] 倍速、</> 切集与 S 截图习惯",
+            "Classic mpv layout: 9/0 volume, [/] speed, </> playlist, S screenshot",
+        ),
+        KeymapScheme::PotPlayer => locale.pick(
+            "沿用 PotPlayer Z/X/C 倍速、D/F 逐帧、Enter 全屏与 F5 设置习惯",
+            "PotPlayer layout: Z/X/C speed, D/F frame step, Enter fullscreen, F5 settings",
+        ),
+        KeymapScheme::Iina => locale.pick(
+            "沿用 macOS IINA 风格：⌘←/→ 切集、⌘L 循环、⇧S 字幕轨与 B 收藏",
+            "macOS IINA layout: ⌘←/→ prev/next, ⌘L loop, ⇧S subtitles, B favorite",
+        ),
     }
 }
 
-pub(in crate::ui) fn action_category_label(category: ActionCategory) -> &'static str {
+pub(in crate::ui) const fn action_category_label(
+    locale: UiLocale,
+    category: ActionCategory,
+) -> &'static str {
     match category {
-        ActionCategory::Playback => "播放与进度",
-        ActionCategory::AudioSub => "音频与字幕",
-        ActionCategory::View => "画面与变换",
-        ActionCategory::Photo => "照片浏览",
-        ActionCategory::Files => "列表与文件",
-        ActionCategory::Window => "窗口与工作区",
+        ActionCategory::Playback => locale.pick("播放与进度", "Playback & Seek"),
+        ActionCategory::AudioSub => locale.pick("音频与字幕", "Audio & Subtitles"),
+        ActionCategory::View => locale.pick("画面与变换", "Video & Transform"),
+        ActionCategory::Photo => locale.pick("照片浏览", "Photo Browsing"),
+        ActionCategory::Files => locale.pick("列表与文件", "Files & Library"),
+        ActionCategory::Window => locale.pick("窗口与工作区", "Window & Workspace"),
     }
 }
 
-pub(crate) fn action_title(id: &str) -> &'static str {
+pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
     match id {
-        "toggle_pause" => "播放 / 暂停",
-        "seek_back" => "快退",
-        "seek_forward" => "快进",
-        "seek_back_large" => "大幅快退",
-        "seek_forward_large" => "大幅快进",
-        "frame_back" => "上一帧",
-        "frame_forward" => "下一帧",
-        "speed_down" => "减速播放",
-        "speed_up" => "加速播放",
-        "reset_speed" => "恢复原速 (1.0×)",
-        "toggle_loop" => "切换单曲循环",
-        "cycle_ab_loop" => "设置 A / B 点或清除区间",
-        "clear_ab_loop" => "清除 A-B 循环",
-        "prev_chapter" => "上一章节",
-        "next_chapter" => "下一章节",
-        "volume_up" => "增大音量",
-        "volume_down" => "减小音量",
-        "toggle_mute" => "静音 / 取消静音",
-        "toggle_subs" => "显示 / 隐藏字幕",
-        "cycle_sub" => "切换字幕轨道",
-        "sub_seek_prev" => "跳到上一句字幕",
-        "sub_seek_next" => "跳到下一句字幕",
-        "sub_delay_back" => "字幕提前 (-0.1s)",
-        "sub_delay_forward" => "字幕延后 (+0.1s)",
-        "sub_delay_reset" => "重置字幕偏移",
-        "cycle_audio" => "切换音轨",
-        "cycle_aspect" => "切换画面比例",
-        "rotate_cw" => "顺时针旋转 90°",
-        "rotate_ccw" => "逆时针旋转 90°",
-        "toggle_hflip" => "水平镜像翻转",
-        "toggle_vflip" => "垂直镜像翻转",
-        "photo_prev" => "上一张照片",
-        "photo_next" => "下一张照片",
-        "toggle_image_size" => "切换 1:1 原始尺寸",
-        "fit_image" => "适应窗口大小",
-        "zoom_in" => "放大照片",
-        "zoom_out" => "缩小照片",
-        "toggle_filmstrip" => "显示 / 隐藏缩略图条",
-        "open_prev" => "上一个媒体",
-        "open_next" => "下一个媒体",
-        "open_file" => "打开文件或文件夹…",
-        "open_url" => OPEN_STREAM_LABEL,
-        "refresh_directory" => "刷新目录",
-        "toggle_search" => "搜索目录",
-        "toggle_favorite" => "收藏 / 取消收藏",
-        "take_screenshot" => "保存当前帧截图",
-        "toggle_directory" => "展开 / 收起侧栏",
-        "toggle_fullscreen" => "切换全屏",
-        "toggle_always_on_top" => "切换窗口置顶",
-        "toggle_info" => MEDIA_INFO_LABEL,
-        "open_palette" => "打开命令面板…",
-        "open_settings" => "打开设置…",
-        "cycle_preset" => "切换工作区预设",
-        "quit" => "退出 Iris",
-        _ => "快捷键操作",
-    }
-}
-
-fn reserved_shortcut_label(action_id: &str) -> &'static str {
-    match action_id {
-        "toggle_info" => "媒体详情（固定快捷键）",
-        "open_palette" => "命令面板（固定快捷键）",
-        "exit_fullscreen" => "退出全屏（固定快捷键）",
-        "reset_appearance" => "恢复默认外观（固定快捷键）",
-        _ => "固定快捷键",
-    }
-}
-
-pub(in crate::ui) fn describe_conflict(target: &ConflictTarget, presets: &PresetManager) -> String {
-    match target {
-        ConflictTarget::Reserved(id) => reserved_shortcut_label(id).to_string(),
-        ConflictTarget::Action(id) => action_title(id).to_string(),
-        ConflictTarget::Preset(id) => {
-            let name = presets.get(id).map_or(id.as_str(), preset_name);
-            format!("工作区预设 ({name})")
+        "toggle_pause" => locale.pick("播放 / 暂停", "Play / Pause"),
+        "seek_back" => locale.pick("快退", "Seek Backward"),
+        "seek_forward" => locale.pick("快进", "Seek Forward"),
+        "seek_back_large" => locale.pick("大幅快退", "Large Seek Backward"),
+        "seek_forward_large" => locale.pick("大幅快进", "Large Seek Forward"),
+        "frame_back" => locale.pick("上一帧", "Previous Frame"),
+        "frame_forward" => locale.pick("下一帧", "Next Frame"),
+        "speed_down" => locale.pick("减速播放", "Decrease Speed"),
+        "speed_up" => locale.pick("加速播放", "Increase Speed"),
+        "reset_speed" => locale.pick("恢复原速 (1.0×)", "Reset Speed (1.0×)"),
+        "toggle_loop" => locale.pick("切换单曲循环", "Toggle Loop"),
+        "cycle_ab_loop" => locale.pick("设置 A / B 点或清除区间", "Set / Clear A-B Loop"),
+        "clear_ab_loop" => locale.pick("清除 A-B 循环", "Clear A-B Loop"),
+        "prev_chapter" => locale.pick("上一章节", "Previous Chapter"),
+        "next_chapter" => locale.pick("下一章节", "Next Chapter"),
+        "jump_to_time" => locale.pick("跳转到指定时间…", "Jump to Time…"),
+        "add_time_marker" => locale.pick("在当前时间添加标记", "Add Time Marker"),
+        "prev_time_marker" => locale.pick("上一个时间标记", "Previous Time Marker"),
+        "next_time_marker" => locale.pick("下一个时间标记", "Next Time Marker"),
+        "copy_markers_markdown" => {
+            locale.pick("复制时间标记为 Markdown", "Copy Time Markers as Markdown")
         }
-        ConflictTarget::Plugin(plugin_ref) => format!("插件命令 ({plugin_ref})"),
+        "copy_markers_ffmetadata" => locale.pick(
+            "复制时间标记为 FFmetadata",
+            "Copy Time Markers as FFmetadata",
+        ),
+        "volume_up" => locale.pick("增大音量", "Volume Up"),
+        "volume_down" => locale.pick("减小音量", "Volume Down"),
+        "toggle_mute" => locale.pick("静音 / 取消静音", "Mute / Unmute"),
+        "toggle_subs" => locale.pick("显示 / 隐藏字幕", "Show / Hide Subtitles"),
+        "cycle_sub" => locale.pick("切换字幕轨道", "Cycle Subtitle Track"),
+        "sub_seek_prev" => locale.pick("跳到上一句字幕", "Previous Subtitle Line"),
+        "sub_seek_next" => locale.pick("跳到下一句字幕", "Next Subtitle Line"),
+        "sub_delay_back" => locale.pick("字幕提前 (-0.1s)", "Subtitle Earlier (-0.1s)"),
+        "sub_delay_forward" => locale.pick("字幕延后 (+0.1s)", "Subtitle Later (+0.1s)"),
+        "sub_delay_reset" => locale.pick("重置字幕偏移", "Reset Subtitle Delay"),
+        "cycle_audio" => locale.pick("切换音轨", "Cycle Audio Track"),
+        "audio_delay_back" => locale.pick("音频提前 (-0.05s)", "Audio Earlier (-0.05s)"),
+        "audio_delay_forward" => locale.pick("音频延后 (+0.05s)", "Audio Later (+0.05s)"),
+        "audio_delay_reset" => locale.pick("重置音画同步", "Reset Audio Delay"),
+        "load_subtitle" => locale.pick("加载外挂字幕…", "Load External Subtitle…"),
+        "cycle_aspect" => locale.pick("切换画面比例", "Cycle Aspect Ratio"),
+        "rotate_cw" => locale.pick("顺时针旋转 90°", "Rotate 90° CW"),
+        "rotate_ccw" => locale.pick("逆时针旋转 90°", "Rotate 90° CCW"),
+        "toggle_hflip" => locale.pick("水平镜像翻转", "Flip Horizontally"),
+        "toggle_vflip" => locale.pick("垂直镜像翻转", "Flip Vertically"),
+        "photo_prev" => locale.pick("上一张照片", "Previous Photo"),
+        "photo_next" => locale.pick("下一张照片", "Next Photo"),
+        "toggle_image_size" => locale.pick("切换 1:1 原始尺寸", "Toggle 1:1 Actual Size"),
+        "fit_image" => locale.pick("适应窗口大小", "Fit to Window"),
+        "zoom_in" => locale.pick("放大画面", "Zoom In"),
+        "zoom_out" => locale.pick("缩小画面", "Zoom Out"),
+        "toggle_filmstrip" => locale.pick("显示 / 隐藏缩略图条", "Show / Hide Filmstrip"),
+        "toggle_slideshow" => locale.pick("开始 / 暂停照片幻灯片", "Start / Pause Slideshow"),
+        "open_prev" => locale.pick("上一个媒体", "Previous Media"),
+        "open_next" => locale.pick("下一个媒体", "Next Media"),
+        "open_file" => locale.pick("打开文件或文件夹…", "Open File or Folder…"),
+        "open_url" => open_stream_label(locale),
+        "import_playlist" => locale.pick(
+            "导入播放列表 (.m3u / .m3u8)…",
+            "Import Playlist (.m3u / .m3u8)…",
+        ),
+        "export_playlist" => locale.pick("导出播放队列为 .m3u8…", "Export Queue as .m3u8…"),
+        "refresh_directory" => locale.pick("刷新目录", "Refresh Folder"),
+        "toggle_search" => locale.pick("搜索目录", "Search Folder"),
+        "toggle_favorite" => locale.pick("收藏 / 取消收藏", "Favorite / Unfavorite"),
+        "take_screenshot" => locale.pick("保存当前帧截图", "Save Screenshot"),
+        "toggle_directory" => locale.pick("展开 / 收起侧栏", "Toggle Sidebar"),
+        "toggle_fullscreen" => locale.pick("切换全屏", "Toggle Fullscreen"),
+        "toggle_always_on_top" => locale.pick("切换窗口置顶", "Toggle Always on Top"),
+        "toggle_info" => media_info_label(locale),
+        "open_palette" => locale.pick("打开命令面板…", "Command Palette…"),
+        "open_settings" => locale.pick("打开设置…", "Settings…"),
+        "cycle_preset" => locale.pick("切换工作区预设", "Cycle Workspace Preset"),
+        "quit" => locale.pick("退出 Iris", "Quit Iris"),
+        _ => locale.pick("快捷键操作", "Shortcut Action"),
+    }
+}
+
+pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
+    match id {
+        "toggle_pause" => "play pause bf zt bofang zanting space",
+        "seek_back" => "seek back rewind kt kuaitui",
+        "seek_forward" => "seek forward kj kuaijin",
+        "seek_back_large" => "seek back large dfkt dafukuaitui",
+        "seek_forward_large" => "seek forward large dfkj dafukuaijin",
+        "frame_back" => "frame prev syz shangyizhen step",
+        "frame_forward" => "frame next xyz xiayizhen step",
+        "speed_down" => "speed slower rate js jiansu beisu",
+        "speed_up" => "speed faster rate js jiasu beisu",
+        "reset_speed" => "speed reset normal 1x ys yuansu",
+        "toggle_loop" => "loop repeat xh xunhuan danqu",
+        "cycle_ab_loop" => "ab loop point qj qujian xunhuan",
+        "clear_ab_loop" => "ab clear qc qingchu",
+        "prev_chapter" => "chapter prev syzj shangyizhangjie",
+        "next_chapter" => "chapter next xyzj xiayizhangjie",
+        "jump_to_time" => "jump goto time seek timestamp tz tiaozhuan shijian",
+        "add_time_marker" => "marker bookmark timestamp add bj biaoji tianjia",
+        "prev_time_marker" => "marker bookmark prev syg shangyige biaoji",
+        "next_time_marker" => "marker bookmark next xyg xiayige biaoji",
+        "copy_markers_markdown" => "marker bookmark export markdown md copy fz fuzhi biaoji",
+        "copy_markers_ffmetadata" => {
+            "marker chapter export ffmetadata ffmpeg copy fz fuzhi biaoji zhangjie"
+        }
+        "volume_up" => "volume up louder yl yinliang",
+        "volume_down" => "volume down quieter yl yinliang",
+        "toggle_mute" => "mute silence jy jingyin",
+        "toggle_subs" => "subtitle sub toggle zm zimu",
+        "cycle_sub" => "subtitle sub track cycle zm zimu",
+        "sub_seek_prev" => "subtitle cue prev zm zimu",
+        "sub_seek_next" => "subtitle cue next zm zimu",
+        "sub_delay_back" => "subtitle delay earlier zm zimu yanchi",
+        "sub_delay_forward" => "subtitle delay later zm zimu yanchi",
+        "sub_delay_reset" => "subtitle delay reset zm zimu",
+        "cycle_audio" => "audio track cycle yg yingui",
+        "audio_delay_back" => "audio delay sync earlier yh yinhua yanchi",
+        "audio_delay_forward" => "audio delay sync later yh yinhua yanchi",
+        "audio_delay_reset" => "audio delay sync reset yh yinhua",
+        "load_subtitle" => "subtitle load external srt ass vtt zm zimu waigua",
+        "cycle_aspect" => "aspect ratio bl bili huamian",
+        "rotate_cw" => "rotate cw 90 xz xuanzhuan",
+        "rotate_ccw" => "rotate ccw 90 xz xuanzhuan",
+        "toggle_hflip" => "flip mirror horizontal jx jingxiang fanzhuan",
+        "toggle_vflip" => "flip vertical fz fanzhuan",
+        "photo_prev" => "photo image prev syz shangyizhang",
+        "photo_next" => "photo image next xyz xiayizhang",
+        "toggle_image_size" => "photo actual 1:1 original ys yuanshi",
+        "fit_image" => "photo fit window sy shiying",
+        "zoom_in" => "zoom in fd fangda",
+        "zoom_out" => "zoom out sx suoxiao",
+        "toggle_filmstrip" => "filmstrip thumbnail slt suolvetu",
+        "toggle_slideshow" => "slideshow photo auto play hdp huandengpian zhaopian",
+        "open_prev" => "prev media item syg shangyige",
+        "open_next" => "next media item xyg xiayige",
+        "open_file" => "open file folder dk dakai wenjian",
+        "open_url" => "url stream network http hls wl wangluo",
+        "import_playlist" => "playlist m3u m3u8 import queue dr daoru bofangliebiao duilie",
+        "export_playlist" => "playlist m3u m3u8 export save queue dc daochu bofangliebiao duilie",
+        "refresh_directory" => "refresh reload dir sx shuaxin mulu",
+        "toggle_search" => "search filter ss sousuo",
+        "toggle_favorite" => "favorite star bookmark sc shoucang",
+        "take_screenshot" => "screenshot capture snapshot jt jietu",
+        "toggle_directory" => "sidebar directory panel cl celan mulu",
+        "toggle_fullscreen" => "fullscreen qp quanping",
+        "toggle_always_on_top" => "pin always on top zd zhiding",
+        "toggle_info" => "info stats media codec fps xq xiangqing tongji",
+        "open_palette" => "command palette ml minglingmianban",
+        "open_settings" => "settings preferences sz shezhi",
+        "cycle_preset" => "preset workspace ys yushe",
+        "quit" => "quit exit close tc tuichu",
+        _ => "",
+    }
+}
+
+fn reserved_shortcut_label(locale: UiLocale, action_id: &str) -> &'static str {
+    match action_id {
+        "toggle_info" => locale.pick("媒体详情（固定快捷键）", "Media Info (Reserved)"),
+        "open_palette" => locale.pick("命令面板（固定快捷键）", "Command Palette (Reserved)"),
+        "exit_fullscreen" => locale.pick("退出全屏（固定快捷键）", "Exit Fullscreen (Reserved)"),
+        "reset_appearance" => locale.pick(
+            "恢复默认外观（固定快捷键）",
+            "Reset Default Appearance (Reserved)",
+        ),
+        _ => locale.pick("固定快捷键", "Reserved Shortcut"),
+    }
+}
+
+pub(in crate::ui) fn describe_conflict(
+    locale: UiLocale,
+    target: &ConflictTarget,
+    presets: &PresetManager,
+) -> String {
+    match target {
+        ConflictTarget::Reserved(id) => reserved_shortcut_label(locale, id).to_string(),
+        ConflictTarget::Action(id) => action_title(locale, id).to_string(),
+        ConflictTarget::Preset(id) => {
+            let name = presets
+                .get(id)
+                .map_or(id.as_str(), |p| preset_name(locale, p));
+            match locale {
+                UiLocale::ZhHans => format!("工作区预设 ({name})"),
+                UiLocale::En => format!("Workspace Preset ({name})"),
+            }
+        }
+        ConflictTarget::Plugin(plugin_ref) => match locale {
+            UiLocale::ZhHans => format!("插件命令 ({plugin_ref})"),
+            UiLocale::En => format!("Plugin Command ({plugin_ref})"),
+        },
         ConflictTarget::Other(id) => id.clone(),
     }
 }

@@ -2,7 +2,6 @@
 
 pub mod crypto;
 pub mod enhance;
-mod integer;
 pub mod manifest;
 pub mod source;
 pub mod stream;
@@ -11,7 +10,7 @@ pub mod task_result;
 pub mod wire;
 pub use wire::{HostCommand, HostEvent, LogLevel};
 
-pub use integer::{Id, WireU64};
+pub use crate::integer::{Id, WireU64};
 pub use manifest::{Capability, HostRule, Manifest, NetworkDeclaration};
 use serde::{Deserialize, Serialize};
 

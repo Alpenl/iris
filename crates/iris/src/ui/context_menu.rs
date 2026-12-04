@@ -1,25 +1,30 @@
 //! Unified right-click context menu: `ContextTarget::Viewport` and a single
-//! `ContextTarget::Media` covering local files/folders, HTTP streams, and plugin URIs.
+//! `ContextTarget::Media` covering local files/folders, HTTP streams, and plugin URIs,
+//! with full `Up`/`Down`/`Home`/`End`/`Enter` keyboard navigation skipping dividers & headers.
+
+use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    px,
 };
 use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 
 use super::WindowShell;
-use super::actions::{ClearAbLoop, CycleAbLoop};
 use super::actions::{
-    CycleAspect, OpenFile, OpenSettings, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo,
-    ToggleLoop, TogglePause,
+    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePreset, OpenFile, OpenSettings, RotateCw,
+    TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause,
 };
+use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
+use super::nav::ListCursor;
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::platform::REVEAL_IN_FILE_MANAGER_LABEL;
+use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
 #[derive(Clone, Debug)]
@@ -39,6 +44,86 @@ pub(super) struct ContextMenu {
     pub(super) target: ContextTarget,
 }
 
+#[derive(Clone, Debug)]
+enum ContextAction {
+    TogglePause,
+    ToggleLoop,
+    CycleAbLoop,
+    ClearAbLoop,
+    CycleAspect,
+    RotateCw,
+    TakeScreenshot,
+    ToggleInfo,
+    OpenFile,
+    OpenUrl,
+    ToggleAlwaysOnTop,
+    CyclePreset,
+    RevealLocal(PathBuf),
+    PluginCommand {
+        plugin_id: String,
+        command_id: String,
+    },
+    OpenSettings,
+    ResetAppearance,
+    MediaOpen {
+        uri: MediaUri,
+        title: String,
+        is_folder: bool,
+        folder_id: Option<String>,
+    },
+    MediaToggleQueue {
+        uri: MediaUri,
+        title: String,
+        kind: Kind,
+        in_queue: bool,
+    },
+    MediaPinBookmark {
+        uri: MediaUri,
+        title: String,
+        folder_id: Option<String>,
+    },
+    MediaToggleFavorite(MediaUri),
+    MediaResetProgress(MediaUri),
+    CopyText(String),
+}
+
+enum ContextEntry {
+    Divider,
+    Header(String),
+    Item {
+        id: SharedString,
+        glyph: Option<Icon>,
+        label: SharedString,
+        shortcut: Option<SharedString>,
+        active_accent: bool,
+        action: ContextAction,
+    },
+}
+
+impl ContextEntry {
+    fn item(
+        id: impl Into<SharedString>,
+        glyph: Option<Icon>,
+        label: impl Into<SharedString>,
+        shortcut: Option<SharedString>,
+        active_accent: bool,
+        action: ContextAction,
+    ) -> Self {
+        Self::Item {
+            id: id.into(),
+            glyph,
+            label: label.into(),
+            shortcut,
+            active_accent,
+            action,
+        }
+    }
+
+    fn is_selectable(&self) -> bool {
+        matches!(self, Self::Item { .. })
+    }
+}
+
 pub(super) fn render_context_menu(
     model: &Entity<WindowShell>,
     menu: &ContextMenu,
@@ -50,57 +135,46 @@ pub(super) fn render_context_menu(
     const MENU_W: f32 = 236.;
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let mut items = match &menu.target {
-        ContextTarget::Viewport => viewport_context_items(model, m, t),
-        ContextTarget::Media {
-            uri,
-            title,
-            kind,
-            folder_id,
-        } => media_context_items(
-            model,
-            m,
-            uri.clone(),
-            title.clone(),
-            *kind,
-            folder_id.clone(),
-            t,
-        ),
-    };
-    // Only the current viewport is a supported plugin context. Browsed
-    // files are never passed to a command as an implicit selection grant.
-    if matches!(menu.target, ContextTarget::Viewport) {
-        let commands = m.plugins().commands();
-        let mut contributions = commands
-            .into_iter()
-            .filter(|(_, _, c)| c.context_menu)
-            .take(32)
-            .peekable();
-        if contributions.peek().is_some() {
-            items.push(menu_divider(t).into_any_element());
-        }
-        for (plugin, name, command) in contributions {
-            let pid = plugin.to_owned();
-            let cid = command.id.clone();
-            let label = format!("{name} · {}", command.title);
-            items.push(
-                menu_row(
-                    gpui::SharedString::from(format!("cm-plugin-{pid}-{cid}")),
-                    None,
-                    label,
-                    None,
-                    false,
+    let entries = build_context_entries(m, &menu.target);
+    let focused_ix = m
+        .overlays
+        .context_menu_index
+        .filter(|&i| entries.get(i).is_some_and(ContextEntry::is_selectable));
+
+    let items: Vec<AnyElement> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(ix, entry)| match entry {
+            ContextEntry::Divider => menu_divider(t).into_any_element(),
+            ContextEntry::Header(name) => div()
+                .px(px(8.))
+                .py(px(3.))
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+                .child(name)
+                .into_any_element(),
+            ContextEntry::Item {
+                id,
+                glyph,
+                label,
+                shortcut,
+                active_accent,
+                action,
+            } => {
+                let kb_focused = focused_ix == Some(ix);
+                with_kb_focus_ring(
+                    menu_row(id, glyph, label, shortcut, active_accent, t),
+                    kb_focused,
                     t,
                 )
-                .on_click(model_listener(model, move |this, _, window, cx| {
-                    this.overlays.context_menu = None;
-                    this.notify_ui(cx);
-                    this.invoke_plugin_command(&pid, &cid, window, cx);
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.execute_context_action(action.clone(), w, cx);
                 }))
-                .into_any_element(),
-            );
-        }
-    }
+                .into_any_element()
+            }
+        })
+        .collect();
+
     let menu_w = MENU_W.min((vw - 16.).max(140.));
     let max_h = (vh - 16.).clamp(96., 420.);
     let est_h = (items.len() as f32 * f32::from(t.row_h) + 8.).clamp(96., max_h);
@@ -115,6 +189,7 @@ pub(super) fn render_context_menu(
             MouseButton::Left,
             model_listener(model, |this, _, _, cx| {
                 this.overlays.context_menu = None;
+                this.overlays.context_menu_index = None;
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -123,6 +198,7 @@ pub(super) fn render_context_menu(
             MouseButton::Right,
             model_listener(model, |this, _, _, cx| {
                 this.overlays.context_menu = None;
+                this.overlays.context_menu_index = None;
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -150,11 +226,75 @@ pub(super) fn render_context_menu(
         )
 }
 
-fn viewport_context_items(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    t: ThemeTokens,
-) -> Vec<AnyElement> {
+fn build_context_entries(m: &WindowShell, target: &ContextTarget) -> Vec<ContextEntry> {
+    let mut entries = match target {
+        ContextTarget::Viewport => viewport_context_entries(m),
+        ContextTarget::Media {
+            uri,
+            title,
+            kind,
+            folder_id,
+        } => media_context_entries(m, uri, title, *kind, folder_id.as_deref()),
+    };
+
+    // Only the current viewport is a supported plugin context. Browsed
+    // files are never passed to a command as an implicit selection grant.
+    if matches!(target, ContextTarget::Viewport) {
+        let commands = m.plugins().commands();
+        let contributions: Vec<_> = commands
+            .into_iter()
+            .filter(|(_, _, c)| c.context_menu)
+            .take(32)
+            .collect();
+        if !contributions.is_empty() {
+            entries.push(ContextEntry::Divider);
+            let mut last_plugin = "";
+            for (plugin, name, command) in contributions {
+                if plugin != last_plugin {
+                    last_plugin = plugin;
+                    entries.push(ContextEntry::Header(name.to_string()));
+                }
+                let pid = plugin.to_owned();
+                let cid = command.id.clone();
+                entries.push(ContextEntry::item(
+                    format!("cm-plugin-{pid}-{cid}"),
+                    None,
+                    command.title.clone(),
+                    None,
+                    false,
+                    ContextAction::PluginCommand {
+                        plugin_id: pid,
+                        command_id: cid,
+                    },
+                ));
+            }
+        }
+        // Escape guardrails: Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu.
+        let loc = m.ui_locale();
+        entries.push(ContextEntry::Divider);
+        entries.push(ContextEntry::item(
+            "cm-vp-settings",
+            Some(Icon::Settings),
+            super::strings::actions::action_title(loc, "open_settings"),
+            m.key_hint("open_settings"),
+            false,
+            ContextAction::OpenSettings,
+        ));
+        entries.push(ContextEntry::item(
+            "cm-vp-reset-ui",
+            Some(Icon::Sliders),
+            super::strings::chrome::reset_appearance_label(loc),
+            None,
+            m.effective_hide_titlebar(),
+            ContextAction::ResetAppearance,
+        ));
+    }
+
+    entries
+}
+
+fn viewport_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
+    let loc = m.ui_locale();
     let session = m.playback_view();
     let kind = session.kind();
     let st = session.state();
@@ -162,454 +302,462 @@ fn viewport_context_items(
     let cur_local = session.current().map(std::path::Path::to_path_buf);
     let pinned = m.settings().always_on_top;
 
-    let mut out: Vec<AnyElement> = Vec::new();
+    let mut out = Vec::new();
     if matches!(kind, Some(Kind::Video | Kind::Audio)) {
-        out.push(
-            menu_row(
-                "cm-vp-play",
-                Some(if st.paused { Icon::Play } else { Icon::Pause }),
-                if st.paused { "播放" } else { "暂停" },
-                m.key_hint("toggle_pause"),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                this.toggle_pause(&TogglePause, w, cx);
-            }))
-            .into_any_element(),
-        );
-        out.push(
-            menu_row(
-                "cm-vp-loop",
-                Some(Icon::Repeat),
-                if st.loop_file {
-                    "取消单曲循环"
-                } else {
-                    "开启单曲循环"
-                },
-                m.key_hint("toggle_loop"),
-                st.loop_file,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                this.toggle_loop(&ToggleLoop, w, cx);
-            }))
-            .into_any_element(),
-        );
+        out.push(ContextEntry::item(
+            "cm-vp-play",
+            Some(if st.paused { Icon::Play } else { Icon::Pause }),
+            if st.paused {
+                loc.pick("播放", "Play")
+            } else {
+                loc.pick("暂停", "Pause")
+            },
+            m.key_hint("toggle_pause"),
+            false,
+            ContextAction::TogglePause,
+        ));
+        out.push(ContextEntry::item(
+            "cm-vp-loop",
+            Some(Icon::Repeat),
+            if st.loop_file {
+                loc.pick("取消单曲循环", "Disable Loop")
+            } else {
+                loc.pick("开启单曲循环", "Enable Loop")
+            },
+            m.key_hint("toggle_loop"),
+            st.loop_file,
+            ContextAction::ToggleLoop,
+        ));
         if !st.is_live {
-            out.push(
-                menu_row(
-                    "cm-vp-ab",
-                    Some(Icon::Repeat),
-                    super::strings::actions::action_title("cycle_ab_loop"),
-                    m.key_hint("cycle_ab_loop"),
-                    st.ab_start.is_some(),
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.overlays.context_menu = None;
-                    this.notify_ui(cx);
-                    this.cycle_ab_loop(&CycleAbLoop, w, cx);
-                }))
-                .into_any_element(),
-            );
+            out.push(ContextEntry::item(
+                "cm-vp-ab",
+                Some(Icon::Repeat),
+                super::strings::actions::action_title(loc, "cycle_ab_loop"),
+                m.key_hint("cycle_ab_loop"),
+                st.ab_start.is_some(),
+                ContextAction::CycleAbLoop,
+            ));
             if st.ab_start.is_some() || st.ab_end.is_some() {
-                out.push(
-                    menu_row(
-                        "cm-vp-ab-clear",
-                        None,
-                        super::strings::actions::action_title("clear_ab_loop"),
-                        m.key_hint("clear_ab_loop"),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.overlays.context_menu = None;
-                        this.notify_ui(cx);
-                        this.clear_ab_loop(&ClearAbLoop, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                out.push(ContextEntry::item(
+                    "cm-vp-ab-clear",
+                    None,
+                    super::strings::actions::action_title(loc, "clear_ab_loop"),
+                    m.key_hint("clear_ab_loop"),
+                    false,
+                    ContextAction::ClearAbLoop,
+                ));
             }
         }
-        out.push(menu_divider(t).into_any_element());
+        out.push(ContextEntry::Divider);
     }
 
     if kind == Some(Kind::Video) {
-        out.push(
-            menu_row(
-                "cm-vp-aspect",
-                Some(Icon::Aspect),
-                format!(
-                    "画面比例 · {}",
-                    super::strings::chrome::aspect_label(st.aspect)
-                ),
-                m.key_hint("cycle_aspect"),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                this.cycle_aspect(&CycleAspect, w, cx);
-            }))
-            .into_any_element(),
-        );
+        let aspect_prefix = loc.pick("画面比例", "Aspect Ratio");
+        out.push(ContextEntry::item(
+            "cm-vp-aspect",
+            Some(Icon::Aspect),
+            format!(
+                "{aspect_prefix} · {}",
+                super::strings::chrome::aspect_label(loc, st.aspect)
+            ),
+            m.key_hint("cycle_aspect"),
+            false,
+            ContextAction::CycleAspect,
+        ));
     }
     if matches!(kind, Some(Kind::Video | Kind::Photo)) {
-        out.push(
-            menu_row(
-                "cm-vp-rot",
-                Some(Icon::Rotate),
-                super::strings::actions::action_title("rotate_cw"),
-                m.key_hint("rotate_cw"),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                this.rotate_cw(&RotateCw, w, cx);
-            }))
-            .into_any_element(),
-        );
-        out.push(
-            menu_row(
-                "cm-vp-shot",
-                Some(Icon::Camera),
-                super::strings::actions::action_title("take_screenshot"),
-                m.key_hint("take_screenshot"),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                this.take_screenshot(&TakeScreenshot, w, cx);
-            }))
-            .into_any_element(),
-        );
+        out.push(ContextEntry::item(
+            "cm-vp-rot",
+            Some(Icon::Rotate),
+            super::strings::actions::action_title(loc, "rotate_cw"),
+            m.key_hint("rotate_cw"),
+            false,
+            ContextAction::RotateCw,
+        ));
+        out.push(ContextEntry::item(
+            "cm-vp-shot",
+            Some(Icon::Camera),
+            super::strings::actions::action_title(loc, "take_screenshot"),
+            m.key_hint("take_screenshot"),
+            false,
+            ContextAction::TakeScreenshot,
+        ));
     }
     if cur_uri.is_some() {
-        out.push(
-            menu_row(
-                "cm-vp-info",
-                Some(Icon::Info),
-                super::strings::chrome::MEDIA_INFO_LABEL,
-                m.key_hint("toggle_info"),
-                m.overlays.info_open,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                this.toggle_info(&ToggleInfo, w, cx);
-            }))
-            .into_any_element(),
-        );
-        out.push(menu_divider(t).into_any_element());
+        out.push(ContextEntry::item(
+            "cm-vp-info",
+            Some(Icon::Info),
+            super::strings::chrome::media_info_label(loc),
+            m.key_hint("toggle_info"),
+            m.overlays.info_open,
+            ContextAction::ToggleInfo,
+        ));
+        out.push(ContextEntry::Divider);
     }
 
-    out.push(
-        menu_row(
-            "cm-vp-open",
-            Some(Icon::FolderOpen),
-            super::strings::actions::action_title("open_file"),
-            m.key_hint("open_file"),
-            false,
-            t,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.context_menu = None;
-            this.notify_ui(cx);
-            this.open_file(&OpenFile, w, cx);
-        }))
-        .into_any_element(),
-    );
-    out.push(
-        menu_row(
-            "cm-vp-url",
-            Some(Icon::Globe),
-            super::strings::chrome::OPEN_STREAM_LABEL,
-            m.key_hint("open_url"),
-            false,
-            t,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.context_menu = None;
-            this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-        }))
-        .into_any_element(),
-    );
-    out.push(
-        menu_row(
-            "cm-vp-pin",
-            Some(Icon::Pin),
-            if pinned {
-                "取消窗口置顶"
-            } else {
-                "窗口置顶"
-            },
-            m.key_hint("toggle_always_on_top"),
-            pinned,
-            t,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.context_menu = None;
-            this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-        }))
-        .into_any_element(),
-    );
-    if m.effective_hide_titlebar() {
-        out.push(
-            menu_row(
-                "cm-vp-reset-ui",
-                Some(Icon::Sliders),
-                super::strings::chrome::RESET_APPEARANCE_LABEL,
-                None,
-                true,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.context_menu = None;
-                this.reset_appearance(w, cx);
-            }))
-            .into_any_element(),
-        );
-    }
+    out.push(ContextEntry::item(
+        "cm-vp-open",
+        Some(Icon::FolderOpen),
+        super::strings::actions::action_title(loc, "open_file"),
+        m.key_hint("open_file"),
+        false,
+        ContextAction::OpenFile,
+    ));
+    out.push(ContextEntry::item(
+        "cm-vp-url",
+        Some(Icon::Globe),
+        super::strings::chrome::open_stream_label(loc),
+        m.key_hint("open_url"),
+        false,
+        ContextAction::OpenUrl,
+    ));
+    out.push(ContextEntry::item(
+        "cm-vp-pin",
+        Some(Icon::Pin),
+        if pinned {
+            loc.pick("取消窗口置顶", "Disable Always on Top")
+        } else {
+            loc.pick("窗口置顶", "Always on Top")
+        },
+        m.key_hint("toggle_always_on_top"),
+        pinned,
+        ContextAction::ToggleAlwaysOnTop,
+    ));
+    let cur_preset =
+        super::strings::presets::preset_name_by_id(loc, m.presets(), &m.settings().active_preset);
+    let preset_label = match loc {
+        iris_core::locale::UiLocale::ZhHans => format!("切换预设（当前：{cur_preset}）"),
+        iris_core::locale::UiLocale::En => format!("Switch Preset ({cur_preset})"),
+    };
+    out.push(ContextEntry::item(
+        "cm-vp-preset",
+        Some(Icon::Layers),
+        preset_label,
+        m.key_hint("cycle_preset"),
+        false,
+        ContextAction::CyclePreset,
+    ));
     if let Some(p) = cur_local {
-        out.push(menu_divider(t).into_any_element());
-        out.push(
-            menu_row(
-                "cm-vp-reveal",
-                Some(Icon::Folder),
-                REVEAL_IN_FILE_MANAGER_LABEL,
-                None,
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                cx.reveal_path(&p);
-                this.notify_ui(cx);
-            }))
-            .into_any_element(),
-        );
-    }
-    out.push(menu_divider(t).into_any_element());
-    out.push(
-        menu_row(
-            "cm-vp-settings",
-            Some(Icon::Settings),
-            super::strings::actions::action_title("open_settings"),
-            m.key_hint("open_settings"),
+        out.push(ContextEntry::Divider);
+        out.push(ContextEntry::item(
+            "cm-vp-reveal",
+            Some(Icon::Folder),
+            reveal_in_file_manager_label(loc),
+            None,
             false,
-            t,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.context_menu = None;
-            this.open_settings(&OpenSettings, w, cx);
-        }))
-        .into_any_element(),
-    );
+            ContextAction::RevealLocal(p),
+        ));
+    }
     out
 }
 
-fn media_context_items(
-    model: &Entity<WindowShell>,
+fn media_context_entries(
     m: &WindowShell,
-    uri: MediaUri,
-    title: String,
+    uri: &MediaUri,
+    title: &str,
     kind: Option<Kind>,
-    folder_id: Option<String>,
-    t: ThemeTokens,
-) -> Vec<AnyElement> {
-    let mut out: Vec<AnyElement> = Vec::new();
-    let is_fav = m.catalog().store().is_favorite(&uri);
-    let in_queue = m.catalog().queue().contains(&uri);
-    let has_prog = m.catalog().store().progress_ratio(&uri).is_some();
+    folder_id: Option<&str>,
+) -> Vec<ContextEntry> {
+    let loc = m.ui_locale();
+    let mut out = Vec::new();
+    let is_fav = m.catalog().store().is_favorite(uri);
+    let in_queue = m.catalog().queue().contains(uri);
+    let has_prog = m.catalog().store().progress_ratio(uri).is_some();
+    let is_folder = kind.is_none();
 
-    // 1. Open / Browse
-    {
-        let (u, ttl, fid) = (uri.clone(), title.clone(), folder_id.clone());
-        let is_folder = kind.is_none();
-        out.push(
-            menu_row(
-                "cm-m-open",
-                Some(if is_folder { Icon::Folder } else { Icon::Play }),
+    out.push(ContextEntry::item(
+        "cm-m-open",
+        Some(if is_folder { Icon::Folder } else { Icon::Play }),
+        if is_folder {
+            loc.pick("进入此目录", "Open Folder")
+        } else {
+            loc.pick("立即打开播放", "Play Now")
+        },
+        None,
+        false,
+        ContextAction::MediaOpen {
+            uri: uri.clone(),
+            title: title.to_owned(),
+            is_folder,
+            folder_id: folder_id.map(str::to_owned),
+        },
+    ));
+
+    if let Some(k) = kind {
+        out.push(ContextEntry::item(
+            "cm-m-queue",
+            Some(if in_queue { Icon::Close } else { Icon::Plus }),
+            if in_queue {
+                loc.pick("从播放队列移除", "Remove from Queue")
+            } else {
+                loc.pick("加入播放队列", "Add to Queue")
+            },
+            None,
+            in_queue,
+            ContextAction::MediaToggleQueue {
+                uri: uri.clone(),
+                title: title.to_owned(),
+                kind: k,
+                in_queue,
+            },
+        ));
+    } else {
+        out.push(ContextEntry::item(
+            "cm-m-bm",
+            Some(Icon::Pin),
+            loc.pick("固定到常驻书签", "Pin Bookmark"),
+            None,
+            false,
+            ContextAction::MediaPinBookmark {
+                uri: uri.clone(),
+                title: title.to_owned(),
+                folder_id: folder_id.map(str::to_owned),
+            },
+        ));
+    }
+
+    out.push(ContextEntry::item(
+        "cm-m-fav",
+        Some(if is_fav { Icon::StarFill } else { Icon::Star }),
+        if is_fav {
+            loc.pick("取消收藏", "Remove Favorite")
+        } else {
+            loc.pick("加入收藏", "Add to Favorites")
+        },
+        None,
+        is_fav,
+        ContextAction::MediaToggleFavorite(uri.clone()),
+    ));
+
+    if has_prog {
+        out.push(ContextEntry::item(
+            "cm-m-rst",
+            Some(Icon::Refresh),
+            loc.pick("清除播放进度记录", "Reset Playback Progress"),
+            None,
+            false,
+            ContextAction::MediaResetProgress(uri.clone()),
+        ));
+    }
+
+    out.push(ContextEntry::Divider);
+
+    if let Some(p) = uri.as_local_path().map(std::path::Path::to_path_buf) {
+        out.push(ContextEntry::item(
+            "cm-m-reveal",
+            Some(Icon::Folder),
+            reveal_in_file_manager_label(loc),
+            None,
+            false,
+            ContextAction::RevealLocal(p),
+        ));
+    }
+
+    let copy_str = match uri {
+        MediaUri::Local(p) => p.display().to_string(),
+        other => other.to_uri_string(),
+    };
+    out.push(ContextEntry::item(
+        "cm-m-copy",
+        Some(Icon::Link),
+        loc.pick("复制路径 / URI", "Copy Path / URI"),
+        None,
+        false,
+        ContextAction::CopyText(copy_str),
+    ));
+    out
+}
+
+impl WindowShell {
+    pub(in crate::ui) fn handle_context_menu_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.overlays.context_menu.as_ref() else {
+            return false;
+        };
+        let entries = build_context_entries(self, &menu.target);
+        let len = entries.len();
+        match key {
+            "up" | "down" => {
+                let delta = if key == "down" { 1 } else { -1 };
+                let next = ListCursor::skip_non_selectable(
+                    self.overlays.context_menu_index,
+                    delta,
+                    len,
+                    |i| entries[i].is_selectable(),
+                );
+                if next.is_some() {
+                    self.overlays.context_menu_index = next;
+                    self.notify_ui(cx);
+                    return true;
+                }
+                false
+            }
+            "home" | "end" => {
+                let next =
+                    ListCursor::edge_selectable(key == "end", len, |i| entries[i].is_selectable());
+                if next.is_some() {
+                    self.overlays.context_menu_index = next;
+                    self.notify_ui(cx);
+                    return true;
+                }
+                false
+            }
+            "enter" => {
+                let Some(idx) = self.overlays.context_menu_index else {
+                    return false;
+                };
+                if let Some(ContextEntry::Item { action, .. }) = entries.into_iter().nth(idx) {
+                    self.execute_context_action(action, window, cx);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn execute_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.context_menu = None;
+        self.overlays.context_menu_index = None;
+        match action {
+            ContextAction::TogglePause => {
+                self.notify_ui(cx);
+                self.toggle_pause(&TogglePause, w, cx);
+            }
+            ContextAction::ToggleLoop => {
+                self.notify_ui(cx);
+                self.toggle_loop(&ToggleLoop, w, cx);
+            }
+            ContextAction::CycleAbLoop => {
+                self.notify_ui(cx);
+                self.cycle_ab_loop(&CycleAbLoop, w, cx);
+            }
+            ContextAction::ClearAbLoop => {
+                self.notify_ui(cx);
+                self.clear_ab_loop(&ClearAbLoop, w, cx);
+            }
+            ContextAction::CycleAspect => {
+                self.notify_ui(cx);
+                self.cycle_aspect(&CycleAspect, w, cx);
+            }
+            ContextAction::RotateCw => {
+                self.notify_ui(cx);
+                self.rotate_cw(&RotateCw, w, cx);
+            }
+            ContextAction::TakeScreenshot => {
+                self.notify_ui(cx);
+                self.take_screenshot(&TakeScreenshot, w, cx);
+            }
+            ContextAction::ToggleInfo => {
+                self.notify_ui(cx);
+                self.toggle_info(&ToggleInfo, w, cx);
+            }
+            ContextAction::OpenFile => {
+                self.notify_ui(cx);
+                self.open_file(&OpenFile, w, cx);
+            }
+            ContextAction::OpenUrl => {
+                self.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+            }
+            ContextAction::ToggleAlwaysOnTop => {
+                self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+            }
+            ContextAction::CyclePreset => {
+                self.cycle_preset_action(&CyclePreset, w, cx);
+            }
+            ContextAction::RevealLocal(p) => {
+                cx.reveal_path(&p);
+                self.notify_ui(cx);
+            }
+            ContextAction::PluginCommand {
+                plugin_id,
+                command_id,
+            } => {
+                self.notify_ui(cx);
+                self.invoke_plugin_command(&plugin_id, &command_id, w, cx);
+            }
+            ContextAction::OpenSettings => {
+                self.open_settings(&OpenSettings, w, cx);
+            }
+            ContextAction::ResetAppearance => {
+                self.reset_appearance(w, cx);
+            }
+            ContextAction::MediaOpen {
+                uri,
+                title,
+                is_folder,
+                folder_id,
+            } => {
+                self.notify_ui(cx);
                 if is_folder {
-                    "进入此目录"
-                } else {
-                    "立即打开播放"
-                },
-                None,
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                this.notify_ui(cx);
-                if is_folder {
-                    match &u {
-                        MediaUri::Local(p) => this.open_path(p, cx),
+                    match &uri {
+                        MediaUri::Local(p) => self.open_path(p, cx),
                         MediaUri::Plugin {
                             plugin_id,
                             source_id,
                             entry_id,
                         } => {
-                            let f = fid.clone().or_else(|| Some(entry_id.clone()));
-                            this.browse_plugin_source(plugin_id, source_id, f, None, None, cx);
+                            let f = folder_id.or_else(|| Some(entry_id.clone()));
+                            self.browse_plugin_source(plugin_id, source_id, f, None, None, cx);
                         }
                         MediaUri::HttpUrl(url) => {
-                            this.open_direct_stream_url(url, Some(ttl.clone()), cx);
+                            self.open_direct_stream_url(url, Some(title), cx);
                         }
                     }
                 } else {
-                    this.open_media_uri(&u, Some(ttl.clone()), cx);
+                    self.open_media_uri(&uri, Some(title), cx);
                 }
-            }))
-            .into_any_element(),
-        );
-    }
-
-    // 2. PlayQueue add / remove (for playable media) or Pin Bookmark (for folders)
-    if let Some(k) = kind {
-        let u_q = uri.clone();
-        let ttl_q = title.clone();
-        out.push(
-            menu_row(
-                "cm-m-queue",
-                Some(if in_queue { Icon::Close } else { Icon::Plus }),
-                if in_queue {
-                    "从播放队列移除"
-                } else {
-                    "加入播放队列"
-                },
-                None,
+            }
+            ContextAction::MediaToggleQueue {
+                uri,
+                title,
+                kind,
                 in_queue,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.overlays.context_menu = None;
+            } => {
+                let loc = self.ui_locale();
                 if in_queue {
-                    this.app.remove_queue_uri(&u_q);
-                    this.show_toast("已从播放队列移除", cx);
+                    self.app.remove_queue_uri(&uri);
+                    self.show_toast(loc.pick("已从播放队列移除", "Removed from queue"), cx);
                 } else {
-                    this.app
-                        .push_queue_item(QueueItem::new(u_q.clone(), ttl_q.clone(), k));
-                    this.show_toast("已加入播放队列", cx);
+                    self.app.push_queue_item(QueueItem::new(uri, title, kind));
+                    self.show_toast(loc.pick("已加入播放队列", "Added to queue"), cx);
                 }
-                this.notify_ui(cx);
-            }))
-            .into_any_element(),
-        );
-    } else {
-        let u_bm = uri.clone();
-        let ttl_bm = title.clone();
-        out.push(
-            menu_row("cm-m-bm", Some(Icon::Pin), "固定到常驻书签", None, false, t)
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.overlays.context_menu = None;
-                    this.pin_bookmark(ttl_bm.clone(), u_bm.clone(), folder_id.clone(), cx);
-                    this.notify_ui(cx);
-                }))
-                .into_any_element(),
-        );
-    }
-
-    // 3. Favorite toggle
-    {
-        let u_fav = uri.clone();
-        out.push(
-            menu_row(
-                "cm-m-fav",
-                Some(if is_fav { Icon::StarFill } else { Icon::Star }),
-                if is_fav {
-                    "取消收藏"
-                } else {
-                    "加入收藏"
-                },
-                None,
-                is_fav,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                this.app.toggle_favorite(&u_fav);
-                if !this.catalog().is_favorite_scan_in_flight() {
-                    this.catalog_ui.favorite_scan = None;
+                self.notify_ui(cx);
+            }
+            ContextAction::MediaPinBookmark {
+                uri,
+                title,
+                folder_id,
+            } => {
+                self.pin_bookmark(title, uri, folder_id, cx);
+                self.notify_ui(cx);
+            }
+            ContextAction::MediaToggleFavorite(uri) => {
+                self.app.toggle_favorite(&uri);
+                if !self.catalog().is_favorite_scan_in_flight() {
+                    self.catalog_ui.favorite_scan = None;
                 }
-                this.scan_visible_favorites(cx);
-                this.notify_ui(cx);
-            }))
-            .into_any_element(),
-        );
+                self.scan_visible_favorites(cx);
+                self.notify_ui(cx);
+            }
+            ContextAction::MediaResetProgress(uri) => {
+                self.app.reset_progress(&uri);
+                self.notify_ui(cx);
+            }
+            ContextAction::CopyText(copy_str) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_str));
+                let loc = self.ui_locale();
+                self.show_toast(loc.pick("已复制到剪贴板", "Copied to clipboard"), cx);
+            }
+        }
     }
-
-    if has_prog {
-        let u_rst = uri.clone();
-        out.push(
-            menu_row(
-                "cm-m-rst",
-                Some(Icon::Refresh),
-                "清除播放进度记录",
-                None,
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                this.app.reset_progress(&u_rst);
-                this.notify_ui(cx);
-            }))
-            .into_any_element(),
-        );
-    }
-
-    out.push(menu_divider(t).into_any_element());
-
-    if let Some(p) = uri.as_local_path().map(std::path::Path::to_path_buf) {
-        out.push(
-            menu_row(
-                "cm-m-reveal",
-                Some(Icon::Folder),
-                REVEAL_IN_FILE_MANAGER_LABEL,
-                None,
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                cx.reveal_path(&p);
-                this.notify_ui(cx);
-            }))
-            .into_any_element(),
-        );
-    }
-
-    let copy_str = match &uri {
-        MediaUri::Local(p) => p.display().to_string(),
-        other => other.to_uri_string(),
-    };
-    out.push(
-        menu_row(
-            "cm-m-copy",
-            Some(Icon::Link),
-            "复制路径 / URI",
-            None,
-            false,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.overlays.context_menu = None;
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_str.clone()));
-            this.show_toast("已复制到剪贴板", cx);
-        }))
-        .into_any_element(),
-    );
-    out
 }

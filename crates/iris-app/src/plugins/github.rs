@@ -12,7 +12,7 @@ use iris_plugin_host::{
 };
 
 use super::PluginController;
-use super::ports::{PluginBatchOutcome, PluginContext, SessionPort, error_code_label};
+use super::ports::{PluginBatchOutcome, PluginContext, SessionPort};
 
 pub const PLUGIN_AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -121,7 +121,13 @@ impl PluginController {
             status_changed: true,
             ..Default::default()
         };
-        out.push_toast(format!("正在从 {label} 拉取并校验插件包…"), false);
+        let msg = match self.locale {
+            iris_core::locale::UiLocale::ZhHans => format!("正在从 {label} 拉取并校验插件包…"),
+            iris_core::locale::UiLocale::En => {
+                format!("Downloading and verifying plugin from {label}…")
+            }
+        };
+        out.push_toast(msg, false);
         Ok(out)
     }
 
@@ -203,8 +209,14 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if let Err(err) = self.window.set_github_policy(plugin_id, auto_update, unpin) {
+            let prefix = self
+                .locale
+                .pick("更新插件策略失败", "Failed to update plugin policy");
             out.push_toast(
-                format!("更新插件策略失败 · {}", error_code_label(err)),
+                format!(
+                    "{prefix} · {}",
+                    crate::i18n::error_code_label(self.locale, err)
+                ),
                 true,
             );
         }
@@ -214,12 +226,24 @@ impl PluginController {
     pub fn open_plugin_github_review(&mut self, plugin_id: &str) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let Some(entry) = self.github.escalated.remove(plugin_id) else {
-            out.push_toast("当前没有待审核的插件权限升级，请重新检查更新", true);
+            out.push_toast(
+                self.locale.pick(
+                    "当前没有待审核的插件权限升级，请重新检查更新",
+                    "No pending permission upgrade to review; check for updates again",
+                ),
+                true,
+            );
             return out;
         };
         let Some(meta) = entry.meta.clone() else {
             self.github.escalated.insert(plugin_id.to_owned(), entry);
-            out.push_toast("无法打开插件升级权限审核，请重新检查更新", true);
+            out.push_toast(
+                self.locale.pick(
+                    "无法打开插件升级权限审核，请重新检查更新",
+                    "Unable to open plugin upgrade review; check for updates again",
+                ),
+                true,
+            );
             return out;
         };
         match self.github.handle.start_review_fetch(
@@ -235,7 +259,11 @@ impl PluginController {
             }
             Err(err) => {
                 self.github.escalated.insert(plugin_id.to_owned(), entry);
-                out.push_toast(format!("无法打开插件升级权限审核 · {err}"), true);
+                let prefix = self.locale.pick(
+                    "无法打开插件升级权限审核",
+                    "Unable to open plugin upgrade review",
+                );
+                out.push_toast(format!("{prefix} · {err}"), true);
             }
         }
         out
@@ -349,10 +377,16 @@ impl PluginController {
                 {
                     self.github.in_flight_upgrade_meta.remove(&pid);
                     log::warn!("GitHub deferred update submission failed for {pid}: {err:?}");
-                    out.push_toast(
-                        format!("应用 {pid} 更新失败 · {}", error_code_label(err)),
-                        true,
-                    );
+                    let err_label = crate::i18n::error_code_label(self.locale, err);
+                    let msg = match self.locale {
+                        iris_core::locale::UiLocale::ZhHans => {
+                            format!("应用 {pid} 更新失败 · {err_label}")
+                        }
+                        iris_core::locale::UiLocale::En => {
+                            format!("Failed to apply update for {pid} · {err_label}")
+                        }
+                    };
+                    out.push_toast(msg, true);
                 }
                 out.status_changed = true;
             }
@@ -383,14 +417,24 @@ impl PluginController {
                     match result {
                         Ok((bytes, record)) => {
                             if let Err(err) = self.window.review_github_package(bytes, record) {
+                                let prefix = self.locale.pick(
+                                    "提交 GitHub 插件审核失败",
+                                    "Failed to submit GitHub plugin review",
+                                );
                                 out.push_toast(
-                                    format!("提交 GitHub 插件审核失败 · {}", error_code_label(err)),
+                                    format!(
+                                        "{prefix} · {}",
+                                        crate::i18n::error_code_label(self.locale, err)
+                                    ),
                                     true,
                                 );
                             }
                         }
                         Err(err) => {
-                            out.push_toast(format!("GitHub 插件获取失败 · {err}"), true);
+                            let prefix = self
+                                .locale
+                                .pick("GitHub 插件获取失败", "Failed to fetch GitHub plugin");
+                            out.push_toast(format!("{prefix} · {err}"), true);
                         }
                     }
                 }
@@ -446,10 +490,18 @@ impl PluginController {
                         if let Err(err) = self.window.apply_github_update(bytes, source, manual) {
                             self.github.in_flight_upgrade_meta.remove(&plugin_id);
                             log::warn!("GitHub update submission failed for {plugin_id}: {err:?}");
-                            out.push_toast(
-                                format!("应用 {plugin_name} 更新失败 · {}", error_code_label(err)),
-                                true,
-                            );
+                            let err_label = crate::i18n::error_code_label(self.locale, err);
+                            let msg = match self.locale {
+                                iris_core::locale::UiLocale::ZhHans => {
+                                    format!("应用 {plugin_name} 更新失败 · {err_label}")
+                                }
+                                iris_core::locale::UiLocale::En => {
+                                    format!(
+                                        "Failed to apply update for {plugin_name} · {err_label}"
+                                    )
+                                }
+                            };
+                            out.push_toast(msg, true);
                         }
                     }
                 }
@@ -468,8 +520,15 @@ impl PluginController {
                                     self.github.escalated.insert(plugin_id.clone(), entry);
                                 }
                                 out.status_changed = true;
+                                let prefix = self.locale.pick(
+                                    "无法打开插件升级权限审核",
+                                    "Unable to open plugin upgrade review",
+                                );
                                 out.push_toast(
-                                    format!("无法打开插件升级权限审核 · {}", error_code_label(err)),
+                                    format!(
+                                        "{prefix} · {}",
+                                        crate::i18n::error_code_label(self.locale, err)
+                                    ),
                                     true,
                                 );
                             }
@@ -479,7 +538,11 @@ impl PluginController {
                                 self.github.escalated.insert(plugin_id, entry);
                             }
                             out.status_changed = true;
-                            out.push_toast(format!("重新下载插件升级包失败 · {err}"), true);
+                            let prefix = self.locale.pick(
+                                "重新下载插件升级包失败",
+                                "Failed to re-download plugin upgrade",
+                            );
+                            out.push_toast(format!("{prefix} · {err}"), true);
                         }
                     }
                 }
@@ -490,7 +553,15 @@ impl PluginController {
                     ..
                 } => {
                     if manual {
-                        out.push_toast(format!("检查 {plugin_name} 更新失败 · {error}"), true);
+                        let msg = match self.locale {
+                            iris_core::locale::UiLocale::ZhHans => {
+                                format!("检查 {plugin_name} 更新失败 · {error}")
+                            }
+                            iris_core::locale::UiLocale::En => {
+                                format!("Update check failed for {plugin_name} · {error}")
+                            }
+                        };
+                        out.push_toast(msg, true);
                     }
                 }
                 PluginUpdaterEvent::CheckBatchFinished {
@@ -502,7 +573,32 @@ impl PluginController {
                     self.github.checking_updates = false;
                     out.status_changed = true;
                     if manual && checked > 0 && updates_found == 0 && errors == 0 {
-                        out.push_toast("所有 GitHub 插件均已是最新版本", false);
+                        out.push_toast(
+                            self.locale.pick(
+                                "所有 GitHub 插件均已是最新版本",
+                                "All GitHub plugins are up to date",
+                            ),
+                            false,
+                        );
+                    }
+                }
+                PluginUpdaterEvent::RegistryFetched { result } => {
+                    self.directory.loading = false;
+                    out.status_changed = true;
+                    match result {
+                        Ok(registry) => {
+                            self.directory.registry = Some(registry);
+                            self.directory.last_error = None;
+                        }
+                        Err(err) => {
+                            log::warn!("fetching community plugin registry failed: {err}");
+                            self.directory.last_error = Some(err.clone());
+                            let prefix = self.locale.pick(
+                                "刷新社区插件目录失败",
+                                "Failed to refresh community plugin directory",
+                            );
+                            out.push_toast(format!("{prefix} · {err}"), true);
+                        }
                     }
                 }
             }

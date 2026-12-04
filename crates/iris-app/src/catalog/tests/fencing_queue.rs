@@ -9,15 +9,22 @@ use iris_api::v2::{
     stream::{RemoteResource, StreamSource, StreamSpec},
 };
 use iris_api::{CommandSpec, SourceEntryKind, StatusBadge};
-use iris_core::catalog::{CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem};
-use iris_core::library::{self, FolderEntry, Kind, ScanResult};
+use iris_core::bookmarks::LocationStore;
+use iris_core::catalog::{
+    CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, QueueOrder,
+};
+use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
+use iris_core::playlist::PlaylistError;
+use iris_core::preset::SidebarMode;
+use iris_core::store::{QueueStoreError, Store};
 
 use super::CatalogRig;
 use super::support::{LoopbackMediaServer, build_routed_wat, wait_until};
 use crate::catalog::{
-    DirectStreamTarget, OpenMediaBatchAction, StepAction, can_step_queue,
-    parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
+    CatalogController, DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction,
+    can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path, parse_direct_stream_input,
+    plan_open_paths, resolve_queue_paths,
 };
 use crate::plugins::PluginContext;
 
@@ -684,4 +691,248 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         ),
         StepAction::PluginPlaylist(_)
     ));
+}
+
+#[test]
+fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
+    let mut rig = CatalogRig::new("catalog-queue-order");
+    let uri = |n: usize| MediaUri::Local(PathBuf::from(format!("/ord/{n}.mp4")));
+    let item = |n: usize| QueueItem::new(uri(n), format!("Clip {n}"), Kind::Video);
+
+    for n in 1..=4 {
+        assert!(rig.catalog.push_queue_item(item(n)));
+    }
+    assert_eq!(rig.catalog.queue_order(), QueueOrder::Sequential);
+
+    // Move Clip 4 to index 0 -> [4, 1, 2, 3].
+    assert!(rig.catalog.move_queue_item(3, 0));
+    assert_eq!(rig.catalog.queue().get(0).map(|q| &q.uri), Some(&uri(4)));
+
+    // RepeatAll wraps automatically on EOF (`wrap == false`).
+    assert_eq!(rig.catalog.cycle_queue_order(), QueueOrder::RepeatAll);
+    match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&uri(3)),
+        1,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(4)),
+        other => panic!("expected RepeatAll wrap to Clip 4, got {other:?}"),
+    }
+
+    // Play Next inserts Clip 9 right after Clip 1.
+    rig.catalog.insert_queue_next(Some(&uri(1)), item(9));
+    match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&uri(1)),
+        1,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(9)),
+        other => panic!("expected insert_queue_next Clip 9, got {other:?}"),
+    }
+
+    // Shuffle visits every item once and retraces cleanly in reverse.
+    assert_eq!(rig.catalog.cycle_queue_order(), QueueOrder::Shuffle);
+    let base_before: Vec<_> = rig
+        .catalog
+        .queue()
+        .items()
+        .iter()
+        .map(|q| q.uri.clone())
+        .collect();
+    let first = match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        None,
+        1,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::OpenMediaUri { uri: got, .. } => got,
+        other => panic!("expected first shuffle item, got {other:?}"),
+    };
+    let mut visited = vec![first.clone()];
+    let mut cur = first;
+    while let StepAction::OpenMediaUri { uri: nxt, .. } = rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&cur),
+        1,
+        false,
+        Instant::now(),
+    ) {
+        visited.push(nxt.clone());
+        cur = nxt;
+    }
+    assert_eq!(visited.len(), rig.catalog.queue().len());
+    // Stepping backwards returns to the second-to-last visited item.
+    match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&cur),
+        -1,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::OpenMediaUri { uri: got, .. } => {
+            assert_eq!(got, visited[visited.len() - 2]);
+        }
+        other => panic!("expected reverse shuffle history step, got {other:?}"),
+    }
+    // Switching back to Sequential keeps original base order intact.
+    assert_eq!(rig.catalog.cycle_queue_order(), QueueOrder::Sequential);
+    let base_after: Vec<_> = rig
+        .catalog
+        .queue()
+        .items()
+        .iter()
+        .map(|q| q.uri.clone())
+        .collect();
+    assert_eq!(base_before, base_after);
+}
+
+#[test]
+fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() {
+    let mut rig = CatalogRig::new("catalog-queue-persist");
+    let media_dir = rig.dir.0.join("Library");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let clip_a = media_dir.join("01.mp4");
+    let track_b = media_dir.join("02.flac");
+    std::fs::write(&clip_a, b"v").unwrap();
+    std::fs::write(&track_b, b"a").unwrap();
+
+    // 1. Import a local .m3u8 containing BOM, #EXTINF, adversarial schemes, and valid entries.
+    let m3u_path = media_dir.join("playlist.m3u8");
+    std::fs::write(
+        &m3u_path,
+        concat!(
+            "\u{feff}#EXTM3U\n",
+            "#EXTINF:100,Opening Clip\n",
+            "01.mp4\n",
+            "edl://evil.mp4\n",
+            "file:///etc/passwd\n",
+            "#EXTINF:200,Theme Track\n",
+            "02.flac\n",
+            "https://cdn.example.com/public.mp4\n",
+        ),
+    )
+    .unwrap();
+    let (loaded_items, skipped) = load_playlist_from_path(&m3u_path).unwrap();
+    assert_eq!(skipped, 2);
+    assert_eq!(loaded_items.len(), 3);
+
+    let import_out = rig
+        .catalog
+        .import_playlist_items(loaded_items, skipped, true);
+    assert_eq!(import_out.added, 3);
+    assert_eq!(import_out.skipped, 2);
+    assert!(import_out.auto_open.is_some());
+
+    // Add a tokenized HTTP URL (session-only) and switch queue order, then flush on shutdown.
+    let secret_uri =
+        MediaUri::HttpUrl("https://cdn.example.com/private.m3u8?token=do_not_persist".into());
+    assert!(rig.catalog.push_queue_item(QueueItem::new(
+        secret_uri.clone(),
+        "Private",
+        Kind::Video
+    )));
+    rig.catalog.set_queue_order(QueueOrder::RepeatAll);
+    rig.catalog
+        .flush_on_shutdown(None, true, false, Instant::now());
+
+    let queue_file = rig.data_dir().join("queue.json");
+    let disk_raw = std::fs::read_to_string(&queue_file).unwrap();
+    assert!(!disk_raw.contains("do_not_persist"));
+
+    // Reload a fresh CatalogController against the same data_dir and verify queue restoration!
+    let mut restarted = CatalogController::with_stores(
+        LocationStore::load_from(&rig.locations_file()),
+        Store::load_from_dir(&rig.data_dir()),
+        SidebarMode::Files,
+        SortBy::Name,
+        SortOrder::Asc,
+        Instant::now(),
+    );
+    assert!(!restarted.is_queue_write_blocked());
+    assert_eq!(restarted.queue_order(), QueueOrder::RepeatAll);
+    assert_eq!(restarted.queue().len(), 3);
+    assert!(!restarted.queue().contains(&secret_uri));
+    assert_eq!(
+        restarted.queue().get(0).map(|q| q.title.as_str()),
+        Some("Opening Clip")
+    );
+
+    // Export restored queue to .m3u8 and verify roundtrip + HLS manifest rejection.
+    let exported_path = media_dir.join("out.m3u8");
+    let export_out =
+        export_queue_to_m3u8_file(&restarted.queue_items_snapshot(), &exported_path).unwrap();
+    assert_eq!(
+        export_out,
+        PlaylistExportOutcome {
+            exported: 3,
+            skipped: 0,
+        }
+    );
+    let (reimported, re_skipped) = load_playlist_from_path(&exported_path).unwrap();
+    assert_eq!(re_skipped, 0);
+    assert_eq!(reimported.len(), 3);
+
+    let hls_path = media_dir.join("hls.m3u8");
+    std::fs::write(
+        &hls_path,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow.m3u8\n",
+    )
+    .unwrap();
+    assert_eq!(
+        load_playlist_from_path(&hls_path),
+        Err(PlaylistError::HlsManifestNotSupported)
+    );
+
+    // Clearing the persisted queue and saving writes an empty queue.
+    restarted.clear_queue();
+    assert_eq!(restarted.save_queue(), Ok(true));
+    let cleared = CatalogController::with_stores(
+        LocationStore::load_from(&rig.locations_file()),
+        Store::load_from_dir(&rig.data_dir()),
+        SidebarMode::Files,
+        SortBy::Name,
+        SortOrder::Asc,
+        Instant::now(),
+    );
+    assert!(cleared.queue().is_empty());
+
+    // 2. Fail-Closed corrupt queue.json blocks all future writes and preserves raw bytes untouched.
+    let corrupt_payload = r#"{"version":1,"order":"sequential","items":[],"unknown_key":42}"#;
+    std::fs::write(&queue_file, corrupt_payload).unwrap();
+    let mut blocked = CatalogController::with_stores(
+        LocationStore::load_from(&rig.locations_file()),
+        Store::load_from_dir(&rig.data_dir()),
+        SidebarMode::Files,
+        SortBy::Name,
+        SortOrder::Asc,
+        Instant::now(),
+    );
+    assert!(blocked.is_queue_write_blocked());
+    assert!(blocked.queue().is_empty());
+    blocked.push_queue_item(QueueItem::new(
+        MediaUri::Local(clip_a),
+        "Should Not Overwrite",
+        Kind::Video,
+    ));
+    assert_eq!(blocked.save_queue(), Err(QueueStoreError::WriteBlocked));
+    blocked.flush_on_shutdown(None, true, false, Instant::now());
+    assert_eq!(
+        std::fs::read_to_string(&queue_file).unwrap(),
+        corrupt_payload
+    );
 }

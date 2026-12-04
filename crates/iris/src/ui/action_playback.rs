@@ -1,18 +1,21 @@
 //! Playback, seek, volume, speed, track, chapter, and queue-step GPUI action
 //! adapters delegating all orchestration to [`iris_app::AppModel`].
 
+use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{Context, Window};
+use gpui::{Context, PathPromptOptions, Window};
 use iris_app::PlaybackActionOutcome;
+use iris_core::library::{self, Kind};
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAudio, CycleSub, FrameBack, FrameForward, NextChapter,
-    OpenNextMedia, OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact,
-    SeekBackwardLarge, SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack,
-    SubDelayForward, SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause,
-    ToggleSubs, VolumeDown, VolumeUp,
+    AudioDelayBack, AudioDelayForward, AudioDelayReset, ClearAbLoop, CycleAbLoop, CycleAudio,
+    CycleSub, FrameBack, FrameForward, LoadSubtitle, NextChapter, OpenNextMedia, OpenPreviousMedia,
+    PrevChapter, ResetSpeed, SeekBackwardExact, SeekBackwardLarge, SeekForwardExact,
+    SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack, SubDelayForward, SubDelayReset,
+    SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause, ToggleSubs, VolumeDown,
+    VolumeUp,
 };
 
 impl WindowShell {
@@ -23,7 +26,8 @@ impl WindowShell {
     ) {
         if let Some(error) = outcome.error {
             log::warn!("player command failed: {error:#}");
-            self.show_error_toast(super::strings::errors::player_action_error(&error), cx);
+            let loc = self.ui_locale();
+            self.show_error_toast(super::strings::errors::player_action_error(loc, &error), cx);
             return;
         }
         if outcome.reset_image_view {
@@ -132,7 +136,8 @@ impl WindowShell {
             .playback_mut()
             .adjust_volume_by(delta, Instant::now())
         {
-            self.show_toast(format!("操作失败 · {error}"), cx);
+            let prefix = self.ui_locale().pick("操作失败", "Action failed");
+            self.show_toast(format!("{prefix} · {error}"), cx);
         }
     }
 
@@ -224,6 +229,93 @@ impl WindowShell {
     pub(super) fn cycle_audio(&mut self, _: &CycleAudio, _: &mut Window, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().cycle_audio_track();
         self.apply_playback_action(out, cx);
+    }
+
+    pub(super) fn audio_delay_back(
+        &mut self,
+        _: &AudioDelayBack,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self.app.playback_mut().adjust_audio_delay(-0.05);
+        self.apply_playback_action(out, cx);
+    }
+
+    pub(super) fn audio_delay_forward(
+        &mut self,
+        _: &AudioDelayForward,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self.app.playback_mut().adjust_audio_delay(0.05);
+        self.apply_playback_action(out, cx);
+    }
+
+    pub(super) fn audio_delay_reset(
+        &mut self,
+        _: &AudioDelayReset,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self.app.playback_mut().reset_audio_delay();
+        self.apply_playback_action(out, cx);
+    }
+
+    pub(super) fn load_subtitle(
+        &mut self,
+        _: &LoadSubtitle,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt_load_subtitles(cx);
+    }
+
+    pub(in crate::ui) fn prompt_load_subtitles(&mut self, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
+        let loc = self.ui_locale();
+        if !matches!(self.playback_view().kind(), Some(Kind::Video | Kind::Audio)) {
+            self.show_toast(
+                loc.pick(
+                    "请先打开视频或音频，再加载字幕",
+                    "Open a video or audio file before loading subtitles",
+                ),
+                cx,
+            );
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(loc.pick("加载外挂字幕", "Load External Subtitles").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let subs: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| library::is_subtitle(p))
+                .collect();
+            let _ = this.update(cx, |this, cx| {
+                if subs.is_empty() {
+                    let loc = this.ui_locale();
+                    this.show_toast(
+                        loc.pick(
+                            "请选择有效的字幕文件（.srt / .ass / .vtt / .sub）",
+                            "Select a valid subtitle file (.srt / .ass / .vtt / .sub)",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                this.open_paths(subs, cx);
+                this.notify_ui(cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn prev_chapter(&mut self, _: &PrevChapter, _: &mut Window, cx: &mut Context<Self>) {

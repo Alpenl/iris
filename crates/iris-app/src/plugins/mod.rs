@@ -4,6 +4,8 @@
 
 mod commands;
 mod consent;
+mod diagnostics;
+mod directory;
 mod dispatch;
 mod enhance;
 mod github;
@@ -26,18 +28,28 @@ use iris_api::{
     ChromeLayoutSpec, CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec,
     StatusBadge, ToolbarButton, UiThemeSpec,
 };
+use iris_core::locale::UiLocale;
 use iris_core::store::Store;
 use iris_plugin_host::{
     OriginSummary, OverlayFrame, PluginHost, PluginInfo, ReviewSummary, WindowSession,
 };
 
 pub use consent::REVIEW_EXPIRY;
+pub use directory::{
+    AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
+    capability_audit_groups, filtered_registry_entries,
+};
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
 pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
+pub use iris_plugin_host::{
+    DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
+    MAX_DIAGNOSTIC_PLUGINS, PluginDiagnosticsSnapshot, PluginLogEntry, PluginRegistry, QuotaItem,
+    RegistryEntry, RegistryKind,
+};
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
 pub use ports::{
     DEFAULT_PLUGIN_MEDIA_TITLE, OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext,
-    PluginDomainChanges, PluginSideEffect, SessionPort, error_code_label,
+    PluginDomainChanges, PluginSideEffect, SessionPort, error_code_label, error_code_label_for,
 };
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
@@ -70,6 +82,9 @@ pub struct PluginController {
     overlay_frame: Option<Arc<OverlayFrame>>,
     annotations: AnnotationJobState,
     github: GithubPluginOrchestrator,
+    directory: PluginDirectoryState,
+    window_fullscreen: bool,
+    locale: UiLocale,
 }
 
 impl PluginController {
@@ -99,9 +114,20 @@ impl PluginController {
                 overlay_frame: None,
                 annotations: AnnotationJobState::default(),
                 github: GithubPluginOrchestrator::default(),
+                directory: PluginDirectoryState::default(),
+                window_fullscreen: false,
+                locale: UiLocale::default(),
             },
             wake_rx,
         )
+    }
+
+    pub fn set_locale(&mut self, locale: UiLocale) {
+        self.locale = locale;
+    }
+
+    pub const fn locale(&self) -> UiLocale {
+        self.locale
     }
 
     /// Shuts down the active window session before tearing down the underlying `PluginHost`.
@@ -310,12 +336,19 @@ impl PluginController {
         timeline_ranges_view(&self.window)
     }
 
+    pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
+        self.window_fullscreen = fullscreen;
+    }
+
     pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
         let fav = player
             .current_media_uri()
             .is_some_and(|u| store.is_favorite(&u));
-        self.window
-            .playback_snapshot(&player.playback_snapshot_input(), fav)
+        let mut snap = self
+            .window
+            .playback_snapshot(&player.playback_snapshot_input(), fav);
+        snap.fullscreen = self.window_fullscreen;
+        snap
     }
 
     pub fn bind_current_file<P: SessionPort>(&self, player: &P) {
@@ -356,7 +389,7 @@ impl PluginController {
                 return pname.to_owned();
             }
         }
-        "插件源".into()
+        self.locale.pick("插件源", "Plugin Source").into()
     }
 
     pub fn source_icon_name(&self, plugin_id: &str, source_id: &str) -> Option<String> {
@@ -465,8 +498,14 @@ impl PluginController {
             }
             Err(error) => {
                 log::warn!("advance_plugin_media failed: {error:?}");
+                let prefix = self
+                    .locale
+                    .pick("媒体切换暂未完成", "Media switch incomplete");
                 out.push_toast(
-                    format!("媒体切换暂未完成 · {}", error_code_label(error)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(self.locale, error)
+                    ),
                     true,
                 );
                 (false, out)

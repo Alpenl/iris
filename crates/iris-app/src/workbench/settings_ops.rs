@@ -1,14 +1,20 @@
 //! Semantic appearance, layout, playback, subtitle/audio, and view settings
 //! mutations on [`super::WorkbenchController`].
 
+use iris_api::{
+    BarPlacement, ControlDisplayStyle, HostControlId, LayoutItem, ShellLayoutSpec, SidebarTabId,
+    TimelineStyle,
+};
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_UI_FONT_SCALE, Hwdec,
-    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, OnEof,
-    PhotoDefault, Side, SubLang, VideoWheel,
+    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_LAYOUT_TEMPLATE, DEFAULT_SUB_SCALE,
+    DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE,
+    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE,
+    MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Side, SideButtonsMode, SubLang,
+    VideoWheel, WheelAction,
 };
 
+use super::layout::LayoutZone;
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
 impl WorkbenchController {
@@ -153,18 +159,281 @@ impl WorkbenchController {
         )
     }
 
-    pub fn toggle_dock_button_visibility(&mut self, button_id: &str) -> WorkbenchDomainChanges {
-        if let Some(pos) = self
-            .settings
-            .hidden_dock_buttons
-            .iter()
-            .position(|b| b.eq_ignore_ascii_case(button_id))
-        {
-            self.settings.hidden_dock_buttons.remove(pos);
-        } else {
-            self.settings.hidden_dock_buttons.push(button_id.to_owned());
-        }
+    pub fn toggle_hide_titlebar(&mut self) -> WorkbenchDomainChanges {
+        self.settings.hide_titlebar = !self.settings.hide_titlebar;
         self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn set_osd_anchor(&mut self, anchor: OsdAnchor) -> WorkbenchDomainChanges {
+        self.settings.osd_anchor = anchor;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn set_layout_template(&mut self, template_id: &str) -> WorkbenchDomainChanges {
+        let clean = template_id.trim();
+        let next = if clean.is_empty() {
+            DEFAULT_LAYOUT_TEMPLATE
+        } else {
+            clean
+        };
+        self.settings.layout_template = next.to_owned();
+        match next {
+            "iina_floating" => {
+                self.settings.floating_dock = true;
+                self.settings.hide_titlebar = true;
+                self.settings.compact_controls = false;
+            }
+            "potplayer_dual" => {
+                self.settings.floating_dock = false;
+                self.settings.hide_titlebar = false;
+                self.settings.compact_controls = false;
+            }
+            "minimal" => {
+                self.settings.floating_dock = true;
+                self.settings.hide_titlebar = false;
+                self.settings.compact_controls = true;
+            }
+            _ => {
+                self.settings.floating_dock = false;
+                self.settings.hide_titlebar = false;
+                self.settings.compact_controls = false;
+            }
+        }
+        self.layout.clear();
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_toggle_control(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        id: HostControlId,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.toggle_control(zone, row_ix, id, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_move_item(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        delta: isize,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.move_item(zone, row_ix, idx, delta, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_has_custom_zone(&self, zone: LayoutZone) -> bool {
+        self.layout.has_custom_zone(zone)
+    }
+
+    pub fn layout_insert_item(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        item: LayoutItem,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.insert_item(zone, row_ix, item, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_try_insert_item(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        item: LayoutItem,
+        base: &ShellLayoutSpec,
+    ) -> Result<(usize, WorkbenchDomainChanges), String> {
+        let idx = self.layout.try_insert_item(zone, row_ix, item, base)?;
+        Ok((idx, WorkbenchDomainChanges::layout()))
+    }
+
+    pub fn layout_update_item(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        item: LayoutItem,
+        base: &ShellLayoutSpec,
+    ) -> Result<WorkbenchDomainChanges, String> {
+        self.layout.update_item(zone, row_ix, idx, item, base)?;
+        Ok(WorkbenchDomainChanges::layout())
+    }
+
+    pub fn layout_move_item_to_row(
+        &mut self,
+        zone: LayoutZone,
+        from_row: usize,
+        idx: usize,
+        to_row: usize,
+        base: &ShellLayoutSpec,
+    ) -> Option<(usize, WorkbenchDomainChanges)> {
+        self.layout
+            .move_item_to_row(zone, from_row, idx, to_row, base)
+            .map(|new_idx| (new_idx, WorkbenchDomainChanges::layout()))
+    }
+
+    pub fn layout_set_control_style(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        style: ControlDisplayStyle,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout
+            .set_control_style(zone, row_ix, idx, style, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_set_item_priority(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        priority: u8,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout
+            .set_item_priority(zone, row_ix, idx, priority, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_wrap_item_in_group(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        pill: bool,
+        include_next: bool,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout
+            .wrap_item_in_group(zone, row_ix, idx, pill, include_next, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_toggle_group_pill(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.toggle_group_pill(zone, row_ix, idx, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_unwrap_group(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.unwrap_group(zone, row_ix, idx, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_reset_zone(&mut self, zone: LayoutZone) -> WorkbenchDomainChanges {
+        self.layout.reset_zone(zone);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_remove_item(
+        &mut self,
+        zone: LayoutZone,
+        row_ix: usize,
+        idx: usize,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.remove_item(zone, row_ix, idx, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_set_bar_placement(
+        &mut self,
+        zone: LayoutZone,
+        placement: BarPlacement,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.set_bar_placement(zone, placement, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_set_timeline_style(
+        &mut self,
+        zone: LayoutZone,
+        style: TimelineStyle,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.set_timeline_style(zone, style, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_set_bar_visible(
+        &mut self,
+        zone: LayoutZone,
+        visible: bool,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.set_bar_visible(zone, visible, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_set_bar_dual_row(
+        &mut self,
+        zone: LayoutZone,
+        dual: bool,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.set_bar_dual_row(zone, dual, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_set_floating_max_width(
+        &mut self,
+        zone: LayoutZone,
+        max_width: Option<f32>,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.set_floating_max_width(zone, max_width, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_toggle_sidebar_tab(
+        &mut self,
+        tab: SidebarTabId,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.toggle_sidebar_tab(tab, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_move_sidebar_tab(
+        &mut self,
+        tab: SidebarTabId,
+        delta: isize,
+        base: &ShellLayoutSpec,
+    ) -> WorkbenchDomainChanges {
+        self.layout.move_sidebar_tab(tab, delta, base);
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn layout_import_json(&mut self, raw: &str) -> Result<WorkbenchDomainChanges, String> {
+        self.layout.import_json(raw)?;
+        Ok(WorkbenchDomainChanges::layout())
+    }
+
+    pub fn layout_reset_custom(&mut self) -> WorkbenchDomainChanges {
+        self.layout.clear();
         WorkbenchDomainChanges::layout()
     }
 
@@ -234,6 +503,64 @@ impl WorkbenchController {
         self.settings.video_wheel = val;
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_ctrl_wheel(&mut self, val: WheelAction) -> WorkbenchDomainChanges {
+        self.settings.ctrl_wheel = val;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_shift_wheel(&mut self, val: WheelAction) -> WorkbenchDomainChanges {
+        self.settings.shift_wheel = val;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_middle_click(&mut self, val: MouseAction) -> WorkbenchDomainChanges {
+        self.settings.middle_click = val;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_video_double_click(&mut self, val: MouseAction) -> WorkbenchDomainChanges {
+        self.settings.video_double_click = val;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_side_buttons(&mut self, val: SideButtonsMode) -> WorkbenchDomainChanges {
+        self.settings.side_buttons = val;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_ui_font(&mut self, font: &str) -> WorkbenchDomainChanges {
+        let clean: String = font
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(128)
+            .collect();
+        self.settings.ui_font = clean;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::theme()
+    }
+
+    pub fn set_mono_font(&mut self, font: &str) -> WorkbenchDomainChanges {
+        let clean: String = font
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(128)
+            .collect();
+        self.settings.mono_font = clean;
+        self.preset_rt.record_user_edit(&self.settings);
+        WorkbenchDomainChanges::theme()
     }
 
     pub(crate) fn set_audio_device(&mut self, dev_name: String) -> WorkbenchDomainChanges {

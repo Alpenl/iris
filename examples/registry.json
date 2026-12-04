@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-04",
+  "entries": [
+    {
+      "id": "example.daylight-studio",
+      "name": "晴日工作室",
+      "name_en": "Daylight Studio",
+      "summary": "纯声明式浅色 Theme v2、极简顶部/悬浮底栏布局与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
+      "summary_en": "Declarative light Theme v2, minimal top/floating dock layout, and hairline static SVG icon pack with zero Guest code.",
+      "kind": "theme",
+      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.daylight-studio.irisplugin",
+      "author": "Iris Examples",
+      "tags": ["theme", "light", "svg-icons", "declarative"],
+      "homepage": "https://github.com/Alpenl/iris",
+      "min_iris_version": "0.0.7",
+      "permissions_hint": ["ui_theme"]
+    },
+    {
+      "id": "example.nordic-glass",
+      "name": "北欧霜镜胶囊",
+      "name_en": "Nordic Glass",
+      "summary": "纯声明式冰蓝暗色 Theme v2、IINA 风格隐藏标题栏悬浮双行胶囊布局与圆润安全静态 SVG 图标包示例。",
+      "summary_en": "Declarative ice-blue dark Theme v2 with IINA-style frameless floating dual-row pill dock and rounded static SVG icons.",
+      "kind": "theme",
+      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.nordic-glass.irisplugin",
+      "author": "Iris Examples",
+      "tags": ["theme", "dark", "floating-dock", "iina"],
+      "homepage": "https://github.com/Alpenl/iris",
+      "min_iris_version": "0.0.7",
+      "permissions_hint": ["ui_theme"]
+    },
+    {
+      "id": "example.pot-studio",
+      "name": "双行精密工作台",
+      "name_en": "Pot Studio",
+      "summary": "纯声明式高密度桌面双行工具栏 Theme v2、核心动作快捷按钮与锐利几何安全静态 SVG 图标包示例。",
+      "summary_en": "Declarative high-density dual-row desktop dock Theme v2 with action shortcuts and geometric static SVG icons.",
+      "kind": "theme",
+      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.pot-studio.irisplugin",
+      "author": "Iris Examples",
+      "tags": ["theme", "dark", "dual-row", "potplayer"],
+      "homepage": "https://github.com/Alpenl/iris",
+      "min_iris_version": "0.0.7",
+      "permissions_hint": ["ui_theme"]
+    },
+    {
+      "id": "example.cinema-ui",
+      "name": "影院琥珀主题",
+      "name_en": "Cinema Amber",
+      "summary": "纯声明式 Theme v2 暗琥珀配色与悬浮胶囊布局示例，不执行 Guest 代码。",
+      "summary_en": "Declarative warm amber dark Theme v2 with floating pill dock layout and zero Guest code.",
+      "kind": "theme",
+      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.cinema-ui.irisplugin",
+      "author": "Iris Examples",
+      "tags": ["theme", "dark", "cinema", "declarative"],
+      "homepage": "https://github.com/Alpenl/iris",
+      "min_iris_version": "0.0.7",
+      "permissions_hint": ["ui_theme"]
+    },
+    {
+      "id": "example.watch-stats",
+      "name": "窗口观影计时与媒体概览",
+      "name_en": "Watch Stats & Media Overview",
+      "summary": "公开 SDK Wasm 示例：各窗口独立计时、富播放快照侧栏概览与安全回放快捷控制；不持久化、不联网。",
+      "summary_en": "Public SDK Wasm example: per-window watch timer, rich playback snapshot sidebar, and safe playback controls; offline and stateless.",
+      "kind": "tool",
+      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.watch-stats.irisplugin",
+      "author": "Iris Examples",
+      "tags": ["tool", "wasm", "stats", "sidebar"],
+      "homepage": "https://github.com/Alpenl/iris",
+      "min_iris_version": "0.0.7",
+      "permissions_hint": ["read_state", "control_playback", "ui_status", "ui_sidebar", "notifications"]
+    },
+    {
+      "id": "example.virtual-audio",
+      "name": "虚拟音频数据源",
+      "name_en": "Virtual Audio Source",
+      "summary": "独立 StreamStore 提供三秒可调频 PCM 音频，并演示侧栏连续滑块、列表项可选缩略图与 SDK 构建器；不联网。",
+      "summary_en": "Offline deterministic PCM audio StreamStore demonstrating continuous sidebar sliders, optional list thumbnails, and SDK builders.",
+      "kind": "source",
+      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.virtual-audio.irisplugin",
+      "author": "Iris Examples",
+      "tags": ["source", "wasm", "audio", "offline"],
+      "homepage": "https://github.com/Alpenl/iris",
+      "min_iris_version": "0.0.7",
+      "permissions_hint": ["media_source", "ui_sidebar"]
+    }
+  ]
+}

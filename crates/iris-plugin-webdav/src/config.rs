@@ -1,17 +1,14 @@
 use super::{
-    WebDav, WindowState, modal,
+    WebDav, WindowOp, WindowState, modal,
     protocol::{WebDavAuth, WebDavConnection},
 };
 use iris_plugin_sdk::{
     api::{
         is_valid_id,
-        v2::{
-            ErrorCode, HostCommand, Id,
-            task::{CredentialBucket, Task},
-            task_result::StoreWrite,
-        },
+        v2::{ErrorCode, HostCommand, Id, task::CredentialBucket, task_result::StoreWrite},
     },
     client::{Host, completed},
+    ops, ui,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,17 +62,13 @@ fn write_state(servers: &[WebDavConnection], host: &mut impl Host) -> Result<Id,
     if raw.len() > 32 * 1024 {
         return Err(ErrorCode::QuotaExceeded);
     }
-    host.submit(&Task::StateWrite {
-        key: "servers".into(),
-        value: Some(raw),
-    })
+    ops::state_write(host, "servers", Some(raw))
 }
 enum Phase {
     Secret,
     State,
 }
 pub(super) struct Transaction {
-    pub operation: Id,
     phase: Phase,
     servers: Vec<WebDavConnection>,
     new_key: Option<String>,
@@ -87,11 +80,7 @@ impl Transaction {
         if let Some(key) = key {
             // The old key is retained until the new configuration is committed.
             // Cleanup failure may leave an unreachable secret, never a lost one.
-            let _ = host.submit(&Task::SecretWrite {
-                bucket: CredentialBucket::Plugin,
-                key,
-                value: None,
-            });
+            let _ = ops::secret_write(host, CredentialBucket::Plugin, key, None);
         }
     }
 }
@@ -147,20 +136,25 @@ impl WebDav {
         let (phase, operation) = if let Some(key) = &new_key {
             (
                 Phase::Secret,
-                host.submit(&Task::SecretWrite {
-                    bucket: CredentialBucket::Plugin,
-                    key: key.clone(),
-                    value: validated.secret,
-                }),
+                ops::secret_write(
+                    host,
+                    CredentialBucket::Plugin,
+                    key.clone(),
+                    validated.secret,
+                ),
             )
         } else {
             (Phase::State, write_state(&servers, host))
         };
-        match operation {
-            Ok(operation) => {
+        match operation.and_then(|id| {
+            state
+                .ops
+                .track(id, WindowOp::Config)
+                .inspect_err(|_| host.close(id))
+        }) {
+            Ok(()) => {
                 self.config_owner = Some(window);
                 state.config = Some(Transaction {
-                    operation,
                     phase,
                     servers,
                     new_key,
@@ -203,11 +197,15 @@ impl WebDav {
             .filter(|c| c.id != source)
             .cloned()
             .collect();
-        match write_state(&servers, host) {
-            Ok(operation) => {
+        match write_state(&servers, host).and_then(|id| {
+            state
+                .ops
+                .track(id, WindowOp::Config)
+                .inspect_err(|_| host.close(id))
+        }) {
+            Ok(()) => {
                 self.config_owner = Some(window);
                 state.config = Some(Transaction {
-                    operation,
                     phase: Phase::State,
                     servers,
                     new_key: None,
@@ -247,9 +245,13 @@ impl WebDav {
         }
         match tx.phase {
             Phase::Secret => {
-                match write_state(&tx.servers, host) {
-                    Ok(id) => {
-                        tx.operation = id;
+                match write_state(&tx.servers, host).and_then(|id| {
+                    state
+                        .ops
+                        .track(id, WindowOp::Config)
+                        .inspect_err(|_| host.close(id))
+                }) {
+                    Ok(()) => {
                         tx.phase = Phase::State;
                         state.config = Some(tx);
                         self.config_owner = Some(window);
@@ -292,7 +294,7 @@ impl WebDav {
                     if id == modal::EDIT_MODAL_ID {
                         state.editing = None;
                     }
-                    commands.push(HostCommand::CloseModal { id: Some(id) });
+                    commands.push(ui::close_modal(Some(id)));
                 }
                 commands.extend(modal::toast("WebDAV 配置已保存"));
                 Ok(commands)

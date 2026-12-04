@@ -4,8 +4,21 @@
 //! one filled step for hover and another for selected, list rows without
 //! separators, and text in three weights of grey.
 
-use gpui::{App, Global, Pixels, Rgba, px, rgba};
-use iris_api::UiThemeSpec;
+use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgba};
+use iris_api::{ControlDensity, ThemeMode, UiThemeSpec};
+use iris_core::locale::UiLocale;
+
+/// GPUI `Global` carrying the active resolved [`UiLocale`] for instant bilingual rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActiveLocale(pub UiLocale);
+
+impl Global for ActiveLocale {}
+
+impl ActiveLocale {
+    pub(crate) fn of(cx: &App) -> UiLocale {
+        cx.try_global::<Self>().copied().unwrap_or_default().0
+    }
+}
 
 pub(crate) const FONT_UI: &str = "Space Grotesk";
 pub(crate) const FONT_MONO: &str = "IBM Plex Mono";
@@ -31,29 +44,63 @@ const HIGH_CONTRAST_DARK: u32 = 0x111317FF;
 pub(crate) struct BuiltinThemeInfo {
     pub(crate) id: &'static str,
     pub(crate) name: &'static str,
+    pub(crate) name_en: &'static str,
     pub(crate) description: &'static str,
+    pub(crate) description_en: &'static str,
+}
+
+impl BuiltinThemeInfo {
+    pub(crate) const fn display_name(self, locale: UiLocale) -> &'static str {
+        locale.pick(self.name, self.name_en)
+    }
+
+    pub(crate) const fn display_description(self, locale: UiLocale) -> &'static str {
+        locale.pick(self.description, self.description_en)
+    }
 }
 
 pub(crate) const BUILTIN_THEMES: &[BuiltinThemeInfo] = &[
     BuiltinThemeInfo {
         id: "graphite",
         name: "石墨模块",
+        name_en: "Graphite Modular",
         description: "方向 C 默认硬朗深灰与信号橙 #FF5B1F",
+        description_en: "Crisp dark graphite panels with signal orange #FF5B1F accents",
     },
     BuiltinThemeInfo {
         id: "oled",
         name: "OLED 纯黑暗房",
+        name_en: "OLED True Black",
         description: "纯黑 #000000 零漏光背景，适合暗室沉浸观影",
+        description_en: "True black #000000 background for zero-glow darkroom viewing",
     },
     BuiltinThemeInfo {
         id: "studio",
         name: "胶片暖灰审片",
+        name_en: "Warm Film Studio",
         description: "中性暖灰 #141312 与琥珀强调色 #E59934，适合摄影选片与审片",
+        description_en: "Neutral warm charcoal #141312 with amber #E59934 for culling & review",
     },
     BuiltinThemeInfo {
         id: "glacier",
         name: "冰川高对比",
+        name_en: "Glacier Contrast",
         description: "深海冷灰 #0B0E14 与冰蓝强调色 #38BDF8",
+        description_en: "Cool deep slate #0B0E14 paired with ice blue #38BDF8 highlights",
+    },
+    BuiltinThemeInfo {
+        id: "daylight",
+        name: "明亮日间审片",
+        name_en: "Daylight Studio",
+        description: "清透浅灰 #F5F6F8 与深橙强调色 #D9480F，适合日间环境",
+        description_en: "Clean light grey #F5F6F8 with burnt orange #D9480F for bright rooms",
+    },
+    BuiltinThemeInfo {
+        id: "paper",
+        name: "柔纸浅灰",
+        name_en: "Warm Paper",
+        description: "低眩光暖白纸感 #EFECE6 与暖琥珀强调色 #B45309",
+        description_en: "Low-glare warm paper #EFECE6 with amber #B45309 accents",
     },
 ];
 
@@ -145,6 +192,40 @@ const GLACIER_PALETTE: ThemePalette = ThemePalette {
     scrim: 0x04070CA6,
 };
 
+const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
+    window_bg: 0xF5F6F8FF,
+    panel: 0xFFFFFFFF,
+    hover: 0xECEEF2FF,
+    selected: 0xE2E6EDFF,
+    line: 0xD8DCE3FF,
+    line_strong: 0xBFC6D1FF,
+    text: 0x16181DFF,
+    text_muted: 0x3D434FFF,
+    text_dim: 0x5C6472FF,
+    text_faint: 0x7A8290FF,
+    accent: 0xD9480FFF,
+    danger: 0xDC2626FF,
+    overlay: 0xFFFFFFEB,
+    scrim: 0x0F172A66,
+};
+
+const PAPER_PALETTE: ThemePalette = ThemePalette {
+    window_bg: 0xEFECE6FF,
+    panel: 0xF8F6F1FF,
+    hover: 0xE6E2DAFF,
+    selected: 0xDCD7CDFF,
+    line: 0xD0C9BDFF,
+    line_strong: 0xB8B0A2FF,
+    text: 0x1E1B18FF,
+    text_muted: 0x45403AFF,
+    text_dim: 0x625C54FF,
+    text_faint: 0x80796FFF,
+    accent: 0xB45309FF,
+    danger: 0xC81E1EFF,
+    overlay: 0xF8F6F1EB,
+    scrim: 0x1E1B1866,
+};
+
 impl ThemePalette {
     fn for_id(id: &str) -> Self {
         let key = id.trim();
@@ -154,6 +235,10 @@ impl ThemePalette {
             STUDIO_PALETTE
         } else if key.eq_ignore_ascii_case("glacier") {
             GLACIER_PALETTE
+        } else if key.eq_ignore_ascii_case("daylight") {
+            DAYLIGHT_PALETTE
+        } else if key.eq_ignore_ascii_case("paper") {
+            PAPER_PALETTE
         } else {
             GRAPHITE_PALETTE
         }
@@ -164,6 +249,63 @@ impl ThemePalette {
 pub(crate) fn theme_preview_colors(id: &str) -> (u32, u32) {
     let p = ThemePalette::for_id(id);
     (p.window_bg >> 8, p.accent >> 8)
+}
+
+/// Resolved active UI & monospace font family names stored alongside `ThemeTokens`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThemeFonts {
+    pub(crate) ui: SharedString,
+    pub(crate) mono: SharedString,
+}
+
+impl Global for ThemeFonts {}
+
+impl Default for ThemeFonts {
+    fn default() -> Self {
+        Self {
+            ui: SharedString::from(FONT_UI),
+            mono: SharedString::from(FONT_MONO),
+        }
+    }
+}
+
+impl ThemeFonts {
+    pub(crate) fn of(cx: &App) -> Self {
+        cx.try_global::<Self>().cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn resolve(
+        user_ui: &str,
+        user_mono: &str,
+        plugin_override: Option<&UiThemeSpec>,
+    ) -> Self {
+        let ui = [
+            Some(user_ui.trim()).filter(|s| !s.is_empty()),
+            plugin_override
+                .and_then(|s| s.ui_font.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or(FONT_UI);
+        let mono = [
+            Some(user_mono.trim()).filter(|s| !s.is_empty()),
+            plugin_override
+                .and_then(|s| s.mono_font.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or(FONT_MONO);
+        Self {
+            ui: SharedString::from(ui.to_string()),
+            mono: SharedString::from(mono.to_string()),
+        }
+    }
 }
 
 /// Precomputed GPUI `Global` visual palette and clamped layout metrics.
@@ -183,6 +325,16 @@ pub(crate) struct ThemeTokens {
     pub(crate) danger: Rgba,
     pub(crate) overlay: Rgba,
     pub(crate) scrim: Rgba,
+    // Theme v2 component colors
+    pub(crate) titlebar_bg: Rgba,
+    pub(crate) dock_bg: Rgba,
+    pub(crate) sidebar_bg: Rgba,
+    pub(crate) card_bg: Rgba,
+    pub(crate) timeline_track: Rgba,
+    pub(crate) timeline_buffer: Rgba,
+    pub(crate) timeline_fill: Rgba,
+    pub(crate) timeline_ab: Rgba,
+    pub(crate) timeline_marker: Rgba,
     pub(crate) radius_lg: Pixels,
     pub(crate) radius_md: Pixels,
     pub(crate) radius_sm: Pixels,
@@ -234,11 +386,28 @@ impl ThemeTokens {
         } else {
             iris_core::settings::DEFAULT_UI_FONT_SCALE
         };
-        let mut p = ThemePalette::for_id(base_id);
+        let mut p = if plugin_override.and_then(|sp| sp.mode) == Some(ThemeMode::Light)
+            && !base_id.eq_ignore_ascii_case("daylight")
+            && !base_id.eq_ignore_ascii_case("paper")
+        {
+            DAYLIGHT_PALETTE
+        } else {
+            ThemePalette::for_id(base_id)
+        };
         let mut tb_h = TITLEBAR_H;
         let mut dk_h = DOCK_H;
         let mut rw_h = ROW_H;
         let mut radius = DEFAULT_CORNER_RADIUS;
+        let mut density_mul = 1.0_f32;
+        let mut titlebar_bg = p.window_bg;
+        let mut dock_bg = p.window_bg;
+        let mut sidebar_bg = p.panel;
+        let mut card_bg = p.window_bg;
+        let mut timeline_track = p.line;
+        let mut timeline_buffer = p.line_strong;
+        let mut timeline_fill = p.accent;
+        let mut timeline_ab = p.text;
+        let mut timeline_marker = p.accent;
 
         if let Some(spec) = plugin_override {
             apply_hex_override(&mut p.window_bg, spec.window_bg.as_deref());
@@ -255,10 +424,38 @@ impl ThemeTokens {
             apply_hex_override(&mut p.overlay, spec.overlay.as_deref());
             apply_hex_override(&mut p.scrim, spec.scrim.as_deref());
 
+            // Component colors default to updated base palette tokens before individual override.
+            titlebar_bg = p.window_bg;
+            dock_bg = p.window_bg;
+            sidebar_bg = p.panel;
+            card_bg = p.window_bg;
+            timeline_track = p.line;
+            timeline_buffer = p.line_strong;
+            timeline_fill = p.accent;
+            timeline_ab = p.text;
+            timeline_marker = p.accent;
+
+            apply_hex_override(&mut titlebar_bg, spec.titlebar_bg.as_deref());
+            apply_hex_override(&mut dock_bg, spec.dock_bg.as_deref());
+            apply_hex_override(&mut sidebar_bg, spec.sidebar_bg.as_deref());
+            apply_hex_override(&mut card_bg, spec.card_bg.as_deref());
+            apply_hex_override(&mut timeline_track, spec.timeline_track.as_deref());
+            apply_hex_override(&mut timeline_buffer, spec.timeline_buffer.as_deref());
+            apply_hex_override(&mut timeline_fill, spec.timeline_fill.as_deref());
+            apply_hex_override(&mut timeline_ab, spec.timeline_ab.as_deref());
+            apply_hex_override(&mut timeline_marker, spec.timeline_marker.as_deref());
+
             apply_metric_override(&mut tb_h, spec.titlebar_height, 28.0, 52.0);
             apply_metric_override(&mut dk_h, spec.dock_height, 34.0, 64.0);
             apply_metric_override(&mut rw_h, spec.row_height, 22.0, 40.0);
             apply_metric_override(&mut radius, spec.corner_radius, 0.0, 14.0);
+            if let Some(density) = spec.density {
+                density_mul = match density {
+                    ControlDensity::Compact => 0.90,
+                    ControlDensity::Standard => 1.0,
+                    ControlDensity::Comfortable => 1.12,
+                };
+            }
         }
 
         if plugin_override.is_some() {
@@ -277,7 +474,15 @@ impl ThemeTokens {
             } else {
                 0x000000FF
             };
-            for surface in [&mut p.panel, &mut p.hover, &mut p.selected] {
+            for surface in [
+                &mut p.panel,
+                &mut p.hover,
+                &mut p.selected,
+                &mut titlebar_bg,
+                &mut dock_bg,
+                &mut sidebar_bg,
+                &mut card_bg,
+            ] {
                 *surface |= 0xFF;
                 if contrast(rgba(extreme), rgba(*surface)) < MIN_TEXT_CONTRAST {
                     *surface = p.window_bg;
@@ -302,10 +507,18 @@ impl ThemeTokens {
                 rgba(p.panel),
                 rgba(p.hover),
                 rgba(p.selected),
+                rgba(titlebar_bg),
+                rgba(dock_bg),
+                rgba(sidebar_bg),
+                rgba(card_bg),
                 composite(overlay, black),
                 composite(overlay, white),
             ];
-            let curated = ThemePalette::for_id(base_id);
+            let curated = if preferred == HIGH_CONTRAST_DARK {
+                DAYLIGHT_PALETTE
+            } else {
+                ThemePalette::for_id(base_id)
+            };
             for (slot, fallback) in [
                 (&mut p.text, curated.text),
                 (&mut p.text_muted, curated.text_muted),
@@ -343,27 +556,42 @@ impl ThemeTokens {
             if rgba(p.scrim).a < 0.35 {
                 p.scrim = curated.scrim;
             }
+            if plugin_override.is_some_and(|sp| sp.timeline_track.is_none()) {
+                timeline_track = p.line;
+            }
+            if plugin_override.is_some_and(|sp| sp.timeline_buffer.is_none()) {
+                timeline_buffer = p.line_strong;
+            }
+            if plugin_override.is_some_and(|sp| sp.timeline_fill.is_none()) {
+                timeline_fill = p.accent;
+            }
+            if plugin_override.is_some_and(|sp| sp.timeline_ab.is_none()) {
+                timeline_ab = p.text;
+            }
+            if plugin_override.is_some_and(|sp| sp.timeline_marker.is_none()) {
+                timeline_marker = p.accent;
+            }
         }
 
         let text_xs = px((10. * s).round());
         let text_sm = px((11. * s).round());
         let text_md = px((12. * s).round());
         let text_lg = px((13. * s).round());
-        let control_h_sm = px((24. * s).round());
-        let control_h_md = px((28. * s).round());
+        let control_h_sm = px((24. * s * density_mul).round().max(20.));
+        let control_h_md = px((28. * s * density_mul).round().max(24.));
         let min_line_h = (f32::from(text_md) * 1.8).ceil();
-        let tb_h = (tb_h * s)
+        let tb_h = (tb_h * s * density_mul)
             .round()
             .max(min_line_h + 6.)
-            .clamp(28., (52. * s).ceil());
-        let dk_h = (dk_h * s)
+            .clamp(28., (52. * s * density_mul).ceil());
+        let dk_h = (dk_h * s * density_mul)
             .round()
             .max(min_line_h + 12.)
-            .clamp(34., (64. * s).ceil());
-        let rw_h = (rw_h * s)
+            .clamp(34., (64. * s * density_mul).ceil());
+        let rw_h = (rw_h * s * density_mul)
             .round()
             .max(min_line_h)
-            .clamp(22., (40. * s).ceil());
+            .clamp(22., (40. * s * density_mul).ceil());
 
         Self {
             window_bg: rgba(p.window_bg),
@@ -380,6 +608,15 @@ impl ThemeTokens {
             danger: rgba(p.danger),
             overlay: rgba(p.overlay),
             scrim: rgba(p.scrim),
+            titlebar_bg: rgba(titlebar_bg),
+            dock_bg: rgba(dock_bg),
+            sidebar_bg: rgba(sidebar_bg),
+            card_bg: rgba(card_bg),
+            timeline_track: rgba(timeline_track),
+            timeline_buffer: rgba(timeline_buffer),
+            timeline_fill: rgba(timeline_fill),
+            timeline_ab: rgba(timeline_ab),
+            timeline_marker: rgba(timeline_marker),
             radius_lg: px(radius.clamp(0.0, 14.0)),
             radius_md: px(radius.clamp(0.0, 6.0)),
             radius_sm: px(radius.clamp(0.0, 3.0)),
@@ -394,6 +631,67 @@ impl ThemeTokens {
             control_h_md,
             ui_scale: s,
         }
+    }
+
+    /// Exports the resolved palette, metrics, and fonts into a valid declarative [`UiThemeSpec`].
+    pub(crate) fn to_theme_spec(&self, fonts: &ThemeFonts) -> UiThemeSpec {
+        let scale = self.ui_scale.max(0.5);
+        let is_light = relative_luminance(self.window_bg) > 0.5;
+        UiThemeSpec {
+            name: Some("Custom Iris Theme".into()),
+            mode: Some(if is_light {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            }),
+            window_bg: Some(rgba_to_hex(self.window_bg)),
+            panel: Some(rgba_to_hex(self.panel)),
+            hover: Some(rgba_to_hex(self.hover)),
+            selected: Some(rgba_to_hex(self.selected)),
+            line: Some(rgba_to_hex(self.line)),
+            line_strong: Some(rgba_to_hex(self.line_strong)),
+            text: Some(rgba_to_hex(self.text)),
+            text_muted: Some(rgba_to_hex(self.text_muted)),
+            text_dim: Some(rgba_to_hex(self.text_dim)),
+            text_faint: Some(rgba_to_hex(self.text_faint)),
+            accent: Some(rgba_to_hex(self.accent)),
+            overlay: Some(rgba_to_hex(self.overlay)),
+            scrim: Some(rgba_to_hex(self.scrim)),
+            titlebar_bg: Some(rgba_to_hex(self.titlebar_bg)),
+            dock_bg: Some(rgba_to_hex(self.dock_bg)),
+            sidebar_bg: Some(rgba_to_hex(self.sidebar_bg)),
+            card_bg: Some(rgba_to_hex(self.card_bg)),
+            timeline_track: Some(rgba_to_hex(self.timeline_track)),
+            timeline_buffer: Some(rgba_to_hex(self.timeline_buffer)),
+            timeline_fill: Some(rgba_to_hex(self.timeline_fill)),
+            timeline_ab: Some(rgba_to_hex(self.timeline_ab)),
+            timeline_marker: Some(rgba_to_hex(self.timeline_marker)),
+            corner_radius: Some(f32::from(self.radius_lg).clamp(0.0, 14.0)),
+            border_width: None,
+            density: None,
+            titlebar_height: Some(
+                (f32::from(self.titlebar_h) / scale)
+                    .round()
+                    .clamp(28.0, 56.0),
+            ),
+            dock_height: Some((f32::from(self.dock_h) / scale).round().clamp(36.0, 64.0)),
+            row_height: Some((f32::from(self.row_h) / scale).round().clamp(22.0, 40.0)),
+            ui_font: (fonts.ui.as_ref() != FONT_UI).then(|| fonts.ui.to_string()),
+            mono_font: (fonts.mono.as_ref() != FONT_MONO).then(|| fonts.mono.to_string()),
+            icons: Default::default(),
+        }
+    }
+}
+
+fn rgba_to_hex(c: Rgba) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
     }
 }
 
@@ -498,7 +796,10 @@ mod tests {
     #[test]
     fn graphite_default_matches_direction_c_hex_spec_and_curated_themes() {
         let ids: Vec<&str> = BUILTIN_THEMES.iter().map(|t| t.id).collect();
-        assert_eq!(ids, vec!["graphite", "oled", "studio", "glacier"]);
+        assert_eq!(
+            ids,
+            vec!["graphite", "oled", "studio", "glacier", "daylight", "paper"]
+        );
 
         let g = ThemeTokens::default();
         assert_eq!(g, ThemeTokens::resolve("graphite", None));
@@ -526,6 +827,11 @@ mod tests {
         assert_eq!(ThemeTokens::resolve("oled", None).window_bg, rgb(0x000000));
         assert_eq!(ThemeTokens::resolve("studio", None).accent, rgb(0xE59934));
         assert_eq!(ThemeTokens::resolve("glacier", None).accent, rgb(0x38BDF8));
+        assert_eq!(
+            ThemeTokens::resolve("daylight", None).window_bg,
+            rgb(0xF5F6F8)
+        );
+        assert_eq!(ThemeTokens::resolve("paper", None).window_bg, rgb(0xEFECE6));
     }
 
     #[test]

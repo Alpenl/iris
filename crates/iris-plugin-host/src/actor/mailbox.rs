@@ -547,16 +547,80 @@ impl Mailbox {
         }
     }
 
-    pub(crate) fn validate_commands(&self, commands: &[HostCommand]) -> Result<(), ErrorCode> {
+    pub(crate) fn validate_commands_detailed(
+        &self,
+        commands: &[HostCommand],
+    ) -> Result<(), (ErrorCode, String)> {
         if self.role != Role::Control {
-            return Err(ErrorCode::Denied);
+            return Err((
+                ErrorCode::Denied,
+                "非控制实例禁止返回宿主控制指令".to_owned(),
+            ));
         }
         for command in commands {
             if !command.authorized(&self.grants) {
-                return Err(ErrorCode::Denied);
+                return Err((
+                    ErrorCode::Denied,
+                    format!("指令 {} 缺少所需权限", command_name(command)),
+                ));
             }
-            crate::validation::command(command)?;
+            if let Err(code) = crate::validation::command(command) {
+                return Err((
+                    code,
+                    format!("指令 {} 参数校验失败 ({code:?})", command_name(command)),
+                ));
+            }
         }
         Ok(())
+    }
+}
+
+fn command_name(command: &HostCommand) -> &'static str {
+    match command {
+        HostCommand::TogglePlayback => "TogglePlayback",
+        HostCommand::SeekRelative { .. } => "SeekRelative",
+        HostCommand::SeekAbsolute { .. } => "SeekAbsolute",
+        HostCommand::SetSpeed { .. } => "SetSpeed",
+        HostCommand::SetVolume { .. } => "SetVolume",
+        HostCommand::ToggleMute => "ToggleMute",
+        HostCommand::OpenNext => "OpenNext",
+        HostCommand::OpenPrevious => "OpenPrevious",
+        HostCommand::ToggleFavorite => "ToggleFavorite",
+        HostCommand::SetAbLoop { .. } => "SetAbLoop",
+        HostCommand::ClearAbLoop => "ClearAbLoop",
+        HostCommand::SelectSubtitleTrack { .. } => "SelectSubtitleTrack",
+        HostCommand::SelectAudioTrack { .. } => "SelectAudioTrack",
+        HostCommand::ToggleSubtitles => "ToggleSubtitles",
+        HostCommand::SetSubtitleDelay { .. } => "SetSubtitleDelay",
+        HostCommand::CycleAspect => "CycleAspect",
+        HostCommand::TakeScreenshot => "TakeScreenshot",
+        HostCommand::ToggleFullscreen => "ToggleFullscreen",
+        HostCommand::ActivatePreset { .. } => "ActivatePreset",
+        HostCommand::ShowToast { .. } => "ShowToast",
+        HostCommand::SetSidebar { .. } => "SetSidebar",
+        HostCommand::SetStatus { .. } => "SetStatus",
+        HostCommand::SetOverlay { .. } => "SetOverlay",
+        HostCommand::SetToolbar { .. } => "SetToolbar",
+        HostCommand::OpenModal { .. } => "OpenModal",
+        HostCommand::CloseModal { .. } => "CloseModal",
+        HostCommand::SetTheme { .. } => "SetTheme",
+        HostCommand::SetSources { .. } => "SetSources",
+        HostCommand::RefreshSource { .. } => "RefreshSource",
+        HostCommand::ProvideSourcePage { .. } => "ProvideSourcePage",
+        HostCommand::ResolveStream { .. } => "ResolveStream",
+        HostCommand::SourceError { .. } => "SourceError",
+        HostCommand::UpdateStreamContext { .. } => "UpdateStreamContext",
+        HostCommand::UpdateManifest { .. } => "UpdateManifest",
+        HostCommand::AttachSubtitle { .. } => "AttachSubtitle",
+        HostCommand::AttachAudioTrack { .. } => "AttachAudioTrack",
+        HostCommand::SetMonitorLut { .. } => "SetMonitorLut",
+        HostCommand::SetTimelineMeta { .. } => "SetTimelineMeta",
+        HostCommand::SetTimedOverlay { .. } => "SetTimedOverlay",
+        HostCommand::AppendTimedCues { .. } => "AppendTimedCues",
+        HostCommand::ClearTimedOverlay { .. } => "ClearTimedOverlay",
+        HostCommand::EditAnnotation { .. } => "EditAnnotation",
+        HostCommand::ReadAnnotation { .. } => "ReadAnnotation",
+        HostCommand::RequestOrigin { .. } => "RequestOrigin",
+        HostCommand::Log { .. } => "Log",
     }
 }

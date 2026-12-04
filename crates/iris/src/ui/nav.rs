@@ -1,0 +1,450 @@
+//! Cohesive keyboard navigation controller, pure `ListCursor` helpers, 5-layer root
+//! key priority routing, Chinese IME `marked_range` guard helper, and window-captured
+//! virtual scrollbar drag coordination.
+
+use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window, point, px};
+use iris_app::{ActiveSource, DirRow};
+
+use super::WindowShell;
+use super::kit::list_row::scrollbar_offset_for_pointer;
+use super::kit::text_field::TextFieldKind;
+use super::state::{ScrollbarDrag, ScrollbarTarget};
+
+/// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
+pub(in crate::ui) struct ListCursor;
+
+impl ListCursor {
+    /// Clamps an optional cursor index into `0..len` (returning `None` when `len == 0`).
+    pub(in crate::ui) fn clamp(current: Option<usize>, len: usize) -> Option<usize> {
+        if len == 0 {
+            None
+        } else {
+            current.map(|i| i.min(len - 1))
+        }
+    }
+
+    /// Moves a cursor by `delta` with wrap-around across `0..len`.
+    /// When `current` is `None`: positive delta picks `0`, negative delta picks `len - 1`.
+    pub(in crate::ui) fn move_by(
+        current: Option<usize>,
+        delta: isize,
+        len: usize,
+    ) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        match current {
+            Some(i) => {
+                let clamped = i.min(len - 1) as isize;
+                Some((clamped + delta).rem_euclid(len as isize) as usize)
+            }
+            None if delta > 0 => Some(0),
+            None if delta < 0 => Some(len - 1),
+            None => None,
+        }
+    }
+
+    /// Jumps to the first (`0`) or last (`len - 1`) item when `len > 0`.
+    pub(in crate::ui) fn edge(to_end: bool, len: usize) -> Option<usize> {
+        if len == 0 {
+            None
+        } else if to_end {
+            Some(len - 1)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Steps across a list that may contain non-selectable entries (dividers, headers),
+    /// wrapping around while skipping indices where `is_selectable(ix)` returns `false`.
+    pub(in crate::ui) fn skip_non_selectable<F>(
+        current: Option<usize>,
+        delta: isize,
+        len: usize,
+        mut is_selectable: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        if len == 0 {
+            return None;
+        }
+        if delta == 0 {
+            if let Some(ix) = current.filter(|&i| i < len)
+                && is_selectable(ix)
+            {
+                return Some(ix);
+            }
+            return (0..len).find(|&i| is_selectable(i));
+        }
+        let step: isize = if delta > 0 { 1 } else { -1 };
+        let steps = delta.unsigned_abs();
+        let mut cursor = match current {
+            Some(i) => i.min(len - 1),
+            None => {
+                return if step > 0 {
+                    (0..len).find(|&i| is_selectable(i))
+                } else {
+                    (0..len).rev().find(|&i| is_selectable(i))
+                };
+            }
+        };
+        for _ in 0..steps {
+            let mut found = None;
+            for offset in 1..=len {
+                let candidate =
+                    (cursor as isize + step * offset as isize).rem_euclid(len as isize) as usize;
+                if is_selectable(candidate) {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            cursor = found?;
+        }
+        Some(cursor)
+    }
+
+    /// Jumps to the first or last index where `is_selectable(ix)` returns `true`.
+    pub(in crate::ui) fn edge_selectable<F>(
+        to_end: bool,
+        len: usize,
+        mut is_selectable: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        if to_end {
+            (0..len).rev().find(|&i| is_selectable(i))
+        } else {
+            (0..len).find(|&i| is_selectable(i))
+        }
+    }
+}
+
+/// Top-most active surface owning `#root` keyboard navigation under the 5-Layer Priority Stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum RootNavLayer {
+    /// Layer 1 (`ShortcutRecorder`) or Layer 2 (active `TextInput`) owns the keystroke.
+    Blocked,
+    HostConsent,
+    PluginModal,
+    BuiltinDialog,
+    Palette,
+    Settings,
+    ContextMenu,
+    Popover,
+    Workspace,
+}
+
+/// Window-independent snapshot of active overlays/inputs for root keyboard nav priority routing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct RootNavSnapshot {
+    pub(in crate::ui) recording_shortcut: bool,
+    pub(in crate::ui) text_input_focused: bool,
+    pub(in crate::ui) has_host_consent: bool,
+    pub(in crate::ui) has_plugin_modal: bool,
+    pub(in crate::ui) has_builtin_dialog: bool,
+    pub(in crate::ui) palette_open: bool,
+    pub(in crate::ui) settings_open: bool,
+    pub(in crate::ui) has_context_menu: bool,
+    pub(in crate::ui) has_popover: bool,
+}
+
+/// Resolves which surface owns `#root` key navigation in strict reverse Z-order.
+pub(in crate::ui) fn resolve_root_nav_layer(s: RootNavSnapshot) -> RootNavLayer {
+    if s.recording_shortcut || s.text_input_focused {
+        RootNavLayer::Blocked
+    } else if s.has_host_consent {
+        RootNavLayer::HostConsent
+    } else if s.has_plugin_modal {
+        RootNavLayer::PluginModal
+    } else if s.has_builtin_dialog {
+        RootNavLayer::BuiltinDialog
+    } else if s.palette_open {
+        RootNavLayer::Palette
+    } else if s.settings_open {
+        RootNavLayer::Settings
+    } else if s.has_context_menu {
+        RootNavLayer::ContextMenu
+    } else if s.has_popover {
+        RootNavLayer::Popover
+    } else {
+        RootNavLayer::Workspace
+    }
+}
+
+/// Guard ensuring `TextField` list navigation NEVER steals `Up`/`Down`/`Enter` while
+/// an IME composition (`marked_range.is_some()`) or modifier chord is active.
+pub(in crate::ui) fn should_intercept_text_field_nav(
+    marked_range_active: bool,
+    alt: bool,
+    ctrl: bool,
+    platform: bool,
+    key: &str,
+) -> bool {
+    !marked_range_active && !alt && !ctrl && !platform && matches!(key, "up" | "down" | "enter")
+}
+
+/// Outcome of pressing `Enter` in the `Files` sidebar search input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum DirSearchEnterAction {
+    OpenFocused(usize),
+    RemoteSearch,
+    OpenFirst,
+    SubmitOnly,
+}
+
+/// Pure decision for `Enter` in `Files` sidebar search: respects explicit `Up`/`Down`
+/// focus first, then remote plugin search, then opening the first filtered local row.
+pub(in crate::ui) fn resolve_dir_search_enter(
+    focused_index: Option<usize>,
+    row_count: usize,
+    query: &str,
+    supports_remote_search: bool,
+) -> DirSearchEnterAction {
+    if let Some(ix) = ListCursor::clamp(focused_index, row_count) {
+        DirSearchEnterAction::OpenFocused(ix)
+    } else if supports_remote_search {
+        DirSearchEnterAction::RemoteSearch
+    } else if !query.trim().is_empty() && row_count > 0 {
+        DirSearchEnterAction::OpenFirst
+    } else {
+        DirSearchEnterAction::SubmitOnly
+    }
+}
+
+impl WindowShell {
+    pub(in crate::ui) fn begin_scrollbar_drag(
+        &mut self,
+        target: ScrollbarTarget,
+        grab_offset: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.scrub.scrollbar_drag = Some(ScrollbarDrag {
+            target,
+            grab_offset,
+        });
+        self.bump_activity(cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn handle_scrollbar_drag_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.chrome.scrub.scrollbar_drag else {
+            return false;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.chrome.scrub.scrollbar_drag = None;
+            self.notify_ui(cx);
+            return true;
+        }
+        let handle = match drag.target {
+            ScrollbarTarget::Files => &self.catalog_ui.dir_scroll,
+            ScrollbarTarget::Queue => &self.catalog_ui.queue_scroll,
+        };
+        let (track_top_y, view_h, max_y, cur_x) = {
+            let st = handle.0.borrow();
+            let b = st.base_handle.bounds();
+            (
+                f32::from(b.origin.y),
+                f32::from(b.size.height),
+                f32::from(st.base_handle.max_offset().height),
+                st.base_handle.offset().x,
+            )
+        };
+        let local_y = f32::from(ev.position.y) - track_top_y;
+        let next_y = scrollbar_offset_for_pointer(local_y, view_h, max_y, drag.grab_offset);
+        handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(cur_x, px(next_y)));
+        self.notify_ui(cx);
+        true
+    }
+
+    pub(in crate::ui) fn finish_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.scrub.scrollbar_drag.take().is_some() {
+            self.notify_ui(cx);
+        }
+    }
+
+    /// Root `#root` `on_key_down` handler obeying the 5-Layer Input Priority Stack.
+    pub(in crate::ui) fn handle_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        let layer = resolve_root_nav_layer(RootNavSnapshot {
+            recording_shortcut: self.overlays.recording_shortcut.is_some(),
+            text_input_focused: self.text_inputs.is_any_focused(window),
+            has_host_consent: self.has_host_consent(),
+            has_plugin_modal: self.plugins().active_modal().is_some(),
+            has_builtin_dialog: self.overlays.dialog.is_some(),
+            palette_open: self.overlays.palette_open,
+            settings_open: self.overlays.settings_open,
+            has_context_menu: self.overlays.context_menu.is_some(),
+            has_popover: self.overlays.popover.is_some(),
+        });
+
+        if layer == RootNavLayer::Settings
+            && mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.shift
+        {
+            if self.handle_settings_alt_digit(key, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if mods.alt || mods.control || mods.platform || mods.shift {
+            return;
+        }
+
+        let handled = match layer {
+            RootNavLayer::Blocked | RootNavLayer::Palette | RootNavLayer::Workspace => false,
+            RootNavLayer::HostConsent if key == "enter" => {
+                self.approve_host_consent(cx);
+                true
+            }
+            RootNavLayer::PluginModal if key == "enter" => {
+                self.submit_active_plugin_modal(window, cx);
+                true
+            }
+            RootNavLayer::BuiltinDialog if key == "enter" => {
+                self.submit_builtin_dialog(window, cx);
+                true
+            }
+            RootNavLayer::Settings => self.handle_settings_key(key, window, cx),
+            RootNavLayer::ContextMenu => self.handle_context_menu_key(key, window, cx),
+            RootNavLayer::Popover => self.handle_popover_key(key, window, cx),
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Handles `Up`/`Down` inside focused text fields (invoked strictly AFTER IME `marked_range` guard).
+    pub(in crate::ui) fn handle_text_field_vertical_nav(
+        &mut self,
+        kind: &TextFieldKind,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match kind {
+            TextFieldKind::Palette => {
+                self.move_palette_selection(delta, cx);
+                true
+            }
+            TextFieldKind::Search => {
+                self.move_directory_search_focus(delta, cx);
+                true
+            }
+            TextFieldKind::Form { key, .. } if key == "settings:global-search" => {
+                self.move_settings_search_focus(delta, cx)
+            }
+            TextFieldKind::Form { .. } => false,
+        }
+    }
+
+    pub(in crate::ui) fn move_directory_search_focus(
+        &mut self,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.catalog().rows().len();
+        let Some(next) = ListCursor::move_by(self.catalog_ui.dir_focus_index, delta, len) else {
+            self.catalog_ui.dir_focus_index = None;
+            return;
+        };
+        self.catalog_ui.dir_focus_index = Some(next);
+        let strategy = if next == 0 {
+            ScrollStrategy::Top
+        } else if next + 1 == len || delta > 0 {
+            ScrollStrategy::Bottom
+        } else {
+            ScrollStrategy::Top
+        };
+        self.catalog_ui.dir_scroll.scroll_to_item(next, strategy);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn submit_or_open_directory_search(&mut self, cx: &mut Context<Self>) {
+        let supports_remote = matches!(
+            self.catalog().active_source(),
+            ActiveSource::Plugin(ps) if ps.supports_search
+        );
+        let row_count = self.catalog().rows().len();
+        let query = if self.text_inputs.search_open {
+            self.text_inputs.search_input.text()
+        } else {
+            ""
+        };
+        match resolve_dir_search_enter(
+            self.catalog_ui.dir_focus_index,
+            row_count,
+            query,
+            supports_remote,
+        ) {
+            DirSearchEnterAction::OpenFocused(ix) => {
+                self.activate_dir_row(ix, cx);
+            }
+            DirSearchEnterAction::OpenFirst => {
+                self.activate_dir_row(0, cx);
+            }
+            DirSearchEnterAction::RemoteSearch | DirSearchEnterAction::SubmitOnly => {
+                self.catalog_ui.dir_focus_index = None;
+                self.submit_directory_search(cx);
+            }
+        }
+    }
+
+    fn activate_dir_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.catalog().rows().get(ix).cloned() else {
+            return;
+        };
+        match row {
+            DirRow::Up {
+                parent_local,
+                parent_plugin,
+            } => {
+                self.catalog_ui.dir_focus_index = None;
+                if let Some(p) = parent_local {
+                    self.open_path(&p, cx);
+                } else if let Some((pid, sid, fid)) = parent_plugin {
+                    self.browse_plugin_source(&pid, &sid, fid, None, None, cx);
+                }
+            }
+            DirRow::LoadMore {
+                plugin_id,
+                source_id,
+                folder_id,
+                next_page,
+            } => {
+                self.browse_plugin_source(
+                    &plugin_id,
+                    &source_id,
+                    folder_id,
+                    Some(next_page),
+                    None,
+                    cx,
+                );
+            }
+            DirRow::Item(item) => {
+                if item.is_folder() {
+                    self.catalog_ui.dir_focus_index = None;
+                }
+                self.open_catalog_item(item, cx);
+            }
+        }
+    }
+}

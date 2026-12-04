@@ -442,6 +442,8 @@ impl PlayerMachine {
         self.state.hflip = false;
         self.state.vflip = false;
         self.state.sub_delay = 0.;
+        self.state.secondary_sub.clear();
+        self.state.audio_delay = 0.;
         self.state.ended = false;
         self.state.loaded = false;
         self.state.time_pos = 0.;
@@ -474,6 +476,8 @@ impl PlayerMachine {
         self.state.photo_exif = None;
         self.state.tracks.clear();
         self.state.chapters.clear();
+        self.state.secondary_sub.clear();
+        self.state.audio_delay = 0.;
         self.state.loaded = false;
         self.state.ended = false;
         self.state.buffering = false;

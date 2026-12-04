@@ -1,15 +1,7 @@
 use super::{Capability, Id, WireU64};
+pub use crate::source::RemoteResource;
 use crate::{SourceEntryKind, StreamVariant};
 use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteResource {
-    pub url: String,
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-    pub origin_grant: Option<Id>,
-}
 
 /// Immutable context bytes and the exact private-origin capabilities copied into
 /// a new StreamStore. The host intersects requested transports with installation grants.

@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use crate::player::AspectMode;
 use crate::settings::{
-    self, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED,
-    MIN_SUB_SCALE, Settings,
+    self, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_SCALE,
+    MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, Settings, SettingsLoad,
+    sanitize_sub_font,
 };
 
 use super::{
@@ -37,6 +39,7 @@ pub struct PresetRuntime {
     has_active_preset: bool,
     initial_plugins: BTreeMap<String, bool>,
     settings_path: Option<PathBuf>,
+    settings_write_blocked: bool,
     observed_plugins: Vec<String>,
     persisted_plugins: Vec<String>,
 }
@@ -69,6 +72,12 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_string);
+        let clean_tpl = l
+            .layout_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
         put! {
             (l.directory_side, directory_side, DIR_SIDE),
             (l.directory_width.map(|w| w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)), directory_width, DIR_WIDTH),
@@ -77,9 +86,11 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (l.photo_filmstrip, photo_filmstrip, FILMSTRIP),
             (clean_theme, theme_id, THEME),
             (l.floating_dock, floating_dock, FLOAT_DOCK),
+            (l.hide_titlebar, hide_titlebar, HIDE_TITLEBAR),
             (l.show_titlebar_meta, show_titlebar_meta, TITLE_META),
             (l.compact_controls, compact_controls, COMPACT),
-            (l.hidden_dock_buttons.clone(), hidden_dock_buttons, HIDDEN_BTNS),
+            (clean_tpl, layout_template, LAYOUT_TPL),
+            (l.osd_anchor, osd_anchor, OSD_ANCHOR),
         }
         if let Some(mode) = l.sidebar_mode {
             sidebar_mode = Some(mode);
@@ -96,14 +107,26 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
         }
     }
     if let Some(pb) = &preset.playback {
-        if let Some(sp) = pb.speed.map(|s| s.clamp(MIN_SPEED, MAX_SPEED)) {
+        if let Some(sp) = pb
+            .speed
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(MIN_SPEED, MAX_SPEED))
+        {
             (active.speed, speed) = (Some(sp), Some(sp));
             bits |= mask::SPEED;
         }
         put! {
             (pb.on_eof, on_eof, ON_EOF),
-            (pb.seek_step.map(|s| s.clamp(1.0, 60.0)), seek_step, SEEK_STEP),
-            (pb.sub_scale.map(|s| s.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)), sub_scale, SUB_SCALE),
+            (pb.seek_step.filter(|s| s.is_finite()).map(|s| s.clamp(1.0, 60.0)), seek_step, SEEK_STEP),
+            (pb.sub_scale.filter(|s| s.is_finite()).map(|s| s.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)), sub_scale, SUB_SCALE),
+            (pb.sub_font.as_deref().map(sanitize_sub_font), sub_font, SUB_FONT),
+            (pb.sub_border_size.filter(|v| v.is_finite()).map(|v| v.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE)), sub_border_size, SUB_BORDER),
+            (pb.sub_shadow_offset.filter(|v| v.is_finite()).map(|v| v.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET)), sub_shadow_offset, SUB_SHADOW),
+            (pb.sub_back_opacity.map(|v| v.clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY)), sub_back_opacity, SUB_BACK_OP),
+            (pb.sub_ass_override, sub_ass_override, SUB_ASS_OVR),
+            (pb.deinterlace, deinterlace, DEINTERLACE),
+            (pb.audio_channels, audio_channels, AUDIO_CH),
+            (pb.audio_eq_preset, audio_eq_preset, AUDIO_EQ),
             (pb.photo_default, photo_default, PHOTO_DEF),
             (pb.single_click_pause, single_click_pause, CLICK_PAUSE),
         }
@@ -148,9 +171,26 @@ impl PresetRuntime {
 
     pub fn restore_on_startup_with_path(
         mgr: &PresetManager,
-        mut loaded: Settings,
+        loaded: Settings,
         settings_path: Option<PathBuf>,
     ) -> (Settings, Self, Vec<(String, String)>) {
+        Self::restore_on_startup_checked(
+            mgr,
+            SettingsLoad {
+                settings: loaded,
+                write_blocked: false,
+                error: None,
+            },
+            settings_path,
+        )
+    }
+
+    pub fn restore_on_startup_checked(
+        mgr: &PresetManager,
+        loaded_state: SettingsLoad,
+        settings_path: Option<PathBuf>,
+    ) -> (Settings, Self, Vec<(String, String)>) {
+        let mut loaded = loaded_state.settings;
         let resolved = (loaded.active_preset != "default")
             .then(|| mgr.get(&loaded.active_preset))
             .flatten()
@@ -181,6 +221,7 @@ impl PresetRuntime {
             has_active_preset: false,
             initial_plugins: BTreeMap::new(),
             settings_path,
+            settings_write_blocked: loaded_state.write_blocked,
         };
         let cmds = resolved.map_or_else(Vec::new, |p| {
             rt.apply_in_memory(Some(&p), &mut active, initial_layout)
@@ -190,17 +231,101 @@ impl PresetRuntime {
         (active, rt, cmds)
     }
 
+    pub fn is_settings_write_blocked(&self) -> bool {
+        self.settings_write_blocked
+    }
+
     pub fn baseline(&self) -> &Settings {
         &self.baseline
     }
 
+    /// Replaces the clean personal baseline (`settings.conf`) atomically (e.g. from a validated
+    /// configuration backup) and re-applies the active preset if it still exists in `mgr`.
+    /// Refuses mutation if `settings.conf` is write-blocked.
+    pub fn replace_baseline(
+        &mut self,
+        mgr: &PresetManager,
+        mut next_baseline: Settings,
+    ) -> Result<(Settings, Vec<(String, String)>), String> {
+        if self.settings_write_blocked {
+            return Err("settings.conf is write-blocked".into());
+        }
+        if let Some(path) = &self.settings_path
+            && path.is_file()
+        {
+            let checked = Settings::load_from_checked(path);
+            if checked.write_blocked {
+                self.settings_write_blocked = true;
+                return Err("settings.conf is write-blocked".into());
+            }
+        }
+        let resolved = (next_baseline.active_preset != "default")
+            .then(|| mgr.get(&next_baseline.active_preset))
+            .flatten()
+            .cloned();
+        if resolved.is_none() {
+            next_baseline.active_preset = "default".into();
+        }
+        if let Some(path) = &self.settings_path {
+            next_baseline
+                .save_to(path)
+                .map_err(|e| format!("saving restored settings.conf failed: {e}"))?;
+        }
+        let mut active = next_baseline.clone();
+        let (default_w, default_h) = DEFAULT_WINDOW_SIZE;
+        let initial_layout = PresetLayout {
+            sidebar_mode: SidebarMode::default(),
+            window_size: Some(if next_baseline.remember_window_size {
+                (
+                    next_baseline
+                        .window_width
+                        .unwrap_or(default_w)
+                        .clamp(480., 7680.),
+                    next_baseline
+                        .window_height
+                        .unwrap_or(default_h)
+                        .clamp(300., 4320.),
+                )
+            } else {
+                DEFAULT_WINDOW_SIZE
+            }),
+        };
+        self.observed_plugins
+            .clone_from(&next_baseline.disabled_plugins);
+        self.persisted_plugins
+            .clone_from(&next_baseline.disabled_plugins);
+        self.plugin_capture_baseline
+            .clone_from(&next_baseline.disabled_plugins);
+        self.pre_preset_baseline.clone_from(&next_baseline);
+        self.baseline = next_baseline;
+        self.revert = PresetRevert::default();
+        self.has_active_preset = false;
+        self.initial_plugins.clear();
+        let cmds = resolved.map_or_else(Vec::new, |p| {
+            self.apply_in_memory(Some(&p), &mut active, initial_layout)
+                .plugin_commands
+        });
+        self.observed_plugins.clone_from(&active.disabled_plugins);
+        Ok((active, cmds))
+    }
+
     fn persist_baseline(&mut self) {
+        if self.settings_write_blocked {
+            log::warn!("refusing to overwrite unreadable or corrupt settings.conf");
+            return;
+        }
         // Windows own their layout/preset state, but plugin installation enable
         // flags are global. Merge only this window's explicit per-ID changes.
         if let Some(path) = &self.settings_path
             && path.is_file()
         {
-            let mut latest = Settings::load_from(path).disabled_plugins;
+            let checked = Settings::load_from_checked(path);
+            if checked.write_blocked {
+                self.settings_write_blocked = true;
+                log::warn!("refusing to overwrite unreadable or corrupt settings.conf");
+                return;
+            }
+            let mut latest = checked.settings.disabled_plugins;
             let ids: BTreeSet<_> = self
                 .persisted_plugins
                 .iter()
@@ -231,12 +356,18 @@ impl PresetRuntime {
         active: &mut Settings,
         current_layout: PresetLayout,
     ) -> PresetTransition {
-        if let Some(path) = &self.settings_path
+        if !self.settings_write_blocked
+            && let Some(path) = &self.settings_path
             && path.is_file()
         {
-            self.baseline.disabled_plugins = Settings::load_from(path).disabled_plugins;
-            self.persisted_plugins
-                .clone_from(&self.baseline.disabled_plugins);
+            let checked = Settings::load_from_checked(path);
+            if checked.write_blocked {
+                self.settings_write_blocked = true;
+            } else {
+                self.baseline.disabled_plugins = checked.settings.disabled_plugins;
+                self.persisted_plugins
+                    .clone_from(&self.baseline.disabled_plugins);
+            }
         }
         active
             .disabled_plugins
@@ -365,12 +496,18 @@ impl PresetRuntime {
     }
 
     pub fn set_plugin_enabled(&mut self, active_settings: &mut Settings, id: &str, enabled: bool) {
-        if let Some(path) = &self.settings_path
+        if !self.settings_write_blocked
+            && let Some(path) = &self.settings_path
             && path.is_file()
         {
-            self.baseline.disabled_plugins = Settings::load_from(path).disabled_plugins;
-            self.persisted_plugins
-                .clone_from(&self.baseline.disabled_plugins);
+            let checked = Settings::load_from_checked(path);
+            if checked.write_blocked {
+                self.settings_write_blocked = true;
+            } else {
+                self.baseline.disabled_plugins = checked.settings.disabled_plugins;
+                self.persisted_plugins
+                    .clone_from(&self.baseline.disabled_plugins);
+            }
         }
         // A click is explicit even if a stale local settings snapshot already
         // happens to contain that value. It also releases a preset's ownership.

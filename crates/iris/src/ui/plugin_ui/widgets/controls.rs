@@ -1,11 +1,15 @@
 //! Renderers for the interactive and list-like plugin widgets. Each one takes
 //! the shared [`WidgetCx`] so `render_plugin_widget` stays a plain dispatcher.
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClipboardItem, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    AnyElement, Bounds, ClipboardItem, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderImage,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, prelude::FluentBuilder,
+    px, relative,
 };
 
 use super::super::super::kit::form::{check_indicator, chip_button, stepper_box};
@@ -14,13 +18,14 @@ use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, ren
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, vstack};
 use super::super::super::views::model_listener;
 use super::{
-    ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button, progress_bar,
-    row_box, sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
+    ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button, row_box,
+    sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
 };
 use iris_api::SelectOption;
+use iris_core::locale::UiLocale;
 
 use crate::assets::Icon;
-use crate::theme::FONT_MONO;
+use crate::theme::ThemeFonts;
 
 pub(super) struct SliderSpec {
     pub(super) id: String,
@@ -49,6 +54,25 @@ pub(super) struct ListItemSpec {
     pub(super) badge: Option<String>,
     pub(super) active: bool,
     pub(super) action_id: String,
+    pub(super) has_thumbnail: bool,
+    pub(super) thumbnail: Option<Arc<RenderImage>>,
+}
+
+fn slider_value_at_x(
+    x_px: f32,
+    origin_x_px: f32,
+    width_px: f32,
+    lo: f64,
+    hi: f64,
+    st: f64,
+) -> Option<f64> {
+    if !width_px.is_finite() || width_px <= 0.0 || !x_px.is_finite() || !origin_x_px.is_finite() {
+        return None;
+    }
+    let r = ((x_px - origin_x_px) / width_px).clamp(0.0, 1.0) as f64;
+    let raw = lo + r * (hi - lo);
+    let steps = ((raw - lo) / st).round();
+    Some(step_clamped(lo, steps * st, lo, hi))
 }
 
 impl WidgetCx<'_> {
@@ -77,15 +101,21 @@ impl WidgetCx<'_> {
             .map_or(val_str.clone(), |u| format!("{val_str}{u}"));
 
         let pid_owned = self.pid.to_string();
+        let mk_for_step = mk.clone();
+        let dispatch_val: ValCallback<f64> = Rc::new(move |this, next_val, w, cx| {
+            let clamped = finite_value(next_val, lo, hi, cur_val);
+            let next_s = format_slider_value(clamped, st);
+            let target = (&pid_owned[..], &id[..], Some(&action_id[..]), mk.as_deref());
+            dispatch_widget_value(this, target, next_s, w, cx);
+        });
+        let step_dispatch = dispatch_val.clone();
         let step_cb: ValCallback<f64> = Rc::new(move |this, delta, w, cx| {
-            let base = mk
+            let base = mk_for_step
                 .as_deref()
                 .and_then(|k| this.text_inputs.form_fields.get(k))
                 .and_then(|s| s.text().trim().parse::<f64>().ok())
                 .map_or(cur_val, |v| finite_value(v, lo, hi, cur_val));
-            let next_s = format_slider_value(step_clamped(base, delta, lo, hi), st);
-            let target = (&pid_owned[..], &id[..], Some(&action_id[..]), mk.as_deref());
-            dispatch_widget_value(this, target, next_s, w, cx);
+            step_dispatch(this, step_clamped(base, delta, lo, hi), w, cx);
         });
         let dec_cb = step_cb.clone();
         let controls = stepper_box(
@@ -97,15 +127,114 @@ impl WidgetCx<'_> {
             model_listener(self.model, move |this, _, w, cx| dec_cb(this, -st, w, cx)),
             model_listener(self.model, move |this, _, w, cx| step_cb(this, st, w, cx)),
         );
+        let track_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let probe_bounds = track_bounds.clone();
+        let move_bounds = track_bounds.clone();
+        let last_emitted: Rc<Cell<f64>> = Rc::new(Cell::new(cur_val));
+        let move_last = last_emitted.clone();
+        let move_dispatch = dispatch_val.clone();
+        let track_dispatch = dispatch_val;
+        let track = div()
+            .id(widget_element_id("pl-sldr-trk", &self.scope, None))
+            .w_full()
+            .px(px(5.))
+            .h(px(16.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                model_listener(self.model, move |this, ev: &MouseDownEvent, w, cx| {
+                    if let Some(b) = track_bounds.get()
+                        && let Some(snapped) = slider_value_at_x(
+                            f32::from(ev.position.x),
+                            f32::from(b.origin.x),
+                            f32::from(b.size.width),
+                            lo,
+                            hi,
+                            st,
+                        )
+                    {
+                        last_emitted.set(snapped);
+                        track_dispatch(this, snapped, w, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_move(model_listener(
+                self.model,
+                move |this, ev: &MouseMoveEvent, w, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && let Some(b) = move_bounds.get()
+                        && let Some(snapped) = slider_value_at_x(
+                            f32::from(ev.position.x),
+                            f32::from(b.origin.x),
+                            f32::from(b.size.width),
+                            lo,
+                            hi,
+                            st,
+                        )
+                        && (snapped - move_last.get()).abs() > 1e-9
+                    {
+                        move_last.set(snapped);
+                        move_dispatch(this, snapped, w, cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(16.))
+                    .child(
+                        canvas(move |b, _, _| probe_bounds.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .left_0()
+                            .right_0()
+                            .h(px(4.))
+                            .rounded(px(99.))
+                            .bg(t.line),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .left_0()
+                            .h(px(4.))
+                            .w(relative(ratio))
+                            .rounded(px(99.))
+                            .bg(t.accent),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(relative(ratio))
+                            .ml(px(-5.))
+                            .w(px(10.))
+                            .h(px(10.))
+                            .rounded(px(99.))
+                            .bg(t.accent)
+                            .border_1()
+                            .border_color(t.window_bg),
+                    ),
+            );
         let lbl_col = if self.is_modal {
             t.text_muted
         } else {
             t.text_dim
         };
         let lbl = trunc_txt(label, t.text_sm, lbl_col).flex_1().min_w(px(0.));
-        vstack(5.)
+        vstack(4.)
             .child(hbetween(8.).child(lbl).child(controls))
-            .child(progress_bar(ratio, t))
+            .child(track)
             .into_any_element()
     }
 
@@ -169,7 +298,7 @@ impl WidgetCx<'_> {
             TextFieldSpec::form(field_key, Some(value), placeholder, secret, Some(submit_cb));
         let btn = chip_button(
             widget_element_id("pl-inp-sub", &self.scope, None),
-            "提交",
+            self.loc.pick("提交", "Submit"),
             false,
             t,
         )
@@ -279,7 +408,26 @@ impl WidgetCx<'_> {
             badge,
             active,
             action_id,
+            has_thumbnail,
+            thumbnail,
         } = spec;
+        let thumb_el = has_thumbnail.then(|| {
+            let frame = div()
+                .w(px(40.))
+                .h(px(26.))
+                .flex_none()
+                .rounded(t.radius_sm)
+                .overflow_hidden()
+                .bg(t.window_bg)
+                .border_1()
+                .border_color(if active { t.accent } else { t.line });
+            match thumbnail {
+                Some(image) => {
+                    frame.child(gpui::img(image).size_full().object_fit(ObjectFit::Cover))
+                }
+                None => frame,
+            }
+        });
         let t_col = if active { t.text } else { t.text_muted };
         let text_col = vstack(1.)
             .flex_1()
@@ -301,6 +449,7 @@ impl WidgetCx<'_> {
             .on_click(model_listener(self.model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
             }))
+            .children(thumb_el)
             .child(text_col)
             .when_some(badge.filter(|b| !b.is_empty()), |d, b| {
                 d.child(badge_pill(b, active, t))
@@ -314,34 +463,117 @@ impl WidgetCx<'_> {
         url: String,
         button_text: Option<String>,
     ) -> AnyElement {
+        let loc = self.loc;
         let t = self.t;
+        let mono = ThemeFonts::of(self.cx).mono;
         let copy_url = url.clone();
-        let btn_lbl = button_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("复制链接")
-            .to_string();
-        let btn_id = widget_element_id("pl-lnk-copy", &self.scope, None);
+        let host_label = extract_url_host(&url).unwrap_or("").to_string();
+        let can_open = !host_label.is_empty();
+        let confirm_key = format!("open-link:{}:{url}", self.scope);
+        let confirming = can_open && self.model.read(self.cx).is_confirming(&confirm_key);
+        let open_lbl = if confirming {
+            format!("{} {host_label}", loc.pick("确认打开", "Confirm Open"))
+        } else {
+            button_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(loc.pick("打开链接", "Open Link"))
+                .to_string()
+        };
+        let open_url = url.clone();
+        let open_host = host_label;
+        let open_btn = can_open.then(|| {
+            icon_pill_button(
+                widget_element_id("pl-lnk-open", &self.scope, None),
+                open_lbl,
+                Some(Icon::Link),
+                confirming,
+                t.control_h_md,
+                t.panel,
+                t,
+            )
+            .on_click(model_listener(self.model, move |this, _, _, cx| {
+                let loc = this.ui_locale();
+                if this.confirm_destructive(confirm_key.clone(), cx) {
+                    cx.open_url(&open_url);
+                    let msg = match loc {
+                        UiLocale::ZhHans => format!("已在浏览器打开 {open_host}"),
+                        UiLocale::En => format!("Opened {open_host} in browser"),
+                    };
+                    this.show_toast(msg, cx);
+                } else {
+                    let msg = match loc {
+                        UiLocale::ZhHans => format!("再次点击以确认打开外部域名：{open_host}"),
+                        UiLocale::En => format!("Click again to open external host: {open_host}"),
+                    };
+                    this.show_toast(msg, cx);
+                }
+            }))
+        });
         let copy_btn = icon_pill_button(
-            btn_id,
-            btn_lbl,
-            Some(Icon::Link),
-            true,
+            widget_element_id("pl-lnk-copy", &self.scope, None),
+            loc.pick("复制链接", "Copy Link"),
+            None,
+            false,
             t.control_h_md,
             t.panel,
             t,
         )
         .on_click(model_listener(self.model, move |this, _, _, cx| {
+            let loc = this.ui_locale();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-            this.show_toast("已复制链接到剪贴板", cx);
+            this.show_toast(
+                loc.pick("已复制链接到剪贴板", "Link copied to clipboard"),
+                cx,
+            );
         }));
         surface_card(6., t)
             .when(!label.is_empty(), |d| {
                 d.child(txt(label, t.text_sm, t.text_muted))
             })
-            .child(trunc_txt(url, t.text_xs, t.text_dim).font_family(FONT_MONO))
-            .child(hstack(0.).child(copy_btn))
+            .child(trunc_txt(url, t.text_xs, t.text_dim).font_family(mono))
+            .child(hstack(6.).flex_wrap().children(open_btn).child(copy_btn))
             .into_any_element()
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    (!host_port.is_empty()).then_some(host_port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slider_value_at_x;
+
+    #[test]
+    fn slider_value_at_x_snaps_clamps_and_rejects_degenerate_bounds() {
+        assert_eq!(slider_value_at_x(50.0, 0.0, 0.0, 0.0, 100.0, 1.0), None);
+        assert_eq!(slider_value_at_x(50.0, 0.0, -10.0, 0.0, 100.0, 1.0), None);
+        assert_eq!(
+            slider_value_at_x(f32::NAN, 0.0, 100.0, 0.0, 100.0, 1.0),
+            None
+        );
+        assert_eq!(
+            slider_value_at_x(-25.0, 10.0, 100.0, 0.0, 10.0, 0.5),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_value_at_x(250.0, 10.0, 100.0, 0.0, 10.0, 0.5),
+            Some(10.0)
+        );
+        assert_eq!(
+            slider_value_at_x(60.0, 10.0, 100.0, 0.0, 10.0, 0.5),
+            Some(5.0)
+        );
+        assert_eq!(
+            slider_value_at_x(34.0, 10.0, 100.0, 0.0, 10.0, 0.5),
+            Some(2.5)
+        );
     }
 }

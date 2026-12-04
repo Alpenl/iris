@@ -5,13 +5,55 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use iris_core::locale::UiLocale;
 use iris_core::player::{AspectMode, Command, TrackKind, format_time, step_speed};
-
-use super::ports::{
-    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort, aspect_label,
-    track_label,
+use iris_core::settings::{
+    AudioChannelsMode, AudioEqPreset, DeinterlaceMode, MAX_SUB_POS, MIN_SUB_POS, Settings,
+    VideoEqProfile,
 };
+
+use super::ports::{EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort};
 use super::state::PlaybackOrchestrator;
+
+/// Localized display label for a [`VideoEqProfile`].
+pub const fn video_eq_profile_label(profile: VideoEqProfile) -> &'static str {
+    crate::i18n::video_eq_profile_label(UiLocale::ZhHans, profile)
+}
+
+/// Locale-parameterized display label for a [`VideoEqProfile`].
+pub const fn video_eq_profile_label_for(locale: UiLocale, profile: VideoEqProfile) -> &'static str {
+    crate::i18n::video_eq_profile_label(locale, profile)
+}
+
+/// Localized display label for a [`DeinterlaceMode`].
+pub const fn deinterlace_label(mode: DeinterlaceMode) -> &'static str {
+    crate::i18n::deinterlace_label(UiLocale::ZhHans, mode)
+}
+
+/// Locale-parameterized display label for a [`DeinterlaceMode`].
+pub const fn deinterlace_label_for(locale: UiLocale, mode: DeinterlaceMode) -> &'static str {
+    crate::i18n::deinterlace_label(locale, mode)
+}
+
+/// Localized display label for an [`AudioChannelsMode`].
+pub const fn audio_channels_label(mode: AudioChannelsMode) -> &'static str {
+    crate::i18n::audio_channels_label(UiLocale::ZhHans, mode)
+}
+
+/// Locale-parameterized display label for an [`AudioChannelsMode`].
+pub const fn audio_channels_label_for(locale: UiLocale, mode: AudioChannelsMode) -> &'static str {
+    crate::i18n::audio_channels_label(locale, mode)
+}
+
+/// Localized display label for an [`AudioEqPreset`].
+pub const fn audio_eq_preset_label(preset: AudioEqPreset) -> &'static str {
+    crate::i18n::audio_eq_preset_label(UiLocale::ZhHans, preset)
+}
+
+/// Locale-parameterized display label for an [`AudioEqPreset`].
+pub const fn audio_eq_preset_label_for(locale: UiLocale, preset: AudioEqPreset) -> &'static str {
+    crate::i18n::audio_eq_preset_label(locale, preset)
+}
 
 impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub(crate) fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
@@ -45,7 +87,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
         let next_paused = !st.paused && !st.ended;
-        let label = if next_paused { "暂停" } else { "播放" };
+        let label = if next_paused {
+            self.locale.pick("暂停", "Paused")
+        } else {
+            self.locale.pick("播放", "Playing")
+        };
         self.execute_with_osd(Command::TogglePlayback, Some(label.into()))
     }
 
@@ -76,9 +122,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
         let (cmd, label) = if forward {
-            (Command::FrameStep, "下一帧")
+            (Command::FrameStep, self.locale.pick("下一帧", "Next Frame"))
         } else {
-            (Command::FrameBackStep, "上一帧")
+            (
+                Command::FrameBackStep,
+                self.locale.pick("上一帧", "Prev Frame"),
+            )
         };
         self.execute_with_osd(cmd, Some(label.into()))
     }
@@ -101,32 +150,42 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn toggle_mute(&mut self) -> PlaybackActionOutcome {
         let next = !self.session.state().muted;
-        let label = if next { "已静音" } else { "已取消静音" };
+        let label = if next {
+            self.locale.pick("已静音", "Muted")
+        } else {
+            self.locale.pick("已取消静音", "Unmuted")
+        };
         self.execute_with_osd(Command::ToggleMute, Some(label.into()))
     }
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
         let next = step_speed(self.session.state().speed, direction);
-        self.execute_with_osd(Command::SetSpeed(next), Some(format!("倍速 · {next:.2}×")))
+        let prefix = self.locale.pick("倍速", "Speed");
+        self.execute_with_osd(
+            Command::SetSpeed(next),
+            Some(format!("{prefix} · {next:.2}×")),
+        )
     }
 
     pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
+        let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
             Command::SetSpeed(speed),
-            Some(format!("倍速 · {speed:.2}×")),
+            Some(format!("{prefix} · {speed:.2}×")),
         )
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::SetSpeed(1.), Some("倍速 · 1.00×".into()))
+        let osd = self.locale.pick("倍速 · 1.00×", "Speed · 1.00×");
+        self.execute_with_osd(Command::SetSpeed(1.), Some(osd.into()))
     }
 
     pub fn toggle_loop(&mut self) -> PlaybackActionOutcome {
         let next = !self.session.state().loop_file;
         let label = if next {
-            "单曲循环已开启"
+            self.locale.pick("单曲循环已开启", "Loop On")
         } else {
-            "单曲循环已关闭"
+            self.locale.pick("单曲循环已关闭", "Loop Off")
         };
         self.execute_with_osd(Command::SetLoop(next), Some(label.into()))
     }
@@ -134,9 +193,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn toggle_subtitles(&mut self) -> PlaybackActionOutcome {
         let next = !self.session.state().subs_visible;
         let label = if next {
-            "字幕已显示"
+            self.locale.pick("字幕已显示", "Subtitles Shown")
         } else {
-            "字幕已隐藏"
+            self.locale.pick("字幕已隐藏", "Subtitles Hidden")
         };
         self.execute_with_osd(Command::ToggleSubtitles, Some(label.into()))
     }
@@ -144,7 +203,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
         if self.session.tracks_of(TrackKind::Sub).is_empty() {
             return PlaybackActionOutcome {
-                osd: Some("当前视频没有字幕轨".into()),
+                osd: Some(
+                    self.locale
+                        .pick("当前视频没有字幕轨", "No subtitle tracks")
+                        .into(),
+                ),
                 ..Default::default()
             };
         }
@@ -156,28 +219,61 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// re-picking the active track emits no change event, so a deferred flag
     /// would latch and fire on some later unrelated track change.
     pub fn select_subtitle(&mut self, id: i64) -> PlaybackActionOutcome {
-        let osd = self.track_osd(TrackKind::Sub, id, "字幕");
+        let osd = self.track_osd(TrackKind::Sub, id, self.locale.pick("字幕", "Subtitle"));
         self.execute_with_osd(Command::SelectSubtitle(Some(id)), osd)
+    }
+
+    /// Selects or clears the secondary subtitle track (`mpv secondary-sid`).
+    pub fn select_secondary_subtitle(&mut self, id: Option<i64>) -> PlaybackActionOutcome {
+        match id {
+            Some(track_id) => {
+                let osd = self.track_osd(
+                    TrackKind::Sub,
+                    track_id,
+                    self.locale.pick("副字幕", "Secondary Sub"),
+                );
+                self.execute_with_osd(Command::SelectSecondarySubtitle(Some(track_id)), osd)
+            }
+            None => self.execute_with_osd(
+                Command::SelectSecondarySubtitle(None),
+                Some(self.locale.pick("副字幕已关闭", "Secondary Sub Off").into()),
+            ),
+        }
+    }
+
+    pub fn toggle_secondary_subtitles(&mut self) -> PlaybackActionOutcome {
+        let next = !self.session.state().secondary_subs_visible;
+        let label = if next {
+            self.locale.pick("副字幕已显示", "Secondary Sub Shown")
+        } else {
+            self.locale.pick("副字幕已隐藏", "Secondary Sub Hidden")
+        };
+        self.execute_with_osd(Command::ToggleSecondarySubtitles, Some(label.into()))
     }
 
     /// Explicit audio pick; same immediate-OSD rule as [`Self::select_subtitle`].
     pub fn select_audio(&mut self, id: i64) -> PlaybackActionOutcome {
-        let osd = self.track_osd(TrackKind::Audio, id, "音轨");
+        let osd = self.track_osd(TrackKind::Audio, id, self.locale.pick("音轨", "Audio"));
         self.execute_with_osd(Command::SelectAudio(Some(id)), osd)
     }
 
     fn track_osd(&self, kind: TrackKind, id: i64, prefix: &str) -> Option<String> {
+        let locale = self.locale;
         self.session
             .tracks_of(kind)
             .into_iter()
             .find(|tr| tr.id == id)
-            .map(|tr| format!("{prefix} · {}", track_label(tr)))
+            .map(|tr| format!("{prefix} · {}", crate::i18n::track_label(locale, tr)))
     }
 
     pub fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {
         if self.session.selected_track(TrackKind::Sub).is_none() {
             return PlaybackActionOutcome {
-                osd: Some("请先选择字幕轨道".into()),
+                osd: Some(
+                    self.locale
+                        .pick("请先选择字幕轨道", "Select a subtitle track first")
+                        .into(),
+                ),
                 ..Default::default()
             };
         }
@@ -191,20 +287,102 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn adjust_sub_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {
         let next = ((self.session.state().sub_delay + delta_sec) * 100.).round() / 100.;
+        let prefix = self.locale.pick("字幕偏移", "Sub Delay");
         self.execute_with_osd(
             Command::SetSubDelay(next),
-            Some(format!("字幕偏移 · {next:+.1}s")),
+            Some(format!("{prefix} · {next:+.1}s")),
         )
     }
 
     pub fn reset_sub_delay(&mut self) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::SetSubDelay(0.), Some("字幕偏移 · 0.0s".into()))
+        let osd = self.locale.pick("字幕偏移 · 0.0s", "Sub Delay · 0.0s");
+        self.execute_with_osd(Command::SetSubDelay(0.), Some(osd.into()))
+    }
+
+    pub fn set_sub_pos(&mut self, pos: i64) -> PlaybackActionOutcome {
+        let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let prefix = self.locale.pick("字幕位置", "Sub Position");
+        self.execute_with_osd(
+            Command::SetSubPos(clamped),
+            Some(format!("{prefix} · {clamped}%")),
+        )
+    }
+
+    pub fn adjust_audio_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {
+        let next = (((self.session.state().audio_delay + delta_sec) * 100.).round() / 100.)
+            .clamp(-10., 10.);
+        let prefix = self.locale.pick("音画同步", "Audio Delay");
+        self.execute_with_osd(
+            Command::SetAudioDelay(next),
+            Some(format!("{prefix} · {next:+.2}s")),
+        )
+    }
+
+    pub fn reset_audio_delay(&mut self) -> PlaybackActionOutcome {
+        let osd = self.locale.pick("音画同步 · 0.00s", "Audio Delay · 0.00s");
+        self.execute_with_osd(Command::SetAudioDelay(0.), Some(osd.into()))
+    }
+
+    pub fn set_volume_boost(&mut self, enable: bool) -> PlaybackActionOutcome {
+        self.execute_with_osd(Command::SetVolumeBoost(enable), None)
+    }
+
+    pub fn set_audio_pitch_correction(&mut self, enable: bool) -> PlaybackActionOutcome {
+        self.execute_with_osd(Command::SetAudioPitchCorrection(enable), None)
+    }
+
+    pub fn set_deinterlace(&mut self, mode: DeinterlaceMode) -> PlaybackActionOutcome {
+        let prefix = self.locale.pick("去隔行", "Deinterlace");
+        let val = crate::i18n::deinterlace_label(self.locale, mode);
+        self.execute_with_osd(
+            Command::SetDeinterlace(mode),
+            Some(format!("{prefix} · {val}")),
+        )
+    }
+
+    pub fn set_audio_channels(&mut self, mode: AudioChannelsMode) -> PlaybackActionOutcome {
+        let prefix = self.locale.pick("声道", "Channels");
+        let val = crate::i18n::audio_channels_label(self.locale, mode);
+        self.execute_with_osd(
+            Command::SetAudioChannels(mode),
+            Some(format!("{prefix} · {val}")),
+        )
+    }
+
+    pub fn set_audio_eq_preset(&mut self, preset: AudioEqPreset) -> PlaybackActionOutcome {
+        let prefix = self.locale.pick("音效", "Audio EQ");
+        let val = crate::i18n::audio_eq_preset_label(self.locale, preset);
+        self.execute_with_osd(
+            Command::SetAudioEqPreset(preset),
+            Some(format!("{prefix} · {val}")),
+        )
+    }
+
+    pub fn apply_sub_style(
+        &mut self,
+        settings: &Settings,
+        osd: Option<String>,
+    ) -> PlaybackActionOutcome {
+        self.execute_with_osd(
+            Command::SetSubStyle {
+                font: settings.sub_font.clone(),
+                border_size: settings.sub_border_size,
+                shadow_offset: settings.sub_shadow_offset,
+                back_opacity: settings.sub_back_opacity,
+                ass_override: settings.sub_ass_override,
+            },
+            osd,
+        )
     }
 
     pub fn cycle_audio_track(&mut self) -> PlaybackActionOutcome {
         if self.session.tracks_of(TrackKind::Audio).len() <= 1 {
             return PlaybackActionOutcome {
-                osd: Some("当前视频没有其他音轨".into()),
+                osd: Some(
+                    self.locale
+                        .pick("当前视频没有其他音轨", "No other audio tracks")
+                        .into(),
+                ),
                 ..Default::default()
             };
         }
@@ -215,23 +393,28 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
         if self.session.state().chapters.is_empty() {
             return PlaybackActionOutcome {
-                osd: Some("当前视频没有章节".into()),
+                osd: Some(self.locale.pick("当前视频没有章节", "No chapters").into()),
                 ..Default::default()
             };
         }
         let (cmd, label) = if next {
-            (Command::NextChapter, "下一章节")
+            (
+                Command::NextChapter,
+                self.locale.pick("下一章节", "Next Chapter"),
+            )
         } else {
-            (Command::PrevChapter, "上一章节")
+            (
+                Command::PrevChapter,
+                self.locale.pick("上一章节", "Prev Chapter"),
+            )
         };
         self.execute_with_osd(cmd, Some(label.into()))
     }
 
     pub fn set_aspect(&mut self, mode: AspectMode) -> PlaybackActionOutcome {
-        self.execute_with_osd(
-            Command::SetAspect(mode),
-            Some(format!("画面比例 · {}", aspect_label(mode))),
-        )
+        let prefix = self.locale.pick("画面比例", "Aspect");
+        let val = crate::i18n::aspect_label(self.locale, mode);
+        self.execute_with_osd(Command::SetAspect(mode), Some(format!("{prefix} · {val}")))
     }
 
     /// Sets one EQ channel to `value` (clamped to mpv's −100..=100), carrying the
@@ -248,7 +431,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             saturation: pick(EqChannel::Saturation),
             gamma: pick(EqChannel::Gamma),
         };
-        let osd = format!("{} · {clamped:+}", channel.label());
+        let osd = format!("{} · {clamped:+}", channel.label_for(self.locale));
         self.execute_with_osd(command, Some(osd))
     }
 
@@ -257,8 +440,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.set_video_eq(channel, current.saturating_add(delta))
     }
 
+    pub fn apply_video_eq_profile(&mut self, profile: VideoEqProfile) -> PlaybackActionOutcome {
+        let prefix = self.locale.pick("画面预设", "Video Preset");
+        let val = crate::i18n::video_eq_profile_label(self.locale, profile);
+        self.execute_with_osd(
+            Command::ApplyVideoEqProfile(profile),
+            Some(format!("{prefix} · {val}")),
+        )
+    }
+
     pub fn reset_video_eq(&mut self) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::ResetVideoEq, Some("画面均衡已重置".into()))
+        let osd = self.locale.pick("画面均衡已重置", "Video EQ Reset");
+        self.execute_with_osd(Command::ResetVideoEq, Some(osd.into()))
     }
 
     pub fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
@@ -267,10 +460,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn cycle_aspect(&mut self) -> PlaybackActionOutcome {
         let next = self.session.state().aspect.next();
-        self.execute_with_osd(
-            Command::SetAspect(next),
-            Some(format!("画面比例 · {}", aspect_label(next))),
-        )
+        let prefix = self.locale.pick("画面比例", "Aspect");
+        let val = crate::i18n::aspect_label(self.locale, next);
+        self.execute_with_osd(Command::SetAspect(next), Some(format!("{prefix} · {val}")))
     }
 
     pub fn rotate_media(&mut self, degrees: i64, label: &'static str) -> PlaybackActionOutcome {
@@ -307,10 +499,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             state.vflip
         };
         let label = match (horizontal, on) {
-            (true, true) => "水平镜像",
-            (true, false) => "还原水平镜像",
-            (false, true) => "垂直镜像",
-            (false, false) => "还原垂直镜像",
+            (true, true) => self.locale.pick("水平镜像", "Flip Horizontal"),
+            (true, false) => self.locale.pick("还原水平镜像", "Unflip Horizontal"),
+            (false, true) => self.locale.pick("垂直镜像", "Flip Vertical"),
+            (false, false) => self.locale.pick("还原垂直镜像", "Unflip Vertical"),
         };
         PlaybackActionOutcome {
             osd: Some(label.into()),

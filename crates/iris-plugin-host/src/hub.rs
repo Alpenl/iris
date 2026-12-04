@@ -1,6 +1,8 @@
 //! Single-window coordinator and single-lock [`Inbox`]. UI entry points only perform
 //! bounded validation/enqueue; compilation, disk and playback setup use workers.
 mod client;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod dev_ops;
 mod dispatch;
 mod github_ops;
 mod jobs;
@@ -8,6 +10,7 @@ mod origin;
 mod worker;
 use super::{
     actor::Update,
+    diagnostics::{DiagnosticsStore, PluginDiagnosticsSnapshot},
     github::GithubSourceRecord,
     installation::{ArchivedIdentity, Installed, Installer},
     ledger::{Reservation, Resource},
@@ -336,6 +339,18 @@ enum Command {
         allow: bool,
         insecure_auth: bool,
     },
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    DevReview {
+        window: Id,
+        id: Id,
+        path: PathBuf,
+    },
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    DevReload {
+        window: Id,
+        plugin: String,
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Default)]
@@ -345,6 +360,9 @@ struct Gate {
     commands: VecDeque<Command>,
     completed: VecDeque<jobs::Completed>,
     window: Option<(Id, Weak<Inbox>)>,
+    diagnostics: DiagnosticsStore,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    dev_sources: BTreeMap<String, PathBuf>,
 }
 
 struct Shared {
@@ -392,9 +410,13 @@ pub(crate) struct Hub(Arc<Connection>);
 impl Hub {
     pub(crate) fn new(mut config: Config) -> Result<Self, ErrorCode> {
         let ledger = config.runtime.resources.ledger.clone();
+        let diagnostics = config.runtime.resources.diagnostics.clone();
         let lease = ledger.reserve("host-coordinator", &[(Resource::HostBytes, 32 << 20)])?;
         let shared = Arc::new(Shared {
-            gate: Mutex::new(Gate::default()),
+            gate: Mutex::new(Gate {
+                diagnostics,
+                ..Gate::default()
+            }),
             changed: Condvar::new(),
             catalog: Mutex::new(Arc::new(Catalog {
                 revision: 0,
@@ -484,6 +506,51 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+impl Client {
+    pub(crate) fn plugin_diagnostics(&self, plugin_id: &str) -> PluginDiagnosticsSnapshot {
+        let client::ClientState::Connected { hub, .. } = &self.state else {
+            return PluginDiagnosticsSnapshot {
+                plugin_id: plugin_id.to_owned(),
+                ..Default::default()
+            };
+        };
+        let installation_id = hub
+            .catalog()
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .and_then(|p| {
+                p.binding
+                    .as_ref()
+                    .map(|b| b.installed.installation_id.clone())
+                    .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))
+            });
+        let diagnostics = hub
+            .0
+            .0
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .diagnostics
+            .clone();
+        diagnostics.snapshot(plugin_id, installation_id.as_deref(), &hub.0.0.ledger)
+    }
+
+    pub(crate) fn clear_plugin_diagnostics(&self, plugin_id: &str) {
+        if let client::ClientState::Connected { hub, .. } = &self.state {
+            let diagnostics = hub
+                .0
+                .0
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .diagnostics
+                .clone();
+            diagnostics.clear(plugin_id);
+        }
     }
 }
 

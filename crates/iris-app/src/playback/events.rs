@@ -10,7 +10,7 @@ use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
 use super::ports::{
     EofOutcome, NowPlayingSnapshot, PlaybackDomainChanges, PlaybackEventReport, SessionPort,
-    SubtitleFlushOutcome, track_label,
+    SubtitleFlushOutcome,
 };
 use super::state::{
     NOW_PLAYING_MIN_INTERVAL, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW,
@@ -126,21 +126,24 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
 
         let mut osd_messages = Vec::new();
+        let locale = self.locale;
         if changes.audio_track_changed && self.announce_audio {
             self.announce_audio = false;
-            let label = self
-                .session
-                .selected_track(TrackKind::Audio)
-                .map_or_else(|| "无音轨".into(), track_label);
-            osd_messages.push(format!("音轨 · {label}"));
+            let label = self.session.selected_track(TrackKind::Audio).map_or_else(
+                || locale.pick("无音轨", "No Audio").into(),
+                |tr| crate::i18n::track_label(locale, tr),
+            );
+            let prefix = locale.pick("音轨", "Audio");
+            osd_messages.push(format!("{prefix} · {label}"));
         }
         if changes.subtitle_track_changed && self.announce_sub {
             self.announce_sub = false;
-            let label = self
-                .session
-                .selected_track(TrackKind::Sub)
-                .map_or_else(|| "无字幕".into(), track_label);
-            osd_messages.push(format!("字幕 · {label}"));
+            let label = self.session.selected_track(TrackKind::Sub).map_or_else(
+                || locale.pick("无字幕", "No Subtitle").into(),
+                |tr| crate::i18n::track_label(locale, tr),
+            );
+            let prefix = locale.pick("字幕", "Subtitle");
+            osd_messages.push(format!("{prefix} · {label}"));
         }
         if changes.volume_changed
             && self
@@ -149,7 +152,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 .is_some_and(|req| now.saturating_duration_since(req) < VOLUME_ANNOUNCE_WINDOW)
         {
             let volume = self.session.state().volume;
-            osd_messages.push(format!("音量 · {volume:.0}%"));
+            let prefix = locale.pick("音量", "Volume");
+            osd_messages.push(format!("{prefix} · {volume:.0}%"));
         }
 
         let mut error_code = None;

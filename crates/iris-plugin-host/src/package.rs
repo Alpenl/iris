@@ -143,7 +143,7 @@ impl Package {
         Self::from_zip(&bytes, provenance)
     }
 
-    fn from_files(
+    pub(crate) fn from_files(
         files: BTreeMap<String, Vec<u8>>,
         provenance: Provenance<'_>,
     ) -> Result<Self, ErrorCode> {
@@ -204,9 +204,148 @@ impl Package {
             .then(|| self.files.get("plugin.wasm").map(Vec::as_slice))
             .flatten()
     }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(crate) fn from_dev_dir(dir: &Path) -> Result<Self, ErrorCode> {
+        let meta = std::fs::symlink_metadata(dir).map_err(|_| ErrorCode::IoError)?;
+        if meta.file_type().is_symlink() {
+            return Err(ErrorCode::Unsupported);
+        }
+        if !meta.is_dir() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let mut files = BTreeMap::new();
+        let mut names = BTreeSet::new();
+        let mut entries = 0usize;
+        let mut total = 0usize;
+        collect_dev_dir(dir, "", 0, &mut entries, &mut total, &mut names, &mut files)?;
+        Self::from_files(files, Provenance::User)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(crate) fn to_stored_zip(&self) -> Result<Vec<u8>, ErrorCode> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(0o100644);
+        for (name, data) in &self.files {
+            archive
+                .start_file(name, opts)
+                .map_err(|_| ErrorCode::Internal)?;
+            std::io::Write::write_all(&mut archive, data).map_err(|_| ErrorCode::Internal)?;
+        }
+        let bytes = archive
+            .finish()
+            .map_err(|_| ErrorCode::Internal)?
+            .into_inner();
+        if bytes.len() > PACKAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        Ok(bytes)
+    }
 }
 
-fn file_limit(name: &str) -> usize {
+#[cfg(any(debug_assertions, feature = "devtools"))]
+const MAX_DEV_DIR_DEPTH: usize = 16;
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorCode> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    ErrorCode::Unsupported
+                } else {
+                    ErrorCode::IoError
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
+        if meta.file_type().is_symlink() {
+            return Err(ErrorCode::Unsupported);
+        }
+        std::fs::File::open(path).map_err(|_| ErrorCode::IoError)?
+    };
+    let meta = file.metadata().map_err(|_| ErrorCode::IoError)?;
+    if !meta.is_file() {
+        return Err(ErrorCode::Unsupported);
+    }
+    Ok(file)
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn collect_dev_dir(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    entries: &mut usize,
+    total: &mut usize,
+    names: &mut BTreeSet<String>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), ErrorCode> {
+    if depth > MAX_DEV_DIR_DEPTH {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let mut children = Vec::new();
+    for item in std::fs::read_dir(dir).map_err(|_| ErrorCode::IoError)? {
+        let entry = item.map_err(|_| ErrorCode::IoError)?;
+        *entries = entries.saturating_add(1);
+        if *entries > ENTRY_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        children.push((entry.file_name(), entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (raw_name, path) in children {
+        let name = raw_name.to_str().ok_or(ErrorCode::InvalidArgument)?;
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        validate_path(&rel)?;
+        let normalized = rel.to_ascii_lowercase();
+        if !names.insert(normalized) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| ErrorCode::IoError)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(ErrorCode::Unsupported);
+        }
+        if ft.is_dir() {
+            if rel != "assets" && !rel.starts_with("assets/") {
+                return Err(ErrorCode::Unsupported);
+            }
+            collect_dev_dir(&path, &rel, depth + 1, entries, total, names, files)?;
+        } else if ft.is_file() {
+            if rel != "plugin.json" && rel != "plugin.wasm" && !rel.starts_with("assets/") {
+                return Err(ErrorCode::Unsupported);
+            }
+            let limit = file_limit(&rel).min(EXPANDED_LIMIT.saturating_sub(*total));
+            if meta.len() > limit as u64 {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            let file = open_regular_nofollow(&path)?;
+            let data = read_bounded(file, limit)?;
+            *total += data.len();
+            files.insert(rel, data);
+        } else {
+            return Err(ErrorCode::Unsupported);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn file_limit(name: &str) -> usize {
     match name {
         "plugin.json" => MESSAGE_LIMIT,
         "plugin.wasm" => WASM_LIMIT,

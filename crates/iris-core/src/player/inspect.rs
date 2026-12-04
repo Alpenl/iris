@@ -28,6 +28,13 @@ pub struct PlaybackSnapshotInput {
     pub current_chapter: i64,
     pub is_live: bool,
     pub buffering: bool,
+    pub tracks: Vec<Track>,
+    pub video_size: (i64, i64),
+    pub hwdec: String,
+    pub subs_visible: bool,
+    pub sub_delay: f64,
+    pub ab_start: Option<f64>,
+    pub ab_end: Option<f64>,
 }
 
 impl PlaybackSnapshotInput {
@@ -51,7 +58,162 @@ impl PlaybackSnapshotInput {
             current_chapter: state.current_chapter,
             is_live: state.is_live,
             buffering: state.buffering,
+            tracks: state.tracks.clone(),
+            video_size: state.video_size,
+            hwdec: state.hwdec.clone(),
+            subs_visible: state.subs_visible,
+            sub_delay: state.sub_delay,
+            ab_start: state.ab_start,
+            ab_end: state.ab_end,
         }
+    }
+}
+
+/// ITU-R BT.2408 / mpv `MP_REF_WHITE` SDR reference white luminance (cd/m²).
+const MPV_REF_WHITE_NITS: f64 = 203.0;
+
+/// Pure read-only HDR / color space classification parsed from mpv `video-params/*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoColorSummary {
+    pub is_hdr: bool,
+    pub transfer: &'static str,
+    pub primaries: Option<&'static str>,
+    pub colormatrix: Option<&'static str>,
+    pub peak_nits: Option<u32>,
+}
+
+fn normalize_primaries(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bt.709" => Some("BT.709"),
+        "bt.2020" => Some("BT.2020"),
+        "bt.601-525" | "bt.601-625" | "bt.601" => Some("BT.601"),
+        "display-p3" => Some("Display P3"),
+        "dci-p3" | "p3" => Some("DCI-P3"),
+        "bt.470m" => Some("BT.470M"),
+        "adobe" => Some("Adobe RGB"),
+        "prophoto" => Some("ProPhoto RGB"),
+        "apple" => Some("Apple RGB"),
+        "srgb" => Some("sRGB"),
+        _ => None,
+    }
+}
+
+fn normalize_colormatrix(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dolbyvision" => Some("Dolby Vision"),
+        "bt.2020-ncl" | "bt.2020-cl" | "bt.2020" => Some("BT.2020"),
+        "bt.709" => Some("BT.709"),
+        "bt.601" => Some("BT.601"),
+        "smpte-240m" => Some("SMPTE 240M"),
+        "rgb" | "gbr" => Some("RGB"),
+        "ycgco" => Some("YCgCo"),
+        _ => None,
+    }
+}
+
+impl VideoColorSummary {
+    /// Parses mpv `video-params/{primaries,gamma,sig-peak,colormatrix}` into a concise
+    /// read-only summary, returning `None` when no recognized color metadata is present.
+    pub fn from_mpv_params(
+        primaries: &str,
+        gamma: &str,
+        sig_peak: Option<f64>,
+        colormatrix: &str,
+    ) -> Option<Self> {
+        let norm_prim = normalize_primaries(primaries);
+        let norm_matrix = normalize_colormatrix(colormatrix);
+        let gamma_lc = gamma.trim().to_ascii_lowercase();
+        let is_dovi = norm_matrix == Some("Dolby Vision");
+
+        let (is_hdr, transfer) = if is_dovi {
+            (true, "Dolby Vision")
+        } else {
+            match gamma_lc.as_str() {
+                "pq" | "smpte-st-2084" => (true, "HDR10 PQ"),
+                "hlg" | "arib-std-b67" => (true, "HLG"),
+                "v-log" => (false, "V-Log"),
+                "s-log1" => (false, "S-Log1"),
+                "s-log2" => (false, "S-Log2"),
+                "st428" => (false, "SMPTE ST 428"),
+                "bt.1886" | "gamma2.2" | "gamma2.4" | "gamma2.8" | "srgb" | "linear" => {
+                    (false, "SDR")
+                }
+                "" | "auto" | "unknown" => {
+                    if norm_prim.is_none() && norm_matrix.is_none() {
+                        return None;
+                    }
+                    (false, "SDR")
+                }
+                _ => {
+                    if norm_prim.is_none() && norm_matrix.is_none() {
+                        return None;
+                    }
+                    (false, "SDR")
+                }
+            }
+        };
+
+        let peak_nits = if is_hdr {
+            sig_peak
+                .filter(|p| p.is_finite() && *p > 1.05 && *p <= 100.0)
+                .map(|p| (p * MPV_REF_WHITE_NITS).round() as u32)
+        } else {
+            None
+        };
+
+        Some(Self {
+            is_hdr,
+            transfer,
+            primaries: norm_prim,
+            colormatrix: norm_matrix,
+            peak_nits,
+        })
+    }
+
+    /// Formats a human-readable color & dynamic-range badge string
+    /// (e.g. `"HDR10 PQ · BT.2020 · 1000 nit"`, `"HLG · BT.2020"`, `"SDR BT.709"`).
+    pub fn format_label(&self) -> String {
+        let gamut = self
+            .primaries
+            .or_else(|| self.colormatrix.filter(|&m| m != "Dolby Vision"));
+        if !self.is_hdr && self.transfer == "SDR" {
+            return match gamut {
+                Some(g) => format!("SDR {g}"),
+                None => "SDR".into(),
+            };
+        }
+        let mut parts: Vec<String> = vec![self.transfer.into()];
+        if let Some(g) = gamut {
+            parts.push(g.into());
+        }
+        if let Some(nits) = self.peak_nits {
+            parts.push(format!("{nits} nit"));
+        }
+        parts.join(" · ")
+    }
+}
+
+impl MediaStats {
+    /// Formats a read-only HDR / color space label from mpv `video-params/*`, or `None` if absent.
+    pub fn video_color_summary_text(&self) -> Option<String> {
+        VideoColorSummary::from_mpv_params(
+            &self.video_primaries,
+            &self.video_gamma,
+            self.video_sig_peak,
+            &self.video_colormatrix,
+        )
+        .map(|summary| summary.format_label())
+    }
+
+    /// Returns whether the video's transfer curve / matrix indicates HDR content (PQ, HLG, Dolby Vision).
+    pub fn is_video_hdr(&self) -> bool {
+        VideoColorSummary::from_mpv_params(
+            &self.video_primaries,
+            &self.video_gamma,
+            self.video_sig_peak,
+            &self.video_colormatrix,
+        )
+        .is_some_and(|summary| summary.is_hdr)
     }
 }
 
@@ -155,6 +317,10 @@ impl Session {
             video_fps: prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps")),
             video_bitrate: prop_f64("video-bitrate"),
             pixel_format: prop_str("video-params/pixelformat"),
+            video_primaries: prop_str("video-params/primaries"),
+            video_gamma: prop_str("video-params/gamma"),
+            video_sig_peak: prop_f64("video-params/sig-peak"),
+            video_colormatrix: prop_str("video-params/colormatrix"),
             hwdec: self.machine.state.hwdec.clone(),
             dropped_frames: prop_i64("frame-drop-count"),
             audio_codec: prop_str("audio-codec-name"),
@@ -189,6 +355,14 @@ impl Session {
                     prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps"));
                 stats.video_bitrate = prop_f64("video-bitrate");
                 stats.dropped_frames = prop_i64("frame-drop-count");
+                if stats.video_primaries.is_empty() && stats.video_gamma.is_empty() {
+                    let prop_str =
+                        |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
+                    stats.video_primaries = prop_str("video-params/primaries");
+                    stats.video_gamma = prop_str("video-params/gamma");
+                    stats.video_sig_peak = prop_f64("video-params/sig-peak");
+                    stats.video_colormatrix = prop_str("video-params/colormatrix");
+                }
             }
             Some(Kind::Audio) => {
                 stats.audio_bitrate = prop_f64("audio-bitrate");
@@ -346,8 +520,8 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     use super::{
-        Session, TrackKind, audio_devices_or_auto, parse_audio_device_list_json,
-        parse_chapter_list_json, parse_track_list_json,
+        MediaStats, Session, TrackKind, VideoColorSummary, audio_devices_or_auto,
+        parse_audio_device_list_json, parse_chapter_list_json, parse_track_list_json,
     };
 
     #[test]
@@ -462,5 +636,83 @@ mod tests {
 
         machine.set_private_identity(true);
         assert!(super::PlaybackSnapshotInput::from_machine(&machine).private_identity);
+    }
+
+    #[test]
+    fn video_color_summary_formats_hdr10_hlg_dovi_sdr_and_handles_missing_metadata() {
+        // HDR10 PQ + BT.2020 + 1000 nit (sig-peak = 1000 / 203 ≈ 4.9261)
+        let hdr10 = VideoColorSummary::from_mpv_params(
+            "bt.2020",
+            "pq",
+            Some(1000.0 / 203.0),
+            "bt.2020-ncl",
+        )
+        .unwrap();
+        assert!(hdr10.is_hdr);
+        assert_eq!(hdr10.peak_nits, Some(1000));
+        assert_eq!(hdr10.format_label(), "HDR10 PQ · BT.2020 · 1000 nit");
+
+        // HDR10 PQ without peak metadata (or nominal 1.0 ratio)
+        let hdr10_no_peak =
+            VideoColorSummary::from_mpv_params("bt.2020", "pq", Some(1.0), "bt.2020-ncl").unwrap();
+        assert!(hdr10_no_peak.is_hdr);
+        assert_eq!(hdr10_no_peak.peak_nits, None);
+        assert_eq!(hdr10_no_peak.format_label(), "HDR10 PQ · BT.2020");
+
+        // HLG + BT.2020
+        let hlg =
+            VideoColorSummary::from_mpv_params("bt.2020", "hlg", None, "bt.2020-ncl").unwrap();
+        assert!(hlg.is_hdr);
+        assert_eq!(hlg.format_label(), "HLG · BT.2020");
+
+        // Dolby Vision + BT.2020 + 4000 nit
+        let dovi = VideoColorSummary::from_mpv_params(
+            "bt.2020",
+            "pq",
+            Some(4000.0 / 203.0),
+            "dolbyvision",
+        )
+        .unwrap();
+        assert!(dovi.is_hdr);
+        assert_eq!(dovi.format_label(), "Dolby Vision · BT.2020 · 4000 nit");
+
+        // SDR BT.709 (sig-peak = 1.0 ignored for SDR)
+        let sdr =
+            VideoColorSummary::from_mpv_params("bt.709", "bt.1886", Some(1.0), "bt.709").unwrap();
+        assert!(!sdr.is_hdr);
+        assert_eq!(sdr.format_label(), "SDR BT.709");
+
+        // Display P3 SDR & matrix fallback when primaries absent
+        let p3 = VideoColorSummary::from_mpv_params("display-p3", "srgb", None, "bt.709").unwrap();
+        assert_eq!(p3.format_label(), "SDR Display P3");
+        let matrix_only = VideoColorSummary::from_mpv_params("", "", None, "bt.601").unwrap();
+        assert_eq!(matrix_only.format_label(), "SDR BT.601");
+
+        // Empty / unknown returns None; non-finite or absurd sig-peak ignored
+        assert_eq!(VideoColorSummary::from_mpv_params("", "", None, ""), None);
+        assert_eq!(
+            VideoColorSummary::from_mpv_params("auto", "unknown", Some(f64::NAN), "auto"),
+            None
+        );
+        let bad_peak =
+            VideoColorSummary::from_mpv_params("bt.2020", "pq", Some(f64::INFINITY), "bt.2020-ncl")
+                .unwrap();
+        assert_eq!(bad_peak.peak_nits, None);
+
+        // MediaStats facade methods
+        let stats = MediaStats {
+            video_primaries: "bt.2020".into(),
+            video_gamma: "pq".into(),
+            video_sig_peak: Some(1000.0 / 203.0),
+            video_colormatrix: "bt.2020-ncl".into(),
+            ..Default::default()
+        };
+        assert!(stats.is_video_hdr());
+        assert_eq!(
+            stats.video_color_summary_text().as_deref(),
+            Some("HDR10 PQ · BT.2020 · 1000 nit")
+        );
+        assert!(!MediaStats::default().is_video_hdr());
+        assert_eq!(MediaStats::default().video_color_summary_text(), None);
     }
 }

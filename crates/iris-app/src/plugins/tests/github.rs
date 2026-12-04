@@ -140,6 +140,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
             github_web_base: base.clone(),
             github_api_base: base.clone(),
             allow_loopback_http: true,
+            ..PluginUpdaterConfig::default()
         });
 
     // 1. npm-style shorthand install (`Alpenl/iris-plugin-demo`) -> Permission Review -> Ready v0.0.1.
@@ -415,6 +416,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
             github_web_base: base.clone(),
             github_api_base: base,
             allow_loopback_http: true,
+            ..PluginUpdaterConfig::default()
         });
 
     // Install pinned `@0.0.1` (`build_tag_candidates` automatically probes `v0.0.1`).

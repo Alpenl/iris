@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use iris_core::library::Kind;
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     AspectMode, Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter,
-    PlaybackSnapshotInput, PlaybackState, PlayerActionError, ScopedPlayback, Session, SessionEvent,
-    SessionUpdate, Track, TrackKind, coalesce_updates,
+    PlaybackSnapshotInput, PlaybackState, ScopedPlayback, Session, SessionEvent, SessionUpdate,
+    Track, TrackKind, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -36,17 +37,12 @@ pub enum PlayerProgress {
 
 /// Localized user-facing error description for player commands (`PlayerActionError` and fallbacks).
 pub fn player_action_error_label(err: &anyhow::Error) -> &'static str {
-    if let Some(action) = err.downcast_ref::<PlayerActionError>() {
-        return match action {
-            PlayerActionError::NotSeekable => "当前媒体不支持设置 A-B 循环",
-            PlayerActionError::InvalidAbRange => "A-B 循环区间无效或超出时长范围",
-            PlayerActionError::NoVisualMedia => "LUT 预览仅适用于已加载的视频或图片",
-            PlayerActionError::InvalidSubtitlePath => "本地字幕不支持远程或内部协议路径",
-            PlayerActionError::SubtitleFileNotFound => "字幕文件不存在或不可读取",
-            PlayerActionError::NonUnicodePath => "文件路径含有无法识别的字符，无法交给播放器",
-        };
-    }
-    "当前状态无法执行此操作"
+    crate::i18n::player_action_error_label(UiLocale::ZhHans, err)
+}
+
+/// Locale-parameterized user-facing error description for player commands.
+pub fn player_action_error_label_for(locale: UiLocale, err: &anyhow::Error) -> &'static str {
+    crate::i18n::player_action_error_label(locale, err)
 }
 
 /// Unified headless session port over [`Session`], shared by [`super::PlaybackOrchestrator`],
@@ -137,6 +133,13 @@ pub trait SessionPort {
             current_chapter: st.current_chapter,
             is_live: st.is_live,
             buffering: st.buffering,
+            tracks: st.tracks.clone(),
+            video_size: st.video_size,
+            hwdec: st.hwdec.clone(),
+            subs_visible: st.subs_visible,
+            sub_delay: st.sub_delay,
+            ab_start: st.ab_start,
+            ab_end: st.ab_end,
         }
     }
     fn progress(&self) -> Option<PlayerProgress> {
@@ -473,11 +476,16 @@ impl EqChannel {
 
     /// Localized label shared by the EQ stepper rows and the OSD.
     pub fn label(self) -> &'static str {
+        self.label_for(UiLocale::ZhHans)
+    }
+
+    /// Locale-parameterized label for an EQ channel.
+    pub const fn label_for(self, locale: UiLocale) -> &'static str {
         match self {
-            EqChannel::Brightness => "亮度",
-            EqChannel::Contrast => "对比度",
-            EqChannel::Saturation => "饱和度",
-            EqChannel::Gamma => "伽马",
+            EqChannel::Brightness => locale.pick("亮度", "Brightness"),
+            EqChannel::Contrast => locale.pick("对比度", "Contrast"),
+            EqChannel::Saturation => locale.pick("饱和度", "Saturation"),
+            EqChannel::Gamma => locale.pick("伽马", "Gamma"),
         }
     }
 
@@ -493,38 +501,20 @@ impl EqChannel {
 
 /// Localized display label for an [`AspectMode`].
 pub fn aspect_label(mode: AspectMode) -> &'static str {
-    match mode {
-        AspectMode::Original => "原始比例",
-        AspectMode::Ratio16x9 => "16:9",
-        AspectMode::Ratio4x3 => "4:3",
-        AspectMode::Ratio21x9 => "21:9",
-        AspectMode::FillCrop => "铺满裁剪",
-    }
+    crate::i18n::aspect_label(UiLocale::ZhHans, mode)
+}
+
+/// Locale-parameterized display label for an [`AspectMode`].
+pub const fn aspect_label_for(locale: UiLocale, mode: AspectMode) -> &'static str {
+    crate::i18n::aspect_label(locale, mode)
 }
 
 /// Localized display label for an audio or subtitle [`Track`].
 pub fn track_label(track: &Track) -> String {
-    let mut parts = Vec::new();
-    if !track.title.is_empty() {
-        parts.push(track.title.clone());
-    }
-    if !track.lang.is_empty()
-        && !track
-            .title
-            .to_ascii_lowercase()
-            .contains(&track.lang.to_ascii_lowercase())
-    {
-        parts.push(track.lang.clone());
-    }
-    if !track.codec.is_empty() {
-        parts.push(track.codec.to_ascii_uppercase());
-    }
-    if parts.is_empty() {
-        parts.push(format!("轨道 {}", track.id));
-    }
-    let mut text = parts.join(" · ");
-    if track.external {
-        text.push_str(" [外挂]");
-    }
-    text
+    crate::i18n::track_label(UiLocale::ZhHans, track)
+}
+
+/// Locale-parameterized display label for an audio or subtitle [`Track`].
+pub fn track_label_for(locale: UiLocale, track: &Track) -> String {
+    crate::i18n::track_label(locale, track)
 }

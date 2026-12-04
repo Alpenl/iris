@@ -277,6 +277,7 @@ pub(super) fn backfill_plugin_titles<'a>(
 pub(super) fn sync_recent_files(
     dir: &Path,
     clear_all_recent: bool,
+    removals: &HashSet<MediaUri>,
     pushes: &[(MediaUri, Option<String>)],
     title_updates: &BTreeMap<String, (String, bool)>,
 ) -> io::Result<(Vec<MediaUri>, BTreeMap<String, String>)> {
@@ -297,6 +298,18 @@ pub(super) fn sync_recent_files(
         titles.clear();
         extras.clear();
         changed = true;
+    }
+    if !removals.is_empty() {
+        let before = recent.len();
+        recent.retain(|uri| !removals.contains(uri));
+        if recent.len() != before {
+            changed = true;
+        }
+        for uri in removals {
+            let key = uri.to_uri_string();
+            changed |= titles.remove(&key).is_some();
+            changed |= extras.remove(&key).is_some();
+        }
     }
     for (uri, title) in pushes.iter().rev() {
         changed |= promote_recent(&mut recent, &mut titles, uri, title.as_deref());
@@ -332,12 +345,14 @@ impl Store {
         let (recent, titles) = sync_recent_files(
             dir,
             self.clear_all_recent,
+            &self.recent_removals,
             &self.recent_pushes,
             &self.recent_title_updates,
         )?;
         self.recent = recent;
         self.recent_titles = titles;
         self.recent_pushes.clear();
+        self.recent_removals.clear();
         self.recent_title_updates.clear();
         self.clear_all_recent = false;
         self.refresh_recent = false;
@@ -350,6 +365,7 @@ impl Store {
 
     pub fn push_recent_with_title(&mut self, uri: &MediaUri, title: Option<&str>) {
         if uri.may_share_identity() && uri.to_uri_string().len() <= MAX_RECORD_KEY {
+            self.recent_removals.remove(uri);
             let clean = title.and_then(sanitize_recent_title);
             promote_recent(
                 &mut self.recent,
@@ -367,6 +383,22 @@ impl Store {
             }
             self.save();
         }
+    }
+
+    /// Removes a single entry from `recent.tsv` without affecting unrelated recent items.
+    pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
+        let key = uri.to_uri_string();
+        let before = self.recent.len();
+        self.recent.retain(|existing| existing != uri);
+        let removed = self.recent.len() != before;
+        self.recent_titles.remove(&key);
+        self.recent_pushes.retain(|(existing, _)| existing != uri);
+        self.recent_title_updates.remove(&key);
+        if removed {
+            self.recent_removals.insert(uri.clone());
+            self.save();
+        }
+        removed
     }
 
     pub fn push_recent_path(&mut self, path: &Path) {
@@ -399,6 +431,7 @@ impl Store {
         self.recent.clear();
         self.recent_titles.clear();
         self.recent_pushes.clear();
+        self.recent_removals.clear();
         self.recent_title_updates.clear();
         self.clear_all_recent = true;
         self.save();

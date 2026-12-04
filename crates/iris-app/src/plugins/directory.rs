@@ -1,0 +1,418 @@
+//! Headless state for the read-only community plugin & theme directory (`registry.json`)
+//! and grouped capability audit summary for installed plugins.
+
+use std::collections::BTreeSet;
+
+use iris_api::v2::Capability;
+use iris_core::locale::UiLocale;
+use iris_plugin_host::{PluginInfo, PluginRegistry, RegistryEntry, RegistryKind};
+
+use super::PluginController;
+use super::ports::PluginBatchOutcome;
+
+/// High-signal security capability buckets surfaced in the Plugin Capability Audit card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AuditCapabilityGroup {
+    Network,
+    PlaybackControl,
+    AnnotationsWrite,
+    UiTheme,
+    MediaSource,
+}
+
+impl AuditCapabilityGroup {
+    pub const ALL: [Self; 5] = [
+        Self::Network,
+        Self::PlaybackControl,
+        Self::AnnotationsWrite,
+        Self::UiTheme,
+        Self::MediaSource,
+    ];
+}
+
+/// One installed plugin holding a capability within an [`AuditCapabilityGroup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityAuditEntry {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub enabled: bool,
+    pub official: bool,
+}
+
+/// Grouped capability audit bucket for Settings -> Plugins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityAuditGroup {
+    pub group: AuditCapabilityGroup,
+    pub entries: Vec<CapabilityAuditEntry>,
+}
+
+/// Read-only community directory browse/filter state owned by [`PluginController`].
+#[derive(Clone, Debug, Default)]
+pub struct PluginDirectoryState {
+    pub registry: Option<PluginRegistry>,
+    pub loading: bool,
+    pub last_error: Option<String>,
+    pub category_filter: Option<RegistryKind>,
+    pub directory_expanded: bool,
+    pub audit_expanded: bool,
+}
+
+/// Filters `registry.entries` by optional category and case-insensitive whitespace tokens
+/// across `id`, `name`, `name_en`, `summary`, `summary_en`, `tags`, and `author`.
+pub fn filtered_registry_entries<'a>(
+    registry: &'a PluginRegistry,
+    category: Option<RegistryKind>,
+    query: &str,
+) -> Vec<&'a RegistryEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    registry
+        .entries
+        .iter()
+        .filter(|entry| {
+            if let Some(kind) = category
+                && entry.kind != kind
+            {
+                return false;
+            }
+            if tokens.is_empty() {
+                return true;
+            }
+            let hay = format!(
+                "{} {} {} {} {} {} {}",
+                entry.id.to_lowercase(),
+                entry.name.to_lowercase(),
+                entry.name_en.as_deref().unwrap_or("").to_lowercase(),
+                entry.summary.to_lowercase(),
+                entry.summary_en.as_deref().unwrap_or("").to_lowercase(),
+                entry.author.as_deref().unwrap_or("").to_lowercase(),
+                entry.tags.join(" ").to_lowercase(),
+            );
+            tokens.iter().all(|tok| hay.contains(tok))
+        })
+        .collect()
+}
+
+fn granted_capabilities_of(info: &PluginInfo) -> BTreeSet<Capability> {
+    if let Some(ins) = info
+        .installed
+        .as_ref()
+        .or_else(|| info.binding.as_ref().map(|b| &b.installed))
+    {
+        return ins.grants.clone();
+    }
+    if let Some(manifest) = info
+        .binding
+        .as_ref()
+        .map(|b| b.manifest.as_ref())
+        .or(info.manifest.as_deref())
+    {
+        return manifest.permissions.iter().copied().collect();
+    }
+    BTreeSet::new()
+}
+
+fn audit_groups_for_capability(cap: Capability) -> Option<AuditCapabilityGroup> {
+    match cap {
+        Capability::NetHttp | Capability::NetTcp | Capability::NetWs => {
+            Some(AuditCapabilityGroup::Network)
+        }
+        Capability::ControlPlayback => Some(AuditCapabilityGroup::PlaybackControl),
+        Capability::Annotations => Some(AuditCapabilityGroup::AnnotationsWrite),
+        Capability::UiTheme => Some(AuditCapabilityGroup::UiTheme),
+        Capability::MediaSource => Some(AuditCapabilityGroup::MediaSource),
+        _ => None,
+    }
+}
+
+fn has_public_network(info: &PluginInfo) -> bool {
+    if let Some(ins) = info
+        .installed
+        .as_ref()
+        .or_else(|| info.binding.as_ref().map(|b| &b.installed))
+    {
+        return ins.network.net_public;
+    }
+    info.binding
+        .as_ref()
+        .map(|b| b.manifest.network.net_public)
+        .or_else(|| info.manifest.as_deref().map(|m| m.network.net_public))
+        .unwrap_or(false)
+}
+
+/// Groups installed plugins into the 5 high-signal capability buckets for security audit display.
+pub fn capability_audit_groups(plugins: &[PluginInfo]) -> Vec<CapabilityAuditGroup> {
+    let mut buckets: Vec<CapabilityAuditGroup> = AuditCapabilityGroup::ALL
+        .into_iter()
+        .map(|group| CapabilityAuditGroup {
+            group,
+            entries: Vec::new(),
+        })
+        .collect();
+
+    for info in plugins {
+        let grants = granted_capabilities_of(info);
+        if grants.is_empty() {
+            continue;
+        }
+        let mut matched = BTreeSet::new();
+        for cap in grants {
+            if let Some(group) = audit_groups_for_capability(cap) {
+                matched.insert(group);
+            }
+        }
+        if has_public_network(info) {
+            matched.insert(AuditCapabilityGroup::Network);
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let plugin_name = info
+            .binding
+            .as_ref()
+            .map(|b| b.manifest.name.clone())
+            .or_else(|| info.manifest.as_deref().map(|m| m.name.clone()))
+            .unwrap_or_else(|| info.id.clone());
+        let official = info.id.to_ascii_lowercase().starts_with("iris.");
+        for group in matched {
+            if let Some(bucket) = buckets.iter_mut().find(|b| b.group == group) {
+                bucket.entries.push(CapabilityAuditEntry {
+                    plugin_id: info.id.clone(),
+                    plugin_name: plugin_name.clone(),
+                    enabled: info.enabled,
+                    official,
+                });
+            }
+        }
+    }
+
+    buckets
+}
+
+impl PluginController {
+    pub fn plugin_directory(&self) -> &PluginDirectoryState {
+        &self.directory
+    }
+
+    pub fn set_plugin_directory_expanded(&mut self, expanded: bool) {
+        self.directory.directory_expanded = expanded;
+    }
+
+    pub fn set_plugin_audit_expanded(&mut self, expanded: bool) {
+        self.directory.audit_expanded = expanded;
+    }
+
+    pub fn set_plugin_directory_category(&mut self, category: Option<RegistryKind>) {
+        self.directory.category_filter = category;
+    }
+
+    /// Triggers an asynchronous HTTPS fetch of the read-only community plugin & theme directory
+    /// on the existing `PluginUpdaterHandle` worker thread (zero new OS threads).
+    pub fn refresh_plugin_directory(&mut self) -> bool {
+        if !self.github.handle.is_enabled() {
+            self.directory.loading = false;
+            self.directory.last_error = Some(
+                self.locale
+                    .pick(
+                        "插件目录网络服务未启用",
+                        "Plugin directory service is disabled",
+                    )
+                    .to_owned(),
+            );
+            return false;
+        }
+        let started = self.github.handle.start_registry_fetch();
+        if started {
+            self.directory.loading = true;
+            self.directory.last_error = None;
+        }
+        started
+    }
+
+    pub fn filtered_directory_entries(&self, query: &str) -> Vec<&RegistryEntry> {
+        let Some(ref reg) = self.directory.registry else {
+            return Vec::new();
+        };
+        filtered_registry_entries(reg, self.directory.category_filter, query)
+    }
+
+    pub fn capability_audit_summary(&self) -> Vec<CapabilityAuditGroup> {
+        capability_audit_groups(self.window.list())
+    }
+
+    /// Validates host version compatibility for a community directory entry and delegates
+    /// installation 100% into [`Self::install_plugin_from_github`] (preserving full SHA-256
+    /// verification and the native Host Permission Review modal).
+    pub fn install_registry_entry(
+        &mut self,
+        entry_id: &str,
+        host_version: &str,
+    ) -> Result<PluginBatchOutcome, String> {
+        let entry = self
+            .directory
+            .registry
+            .as_ref()
+            .and_then(|reg| reg.entries.iter().find(|e| e.id == entry_id))
+            .cloned()
+            .ok_or_else(|| {
+                self.locale
+                    .pick("未在目录中找到该插件条目", "Directory entry not found")
+                    .to_owned()
+            })?;
+
+        if !entry.is_compatible_with_host(host_version) {
+            let min = entry.min_iris_version.as_deref().unwrap_or("?");
+            return Err(match self.locale {
+                UiLocale::ZhHans => {
+                    format!("此插件需要 Iris v{min} 及以上版本（当前 v{host_version}）")
+                }
+                UiLocale::En => {
+                    format!("Requires Iris v{min} or newer (current v{host_version})")
+                }
+            });
+        }
+
+        self.install_plugin_from_github(&entry.github_spec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use iris_api::v2::{Capability, Manifest};
+    use iris_plugin_host::{
+        Installed, PluginInfo, PluginRegistry, PluginStatus, RegistryEntry, RegistryKind,
+    };
+
+    use super::{AuditCapabilityGroup, capability_audit_groups, filtered_registry_entries};
+
+    fn sample_registry() -> PluginRegistry {
+        PluginRegistry {
+            schema_version: 1,
+            updated_at: Some("2026-12-04".into()),
+            entries: vec![
+                RegistryEntry {
+                    id: "example.daylight-studio".into(),
+                    name: "晴日工作室".into(),
+                    name_en: Some("Daylight Studio".into()),
+                    summary: "浅色主题".into(),
+                    summary_en: Some("Light theme".into()),
+                    kind: RegistryKind::Theme,
+                    github_spec: "Alpenl/iris".into(),
+                    author: Some("Iris Examples".into()),
+                    tags: vec!["light".into(), "svg".into()],
+                    homepage: None,
+                    min_iris_version: Some("0.0.10".into()),
+                    permissions_hint: vec![Capability::UiTheme],
+                },
+                RegistryEntry {
+                    id: "example.watch-stats".into(),
+                    name: "观影计时".into(),
+                    name_en: Some("Watch Stats".into()),
+                    summary: "统计插件".into(),
+                    summary_en: Some("Stats tool".into()),
+                    kind: RegistryKind::Tool,
+                    github_spec: "Alpenl/iris".into(),
+                    author: Some("Community".into()),
+                    tags: vec!["stats".into()],
+                    homepage: None,
+                    min_iris_version: Some("0.0.7".into()),
+                    permissions_hint: vec![Capability::ReadState, Capability::ControlPlayback],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn filtered_registry_entries_matches_category_and_bilingual_tokens() {
+        let reg = sample_registry();
+        assert_eq!(filtered_registry_entries(&reg, None, "").len(), 2);
+        assert_eq!(
+            filtered_registry_entries(&reg, Some(RegistryKind::Theme), "").len(),
+            1
+        );
+        assert_eq!(
+            filtered_registry_entries(&reg, None, "daylight svg").len(),
+            1
+        );
+        assert_eq!(filtered_registry_entries(&reg, None, "计时").len(), 1);
+        assert!(filtered_registry_entries(&reg, Some(RegistryKind::Source), "").is_empty());
+
+        assert!(reg.entries[0].is_compatible_with_host("0.0.11"));
+        assert!(!reg.entries[0].is_compatible_with_host("0.0.9"));
+    }
+
+    #[test]
+    fn capability_audit_groups_buckets_installed_grants_cleanly() {
+        let mk_info = |id: &str, name: &str, grants: &[Capability], net_public: bool| {
+            let installed: Installed = serde_json::from_value(serde_json::json!({
+                "plugin_id": id,
+                "installation_id": "inst-1",
+                "digest": vec![0u8; 32],
+                "object": "",
+                "grants": grants,
+                "network": { "net_public": net_public }
+            }))
+            .expect("valid Installed fixture");
+            let manifest: Manifest = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": name,
+                "version": "0.0.7",
+                "protocol": 2,
+                "abi": 2,
+                "entry": "plugin.wasm",
+                "permissions": grants
+            }))
+            .expect("valid Manifest fixture");
+            PluginInfo {
+                id: id.into(),
+                enabled: true,
+                status: PluginStatus::Ready,
+                installed: Some(installed),
+                manifest: Some(Arc::new(manifest)),
+                binding: None,
+                sources: None,
+            }
+        };
+
+        let plugins = vec![
+            mk_info(
+                "iris.webdav",
+                "WebDAV",
+                &[Capability::NetHttp, Capability::MediaSource],
+                true,
+            ),
+            mk_info(
+                "example.watch-stats",
+                "Watch Stats",
+                &[Capability::ControlPlayback, Capability::Annotations],
+                false,
+            ),
+            mk_info(
+                "example.daylight",
+                "Daylight",
+                &[Capability::UiTheme],
+                false,
+            ),
+        ];
+
+        let groups = capability_audit_groups(&plugins);
+        let count_for = |g: AuditCapabilityGroup| {
+            groups
+                .iter()
+                .find(|b| b.group == g)
+                .map(|b| b.entries.len())
+                .unwrap_or(0)
+        };
+        // NetHttp + NetPublic collapse into a single Network entry for iris.webdav.
+        assert_eq!(count_for(AuditCapabilityGroup::Network), 1);
+        assert_eq!(count_for(AuditCapabilityGroup::MediaSource), 1);
+        assert_eq!(count_for(AuditCapabilityGroup::PlaybackControl), 1);
+        assert_eq!(count_for(AuditCapabilityGroup::AnnotationsWrite), 1);
+        assert_eq!(count_for(AuditCapabilityGroup::UiTheme), 1);
+    }
+}

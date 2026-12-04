@@ -35,14 +35,38 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::ImageDecoder as _;
+use iris_core::locale::UiLocale;
 
 pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");
 
-pub(crate) const REVEAL_IN_FILE_MANAGER_LABEL: &str = if IS_MACOS {
-    "在访达中显示"
-} else {
-    "在资源管理器中显示"
-};
+pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static str {
+    if IS_MACOS {
+        locale.pick("在访达中显示", "Reveal in Finder")
+    } else {
+        locale.pick("在资源管理器中显示", "Show in Explorer")
+    }
+}
+
+/// Detects the active system locale tag (e.g. `zh-Hans-CN`, `en-US`) using native OS APIs
+/// (`NSLocale::preferredLanguages` on macOS, `GetUserDefaultLocaleName` on Windows) with
+/// `IRIS_LOCALE` override and standard POSIX environment fallback.
+pub(crate) fn system_locale_tag() -> Option<String> {
+    if let Ok(explicit) = std::env::var("IRIS_LOCALE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(tag) = macos::system_locale_tag() {
+        return Some(tag);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(tag) = windows::system_locale_tag() {
+        return Some(tag);
+    }
+    iris_core::locale::detect_env_locale_tag()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PinchEvent {

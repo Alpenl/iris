@@ -1,31 +1,108 @@
 //! Independent `PlayQueue` sidebar panel: supports mixed local, HTTP(S), and
-//! `MediaSource` plugin URIs, appending files or catalog items, item removal, and clear.
+//! `MediaSource` plugin URIs, ordering (`Sequential` / `RepeatAll` / `Shuffle`),
+//! reordering, "Play Next", appending files or catalog items, item removal, and clear.
 
 use std::ops::Range;
 
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, uniform_list,
+    Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, PathPromptOptions, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px, uniform_list,
 };
-use iris_app::resolve_queue_paths;
+use iris_app::{
+    QueueOrder, UiLocale, ensure_m3u8_extension, export_queue_to_m3u8_file,
+    load_playlist_from_path, resolve_queue_paths,
+};
 use iris_core::media_uri::MediaUri;
+use iris_core::playlist::{PlaylistError, count_exportable_m3u8, is_playlist_path};
 
 use super::super::context_menu::{ContextMenu, ContextTarget};
-use super::super::kit::bordered_button;
-use super::super::kit::list_row::{MediaRowSpec, media_row, row_action_icon};
+use super::super::kit::list_row::{
+    MediaRowSpec, interactive_scrollbar, media_row, row_action_icon,
+};
+use super::super::kit::{bordered_button, tip};
+use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
+fn queue_order_meta(loc: UiLocale, order: QueueOrder) -> (&'static str, &'static str, bool) {
+    match order {
+        QueueOrder::Sequential => (
+            loc.pick("顺序播放", "Sequential"),
+            loc.pick("播放队列：顺序播放", "Queue: Sequential"),
+            false,
+        ),
+        QueueOrder::RepeatAll => (
+            loc.pick("列表循环", "Repeat All"),
+            loc.pick("播放队列：列表循环", "Queue: Repeat All"),
+            true,
+        ),
+        QueueOrder::Shuffle => (
+            loc.pick("随机播放", "Shuffle"),
+            loc.pick("播放队列：随机播放", "Queue: Shuffle"),
+            true,
+        ),
+    }
+}
+
+fn queue_move_btn(id: impl Into<ElementId>, glyph: &'static str, t: ThemeTokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(20.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .text_size(t.text_xs)
+        .text_color(t.text_dim)
+        .opacity(0.)
+        .group_hover("media-list-row", |s| s.opacity(1.))
+        .hover(|s| s.bg(t.panel).text_color(t.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(glyph)
+}
+
+fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
+    match err {
+        PlaylistError::HlsManifestNotSupported => loc.pick(
+            "该文件是 HLS 流媒体索引，请使用「打开网络流」播放",
+            "This file is an HLS manifest; use Open Network Stream to play it",
+        ),
+        PlaylistError::TooLarge { .. } => loc.pick(
+            "播放列表文件超过 2 MiB 上限",
+            "Playlist file exceeds the 2 MiB limit",
+        ),
+        PlaylistError::TooManyEntries { .. } => loc.pick(
+            "播放列表条目超过 2000 项上限",
+            "Playlist exceeds the 2,000-item limit",
+        ),
+        PlaylistError::InvalidUtf8 => loc.pick(
+            "播放列表不是有效的 UTF-8 文本",
+            "Playlist is not valid UTF-8 text",
+        ),
+        PlaylistError::ForbiddenControlOrBidi => loc.pick(
+            "播放列表包含非法控制字符或双向控制符",
+            "Playlist contains disallowed control or bidi characters",
+        ),
+        PlaylistError::UnsupportedFormat => {
+            loc.pick("不支持的播放列表格式", "Unsupported playlist format")
+        }
+        PlaylistError::Io(_) => loc.pick("读取播放列表文件失败", "Failed to read playlist file"),
+    }
+}
+
 impl WindowShell {
     pub(super) fn prompt_append_queue(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("追加到播放队列".into()),
+            prompt: Some(loc.pick("追加到播放队列", "Append to Play Queue").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -39,6 +116,7 @@ impl WindowShell {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                let loc = this.ui_locale();
                 let idle = this.playback_view().current_media_uri().is_none()
                     && !this.media_load_pending();
                 let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
@@ -46,7 +124,200 @@ impl WindowShell {
                     this.open_media_uri(&q.uri, Some(q.title), cx);
                 }
                 this.notify_ui(cx);
-                this.show_toast(format!("已追加 {added} 个项目到播放队列"), cx);
+                let msg = match loc {
+                    UiLocale::ZhHans => format!("已追加 {added} 个项目到播放队列"),
+                    UiLocale::En => format!("Appended {added} item(s) to queue"),
+                };
+                this.show_toast(msg, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn prompt_import_playlist(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                loc.pick(
+                    "导入播放列表 (.m3u / .m3u8)",
+                    "Import Playlist (.m3u / .m3u8)",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            if !is_playlist_path(&path) {
+                let _ = this.update(cx, |this, cx| {
+                    let loc = this.ui_locale();
+                    this.show_error_toast(
+                        loc.pick(
+                            "请选择 .m3u 或 .m3u8 本地播放列表文件",
+                            "Select a local .m3u or .m3u8 playlist file",
+                        ),
+                        cx,
+                    );
+                });
+                return;
+            }
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { load_playlist_from_path(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let loc = this.ui_locale();
+                match parsed {
+                    Ok((items, skipped)) if items.is_empty() => {
+                        let msg = if skipped > 0 {
+                            match loc {
+                                UiLocale::ZhHans => {
+                                    format!("播放列表中无有效媒体（已跳过 {skipped} 项）")
+                                }
+                                UiLocale::En => {
+                                    format!("No valid media in playlist ({skipped} skipped)")
+                                }
+                            }
+                        } else {
+                            loc.pick("播放列表为空", "Playlist is empty").to_owned()
+                        };
+                        this.show_toast(msg, cx);
+                    }
+                    Ok((items, skipped)) => {
+                        let idle = this.playback_view().current_media_uri().is_none()
+                            && !this.media_load_pending();
+                        let out = this.app.import_playlist_items(items, skipped, idle);
+                        if let Some(q) = out.auto_open {
+                            this.open_media_uri(&q.uri, Some(q.title), cx);
+                        }
+                        this.notify_ui(cx);
+                        let msg = if out.skipped > 0 {
+                            match loc {
+                                UiLocale::ZhHans => {
+                                    format!(
+                                        "已导入 {} 个项目（跳过 {} 项）",
+                                        out.added, out.skipped
+                                    )
+                                }
+                                UiLocale::En => format!(
+                                    "Imported {} item(s) ({} skipped)",
+                                    out.added, out.skipped
+                                ),
+                            }
+                        } else {
+                            match loc {
+                                UiLocale::ZhHans => {
+                                    format!("已导入 {} 个项目到播放队列", out.added)
+                                }
+                                UiLocale::En => {
+                                    format!("Imported {} item(s) to queue", out.added)
+                                }
+                            }
+                        };
+                        this.show_toast(msg, cx);
+                    }
+                    Err(err) => {
+                        this.show_error_toast(playlist_error_label(loc, &err), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn prompt_export_playlist(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let items = self.app.queue_items_snapshot();
+        if items.is_empty() {
+            self.show_toast(
+                loc.pick(
+                    "播放队列为空，无可导出的项目",
+                    "Play queue is empty; nothing to export",
+                ),
+                cx,
+            );
+            return;
+        }
+        if count_exportable_m3u8(&items).0 == 0 {
+            self.show_toast(
+                loc.pick(
+                    "当前队列无可导出的本地或直链项目",
+                    "No exportable local or direct URL items in queue",
+                ),
+                cx,
+            );
+            return;
+        }
+        let dir = self.app.default_playlist_export_dir();
+        let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u8"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = rx.await else {
+                return;
+            };
+            let dest = ensure_m3u8_extension(raw_path);
+            let result = cx
+                .background_executor()
+                .spawn(async move { export_queue_to_m3u8_file(&items, &dest) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let loc = this.ui_locale();
+                match result {
+                    Ok(out) if out.exported == 0 => {
+                        this.show_toast(
+                            loc.pick(
+                                "当前队列无可导出的本地或直链项目",
+                                "No exportable local or direct URL items in queue",
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(out) => {
+                        let msg = if out.skipped > 0 {
+                            match loc {
+                                UiLocale::ZhHans => format!(
+                                    "已导出 {} 个项目为 .m3u8（跳过 {} 个插件项）",
+                                    out.exported, out.skipped
+                                ),
+                                UiLocale::En => format!(
+                                    "Exported {} item(s) to .m3u8 ({} plugin item(s) skipped)",
+                                    out.exported, out.skipped
+                                ),
+                            }
+                        } else {
+                            match loc {
+                                UiLocale::ZhHans => {
+                                    format!("已导出 {} 个项目为 .m3u8", out.exported)
+                                }
+                                UiLocale::En => {
+                                    format!("Exported {} item(s) to .m3u8", out.exported)
+                                }
+                            }
+                        };
+                        this.show_toast(msg, cx);
+                    }
+                    Err(err) => {
+                        log::warn!("exporting playlist failed: {err}");
+                        this.show_error_toast(
+                            loc.pick("导出播放列表失败", "Failed to export playlist"),
+                            cx,
+                        );
+                    }
+                }
             });
         })
         .detach();
@@ -58,9 +329,30 @@ pub(super) fn render_sidebar_queue(
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let item_count = m.catalog().queue().len();
     let has_catalog = m.catalog().items().iter().any(|item| !item.is_folder());
+    let queue_write_blocked = m.catalog().is_queue_write_blocked();
+    let (order_label, _, order_active) = queue_order_meta(loc, m.catalog().queue().order());
+    let queue_scroll = m.catalog_ui.queue_scroll.clone();
+    let dragging_scroll = m
+        .chrome
+        .scrub
+        .scrollbar_drag
+        .is_some_and(|d| d.target == ScrollbarTarget::Queue);
+    let weak_scroll = model.downgrade();
+    let scrollbar = interactive_scrollbar(
+        "queue-vscroll",
+        &queue_scroll,
+        dragging_scroll,
+        t,
+        move |grab_offset, _, cx| {
+            let _ = weak_scroll.update(cx, |this, cx| {
+                this.begin_scrollbar_drag(ScrollbarTarget::Queue, grab_offset, cx);
+            });
+        },
+    );
 
     div()
         .flex_1()
@@ -77,43 +369,128 @@ pub(super) fn render_sidebar_queue(
                 .border_b_1()
                 .border_color(t.line)
                 .child(
-                    bordered_button("q-add-files", "+ 追加文件…", false, t).on_click(
-                        model_listener(model, |this, _, w, cx| {
+                    bordered_button("q-add-files", loc.pick("+ 追加文件…", "+ Add Files…"), false, t)
+                        .on_click(model_listener(model, |this, _, w, cx| {
                             this.prompt_append_queue(w, cx);
-                        }),
-                    ),
+                        })),
                 )
                 .when(has_catalog, |d| {
                     d.child(
-                        bordered_button("q-add-cat", "+ 加入当前目录", false, t).on_click(
-                            model_listener(model, |this, _, _, cx| {
-                                let added = this.app.extend_queue_from_catalog();
-                                this.notify_ui(cx);
-                                this.show_toast(format!("已加入 {added} 个目录条目"), cx);
-                            }),
+                        bordered_button(
+                            "q-add-cat",
+                            loc.pick("+ 加入当前目录", "+ Add Folder"),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(model, |this, _, _, cx| {
+                            let loc = this.ui_locale();
+                            let added = this.app.extend_queue_from_catalog();
+                            this.notify_ui(cx);
+                            let msg = match loc {
+                                UiLocale::ZhHans => format!("已加入 {added} 个目录条目"),
+                                UiLocale::En => format!("Added {added} folder item(s)"),
+                            };
+                            this.show_toast(msg, cx);
+                        })),
+                    )
+                })
+                .child(
+                    bordered_button("q-order", order_label, order_active, t)
+                        .tooltip(tip(
+                            loc.pick(
+                                "切换队列播放顺序（顺序 / 列表循环 / 随机）",
+                                "Cycle queue order (Sequential / Repeat All / Shuffle)",
+                            ),
+                            None,
+                        ))
+                        .on_click(model_listener(model, |this, _, _, cx| {
+                            let loc = this.ui_locale();
+                            let next = this.app.cycle_queue_order();
+                            let (_, toast, _) = queue_order_meta(loc, next);
+                            this.notify_ui(cx);
+                            this.show_toast(toast, cx);
+                        })),
+                )
+                .child(
+                    bordered_button(
+                        "q-import-m3u",
+                        loc.pick("导入 .m3u8…", "Import .m3u8…"),
+                        false,
+                        t,
+                    )
+                    .tooltip(tip(
+                        loc.pick(
+                            "导入本地 .m3u / .m3u8 播放列表到队列",
+                            "Import local .m3u / .m3u8 playlist into queue",
                         ),
+                        None,
+                    ))
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.prompt_import_playlist(w, cx);
+                    })),
+                )
+                .when(item_count > 0, |d| {
+                    d.child(
+                        bordered_button(
+                            "q-export-m3u",
+                            loc.pick("导出 .m3u8…", "Export .m3u8…"),
+                            false,
+                            t,
+                        )
+                        .tooltip(tip(
+                            loc.pick(
+                                "将当前播放队列导出为 .m3u8 文件",
+                                "Export current play queue as .m3u8 file",
+                            ),
+                            None,
+                        ))
+                        .on_click(model_listener(model, |this, _, w, cx| {
+                            this.prompt_export_playlist(w, cx);
+                        })),
                     )
                 }),
         )
+        .when(queue_write_blocked, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .text_size(t.text_xs)
+                    .text_color(t.danger)
+                    .child(loc.pick(
+                        "queue.json 异常：已保留磁盘原文件并暂停自动覆写",
+                        "queue.json error: preserved original file on disk and paused auto-save",
+                    )),
+            )
+        })
         .child(if item_count == 0 {
             div()
                 .p(px(14.))
                 .text_size(t.text_md)
                 .text_color(t.text_faint)
-                .child("播放队列为空。在任意本地或远程条目上右键选择「加入播放队列」即可跨目录混合排队。")
+                .child(loc.pick(
+                    "播放队列为空。在任意本地或远程条目上右键选择「加入播放队列」即可跨目录混合排队。",
+                    "Play queue is empty. Right-click any local or remote item and choose Add to Play Queue.",
+                ))
                 .into_any_element()
         } else {
-            uniform_list(
+            let list = uniform_list(
                 "sidebar-queue-scroll",
                 item_count,
                 cx.processor(|win: &mut IrisWindow, range: Range<usize>, _, cx| {
                     let model = win.model.clone();
                     let m = model.read(cx);
+                    let loc = m.ui_locale();
                     let cur_uri = m.playback_view().current_media_uri();
+                    let total = m.catalog().queue().len();
                     let t = ThemeTokens::of(cx);
                     range
                         .filter_map(|ix| {
                             let item = m.catalog().queue().get(ix)?;
+                            let is_current = cur_uri.as_ref() == Some(&item.uri);
                             let badge: Option<SharedString> = match &item.uri {
                                 MediaUri::Local(_) => None,
                                 MediaUri::Plugin {
@@ -123,6 +500,40 @@ pub(super) fn render_sidebar_queue(
                                 } => Some(m.plugin_source_badge(plugin_id, source_id)),
                                 MediaUri::HttpUrl(_) => Some("URL".into()),
                             };
+                            let play_next = (!is_current && total > 1).then(|| {
+                                row_action_icon(("q-next", ix), Icon::Next, false, false, t)
+                                    .tooltip(tip(loc.pick("下一首播放", "Play Next"), None))
+                                    .on_click(model_listener(&model, move |this, _, _, cx| {
+                                        let loc = this.ui_locale();
+                                        if let Some(q) = this.catalog().queue().get(ix).cloned() {
+                                            this.app.insert_queue_next(q);
+                                            this.show_toast(
+                                                loc.pick("已设为下一首播放", "Queued to play next"),
+                                                cx,
+                                            );
+                                        }
+                                        cx.stop_propagation();
+                                        this.notify_ui(cx);
+                                    }))
+                            });
+                            let move_up = (ix > 0).then(|| {
+                                queue_move_btn(("q-up", ix), "↑", t)
+                                    .tooltip(tip(loc.pick("上移一项", "Move Up"), None))
+                                    .on_click(model_listener(&model, move |this, _, _, cx| {
+                                        this.app.move_queue_item(ix, ix - 1);
+                                        cx.stop_propagation();
+                                        this.notify_ui(cx);
+                                    }))
+                            });
+                            let move_dn = (ix + 1 < total).then(|| {
+                                queue_move_btn(("q-dn", ix), "↓", t)
+                                    .tooltip(tip(loc.pick("下移一项", "Move Down"), None))
+                                    .on_click(model_listener(&model, move |this, _, _, cx| {
+                                        this.app.move_queue_item(ix, ix + 1);
+                                        cx.stop_propagation();
+                                        this.notify_ui(cx);
+                                    }))
+                            });
                             let remove = row_action_icon(
                                 ("q-rm", ix),
                                 Icon::Close,
@@ -130,11 +541,21 @@ pub(super) fn render_sidebar_queue(
                                 false,
                                 t,
                             )
+                            .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
                             .on_click(model_listener(&model, move |this, _, _, cx| {
                                 this.app.remove_queue_at(ix);
                                 cx.stop_propagation();
                                 this.notify_ui(cx);
                             }));
+                            let trailing = div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .children(play_next)
+                                .children(move_up)
+                                .children(move_dn)
+                                .child(remove);
                             Some(
                                 media_row(
                                     ("q-row", ix),
@@ -143,10 +564,11 @@ pub(super) fn render_sidebar_queue(
                                         kind: item.kind,
                                         title: item.title.clone().into(),
                                         meta: badge,
-                                        is_current: cur_uri.as_ref() == Some(&item.uri),
+                                        is_current,
+                                        kb_focused: false,
                                         is_live: false,
                                         progress: m.catalog().store().progress_ratio(&item.uri),
-                                        trailing: Some(remove.into_any_element()),
+                                        trailing: Some(trailing.into_any_element()),
                                     },
                                     t,
                                 )
@@ -193,8 +615,14 @@ pub(super) fn render_sidebar_queue(
                         .collect()
                 }),
             )
-            .flex_1()
-            .min_h(px(0.))
-            .into_any_element()
+            .track_scroll(queue_scroll)
+            .size_full();
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .child(list)
+                .children(scrollbar)
+                .into_any_element()
         })
 }

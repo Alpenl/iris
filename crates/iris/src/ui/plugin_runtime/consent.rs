@@ -12,6 +12,7 @@ use gpui::{
     Window, div, px,
 };
 use iris_api::v2::NetworkDeclaration;
+use iris_core::locale::UiLocale;
 use std::{path::PathBuf, rc::Rc};
 
 impl WindowShell {
@@ -28,11 +29,12 @@ impl WindowShell {
         if self.has_host_consent() {
             return;
         }
+        let loc = self.ui_locale();
         let request = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 .irisplugin".into()),
+            prompt: Some(loc.pick("选择 .irisplugin", "Select .irisplugin").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = request.await
@@ -75,52 +77,76 @@ pub(in crate::ui) fn render_host_consent(
     if !m.has_host_consent() {
         return None;
     }
+    let loc = m.ui_locale();
     // Authorization uses native colors, unaffected by a plugin's selected theme.
     let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_font_scale);
     let line = |text: String| div().text_size(t.text_md).text_color(t.text).child(text);
     let mut body = div().flex().flex_col().gap(px(10.));
     let title;
     if let Some(origin) = m.plugins().origin_summary() {
-        title = "Iris · 确认网络服务";
+        title = loc.pick("Iris · 确认网络服务", "Iris · Confirm Network Service");
+        let ips = origin
+            .ips
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         body = body
             .child(line(format!(
-                "插件：{} ({})",
-                origin.binding.manifest.name, origin.binding.installed.plugin_id
+                "{}{} ({})",
+                loc.pick("插件：", "Plugin: "),
+                origin.binding.manifest.name,
+                origin.binding.installed.plugin_id
             )))
-            .child(line(format!("服务地址：{}", origin.origin)))
             .child(line(format!(
-                "固定连接地址：{}",
-                origin
-                    .ips
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "{}{}",
+                loc.pick("服务地址：", "Origin: "),
+                origin.origin
+            )))
+            .child(line(format!(
+                "{}{ips}",
+                loc.pick("固定连接地址：", "Pinned Addresses: "),
             )))
             .child(line(
                 if origin.private {
-                    "这是私有或本机服务。授权只适用于此 Origin 与列出的地址，不授予整个内网访问。"
+                    loc.pick(
+                        "这是私有或本机服务。授权只适用于此 Origin 与列出的地址，不授予整个内网访问。",
+                        "This is a private or local network service. Consent applies only to this origin and listed addresses, not your entire LAN.",
+                    )
                 } else {
-                    "授权只适用于此 Origin 与列出的地址。地址变化后需要重新确认。"
+                    loc.pick(
+                        "授权只适用于此 Origin 与列出的地址。地址变化后需要重新确认。",
+                        "Consent applies only to this origin and listed addresses. Address changes require re-approval.",
+                    )
                 }
                 .into(),
             ));
         if let Some(old) = &origin.previous {
-            body = body.child(line(format!(
-                "原固定地址：{}。重新确认将撤销旧授权和在途请求。",
-                old.ips
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
+            let prev_ips = old
+                .ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prev_line = match loc {
+                UiLocale::ZhHans => {
+                    format!("原固定地址：{prev_ips}。重新确认将撤销旧授权和在途请求。")
+                }
+                UiLocale::En => format!(
+                    "Previously pinned: {prev_ips}. Re-approving revokes the prior grant and in-flight requests."
+                ),
+            };
+            body = body.child(line(prev_line));
         }
         if origin.plaintext {
             let origin_id = origin.id;
             body = body.child(checkbox(
                 "host-origin-http-auth",
                 m.plugins().insecure_auth(),
-                "允许向此 HTTP 服务发送凭据（传输未加密）",
+                loc.pick(
+                    "允许向此 HTTP 服务发送凭据（传输未加密）",
+                    "Allow sending credentials over unencrypted HTTP to this origin",
+                ),
                 t,
                 model_listener(model, move |this, _, _, cx| {
                     if this.app.toggle_insecure_auth(origin_id) {
@@ -131,14 +157,15 @@ pub(in crate::ui) fn render_host_consent(
         }
     } else {
         let review = m.plugins().review_summary()?;
-        title = "Iris · 安装权限审核";
+        title = loc.pick("Iris · 安装权限审核", "Iris · Review Plugin Permissions");
         body = body
             .child(line(format!(
                 "{} · {} · v{}",
                 review.manifest.name, review.manifest.id, review.manifest.version
             )))
             .child(line(format!(
-                "包摘要：{}",
+                "{}{}",
+                loc.pick("包摘要：", "Package Digest: "),
                 review
                     .digest
                     .iter()
@@ -149,46 +176,67 @@ pub(in crate::ui) fn render_host_consent(
             let tag_note = gh
                 .release_tag
                 .as_deref()
-                .map(|t| format!("（Release {t}）"))
+                .map(|t| match loc {
+                    UiLocale::ZhHans => format!("（Release {t}）"),
+                    UiLocale::En => format!(" (Release {t})"),
+                })
                 .unwrap_or_default();
             let mode_note = if gh.is_pinned() {
-                " · 版本已锁定"
+                loc.pick(" · 版本已锁定", " · Version pinned")
             } else {
-                " · 支持后续同源自动更新"
+                loc.pick(
+                    " · 支持后续同源自动更新",
+                    " · Eligible for same-repo updates",
+                )
             };
             body = body.child(line(format!(
-                "安装来源：{}{tag_note}{mode_note}",
+                "{}{}{tag_note}{mode_note}",
+                loc.pick("安装来源：", "Source: "),
                 gh.spec_label()
             )));
         }
-        body = body.child(line("安装将授予以下能力：".into()));
+        body = body.child(line(
+            loc.pick(
+                "安装将授予以下能力：",
+                "Installing grants the following capabilities:",
+            )
+            .into(),
+        ));
         for cap in &review.manifest.permissions {
             body = body.child(line(format!(
                 "• {}",
-                super::super::strings::chrome::capability_label(*cap)
+                super::super::strings::chrome::capability_label(loc, *cap)
             )));
         }
-        for rule in network_lines(&review.manifest.network) {
+        for rule in network_lines(loc, &review.manifest.network) {
             body = body.child(line(rule));
         }
         if let Some(previous) = &review.previous {
             let review_id = review.id;
-            body = body
-                .child(line(format!(
+            let replace_line = match loc {
+                UiLocale::ZhHans => format!(
                     "将替换已安装的 {}。默认创建新的私有存储身份。",
                     previous.plugin_id
-                )))
-                .child(checkbox(
-                    "host-plugin-keep-identity",
-                    m.plugins().keep_identity(),
+                ),
+                UiLocale::En => format!(
+                    "Replaces installed {}. Creates a new isolated storage identity by default.",
+                    previous.plugin_id
+                ),
+            };
+            body = body.child(line(replace_line)).child(checkbox(
+                "host-plugin-keep-identity",
+                m.plugins().keep_identity(),
+                loc.pick(
                     "信任此更新继续使用原插件状态、凭据与已确认服务",
-                    t,
-                    model_listener(model, move |this, _, _, cx| {
-                        if this.app.toggle_keep_identity(review_id) {
-                            this.notify_ui(cx);
-                        }
-                    }),
-                ));
+                    "Trust this update to keep existing plugin data, credentials, and approved origins",
+                ),
+                t,
+                model_listener(model, move |this, _, _, cx| {
+                    if this.app.toggle_keep_identity(review_id) {
+                        this.notify_ui(cx);
+                    }
+                }),
+            ));
         } else if let Some(archived) = &review.archived {
             let review_id = review.id;
             let prev_digest: String = archived
@@ -197,22 +245,30 @@ pub(in crate::ui) fn render_host_consent(
                 .take(8)
                 .map(|v| format!("{v:02x}"))
                 .collect();
-            body = body
-                .child(line(format!(
+            let archived_line = match loc {
+                UiLocale::ZhHans => format!(
                     "检测到此前删除 {} 时保留的登录凭据与设置（原包摘要前缀：{prev_digest}…）。默认创建新的独立存储身份。",
                     archived.plugin_id
-                )))
-                .child(checkbox(
-                    "host-plugin-keep-identity",
-                    m.plugins().keep_identity(),
+                ),
+                UiLocale::En => format!(
+                    "Found retained credentials & settings from previously removed {} (digest prefix: {prev_digest}…). Creates a new isolated identity by default.",
+                    archived.plugin_id
+                ),
+            };
+            body = body.child(line(archived_line)).child(checkbox(
+                "host-plugin-keep-identity",
+                m.plugins().keep_identity(),
+                loc.pick(
                     "信任此插件包并恢复此前保留的登录信息与设置",
-                    t,
-                    model_listener(model, move |this, _, _, cx| {
-                        if this.app.toggle_keep_identity(review_id) {
-                            this.notify_ui(cx);
-                        }
-                    }),
-                ));
+                    "Trust this package and restore retained credentials & settings",
+                ),
+                t,
+                model_listener(model, move |this, _, _, cx| {
+                    if this.app.toggle_keep_identity(review_id) {
+                        this.notify_ui(cx);
+                    }
+                }),
+            ));
         }
     }
     let busy = m
@@ -230,11 +286,11 @@ pub(in crate::ui) fn render_host_consent(
             title,
             (f32::from(viewport.width) - 24.).clamp(0., 620.),
             (f32::from(viewport.height) - 24.).clamp(0., 620.),
-            "取消",
+            loc.pick("取消", "Cancel"),
             if busy {
-                "正在提交…"
+                loc.pick("正在提交…", "Submitting…")
             } else {
-                "确认授权"
+                loc.pick("确认授权", "Approve")
             },
             body.into_any_element(),
             cancel,
@@ -245,27 +301,41 @@ pub(in crate::ui) fn render_host_consent(
     ))
 }
 
-fn network_lines(network: &NetworkDeclaration) -> Vec<String> {
+fn network_lines(loc: UiLocale, network: &NetworkDeclaration) -> Vec<String> {
     let mut lines = Vec::new();
     if network.net_public {
-        lines.push(format!(
-            "任意公网访问；端口 {:?}。私网、回环和链路本地地址仍需单独确认。",
-            network.public_ports
-        ));
+        lines.push(match loc {
+            UiLocale::ZhHans => format!(
+                "任意公网访问；端口 {:?}。私网、回环和链路本地地址仍需单独确认。",
+                network.public_ports
+            ),
+            UiLocale::En => format!(
+                "Public internet access; ports {:?}. Private, loopback, and link-local addresses still require approval.",
+                network.public_ports
+            ),
+        });
     }
     for rule in &network.net_hosts {
-        lines.push(format!(
-            "允许域名 {}；协议 {}；端口 {:?}",
-            rule.host,
-            rule.schemes.join(", "),
-            rule.ports
-        ));
+        lines.push(match loc {
+            UiLocale::ZhHans => format!(
+                "允许域名 {}；协议 {}；端口 {:?}",
+                rule.host,
+                rule.schemes.join(", "),
+                rule.ports
+            ),
+            UiLocale::En => format!(
+                "Allow host {}; schemes {}; ports {:?}",
+                rule.host,
+                rule.schemes.join(", "),
+                rule.ports
+            ),
+        });
     }
     for rule in &network.tcp_targets {
-        lines.push(format!(
-            "允许 TCP 目标 {}；端口 {:?}",
-            rule.host, rule.ports
-        ));
+        lines.push(match loc {
+            UiLocale::ZhHans => format!("允许 TCP 目标 {}；端口 {:?}", rule.host, rule.ports),
+            UiLocale::En => format!("Allow TCP target {}; ports {:?}", rule.host, rule.ports),
+        });
     }
     lines
 }

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{CatalogItem, QueueItem};
+use iris_core::catalog::{CatalogItem, QueueItem, QueueOrder};
 use iris_core::library::{self, Entry, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
@@ -110,6 +110,15 @@ pub fn resolve_queue_paths(paths: Vec<PathBuf>) -> Vec<QueueItem> {
 
 /// Parses and validates a user-supplied direct stream URL or local path fallback.
 pub fn parse_direct_stream_input(raw_url: &str, title: Option<String>) -> DirectStreamTarget {
+    parse_direct_stream_input_for(iris_core::locale::UiLocale::ZhHans, raw_url, title)
+}
+
+/// Locale-parameterized variant of [`parse_direct_stream_input`].
+pub fn parse_direct_stream_input_for(
+    locale: iris_core::locale::UiLocale,
+    raw_url: &str,
+    title: Option<String>,
+) -> DirectStreamTarget {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return DirectStreamTarget::Empty;
@@ -121,12 +130,13 @@ pub fn parse_direct_stream_input(raw_url: &str, title: Option<String>) -> Direct
         return DirectStreamTarget::InvalidScheme;
     };
     let clean_url = parsed.to_string();
+    let fallback_title = locale.pick("网络媒体", "Network Media");
     let name = title.unwrap_or_else(|| {
         parsed
             .path_segments()
             .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
             .map(str::to_owned)
-            .unwrap_or_else(|| parsed.host_str().unwrap_or("网络媒体").to_owned())
+            .unwrap_or_else(|| parsed.host_str().unwrap_or(fallback_title).to_owned())
     });
     let low = name.to_ascii_lowercase();
     let is_live = low.ends_with(".m3u8") || low.contains("live");
@@ -151,7 +161,7 @@ pub fn can_step_queue(
 ) -> bool {
     match current {
         Some(current) => queue
-            .step(current, delta, true)
+            .step_with_order(current, delta, true)
             .is_some_and(|next| &next.uri != current),
         None => !queue.is_empty(),
     }
@@ -286,7 +296,9 @@ impl CatalogController {
         let (name, uri, folder_id) = match &self.active_source {
             ActiveSource::Local => {
                 let Some(folder) = self.local_dir.folder().map(Path::to_path_buf) else {
-                    return Err("当前未打开本地文件夹");
+                    return Err(self
+                        .locale
+                        .pick("当前未打开本地文件夹", "No local folder is currently open"));
                 };
                 let name = folder
                     .file_name()
@@ -403,6 +415,26 @@ impl CatalogController {
         self.queue.clear();
     }
 
+    pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
+        self.queue.move_item(from, to)
+    }
+
+    pub fn insert_queue_next(&mut self, current: Option<&MediaUri>, item: QueueItem) -> usize {
+        self.queue.insert_next(current, item)
+    }
+
+    pub fn queue_order(&self) -> QueueOrder {
+        self.queue.order()
+    }
+
+    pub fn set_queue_order(&mut self, order: QueueOrder) {
+        self.queue.set_order(order);
+    }
+
+    pub fn cycle_queue_order(&mut self) -> QueueOrder {
+        self.queue.cycle_order()
+    }
+
     pub fn can_step_media(
         &self,
         plugins: &PluginController,
@@ -430,10 +462,9 @@ impl CatalogController {
     ) -> StepAction {
         if !self.queue.is_empty() {
             let next_q = if let Some(u) = current {
-                self.queue.step(u, delta, wrap).cloned()
+                self.queue.step_with_order(u, delta, wrap).cloned()
             } else {
-                let ix = if delta < 0 { self.queue.len() - 1 } else { 0 };
-                self.queue.get(ix).cloned()
+                self.queue.first_for_step(delta).cloned()
             };
             return match next_q {
                 Some(q) => StepAction::OpenMediaUri {

@@ -90,6 +90,7 @@ fn with_release(check: impl FnOnce(&PluginUpdaterConfig)) {
         github_web_base: base.clone(),
         github_api_base: base,
         allow_loopback_http: true,
+        ..PluginUpdaterConfig::default()
     });
     let requests = server.join().unwrap();
     assert!(requests[0].ends_with("/SHA256SUMS"));

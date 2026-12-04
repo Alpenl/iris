@@ -9,7 +9,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
     px, relative, rgb, size,
 };
-use iris_api::Widget;
+use iris_api::{RemoteResource, Widget};
+use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
@@ -190,8 +191,8 @@ impl QrMatrix {
         let grid: Vec<Vec<bool>> = matrix
             .iter()
             .filter(|r| !r.is_empty())
-            .take(96)
-            .map(|row| row.chars().take(96).map(is_qr_dark_module).collect())
+            .take(177)
+            .map(|row| row.chars().take(177).map(is_qr_dark_module).collect())
             .collect();
         let (mut min_r, mut max_r) = (usize::MAX, 0usize);
         let (mut min_c, mut max_c) = (usize::MAX, 0usize);
@@ -262,6 +263,7 @@ fn render_pixel_grid_widget(
     max_logical_side: f32,
     scale_factor: f32,
     (label, rows, copy_text, caption): (String, Vec<String>, Option<String>, Option<String>),
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
     let parsed = QrMatrix::from_lines(&rows);
@@ -269,13 +271,14 @@ fn render_pixel_grid_widget(
         let copy_payload = data.clone();
         let btn = chip_button(
             widget_element_id("pl-grid-copy", scope, None),
-            "复制内容",
+            loc.pick("复制内容", "Copy"),
             false,
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
+            let loc = this.ui_locale();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-            this.show_toast("内容已复制到剪贴板", cx);
+            this.show_toast(loc.pick("内容已复制到剪贴板", "Copied to clipboard"), cx);
         }));
         let url_txt = trunc_txt(data, t.text_xs, t.text_dim)
             .flex_1()
@@ -363,6 +366,7 @@ struct WidgetCx<'a> {
     modal_id: Option<&'a str>,
     is_modal: bool,
     rest_bg: Rgba,
+    loc: UiLocale,
     t: ThemeTokens,
     cx: &'a App,
 }
@@ -389,16 +393,19 @@ impl WidgetCx<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_plugin_widget(
     model: &Entity<WindowShell>,
     pid: &str,
     base_id: usize,
     widget: Widget,
     surface: WidgetSurface<'_>,
+    missing_thumbs: &mut Vec<(String, RemoteResource)>,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let is_modal = matches!(surface, WidgetSurface::Modal { .. });
+    let loc = model.read(cx).ui_locale();
     let ctx = WidgetCx {
         model,
         pid,
@@ -409,6 +416,7 @@ pub(super) fn render_plugin_widget(
         },
         is_modal,
         rest_bg: if is_modal { t.window_bg } else { t.panel },
+        loc,
         t,
         cx,
     };
@@ -566,14 +574,32 @@ pub(super) fn render_plugin_widget(
             badge,
             active,
             action_id,
-        } => ctx.list_item(controls::ListItemSpec {
-            id,
-            title,
-            subtitle,
-            badge,
-            active,
-            action_id,
-        }),
+            thumbnail,
+        } => {
+            let has_thumbnail = thumbnail.is_some();
+            let cached_image = thumbnail.as_ref().and_then(|res| {
+                let shell = model.read(cx);
+                let cached = shell.cached_widget_thumbnail(pid, res);
+                if cached.is_none()
+                    && missing_thumbs.len() < 8
+                    && shell.needs_widget_thumbnail(pid, res)
+                    && !missing_thumbs.iter().any(|(p, r)| p == pid && r == res)
+                {
+                    missing_thumbs.push((pid.to_string(), res.clone()));
+                }
+                cached
+            });
+            ctx.list_item(controls::ListItemSpec {
+                id,
+                title,
+                subtitle,
+                badge,
+                active,
+                action_id,
+                has_thumbnail,
+                thumbnail: cached_image,
+            })
+        }
 
         Widget::PixelGrid {
             label,
@@ -597,6 +623,7 @@ pub(super) fn render_plugin_widget(
                 max_logical_side,
                 window.scale_factor(),
                 (label, rows, copy_text, caption),
+                loc,
                 t,
             )
         }
@@ -700,5 +727,10 @@ mod tests {
             let expected = (29 + QR_QUIET_MODULES * 2) as f32 * mod_dev;
             assert!((total_logical * scale - expected).abs() < 1e-3);
         }
+
+        // QR v40 (177×177) must not be truncated at 96×96.
+        let v40_rows = vec!["1".repeat(177); 177];
+        let v40 = QrMatrix::from_lines(&v40_rows).expect("valid v40 qr");
+        assert_eq!((v40.width, v40.height), (177, 177));
     }
 }

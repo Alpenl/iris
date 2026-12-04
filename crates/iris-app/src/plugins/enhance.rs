@@ -18,7 +18,7 @@ use iris_plugin_host::{
     PluginHost, PollReport, ReadyEffect, WindowSession, annotation_error_code,
 };
 
-use super::ports::{PluginBatchOutcome, PluginSideEffect, SessionPort, error_code_label};
+use super::ports::{PluginBatchOutcome, PluginSideEffect, SessionPort};
 
 /// Prepared arguments needed to spawn a background host annotation job on a UI executor.
 pub type PendingHostAnnotation = (
@@ -56,6 +56,7 @@ impl AnnotationJobState {
         player: &impl SessionPort,
         store: &Store,
         edit: Option<StoreAnnotationEdit>,
+        locale: iris_core::locale::UiLocale,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
         let Some(uri) = player
             .may_share_current_identity()
@@ -70,7 +71,13 @@ impl AnnotationJobState {
                 return Ok(None);
             }
             let mut out = PluginBatchOutcome::default();
-            out.push_toast("标记正在保存，请稍后重试", false);
+            out.push_toast(
+                locale.pick(
+                    "标记正在保存，请稍后重试",
+                    "Annotations are saving; please try again shortly",
+                ),
+                false,
+            );
             return Err(out);
         }
         let setup = (|| {
@@ -86,8 +93,12 @@ impl AnnotationJobState {
             }
             Err(error) => {
                 let mut out = PluginBatchOutcome::default();
+                let prefix = locale.pick("个人标记不可用", "Annotations unavailable");
                 out.push_toast(
-                    format!("个人标记不可用 · {}", error_code_label(error)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(locale, error)
+                    ),
                     false,
                 );
                 Err(out)
@@ -100,6 +111,7 @@ impl AnnotationJobState {
         store: &mut Store,
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
+        locale: iris_core::locale::UiLocale,
     ) -> (bool, PluginBatchOutcome) {
         self.busy = false;
         let mut out = PluginBatchOutcome::default();
@@ -108,13 +120,17 @@ impl AnnotationJobState {
             Ok(snapshot) => {
                 let _ = store.apply_annotation_snapshot(snapshot);
                 if saving {
-                    out.push_toast("个人标记已保存", false);
+                    out.push_toast(locale.pick("个人标记已保存", "Annotations saved"), false);
                 }
             }
             Err(ErrorCode::Cancelled) => {}
             Err(error) => {
+                let prefix = locale.pick("个人标记未更新", "Annotations not updated");
                 out.push_toast(
-                    format!("个人标记未更新 · {}", error_code_label(error)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(locale, error)
+                    ),
                     false,
                 );
             }
@@ -141,6 +157,7 @@ pub(super) fn execute_enhancement_step<P: SessionPort>(
     player: &P,
     store: &Store,
     request: EnhancementRequest,
+    locale: iris_core::locale::UiLocale,
 ) -> EnhancementStep {
     let (media_loaded, position_ms) = {
         let st = player.state();
@@ -162,8 +179,9 @@ pub(super) fn execute_enhancement_step<P: SessionPort>(
                 log::debug!("ignoring superseded plugin enhancement action: {code:?}");
             } else {
                 log::warn!("plugin enhancement action failed: {code:?}");
+                let prefix = locale.pick("插件操作未完成", "Plugin action incomplete");
                 out.push_toast(
-                    format!("插件操作未完成 · {}", error_code_label(code)),
+                    format!("{prefix} · {}", crate::i18n::error_code_label(locale, code)),
                     false,
                 );
             }
@@ -179,6 +197,7 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
     overlay_frame: &mut Option<Arc<OverlayFrame>>,
     effect: ReadyEffect,
     now: Instant,
+    locale: iris_core::locale::UiLocale,
 ) -> (Vec<PollReport>, PluginBatchOutcome) {
     let mut out = PluginBatchOutcome::default();
     let mut reports = Vec::new();
@@ -196,8 +215,12 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
                         "plugin enhancement action failed: {:?}",
                         ErrorCode::BadState
                     );
+                    let prefix = locale.pick("插件操作未完成", "Plugin action incomplete");
                     out.push_toast(
-                        format!("插件操作未完成 · {}", error_code_label(ErrorCode::BadState)),
+                        format!(
+                            "{prefix} · {}",
+                            crate::i18n::error_code_label(locale, ErrorCode::BadState)
+                        ),
                         false,
                     );
                 }
@@ -206,7 +229,8 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
         ReadyEffect::Attachment(attachment) => {
             out.domain.track_changed = true;
             if let Err(error) = player.attach_plugin_track(attachment.into_external_track()) {
-                out.push_toast(format!("媒体轨道添加失败 · {error}"), false);
+                let prefix = locale.pick("媒体轨道添加失败", "Failed to attach media track");
+                out.push_toast(format!("{prefix} · {error}"), false);
             }
         }
         ReadyEffect::MonitorLut(ready_lut) => {
@@ -214,7 +238,10 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
             out.domain.lut_changed = true;
             match player.set_monitor_lut(Some(filter)) {
                 Ok(()) => window.commit_lut_owner(owner),
-                Err(error) => out.push_toast(format!("LUT 未应用 · {error}"), false),
+                Err(error) => {
+                    let prefix = locale.pick("LUT 未应用", "LUT not applied");
+                    out.push_toast(format!("{prefix} · {error}"), false);
+                }
             }
         }
         ReadyEffect::ClearMonitorLut { owner } => match player.set_monitor_lut(None) {
@@ -224,8 +251,12 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
             }
             Err(_) => {
                 log::warn!("plugin enhancement action failed: {:?}", ErrorCode::IoError);
+                let prefix = locale.pick("插件操作未完成", "Plugin action incomplete");
                 out.push_toast(
-                    format!("插件操作未完成 · {}", error_code_label(ErrorCode::IoError)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(locale, ErrorCode::IoError)
+                    ),
                     false,
                 );
             }
@@ -251,8 +282,9 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
         }
         ReadyEffect::Failed { code, .. } => {
             log::warn!("plugin enhancement job failed: {code:?}");
+            let prefix = locale.pick("插件操作未完成", "Plugin action incomplete");
             out.push_toast(
-                format!("插件操作未完成 · {}", error_code_label(code)),
+                format!("{prefix} · {}", crate::i18n::error_code_label(locale, code)),
                 false,
             );
         }

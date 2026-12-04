@@ -1,26 +1,21 @@
-//! Video, audio, and photo transport/field buttons, stream quality variant
-//! trigger, and plugin toolbar button slot.
+//! Reusable playback control widgets (step buttons, loop, speed selector,
+//! stream quality variant trigger, and plugin toolbar button slot).
 
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::{AspectMode, TrackKind, format_time};
 
 use super::super::WindowShell;
-use super::super::actions::{
-    CycleAspect, FitImage, RotateCw, TakeScreenshot, ToggleFilmstrip, ToggleHFlip, ToggleImageSize,
-    ToggleLoop, TogglePause, ZoomIn, ZoomOut,
-};
+use super::super::actions::ToggleLoop;
 use super::super::kit::{
-    badge_pill, ghost, hstack, icon, icon_button, icon_button_disabled, icon_on_ghost, text_button,
-    tip,
+    ghost, hstack, icon, icon_button, icon_button_disabled, icon_on_ghost, text_button, tip,
 };
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
-use super::{anchor_wrap, dock_sep, render_volume};
+use super::anchor_wrap;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::ThemeTokens;
 
 pub(super) fn render_plugin_toolbar_slot(
     model: &Entity<WindowShell>,
@@ -93,12 +88,13 @@ pub(super) fn render_plugin_toolbar_slot(
     )
 }
 
-fn render_variant_selector(
+pub(super) fn render_variant_selector(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let meta = m.plugins().active_stream_meta()?;
     if meta
         .plugin_id
@@ -122,14 +118,17 @@ fn render_variant_selector(
         .border_color(if var_pop { t.accent } else { t.line_strong })
         .when(var_pop, |d| d.bg(t.selected).text_color(t.accent))
         .when(!var_pop, |d| d.text_color(t.text))
-        .tooltip(tip("切换清晰度 / 播放线路", None))
+        .tooltip(tip(
+            loc.pick("切换清晰度 / 播放线路", "Switch Quality / Stream"),
+            None,
+        ))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.toggle_popover(PopoverKind::Variants, cx);
         }));
     Some(anchor_wrap(slot, btn))
 }
 
-fn step_button(
+pub(super) fn step_button(
     model: &Entity<WindowShell>,
     id: &'static str,
     delta: isize,
@@ -137,13 +136,17 @@ fn step_button(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let (glyph, lbl, act) = if delta < 0 {
-        (Icon::Prev, "上一个", "open_prev")
+        (Icon::Prev, loc.pick("上一个", "Previous"), "open_prev")
     } else {
-        (Icon::Next, "下一个", "open_next")
+        (Icon::Next, loc.pick("下一个", "Next"), "open_next")
     };
     if !m.app.can_step_media(delta) {
-        return icon_button_disabled(id, glyph, false, t).tooltip(tip("当前列表仅有一项", None));
+        return icon_button_disabled(id, glyph, false, t).tooltip(tip(
+            loc.pick("当前列表仅有一项", "Only one item in list"),
+            None,
+        ));
     }
     icon_button(id, glyph, false, t)
         .tooltip(m.act_tip(lbl, act))
@@ -152,17 +155,18 @@ fn step_button(
         }))
 }
 
-fn loop_button(
+pub(super) fn loop_button(
     model: &Entity<WindowShell>,
     looping: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let lbl = if looping {
-        "关闭单曲循环"
+        loc.pick("关闭单曲循环", "Disable Loop")
     } else {
-        "单曲循环"
+        loc.pick("单曲循环", "Loop")
     };
     icon_button(("loop", usize::from(looping)), Icon::Repeat, looping, t)
         .tooltip(m.act_tip(lbl, "toggle_loop"))
@@ -171,7 +175,7 @@ fn loop_button(
         }))
 }
 
-fn speed_button(
+pub(super) fn speed_button(
     model: &Entity<WindowShell>,
     speed: f64,
     with_wheel_and_reset: bool,
@@ -179,12 +183,16 @@ fn speed_button(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let speed_pop = m.overlays.popover == Some(PopoverKind::Speed);
     let slot = m.chrome.probes.anchor_speed.clone();
     let tip_txt = if with_wheel_and_reset {
-        "播放速度 · 点击选择，右键还原 1.0×"
+        loc.pick(
+            "播放速度 · 点击选择，右键还原 1.0×",
+            "Playback Speed · Click to pick, right-click for 1.0×",
+        )
     } else {
-        "播放速度 · 点击选择"
+        loc.pick("播放速度 · 点击选择", "Playback Speed · Click to pick")
     };
     let mut btn = text_button(("speed", usize::from(speed_pop)), format!("{speed:.2}×"), t)
         .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
@@ -219,375 +227,6 @@ fn speed_button(
             ));
     }
     anchor_wrap(slot, btn)
-}
-
-pub(super) fn video_transport(
-    model: &Entity<WindowShell>,
-    tiny: bool,
-    compact: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let state = m.playback_view().state();
-    let (paused, rem) = (state.paused, m.chrome.show_remaining);
-    let scrub = &m.chrome.scrub;
-    let shown_pos = scrub
-        .seek_preview_ratio
-        .filter(|_| scrub.seeking && state.duration > 0.)
-        .map_or(state.time_pos, |r| r as f64 * state.duration);
-    let second_time = if state.duration <= 0. {
-        "--:--".into()
-    } else if rem {
-        format!("-{}", format_time((state.duration - shown_pos).max(0.)))
-    } else {
-        format_time(state.duration)
-    };
-    let is_live = state.is_live;
-    let ab_start = state.ab_start;
-    let ab_end = state.ab_end;
-
-    let readout = if is_live {
-        div()
-            .id("live-badge")
-            .ml(px(if compact { 2. } else { 4. }))
-            .tooltip(tip("实时直播流", None))
-            .child(badge_pill("● LIVE", true, t))
-            .into_any_element()
-    } else {
-        let tip_lbl = if rem {
-            "点击显示总时长"
-        } else {
-            "点击显示剩余时间"
-        };
-        hstack(if compact { 4. } else { 5. })
-            .id(("time-readout", usize::from(rem)))
-            .h(t.control_h_md)
-            .ml(px(if compact { 2. } else { 4. }))
-            .px(px(if compact { 4. } else { 6. }))
-            .rounded(t.radius_sm)
-            .cursor_pointer()
-            .hover(|s| s.bg(t.hover))
-            .font_family(FONT_MONO)
-            .text_size(t.text_md)
-            .tooltip(tip(tip_lbl, None))
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.chrome.show_remaining = !this.chrome.show_remaining;
-                this.notify_ui(cx);
-            }))
-            .child(div().text_color(t.text).child(format_time(shown_pos)))
-            .when(!tiny, |d| {
-                d.child(div().text_color(t.text_faint).child("/"))
-                    .child(div().text_color(t.text_dim).child(second_time))
-            })
-            .into_any_element()
-    };
-
-    let (play_glyph, play_lbl) = if paused {
-        (Icon::Play, "播放")
-    } else {
-        (Icon::Pause, "暂停")
-    };
-    hstack(if compact { 1. } else { 2. })
-        .when(!tiny, |d| d.child(step_button(model, "prev", -1, t, cx)))
-        .child(
-            ghost(("play", usize::from(paused)), false, t)
-                .child(icon_on_ghost(play_glyph, t.text, t))
-                .tooltip(m.act_tip(play_lbl, "toggle_pause"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_pause(&TogglePause, w, cx);
-                })),
-        )
-        .when(!tiny, |d| d.child(step_button(model, "next", 1, t, cx)))
-        .child(readout)
-        .when(ab_start.is_some(), |d| {
-            let a = format_time(ab_start.unwrap_or(0.));
-            let label = ab_end.map_or_else(
-                || format!("A {a}"),
-                |b| format!("A-B {a}–{}", format_time(b)),
-            );
-            d.child(
-                text_button("native-ab", label, t)
-                    .text_color(t.accent)
-                    .tooltip(tip("点击清除 A-B 循环", None))
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.clear_ab_loop(&super::super::actions::ClearAbLoop, w, cx);
-                    })),
-            )
-        })
-}
-
-pub(super) fn video_fields(
-    model: &Entity<WindowShell>,
-    narrow: bool,
-    tiny: bool,
-    compact: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let session = m.playback_view();
-    let state = session.state();
-    let subs = state.subs_visible;
-    let aspect_on = state.aspect != AspectMode::Original;
-    let aspect_tip = format!(
-        "画面比例 · {}",
-        super::super::strings::chrome::aspect_label(state.aspect)
-    );
-    let audio = session.selected_track(TrackKind::Audio).map_or_else(
-        || match state.audio.as_str() {
-            "" | "no" => "—".to_string(),
-            track => track.to_string(),
-        },
-        |tr| {
-            if tr.lang.is_empty() {
-                tr.id.to_string()
-            } else {
-                tr.lang.to_ascii_uppercase()
-            }
-        },
-    );
-    let loop_file = state.loop_file;
-    let speed = state.speed;
-    let sub_pop = m.overlays.popover == Some(PopoverKind::Subtitles);
-    let audio_pop = m.overlays.popover == Some(PopoverKind::Audio);
-    let more_pop = m.overlays.popover == Some(PopoverKind::More);
-    let probes = &m.chrome.probes;
-    let anchor_sub = probes.anchor_sub.clone();
-    let anchor_audio = probes.anchor_audio.clone();
-    let anchor_more = probes.anchor_more.clone();
-    let show_shot = !narrow && !m.is_dock_button_hidden("screenshot");
-    let show_loop = !narrow && !m.is_dock_button_hidden("loop");
-    let show_aspect = !narrow && !m.is_dock_button_hidden("aspect");
-    let show_subs = !m.is_dock_button_hidden("subtitles");
-    let show_audio = !tiny && !m.is_dock_button_hidden("audio");
-    let show_speed = !m.is_dock_button_hidden("speed");
-
-    let audio_col = if audio_pop { t.text } else { t.text_dim };
-    let audio_btn = ghost(("audio", usize::from(audio_pop)), audio_pop, t)
-        .px(px(if compact { 5. } else { 6. }))
-        .gap(px(5.))
-        .child(icon_on_ghost(Icon::Audio, audio_col, t))
-        .when(!narrow && !compact, |d| {
-            d.child(
-                div()
-                    .font_family(FONT_MONO)
-                    .text_size(t.text_sm)
-                    .child(audio),
-            )
-        })
-        .tooltip(m.act_tip("音轨与输出设备 · 点击选择", "cycle_audio"))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::Audio, cx);
-        }));
-    let sub_id = ("subs", usize::from(subs) * 2 + usize::from(sub_pop));
-    let sub_btn = icon_button(sub_id, Icon::Subtitles, subs || sub_pop, t)
-        .tooltip(m.act_tip("字幕 · 点击选轨与偏移", "cycle_sub"))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::Subtitles, cx);
-        }));
-    let more_btn = icon_button(("more", usize::from(more_pop)), Icon::More, more_pop, t)
-        .tooltip(tip("画面比例 / 均衡器 / 旋转 / 截图 / 章节", None))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::More, cx);
-        }));
-    let shot_btn = icon_button("screenshot", Icon::Camera, false, t)
-        .tooltip(m.act_tip("保存当前帧截图", "take_screenshot"))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.take_screenshot(&TakeScreenshot, w, cx);
-        }));
-    let aspect_id = ("aspect", usize::from(aspect_on));
-    let aspect_btn = icon_button(aspect_id, Icon::Aspect, aspect_on, t)
-        .tooltip(m.act_tip(aspect_tip, "cycle_aspect"))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.cycle_aspect(&CycleAspect, w, cx);
-        }));
-
-    hstack(if compact { 1. } else { 2. })
-        .children(render_variant_selector(model, t, cx))
-        .when(show_shot, |d| d.child(shot_btn))
-        .when(show_loop, |d| d.child(loop_button(model, loop_file, t, cx)))
-        .when(show_aspect, |d| d.child(aspect_btn))
-        .when(show_subs, |d| d.child(anchor_wrap(anchor_sub, sub_btn)))
-        .when(show_audio, |d| {
-            d.child(anchor_wrap(anchor_audio, audio_btn))
-        })
-        .when(show_speed, |d| {
-            d.child(speed_button(model, speed, true, t, cx))
-        })
-        .child(anchor_wrap(anchor_more, more_btn))
-        .child(dock_sep(compact, t))
-        .child(render_volume(model, narrow, compact, t, cx))
-        .child(dock_sep(compact, t))
-}
-
-pub(super) fn audio_fields(
-    model: &Entity<WindowShell>,
-    narrow: bool,
-    compact: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let state = m.playback_view().state();
-    let loop_file = state.loop_file;
-    let speed = state.speed;
-    let audio_pop = m.overlays.popover == Some(PopoverKind::Audio);
-    let show_loop = !m.is_dock_button_hidden("loop");
-    let show_audio = !m.is_dock_button_hidden("audio");
-    let show_speed = !m.is_dock_button_hidden("speed");
-    let audio_btn = icon_button(("audio", usize::from(audio_pop)), Icon::Audio, audio_pop, t)
-        .tooltip(m.act_tip("音轨与输出设备", "cycle_audio"))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::Audio, cx);
-        }));
-
-    let audio_slot = m.chrome.probes.anchor_audio.clone();
-    hstack(if compact { 1. } else { 2. })
-        .children(render_variant_selector(model, t, cx))
-        .when(show_loop, |d| d.child(loop_button(model, loop_file, t, cx)))
-        .when(show_audio, |d| d.child(anchor_wrap(audio_slot, audio_btn)))
-        .when(show_speed, |d| {
-            d.child(speed_button(model, speed, false, t, cx))
-        })
-        .child(dock_sep(compact, t))
-        .child(render_volume(model, narrow, compact, t, cx))
-        .child(dock_sep(compact, t))
-}
-
-pub(super) fn photo_transport(
-    model: &Entity<WindowShell>,
-    compact: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let session = m.playback_view();
-    let cur_uri = session.current_media_uri();
-    let (pos_str, total_str) = m.catalog().photo_counter_strings(
-        cur_uri.as_ref(),
-        session.current().is_some(),
-        session.current_uri().is_some(),
-    );
-    let counter = hstack(if compact { 4. } else { 6. })
-        .pl(px(if compact { 6. } else { 10. }))
-        .font_family(FONT_MONO)
-        .text_size(t.text_md)
-        .child(div().text_color(t.text).child(pos_str))
-        .child(div().text_color(t.text_faint).child("/"))
-        .child(div().text_color(t.text_dim).child(total_str));
-    hstack(if compact { 1. } else { 2. })
-        .child(step_button(model, "prev", -1, t, cx))
-        .child(step_button(model, "next", 1, t, cx))
-        .child(counter)
-}
-
-pub(super) fn photo_fields(
-    model: &Entity<WindowShell>,
-    narrow: bool,
-    compact: bool,
-    t: ThemeTokens,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let view = &m.active().image;
-    let state = m.playback_view().state();
-    let strip_on = m.settings().photo_filmstrip;
-    let more_pop = m.overlays.popover == Some(PopoverKind::More);
-    let (viewport, media) = m.image_geometry();
-    let pct_str = (viewport[0] > 0. && state.video_size.0 > 0)
-        .then(|| view.pixel_scale(viewport, media, window.scale_factor() as f64) * 100.)
-        .map_or_else(|| "—".to_string(), |p| format!("{p:.0}%"));
-    let strip_tip = if strip_on {
-        "隐藏缩略图条"
-    } else {
-        "显示缩略图条"
-    };
-    let more_btn = icon_button(("more", usize::from(more_pop)), Icon::More, more_pop, t)
-        .tooltip(tip("画面均衡器 / 镜像 / 详情", None))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::More, cx);
-        }));
-    let strip_id = ("filmstrip", usize::from(strip_on));
-    let strip_btn = icon_button(strip_id, Icon::Filmstrip, strip_on, t)
-        .tooltip(m.act_tip(strip_tip, "toggle_filmstrip"))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
-        }));
-    let (hflip, _) = m.playback_view().display_flips();
-    let flip_btn = icon_button(("hflip", usize::from(hflip)), Icon::FlipH, hflip, t)
-        .tooltip(m.act_tip("水平镜像翻转", "toggle_hflip"))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_hflip(&ToggleHFlip, w, cx);
-        }));
-    let zoom_readout = div()
-        .w(px(48.))
-        .flex()
-        .justify_center()
-        .font_family(FONT_MONO)
-        .text_size(t.text_md)
-        .text_color(t.text_dim)
-        .child(pct_str);
-
-    let fit_on = !view.zoomed();
-    let at_min_zoom = view.zoom <= -3.99;
-    let at_max_zoom = view.zoom >= 5.99;
-    let more_slot = m.chrome.probes.anchor_more.clone();
-    let zoom_out_btn = if at_min_zoom {
-        icon_button_disabled("zoom-out", Icon::Minus, false, t)
-            .tooltip(tip("已达最小缩放比例", None))
-    } else {
-        icon_button("zoom-out", Icon::Minus, false, t)
-            .tooltip(m.act_tip("缩小", "zoom_out"))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.zoom_out(&ZoomOut, w, cx);
-            }))
-    };
-    let zoom_in_btn = if at_max_zoom {
-        icon_button_disabled("zoom-in", Icon::Plus, false, t).tooltip(tip("已达最大缩放比例", None))
-    } else {
-        icon_button("zoom-in", Icon::Plus, false, t)
-            .tooltip(m.act_tip("放大", "zoom_in"))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.zoom_in(&ZoomIn, w, cx);
-            }))
-    };
-    let fit_btn = if fit_on {
-        icon_button_disabled(("fit", 1usize), Icon::Fit, true, t)
-            .tooltip(tip("当前已适应窗口", None))
-    } else {
-        icon_button(("fit", 0usize), Icon::Fit, false, t)
-            .tooltip(m.act_tip("适应窗口", "fit_image"))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.fit_image(&FitImage, w, cx);
-            }))
-    };
-    hstack(if compact { 1. } else { 2. })
-        .when(!narrow, |d| d.child(strip_btn).child(flip_btn))
-        .child(
-            icon_button("rotate", Icon::Rotate, false, t)
-                .tooltip(m.act_tip("顺时针旋转 90°", "rotate_cw"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.rotate_cw(&RotateCw, w, cx);
-                })),
-        )
-        .child(anchor_wrap(more_slot, more_btn))
-        .child(dock_sep(compact, t))
-        .child(zoom_out_btn)
-        .when(!compact, |d| d.child(zoom_readout))
-        .child(zoom_in_btn)
-        .child(fit_btn)
-        .when(!narrow && !compact, |d| {
-            d.child(
-                text_button("actual", "1:1", t)
-                    .tooltip(m.act_tip("原始大小", "toggle_image_size"))
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_image_size(&ToggleImageSize, w, cx);
-                    })),
-            )
-        })
-        .child(dock_sep(compact, t))
 }
 
 #[cfg(test)]

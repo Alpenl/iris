@@ -1,0 +1,133 @@
+{
+  "id": "example.daylight-studio",
+  "name": "晴日工作室",
+  "version": "0.0.11",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "纯声明式浅色 Theme v2、极简顶部/悬浮底栏布局与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "entry": null,
+  "permissions": [
+    "ui_theme"
+  ],
+  "theme": {
+    "name": "晴日工作室",
+    "mode": "light",
+    "window_bg": "#F7F8FA",
+    "panel": "#FFFFFF",
+    "hover": "#ECEFF4",
+    "selected": "#E3E8F0",
+    "line": "#C4CCD8",
+    "line_strong": "#9AA5B6",
+    "text": "#14181F",
+    "text_muted": "#2F3744",
+    "text_dim": "#454F5E",
+    "text_faint": "#556070",
+    "accent": "#B43B0A",
+    "overlay": "#FFFFFFF2",
+    "scrim": "#0F172A66",
+    "titlebar_bg": "#F7F8FA",
+    "dock_bg": "#FFFFFF",
+    "sidebar_bg": "#F3F5F8",
+    "card_bg": "#FFFFFF",
+    "timeline_track": "#D5DCE6",
+    "timeline_buffer": "#A5B1C2",
+    "timeline_fill": "#B43B0A",
+    "timeline_ab": "#14181F",
+    "timeline_marker": "#B43B0A",
+    "titlebar_height": 34.0,
+    "dock_height": 44.0,
+    "row_height": 28.0,
+    "corner_radius": 8.0,
+    "border_width": 1.0,
+    "density": "standard",
+    "icons": {
+      "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"7 5 19 12 7 19 7 5\"/></svg>",
+      "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"8.5\" y1=\"5\" x2=\"8.5\" y2=\"19\"/><line x1=\"15.5\" y1=\"5\" x2=\"15.5\" y2=\"19\"/></svg>",
+      "prev": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"6\" y1=\"5\" x2=\"6\" y2=\"19\"/><polygon points=\"18 5 9 12 18 19 18 5\"/></svg>",
+      "next": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"18\" y1=\"5\" x2=\"18\" y2=\"19\"/><polygon points=\"6 5 15 12 6 19 6 5\"/></svg>",
+      "volume": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"4 9 9 9 14 5 14 19 9 15 4 15 4 9\"/><path d=\"M17.5 8.5a5 5 0 0 1 0 7\"/><path d=\"M20 6a8.5 8.5 0 0 1 0 12\"/></svg>",
+      "volume-mute": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"4 9 9 9 14 5 14 19 9 15 4 15 4 9\"/><line x1=\"17\" y1=\"9\" x2=\"22\" y2=\"15\"/><line x1=\"22\" y1=\"9\" x2=\"17\" y2=\"15\"/></svg>",
+      "fullscreen": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"4 9 4 4 9 4\"/><polyline points=\"15 4 20 4 20 9\"/><polyline points=\"20 15 20 20 15 20\"/><polyline points=\"9 20 4 20 4 15\"/></svg>",
+      "fullscreen-exit": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"9 4 9 9 4 9\"/><polyline points=\"20 9 15 9 15 4\"/><polyline points=\"15 20 15 15 20 15\"/><polyline points=\"4 15 9 15 9 20\"/></svg>",
+      "subtitles": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"5\" width=\"18\" height=\"14\" rx=\"2\"/><line x1=\"7\" y1=\"12\" x2=\"13\" y2=\"12\"/><line x1=\"15\" y1=\"12\" x2=\"17\" y2=\"12\"/><line x1=\"7\" y1=\"15.5\" x2=\"17\" y2=\"15.5\"/></svg>",
+      "audio": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"4\" y1=\"10\" x2=\"4\" y2=\"14\"/><line x1=\"8\" y1=\"6\" x2=\"8\" y2=\"18\"/><line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"21\"/><line x1=\"16\" y1=\"7\" x2=\"16\" y2=\"17\"/><line x1=\"20\" y1=\"10\" x2=\"20\" y2=\"14\"/></svg>",
+      "settings": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"4\" y1=\"6\" x2=\"20\" y2=\"6\"/><line x1=\"4\" y1=\"12\" x2=\"20\" y2=\"12\"/><line x1=\"4\" y1=\"18\" x2=\"20\" y2=\"18\"/><circle cx=\"9\" cy=\"6\" r=\"2\"/><circle cx=\"15\" cy=\"12\" r=\"2\"/><circle cx=\"10\" cy=\"18\" r=\"2\"/></svg>",
+      "camera": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 8h3l1.5-2.5h7L17 8h3a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 8z\"/><circle cx=\"12\" cy=\"13.5\" r=\"3.5\"/></svg>",
+      "star": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"12 3.5 14.6 8.8 20.5 9.6 16.2 13.8 17.2 19.6 12 16.8 6.8 19.6 7.8 13.8 3.5 9.6 9.4 8.8 12 3.5\"/></svg>",
+      "star-fill": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><polygon points=\"12 3.5 14.6 8.8 20.5 9.6 16.2 13.8 17.2 19.6 12 16.8 6.8 19.6 7.8 13.8 3.5 9.6 9.4 8.8 12 3.5\"/></svg>"
+    }
+  },
+  "chrome": {
+    "hide_titlebar": false,
+    "floating_dock": true,
+    "show_titlebar_meta": false,
+    "compact_controls": false,
+    "layout": {
+      "titlebar": {
+        "visible": true,
+        "placement": "top_docked",
+        "timeline_style": "seam",
+        "rows": [
+          [
+            { "kind": "control", "id": "brand" },
+            { "kind": "separator" },
+            { "kind": "control", "id": "breadcrumb" },
+            { "kind": "spacer" },
+            { "kind": "control", "id": "preset_switcher", "priority": 1 },
+            { "kind": "control", "id": "always_on_top" },
+            { "kind": "control", "id": "settings" }
+          ]
+        ]
+      },
+      "dock_video": {
+        "visible": true,
+        "placement": "bottom_floating",
+        "floating_max_width": 600.0,
+        "timeline_style": "seam",
+        "rows": [
+          [
+            { "kind": "control", "id": "sidebar_toggle" },
+            { "kind": "control", "id": "prev_media", "priority": 1 },
+            { "kind": "control", "id": "play_pause" },
+            { "kind": "control", "id": "next_media", "priority": 1 },
+            { "kind": "control", "id": "time_readout" },
+            { "kind": "spacer" },
+            { "kind": "plugin_status_slot" },
+            { "kind": "control", "id": "volume", "style": "compact", "priority": 1 },
+            { "kind": "control", "id": "subtitles", "priority": 2 },
+            { "kind": "control", "id": "more_menu" },
+            { "kind": "control", "id": "fullscreen" }
+          ]
+        ]
+      },
+      "dock_photo": {
+        "visible": true,
+        "placement": "bottom_floating",
+        "floating_max_width": 580.0,
+        "timeline_style": "seam",
+        "rows": [
+          [
+            { "kind": "control", "id": "sidebar_toggle" },
+            { "kind": "control", "id": "prev_media" },
+            { "kind": "control", "id": "next_media" },
+            { "kind": "control", "id": "photo_counter" },
+            { "kind": "spacer" },
+            { "kind": "control", "id": "photo_filmstrip", "priority": 1 },
+            { "kind": "control", "id": "photo_rotate_cw", "priority": 1 },
+            { "kind": "control", "id": "photo_fit" },
+            { "kind": "control", "id": "favorite", "priority": 2 },
+            { "kind": "control", "id": "fullscreen" }
+          ]
+        ]
+      },
+      "sidebar_tabs": [
+        "files",
+        "sources",
+        "queue",
+        "plugins"
+      ],
+      "osd_anchor": "top_center"
+    }
+  }
+}

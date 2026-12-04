@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -57,11 +58,32 @@ impl<'de> Deserialize<'de> for Color {
     }
 }
 
-/// Runtime visual theme palette (`#RRGGBB` / `#RRGGBBAA`) and layout metrics.
+/// Visual theme polarity hint for built-in and plugin themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Global control density multiplier hint for themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+/// Runtime visual theme palette (`#RRGGBB` / `#RRGGBBAA`), component colours,
+/// layout metrics, typography hints, and validated static SVG icon overrides.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiThemeSpec {
     pub name: Option<String>,
+    pub mode: Option<ThemeMode>,
     pub window_bg: Option<String>,
     pub panel: Option<String>,
     pub hover: Option<String>,
@@ -75,22 +97,42 @@ pub struct UiThemeSpec {
     pub accent: Option<String>,
     pub overlay: Option<String>,
     pub scrim: Option<String>,
+    // Component-level color overrides (Theme v2)
+    pub titlebar_bg: Option<String>,
+    pub dock_bg: Option<String>,
+    pub sidebar_bg: Option<String>,
+    pub card_bg: Option<String>,
+    pub timeline_track: Option<String>,
+    pub timeline_buffer: Option<String>,
+    pub timeline_fill: Option<String>,
+    pub timeline_ab: Option<String>,
+    pub timeline_marker: Option<String>,
+    // Metrics & typography
     pub titlebar_height: Option<f32>,
     pub dock_height: Option<f32>,
     pub row_height: Option<f32>,
     pub corner_radius: Option<f32>,
+    pub border_width: Option<f32>,
+    pub density: Option<ControlDensity>,
+    pub ui_font: Option<String>,
+    pub mono_font: Option<String>,
+    /// Safe static SVG icon overrides keyed by host icon name (e.g. `"play"`, `"pause"`).
+    pub icons: BTreeMap<String, String>,
 }
 
+use crate::layout::ShellLayoutSpec;
+use crate::source::RemoteResource;
+
 /// Runtime window and control-bar structural customization (`hide_titlebar`,
-/// `floating_dock`, `show_titlebar_meta`, `compact_controls`, `hidden_dock_buttons`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `floating_dock`, `show_titlebar_meta`, `compact_controls`, and declarative `layout`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChromeLayoutSpec {
     pub hide_titlebar: Option<bool>,
     pub floating_dock: Option<bool>,
     pub show_titlebar_meta: Option<bool>,
     pub compact_controls: Option<bool>,
-    pub hidden_dock_buttons: Vec<String>,
+    pub layout: Option<ShellLayoutSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +238,8 @@ pub enum Widget {
         #[serde(default)]
         active: bool,
         action_id: String,
+        #[serde(default)]
+        thumbnail: Option<RemoteResource>,
     },
     /// Monochrome 2D pixel grid (`rows` of `'1'`/`'0'` or `'#'`/`' '`), e.g. for QR codes or patterns.
     PixelGrid {
@@ -293,4 +337,55 @@ pub struct ToolbarButton {
     #[serde(default)]
     pub accent: bool,
     pub action_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Widget;
+    use crate::source::RemoteResource;
+    use crate::v2::Id;
+
+    #[test]
+    fn list_item_thumbnail_is_backwards_compatible_and_roundtrips() {
+        let legacy_json =
+            r#"{"kind":"list_item","id":"ep1","title":"Episode 1","action_id":"play_ep1"}"#;
+        let legacy: Widget = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy,
+            Widget::ListItem {
+                id: "ep1".into(),
+                title: "Episode 1".into(),
+                subtitle: None,
+                badge: None,
+                active: false,
+                action_id: "play_ep1".into(),
+                thumbnail: None,
+            }
+        );
+
+        let with_thumb = Widget::ListItem {
+            id: "ep2".into(),
+            title: "Episode 2".into(),
+            subtitle: Some("1080p".into()),
+            badge: Some("NEW".into()),
+            active: true,
+            action_id: "play_ep2".into(),
+            thumbnail: Some(RemoteResource {
+                url: "https://cdn.example.com/thumb.jpg".into(),
+                headers: vec![("Referer".into(), "https://example.com/".into())],
+                origin_grant: Some(Id(42)),
+            }),
+        };
+        let encoded = serde_json::to_string(&with_thumb).unwrap();
+        let decoded: Widget = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_thumb);
+
+        // Strict deny_unknown_fields on both ListItem and nested RemoteResource.
+        assert!(
+            serde_json::from_str::<Widget>(
+                r#"{"kind":"list_item","id":"ep3","title":"Ep 3","action_id":"play","thumbnail":{"url":"https://cdn.example.com/a.jpg","origin_grant":null,"extra":1}}"#,
+            )
+            .is_err()
+        );
+    }
 }

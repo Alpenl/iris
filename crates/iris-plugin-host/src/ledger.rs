@@ -5,7 +5,7 @@ use iris_base::rt::budget;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -36,6 +36,68 @@ pub(crate) enum Resource {
 }
 
 impl Resource {
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::WasmBytes,
+        Self::HostBytes,
+        Self::TempBytes,
+        Self::OverlayBytes,
+        Self::ControlStore,
+        Self::StreamStore,
+        Self::Task,
+        Self::Handle,
+        Self::Http,
+        Self::ControlHttp,
+        Self::WebSocket,
+        Self::Tcp,
+        Self::StreamRead,
+        Self::FileHash,
+        Self::Dns,
+        Self::Auth,
+        Self::PlaybackSession,
+        Self::StreamEntry,
+        Self::RelayWorker,
+        Self::OverlayCues,
+        Self::EnhancementTrack,
+    ];
+
+    pub(crate) const fn is_core_quota(self) -> bool {
+        matches!(
+            self,
+            Self::WasmBytes
+                | Self::HostBytes
+                | Self::TempBytes
+                | Self::Task
+                | Self::Handle
+                | Self::Http
+        )
+    }
+
+    pub(crate) const fn display_meta(self) -> (&'static str, bool) {
+        match self {
+            Self::WasmBytes => ("Wasm 内存", true),
+            Self::HostBytes => ("宿主内存", true),
+            Self::TempBytes => ("临时磁盘", true),
+            Self::OverlayBytes => ("叠层内存", true),
+            Self::ControlStore => ("控制实例", false),
+            Self::StreamStore => ("流实例", false),
+            Self::Task => ("异步任务", false),
+            Self::Handle => ("活跃句柄", false),
+            Self::Http => ("HTTP 连接", false),
+            Self::ControlHttp => ("控制 HTTP", false),
+            Self::WebSocket => ("WebSocket", false),
+            Self::Tcp => ("TCP 连接", false),
+            Self::StreamRead => ("流读取", false),
+            Self::FileHash => ("文件校验", false),
+            Self::Dns => ("DNS 解析", false),
+            Self::Auth => ("认证回调", false),
+            Self::PlaybackSession => ("播放会话", false),
+            Self::StreamEntry => ("流清单条目", false),
+            Self::RelayWorker => ("中继线程", false),
+            Self::OverlayCues => ("弹幕/叠层条数", false),
+            Self::EnhancementTrack => ("外挂轨道", false),
+        }
+    }
+
     fn limits(self) -> (u64, u64) {
         match self {
             Self::WasmBytes => (512 << 20, 1024 << 20),
@@ -227,7 +289,7 @@ impl Ledger {
     }
 
     pub(crate) fn used(&self, owner: Option<&str>, kind: Resource) -> u64 {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match owner {
             Some(owner) => state
                 .plugins
@@ -237,6 +299,26 @@ impl Ledger {
                 .unwrap_or(0),
             None => state.global.get(&kind).copied().unwrap_or(0),
         }
+    }
+
+    /// Snapshots live per-plugin resource reservations alongside per-plugin limits
+    /// for all core quotas plus any currently non-zero specialized resource.
+    pub(crate) fn owner_quotas(&self, owner: &str) -> Vec<(Resource, u64, u64)> {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let counts = state.plugins.get(owner);
+        Resource::ALL
+            .iter()
+            .copied()
+            .filter_map(|kind| {
+                let used = counts.and_then(|p| p.get(&kind)).copied().unwrap_or(0);
+                if kind.is_core_quota() || used > 0 {
+                    let (per_plugin, _) = kind.limits();
+                    Some((kind, used, per_plugin))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 
@@ -303,5 +385,59 @@ mod tests {
         assert!(ledger.reserve("stream", &[(Resource::Http, 8)]).is_ok());
         drop(holds);
         assert_eq!(ledger.used(None, Resource::Http), 0);
+    }
+
+    #[test]
+    fn owner_quotas_reports_core_and_active_resources_and_drops_on_release() {
+        let ledger = Ledger::default();
+        let initial = ledger.owner_quotas("inst-a");
+        assert_eq!(initial.len(), 6);
+        assert!(
+            initial
+                .iter()
+                .all(|(k, used, limit)| { k.is_core_quota() && *used == 0 && *limit > 0 })
+        );
+
+        let hold = ledger
+            .reserve(
+                "inst-a",
+                &[
+                    (Resource::HostBytes, 4 << 20),
+                    (Resource::Task, 2),
+                    (Resource::OverlayCues, 150),
+                ],
+            )
+            .unwrap();
+        let active = ledger.owner_quotas("inst-a");
+        assert_eq!(active.len(), 7);
+        assert!(
+            active
+                .iter()
+                .any(|&(k, used, _)| k == Resource::HostBytes && used == 4 << 20)
+        );
+        assert!(
+            active
+                .iter()
+                .any(|&(k, used, _)| k == Resource::Task && used == 2)
+        );
+        assert!(
+            active
+                .iter()
+                .any(|&(k, used, limit)| k == Resource::OverlayCues
+                    && used == 150
+                    && limit == 10_000)
+        );
+        // Other owners remain isolated.
+        assert!(
+            ledger
+                .owner_quotas("inst-b")
+                .iter()
+                .all(|(_, used, _)| *used == 0)
+        );
+
+        drop(hold);
+        let after = ledger.owner_quotas("inst-a");
+        assert_eq!(after.len(), 6);
+        assert!(after.iter().all(|(_, used, _)| *used == 0));
     }
 }

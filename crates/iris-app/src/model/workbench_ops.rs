@@ -5,7 +5,8 @@
 
 use std::time::Instant;
 
-use iris_api::UiThemeSpec;
+use iris_api::{BarPlacement, OsdAnchor, ShellLayoutSpec, SidebarTabId, UiThemeSpec};
+use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::player::Command;
 use iris_core::preset::{PresetCaptureScope, PresetLayout, SidebarMode};
 use iris_core::settings::{AutoUpdateMode, Hwdec, OnEof, SubLang};
@@ -13,7 +14,10 @@ use iris_core::settings::{AutoUpdateMode, Hwdec, OnEof, SubLang};
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, SessionPort};
 use crate::plugins::PluginBatchOutcome;
-use crate::workbench::WorkbenchDomainChanges;
+use crate::workbench::{
+    BackupImportOutcome, WorkbenchDomainChanges, builtin_shell_layout, core_to_api_osd_anchor,
+    merge_shell_layout, validate_shell_layout,
+};
 
 /// Combined multi-domain outcome of switching workspace presets (`activate_preset`).
 #[derive(Debug)]
@@ -64,7 +68,19 @@ impl<S> AppModel<S> {
 
     pub fn effective_hide_titlebar(&self) -> bool {
         let (_, chrome) = self.plugins.active_ui_overrides();
-        chrome.and_then(|c| c.hide_titlebar).unwrap_or(false)
+        if let Some(hide) = chrome.and_then(|c| c.hide_titlebar) {
+            return hide;
+        }
+        if let Some(custom_vis) = self
+            .workbench
+            .layout
+            .custom()
+            .and_then(|c| c.titlebar.as_ref())
+            .map(|b| !b.visible)
+        {
+            return custom_vis;
+        }
+        self.workbench.settings.hide_titlebar
     }
 
     pub fn effective_floating_dock(&self) -> bool {
@@ -88,22 +104,109 @@ impl<S> AppModel<S> {
             .unwrap_or(self.workbench.settings.compact_controls)
     }
 
-    pub fn is_dock_button_hidden(&self, button_id: &str) -> bool {
-        if self
+    /// Resolves the merged declarative shell layout in priority order:
+    /// `template ← plugin chrome.layout ← active preset shell_layout ← user layout.json`.
+    pub fn effective_shell_layout(&self) -> ShellLayoutSpec {
+        let mut spec = builtin_shell_layout(&self.workbench.settings.layout_template);
+        let (_, chrome) = self.plugins.active_ui_overrides();
+        if let Some(plugin_layout) = chrome.as_ref().and_then(|c| c.layout.as_ref()) {
+            merge_shell_layout(&mut spec, plugin_layout);
+        }
+        if let Some(preset) = self
             .workbench
-            .settings
-            .hidden_dock_buttons
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(button_id))
+            .presets
+            .get(&self.workbench.settings.active_preset)
+            && let Some(raw_layout) = preset.layout.as_ref().and_then(|l| l.shell_layout.as_ref())
+            && let Ok(parsed) = serde_json::from_value::<ShellLayoutSpec>(raw_layout.clone())
+            && validate_shell_layout(&parsed).is_ok()
         {
-            return true;
+            merge_shell_layout(&mut spec, &parsed);
+        }
+        let has_custom_dock_video = self
+            .workbench
+            .layout
+            .custom()
+            .is_some_and(|c| c.dock_video.is_some());
+        let has_custom_dock_audio = self
+            .workbench
+            .layout
+            .custom()
+            .is_some_and(|c| c.dock_audio.is_some());
+        let has_custom_dock_photo = self
+            .workbench
+            .layout
+            .custom()
+            .is_some_and(|c| c.dock_photo.is_some());
+        if let Some(user_layout) = self.workbench.layout.custom() {
+            merge_shell_layout(&mut spec, user_layout);
+        }
+        // Keep `floating_dock` setting synchronized when the bar placement wasn't explicitly overridden in `layout.json`.
+        let floating = self.effective_floating_dock();
+        for (bar_opt, has_custom) in [
+            (&mut spec.dock_video, has_custom_dock_video),
+            (&mut spec.dock_audio, has_custom_dock_audio),
+            (&mut spec.dock_photo, has_custom_dock_photo),
+        ] {
+            if !has_custom && let Some(bar) = bar_opt.as_mut() {
+                bar.placement = match (bar.placement, floating) {
+                    (BarPlacement::TopDocked | BarPlacement::TopFloating, true) => {
+                        BarPlacement::TopFloating
+                    }
+                    (BarPlacement::TopDocked | BarPlacement::TopFloating, false) => {
+                        BarPlacement::TopDocked
+                    }
+                    (_, true) => BarPlacement::BottomFloating,
+                    (_, false) => BarPlacement::BottomDocked,
+                };
+            }
+        }
+        if let Some(tb) = spec.titlebar.as_mut()
+            && self.effective_hide_titlebar()
+        {
+            tb.visible = false;
+        }
+        spec.osd_anchor = Some(self.effective_osd_anchor());
+        spec
+    }
+
+    pub fn effective_osd_anchor(&self) -> OsdAnchor {
+        if let Some(anchor) = self.workbench.layout.custom().and_then(|c| c.osd_anchor) {
+            return anchor;
         }
         let (_, chrome) = self.plugins.active_ui_overrides();
-        chrome.is_some_and(|c| {
-            c.hidden_dock_buttons
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(button_id))
-        })
+        if let Some(anchor) = chrome
+            .as_ref()
+            .and_then(|c| c.layout.as_ref())
+            .and_then(|l| l.osd_anchor)
+        {
+            return anchor;
+        }
+        core_to_api_osd_anchor(self.workbench.settings.osd_anchor)
+    }
+
+    pub fn write_blocked_configs(&self) -> Vec<&'static str> {
+        let mut blocked = self.workbench.write_blocked_configs();
+        if self.catalog.locations().is_write_blocked() {
+            blocked.push("locations.json");
+        }
+        blocked
+    }
+
+    /// Exports selected user configuration sections into a portable UTF-8 JSON backup bundle.
+    pub fn export_profile_bundle_json(
+        &self,
+        app_version: &str,
+        selection: BackupSelection,
+    ) -> Result<String, BackupError> {
+        self.workbench
+            .export_profile_bundle_json(app_version, selection, self.catalog.bookmarks())
+    }
+
+    pub fn effective_sidebar_tabs(&self) -> Vec<SidebarTabId> {
+        self.effective_shell_layout()
+            .sidebar_tabs
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| SidebarTabId::ALL.to_vec())
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
@@ -380,6 +483,54 @@ impl<S: SessionPort> AppModel<S> {
             plugin_outcome,
             workbench,
         }
+    }
+
+    /// Atomically validates and restores selected configuration sections from a portable backup
+    /// bundle, reconciling playback settings, locale, catalog sort order, and plugin themes.
+    pub fn import_profile_bundle_bytes(
+        &mut self,
+        bytes: &[u8],
+        selection: BackupSelection,
+        now: Instant,
+    ) -> Result<(BackupImportOutcome, PluginBatchOutcome), BackupError> {
+        let mut outcome = self.workbench.import_profile_bundle_bytes(
+            bytes,
+            selection,
+            self.catalog.locations_mut(),
+        )?;
+        let mut plugin_outcome = PluginBatchOutcome::default();
+        if outcome.settings_changed {
+            if outcome.workbench.locale_changed {
+                let tag = self.system_locale_tag.clone();
+                let _ = self.set_system_locale_tag(tag);
+            }
+            let active_settings = self.workbench.settings.clone();
+            self.playback.session_mut().apply_settings(&active_settings);
+            if (self.catalog.sort_by(), self.catalog.sort_order())
+                != (active_settings.sort_by, active_settings.sort_order)
+            {
+                let cur_uri = self.playback.session().current_media_uri();
+                let cur_local = self.playback.session().current();
+                self.catalog.set_sort(
+                    active_settings.sort_by,
+                    active_settings.sort_order,
+                    &self.plugins,
+                    cur_uri.as_ref(),
+                    cur_local,
+                );
+            }
+            if !outcome.deferred_plugin_commands.is_empty() {
+                let cmds = outcome.deferred_plugin_commands.clone();
+                let out =
+                    self.with_plugin_ctx(|ctrl, ctx| ctrl.queue_deferred_commands(ctx, cmds, now));
+                plugin_outcome.merge(out);
+                self.reconcile_plugin_outcome(&mut plugin_outcome);
+            }
+            if self.reconcile_missing_plugin_theme() {
+                outcome.workbench.theme_changed = true;
+            }
+        }
+        Ok((outcome, plugin_outcome))
     }
 
     pub(super) fn reconcile_missing_plugin_theme(&mut self) -> bool {

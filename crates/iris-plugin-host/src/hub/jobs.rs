@@ -3,6 +3,7 @@ use super::{
     worker::{PendingReview, Plugin, Worker},
 };
 use crate::{
+    diagnostics::DiagnosticSource,
     installation::{GithubUpgradeDecision, Installed, Review},
     ledger::{Reservation, Resource},
     runtime::{Control, Setup},
@@ -42,6 +43,8 @@ pub(super) enum Work {
     Installed {
         window: Id,
         id: Id,
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        dev_source: Option<PathBuf>,
         result: Result<(Installed, Option<Arc<Manifest>>), ErrorCode>,
     },
     Uninstalled {
@@ -58,6 +61,19 @@ pub(super) enum Work {
         window: Id,
         plugin: String,
         result: Result<Installed, ErrorCode>,
+    },
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    DevReloaded {
+        window: Id,
+        plugin: String,
+        path: PathBuf,
+        result: Result<
+            (
+                crate::installation::DevReloadDecision,
+                Option<Arc<Manifest>>,
+            ),
+            ErrorCode,
+        >,
     },
 }
 impl Worker {
@@ -205,6 +221,8 @@ impl Worker {
             Work::Reviewed { id, result } => {
                 let Some(pending) = self.reviews.get_mut(&id) else {
                     self.review_slots.remove(&id);
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    self.dev_review_sources.remove(&id);
                     return;
                 };
                 let window = pending.window;
@@ -240,6 +258,8 @@ impl Worker {
                             Err(error) => {
                                 self.reviews.remove(&id);
                                 self.review_slots.remove(&id);
+                                #[cfg(any(debug_assertions, feature = "devtools"))]
+                                self.dev_review_sources.remove(&id);
                                 self.error(window, None, Some(id), error, None);
                             }
                         }
@@ -247,14 +267,24 @@ impl Worker {
                     Err(error) => {
                         self.reviews.remove(&id);
                         self.review_slots.remove(&id);
+                        #[cfg(any(debug_assertions, feature = "devtools"))]
+                        self.dev_review_sources.remove(&id);
                         self.error(window, None, Some(id), error, None);
                     }
                 }
             }
-            Work::Installed { window, id, result } => {
+            Work::Installed {
+                window,
+                id,
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                dev_source,
+                result,
+            } => {
                 self.review_slots.remove(&id);
                 match result {
                     Ok((record, manifest)) => {
+                        #[cfg(any(debug_assertions, feature = "devtools"))]
+                        self.set_dev_source(&record.plugin_id, dev_source);
                         if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
                             state.stop();
                             if let Some(control) = state.control.take()
@@ -313,6 +343,9 @@ impl Worker {
                             }
                         }
                         self.config.disabled.remove(&plugin);
+                        self.config.runtime.resources.diagnostics.remove(&plugin);
+                        #[cfg(any(debug_assertions, feature = "devtools"))]
+                        self.set_dev_source(&plugin, None);
                         self.dirty = true;
                         if let Some(win) = self.active_window(window)
                             && let Err(err) = win.inbox.push(Notice::Uninstalled(plugin))
@@ -336,6 +369,13 @@ impl Worker {
                 plugin,
                 result,
             } => self.on_github_policy_updated(window, &plugin, result),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            Work::DevReloaded {
+                window,
+                plugin,
+                path,
+                result,
+            } => self.on_dev_reloaded(window, &plugin, path, result),
         }
     }
     fn scanned(&mut self, result: Result<super::super::official::BootstrapScan, ErrorCode>) {
@@ -358,6 +398,8 @@ impl Worker {
             .cloned()
             .collect();
         for id in removed_ids {
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            self.set_dev_source(&id, None);
             if let Some(mut plugin) = self.plugins.remove(&id) {
                 plugin.stop();
                 if let Some(control) = plugin.control.take()
@@ -512,6 +554,12 @@ impl Worker {
                         state.control = Some(control);
                         state.status = PluginStatus::Failed(error);
                         state.failure = Some(error);
+                        self.config.runtime.resources.diagnostics.record_error(
+                            id,
+                            DiagnosticSource::HostError,
+                            error,
+                            &format!("插件绑定预留配额失败 ({error:?})"),
+                        );
                     }
                 }
             }
@@ -521,6 +569,16 @@ impl Worker {
                 } else {
                     state.status = PluginStatus::Failed(error);
                     state.failure = Some(error);
+                    self.config
+                        .runtime
+                        .resources
+                        .diagnostics
+                        .record_fallback_error(
+                            id,
+                            DiagnosticSource::HostError,
+                            error,
+                            &format!("插件加载失败 ({error:?})"),
+                        );
                 }
             }
         }

@@ -1,0 +1,1022 @@
+//! User settings, kept in a small `key = value` file:
+//! macOS `~/Library/Application Support/Iris/settings.conf`,
+//! Windows `%APPDATA%\Iris\settings.conf`. `IRIS_SETTINGS` overrides the path.
+
+mod parse;
+mod types;
+
+use std::path::{Path, PathBuf};
+
+use crate::fs_util;
+use crate::library::{SortBy, SortOrder};
+pub use crate::locale::AppLocale;
+
+use parse::{
+    WINDOW_HEIGHT, WINDOW_WIDTH, join_id_list, list_id, parse_bool, parse_finite,
+    preserved_unknown_entries, sanitize_line_value, validate_conf_text,
+};
+use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_PRESET_ID, DEFAULT_THEME_ID};
+
+pub use parse::sanitize_sub_font;
+pub use types::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,
+    DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_LAYOUT_TEMPLATE,
+    DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+    DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, Hwdec,
+    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY,
+    MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET,
+    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED,
+    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
+    MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat, Side,
+    SideButtonsMode, SubLang, VideoEqProfile, VideoWheel, WheelAction, sub_back_color_hex,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Which edge the directory sits on, docked and in the fullscreen popup.
+    pub directory_side: Side,
+    /// Width of the directory panel in logical pixels.
+    pub directory_width: f32,
+    /// Whether the directory starts expanded in windowed mode.
+    pub directory_open: bool,
+    /// Remember and restore the windowed dimensions across launches.
+    pub remember_window_size: bool,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
+    pub volume: Option<f64>,
+    pub speed: Option<f64>,
+    /// Restore the last playback speed on launch (otherwise start at 1.0x).
+    pub remember_speed: bool,
+    pub on_eof: OnEof,
+    /// Seek step in seconds for Left / Right keys.
+    pub seek_step: f64,
+    pub hwdec: Hwdec,
+    /// Resume videos from their last recorded position.
+    pub resume_playback: bool,
+    pub sub_lang: SubLang,
+    /// Subtitle font scale multiplier (mpv `sub-scale`).
+    pub sub_scale: f64,
+    /// Vertical subtitle position in percent (`0` top ..= `100` bottom, mpv `sub-pos`).
+    pub sub_pos: i64,
+    /// Optional custom subtitle font family name (empty uses mpv default `sans-serif`).
+    pub sub_font: String,
+    /// Subtitle outline/border thickness (`0.0..=6.0`, mpv `sub-border-size`).
+    pub sub_border_size: f64,
+    /// Subtitle drop-shadow offset (`0.0..=4.0`, mpv `sub-shadow-offset`).
+    pub sub_shadow_offset: f64,
+    /// Subtitle background box opacity in percent (`0..=100`, mapped to mpv `sub-back-color`).
+    pub sub_back_opacity: u8,
+    /// How custom subtitle styling interacts with ASS/SSA scripts (`mpv sub-ass-override`).
+    pub sub_ass_override: AssOverride,
+    /// Video deinterlacing mode (`mpv deinterlace`).
+    pub deinterlace: DeinterlaceMode,
+    /// Audio channel layout downmix mode (`mpv audio-channels`).
+    pub audio_channels: AudioChannelsMode,
+    /// Safe static `lavfi` audio EQ / loudness preset (`mpv af`).
+    pub audio_eq_preset: AudioEqPreset,
+    /// Mouse wheel action over the video viewport.
+    pub video_wheel: VideoWheel,
+    /// Action when scrolling with Ctrl (Windows) / Cmd (macOS) held.
+    pub ctrl_wheel: WheelAction,
+    /// Action when scrolling with Shift held.
+    pub shift_wheel: WheelAction,
+    /// Mouse middle-click action over the viewport.
+    pub middle_click: MouseAction,
+    /// Double-click action over video/audio viewport.
+    pub video_double_click: MouseAction,
+    /// Mouse side buttons (Back / Forward) action.
+    pub side_buttons: SideButtonsMode,
+    /// Single-click on the video viewport pauses / resumes playback.
+    pub single_click_pause: bool,
+    /// Double-clicking a photo toggles 1:1 actual size (otherwise fullscreen).
+    pub photo_double_click_actual: bool,
+    /// Milliseconds of idle mouse before hiding fullscreen chrome.
+    pub fullscreen_hide_ms: u64,
+    /// Default view when opening a photo.
+    pub photo_default: PhotoDefault,
+    /// Directory sort criterion and direction.
+    pub sort_by: SortBy,
+    pub sort_order: SortOrder,
+    /// Include subtitles when taking screenshots.
+    pub screenshot_subs: bool,
+    /// Output image format for screenshots (`png` / `jpg` / `webp`).
+    pub screenshot_format: ScreenshotFormat,
+    /// Optional custom screenshot save directory (empty uses platform Pictures/Desktop default).
+    pub screenshot_dir: String,
+    /// Keep window floating above other apps.
+    pub always_on_top: bool,
+    /// Show bottom thumbnail filmstrip when browsing photos.
+    pub photo_filmstrip: bool,
+    /// Plugin IDs explicitly disabled by the user.
+    pub disabled_plugins: Vec<String>,
+    /// Active UI color/chrome theme ID (built-in or plugin-provided).
+    pub theme_id: String,
+    /// Active workspace layout/scene preset ID.
+    pub active_preset: String,
+    /// Render the control bar as a floating dock even in windowed mode.
+    pub floating_dock: bool,
+    /// Hide the top window titlebar in windowed mode (hover top edge or use Esc / menu to restore).
+    pub hide_titlebar: bool,
+    /// Show media resolution and codec metadata in the titlebar.
+    pub show_titlebar_meta: bool,
+    /// Prefer compact control bar density.
+    pub compact_controls: bool,
+    /// Active built-in declarative shell layout template (`"iris_default"`, `"iina_floating"`, `"potplayer_dual"`, `"minimal"`).
+    pub layout_template: String,
+    /// Viewport anchor position for transient OSD and toast banners.
+    pub osd_anchor: OsdAnchor,
+    /// Preferred audio output device name (`"auto"` by default).
+    pub audio_device: String,
+    /// Allow software volume gain up to 150% (`mpv volume-max`).
+    pub volume_boost: bool,
+    /// Preserve audio pitch when playback speed is not 1.0x (`mpv audio-pitch-correction`).
+    pub audio_pitch_correction: bool,
+    /// Global UI typography & control height scale multiplier (`0.85`..=`1.35`).
+    pub ui_font_scale: f32,
+    /// Optional custom UI font family name (empty uses built-in Space Grotesk).
+    pub ui_font: String,
+    /// Optional custom monospace font family name (empty uses built-in IBM Plex Mono).
+    pub mono_font: String,
+    /// Automatic client update check and background download policy.
+    pub auto_update: AutoUpdateMode,
+    /// UI language preference (`system`, `zh-hans`, or `en`).
+    pub locale: AppLocale,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            directory_side: Side::Left,
+            directory_width: DEFAULT_DIRECTORY_WIDTH,
+            directory_open: true,
+            remember_window_size: true,
+            window_width: None,
+            window_height: None,
+            volume: None,
+            speed: None,
+            remember_speed: true,
+            on_eof: OnEof::Pause,
+            seek_step: 5.,
+            hwdec: Hwdec::AutoSafe,
+            resume_playback: true,
+            sub_lang: SubLang::ZhHans,
+            sub_scale: DEFAULT_SUB_SCALE,
+            sub_pos: DEFAULT_SUB_POS,
+            sub_font: String::new(),
+            sub_border_size: DEFAULT_SUB_BORDER_SIZE,
+            sub_shadow_offset: DEFAULT_SUB_SHADOW_OFFSET,
+            sub_back_opacity: DEFAULT_SUB_BACK_OPACITY,
+            sub_ass_override: AssOverride::No,
+            deinterlace: DeinterlaceMode::Auto,
+            audio_channels: AudioChannelsMode::AutoSafe,
+            audio_eq_preset: AudioEqPreset::Flat,
+            video_wheel: VideoWheel::Volume,
+            ctrl_wheel: WheelAction::Zoom,
+            shift_wheel: WheelAction::Seek,
+            middle_click: MouseAction::ToggleFullscreen,
+            video_double_click: MouseAction::ToggleFullscreen,
+            side_buttons: SideButtonsMode::MediaPrevNext,
+            single_click_pause: true,
+            photo_double_click_actual: true,
+            fullscreen_hide_ms: DEFAULT_FULLSCREEN_HIDE_MS,
+            photo_default: PhotoDefault::Fit,
+            sort_by: SortBy::Name,
+            sort_order: SortOrder::Asc,
+            screenshot_subs: true,
+            screenshot_format: ScreenshotFormat::Png,
+            screenshot_dir: String::new(),
+            always_on_top: false,
+            photo_filmstrip: true,
+            disabled_plugins: Vec::new(),
+            theme_id: DEFAULT_THEME_ID.into(),
+            active_preset: DEFAULT_PRESET_ID.into(),
+            floating_dock: false,
+            hide_titlebar: false,
+            show_titlebar_meta: true,
+            compact_controls: false,
+            layout_template: DEFAULT_LAYOUT_TEMPLATE.into(),
+            osd_anchor: OsdAnchor::TopCenter,
+            audio_device: DEFAULT_AUDIO_DEVICE.into(),
+            volume_boost: false,
+            audio_pitch_correction: true,
+            ui_font_scale: DEFAULT_UI_FONT_SCALE,
+            ui_font: String::new(),
+            mono_font: String::new(),
+            auto_update: AutoUpdateMode::AutoDownload,
+            locale: AppLocale::System,
+        }
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("IRIS_SETTINGS") {
+        return Some(PathBuf::from(p));
+    }
+    fs_util::data_dir().map(|d| d.join("settings.conf"))
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    fs_util::data_dir()
+}
+
+/// Result of loading `settings.conf` with Fail-Closed write protection state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsLoad {
+    pub settings: Settings,
+    pub write_blocked: bool,
+    pub error: Option<String>,
+}
+
+impl Settings {
+    /// Maximum allowed playback volume (`150.0` when `volume_boost` is enabled, otherwise `100.0`).
+    pub const fn max_volume(&self) -> f64 {
+        if self.volume_boost {
+            BOOST_MAX_VOLUME
+        } else {
+            DEFAULT_MAX_VOLUME
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::load_checked().settings
+    }
+
+    pub fn load_checked() -> SettingsLoad {
+        path().map_or_else(
+            || SettingsLoad {
+                settings: Self::default(),
+                write_blocked: false,
+                error: None,
+            },
+            |p| Self::load_from_checked(&p),
+        )
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        Self::load_from_checked(path).settings
+    }
+
+    pub fn load_from_checked(path: &Path) -> SettingsLoad {
+        let s = Self::default();
+        let text = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return SettingsLoad {
+                    settings: s,
+                    write_blocked: false,
+                    error: None,
+                };
+            }
+            Err(e) => {
+                log::warn!(
+                    "reading settings from {} failed ({e}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                return SettingsLoad {
+                    settings: s,
+                    write_blocked: true,
+                    error: Some(format!("读取失败：{e}")),
+                };
+            }
+        };
+        let s = match Self::parse_conf_text(&text) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                log::warn!(
+                    "parsing settings from {} failed ({reason}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                return SettingsLoad {
+                    settings: s,
+                    write_blocked: true,
+                    error: Some(reason),
+                };
+            }
+        };
+        SettingsLoad {
+            settings: s,
+            write_blocked: false,
+            error: None,
+        }
+    }
+
+    /// Validates and parses raw `settings.conf` text into a [`Settings`] value.
+    pub fn parse_conf_text(text: &str) -> Result<Self, String> {
+        validate_conf_text(text)?;
+        let mut s = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            // Unknown keys, including the legacy network keys (`proxy_mode`, `proxy_url`,
+            // `fake_ip_doh_fallback`, `doh_resolvers`) of older files, are ignored.
+            if let Some(field) = FIELDS.iter().find(|f| f.key == k.trim()) {
+                (field.load)(&mut s, v.trim());
+            }
+        }
+        Ok(s)
+    }
+
+    /// Serializes all known fields to canonical `settings.conf` text (without disk-only unknown keys).
+    pub fn to_conf_text(&self) -> String {
+        let mut text = String::new();
+        for field in FIELDS {
+            if let Some(value) = (field.save)(self) {
+                text.push_str(field.key);
+                text.push_str(" = ");
+                text.push_str(&value);
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    pub fn save(&self) {
+        let Some(p) = path() else { return };
+        if let Err(e) = self.save_to(&p) {
+            log::error!("saving settings to {} failed: {e}", p.display());
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let unknown = preserved_unknown_entries(path, |key| FIELDS.iter().any(|f| f.key == key))?;
+        let mut text = self.to_conf_text();
+        for (key, value) in unknown {
+            text.push_str(&key);
+            text.push_str(" = ");
+            text.push_str(&value);
+            text.push('\n');
+        }
+        fs_util::atomic_write(path, &text)
+    }
+}
+
+/// One `settings.conf` key: how its value is parsed into, and written from, [`Settings`].
+/// `save` returns `None` to omit the line. Invalid values leave the current value unchanged
+/// unless the field's `load` says otherwise.
+struct Field {
+    key: &'static str,
+    load: fn(&mut Settings, &str),
+    save: fn(&Settings) -> Option<String>,
+}
+
+macro_rules! field {
+    ($name:ident: bool) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Some(b) = parse_bool(v) {
+                    s.$name = b;
+                }
+            },
+            save: |s| Some(s.$name.to_string()),
+        }
+    };
+    ($name:ident: enum) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Some(x) = ConfEnum::from_conf(v) {
+                    s.$name = x;
+                }
+            },
+            save: |s| Some(s.$name.conf_name().to_owned()),
+        }
+    };
+    ($name:ident: text or $default:expr) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                let clean = sanitize_line_value(v);
+                if !clean.is_empty() {
+                    s.$name = clean;
+                }
+            },
+            save: |s| {
+                let clean = sanitize_line_value(&s.$name);
+                Some(if clean.is_empty() {
+                    $default.to_owned()
+                } else {
+                    clean
+                })
+            },
+        }
+    };
+    ($name:ident: opt_text max $max:expr) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                let clean = sanitize_line_value(v);
+                if clean.len() <= $max {
+                    s.$name = clean;
+                }
+            },
+            save: |s| {
+                let clean = sanitize_line_value(&s.$name);
+                (!clean.is_empty() && clean.len() <= $max).then_some(clean)
+            },
+        }
+    };
+    ($name:ident: ids) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| s.$name = v.split(',').filter_map(list_id).map(String::from).collect(),
+            save: |s| join_id_list(&s.$name),
+        }
+    };
+    ($name:ident: load = $load:expr, save = $save:expr) => {
+        Field {
+            key: stringify!($name),
+            load: $load,
+            save: $save,
+        }
+    };
+}
+
+/// Every persisted setting, in file order. A struct field missing here fails
+/// `field_table_covers_every_settings_field`.
+const FIELDS: &[Field] = &[
+    field!(directory_side: enum),
+    field!(directory_width:
+    load = |s, v| {
+        if let Some(w) = parse_finite::<f32>(v) {
+            s.directory_width = w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
+        }
+    },
+    save = |s| Some(format!(
+        "{:.0}",
+        s.directory_width.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+    ))),
+    field!(directory_open: bool),
+    field!(remember_window_size: bool),
+    field!(window_width:
+        load = |s, v| s.window_width = parse_finite(v).filter(|w| WINDOW_WIDTH.contains(w)),
+        save = |s| saved_window_size(s).map(|(w, _)| format!("{w:.0}"))),
+    field!(window_height:
+        load = |s, v| s.window_height = parse_finite(v).filter(|h| WINDOW_HEIGHT.contains(h)),
+        save = |s| saved_window_size(s).map(|(_, h)| format!("{h:.0}"))),
+    field!(volume:
+        load = |s, v| s.volume = parse_finite(v).filter(|v| (0. ..=BOOST_MAX_VOLUME).contains(v)),
+        save = |s| s.volume.filter(|v| v.is_finite()).map(|v| format!("{:.0}", v.clamp(0., BOOST_MAX_VOLUME)))),
+    field!(speed:
+        load = |s, v| s.speed = parse_finite(v).filter(|v| (MIN_SPEED..=MAX_SPEED).contains(v)),
+        save = |s| s.speed.filter(|v| v.is_finite()).map(|v| format!("{:.2}", v.clamp(MIN_SPEED, MAX_SPEED)))),
+    field!(remember_speed: bool),
+    field!(on_eof: enum),
+    field!(seek_step:
+    load = |s, v| {
+        if let Some(step) = parse_finite(v).filter(|step| (1. ..=60.).contains(step)) {
+            s.seek_step = step;
+        }
+    },
+    save = |s| {
+        let step = if s.seek_step.is_finite() {
+            (s.seek_step.clamp(1., 60.) * 100.).round() / 100.
+        } else {
+            5.
+        };
+        Some(if step.fract() == 0. { format!("{step:.0}") } else { step.to_string() })
+    }),
+    field!(hwdec: enum),
+    field!(resume_playback: bool),
+    field!(sub_lang: enum),
+    field!(sub_scale:
+        load = |s, v| {
+            if let Some(scale) = parse_finite::<f64>(v) {
+                s.sub_scale = scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE);
+            }
+        },
+        save = |s| Some(format!("{:.2}", s.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)))),
+    field!(sub_pos:
+        load = |s, v| {
+            if let Ok(pos) = v.parse::<i64>() {
+                s.sub_pos = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+            }
+        },
+        save = |s| Some(s.sub_pos.clamp(MIN_SUB_POS, MAX_SUB_POS).to_string())),
+    field!(sub_font:
+    load = |s, v| {
+        s.sub_font = sanitize_sub_font(v);
+    },
+    save = |s| {
+        let clean = sanitize_sub_font(&s.sub_font);
+        (!clean.is_empty()).then_some(clean)
+    }),
+    field!(sub_border_size:
+    load = |s, v| {
+        if let Some(size) = parse_finite::<f64>(v) {
+            s.sub_border_size = size.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE);
+        }
+    },
+    save = |s| {
+        let size = if s.sub_border_size.is_finite() {
+            s.sub_border_size.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE)
+        } else {
+            DEFAULT_SUB_BORDER_SIZE
+        };
+        Some(format!("{size:.2}"))
+    }),
+    field!(sub_shadow_offset:
+    load = |s, v| {
+        if let Some(off) = parse_finite::<f64>(v) {
+            s.sub_shadow_offset = off.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET);
+        }
+    },
+    save = |s| {
+        let off = if s.sub_shadow_offset.is_finite() {
+            s.sub_shadow_offset.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET)
+        } else {
+            DEFAULT_SUB_SHADOW_OFFSET
+        };
+        Some(format!("{off:.2}"))
+    }),
+    field!(sub_back_opacity:
+        load = |s, v| {
+            if let Ok(op) = v.parse::<i64>() {
+                s.sub_back_opacity =
+                    op.clamp(i64::from(MIN_SUB_BACK_OPACITY), i64::from(MAX_SUB_BACK_OPACITY)) as u8;
+            }
+        },
+        save = |s| Some(s.sub_back_opacity.clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY).to_string())),
+    field!(sub_ass_override: enum),
+    field!(deinterlace: enum),
+    field!(audio_channels: enum),
+    field!(audio_eq_preset: enum),
+    field!(video_wheel: enum),
+    field!(ctrl_wheel: enum),
+    field!(shift_wheel: enum),
+    field!(middle_click: enum),
+    field!(video_double_click: enum),
+    field!(side_buttons: enum),
+    field!(single_click_pause: bool),
+    field!(photo_double_click_actual: bool),
+    field!(fullscreen_hide_ms:
+        load = |s, v| {
+            if let Ok(ms) = v.parse::<u64>() {
+                s.fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS);
+            }
+        },
+        save = |s| Some(s.fullscreen_hide_ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS).to_string())),
+    field!(photo_default: enum),
+    field!(sort_by: enum),
+    field!(sort_order: enum),
+    field!(screenshot_subs: bool),
+    field!(screenshot_format: enum),
+    field!(screenshot_dir: opt_text max 1024),
+    field!(always_on_top: bool),
+    field!(photo_filmstrip: bool),
+    field!(disabled_plugins: ids),
+    field!(theme_id: text or DEFAULT_THEME_ID),
+    field!(active_preset: text or DEFAULT_PRESET_ID),
+    field!(floating_dock: bool),
+    field!(hide_titlebar: bool),
+    field!(show_titlebar_meta: bool),
+    field!(compact_controls: bool),
+    field!(layout_template: text or DEFAULT_LAYOUT_TEMPLATE),
+    field!(osd_anchor: enum),
+    field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
+    field!(volume_boost: bool),
+    field!(audio_pitch_correction: bool),
+    field!(ui_font_scale:
+    load = |s, v| {
+        if let Some(scale) = parse_finite::<f32>(v) {
+            s.ui_font_scale = scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
+        }
+    },
+    save = |s| {
+        let scale = if s.ui_font_scale.is_finite() {
+            s.ui_font_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+        } else {
+            DEFAULT_UI_FONT_SCALE
+        };
+        Some(format!("{scale:.2}"))
+    }),
+    field!(ui_font: opt_text max 128),
+    field!(mono_font: opt_text max 128),
+    field!(auto_update: enum),
+    field!(locale: enum),
+];
+
+/// The window size is written only as a finite pair, clamped to the accepted range.
+fn saved_window_size(s: &Settings) -> Option<(f32, f32)> {
+    let (w, h) = (s.window_width?, s.window_height?);
+    (w.is_finite() && h.is_finite()).then(|| {
+        (
+            w.clamp(*WINDOW_WIDTH.start(), *WINDOW_WIDTH.end()),
+            h.clamp(*WINDOW_HEIGHT.start(), *WINDOW_HEIGHT.end()),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, ConfEnum,
+        DEFAULT_LAYOUT_TEMPLATE, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
+        DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, FIELDS,
+        Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
+        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY,
+        MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
+        PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SubLang, VideoEqProfile,
+        VideoWheel, WheelAction, sanitize_sub_font, sub_back_color_hex,
+    };
+    use crate::library::{SortBy, SortOrder};
+
+    #[test]
+    fn settings_roundtrip_and_clamps_invalid_values() {
+        let dir = crate::test_util::TestDir::new("settings");
+        let file = dir.join("settings.conf");
+
+        let custom = Settings {
+            directory_side: Side::Right,
+            directory_width: 360.,
+            directory_open: false,
+            remember_window_size: false,
+            window_width: Some(1600.),
+            window_height: Some(980.),
+            volume: Some(135.),
+            speed: Some(1.5),
+            remember_speed: false,
+            on_eof: OnEof::Next,
+            seek_step: 10.,
+            hwdec: Hwdec::Off,
+            resume_playback: false,
+            sub_lang: SubLang::En,
+            sub_scale: 1.25,
+            sub_pos: 85,
+            sub_font: "Noto Sans CJK SC".into(),
+            sub_border_size: 2.5,
+            sub_shadow_offset: 1.5,
+            sub_back_opacity: 45,
+            sub_ass_override: AssOverride::Force,
+            deinterlace: DeinterlaceMode::Yes,
+            audio_channels: AudioChannelsMode::Stereo,
+            audio_eq_preset: AudioEqPreset::Cinema,
+            video_wheel: VideoWheel::Seek,
+            ctrl_wheel: WheelAction::Speed,
+            shift_wheel: WheelAction::Volume,
+            middle_click: MouseAction::ToggleMute,
+            video_double_click: MouseAction::TogglePlayback,
+            side_buttons: SideButtonsMode::SeekStep,
+            single_click_pause: false,
+            photo_double_click_actual: false,
+            fullscreen_hide_ms: 3000,
+            photo_default: PhotoDefault::Actual,
+            sort_by: SortBy::Modified,
+            sort_order: SortOrder::Desc,
+            screenshot_subs: false,
+            screenshot_format: ScreenshotFormat::Webp,
+            screenshot_dir: "/tmp/iris-shots".into(),
+            always_on_top: true,
+            photo_filmstrip: false,
+            disabled_plugins: vec!["foo".into(), "bar".into()],
+            theme_id: "oled".into(),
+            active_preset: "cinema".into(),
+            floating_dock: true,
+            hide_titlebar: true,
+            show_titlebar_meta: false,
+            compact_controls: true,
+            layout_template: "iina_floating".into(),
+            osd_anchor: OsdAnchor::BottomCenter,
+            audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
+            volume_boost: true,
+            audio_pitch_correction: false,
+            ui_font_scale: 1.15,
+            ui_font: "Inter".into(),
+            mono_font: "JetBrains Mono".into(),
+            auto_update: AutoUpdateMode::NotifyOnly,
+            locale: AppLocale::En,
+        };
+        custom.save_to(&file).unwrap();
+        let loaded = Settings::load_from(&file);
+        assert_eq!(loaded, custom);
+
+        std::fs::write(
+            &file,
+            "directory_width = 9999\nfullscreen_hide_ms = 50\nsub_scale = NaN\nsub_pos = 250\n\
+             sub_border_size = 20\nsub_shadow_offset = 99\nsub_back_opacity = 250\n\
+             sub_font = PingFang\u{202E}SC\x07\nsub_ass_override = yes\n\
+             deinterlace = off\naudio_channels = mono\naudio_eq_preset = late-night\n\
+             screenshot_format = jpeg\nvolume = 180\ntheme_id =   \naudio_device = \n\
+             locale = zh-hans\n\
+             ui_font_scale = 9.5\nproxy_mode = custom\nproxy_url = socks5://127.0.0.1:7890\n\
+             fake_ip_doh_fallback = true\ndoh_resolvers = 1.1.1.1,8.8.8.8\n",
+        )
+        .unwrap();
+        let clamped = Settings::load_from(&file);
+        assert_eq!(clamped.directory_width, MAX_DIRECTORY_WIDTH);
+        assert_eq!(clamped.fullscreen_hide_ms, 1000);
+        assert_eq!(clamped.sub_scale, 1.0);
+        assert_eq!(clamped.sub_pos, MAX_SUB_POS);
+        assert_eq!(clamped.sub_border_size, MAX_SUB_BORDER_SIZE);
+        assert_eq!(clamped.sub_shadow_offset, MAX_SUB_SHADOW_OFFSET);
+        assert_eq!(clamped.sub_back_opacity, MAX_SUB_BACK_OPACITY);
+        assert_eq!(clamped.sub_font, "PingFangSC");
+        assert_eq!(clamped.sub_ass_override, AssOverride::Scale);
+        assert_eq!(clamped.deinterlace, DeinterlaceMode::No);
+        assert_eq!(clamped.audio_channels, AudioChannelsMode::Mono);
+        assert_eq!(clamped.audio_eq_preset, AudioEqPreset::LateNight);
+        assert_eq!(clamped.screenshot_format, ScreenshotFormat::Jpg);
+        assert_eq!(clamped.volume, None);
+        assert_eq!(clamped.theme_id, "graphite");
+        assert_eq!(clamped.active_preset, "default");
+        assert!(!clamped.floating_dock);
+        assert!(!clamped.hide_titlebar);
+        assert!(clamped.show_titlebar_meta);
+        assert!(!clamped.compact_controls);
+        assert_eq!(clamped.layout_template, DEFAULT_LAYOUT_TEMPLATE);
+        assert_eq!(clamped.osd_anchor, OsdAnchor::TopCenter);
+        assert_eq!(clamped.audio_device, "auto");
+        assert!(!clamped.volume_boost);
+        assert!(clamped.audio_pitch_correction);
+        assert_eq!(clamped.ui_font_scale, MAX_UI_FONT_SCALE);
+        assert_eq!(clamped.locale, AppLocale::ZhHans);
+        clamped.save_to(&file).unwrap();
+        let saved_text = std::fs::read_to_string(&file).unwrap();
+        assert!(!saved_text.contains("proxy_mode"));
+        assert!(!saved_text.contains("doh_resolvers"));
+
+        std::fs::write(
+            &file,
+            "ui_font_scale = NaN\nsub_pos = -5\nsub_border_size = -1\nsub_shadow_offset = NaN\nsub_back_opacity = -10\n",
+        )
+        .unwrap();
+        let neg = Settings::load_from(&file);
+        assert_eq!(neg.ui_font_scale, DEFAULT_UI_FONT_SCALE);
+        assert_eq!(neg.sub_pos, MIN_SUB_POS);
+        assert_eq!(neg.sub_border_size, MIN_SUB_BORDER_SIZE);
+        assert_eq!(neg.sub_shadow_offset, DEFAULT_SUB_SHADOW_OFFSET);
+        assert_eq!(neg.sub_back_opacity, MIN_SUB_BACK_OPACITY);
+        assert_eq!(Settings::default().sub_pos, DEFAULT_SUB_POS);
+        assert_eq!(Settings::default().sub_border_size, DEFAULT_SUB_BORDER_SIZE);
+        assert_eq!(
+            Settings::default().sub_back_opacity,
+            DEFAULT_SUB_BACK_OPACITY
+        );
+        assert_eq!(MIN_SUB_SHADOW_OFFSET, 0.0);
+        assert_eq!(Settings::default().max_volume(), 100.0);
+        assert_eq!(custom.max_volume(), 150.0);
+
+        // Verify serde snake_case serialization for preset-shared enums.
+        let json = serde_json::to_string(&(
+            Side::Right,
+            OnEof::Loop,
+            Hwdec::AutoSafe,
+            SubLang::ZhHant,
+            VideoWheel::Volume,
+            PhotoDefault::Actual,
+            ScreenshotFormat::Webp,
+        ))
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"["right","loop","auto_safe","zh_hant","volume","actual","webp"]"#
+        );
+    }
+
+    #[test]
+    fn list_entries_cannot_create_new_ids_or_settings() {
+        let dir = crate::test_util::TestDir::new("settings-list");
+        let file = dir.join("settings.conf");
+        let settings = Settings {
+            disabled_plugins: vec![
+                "good.id".into(),
+                "one,two".into(),
+                "bad\nvolume = 17".into(),
+            ],
+            ..Settings::default()
+        };
+        settings.save_to(&file).unwrap();
+        let loaded = Settings::load_from(&file);
+        assert_eq!(loaded.disabled_plugins, ["good.id"]);
+        assert_eq!(loaded.volume, settings.volume);
+        assert_eq!(loaded.always_on_top, settings.always_on_top);
+    }
+
+    #[test]
+    fn saved_file_matches_previous_format() {
+        let dir = crate::test_util::TestDir::new("settings-format");
+        let file = dir.join("settings.conf");
+        Settings {
+            window_width: Some(1280.4),
+            window_height: Some(800.),
+            volume: Some(55.),
+            speed: Some(1.25),
+            seek_step: 2.5,
+            disabled_plugins: vec!["a".into(), "b".into()],
+            ..Settings::default()
+        }
+        .save_to(&file)
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text,
+            "directory_side = left\ndirectory_width = 288\ndirectory_open = true\n\
+             remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\nvolume = 55\n\
+             speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
+             hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
+             sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
+             sub_ass_override = no\ndeinterlace = auto\naudio_channels = auto-safe\naudio_eq_preset = flat\n\
+             video_wheel = volume\nctrl_wheel = zoom\nshift_wheel = seek\n\
+             middle_click = toggle_fullscreen\nvideo_double_click = toggle_fullscreen\n\
+             side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
+             fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
+             screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
+             disabled_plugins = a,b\ntheme_id = graphite\nactive_preset = default\n\
+             floating_dock = false\nhide_titlebar = false\nshow_titlebar_meta = true\ncompact_controls = false\n\
+             layout_template = iris_default\nosd_anchor = top_center\n\
+             audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
+             ui_font_scale = 1.00\nauto_update = auto\nlocale = system\n"
+        );
+    }
+
+    #[test]
+    fn field_table_covers_every_settings_field() {
+        // `{:#?}` prints one `name: value` line per struct field at four-space indent.
+        let debug = format!("{:#?}", Settings::default());
+        let struct_fields: Vec<&str> = debug
+            .lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .filter(|line| !line.starts_with(' '))
+            .filter_map(|line| line.split_once(':').map(|(name, _)| name))
+            .collect();
+        let keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
+        assert_eq!(
+            keys, struct_fields,
+            "settings.conf keys must follow struct order"
+        );
+    }
+
+    #[test]
+    fn conf_enum_names_cover_every_variant_and_alias() {
+        fn written<T: ConfEnum + std::fmt::Debug>(variants: &[T]) {
+            for v in variants {
+                assert!(!v.conf_name().is_empty(), "{v:?} has no conf name");
+                assert_eq!(T::from_conf(v.conf_name()), Some(*v));
+            }
+        }
+        written(&[Side::Left, Side::Right]);
+        written(&[OnEof::Pause, OnEof::Next, OnEof::Loop]);
+        written(&[Hwdec::AutoSafe, Hwdec::Off]);
+        written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
+        written(&[VideoWheel::Volume, VideoWheel::None]);
+        written(&[PhotoDefault::Fit, PhotoDefault::Actual]);
+        written(&[
+            ScreenshotFormat::Png,
+            ScreenshotFormat::Jpg,
+            ScreenshotFormat::Webp,
+        ]);
+        written(&[SortBy::Name, SortBy::Modified, SortBy::Size]);
+        written(&[SortOrder::Asc, SortOrder::Desc]);
+        written(&[
+            AutoUpdateMode::AutoDownload,
+            AutoUpdateMode::NotifyOnly,
+            AutoUpdateMode::Off,
+        ]);
+        written(&[
+            AssOverride::No,
+            AssOverride::Scale,
+            AssOverride::Force,
+            AssOverride::Strip,
+        ]);
+        written(&[
+            DeinterlaceMode::Auto,
+            DeinterlaceMode::Yes,
+            DeinterlaceMode::No,
+        ]);
+        written(&[
+            AudioChannelsMode::AutoSafe,
+            AudioChannelsMode::Stereo,
+            AudioChannelsMode::Mono,
+        ]);
+        written(&[
+            AudioEqPreset::Flat,
+            AudioEqPreset::Voice,
+            AudioEqPreset::BassBoost,
+            AudioEqPreset::Cinema,
+            AudioEqPreset::LateNight,
+        ]);
+        written(&[AppLocale::System, AppLocale::ZhHans, AppLocale::En]);
+        assert_eq!(AppLocale::System.conf_name(), "system");
+        assert_eq!(AppLocale::ZhHans.conf_name(), "zh-hans");
+        assert_eq!(AppLocale::En.conf_name(), "en");
+        assert_eq!(AppLocale::from_conf("auto"), Some(AppLocale::System));
+        assert_eq!(AppLocale::from_conf("zh"), Some(AppLocale::ZhHans));
+        assert_eq!(AppLocale::from_conf("en-US"), Some(AppLocale::En));
+        // Written spellings stay stable for existing files and mpv.
+        assert_eq!(Hwdec::Off.conf_name(), Hwdec::Off.mpv_value());
+        assert_eq!(Hwdec::AutoSafe.conf_name(), Hwdec::AutoSafe.mpv_value());
+        assert_eq!(
+            AssOverride::Force.conf_name(),
+            AssOverride::Force.mpv_value()
+        );
+        assert_eq!(
+            DeinterlaceMode::Auto.conf_name(),
+            DeinterlaceMode::Auto.mpv_value()
+        );
+        assert_eq!(
+            AudioChannelsMode::AutoSafe.conf_name(),
+            AudioChannelsMode::AutoSafe.mpv_value()
+        );
+        assert_eq!(AutoUpdateMode::NotifyOnly.conf_name(), "notify");
+        assert_eq!(Hwdec::from_conf("off"), Some(Hwdec::Off));
+        assert_eq!(
+            AutoUpdateMode::from_conf("disabled"),
+            Some(AutoUpdateMode::Off)
+        );
+        assert_eq!(
+            ScreenshotFormat::from_conf("jpeg"),
+            Some(ScreenshotFormat::Jpg)
+        );
+        assert_eq!(ScreenshotFormat::Png.extension(), "png");
+        assert_eq!(ScreenshotFormat::Jpg.extension(), "jpg");
+        assert_eq!(ScreenshotFormat::Webp.extension(), "webp");
+    }
+
+    #[test]
+    fn save_to_preserves_unknown_future_keys_while_dropping_retired_keys() {
+        let dir = crate::test_util::TestDir::new("settings-forward-compat");
+        let file = dir.join("settings.conf");
+        std::fs::write(
+            &file,
+            "volume = 42\nfuture_hdr_mode = pq\nproxy_mode = manual\ndoh_resolvers = https://dns.test\nfuture_hdr_mode = hlg\nfuture_flag = true\n",
+        )
+        .unwrap();
+
+        let mut loaded = Settings::load_from(&file);
+        assert_eq!(loaded.volume, Some(42.0));
+        loaded.volume = Some(60.0);
+        loaded.save_to(&file).unwrap();
+
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("volume = 60\n"));
+        assert!(saved.contains("future_hdr_mode = hlg\n"));
+        assert!(!saved.contains("future_hdr_mode = pq\n"));
+        assert!(saved.contains("future_flag = true\n"));
+        assert!(!saved.contains("proxy_mode"));
+        assert!(!saved.contains("doh_resolvers"));
+    }
+
+    #[test]
+    fn corrupt_settings_file_blocks_writes_instead_of_overwriting() {
+        let dir = crate::test_util::TestDir::new("settings-corrupt");
+        let file = dir.join("settings.conf");
+        let corrupt = "volume = 50\nnot_a_valid_key_value_line\n";
+        std::fs::write(&file, corrupt).unwrap();
+
+        let loaded = Settings::load_from_checked(&file);
+        assert!(loaded.write_blocked);
+        assert!(loaded.error.is_some());
+        assert_eq!(loaded.settings, Settings::default());
+
+        let mut modified = loaded.settings;
+        modified.volume = Some(80.0);
+        assert!(modified.save_to(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn sub_font_sanitization_back_color_audio_eq_and_video_eq_profiles_enforce_invariants() {
+        // Control chars, bidi overrides, BOM, and >128 UTF-8 byte inputs are stripped/truncated safely.
+        assert_eq!(
+            sanitize_sub_font("  \u{FEFF}Arial\u{202E}\n\r\t\0 Bold\u{2066}  "),
+            "Arial Bold"
+        );
+        let overlong = "思源黑体".repeat(40);
+        let truncated = sanitize_sub_font(&overlong);
+        assert!(truncated.len() <= MAX_SUB_FONT_LEN);
+        assert!(truncated.starts_with("思源黑体"));
+
+        // Deterministic #AARRGGBB mapping.
+        assert_eq!(sub_back_color_hex(0), "#00000000");
+        assert_eq!(sub_back_color_hex(50), "#80000000");
+        assert_eq!(sub_back_color_hex(100), "#FF000000");
+        assert_eq!(sub_back_color_hex(255), "#FF000000");
+
+        // Static lavfi filter graphs for AudioEqPreset.
+        assert_eq!(AudioEqPreset::Flat.mpv_af(), "");
+        for preset in [
+            AudioEqPreset::Voice,
+            AudioEqPreset::BassBoost,
+            AudioEqPreset::Cinema,
+            AudioEqPreset::LateNight,
+        ] {
+            let af = preset.mpv_af();
+            assert!(af.starts_with("lavfi=[") && af.ends_with(']'));
+        }
+
+        // All VideoEqProfile values stay within -100..=100 and roundtrip uniquely via from_eq_values.
+        for profile in VideoEqProfile::ALL {
+            let (b, c, s, g) = profile.eq_values();
+            for v in [b, c, s, g] {
+                assert!((-100..=100).contains(&v));
+            }
+            assert_eq!(VideoEqProfile::from_eq_values(b, c, s, g), Some(profile));
+        }
+        assert_eq!(VideoEqProfile::from_eq_values(13, -7, 4, 1), None);
+    }
+}

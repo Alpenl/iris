@@ -674,3 +674,54 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
         false
     ));
 }
+
+#[test]
+fn locale_preference_resolves_and_propagates_across_controllers() {
+    use iris_core::locale::{AppLocale, UiLocale};
+    use iris_updater::{UpdaterEvent, UpdaterState};
+
+    let dir = TempAppDir::new("locale");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+
+    assert_eq!(app.settings().locale, AppLocale::System);
+    assert_eq!(app.ui_locale(Some("zh-Hans-CN")), UiLocale::ZhHans);
+    assert_eq!(app.ui_locale(Some("en-US")), UiLocale::En);
+    assert_eq!(app.ui_locale(None), UiLocale::En);
+
+    // System tag = en-US switches all controllers to English.
+    assert_eq!(
+        app.set_system_locale_tag(Some("en-US".into())),
+        UiLocale::En
+    );
+    assert_eq!(app.active_ui_locale(), UiLocale::En);
+    assert_eq!(app.playback().locale(), UiLocale::En);
+    assert_eq!(app.catalog().locale(), UiLocale::En);
+    assert_eq!(app.plugins().locale(), UiLocale::En);
+    assert_eq!(app.workbench().resolved_locale(), UiLocale::En);
+
+    assert_eq!(
+        app.playback_mut().set_speed(1.5).osd.as_deref(),
+        Some("Speed · 1.50×")
+    );
+    assert_eq!(app.catalog().sidebar_header_title(), "Local Folder");
+    let tr = app.on_updater_event(UpdaterEvent::StateChanged(UpdaterState::UpToDate {
+        current_version: "0.0.10".into(),
+        manual: true,
+    }));
+    assert_eq!(
+        tr.toast.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("Already up to date (v0.0.10)")
+    );
+
+    // Explicit ZhHans overrides en-US system tag and marks locale_changed.
+    let changes = app.set_locale(AppLocale::ZhHans).expect("locale changed");
+    assert!(changes.changed && changes.locale_changed);
+    assert_eq!(app.active_ui_locale(), UiLocale::ZhHans);
+    assert_eq!(
+        app.playback_mut().set_speed(1.5).osd.as_deref(),
+        Some("倍速 · 1.50×")
+    );
+    assert_eq!(app.catalog().sidebar_header_title(), "本地目录");
+    assert!(app.set_locale(AppLocale::ZhHans).is_none());
+}

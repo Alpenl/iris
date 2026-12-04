@@ -3,16 +3,19 @@
 //! and `plugins.media_sources()` instance cards (`Configure` / `Remove`).
 
 use gpui::{
-    App, Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use iris_api::SourceManageAction;
 use iris_api::v2::source::SourceDescriptor;
 use iris_core::bookmarks::PinnedBookmark;
+use iris_core::library::{self, Kind};
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
 use super::super::actions::OpenFile;
+use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, bordered_button, button, icon, icon_button,
     section_label, surface_card, tip,
@@ -34,6 +37,7 @@ pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> i
         .flex_col()
         .gap(px(14.))
         .child(quick_open_section(model, t, cx))
+        .child(recent_history_section(model, t, cx))
         .child(bookmarks_section(model, t, cx))
         .child(sources_section(model, t, cx))
 }
@@ -86,54 +90,383 @@ fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
 
 /// Quick open actions plus one `+ 添加…` button per plugin source provider.
 fn quick_open_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
-    let providers = model.read(cx).plugins().source_providers();
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let providers = m.plugins().source_providers();
     let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
         let cmd = spec.add_command_id;
-        bordered_button(
-            ("src-provider-add", i),
-            format!("+ 添加{}", spec.label),
-            true,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.invoke_plugin_command(&pid, &cmd, w, cx);
-        }))
+        let label = match loc {
+            UiLocale::ZhHans => format!("+ 添加{}", spec.label),
+            UiLocale::En => format!("+ Add {}", spec.label),
+        };
+        bordered_button(("src-provider-add", i), label, true, t).on_click(model_listener(
+            model,
+            move |this, _, w, cx| {
+                this.invoke_plugin_command(&pid, &cmd, w, cx);
+            },
+        ))
     });
     div()
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(section_label("快速打开与连接创建", t))
+        .child(section_label(
+            loc.pick("快速打开与连接创建", "Quick Open & Connections"),
+            t,
+        ))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap(px(6.))
                 .child(
-                    bordered_button("src-open-local", "本地文件 / 目录…", false, t).on_click(
-                        model_listener(model, |this, _, w, cx| {
-                            this.open_file(&OpenFile, w, cx);
-                        }),
-                    ),
+                    bordered_button(
+                        "src-open-local",
+                        loc.pick("本地文件 / 目录…", "Local File / Folder…"),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.open_file(&OpenFile, w, cx);
+                    })),
                 )
                 .child(
-                    bordered_button("src-open-http", "网络流 URL…", false, t).on_click(
-                        model_listener(model, |this, _, w, cx| {
-                            this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-                        }),
-                    ),
+                    bordered_button(
+                        "src-open-http",
+                        loc.pick("网络流 URL…", "Network Stream URL…"),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+                    })),
                 )
                 .children(provider_buttons),
         )
 }
 
+/// Collapsible 20-item Recent History drawer accessible even while playing media.
+fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let collapsed = m.catalog_ui.recent_history_collapsed;
+    let store = m.catalog().store();
+    let cur_uri = m.playback_view().current_media_uri();
+    let confirm_clear = m.is_confirming("clear-recent");
+    let confirm_prune = m.is_confirming("prune-missing");
+    let recents: Vec<(MediaUri, Option<String>, String, Option<f32>)> = store
+        .recent()
+        .iter()
+        .take(20)
+        .map(|uri| {
+            (
+                uri.clone(),
+                store.recent_title(uri).map(str::to_owned),
+                store.recent_display_name(uri),
+                store.progress_ratio(uri),
+            )
+        })
+        .collect();
+    let count = recents.len();
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            div()
+                .id("src-recent-toggle")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.text_color(t.text))
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(if collapsed { "▸" } else { "▾" }),
+                )
+                .child(section_label(loc.pick("最近播放", "Recent"), t))
+                .child(badge_pill(count.to_string(), false, t))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.catalog_ui.recent_history_collapsed =
+                        !this.catalog_ui.recent_history_collapsed;
+                    this.notify_ui(cx);
+                })),
+        )
+        .when(count > 0, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("src-recent-prune")
+                            .px(px(4.))
+                            .text_size(t.text_xs)
+                            .text_color(if confirm_prune {
+                                t.danger
+                            } else {
+                                t.text_faint
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(if confirm_prune { t.danger } else { t.text }))
+                            .child(if confirm_prune {
+                                loc.pick("确认清理", "Confirm Prune")
+                            } else {
+                                loc.pick("清理失效", "Prune Missing")
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(model_listener(model, |this, _, _, cx| {
+                                if this.confirm_destructive("prune-missing", cx) {
+                                    let loc = this.ui_locale();
+                                    let pruned = this.app.prune_missing_local_records();
+                                    this.notify_ui(cx);
+                                    let msg = if pruned == 0 {
+                                        loc.pick(
+                                            "未发现失效的本地媒体记录",
+                                            "No missing local media records found",
+                                        )
+                                        .to_owned()
+                                    } else {
+                                        match loc {
+                                            UiLocale::ZhHans => {
+                                                format!("已清理 {pruned} 条失效的本地媒体记录")
+                                            }
+                                            UiLocale::En => {
+                                                format!("Pruned {pruned} missing local record(s)")
+                                            }
+                                        }
+                                    };
+                                    this.show_toast(msg, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("src-recent-clear")
+                            .px(px(4.))
+                            .text_size(t.text_xs)
+                            .text_color(if confirm_clear {
+                                t.danger
+                            } else {
+                                t.text_faint
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(if confirm_clear { t.danger } else { t.text }))
+                            .child(if confirm_clear {
+                                loc.pick("确认清空", "Confirm Clear")
+                            } else {
+                                loc.pick("清空", "Clear")
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(model_listener(model, |this, _, _, cx| {
+                                if this.confirm_destructive("clear-recent", cx) {
+                                    let loc = this.ui_locale();
+                                    this.app.clear_recent();
+                                    this.notify_ui(cx);
+                                    this.show_toast(
+                                        loc.pick("已清除最近打开记录", "Recent history cleared"),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
+        });
+
+    let mut sec = div().flex().flex_col().gap(px(6.)).child(header);
+    if collapsed {
+        return sec;
+    }
+    if recents.is_empty() {
+        return sec.child(
+            surface_card(0., t)
+                .p(px(8.))
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(loc.pick(
+                    "打开过的本地媒体、网络流与插件条目会显示在此处（最多 20 条）",
+                    "Recently opened local media, streams, and plugin items appear here (up to 20).",
+                )),
+        );
+    }
+
+    let rows = recents
+        .into_iter()
+        .enumerate()
+        .map(|(i, (uri, stored_title, label, progress))| {
+            let is_current = cur_uri.as_ref() == Some(&uri);
+            let (glyph, kind, badge, remote) = match &uri {
+                MediaUri::Local(p) => {
+                    let k = library::kind_of(p);
+                    let g = match k {
+                        Some(Kind::Video) => Icon::Video,
+                        Some(Kind::Photo) => Icon::Photo,
+                        Some(Kind::Audio) => Icon::Music,
+                        None => Icon::Folder,
+                    };
+                    (g, k, None::<SharedString>, false)
+                }
+                MediaUri::Plugin {
+                    plugin_id,
+                    source_id,
+                    ..
+                } => (
+                    m.plugin_source_icon(plugin_id, source_id),
+                    Some(Kind::Video),
+                    Some(m.plugin_source_badge(plugin_id, source_id)),
+                    true,
+                ),
+                MediaUri::HttpUrl(_) => (Icon::Link, Some(Kind::Video), Some("URL".into()), true),
+            };
+            let pct_label = progress
+                .filter(|r| r.is_finite() && *r > 0.01)
+                .map(|r| format!("{}%", (r.clamp(0., 1.) * 100.).round() as u32));
+            let uri_menu = uri.clone();
+            let uri_reset = uri.clone();
+            let uri_remove = uri.clone();
+            let has_progress = progress.is_some();
+            let title_menu = label.clone();
+            div()
+                .id(("src-recent-row", i))
+                .min_h(t.row_h)
+                .px(px(8.))
+                .py(px(2.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .rounded(t.radius_md)
+                .bg(if is_current { t.selected } else { t.window_bg })
+                .border_1()
+                .border_color(if is_current { t.accent } else { t.line })
+                .cursor_pointer()
+                .when(!is_current, |d| {
+                    d.hover(|s| s.bg(t.hover).border_color(t.line_strong))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon(
+                            glyph,
+                            13.,
+                            if is_current || remote {
+                                t.accent
+                            } else {
+                                t.text_faint
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(t.text_md)
+                                .text_color(if is_current { t.text } else { t.text_muted })
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when_some(pct_label, |d, pct| {
+                            d.child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_faint)
+                                    .child(pct),
+                            )
+                        })
+                        .when_some(badge, |d, b| d.child(badge_pill(b, false, t)))
+                        .when(has_progress, |d| {
+                            d.child(
+                                icon_button(("src-recent-reset", i), Icon::Refresh, false, t)
+                                    .tooltip(tip(loc.pick("重置播放进度", "Reset Progress"), None))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(model_listener(model, move |this, _, _, cx| {
+                                        let loc = this.ui_locale();
+                                        this.app.reset_progress(&uri_reset);
+                                        this.notify_ui(cx);
+                                        this.show_toast(
+                                            loc.pick("已重置该项播放进度", "Item progress reset"),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            icon_button(("src-recent-rm", i), Icon::Close, false, t)
+                                .tooltip(tip(
+                                    loc.pick("从最近列表移除", "Remove from Recent"),
+                                    None,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(model_listener(model, move |this, _, _, cx| {
+                                    let loc = this.ui_locale();
+                                    if this.app.remove_recent(&uri_remove) {
+                                        this.notify_ui(cx);
+                                        this.show_toast(
+                                            loc.pick("已移除该最近记录", "Removed from recent"),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                        this.overlays.open_context_menu(ContextMenu {
+                            pos: ev.position,
+                            target: ContextTarget::Media {
+                                uri: uri_menu.clone(),
+                                title: title_menu.clone(),
+                                kind,
+                                folder_id: None,
+                            },
+                        });
+                        this.reconcile_input_focus(w, cx);
+                        cx.stop_propagation();
+                        this.notify_ui(cx);
+                    }),
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.open_media_uri(&uri, stored_title.clone(), cx);
+                }))
+        });
+
+    sec = sec.child(div().flex().flex_col().gap(px(4.)).children(rows));
+    sec
+}
+
 fn bookmarks_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
     counted_section(
-        "常驻书签",
+        loc.pick("常驻书签", "Bookmarks"),
         bookmarks.len(),
-        "在目录顶栏点击大头针可将常用文件夹固定在此处",
+        loc.pick(
+            "在目录顶栏点击大头针可将常用文件夹固定在此处",
+            "Pin folders from the Files header to keep them here.",
+        ),
         t,
     )
     .children(bookmarks.into_iter().enumerate().map(|(i, bm)| {
@@ -147,7 +480,7 @@ fn bookmarks_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> D
             } => m.plugin_source_icon(plugin_id, source_id),
             MediaUri::HttpUrl(_) => Icon::Link,
         };
-        bookmark_card(model, i, bm, glyph, confirming, t)
+        bookmark_card(model, i, bm, glyph, confirming, loc, t)
     }))
 }
 
@@ -157,21 +490,23 @@ fn bookmark_card(
     bm: PinnedBookmark,
     glyph: Icon,
     confirming: bool,
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let confirm_key = format!("rm-bm:{}", bm.id);
     let bm_id = bm.id.clone();
     let on_remove = model_listener(model, move |this, _, _, cx| {
         if this.confirm_destructive(confirm_key.clone(), cx) {
+            let loc = this.ui_locale();
             this.app.remove_bookmark(&bm_id);
             this.notify_ui(cx);
-            this.show_toast("已移除书签", cx);
+            this.show_toast(loc.pick("已移除书签", "Bookmark removed"), cx);
         }
     });
     let remove_el = if confirming {
         button(
             ("bm-del", i),
-            "确认移除",
+            loc.pick("确认移除", "Confirm"),
             ButtonVariant::Danger,
             ButtonSize::Xs,
             t,
@@ -179,7 +514,7 @@ fn bookmark_card(
         .on_click(on_remove)
     } else {
         icon_button(("bm-del", i), Icon::Close, false, t)
-            .tooltip(tip("移除书签", None))
+            .tooltip(tip(loc.pick("移除书签", "Remove Bookmark"), None))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_remove)
     };
@@ -209,6 +544,7 @@ fn bookmark_card(
 /// Connected `MediaSource` instances with browse / login / configure / remove.
 fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let sources: Vec<(String, String, SourceDescriptor)> = m
         .plugins()
         .media_sources()
@@ -216,9 +552,12 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
         .map(|(pid, pname, desc)| (pid.to_string(), pname.to_string(), desc.clone()))
         .collect();
     counted_section(
-        "已连接数据源",
+        loc.pick("已连接数据源", "Connected Sources"),
         sources.len(),
-        "尚未添加远程存储或云盘连接",
+        loc.pick(
+            "尚未添加远程存储或云盘连接",
+            "No remote storage or cloud sources added yet.",
+        ),
         t,
     )
     .children(
@@ -227,7 +566,7 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
             .enumerate()
             .map(|(i, (pid, pname, desc))| {
                 let rm_confirming = m.is_confirming(&format!("rm-src:{pid}:{}", desc.id));
-                source_card(model, i, (pid, pname, desc), rm_confirming, t)
+                source_card(model, i, (pid, pname, desc), rm_confirming, loc, t)
             }),
     )
 }
@@ -237,6 +576,7 @@ fn source_card(
     i: usize,
     (pid, pname, desc): (String, String, SourceDescriptor),
     rm_confirming: bool,
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let glyph = super::super::plugin_runtime::source_icon_for_name(desc.icon.as_deref());
@@ -261,7 +601,7 @@ fn source_card(
                     .child(sub),
             )
         })
-        .child(source_actions(model, i, &pid, &desc, rm_confirming, t))
+        .child(source_actions(model, i, &pid, &desc, rm_confirming, loc, t))
 }
 
 fn source_actions(
@@ -270,6 +610,7 @@ fn source_actions(
     pid: &str,
     desc: &SourceDescriptor,
     rm_confirming: bool,
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> Div {
     let (pid_browse, sid_browse) = (pid.to_string(), desc.id.clone());
@@ -279,9 +620,12 @@ fn source_actions(
     let pid_auth = pid.to_string();
     let auth_cmd = desc.auth_command_id.clone().filter(|_| desc.requires_auth);
     let (rm_label, rm_variant) = if rm_confirming {
-        ("再次点击确认", ButtonVariant::Danger)
+        (
+            loc.pick("再次点击确认", "Click to Confirm"),
+            ButtonVariant::Danger,
+        )
     } else {
-        ("移除", ButtonVariant::Secondary)
+        (loc.pick("移除", "Remove"), ButtonVariant::Secondary)
     };
     div()
         .flex()
@@ -289,28 +633,25 @@ fn source_actions(
         .items_center()
         .gap(px(6.))
         .child(
-            bordered_button(("src-go", i), "浏览", true, t).on_click(model_listener(
-                model,
-                move |this, _, _, cx| {
+            bordered_button(("src-go", i), loc.pick("浏览", "Browse"), true, t).on_click(
+                model_listener(model, move |this, _, _, cx| {
                     this.browse_plugin_source(&pid_browse, &sid_browse, None, None, None, cx);
-                },
-            )),
+                }),
+            ),
         )
         .when_some(auth_cmd, |r, cmd| {
             r.child(
-                bordered_button(("src-login", i), "登录", false, t).on_click(model_listener(
-                    model,
-                    move |this, _, w, cx| {
+                bordered_button(("src-login", i), loc.pick("登录", "Sign In"), false, t).on_click(
+                    model_listener(model, move |this, _, w, cx| {
                         this.invoke_plugin_command(&pid_auth, &cmd, w, cx);
-                    },
-                )),
+                    }),
+                ),
             )
         })
         .when(desc.configurable, |r| {
             r.child(
-                bordered_button(("src-cfg", i), "配置", false, t).on_click(model_listener(
-                    model,
-                    move |this, _, w, cx| {
+                bordered_button(("src-cfg", i), loc.pick("配置", "Configure"), false, t).on_click(
+                    model_listener(model, move |this, _, w, cx| {
                         this.manage_plugin_source(
                             &pid_cfg,
                             &sid_cfg,
@@ -318,8 +659,8 @@ fn source_actions(
                             w,
                             cx,
                         );
-                    },
-                )),
+                    }),
+                ),
             )
         })
         .when(desc.removable, |r| {

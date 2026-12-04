@@ -1,20 +1,29 @@
 {
   "id": "example.watch-stats",
-  "name": "窗口观影计时",
-  "version": "0.0.7",
+  "name": "窗口观影计时与媒体概览",
+  "version": "0.0.11",
   "protocol": 2,
   "abi": 2,
+  "author": "Iris Examples",
+  "description": "公开 SDK Wasm 示例：各窗口独立计时、v0.0.9 富播放快照侧栏概览与安全回放快捷控制；不持久化、不联网。",
   "entry": "plugin.wasm",
-  "description": "公开 SDK Wasm 示例：各窗口独立计时与状态栏重置；不持久化。",
   "permissions": [
     "read_state",
-    "ui_status"
+    "control_playback",
+    "ui_status",
+    "ui_sidebar",
+    "notifications"
   ],
   "commands": [
     {
       "id": "reset",
       "title": "重置当前窗口观影计时",
       "context_menu": true
+    },
+    {
+      "id": "toggle_subs",
+      "title": "切换当前窗口字幕显示",
+      "context_menu": false
     }
   ]
 }

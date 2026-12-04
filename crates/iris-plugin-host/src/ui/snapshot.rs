@@ -1,6 +1,9 @@
-use iris_api::v2::{Id, source::PlaybackSnapshot};
+use iris_api::v2::{
+    Id,
+    source::{PlaybackSnapshot, TrackSummary},
+};
 use iris_core::library::Kind;
-use iris_core::player::PlaybackSnapshotInput;
+use iris_core::player::{PlaybackSnapshotInput, TrackKind};
 
 /// Maps a pure [`PlaybackSnapshotInput`] into a protocol-2 [`PlaybackSnapshot`],
 /// enforcing host-side identity-sharing privacy (`private_identity` and
@@ -30,6 +33,29 @@ pub fn snapshot_from_input(
     } else {
         (None, None)
     };
+    let tracks = input
+        .tracks
+        .iter()
+        .map(|t| TrackSummary {
+            id: t.id,
+            kind: match t.kind {
+                TrackKind::Audio => "audio".into(),
+                TrackKind::Sub => "sub".into(),
+            },
+            title: if identity.is_none() && t.external {
+                String::new()
+            } else {
+                t.title.clone()
+            },
+            lang: t.lang.clone(),
+            codec: t.codec.clone(),
+            selected: t.selected,
+            external: t.external,
+        })
+        .collect();
+    let video_width = u32::try_from(input.video_size.0).ok().filter(|&v| v > 0);
+    let video_height = u32::try_from(input.video_size.1).ok().filter(|&v| v > 0);
+    let hwdec = (!input.hwdec.trim().is_empty()).then(|| input.hwdec.clone());
     PlaybackSnapshot {
         media: kind.as_ref().map(|_| media),
         uri,
@@ -45,6 +71,15 @@ pub fn snapshot_from_input(
         chapter: u32::try_from(input.current_chapter).ok(),
         is_live: input.is_live,
         buffering: input.buffering,
+        tracks,
+        video_width,
+        video_height,
+        hwdec,
+        subs_visible: input.subs_visible,
+        sub_delay: input.sub_delay,
+        fullscreen: false,
+        ab_start: input.ab_start,
+        ab_end: input.ab_end,
     }
 }
 
@@ -76,6 +111,21 @@ mod tests {
             current_chapter: 3,
             is_live: false,
             buffering: true,
+            tracks: vec![iris_core::player::Track {
+                id: 2,
+                kind: iris_core::player::TrackKind::Sub,
+                title: "简体中文".into(),
+                lang: "zh".into(),
+                codec: "ass".into(),
+                selected: true,
+                external: true,
+            }],
+            video_size: (1920, 1080),
+            hwdec: "videotoolbox".into(),
+            subs_visible: true,
+            sub_delay: 0.5,
+            ab_start: Some(10.0),
+            ab_end: Some(25.0),
         };
         let snap = snapshot_from_input(&local, true, Id(7));
         assert_eq!(snap.media, Some(Id(7)));
@@ -85,14 +135,24 @@ mod tests {
         assert_eq!(snap.chapter, Some(3));
         assert!(snap.favorite);
         assert!(snap.buffering);
+        assert_eq!(snap.tracks.len(), 1);
+        assert_eq!(snap.tracks[0].title, "简体中文");
+        assert_eq!(snap.video_width, Some(1920));
+        assert_eq!(snap.video_height, Some(1080));
+        assert_eq!(snap.hwdec.as_deref(), Some("videotoolbox"));
+        assert!(snap.subs_visible);
+        assert_eq!(snap.sub_delay, 0.5);
+        assert_eq!(snap.ab_start, Some(10.0));
+        assert_eq!(snap.ab_end, Some(25.0));
 
-        // Private identity (e.g. URL-resolver stream) never leaks URI or title.
+        // Private identity (e.g. URL-resolver stream) never leaks URI, title, or external track title.
         let mut private = local.clone();
         private.private_identity = true;
         let private_snap = snapshot_from_input(&private, false, Id(7));
         assert_eq!(private_snap.media, Some(Id(7)));
         assert_eq!(private_snap.uri, None);
         assert_eq!(private_snap.title, None);
+        assert_eq!(private_snap.tracks[0].title, "");
 
         // HTTP URL with secret query token (`may_share_identity() == false`) strips URI and title.
         let tokenized_http = PlaybackSnapshotInput {

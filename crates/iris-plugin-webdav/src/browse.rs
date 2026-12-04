@@ -10,6 +10,7 @@ use iris_plugin_sdk::{
         task_result::{HttpResult, OriginResult, ReadResult, StoreRead},
     },
     client::{Host, completed},
+    ops,
 };
 pub(super) use page::Cache;
 use serde_json::Value;
@@ -26,11 +27,11 @@ pub(super) enum Intent {
     },
 }
 enum Phase {
-    Origin(Id),
+    Origin,
     WaitingOrigin,
-    Secret(Id),
-    Http(Id),
-    Read(Id),
+    Secret,
+    Http,
+    Read,
     Finished,
 }
 pub(super) struct Job {
@@ -48,7 +49,10 @@ pub(super) struct Job {
     cached: Option<Rc<WebDavListResult>>,
 }
 pub(super) enum Progress {
-    Pending(Vec<HostCommand>),
+    Pending {
+        commands: Vec<HostCommand>,
+        next_op: Option<Id>,
+    },
     Finished(Vec<HostCommand>, Option<Box<Cache>>),
 }
 impl Job {
@@ -58,7 +62,7 @@ impl Job {
         intent: Intent,
         cache: Option<&Cache>,
         host: &mut impl Host,
-    ) -> Result<Self, ErrorCode> {
+    ) -> Result<(Self, Id), ErrorCode> {
         let path = match &intent {
             Intent::Browse { path, .. } => path.clone(),
             Intent::Resolve { entry } => {
@@ -69,34 +73,29 @@ impl Job {
             .build_url(&path, true)
             .map_err(|_| ErrorCode::InvalidArgument)?;
         let origin = url.origin().ascii_serialization();
-        let id = host.submit(&Task::OriginLookup {
-            origin: origin.clone(),
-        })?;
+        let id = ops::origin_lookup(host, origin.clone())?;
         let cached = matches!(intent, Intent::Resolve { .. })
             .then_some(cache)
             .flatten()
             .filter(|c| c.conn == conn && c.listing.path == path)
             .map(|c| c.listing.clone());
-        Ok(Self {
-            request,
-            conn,
-            intent,
-            phase: Phase::Origin(id),
-            origin,
-            grant: None,
-            headers: Vec::new(),
-            path,
-            url,
-            handle: None,
-            body: Vec::new(),
-            cached,
-        })
-    }
-    pub fn operation(&self) -> Option<Id> {
-        match self.phase {
-            Phase::Origin(id) | Phase::Secret(id) | Phase::Http(id) | Phase::Read(id) => Some(id),
-            _ => None,
-        }
+        Ok((
+            Self {
+                request,
+                conn,
+                intent,
+                phase: Phase::Origin,
+                origin,
+                grant: None,
+                headers: Vec::new(),
+                path,
+                url,
+                handle: None,
+                body: Vec::new(),
+                cached,
+            },
+            id,
+        ))
     }
     pub fn waiting_origin(&self) -> bool {
         matches!(self.phase, Phase::WaitingOrigin)
@@ -109,9 +108,6 @@ impl Job {
         )
     }
     pub fn cancel(mut self, host: &mut impl Host) {
-        if let Some(id) = self.operation() {
-            host.close(id);
-        }
         if let Some(id) = self.handle.take() {
             host.close(id);
         }
@@ -125,7 +121,7 @@ impl Job {
         grant: Option<Id>,
         insecure: bool,
         host: &mut impl Host,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<Id, ErrorCode> {
         if url::Url::parse(&origin)
             .map_err(|_| ErrorCode::Denied)?
             .origin()
@@ -136,23 +132,27 @@ impl Job {
             return Err(ErrorCode::Denied);
         }
         self.grant = grant;
-        self.phase = Phase::Secret(host.submit(&Task::SecretRead {
-            bucket: CredentialBucket::Plugin,
-            key: config::secret_key(&self.conn),
-        })?);
-        Ok(())
+        self.phase = Phase::Secret;
+        ops::secret_read(
+            host,
+            CredentialBucket::Plugin,
+            config::secret_key(&self.conn),
+        )
     }
     fn request_origin(&mut self) -> Progress {
         self.phase = Phase::WaitingOrigin;
-        Progress::Pending(vec![HostCommand::RequestOrigin {
-            request_id: self.request,
-            origin: self.origin.clone(),
-        }])
+        Progress::Pending {
+            commands: vec![HostCommand::RequestOrigin {
+                request_id: self.request,
+                origin: self.origin.clone(),
+            }],
+            next_op: None,
+        }
     }
     pub fn complete(&mut self, value: Value, host: &mut impl Host) -> Result<Progress, ErrorCode> {
         let phase = std::mem::replace(&mut self.phase, Phase::Finished);
-        match phase {
-            Phase::Origin(_) => match completed::<OriginResult>(value) {
+        let next_op = match phase {
+            Phase::Origin => match completed::<OriginResult>(value) {
                 Ok(result) if !self.needs_plaintext_consent() || result.insecure_auth => self
                     .authorized(
                         result.origin,
@@ -163,7 +163,7 @@ impl Job {
                 Ok(_) | Err(ErrorCode::Denied) => return Ok(self.request_origin()),
                 Err(e) => return Err(e),
             },
-            Phase::Secret(_) => {
+            Phase::Secret => {
                 let secret: StoreRead = completed(value)?;
                 if self.conn.auth != WebDavAuth::None && secret.store_value.is_none() {
                     return Err(ErrorCode::AuthFailed);
@@ -176,29 +176,30 @@ impl Job {
                 if let Some(cached) = self.cached.take() {
                     return self.finish(cached);
                 }
-                let body = host.blob(protocol::PROPFIND_REQUEST_XML)?;
                 let mut headers = self.headers.clone();
                 headers.push(("Depth".into(), "1".into()));
                 headers.push((
                     "Content-Type".into(),
                     "application/xml; charset=utf-8".into(),
                 ));
-                let operation = host.submit(&Task::HttpStart {
+                let mut body = host.scoped_blob(protocol::PROPFIND_REQUEST_XML)?;
+                let body_id = body.id();
+                let op = body.host().submit(&Task::HttpStart {
                     method: "PROPFIND".into(),
                     url: self.url.to_string(),
                     headers,
-                    body_handle: Some(body),
+                    body_handle: Some(body_id),
                     stream_body: false,
                     // DAV identity is tied to this exact server/root. Configure
                     // its canonical endpoint explicitly instead of forwarding credentials.
                     follow_redirects: false,
                     timeout_ms: Some(30_000),
                     origin_grant: self.grant,
-                });
-                host.close(body);
-                self.phase = Phase::Http(operation?);
+                })?;
+                self.phase = Phase::Http;
+                op
             }
-            Phase::Http(_) => {
+            Phase::Http => {
                 let response: HttpResult = completed(value)?;
                 let HttpResult::Response {
                     stream_handle,
@@ -241,9 +242,9 @@ impl Job {
                 if url::Url::parse(&url).map_err(|_| ErrorCode::InvalidArgument)? != self.url {
                     return Err(ErrorCode::Denied);
                 }
-                self.read(host)?;
+                self.read(host)?
             }
-            Phase::Read(_) => {
+            Phase::Read => {
                 let response: ReadResult = completed(value)?;
                 let bytes = host.take_blob(response.blob)?;
                 if self.body.len() + bytes.len() > protocol::MAX_PROPFIND_XML_BYTES {
@@ -266,18 +267,18 @@ impl Job {
                 if bytes.is_empty() {
                     return Err(ErrorCode::IoError);
                 }
-                self.read(host)?;
+                self.read(host)?
             }
             _ => return Err(ErrorCode::BadState),
-        }
-        Ok(Progress::Pending(Vec::new()))
+        };
+        Ok(Progress::Pending {
+            commands: Vec::new(),
+            next_op: Some(next_op),
+        })
     }
-    fn read(&mut self, host: &mut impl Host) -> Result<(), ErrorCode> {
-        self.phase = Phase::Read(host.submit(&Task::HttpRead {
-            handle: self.handle.ok_or(ErrorCode::BadState)?,
-            len: 256 * 1024,
-        })?);
-        Ok(())
+    fn read(&mut self, host: &mut impl Host) -> Result<Id, ErrorCode> {
+        self.phase = Phase::Read;
+        ops::http_read(host, self.handle.ok_or(ErrorCode::BadState)?, 256 * 1024)
     }
     fn finish(&self, listing: Rc<WebDavListResult>) -> Result<Progress, ErrorCode> {
         let cache = Cache::new(

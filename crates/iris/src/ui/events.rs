@@ -158,10 +158,13 @@ impl WindowShell {
         }
 
         if let Some(code) = report.error_code {
-            self.show_toast(
-                format!("{}（错误 {code}）", super::strings::errors::mpv_error(code)),
-                cx,
-            );
+            let loc = self.ui_locale();
+            let msg = super::strings::errors::mpv_error(loc, code);
+            let text = match loc {
+                iris_core::locale::UiLocale::ZhHans => format!("{msg}（错误 {code}）"),
+                iris_core::locale::UiLocale::En => format!("{msg} (code {code})"),
+            };
+            self.show_toast(text, cx);
         }
 
         if should_repaint_playback(
@@ -248,7 +251,15 @@ impl WindowShell {
                     self.flush_pending_subtitles(cx);
                 }
                 if let Some(count) = queued_count {
-                    self.show_toast(format!("已加入播放队列 · {count} 个文件"), cx);
+                    let msg = match self.ui_locale() {
+                        iris_core::locale::UiLocale::ZhHans => {
+                            format!("已加入播放队列 · {count} 个文件")
+                        }
+                        iris_core::locale::UiLocale::En => {
+                            format!("Added {count} files to queue")
+                        }
+                    };
+                    self.show_toast(msg, cx);
                 }
             }
             MediaOpenCommit::Failed {
@@ -297,13 +308,26 @@ impl WindowShell {
     }
 
     fn flush_pending_subtitles(&mut self, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
         match self.app.playback_mut().flush_pending_subtitles() {
             SubtitleFlushOutcome::Empty => {}
             SubtitleFlushOutcome::MediaNotReady => {
-                self.show_toast("请先打开视频或音频，再加载字幕", cx);
+                self.show_toast(
+                    loc.pick(
+                        "请先打开视频或音频，再加载字幕",
+                        "Open a video or audio file before loading subtitles",
+                    ),
+                    cx,
+                );
             }
             SubtitleFlushOutcome::Loaded { count } => {
-                self.show_toast(format!("已请求加载 {count} 个字幕文件"), cx);
+                let msg = match loc {
+                    iris_core::locale::UiLocale::ZhHans => format!("已请求加载 {count} 个字幕文件"),
+                    iris_core::locale::UiLocale::En => {
+                        format!("Loading {count} subtitle file(s)")
+                    }
+                };
+                self.show_toast(msg, cx);
             }
             SubtitleFlushOutcome::PartialFailure {
                 count,
@@ -311,13 +335,16 @@ impl WindowShell {
                 last_error,
             } => {
                 log::warn!("subtitle load failed: {last_error:#}");
-                self.show_toast(
-                    format!(
-                        "{count} 个字幕文件中有 {failed} 个加载失败 · {}",
-                        super::strings::errors::player_action_error(&last_error)
-                    ),
-                    cx,
-                );
+                let reason = super::strings::errors::player_action_error(loc, &last_error);
+                let msg = match loc {
+                    iris_core::locale::UiLocale::ZhHans => {
+                        format!("{count} 个字幕文件中有 {failed} 个加载失败 · {reason}")
+                    }
+                    iris_core::locale::UiLocale::En => {
+                        format!("{failed} of {count} subtitle files failed · {reason}")
+                    }
+                };
+                self.show_toast(msg, cx);
             }
         }
     }

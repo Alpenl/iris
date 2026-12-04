@@ -196,12 +196,18 @@ fn focus_form_field(
 
 fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
     match slot {
-        ActiveSlot::Search => shell.filter_directory_rows(),
+        ActiveSlot::Search => {
+            shell.catalog_ui.dir_focus_index = None;
+            shell.filter_directory_rows();
+        }
         ActiveSlot::Palette => {
             shell.overlays.palette_index = 0;
             shell.overlays.palette_scroll.scroll_to_item(0);
         }
         ActiveSlot::Form => {
+            if shell.text_inputs.active_form_key.as_deref() == Some("settings:global-search") {
+                shell.overlays.settings_search_index = None;
+            }
             shell.app.clear_plugin_modal_feedback();
             shell.overlays.dialog_error = None;
         }
@@ -500,7 +506,8 @@ fn handle_text_field_key(
         }
         TextFieldKind::Form { .. } => return,
     };
-    if slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some()) {
+    let ime_marked = slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some());
+    if ime_marked {
         return;
     }
     let mods = ev.keystroke.modifiers;
@@ -564,7 +571,7 @@ fn handle_text_field_key(
         }
         "enter" => {
             match kind {
-                TextFieldKind::Search => shell.submit_directory_search(cx),
+                TextFieldKind::Search => shell.submit_or_open_directory_search(cx),
                 TextFieldKind::Palette => shell.execute_palette_selected(w, cx),
                 TextFieldKind::Form {
                     on_enter: Some(cb), ..
@@ -577,9 +584,20 @@ fn handle_text_field_key(
             }
             cx.stop_propagation();
         }
-        "up" | "down" if matches!(kind, TextFieldKind::Palette) => {
-            shell.move_palette_selection(if ev.keystroke.key == "down" { 1 } else { -1 }, cx);
-            cx.stop_propagation();
+        "up" | "down" => {
+            if super::super::nav::should_intercept_text_field_nav(
+                ime_marked,
+                mods.alt,
+                mods.control,
+                mods.platform,
+                key,
+            ) && shell.handle_text_field_vertical_nav(
+                kind,
+                if key == "down" { 1 } else { -1 },
+                cx,
+            ) {
+                cx.stop_propagation();
+            }
         }
         "tab" if matches!(kind, TextFieldKind::Form { .. }) => {
             shell.cycle_form_field(mods.shift, w, cx);
@@ -625,6 +643,8 @@ impl WindowShell {
                 && self.catalog().sidebar_mode() == SidebarMode::Plugins
                 && !modal_visible
                 && !self.overlays.has_menu_or_modal()
+        } else if key.starts_with("settings:") {
+            self.overlays.settings_open && !modal_visible && self.overlays.dialog.is_none()
         } else {
             self.overlays.dialog.is_some() && !modal_visible
         }

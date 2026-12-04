@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
+use iris_core::locale::UiLocale;
 use iris_core::player::{AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate};
 
 use super::ports::{NowPlayingSnapshot, SessionPort};
@@ -133,6 +134,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) announce_volume: Option<Instant>,
     pub(super) announce_sub: bool,
     pub(super) last_now_playing: Instant,
+    pub(super) locale: UiLocale,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -178,7 +180,16 @@ impl<S> PlaybackOrchestrator<S> {
             announce_volume: None,
             announce_sub: false,
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+            locale: UiLocale::default(),
         }
+    }
+
+    pub fn set_locale(&mut self, locale: UiLocale) {
+        self.locale = locale;
+    }
+
+    pub const fn locale(&self) -> UiLocale {
+        self.locale
     }
 
     /// Full session access stays inside iris-app; renderers use [`Self::view`].
@@ -240,17 +251,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             parts.push(format!("{w}×{h}"));
         }
         match kind {
-            Kind::Video => parts.push(if st.hwdec.is_empty() || st.hwdec == "no" {
-                "软解".into()
-            } else {
-                format!("硬解 {}", st.hwdec)
-            }),
+            Kind::Video => parts.push(crate::i18n::hwdec_badge(self.locale, &st.hwdec)),
             Kind::Photo => {
                 if let Some(colour) = st.photo_colour {
                     parts.push(colour.to_string());
                 }
             }
-            Kind::Audio => parts.push("音频".into()),
+            Kind::Audio => parts.push(crate::i18n::audio_kind_label(self.locale).into()),
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }

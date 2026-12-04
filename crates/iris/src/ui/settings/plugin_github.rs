@@ -5,11 +5,13 @@ use gpui::{
     AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::PluginGithubCardState;
+use iris_core::locale::UiLocale;
 use iris_plugin_host::GithubSourceRecord;
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::{badge_pill, hbetween, hstack};
+use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{FONT_MONO, ThemeTokens};
 
@@ -19,6 +21,7 @@ pub(super) fn render_plugin_github_row(
     plugin_id: &str,
     gh: &GithubSourceRecord,
     card_state: Option<PluginGithubCardState>,
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
     let repo_url = gh.repo_html_url();
@@ -37,7 +40,7 @@ pub(super) fn render_plugin_github_row(
             right_actions = right_actions.child(
                 chip_button(
                     ("pl-gh-review", card_ix),
-                    format!("审核新权限 v{version}"),
+                    s_ws::plugin_gh_review_btn(loc, &version),
                     true,
                     t,
                 )
@@ -47,17 +50,24 @@ pub(super) fn render_plugin_github_row(
             );
         }
         Some(PluginGithubCardState::PendingPlaybackIdle { version }) => {
-            right_actions =
-                right_actions.child(badge_pill(format!("v{version} 播完生效"), true, t));
+            right_actions = right_actions.child(badge_pill(
+                s_ws::plugin_gh_pending_idle_badge(loc, &version),
+                true,
+                t,
+            ));
         }
         None => {
             if !is_pinned {
                 right_actions = right_actions.child(
-                    chip_button(("pl-gh-chk", card_ix), "检查更新", false, t).on_click(
-                        model_listener(model, move |this, _, _, cx| {
-                            this.trigger_github_plugin_update_check(Some(&pid_check), cx);
-                        }),
-                    ),
+                    chip_button(
+                        ("pl-gh-chk", card_ix),
+                        s_ws::check_updates_btn(loc, false),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.trigger_github_plugin_update_check(Some(&pid_check), cx);
+                    })),
                 );
             }
         }
@@ -65,21 +75,21 @@ pub(super) fn render_plugin_github_row(
 
     if is_pinned {
         right_actions = right_actions.child(
-            chip_button(("pl-gh-unpin", card_ix), "解除版本锁定", false, t).on_click(
-                model_listener(model, move |this, _, _, cx| {
-                    this.set_plugin_github_policy(&pid_policy, true, true, cx);
-                }),
-            ),
+            chip_button(
+                ("pl-gh-unpin", card_ix),
+                s_ws::plugin_gh_unpin_btn(loc),
+                false,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.set_plugin_github_policy(&pid_policy, true, true, cx);
+            })),
         );
     } else {
         right_actions = right_actions.child(
             chip_button(
                 ("pl-gh-auto", card_ix),
-                if auto_update {
-                    "自动更新：开"
-                } else {
-                    "自动更新：关"
-                },
+                s_ws::plugin_gh_auto_update_btn(loc, auto_update),
                 auto_update,
                 t,
             )
@@ -100,11 +110,7 @@ pub(super) fn render_plugin_github_row(
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .truncate()
-                .child(if is_pinned {
-                    format!("锁定 {tag}")
-                } else {
-                    format!("Release {tag}")
-                }),
+                .child(s_ws::plugin_gh_tag_label(loc, is_pinned, &tag)),
         );
     }
 

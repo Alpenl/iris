@@ -1,4 +1,4 @@
-//! "文件关联与默认播放器" section of the appearance/general settings tab.
+//! File associations & default player section of the appearance/general settings tab.
 //!
 //! Renders platform-appropriate UI via `crate::platform` without OS-specific
 //! `#[cfg]` branches in the UI layer.
@@ -8,15 +8,13 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use iris_core::library::media_extensions;
+use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hbetween, section_label, surface_card, vstack,
 };
-use super::super::strings::chrome::{
-    FILE_ASSOC_MACOS_GUIDANCE, FILE_ASSOC_REGISTER_OPEN_BTN, FILE_ASSOC_SECTION_TITLE,
-    FILE_ASSOC_UNREGISTER_BTN,
-};
+use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::platform::{self, FileAssociationStatus, FileAssociationSupport};
 use crate::theme::{FONT_MONO, ThemeTokens};
@@ -24,6 +22,7 @@ use crate::theme::{FONT_MONO, ThemeTokens};
 pub(super) fn render_file_associations_section(
     model: &Entity<WindowShell>,
     status: Option<&FileAssociationStatus>,
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
     let ext_count = media_extensions().count();
@@ -31,27 +30,23 @@ pub(super) fn render_file_associations_section(
         FileAssociationSupport::Windows => {
             let (badge_text, badge_accent, desc, other_path, show_remove) = match status {
                 Some(FileAssociationStatus::Registered) => (
-                    "已注册",
+                    s_str::file_assoc_registered_badge(loc),
                     true,
-                    format!(
-                        "当前程序已向当前用户注册全部 {ext_count} 种音视频与图片格式，可在 Windows「默认应用」中将 Iris 设为默认播放器"
-                    ),
+                    s_str::file_assoc_registered_desc(loc, ext_count),
                     None,
                     true,
                 ),
                 Some(FileAssociationStatus::RegisteredOtherPath(path)) => (
-                    "指向其他位置",
+                    s_str::file_assoc_other_path_badge(loc),
                     false,
-                    "当前系统文件关联指向其他目录的 Iris 程序，点击下方按钮可更新为当前程序并打开默认应用设置".into(),
+                    s_str::file_assoc_other_path_desc(loc).into(),
                     Some(path.display().to_string()),
                     true,
                 ),
                 Some(FileAssociationStatus::NotRegistered) | None => (
-                    "未注册",
+                    s_str::file_assoc_unregistered_badge(loc),
                     false,
-                    format!(
-                        "尚未写入当前用户（HKCU）文件关联；支持全部 {ext_count} 种音视频与图片格式，无需管理员权限"
-                    ),
+                    s_str::file_assoc_unregistered_desc(loc, ext_count),
                     None,
                     false,
                 ),
@@ -59,24 +54,24 @@ pub(super) fn render_file_associations_section(
 
             let register_btn = button(
                 "file-assoc-register-btn",
-                FILE_ASSOC_REGISTER_OPEN_BTN,
+                s_str::file_assoc_register_open_btn(loc),
                 ButtonVariant::Primary,
                 ButtonSize::Md,
                 t,
             )
             .on_click(model_listener(model, |this, _, _, cx| {
+                let cur = this.ui_locale();
                 match platform::register_file_associations() {
                     Ok(()) => {
                         this.overlays.file_association_status =
                             Some(platform::file_association_status());
                         this.notify_ui(cx);
                         match platform::open_default_apps_settings() {
-                            Ok(()) => this.show_toast(
-                                "已注册文件关联，请在系统默认应用中将 Iris 设为默认播放器",
-                                cx,
-                            ),
+                            Ok(()) => {
+                                this.show_toast(s_str::file_assoc_register_ok_toast(cur), cx);
+                            }
                             Err(err) => this.show_error_toast(
-                                format!("已注册文件关联，但未能打开系统默认应用设置 · {err}"),
+                                s_str::file_assoc_open_default_err_toast(cur, err),
                                 cx,
                             ),
                         }
@@ -85,7 +80,7 @@ pub(super) fn render_file_associations_section(
                         this.overlays.file_association_status =
                             Some(platform::file_association_status());
                         this.notify_ui(cx);
-                        this.show_error_toast(format!("注册文件关联失败 · {err}"), cx);
+                        this.show_error_toast(s_str::file_assoc_register_err_toast(cur, err), cx);
                     }
                 }
             }));
@@ -100,37 +95,57 @@ pub(super) fn render_file_associations_section(
                     d.child(
                         button(
                             "file-assoc-unregister-btn",
-                            FILE_ASSOC_UNREGISTER_BTN,
+                            s_str::file_assoc_unregister_btn(loc),
                             ButtonVariant::Secondary,
                             ButtonSize::Md,
                             t,
                         )
-                        .on_click(model_listener(model, |this, _, _, cx| {
-                            match platform::unregister_file_associations() {
-                                Ok(()) => {
-                                    this.overlays.file_association_status =
-                                        Some(platform::file_association_status());
-                                    this.notify_ui(cx);
-                                    this.show_toast("已移除文件关联", cx);
+                        .on_click(model_listener(
+                            model,
+                            |this, _, _, cx| {
+                                let cur = this.ui_locale();
+                                match platform::unregister_file_associations() {
+                                    Ok(()) => {
+                                        this.overlays.file_association_status =
+                                            Some(platform::file_association_status());
+                                        this.notify_ui(cx);
+                                        this.show_toast(
+                                            s_str::file_assoc_unregister_ok_toast(cur),
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.overlays.file_association_status =
+                                            Some(platform::file_association_status());
+                                        this.notify_ui(cx);
+                                        this.show_error_toast(
+                                            s_str::file_assoc_unregister_err_toast(cur, err),
+                                            cx,
+                                        );
+                                    }
                                 }
-                                Err(err) => {
-                                    this.overlays.file_association_status =
-                                        Some(platform::file_association_status());
-                                    this.notify_ui(cx);
-                                    this.show_error_toast(format!("移除文件关联失败 · {err}"), cx);
-                                }
-                            }
-                        })),
+                            },
+                        )),
                     )
                 });
 
             vstack(8.)
                 .child(
                     hbetween(8.)
-                        .child(div().text_size(t.text_md).text_color(t.text).child("系统文件关联"))
+                        .child(
+                            div()
+                                .text_size(t.text_md)
+                                .text_color(t.text)
+                                .child(s_str::file_assoc_win_row_title(loc)),
+                        )
                         .child(badge_pill(badge_text, badge_accent, t)),
                 )
-                .child(div().text_size(t.text_sm).text_color(t.text_faint).child(desc))
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_faint)
+                        .child(desc),
+                )
                 .when_some(other_path, |d, p| {
                     d.child(
                         div()
@@ -148,23 +163,26 @@ pub(super) fn render_file_associations_section(
         FileAssociationSupport::MacOs => vstack(8.)
             .child(
                 hbetween(8.)
-                    .child(div().text_size(t.text_md).text_color(t.text).child("系统默认打开方式"))
-                    .child(badge_pill("系统管理", false, t)),
+                    .child(
+                        div()
+                            .text_size(t.text_md)
+                            .text_color(t.text)
+                            .child(s_str::file_assoc_macos_row_title(loc)),
+                    )
+                    .child(badge_pill(s_str::file_assoc_macos_badge(loc), false, t)),
             )
             .child(
                 div()
                     .text_size(t.text_sm)
                     .text_color(t.text_faint)
-                    .child(format!(
-                        "Iris 应用包已声明 {ext_count} 种音视频与图片格式支持，macOS 由系统访达统一管理默认应用："
-                    )),
+                    .child(s_str::file_assoc_macos_desc(loc, ext_count)),
             )
             .child(
                 surface_card(4., t).child(
                     div()
                         .text_size(t.text_sm)
                         .text_color(t.text_muted)
-                        .child(FILE_ASSOC_MACOS_GUIDANCE),
+                        .child(s_str::file_assoc_macos_guidance(loc)),
                 ),
             )
             .into_any_element(),
@@ -174,7 +192,7 @@ pub(super) fn render_file_associations_section(
         .pb(px(12.))
         .border_b_1()
         .border_color(t.line)
-        .child(section_label(FILE_ASSOC_SECTION_TITLE, t))
+        .child(section_label(s_str::file_assoc_section_title(loc), t))
         .child(body)
         .into_any_element()
 }

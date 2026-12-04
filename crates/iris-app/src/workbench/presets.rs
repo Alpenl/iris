@@ -5,7 +5,7 @@ use iris_core::player::AspectMode;
 use iris_core::preset::{
     PresetCaptureScope, PresetLayout, PresetManager, PresetTransition, SidebarMode,
 };
-use iris_core::settings::Settings;
+use iris_core::settings::{DEFAULT_LAYOUT_TEMPLATE, OsdAnchor, Settings};
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
@@ -13,9 +13,11 @@ use super::{WorkbenchController, WorkbenchDomainChanges};
 pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
     settings.floating_dock = false;
+    settings.hide_titlebar = false;
     settings.compact_controls = false;
     settings.show_titlebar_meta = true;
-    settings.hidden_dock_buttons.clear();
+    settings.layout_template = DEFAULT_LAYOUT_TEMPLATE.into();
+    settings.osd_anchor = OsdAnchor::TopCenter;
 }
 
 /// Pure workbench state delta produced when switching presets before plugin/player coordination.
@@ -68,6 +70,7 @@ impl WorkbenchController {
                 || prev_disabled_plugins != self.settings.disabled_plugins,
             layout_changed: true,
             keymap_changed: false,
+            locale_changed: false,
             always_on_top_changed: (self.settings.always_on_top != prev_pinned
                 || self.settings.always_on_top)
                 .then_some(self.settings.always_on_top),
@@ -166,9 +169,10 @@ impl WorkbenchController {
         })
     }
 
-    /// Commits the Graphite appearance reset into `Settings` and `PresetRuntime`.
+    /// Commits the Graphite appearance reset into `Settings`, `ShellLayoutStore`, and `PresetRuntime`.
     pub(crate) fn finish_appearance_reset(&mut self) -> WorkbenchDomainChanges {
         apply_appearance_reset_defaults(&mut self.settings);
+        self.layout.clear();
         self.preset_rt.record_user_edit(&self.settings);
         WorkbenchDomainChanges::theme()
     }

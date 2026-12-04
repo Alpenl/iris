@@ -1,6 +1,7 @@
 //! Explicit [`WindowSession`] presentation and stream-lifecycle facade.
 //! References keep the runtime's resource leases alive; polling is strictly
 //! batch-bounded and never performs filesystem/network I/O or joins workers.
+mod diagnostics;
 mod effects;
 mod enhance;
 mod overlay_rt;
@@ -222,6 +223,21 @@ impl WindowSession {
 
     pub fn review_package(&self, path: PathBuf) -> Result<Id, ErrorCode> {
         self.client.review(path)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub fn dev_review_path(&self, path: PathBuf) -> Result<Id, ErrorCode> {
+        self.client.dev_review_path(path)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub fn dev_reload(&self, plugin: &str, path: Option<PathBuf>) -> Result<(), ErrorCode> {
+        self.client.dev_reload(plugin, path)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub fn dev_source_path(&self, plugin: &str) -> Option<PathBuf> {
+        self.client.dev_source_path(plugin)
     }
 
     pub fn review_github_package(
