@@ -1096,7 +1096,7 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
     let mut ctrl = PlaybackOrchestrator::new(session, t0);
 
     let sec = ctrl.select_secondary_subtitle(Some(2));
-    assert_eq!(sec.osd.as_deref(), Some("副字幕 · ENG · en · SRT [外挂]"));
+    assert_eq!(sec.osd.as_deref(), Some("副字幕 · ENG · SRT [外挂]"));
     assert_eq!(ctrl.session().state().secondary_sub, "2");
 
     let toggle = ctrl.toggle_secondary_subtitles();

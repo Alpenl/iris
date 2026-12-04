@@ -247,11 +247,24 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
 
     // 3. Overlapping scope conflicts are rejected with structured `ConflictTarget`.
     assert_eq!(
-        wb.record_normalized_shortcut("zoom_in", "Viewport && media == image", "left", false),
+        wb.record_normalized_shortcut(
+            "toggle_filmstrip",
+            "Viewport && media == image",
+            "left",
+            false
+        ),
         ShortcutRecordOutcome::Conflict {
             display: "←".into(),
             canonical: "left".into(),
             target: ConflictTarget::Action("photo_prev"),
+        }
+    );
+    assert_eq!(
+        wb.record_normalized_shortcut("zoom_in", "Viewport && media == image", "left", false),
+        ShortcutRecordOutcome::Conflict {
+            display: "←".into(),
+            canonical: "left".into(),
+            target: ConflictTarget::Action("seek_back"),
         }
     );
     assert_eq!(

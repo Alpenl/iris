@@ -904,10 +904,15 @@ mod tests {
         let file = dir.join("keymap.json");
 
         let mut km = Keymap::load_from(&file);
-        // Photo left/right navigation participates in conflict detection against image actions.
+        // Photo left/right navigation participates in conflict detection against image-only actions.
+        assert_eq!(
+            km.find_conflict("Viewport && media == image", "left", "toggle_filmstrip"),
+            Some(ConflictTarget::Action("photo_prev"))
+        );
+        // `zoom_in` spans both video and image scopes, so `left` conflicts with video `seek_back`.
         assert_eq!(
             km.find_conflict("Viewport && media == image", "left", "zoom_in"),
-            Some(ConflictTarget::Action("photo_prev"))
+            Some(ConflictTarget::Action("seek_back"))
         );
         // Video `left` does not conflict with photo `left` (disjoint media scopes).
         assert!(
