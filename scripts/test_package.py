@@ -1140,6 +1140,55 @@ class PluginV2CiTests(unittest.TestCase):
                 [str(sdk / "bin"), str(sdk / "lib")],
             )
 
+    def test_parse_workspace_test_executables_extracts_all_host_v2_bins(self):
+        host_manifest = r"D:\a\iris\iris\crates\iris-plugin-host\Cargo.toml"
+        other_manifest = "/repo/crates/iris-app/Cargo.toml"
+        lines = [
+            "non-json cargo notice",
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": other_manifest,
+                "target": {"kind": ["lib"], "name": "iris_app"},
+                "profile": {"test": True},
+                "executable": "/target/debug/deps/iris_app-111",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": host_manifest,
+                "target": {"kind": ["lib"], "name": "iris_plugin_host"},
+                "profile": {"test": False},
+                "executable": None,
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": host_manifest,
+                "target": {"kind": ["lib"], "name": "iris_plugin_host"},
+                "profile": {"test": True},
+                "executable": "/target/debug/deps/iris_plugin_host-abc",
+            }),
+        ]
+        for test_name in (
+            "plugin_v2_contracts",
+            "plugin_v2_read_memory",
+            "plugin_v2_official",
+            "plugin_v2_examples",
+        ):
+            lines.append(json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": host_manifest,
+                "target": {"kind": ["test"], "name": test_name},
+                "profile": {"test": True},
+                "executable": f"/target/debug/deps/{test_name}-xyz",
+            }))
+
+        parsed = run_plugin_v2_ci.parse_workspace_test_executables("\n".join(lines))
+        self.assertEqual(parsed["lib"], Path("/target/debug/deps/iris_plugin_host-abc"))
+        self.assertEqual(parsed["plugin_v2_examples"], Path("/target/debug/deps/plugin_v2_examples-xyz"))
+        self.assertEqual(set(parsed.keys()), set(run_plugin_v2_ci.REQUIRED_WORKSPACE_TEST_BINS))
+
+        with self.assertRaisesRegex(RuntimeError, "plugin_v2_examples"):
+            run_plugin_v2_ci.parse_workspace_test_executables("\n".join(lines[:-1]))
+
 
 class CheckProjectHelperTests(unittest.TestCase):
     def test_strip_comments_preserves_urls_raw_strings_lifetimes_and_escaped_quotes(self):

@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          python-version: '3.12.9'
+          python-version: '3.12'
       - name: Parse Python recipes and reject mutable source inputs
         shell: bash
         run: |
@@ -32,11 +32,18 @@ jobs:
           assert pathlib.Path('LICENSE-MIT').is_file()
           assert pathlib.Path('LICENSE-APACHE').is_file()
           PY
+      - name: Cache cargo-deny binary
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Check Rust advisories, licenses, bans and sources
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          cargo install cargo-deny --version 0.22.0 --locked
+          if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version)" != "cargo-deny 0.22.0" ]]; then
+            cargo install cargo-deny --version 0.22.0 --locked
+          fi
           cargo deny --locked check advisories licenses bans sources
