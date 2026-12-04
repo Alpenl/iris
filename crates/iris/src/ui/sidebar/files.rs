@@ -183,6 +183,7 @@ fn filter_tabs(
     counts: [usize; 5],
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> Div {
     let [all, video, audio, photo, favorite] = counts;
     let tabs = [
@@ -203,6 +204,7 @@ fn filter_tabs(
             None,
             f == filter,
             t,
+            cx,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.catalog_ui.dir_focus_index = None;
@@ -254,6 +256,7 @@ fn folder_item_row(
     item: CatalogItem,
     kb_focused: bool,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let sub = item.subtitle.clone().map(SharedString::from);
     let title = item.name.clone();
@@ -262,7 +265,7 @@ fn folder_item_row(
         CatalogItemKind::Media(_) => None,
     };
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
-    folder_row(("dir-folder", ix), false, title, sub, kb_focused, t)
+    folder_row(("dir-folder", ix), false, title, sub, kb_focused, t, cx)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_catalog_item(item.clone(), cx);
@@ -326,7 +329,7 @@ fn media_item_row(
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
-    media_row(("dir-media", ix), spec, ctx.t)
+    media_row(("dir-media", ix), spec, ctx.t, cx)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_catalog_item(item.clone(), cx);
@@ -354,6 +357,7 @@ fn render_dir_row(
             None,
             kb_focused,
             ctx.t,
+            cx,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             if let Some(p) = &parent_local {
@@ -375,6 +379,7 @@ fn render_dir_row(
             None,
             kb_focused,
             ctx.t,
+            cx,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.browse_plugin_source(
@@ -388,7 +393,7 @@ fn render_dir_row(
         }))
         .into_any_element(),
         DirRow::Item(item) if item.is_folder() => {
-            folder_item_row(model, ix, item, kb_focused, ctx.t)
+            folder_item_row(model, ix, item, kb_focused, ctx.t, cx)
         }
         DirRow::Item(item) => media_item_row(model, ix, item, ctx, missing_thumbs, cx),
     }
@@ -499,7 +504,7 @@ pub(super) fn render_sidebar_files(
         .flex_col()
         .children(banner)
         .children(search)
-        .child(filter_tabs(model, filter, tab_counts, loc, t))
+        .child(filter_tabs(model, filter, tab_counts, loc, t, cx))
         .child(
             div()
                 .relative()

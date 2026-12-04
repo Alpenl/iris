@@ -79,6 +79,9 @@ class IrisPluginCliTests(unittest.TestCase):
 
             if template == "theme":
                 self.assertIsNone(manifest["entry"])
+                self.assertNotIn("chrome", manifest)
+                self.assertEqual(manifest["theme"]["preferred_chrome_style"], "floating")
+                self.assertEqual(manifest["theme"]["danger"], "#F87171")
                 self.assertFalse((proj / "Cargo.toml").exists())
             else:
                 self.assertEqual(manifest["entry"], "plugin.wasm")

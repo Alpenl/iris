@@ -15,8 +15,8 @@ use iris_core::media_uri::MediaUri;
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePreset, OpenFile, OpenSettings, RotateCw,
-    TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause,
+    ClearAbLoop, CycleAbLoop, CycleAspect, OpenFile, OpenSettings, RotateCw, TakeScreenshot,
+    ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause,
 };
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
@@ -57,7 +57,6 @@ enum ContextAction {
     OpenFile,
     OpenUrl,
     ToggleAlwaysOnTop,
-    CyclePreset,
     RevealLocal(PathBuf),
     PluginCommand {
         plugin_id: String,
@@ -163,7 +162,7 @@ pub(super) fn render_context_menu(
             } => {
                 let kb_focused = focused_ix == Some(ix);
                 with_kb_focus_ring(
-                    menu_row(id, glyph, label, shortcut, active_accent, t),
+                    menu_row(id, glyph, label, shortcut, active_accent, t, cx),
                     kb_focused,
                     t,
                 )
@@ -285,7 +284,7 @@ fn build_context_entries(m: &WindowShell, target: &ContextTarget) -> Vec<Context
             Some(Icon::Sliders),
             super::strings::chrome::reset_appearance_label(loc),
             None,
-            m.effective_hide_titlebar(),
+            m.frameless_titlebar_active(),
             ContextAction::ResetAppearance,
         ));
     }
@@ -423,20 +422,6 @@ fn viewport_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
         pinned,
         ContextAction::ToggleAlwaysOnTop,
     ));
-    let cur_preset =
-        super::strings::presets::preset_name_by_id(loc, m.presets(), &m.settings().active_preset);
-    let preset_label = match loc {
-        iris_core::locale::UiLocale::ZhHans => format!("切换预设（当前：{cur_preset}）"),
-        iris_core::locale::UiLocale::En => format!("Switch Preset ({cur_preset})"),
-    };
-    out.push(ContextEntry::item(
-        "cm-vp-preset",
-        Some(Icon::Layers),
-        preset_label,
-        m.key_hint("cycle_preset"),
-        false,
-        ContextAction::CyclePreset,
-    ));
     if let Some(p) = cur_local {
         out.push(ContextEntry::Divider);
         out.push(ContextEntry::item(
@@ -504,7 +489,7 @@ fn media_context_entries(
     } else {
         out.push(ContextEntry::item(
             "cm-m-bm",
-            Some(Icon::Pin),
+            Some(Icon::Bookmark),
             loc.pick("固定到常驻书签", "Pin Bookmark"),
             None,
             false,
@@ -670,9 +655,6 @@ impl WindowShell {
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-            }
-            ContextAction::CyclePreset => {
-                self.cycle_preset_action(&CyclePreset, w, cx);
             }
             ContextAction::RevealLocal(p) => {
                 cx.reveal_path(&p);

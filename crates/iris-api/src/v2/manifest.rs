@@ -1,5 +1,5 @@
 use super::source::SourceDescriptor;
-use crate::{ChromeLayoutSpec, CommandSpec, SourceProviderSpec, UiThemeSpec};
+use crate::{CommandSpec, SourceProviderSpec, UiThemeSpec};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -71,8 +71,6 @@ pub struct Manifest {
     #[serde(default)]
     pub theme: Option<UiThemeSpec>,
     #[serde(default)]
-    pub chrome: Option<ChromeLayoutSpec>,
-    #[serde(default)]
     pub url_patterns: Vec<String>,
     /// Plugin-specific secret/cookie/parameter names redacted by the host logger.
     #[serde(default)]
@@ -99,7 +97,7 @@ impl Manifest {
         {
             return Err("entry must be plugin.wasm");
         }
-        if self.entry.is_none() && self.theme.is_none() && self.chrome.is_none() {
+        if self.entry.is_none() && self.theme.is_none() {
             return Err("missing module or declarative theme");
         }
         let unique: std::collections::BTreeSet<_> = self.permissions.iter().collect();
@@ -183,5 +181,51 @@ mod tests {
             m.sensitive_keys = vec![bad.into()];
             assert!(m.validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn declarative_manifest_requires_theme_and_rejects_removed_chrome_field() {
+        let valid: Manifest = serde_json::from_str(
+            r#"{
+                "id": "community.theme",
+                "name": "Theme",
+                "version": "0.1.0",
+                "protocol": 2,
+                "abi": 2,
+                "entry": null,
+                "permissions": ["ui_theme"],
+                "theme": { "name": "Theme", "preferred_chrome_style": "floating" }
+            }"#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+
+        let missing: Manifest = serde_json::from_str(
+            r#"{
+                "id": "community.empty",
+                "name": "Empty",
+                "version": "0.1.0",
+                "protocol": 2,
+                "abi": 2,
+                "entry": null
+            }"#,
+        )
+        .unwrap();
+        assert!(missing.validate().is_err());
+
+        assert!(
+            serde_json::from_str::<Manifest>(
+                r#"{
+                    "id": "community.legacy",
+                    "name": "Legacy",
+                    "version": "0.1.0",
+                    "protocol": 2,
+                    "abi": 2,
+                    "entry": null,
+                    "chrome": { "floating_dock": true }
+                }"#
+            )
+            .is_err()
+        );
     }
 }

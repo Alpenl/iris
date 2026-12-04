@@ -81,12 +81,18 @@ pub(in crate::ui) fn render_timed_overlay(
     let mut vectors = Vec::new();
     for cue in &frame.cues {
         if let CueContent::Vector { nodes } = &cue.cue.content {
-            vectors.push(
+            let layer = if matches!(cue.cue.layout, CueLayout::Scroll) {
                 div()
                     .absolute()
-                    .left(relative(cue.x))
-                    .top(relative(cue.y))
-                    .size_full()
+                    .top_0()
+                    .bottom_0()
+                    .w_full()
+                    .left(relative(1.0 - 2.0 * cue.progress))
+            } else {
+                div().absolute().inset_0()
+            };
+            vectors.push(
+                layer
                     .children(render_overlay_nodes(
                         model,
                         nodes.iter().map(|n| (cue.owner.as_str(), n)),

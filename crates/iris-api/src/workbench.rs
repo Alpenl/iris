@@ -77,6 +77,16 @@ pub enum ControlDensity {
     Comfortable,
 }
 
+/// Suggested host chrome layout style hint for visual themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeStyle {
+    #[default]
+    Standard,
+    Floating,
+    DualRow,
+}
+
 /// Runtime visual theme palette (`#RRGGBB` / `#RRGGBBAA`), component colours,
 /// layout metrics, typography hints, and validated static SVG icon overrides.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -95,6 +105,7 @@ pub struct UiThemeSpec {
     pub text_dim: Option<String>,
     pub text_faint: Option<String>,
     pub accent: Option<String>,
+    pub danger: Option<String>,
     pub overlay: Option<String>,
     pub scrim: Option<String>,
     // Component-level color overrides (Theme v2)
@@ -112,28 +123,15 @@ pub struct UiThemeSpec {
     pub dock_height: Option<f32>,
     pub row_height: Option<f32>,
     pub corner_radius: Option<f32>,
-    pub border_width: Option<f32>,
     pub density: Option<ControlDensity>,
+    pub preferred_chrome_style: Option<ChromeStyle>,
     pub ui_font: Option<String>,
     pub mono_font: Option<String>,
     /// Safe static SVG icon overrides keyed by host icon name (e.g. `"play"`, `"pause"`).
     pub icons: BTreeMap<String, String>,
 }
 
-use crate::layout::ShellLayoutSpec;
 use crate::source::RemoteResource;
-
-/// Runtime window and control-bar structural customization (`hide_titlebar`,
-/// `floating_dock`, `show_titlebar_meta`, `compact_controls`, and declarative `layout`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ChromeLayoutSpec {
-    pub hide_titlebar: Option<bool>,
-    pub floating_dock: Option<bool>,
-    pub show_titlebar_meta: Option<bool>,
-    pub compact_controls: Option<bool>,
-    pub layout: Option<ShellLayoutSpec>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,9 +339,29 @@ pub struct ToolbarButton {
 
 #[cfg(test)]
 mod tests {
-    use super::Widget;
+    use super::{ChromeStyle, UiThemeSpec, Widget};
     use crate::source::RemoteResource;
     use crate::v2::Id;
+
+    #[test]
+    fn theme_spec_supports_danger_and_preferred_chrome_style_and_rejects_border_width() {
+        let spec: UiThemeSpec = serde_json::from_str(
+            r##"{"name":"Amber","danger":"#F87171","preferred_chrome_style":"dual_row"}"##,
+        )
+        .unwrap();
+        assert_eq!(spec.danger.as_deref(), Some("#F87171"));
+        assert_eq!(spec.preferred_chrome_style, Some(ChromeStyle::DualRow));
+        assert_eq!(
+            serde_json::to_string(&[
+                ChromeStyle::Standard,
+                ChromeStyle::Floating,
+                ChromeStyle::DualRow,
+            ])
+            .unwrap(),
+            r#"["standard","floating","dual_row"]"#
+        );
+        assert!(serde_json::from_str::<UiThemeSpec>(r#"{"border_width":1.0}"#).is_err());
+    }
 
     #[test]
     fn list_item_thumbnail_is_backwards_compatible_and_roundtrips() {

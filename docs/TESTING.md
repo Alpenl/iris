@@ -45,9 +45,57 @@ python3 scripts/icc-report.py out/
 
 ## 调试控制管道
 
-用法见 `scripts/control-client.py --help`。宿主入口在 `crates/iris/src/debug.rs`，窗口命令处理在 `crates/iris/src/ui/debug_cmd.rs`。
+用法见 `scripts/control-client.py --help`。宿主入口在 `crates/iris/src/debug.rs`，窗口命令处理在 `crates/iris/src/ui/debug_cmd.rs`（除 `state` / `snap` / `key` / `resize` / `open` 外，还支持面向 UI 回归的 `ui_json`、`set_theme <id>` 与 `set_chrome_style <auto|standard|floating|dual_row>`）。
 
-**驱动别人正在用的窗口之前，先发 `state` 看当前状态**：用户可能正在用那个测试窗口，合成的点击和按键会打断他。能用独立实例（如上面的实测脚本）就不要驱动用户的窗口。
+**驱动别人正在用的窗口之前，先发 `state` 看当前状态**：用户可能正在用那个测试窗口，合成的点击和按键会打断他。能用独立实例（如 `photo-harness.py`、`plugin-ui-harness.py`）就不要驱动用户的窗口。
+
+## UI 与插件外观三层验证策略（A1 + B2）
+
+针对宿主壳层收口（`Theme × ChromeStyle` 双正交轴、不可变核心锚点、空态隐藏底栏、窄窗动态溢出）与插件 UI 加固，仓库采用三层逐级递进的验证闭环：
+
+### Layer 1 · 无头对比度与契约单测（`cargo test --locked --workspace`）
+
+- **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：直接解析 `examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio}/plugin.json` 喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` 保留半透明 `dock_bg`（`a < 0.99`）；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
+- **插件宿主主题与槽位契约**（`crates/iris-plugin-host/src/ui/tests.rs`、`tests/plugin_v2_examples.rs`）：断言非选中插件 `SetTheme` 产生 `dirty.theme == false`；选中插件 `SetTheme { theme: None }` 进入 `Cleared` 返回 `None`（不回滚至 `manifest.theme`）；未授 `Capability::UiTheme` 调用 `select_theme` 返回 `Err(ErrorCode::Denied)`；多插件并发（2 主题 + 3 工具栏共 6 钮 + 2 状态 + 2 叠层）槽位与含 `plugin_id` 稳定元素 ID 一致。
+- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`assets.rs`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 3 风格）、大面积 `OverlayNode::Box`（`w * h > 0.65`）有效填充透明度封顶（`<= 0.75`）、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
+
+### Layer 2 · 实窗几何与视觉回归（`debug_cmd.rs` + `scripts/plugin-ui-harness.py`）
+
+`scripts/plugin-ui-harness.py` 复刻 `photo-harness.py` 的独立隔离模式（私有 Unix socket / Windows 命名管道，隔离 `IRIS_SETTINGS` 与 `IRIS_LOG_DIR`，零污染用户配置），借助 `debug_cmd.rs`（严格留在 `debug_assertions || devtools` 门禁内）的 `ui_json`、`set_theme`、`set_chrome_style` 与 `snap` 指令执行自动化几何与视觉断言：
+
+```bash
+# 1. 无头校验脚本自身的断言与解析辅助函数
+python3 -B -m unittest -v scripts/test_plugin_ui_harness.py
+
+# 2. 针对带 devtools 特性的实机构建运行实窗几何与主题视觉回归
+cargo build --release --features devtools
+python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
+```
+
+- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`renders`、`window`、`colors`（`window_bg`/`dock_bg`/`text`/`text_dim`/`accent`/`danger`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`status_total`/`overlay_nodes`/`timed_cues`）。
+- **回归矩阵**：在 `1440×900`、`960×640`、`560×320` 下遍历空态、内置主题 + 4 个示例主题（`cinema-ui`、`daylight-studio`、`nordic-glass`、`pot-studio`）、`ChromeStyle`（`auto`/`standard`/`floating`/`dual_row`）及 `iris.guides` / `watch-stats`，断言 `bounds.settings` 与 `bounds.sidebar_toggle` 始终在窗口内可见且互不重叠、空态 `dock_visible == false` 且 `bounds.dock == null`、`colors.danger` 保持红相且 `lum(text) > lum(text_dim)`、`ResetAppearance` 前后 `snap` 色块恢复一致，以及隐藏插件侧栏后 2 秒内 `renders` 增量为 `0`。
+
+### Layer 3 · 提交前全量门禁与 macOS / Windows 实机点验清单
+
+```bash
+python3 -B scripts/check-project.py
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
+python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
+```
+
+以下 A1 + B2 实机验收项须在实体 **macOS** 与 **Windows** 设备运行 `scripts/plugin-ui-harness.py` 并人工复核视觉观感后方可由 `未执行` 更新为 `通过`：
+
+| 检查项 | 验收要点 | macOS | Windows |
+|---|---|---|---|
+| 空态与首次启动 | 首次冷启动默认收起侧栏（`directory_open = false`）、纯媒体底栏隐藏、左上 `SidebarToggle` 与右上 `Settings` 清晰可见 | 未执行 | 未执行 |
+| `Theme × ChromeStyle` 优先级 | 切换内置与 4 套示例主题，验证「跟随主题」按 `preferred_chrome_style` 生效、显式选择 `Standard`/`Floating`/`DualRow` 覆盖主题建议 | 未执行 | 未执行 |
+| `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行 | 未执行 |
+| 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行 | 未执行 |
+| 主题对比度、字体与叠层护栏 | 4 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线与大面积 `Box` 透明度封顶正常 | 未执行 | 未执行 |
+| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` ≤ 2、`UiToolbar` ≤ 4 + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行 | 未执行 |
+| 旧配置兼容与 `ResetAppearance` | 载入含 6 个退役旧键的 `settings.conf` 无报错且保留未知键；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观，便携备份仅含 3 段配置 | 未执行 | 未执行 |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）
 
@@ -69,7 +117,7 @@ IRIS_FUZZ_ITERATIONS=100000 cargo test --release --locked -p iris-plugin-host --
 
 ### 回环 Relay 合成吞吐基线
 
-为聚焦受本轮重构影响的本地回环传输层（避免把 `iris-mpv` 硬解器、GPU 驱动与桌面合成器的温控噪声混入传输门禁；UI 过度重绘风险由 `R-10` / `R-12` 的固定事件序列 `DirtyRegions` 断言覆盖），`iris-core` 与 `iris-plugin-host` 各提供一个 `#[ignore]` 纯内存合成回环吞吐基准测试（固定 `64 MiB` 载荷，连续运行 `5` 轮，输出耗时/吞吐中位数及四分位距 `IQR`、极差占比等离散度指标）：
+为聚焦受本轮重构影响的本地回环传输层（避免把 `iris-mpv` 硬解器、GPU 驱动与桌面合成器的温控噪声混入传输门禁；UI 过度重绘风险由 `ui/contract_tests.rs` 与隐藏态 0 Hz 渲染门控断言覆盖），`iris-core` 与 `iris-plugin-host` 各提供一个 `#[ignore]` 纯内存合成回环吞吐基准测试（固定 `64 MiB` 载荷，连续运行 `5` 轮，输出耗时/吞吐中位数及四分位距 `IQR`、极差占比等离散度指标）：
 
 ```bash
 # 1. iris-core 直连 HTTP 回环代理中继（PlaybackRelay，5 轮 × 64 MiB）
@@ -95,7 +143,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | 停靠侧栏与布局 | 混用 `Tab`、`⌘F`/`Ctrl+F`、命令面板切换目录/插件侧栏与设置开关保持同步 | #1 | `R-09`、`R-11`、`R-12` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 底栏时间、悬停气泡、章节菜单、OSD、音频卡片及原生 A-B 循环（含 `>1h` `H:MM:SS`）格式一致 | #1 | `R-10` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 设置 → 快捷键中 `R / Shift+R / H / Shift+H` 展示与实际视频/看图旋转、水平/垂直翻转行为一致 | #1 | `R-10`、`R-12` | 未执行 | 未执行 |
-| 时间/快捷键与播放控制 | 五套内置预设与自定义预设切换不污染 `settings.conf` 个人基线，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 | `R-12` | 未执行 | 未执行 |
+| 外观风格与恢复默认 | 内置与示例插件主题（含 `preferred_chrome_style`）配合 `ChromeStyle`（跟随/标准/悬浮/双行）切换正常，`Floating` 展开侧栏自动停靠，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 / A1+B2 | `R-12` / A1+B2 | 未执行 | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows `d3d11va` 硬解、`FLIP_DISCARD`、窗口/最大化/全屏切换与实时拖拽缩放正常 | #1 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows 跨显示器移动窗口时后台 ICC 配置文件自动更新且播放不中断 | #1 | `R-10` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows D3D11 设备重置（`DXGI_ERROR_DEVICE_REMOVED`）/ 锁屏唤醒后视频与照片画面正常恢复，DirectComposition 叠层正常 | #1、#15 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |

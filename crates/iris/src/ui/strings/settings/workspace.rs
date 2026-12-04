@@ -1,56 +1,11 @@
-//! Centralized bilingual (`zh-Hans` / `en`) copy for Settings -> Presets,
-//! Plugins (cards, GitHub updates, diagnostics), and Shortcuts.
+//! Centralized bilingual (`zh-Hans` / `en`) copy for Settings -> Plugins
+//! (cards, GitHub updates, diagnostics, directory, audit) and Shortcuts.
 
 use iris_app::{AuditCapabilityGroup, DiagnosticSource, RegistryKind};
 use iris_core::locale::UiLocale;
 
-/// Bilingual filter tokens for preset & plugin shortcut rows.
-pub(in crate::ui) const PRESET_SHORTCUT_KEYWORDS: &str = "preset 预设";
+/// Bilingual filter tokens for plugin shortcut rows.
 pub(in crate::ui) const PLUGIN_SHORTCUT_KEYWORDS: &str = "plugin 插件";
-
-// ── Presets tab ───────────────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn preset_update_btn(loc: UiLocale) -> &'static str {
-    loc.pick("更新", "Update")
-}
-
-pub(in crate::ui) const fn preset_kind_badge(loc: UiLocale, builtin: bool) -> &'static str {
-    if builtin {
-        loc.pick("内置", "Built-in")
-    } else {
-        loc.pick("自定义", "Custom")
-    }
-}
-
-pub(in crate::ui) const fn preset_active_badge(loc: UiLocale) -> &'static str {
-    loc.pick("当前使用", "Active")
-}
-
-pub(in crate::ui) const fn preset_scope_layout(loc: UiLocale) -> &'static str {
-    loc.pick("布局", "Layout")
-}
-
-pub(in crate::ui) const fn preset_scope_playback(loc: UiLocale) -> &'static str {
-    loc.pick("播放策略", "Playback")
-}
-
-pub(in crate::ui) const fn preset_scope_plugins(loc: UiLocale) -> &'static str {
-    loc.pick("插件组合", "Plugins")
-}
-
-pub(in crate::ui) const fn presets_heading(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("工作区与场景预设", "Workspace & Scene Presets"),
-        loc.pick(
-            "稀疏补丁仅修改预设声明字段，切回默认时自动还原个人基线",
-            "Sparse patches only change declared fields and restore your personal baseline on Default",
-        ),
-    )
-}
-
-pub(in crate::ui) const fn save_new_preset_btn(loc: UiLocale) -> &'static str {
-    loc.pick("+ 保存为新预设…", "+ Save New Preset…")
-}
 
 // ── Plugins tab ───────────────────────────────────────────────────────────────
 
@@ -134,19 +89,20 @@ pub(in crate::ui) const fn plugin_theme_badge(loc: UiLocale) -> &'static str {
     loc.pick("主题皮肤", "Theme")
 }
 
-pub(in crate::ui) fn plugin_add_provider_btn(loc: UiLocale, label: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("+ 添加{label}"),
-        UiLocale::En => format!("+ Add {label}"),
-    }
+pub(in crate::ui) const fn plugin_theme_active_badge(loc: UiLocale) -> &'static str {
+    loc.pick("当前主题", "Active Theme")
 }
 
-pub(in crate::ui) const fn plugin_theme_btn(loc: UiLocale, active: bool) -> &'static str {
-    if active {
-        loc.pick("使用中", "Active")
-    } else {
-        loc.pick("应用主题", "Apply Theme")
-    }
+pub(in crate::ui) const fn plugin_theme_denied_badge(loc: UiLocale) -> &'static str {
+    loc.pick("未授主题权限", "Theme Permission Denied")
+}
+
+pub(in crate::ui) const fn plugin_open_appearance_btn(loc: UiLocale) -> &'static str {
+    loc.pick("前往外观切换 →", "Appearance →")
+}
+
+pub(in crate::ui) const fn plugin_open_sources_btn(loc: UiLocale) -> &'static str {
+    loc.pick("数据源侧栏管理 →", "Sources Sidebar →")
 }
 
 pub(in crate::ui) const fn plugin_diag_btn(loc: UiLocale, open: bool) -> &'static str {
@@ -157,24 +113,11 @@ pub(in crate::ui) const fn plugin_diag_btn(loc: UiLocale, open: bool) -> &'stati
     }
 }
 
-pub(in crate::ui) const fn plugin_source_badge(loc: UiLocale) -> &'static str {
-    loc.pick("数据源", "Source")
-}
-
-pub(in crate::ui) const fn plugin_supports_search_badge(loc: UiLocale) -> &'static str {
-    loc.pick("支持搜索", "Searchable")
-}
-
-pub(in crate::ui) const fn plugin_source_login_btn(loc: UiLocale) -> &'static str {
-    loc.pick("登录", "Sign In")
-}
-
-pub(in crate::ui) const fn plugin_source_config_btn(loc: UiLocale) -> &'static str {
-    loc.pick("配置", "Configure")
-}
-
-pub(in crate::ui) const fn plugin_source_browse_btn(loc: UiLocale) -> &'static str {
-    loc.pick("浏览", "Browse")
+pub(in crate::ui) fn plugin_sources_count_badge(loc: UiLocale, count: usize) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("数据源 {count}"),
+        UiLocale::En => format!("{count} Source(s)"),
+    }
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -376,13 +319,6 @@ pub(in crate::ui) fn shortcut_bound_toast(loc: UiLocale, display: &str) -> Strin
     }
 }
 
-pub(in crate::ui) fn switch_to_preset_title(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("切换到预设 · {name}"),
-        UiLocale::En => format!("Switch to Preset · {name}"),
-    }
-}
-
 pub(in crate::ui) const fn reset_all_shortcuts_btn(loc: UiLocale) -> &'static str {
     loc.pick("全部恢复默认", "Reset All")
 }
@@ -473,14 +409,6 @@ pub(in crate::ui) const fn shortcut_no_matches(loc: UiLocale) -> &'static str {
     loc.pick("没有匹配的快捷键项", "No matching shortcuts")
 }
 
-pub(in crate::ui) const fn preset_shortcuts_section(loc: UiLocale) -> &'static str {
-    loc.pick("工作区预设快捷键", "Workspace Preset Shortcuts")
-}
-
-pub(in crate::ui) const fn preset_badge(loc: UiLocale) -> &'static str {
-    loc.pick("预设", "Preset")
-}
-
 pub(in crate::ui) const fn plugin_shortcuts_section(loc: UiLocale) -> &'static str {
     loc.pick("启用插件命令快捷键", "Enabled Plugin Command Shortcuts")
 }
@@ -518,7 +446,7 @@ pub(in crate::ui) const fn audit_group_label(
         AuditCapabilityGroup::Network => loc.pick("网络访问", "Network"),
         AuditCapabilityGroup::PlaybackControl => loc.pick("播放控制", "Playback Control"),
         AuditCapabilityGroup::AnnotationsWrite => loc.pick("标注写入", "Annotations"),
-        AuditCapabilityGroup::UiTheme => loc.pick("外观与主题", "Theme & Layout"),
+        AuditCapabilityGroup::UiTheme => loc.pick("外观与主题", "Theme & Style"),
         AuditCapabilityGroup::MediaSource => loc.pick("媒体数据源", "Media Source"),
     }
 }

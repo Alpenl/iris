@@ -1,9 +1,9 @@
 //! Reusable playback control widgets (step buttons, loop, speed selector,
-//! stream quality variant trigger, and plugin toolbar button slot).
+//! stream quality variant trigger, and capped plugin toolbar button slot).
 
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use super::super::WindowShell;
@@ -17,6 +17,13 @@ use super::anchor_wrap;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
+/// Maximum plugin toolbar buttons rendered inline on the dock before collapsing into `+N`.
+pub(in crate::ui) const MAX_VISIBLE_TOOLBAR_BUTTONS: usize = 4;
+
+pub(in crate::ui) fn visible_toolbar_count(total: usize) -> usize {
+    total.min(MAX_VISIBLE_TOOLBAR_BUTTONS)
+}
+
 pub(super) fn render_plugin_toolbar_slot(
     model: &Entity<WindowShell>,
     compact: bool,
@@ -24,6 +31,7 @@ pub(super) fn render_plugin_toolbar_slot(
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let buttons: Vec<(String, iris_api::ToolbarButton)> = m
         .plugins()
         .toolbar_buttons()
@@ -33,7 +41,11 @@ pub(super) fn render_plugin_toolbar_slot(
     if buttons.is_empty() {
         return None;
     }
-    let items = buttons.into_iter().enumerate().map(|(i, (pid, btn))| {
+    let total = buttons.len();
+    let visible = visible_toolbar_count(total);
+    let overflow = total.saturating_sub(visible);
+
+    let items = buttons.into_iter().take(visible).map(|(pid, btn)| {
         let hi = btn.active || btn.accent;
         let tip_lbl = btn
             .tooltip
@@ -41,13 +53,14 @@ pub(super) fn render_plugin_toolbar_slot(
             .filter(|s| !s.is_empty())
             .unwrap_or(&btn.label)
             .to_string();
+        let stable_id = SharedString::from(format!("plugin-tb:{pid}:{}", btn.id));
         let act = btn.action_id;
         let mapped = btn
             .icon
             .as_deref()
             .and_then(Icon::from_name)
             .or_else(|| (btn.icon.is_some() && compact).then_some(Icon::Puzzle));
-        let base = ghost(("plugin-tb", i), hi, t)
+        let base = ghost(stable_id, hi, t)
             .rounded(t.radius_md)
             .when(btn.accent, |d| d.border_1().border_color(t.accent))
             .tooltip(tip(tip_lbl, None))
@@ -81,10 +94,35 @@ pub(super) fn render_plugin_toolbar_slot(
             ))
             .child(lbl)
     });
+
+    let overflow_btn = (overflow > 0).then(|| {
+        let pop_open = m.overlays.popover == Some(PopoverKind::PluginOverflow);
+        let slot = m.chrome.probes.anchor_plugin_overflow.clone();
+        let btn = text_button(
+            ("plugin-tb-overflow", usize::from(pop_open)),
+            format!("+{overflow}"),
+            t,
+            cx,
+        )
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(if pop_open { t.accent } else { t.line_strong })
+        .when(pop_open, |d| d.bg(t.selected).text_color(t.accent))
+        .tooltip(tip(
+            loc.pick("更多插件工具栏操作", "More Plugin Toolbar Actions"),
+            None,
+        ))
+        .on_click(model_listener(model, |this, _, _, cx| {
+            this.toggle_popover(PopoverKind::PluginOverflow, cx);
+        }));
+        anchor_wrap(slot, btn)
+    });
+
     Some(
         hstack(if compact { 2. } else { 3. })
             .pr(px(if compact { 2. } else { 4. }))
-            .children(items),
+            .children(items)
+            .children(overflow_btn),
     )
 }
 
@@ -112,7 +150,7 @@ pub(super) fn render_variant_selector(
         .map(|v| v.label.clone())?;
     let var_pop = m.overlays.popover == Some(PopoverKind::Variants);
     let slot = m.chrome.probes.anchor_variants.clone();
-    let btn = text_button(("variants", usize::from(var_pop)), label, t)
+    let btn = text_button(("variants", usize::from(var_pop)), label, t, cx)
         .rounded(t.radius_md)
         .border_1()
         .border_color(if var_pop { t.accent } else { t.line_strong })
@@ -194,13 +232,18 @@ pub(super) fn speed_button(
     } else {
         loc.pick("播放速度 · 点击选择", "Playback Speed · Click to pick")
     };
-    let mut btn = text_button(("speed", usize::from(speed_pop)), format!("{speed:.2}×"), t)
-        .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
-        .when((speed - 1.).abs() > 0.001, |d| d.text_color(t.text))
-        .tooltip(m.act_tip(tip_txt, "speed_up"))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::Speed, cx);
-        }));
+    let mut btn = text_button(
+        ("speed", usize::from(speed_pop)),
+        format!("{speed:.2}×"),
+        t,
+        cx,
+    )
+    .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
+    .when((speed - 1.).abs() > 0.001, |d| d.text_color(t.text))
+    .tooltip(m.act_tip(tip_txt, "speed_up"))
+    .on_click(model_listener(model, |this, _, _, cx| {
+        this.toggle_popover(PopoverKind::Speed, cx);
+    }));
     if with_wheel_and_reset {
         btn = btn
             .on_mouse_down(

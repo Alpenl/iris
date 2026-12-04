@@ -13,7 +13,7 @@ use gpui::{
     SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill,
     point, prelude::FluentBuilder, px, size,
 };
-use iris_core::preset::SidebarMode;
+use iris_core::catalog::SidebarMode;
 
 use super::super::WindowShell;
 use super::icon;

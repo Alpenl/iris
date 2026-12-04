@@ -1,8 +1,8 @@
-//! Portable configuration backup & restore card in Settings -> Appearance & General.
+//! Portable configuration backup & restore card in Settings -> General.
 //!
-//! Exports and restores `settings.conf`, custom `presets.json`, `layout.json`, `keymap.json`,
-//! and optional `locations.json` bookmarks via JSON files or clipboard while strictly excluding
-//! credentials, plugin secrets/cookies, watch history, and queue data.
+//! Exports and restores `settings.conf`, `keymap.json`, and optional `locations.json`
+//! bookmarks via JSON files or clipboard while strictly excluding credentials,
+//! plugin secrets/cookies, watch history, and queue data.
 
 use std::io::Read as _;
 use std::path::PathBuf;

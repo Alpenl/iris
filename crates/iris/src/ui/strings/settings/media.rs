@@ -523,6 +523,10 @@ pub(in crate::ui) fn audio_device_toast(loc: UiLocale, device: &str) -> String {
 
 // ── Photo View tab ────────────────────────────────────────────────────────────
 
+pub(in crate::ui) const fn photo_browsing_section_title(loc: UiLocale) -> &'static str {
+    loc.pick("照片浏览", "Photo Browsing")
+}
+
 pub(in crate::ui) const fn photo_default_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("照片默认视图", "Default Photo View"),

@@ -1,5 +1,5 @@
 //! Headless unit and cross-layer contract tests for [`super::AppModel`],
-//! multi-domain preset/plugin/catalog/playback coordination, two-phase native
+//! multi-domain appearance/plugin/catalog/playback coordination, two-phase native
 //! shutdown ordering, narrow `devtools` diagnostics, and migrated app contracts.
 
 use std::cell::{Cell, RefCell};
@@ -11,20 +11,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
-use iris_api::v2::{Id, source::PlaylistEntry};
-use iris_api::{PluginModal, StreamVariant, Widget};
+use iris_api::v2::{Capability, ErrorCode, HostCommand, Id, Reply, source::PlaylistEntry};
+use iris_api::{
+    ChromeStyle, CommandSpec, PluginModal, SidebarPanel, StreamVariant, UiThemeSpec, Widget,
+};
 use iris_core::bookmarks::LocationStore;
+use iris_core::catalog::SidebarMode;
 use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackState, ScopedPlayback,
     SessionEvent, Track, TrackKind,
 };
-use iris_core::preset::{PresetCaptureScope, SidebarMode};
-use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
+use iris_core::settings::{
+    ChromeStylePreference, DEFAULT_UI_FONT_SCALE, Hwdec, OnEof, OsdAnchor, ResolvedChromeStyle,
+    Settings, SubLang,
+};
 use iris_core::store::Store;
 use iris_core::vault::CredentialVault;
-use iris_plugin_host::PluginHost;
+use iris_plugin_host::{PluginHost, PluginStatus};
 
 use super::AppModel;
 use crate::catalog::CatalogController;
@@ -32,9 +37,9 @@ use crate::playback::{
     PlaybackOrchestrator, PlayerProgress, SessionPort, WindowShutdownCoordinator,
 };
 use crate::plugins::{
-    ActiveStreamMeta, PluginController, PluginModalState, find_plugin_playlist_index,
-    remote_search_query, resolve_playlist_current, should_record_progress,
-    should_suppress_playback_error_toast,
+    ActiveStreamMeta, PluginController, PluginModalState, PluginThemeStatus,
+    find_plugin_playlist_index, remote_search_query, resolve_playlist_current,
+    should_record_progress, should_suppress_playback_error_toast,
 };
 use crate::workbench::StartupWorkbench;
 
@@ -284,14 +289,13 @@ fn build_test_app_model(
     let media_file = dir.join("episode-01.mp4");
     std::fs::write(&media_file, b"stub").unwrap();
     let settings_file = dir.join("settings.conf");
-    let presets_file = dir.join("presets.json");
     let keymap_file = dir.join("keymap.json");
     let store_dir = dir.join("store");
     std::fs::create_dir_all(&store_dir).unwrap();
     let locations_file = dir.join("locations.json");
     let plugins_dir = dir.join("plugins-v2");
 
-    let startup = StartupWorkbench::from_paths(settings_file.clone(), presets_file, keymap_file);
+    let startup = StartupWorkbench::from_paths(settings_file.clone(), keymap_file);
     let host = PluginHost::open_in(
         &plugins_dir,
         CredentialVault::in_memory(),
@@ -323,46 +327,25 @@ fn build_test_app_model(
 }
 
 #[test]
-fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdown() {
+fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_shutdown() {
     let dir = TempAppDir::new("e2e");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, settings_file, records_file, media_file) =
         build_test_app_model(&dir, Rc::clone(&trace));
     let now = Instant::now();
 
-    // 1. Switch to `study` preset -> updates `CatalogController::sidebar_mode()` and session settings.
-    let study = app
-        .activate_preset("study", Some((1440.0, 900.0)), now)
-        .expect("study preset exists");
-    assert_eq!(study.preset_id, "study");
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Plugins);
-    assert_eq!(app.settings().seek_step, 3.0);
-    assert_eq!(app.settings().sub_scale, 1.25);
-
-    // 2. Save custom preset, verify active state, then delete active custom preset -> falls back to `default`.
-    let saved = app.save_current_as_preset(
-        "My Study".into(),
-        "Custom".into(),
-        PresetCaptureScope::default(),
-        "自定义工作区",
-        Some((1500.0, 920.0)),
-        now,
-    );
-    assert_eq!(app.settings().active_preset, saved.saved_id);
-    let deleted = app
-        .delete_custom_preset(&saved.saved_id, Some((1500.0, 920.0)), now)
-        .expect("custom preset deleted");
-    assert!(deleted.fallback_switch.is_some());
-    assert_eq!(app.settings().active_preset, "default");
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
+    // 1. Fresh defaults: sidebar starts closed, ChromeStyle is Auto -> Standard, OSD TopCenter.
+    assert!(!app.settings().directory_open);
+    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
     assert_eq!(
-        app.playback.session().state.speed,
-        1.0,
-        "deleting active custom preset rolls speed back to personal baseline"
+        app.effective_sidebar_tabs(),
+        vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
     );
     assert!(app.playback_mut().set_speed(1.25).error.is_none());
 
-    // 3. Playback & track settings forward to `SessionPort` AND persist clean baseline.
+    // 2. Playback & track settings forward to `SessionPort` AND persist to `settings.conf`.
     app.set_hwdec(Hwdec::Off);
     app.set_sub_lang(SubLang::En);
     app.step_sub_scale(0.1);
@@ -377,15 +360,32 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
     let (_, now_fav) = app.toggle_current_favorite().unwrap();
     assert!(now_fav);
 
-    // 4. `ResetAppearance` restores Graphite defaults and keeps `WindowSession` healthy.
-    app.workbench_mut().set_theme_id("oled");
-    app.workbench_mut().toggle_floating_dock();
+    // 3. `ResetAppearance` restores Graphite defaults and keeps `WindowSession` healthy.
+    let _ = app.set_theme_id("oled").expect("built-in theme");
+    let _ = app.set_chrome_style(ChromeStylePreference::Floating);
+    let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::BottomCenter);
+    let _ = app.workbench_mut().toggle_always_on_top();
+    let _ = app.workbench_mut().step_ui_font_scale(0.2);
+    let _ = app.workbench_mut().set_ui_font("Inter");
+    let _ = app.workbench_mut().set_mono_font("Fira Code");
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+    assert_eq!(app.effective_osd_anchor(), OsdAnchor::BottomCenter);
+
     let reset = app.reset_appearance(now);
     assert!(reset.workbench.theme_changed);
+    assert!(reset.workbench.layout_changed);
+    assert_eq!(reset.workbench.always_on_top_changed, Some(false));
     assert_eq!(app.settings().theme_id, "graphite");
-    assert!(!app.settings().floating_dock);
+    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
+    assert!(!app.settings().always_on_top);
+    assert!((app.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
+    assert!(app.settings().ui_font.is_empty());
+    assert!(app.settings().mono_font.is_empty());
+    assert!(app.active_plugin_theme().is_none());
 
-    // 5. Devtools diagnostic snapshots reflect live domain state accurately.
+    // 4. Devtools diagnostic snapshots reflect live domain state accurately.
     #[cfg(any(debug_assertions, feature = "devtools"))]
     {
         let applied_filter = app.debug_apply_filter("favorites");
@@ -393,14 +393,21 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
         let ui_snap = app.debug_ui_snapshot();
         assert_eq!(st_snap.filter, applied_filter);
         assert!(st_snap.favorite);
-        assert_eq!(ui_snap.active_preset, "default");
         assert_eq!(ui_snap.theme_id, "graphite");
+        assert!(!ui_snap.directory_open);
+        assert_eq!(ui_snap.chrome_style_pref, ChromeStylePreference::Auto);
+        assert_eq!(
+            ui_snap.effective_chrome_style,
+            ResolvedChromeStyle::Standard
+        );
+        assert_eq!(
+            ui_snap.sidebar_tabs,
+            vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
+        );
     }
 
-    // 6. Two-phase shutdown coordinator enforces `VideoSurface` drop strictly BEFORE `Session::shutdown()`
-    // while persisting `Store` progress and clean `settings.conf` baseline first.
-    app.activate_preset("cinema", Some((1440.0, 900.0)), now)
-        .unwrap();
+    // 5. Two-phase shutdown coordinator enforces `VideoSurface` drop strictly BEFORE `Session::shutdown()`
+    // while persisting `Store` progress and `settings.conf` first.
     let mut coord = WindowShutdownCoordinator::default();
     let run_window_shutdown = |coord: &mut WindowShutdownCoordinator,
                                app: &mut AppModel<MockAppSession>| {
@@ -435,17 +442,13 @@ fn app_model_orchestrates_presets_settings_appearance_reset_and_two_phase_shutdo
         ]
     );
 
-    // Verify `Store` flushed playback progress to `records.tsv` and `settings.conf` saved clean baseline!
+    // Verify `Store` flushed playback progress to `records.tsv` and `settings.conf` persisted state.
     let reloaded_store = Store::load_from_dir(&records_file);
     assert!(reloaded_store.is_favorite(&MediaUri::Local(media_file.clone())));
     assert!(reloaded_store.resume_path(&media_file) > 60.0);
 
     let disk_settings = Settings::load_from(&settings_file);
-    assert_eq!(disk_settings.active_preset, "cinema");
-    assert_eq!(
-        disk_settings.theme_id, "graphite",
-        "cinema oled not leaked to baseline"
-    );
+    assert_eq!(disk_settings.theme_id, "graphite");
     assert_eq!(disk_settings.volume, Some(72.0));
     assert_eq!(disk_settings.speed, Some(1.25));
     assert_eq!(disk_settings.window_width, Some(1520.0));
@@ -724,4 +727,402 @@ fn locale_preference_resolves_and_propagates_across_controllers() {
     );
     assert_eq!(app.catalog().sidebar_header_title(), "本地目录");
     assert!(app.set_locale(AppLocale::ZhHans).is_none());
+}
+
+fn wait_until_app(label: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn build_simple_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) -> String {
+    let encode = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
+    let mut data_defs = String::new();
+    let mut match_arms = String::new();
+    let mut offset = 2048_u32;
+    let mut add_lit = |s: &str| -> (u32, u32) {
+        let cur = offset;
+        let encoded = encode(s);
+        data_defs.push_str(&format!("(data (i32.const {cur}) \"{encoded}\")\n"));
+        offset += (s.len() as u32 + 16) & !7;
+        (cur, s.len() as u32)
+    };
+    for (needle, reply) in rules {
+        let (off, len) = add_lit(reply);
+        let pat = u64::from_le_bytes(**needle);
+        let ptr_len = (u64::from(off) << 32) | u64::from(len);
+        match_arms.push_str(&format!(
+            "local.get $ptr local.get $len i64.const {pat} call $has8 i32.const 0 i32.ge_s\n\
+             if i64.const {ptr_len} return end\n"
+        ));
+    }
+    let (fb_off, fb_len) = add_lit(fallback_json);
+    let fb_ptr_len = (u64::from(fb_off) << 32) | u64::from(fb_len);
+    format!(
+        r#"(module
+            (memory (export "memory") 2 4)
+            {data_defs}
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 32768)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $has8 (param $ptr i32) (param $len i32) (param $pat i64) (result i32)
+                (local $i i32)
+                (block $out (loop $lp
+                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $out
+                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $pat i64.eq
+                    if local.get $i i32.const 8 i32.add return end
+                    local.get $i i32.const 1 i32.add local.set $i br $lp))
+                i32.const -1)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                {match_arms}
+                i64.const {fb_ptr_len})
+        )"#
+    )
+}
+
+fn package_model_plugin_zip(
+    id: &str,
+    perms: &[Capability],
+    commands: &[CommandSpec],
+    theme: Option<UiThemeSpec>,
+    wat_src: &str,
+) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+
+    let wasm = wat::parse_str(wat_src).expect("valid WAT");
+    let mut manifest = serde_json::json!({
+        "id": id,
+        "name": format!("Plugin {id}"),
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": perms,
+        "commands": commands,
+    });
+    if let Some(t) = theme {
+        manifest["theme"] = serde_json::to_value(t).unwrap();
+    }
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.start_file("plugin.wasm", opts).unwrap();
+    zip.write_all(&wasm).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn install_plugin_with_grants(
+    app: &mut AppModel<MockAppSession>,
+    dir: &TempAppDir,
+    plugin_id: &str,
+    zip_bytes: &[u8],
+    grants: BTreeSet<Capability>,
+) {
+    let pkg = dir.join(&format!("{plugin_id}.irisplugin"));
+    std::fs::write(&pkg, zip_bytes).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("review summary ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .review_summary()
+            .is_some_and(|r| r.manifest.id == plugin_id)
+    });
+    let review_id = app.plugins().review_summary().unwrap().id;
+    app.plugins()
+        .window()
+        .approve_review(review_id, grants, false)
+        .expect("approve review");
+    wait_until_app("plugin ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins().has_host_consent()
+            && app.plugins().is_ready(plugin_id)
+            && app
+                .plugins()
+                .list()
+                .iter()
+                .any(|p| p.id == plugin_id && p.status == PluginStatus::Ready)
+    });
+}
+
+#[test]
+fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearance() {
+    let dir = TempAppDir::new("theme-chrome");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let noop_wat = build_simple_routed_wat(&[], &empty_reply);
+
+    let floating_zip = package_model_plugin_zip(
+        "demo.floating-theme",
+        &[Capability::UiTheme],
+        &[],
+        Some(UiThemeSpec {
+            name: Some("Floating Amber".into()),
+            accent: Some("#E89B42".into()),
+            preferred_chrome_style: Some(ChromeStyle::Floating),
+            ..Default::default()
+        }),
+        &noop_wat,
+    );
+    let plain_zip = package_model_plugin_zip(
+        "demo.plain-theme",
+        &[Capability::UiTheme],
+        &[],
+        Some(UiThemeSpec {
+            name: Some("Plain Studio".into()),
+            accent: Some("#4F86F7".into()),
+            preferred_chrome_style: None,
+            ..Default::default()
+        }),
+        &noop_wat,
+    );
+    let denied_zip = package_model_plugin_zip(
+        "demo.denied-theme",
+        &[Capability::UiTheme],
+        &[],
+        Some(UiThemeSpec {
+            name: Some("Ungranted Dual".into()),
+            accent: Some("#D946EF".into()),
+            preferred_chrome_style: Some(ChromeStyle::DualRow),
+            ..Default::default()
+        }),
+        &noop_wat,
+    );
+
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.floating-theme",
+        &floating_zip,
+        BTreeSet::from([Capability::UiTheme]),
+    );
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.plain-theme",
+        &plain_zip,
+        BTreeSet::from([Capability::UiTheme]),
+    );
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.denied-theme",
+        &denied_zip,
+        BTreeSet::new(),
+    );
+
+    // 1. Settings UI helper lists ONLY enabled plugins that provide a theme AND have `UiTheme` grant.
+    let selectable_ids: Vec<String> = app
+        .selectable_plugin_themes()
+        .into_iter()
+        .map(|o| o.plugin_id)
+        .collect();
+    assert!(selectable_ids.contains(&"demo.floating-theme".to_owned()));
+    assert!(selectable_ids.contains(&"demo.plain-theme".to_owned()));
+    assert!(!selectable_ids.contains(&"demo.denied-theme".to_owned()));
+    assert_eq!(
+        app.plugin_theme_status("demo.denied-theme"),
+        PluginThemeStatus::PermissionDenied
+    );
+
+    // 2. Auto ChromeStyle precedence: built-in theme -> Standard; plugin theme with hint -> Floating;
+    // plugin theme without hint -> Standard; explicit preference always overrides plugin theme.
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.theme_preferred_chrome_style(), None);
+
+    let wb = app
+        .set_theme_id("plugin:demo.floating-theme")
+        .expect("granted theme switch succeeds");
+    assert!(wb.theme_changed && wb.layout_changed);
+    assert_eq!(
+        app.active_plugin_theme_name().as_deref(),
+        Some("Floating Amber")
+    );
+    assert_eq!(
+        app.theme_preferred_chrome_style(),
+        Some(ResolvedChromeStyle::Floating)
+    );
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+
+    let _ = app.set_chrome_style(ChromeStylePreference::Standard);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::DualRow);
+    let _ = app.set_chrome_style(ChromeStylePreference::Floating);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+    let _ = app.set_chrome_style(ChromeStylePreference::Auto);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+
+    app.set_theme_id("plugin:demo.plain-theme")
+        .expect("plain theme switch succeeds");
+    assert_eq!(app.theme_preferred_chrome_style(), None);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+
+    // 3. Switching to an ungranted `UiTheme` plugin fails with `Denied`, preserving previous `theme_id`!
+    app.set_theme_id("plugin:demo.floating-theme")
+        .expect("switch back to floating theme");
+    let err = app
+        .set_theme_id("plugin:demo.denied-theme")
+        .expect_err("ungranted UiTheme plugin must be rejected with Denied");
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(!err.message.trim().is_empty());
+    assert_eq!(app.settings().theme_id, "plugin:demo.floating-theme");
+    assert_eq!(
+        Settings::load_from(&settings_file).theme_id,
+        "plugin:demo.floating-theme"
+    );
+    assert_eq!(
+        app.theme_preferred_chrome_style(),
+        Some(ResolvedChromeStyle::Floating)
+    );
+
+    // 4. `reset_appearance` disables UiTheme plugins, clears active plugin theme immediately,
+    // and resets all appearance fields cleanly.
+    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
+    let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::TopLeft);
+    let _ = app.workbench_mut().toggle_always_on_top();
+    let _ = app.workbench_mut().step_ui_font_scale(0.15);
+    let _ = app.workbench_mut().set_ui_font("Noto Sans");
+    let _ = app.workbench_mut().set_mono_font("JetBrains Mono");
+
+    let reset = app.reset_appearance(now);
+    assert!(
+        reset
+            .cleared_sidebar_plugins
+            .contains(&"demo.floating-theme".to_owned())
+    );
+    assert!(app.active_plugin_theme().is_none());
+    assert_eq!(app.settings().theme_id, "graphite");
+    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
+    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
+    assert!(!app.settings().always_on_top);
+    assert!((app.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
+    assert!(app.settings().ui_font.is_empty());
+    assert!(app.settings().mono_font.is_empty());
+    assert_eq!(reset.workbench.always_on_top_changed, Some(false));
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn effective_sidebar_tabs_hides_empty_plugins_and_auto_falls_back_to_files() {
+    let dir = TempAppDir::new("sidebar-tabs");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+
+    // 1. With no active plugin panels, `Plugins` tab is hidden and cannot be selected or cycled to.
+    assert_eq!(
+        app.effective_sidebar_tabs(),
+        vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
+    );
+    app.set_sidebar_mode(SidebarMode::Plugins);
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Sources);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Queue);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Files);
+
+    // 2. Install a plugin with `UiSidebar` that can open and clear a sidebar panel on demand.
+    let show_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSidebar {
+            panel: Some(Box::new(SidebarPanel {
+                title: "Stats".into(),
+                sections: Vec::new(),
+                timer: None,
+            })),
+        }],
+    })
+    .unwrap();
+    let hide_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSidebar { panel: None }],
+    })
+    .unwrap();
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let wat = build_simple_routed_wat(
+        &[(b"show_sb1", &show_reply), (b"hide_sb1", &hide_reply)],
+        &empty_reply,
+    );
+    let zip = package_model_plugin_zip(
+        "demo.sidebar",
+        &[Capability::UiSidebar],
+        &[
+            CommandSpec {
+                id: "show_sb1".into(),
+                title: "Show Sidebar".into(),
+                subtitle: None,
+                shortcut_hint: None,
+                context_menu: false,
+            },
+            CommandSpec {
+                id: "hide_sb1".into(),
+                title: "Hide Sidebar".into(),
+                subtitle: None,
+                shortcut_hint: None,
+                context_menu: false,
+            },
+        ],
+        None,
+        &wat,
+    );
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.sidebar",
+        &zip,
+        BTreeSet::from([Capability::UiSidebar]),
+    );
+
+    // Open panel -> `Plugins` tab appears and becomes selectable & cycleable.
+    let _ = app.invoke_plugin_command("demo.sidebar", "show_sb1", Instant::now());
+    wait_until_app("sidebar panel published", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins().sidebar_panels().is_empty()
+    });
+    assert_eq!(
+        app.effective_sidebar_tabs(),
+        vec![
+            SidebarMode::Files,
+            SidebarMode::Sources,
+            SidebarMode::Queue,
+            SidebarMode::Plugins,
+        ]
+    );
+    app.set_sidebar_mode(SidebarMode::Plugins);
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Plugins);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Files);
+    app.set_sidebar_mode(SidebarMode::Plugins);
+
+    // 3. Clearing the last panel while viewing `Plugins` automatically falls back to `Files`!
+    let _ = app.invoke_plugin_command("demo.sidebar", "hide_sb1", Instant::now());
+    wait_until_app("sidebar panel cleared and mode fell back", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().sidebar_panels().is_empty()
+    });
+    assert_eq!(
+        app.effective_sidebar_tabs(),
+        vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
+    );
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
+
+    // 4. Disabling the plugin owning the last panel while viewing `Plugins` also falls back to `Files`.
+    let _ = app.invoke_plugin_command("demo.sidebar", "show_sb1", Instant::now());
+    wait_until_app("sidebar panel re-published", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins().sidebar_panels().is_empty()
+    });
+    app.set_sidebar_mode(SidebarMode::Plugins);
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Plugins);
+    let _ = app.toggle_plugin_enabled("demo.sidebar", false, Instant::now());
+    wait_until_app("sidebar panel cleared on disable", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().sidebar_panels().is_empty()
+    });
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
+
+    app.shutdown_plugins();
 }

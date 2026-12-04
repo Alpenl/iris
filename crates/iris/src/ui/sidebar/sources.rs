@@ -23,7 +23,7 @@ use super::super::kit::{
 use super::super::state::BuiltinDialog;
 use super::super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> impl IntoElement {
     let t = ThemeTokens::of(cx);
@@ -48,6 +48,7 @@ fn counted_section(
     count: usize,
     empty_hint: &'static str,
     t: ThemeTokens,
+    cx: &App,
 ) -> Div {
     div()
         .flex()
@@ -59,7 +60,7 @@ fn counted_section(
                 .items_center()
                 .justify_between()
                 .child(section_label(title, t))
-                .child(badge_pill(count.to_string(), false, t)),
+                .child(badge_pill(count.to_string(), false, t, cx)),
         )
         .when(count == 0, |d| {
             d.child(
@@ -189,7 +190,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         .child(if collapsed { "▸" } else { "▾" }),
                 )
                 .child(section_label(loc.pick("最近播放", "Recent"), t))
-                .child(badge_pill(count.to_string(), false, t))
+                .child(badge_pill(count.to_string(), false, t, cx))
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.catalog_ui.recent_history_collapsed =
                         !this.catalog_ui.recent_history_collapsed;
@@ -296,6 +297,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
         );
     }
 
+    let mono_font = ThemeFonts::of(cx).mono;
     let rows = recents
         .into_iter()
         .enumerate()
@@ -384,13 +386,13 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         .when_some(pct_label, |d, pct| {
                             d.child(
                                 div()
-                                    .font_family(FONT_MONO)
+                                    .font_family(mono_font.clone())
                                     .text_size(t.text_xs)
                                     .text_color(t.text_faint)
                                     .child(pct),
                             )
                         })
-                        .when_some(badge, |d, b| d.child(badge_pill(b, false, t)))
+                        .when_some(badge, |d, b| d.child(badge_pill(b, false, t, cx)))
                         .when(has_progress, |d| {
                             d.child(
                                 icon_button(("src-recent-reset", i), Icon::Refresh, false, t)
@@ -464,10 +466,11 @@ fn bookmarks_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> D
         loc.pick("常驻书签", "Bookmarks"),
         bookmarks.len(),
         loc.pick(
-            "在目录顶栏点击大头针可将常用文件夹固定在此处",
-            "Pin folders from the Files header to keep them here.",
+            "在目录操作栏点击书签按钮可将常用文件夹固定在此处",
+            "Bookmark folders from the Files toolbar to keep them here.",
         ),
         t,
+        cx,
     )
     .children(bookmarks.into_iter().enumerate().map(|(i, bm)| {
         let confirming = m.is_confirming(&format!("rm-bm:{}", bm.id));
@@ -559,6 +562,7 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
             "No remote storage or cloud sources added yet.",
         ),
         t,
+        cx,
     )
     .children(
         sources
@@ -566,7 +570,7 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
             .enumerate()
             .map(|(i, (pid, pname, desc))| {
                 let rm_confirming = m.is_confirming(&format!("rm-src:{pid}:{}", desc.id));
-                source_card(model, i, (pid, pname, desc), rm_confirming, loc, t)
+                source_card(model, i, (pid, pname, desc), rm_confirming, loc, t, cx)
             }),
     )
 }
@@ -578,15 +582,17 @@ fn source_card(
     rm_confirming: bool,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
     let glyph = super::super::plugin_runtime::source_icon_for_name(desc.icon.as_deref());
+    let mono_font = ThemeFonts::of(cx).mono;
     let header = div()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(6.))
         .child(icon_title_row(glyph, desc.name.clone(), t))
-        .child(badge_pill(pname, false, t));
+        .child(badge_pill(pname, false, t, cx));
     surface_card(6., t)
         .id(("src-inst", i))
         .p(px(9.))
@@ -594,7 +600,7 @@ fn source_card(
         .when_some(desc.subtitle.clone().filter(|s| !s.is_empty()), |d, sub| {
             d.child(
                 div()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
                     .truncate()

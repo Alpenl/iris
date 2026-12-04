@@ -124,6 +124,7 @@ impl WidgetCx<'_> {
             readout,
             self.rest_bg,
             t,
+            self.cx,
             model_listener(self.model, move |this, _, w, cx| dec_cb(this, -st, w, cx)),
             model_listener(self.model, move |this, _, w, cx| step_cb(this, st, w, cx)),
         );
@@ -452,7 +453,7 @@ impl WidgetCx<'_> {
             .children(thumb_el)
             .child(text_col)
             .when_some(badge.filter(|b| !b.is_empty()), |d, b| {
-                d.child(badge_pill(b, active, t))
+                d.child(badge_pill(b, active, t, self.cx))
             })
             .into_any_element()
     }

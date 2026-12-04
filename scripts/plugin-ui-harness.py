@@ -1,0 +1,1723 @@
+#!/usr/bin/env python3
+"""Real-window UI & Plugin geometry/visual regression harness for Iris.
+
+Drives a built devtools Iris binary over the same-user IRIS_CONTROL stream
+(Unix domain socket on macOS/Unix, named pipe on Windows) inside an isolated
+temporary IRIS_SETTINGS / IRIS_LOG_DIR / IRIS_PLUGINS_V2 directory so user
+state and existing Iris windows are never touched.
+
+Usage:
+  python3 scripts/plugin-ui-harness.py --bin target/release/iris
+  python3 scripts/plugin-ui-harness.py --bin target/release/iris --output-report report.json
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import runpy
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import zlib
+
+sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_REPO = SCRIPT_DIR.parent
+
+UI_JSON_PREFIX = "[iris/control] ui_json "
+CONTROL_PREFIX = "[iris/control] "
+
+WINDOW_SIZES: tuple[tuple[int, int], ...] = (
+    (1440, 900),
+    (960, 640),
+    (560, 320),
+)
+
+BUILTIN_THEMES: tuple[str, ...] = (
+    "graphite",
+    "oled",
+    "studio",
+    "glacier",
+    "daylight",
+    "paper",
+)
+
+
+@dataclass(frozen=True)
+class ExampleThemeSpec:
+    dir_name: str
+    plugin_id: str
+    preferred_chrome_style: str
+    expect_translucent_dock: bool = False
+
+
+EXAMPLE_THEMES: tuple[ExampleThemeSpec, ...] = (
+    ExampleThemeSpec("cinema-ui", "example.cinema-ui", "floating", True),
+    ExampleThemeSpec("daylight-studio", "example.daylight-studio", "standard", False),
+    ExampleThemeSpec("nordic-glass", "example.nordic-glass", "floating", True),
+    ExampleThemeSpec("pot-studio", "example.pot-studio", "dual_row", False),
+)
+
+WATCH_STATS_DIR_NAME = "watch-stats"
+WATCH_STATS_PLUGIN_ID = "example.watch-stats"
+
+CHROME_STYLES: tuple[str, ...] = ("auto", "standard", "floating", "dual_row")
+RESOLVED_CHROME_STYLES: frozenset[str] = frozenset({"standard", "floating", "dual_row"})
+
+MAX_VISIBLE_TOOLBAR_BUTTONS = 4
+MIN_TEXT_CONTRAST = 4.5
+MIN_DIM_TEXT_CONTRAST = 3.0
+MIN_DANGER_CONTRAST = 3.0
+MIN_TRANSLUCENT_ALPHA = 0.78
+MAX_TRANSLUCENT_ALPHA = 0.99
+
+REQUIRED_UI_JSON_KEYS: tuple[str, ...] = (
+    "theme_id",
+    "chrome_style_pref",
+    "effective_chrome_style",
+    "directory_open",
+    "sidebar_tabs",
+    "dock_visible",
+    "chrome_visible",
+    "renders",
+    "window",
+    "colors",
+    "bounds",
+    "plugins",
+)
+REQUIRED_COLOR_KEYS: tuple[str, ...] = (
+    "window_bg",
+    "dock_bg",
+    "text",
+    "text_dim",
+    "accent",
+    "danger",
+)
+REQUIRED_PLUGIN_KEYS: tuple[str, ...] = (
+    "toolbar_total",
+    "toolbar_visible",
+    "status_total",
+    "overlay_nodes",
+    "timed_cues",
+)
+
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_LOG_TIMESTAMP_PREFIX_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)?\s+)?$")
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _load_control_client_class():
+    return runpy.run_path(str(SCRIPT_DIR / "control-client.py"))["ControlClient"]
+
+
+def _is_real_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+# ---------------------------------------------------------------------------
+# Pure color, geometry, snapshot, and render-delta validation helpers
+# ---------------------------------------------------------------------------
+
+
+def hex_to_rgba(value: str) -> tuple[float, float, float, float]:
+    """Parse ``#RRGGBB`` or ``#RRGGBBAA`` into normalized RGBA floats in ``[0, 1]``."""
+    if not isinstance(value, str):
+        raise ValueError(f"hex color must be a string, got {type(value).__name__}")
+    trimmed = value.strip()
+    match = _HEX_COLOR_RE.match(trimmed)
+    if not match:
+        raise ValueError(f"invalid hex color {value!r}; expected #RRGGBB or #RRGGBBAA")
+    digits = match.group(1)
+    r = int(digits[0:2], 16) / 255.0
+    g = int(digits[2:4], 16) / 255.0
+    b = int(digits[4:6], 16) / 255.0
+    a = int(digits[6:8], 16) / 255.0 if len(digits) == 8 else 1.0
+    return (r, g, b, a)
+
+
+def _linearize_srgb(channel: float) -> float:
+    c = min(1.0, max(0.0, float(channel)))
+    if c <= 0.04045:
+        return c / 12.92
+    return ((c + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(
+    rgba: tuple[float, float, float, float] | tuple[float, float, float],
+) -> float:
+    """Compute WCAG 2.1 relative luminance matching ``crates/iris/src/theme.rs``."""
+    if not isinstance(rgba, (tuple, list)) or len(rgba) not in (3, 4):
+        raise ValueError(f"expected RGB or RGBA tuple, got {rgba!r}")
+    r, g, b = rgba[0], rgba[1], rgba[2]
+    for channel in (r, g, b):
+        if not _is_real_number(channel):
+            raise ValueError(f"non-numeric RGBA channel in {rgba!r}")
+    return (
+        0.2126 * _linearize_srgb(float(r))
+        + 0.7152 * _linearize_srgb(float(g))
+        + 0.0722 * _linearize_srgb(float(b))
+    )
+
+
+def composite_rgba(
+    foreground: tuple[float, float, float, float],
+    background: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Composite ``foreground`` over opaque ``background``."""
+    a = min(1.0, max(0.0, float(foreground[3])))
+    inv = 1.0 - a
+    return (
+        foreground[0] * a + background[0] * inv,
+        foreground[1] * a + background[1] * inv,
+        foreground[2] * a + background[2] * inv,
+        1.0,
+    )
+
+
+def contrast_ratio(
+    foreground: tuple[float, float, float, float],
+    background: tuple[float, float, float, float],
+) -> float:
+    """Compute WCAG contrast ratio of ``foreground`` composited over ``background``."""
+    fg_lum = relative_luminance(composite_rgba(foreground, background))
+    bg_lum = relative_luminance(background)
+    hi = max(fg_lum, bg_lum)
+    lo = min(fg_lum, bg_lum)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def is_red_hue(
+    rgba: tuple[float, float, float, float] | tuple[float, float, float],
+) -> bool:
+    """Return True iff the color preserves a red hue (``r > g and r > b``) and is opaque."""
+    if not isinstance(rgba, (tuple, list)) or len(rgba) not in (3, 4):
+        return False
+    if not all(_is_real_number(c) for c in rgba):
+        return False
+    r, g, b = float(rgba[0]), float(rgba[1]), float(rgba[2])
+    a = float(rgba[3]) if len(rgba) == 4 else 1.0
+    return a >= 0.9 and r > g and r > b
+
+
+def normalize_rect(rect: Any) -> tuple[float, float, float, float] | None:
+    """Normalize a bounds rectangle to ``(x, y, w, h)`` floats, or ``None``."""
+    if rect is None:
+        return None
+    if isinstance(rect, dict):
+        x = rect.get("x")
+        y = rect.get("y")
+        w = rect.get("w") if "w" in rect else rect.get("width")
+        h = rect.get("h") if "h" in rect else rect.get("height")
+        vals = (x, y, w, h)
+    elif isinstance(rect, (list, tuple)) and len(rect) == 4:
+        vals = tuple(rect)
+    else:
+        raise ValueError(f"unsupported bounds rectangle format: {rect!r}")
+    if not all(_is_real_number(v) for v in vals):
+        raise ValueError(f"bounds rectangle contains non-numeric values: {rect!r}")
+    return (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))
+
+
+def normalize_window_size(window: Any) -> tuple[float, float]:
+    """Normalize a window size object to positive ``(w, h)`` floats."""
+    if isinstance(window, dict):
+        w = window.get("w") if "w" in window else window.get("width")
+        h = window.get("h") if "h" in window else window.get("height")
+        vals = (w, h)
+    elif isinstance(window, (list, tuple)) and len(window) == 2:
+        vals = tuple(window)
+    else:
+        raise ValueError(f"unsupported window size format: {window!r}")
+    if not all(_is_real_number(v) for v in vals):
+        raise ValueError(f"window size contains non-numeric values: {window!r}")
+    fw, fh = float(vals[0]), float(vals[1])
+    if fw <= 0.0 or fh <= 0.0:
+        raise ValueError(f"window size must be positive: {(fw, fh)!r}")
+    return (fw, fh)
+
+
+def bounds_within_window(rect: Any, window: Any, *, tolerance: float = 0.0) -> bool:
+    """Return True iff ``rect`` has positive size and lies inside ``window``."""
+    if not _is_real_number(tolerance) or tolerance < 0.0:
+        raise ValueError(f"tolerance must be a non-negative finite number, got {tolerance!r}")
+    try:
+        norm_rect = normalize_rect(rect)
+        win_w, win_h = normalize_window_size(window)
+    except ValueError:
+        return False
+    if norm_rect is None:
+        return False
+    x, y, w, h = norm_rect
+    if w <= 0.0 or h <= 0.0:
+        return False
+    return (
+        x >= -tolerance
+        and y >= -tolerance
+        and (x + w) <= (win_w + tolerance)
+        and (y + h) <= (win_h + tolerance)
+    )
+
+
+def bounds_overlap(rect_a: Any, rect_b: Any) -> bool:
+    """Return True iff two positive-area axis-aligned bounds strictly overlap."""
+    try:
+        a = normalize_rect(rect_a)
+        b = normalize_rect(rect_b)
+    except ValueError:
+        return False
+    if a is None or b is None:
+        return False
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+        return False
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+def parse_ui_json_reply(line: str) -> dict[str, Any]:
+    """Parse a single ``[iris/control] ui_json {...}`` reply line into a dict."""
+    if not isinstance(line, str):
+        raise ValueError(f"ui_json reply line must be a string, got {type(line).__name__}")
+    stripped = line.rstrip("\r\n")
+    idx = stripped.find(UI_JSON_PREFIX)
+    if idx == -1 or not _LOG_TIMESTAMP_PREFIX_RE.match(stripped[:idx]):
+        raise ValueError(f"line is not a ui_json reply: {stripped!r}")
+    raw_json = stripped[idx + len(UI_JSON_PREFIX) :].strip()
+    if not raw_json:
+        raise ValueError("empty ui_json payload")
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid ui_json payload: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"ui_json payload must be a JSON object, got {type(payload).__name__}")
+    missing = [key for key in REQUIRED_UI_JSON_KEYS if key not in payload]
+    if missing:
+        raise ValueError(f"ui_json payload missing required keys: {', '.join(missing)}")
+    return payload
+
+
+def check_luminance_monotonicity(colors: dict[str, Any]) -> list[str]:
+    """Validate foreground luminance monotonicity relative to ``window_bg`` polarity."""
+    errors: list[str] = []
+    if not isinstance(colors, dict):
+        return ["colors must be a JSON object"]
+    try:
+        bg = hex_to_rgba(colors["window_bg"])
+        text = hex_to_rgba(colors["text"])
+        text_dim = hex_to_rgba(colors["text_dim"])
+    except (KeyError, ValueError) as exc:
+        return [f"invalid base luminance color token: {exc}"]
+
+    lum_bg = relative_luminance(bg)
+    lum_text = relative_luminance(text)
+    lum_dim = relative_luminance(text_dim)
+    is_dark = lum_bg < 0.5
+
+    if is_dark:
+        if not (lum_text > lum_dim):
+            errors.append(
+                f"dark theme luminance monotonicity violated: lum(text)={lum_text:.4f} <= lum(text_dim)={lum_dim:.4f}"
+            )
+        if not (lum_text > lum_bg):
+            errors.append(
+                f"dark theme text darker than window_bg: lum(text)={lum_text:.4f} <= lum(window_bg)={lum_bg:.4f}"
+            )
+    else:
+        if not (lum_text < lum_dim):
+            errors.append(
+                f"light theme luminance monotonicity violated: lum(text)={lum_text:.4f} >= lum(text_dim)={lum_dim:.4f}"
+            )
+        if not (lum_text < lum_bg):
+            errors.append(
+                f"light theme text lighter than window_bg: lum(text)={lum_text:.4f} >= lum(window_bg)={lum_bg:.4f}"
+            )
+
+    if "text_muted" in colors and colors["text_muted"] is not None:
+        try:
+            lum_muted = relative_luminance(hex_to_rgba(colors["text_muted"]))
+        except ValueError as exc:
+            errors.append(f"invalid colors.text_muted: {exc}")
+        else:
+            if is_dark and not (lum_text > lum_muted > lum_dim):
+                errors.append(
+                    f"dark theme text_muted out of order: text={lum_text:.4f}, muted={lum_muted:.4f}, dim={lum_dim:.4f}"
+                )
+            elif not is_dark and not (lum_text < lum_muted < lum_dim):
+                errors.append(
+                    f"light theme text_muted out of order: text={lum_text:.4f}, muted={lum_muted:.4f}, dim={lum_dim:.4f}"
+                )
+
+    if "text_faint" in colors and colors["text_faint"] is not None:
+        try:
+            lum_faint = relative_luminance(hex_to_rgba(colors["text_faint"]))
+        except ValueError as exc:
+            errors.append(f"invalid colors.text_faint: {exc}")
+        else:
+            if is_dark and not (lum_dim >= lum_faint):
+                errors.append(
+                    f"dark theme text_faint brighter than text_dim: dim={lum_dim:.4f}, faint={lum_faint:.4f}"
+                )
+            elif not is_dark and not (lum_dim <= lum_faint):
+                errors.append(
+                    f"light theme text_faint darker than text_dim: dim={lum_dim:.4f}, faint={lum_faint:.4f}"
+                )
+
+    return errors
+
+
+def validate_ui_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    expect_empty_state: bool = False,
+    expect_dock_visible: bool | None = None,
+    expected_theme_id: str | None = None,
+    expected_chrome_style_pref: str | None = None,
+    expected_effective_chrome_style: str | None = None,
+    expect_directory_open: bool | None = None,
+    expect_translucent_dock: bool = False,
+    require_plugins_tab: bool = False,
+    min_status_total: int | None = None,
+    bounds_tolerance: float = 0.0,
+) -> list[str]:
+    """Validate a parsed ``ui_json`` snapshot against Layer 2 geometry & color invariants.
+
+    Returns a list of violation descriptions; an empty list means all assertions passed.
+    """
+    errors: list[str] = []
+    if not isinstance(snapshot, dict):
+        return [f"snapshot must be a dict, got {type(snapshot).__name__}"]
+
+    missing = [key for key in REQUIRED_UI_JSON_KEYS if key not in snapshot]
+    if missing:
+        return [f"snapshot missing required keys: {', '.join(missing)}"]
+
+    # 1. Scalar state fields
+    theme_id = snapshot["theme_id"]
+    if not isinstance(theme_id, str) or not theme_id.strip():
+        errors.append(f"theme_id must be a non-empty string, got {theme_id!r}")
+    elif expected_theme_id is not None and theme_id != expected_theme_id:
+        errors.append(f"expected theme_id={expected_theme_id!r}, got {theme_id!r}")
+
+    pref = snapshot["chrome_style_pref"]
+    if pref not in CHROME_STYLES:
+        errors.append(f"invalid chrome_style_pref={pref!r}; expected one of {CHROME_STYLES}")
+    elif expected_chrome_style_pref is not None and pref != expected_chrome_style_pref:
+        errors.append(f"expected chrome_style_pref={expected_chrome_style_pref!r}, got {pref!r}")
+
+    effective = snapshot["effective_chrome_style"]
+    if effective not in RESOLVED_CHROME_STYLES:
+        errors.append(
+            f"invalid effective_chrome_style={effective!r}; expected one of {sorted(RESOLVED_CHROME_STYLES)}"
+        )
+    elif expected_effective_chrome_style is not None and effective != expected_effective_chrome_style:
+        errors.append(
+            f"expected effective_chrome_style={expected_effective_chrome_style!r}, got {effective!r}"
+        )
+
+    for bool_key in ("directory_open", "dock_visible", "chrome_visible"):
+        if not isinstance(snapshot[bool_key], bool):
+            errors.append(f"{bool_key} must be a bool, got {snapshot[bool_key]!r}")
+
+    if not _is_non_negative_int(snapshot["renders"]):
+        errors.append(f"renders must be a non-negative int, got {snapshot['renders']!r}")
+
+    sidebar_tabs = snapshot["sidebar_tabs"]
+    if not isinstance(sidebar_tabs, list) or not all(isinstance(t, str) for t in sidebar_tabs):
+        errors.append(f"sidebar_tabs must be a list of strings, got {sidebar_tabs!r}")
+    elif require_plugins_tab and "plugins" not in sidebar_tabs:
+        errors.append(f"expected 'plugins' tab in sidebar_tabs, got {sidebar_tabs!r}")
+
+    if expect_empty_state:
+        if expect_directory_open is None and snapshot["directory_open"] is not False:
+            errors.append(f"empty state expected directory_open=False, got {snapshot['directory_open']!r}")
+        if expect_dock_visible is None:
+            expect_dock_visible = False
+
+    if expect_directory_open is not None and snapshot["directory_open"] is not expect_directory_open:
+        errors.append(
+            f"expected directory_open={expect_directory_open!r}, got {snapshot['directory_open']!r}"
+        )
+
+    if expect_dock_visible is not None and snapshot["dock_visible"] is not expect_dock_visible:
+        errors.append(f"expected dock_visible={expect_dock_visible!r}, got {snapshot['dock_visible']!r}")
+
+    # 2. Window & bounds geometry invariants
+    window_size: tuple[float, float] | None = None
+    try:
+        window_size = normalize_window_size(snapshot["window"])
+    except ValueError as exc:
+        errors.append(f"invalid window size: {exc}")
+
+    bounds = snapshot["bounds"]
+    if not isinstance(bounds, dict):
+        errors.append(f"bounds must be a dict, got {type(bounds).__name__}")
+    else:
+        settings_rect = bounds.get("settings")
+        sidebar_rect = bounds.get("sidebar_toggle")
+        dock_rect = bounds.get("dock")
+        more_rect = bounds.get("more_menu")
+
+        if settings_rect is None:
+            errors.append("bounds.settings must be non-null")
+        elif window_size is not None and not bounds_within_window(
+            settings_rect, window_size, tolerance=bounds_tolerance
+        ):
+            errors.append(
+                f"bounds.settings {settings_rect!r} is non-positive or outside window {window_size!r}"
+            )
+
+        if sidebar_rect is None:
+            errors.append("bounds.sidebar_toggle must be non-null")
+        elif window_size is not None and not bounds_within_window(
+            sidebar_rect, window_size, tolerance=bounds_tolerance
+        ):
+            errors.append(
+                f"bounds.sidebar_toggle {sidebar_rect!r} is non-positive or outside window {window_size!r}"
+            )
+
+        if settings_rect is not None and sidebar_rect is not None:
+            if bounds_overlap(settings_rect, sidebar_rect):
+                errors.append(
+                    f"bounds.settings {settings_rect!r} overlaps bounds.sidebar_toggle {sidebar_rect!r}"
+                )
+
+        if expect_empty_state or snapshot["dock_visible"] is False:
+            if dock_rect is not None:
+                errors.append(f"bounds.dock must be null when dock is hidden/empty, got {dock_rect!r}")
+        elif snapshot["dock_visible"] is True:
+            if dock_rect is None:
+                errors.append("bounds.dock must be non-null when dock_visible is True")
+            elif window_size is not None and not bounds_within_window(
+                dock_rect, window_size, tolerance=bounds_tolerance
+            ):
+                errors.append(f"bounds.dock {dock_rect!r} outside window {window_size!r}")
+
+        if dock_rect is not None:
+            if settings_rect is not None and bounds_overlap(settings_rect, dock_rect):
+                errors.append(f"bounds.settings {settings_rect!r} overlaps bounds.dock {dock_rect!r}")
+            if sidebar_rect is not None and bounds_overlap(sidebar_rect, dock_rect):
+                errors.append(
+                    f"bounds.sidebar_toggle {sidebar_rect!r} overlaps bounds.dock {dock_rect!r}"
+                )
+
+        if more_rect is not None:
+            if window_size is not None and not bounds_within_window(
+                more_rect, window_size, tolerance=bounds_tolerance
+            ):
+                errors.append(f"bounds.more_menu {more_rect!r} outside window {window_size!r}")
+            if settings_rect is not None and bounds_overlap(settings_rect, more_rect):
+                errors.append(
+                    f"bounds.settings {settings_rect!r} overlaps bounds.more_menu {more_rect!r}"
+                )
+            if sidebar_rect is not None and bounds_overlap(sidebar_rect, more_rect):
+                errors.append(
+                    f"bounds.sidebar_toggle {sidebar_rect!r} overlaps bounds.more_menu {more_rect!r}"
+                )
+
+    # 3. Color guardrails (danger red hue, contrast, luminance monotonicity, dock translucency)
+    colors = snapshot["colors"]
+    if not isinstance(colors, dict):
+        errors.append(f"colors must be a dict, got {type(colors).__name__}")
+    else:
+        parsed_colors: dict[str, tuple[float, float, float, float]] = {}
+        for key in REQUIRED_COLOR_KEYS:
+            if key not in colors:
+                errors.append(f"colors missing required key {key!r}")
+                continue
+            try:
+                parsed_colors[key] = hex_to_rgba(colors[key])
+            except ValueError as exc:
+                errors.append(f"invalid colors.{key}: {exc}")
+
+        if "danger" in parsed_colors:
+            danger = parsed_colors["danger"]
+            if not is_red_hue(danger):
+                errors.append(
+                    f"colors.danger {colors['danger']!r} lost red hue (rgba={danger!r}; expected r > g and r > b)"
+                )
+
+        if "accent" in parsed_colors and parsed_colors["accent"][3] < 0.9:
+            errors.append(
+                f"colors.accent {colors['accent']!r} alpha too low ({parsed_colors['accent'][3]:.2f})"
+            )
+
+        if {"window_bg", "text", "text_dim"}.issubset(parsed_colors):
+            errors.extend(check_luminance_monotonicity(colors))
+            bg = parsed_colors["window_bg"]
+            cr_text = contrast_ratio(parsed_colors["text"], bg)
+            cr_dim = contrast_ratio(parsed_colors["text_dim"], bg)
+            if cr_text < MIN_TEXT_CONTRAST:
+                errors.append(
+                    f"text/window_bg contrast {cr_text:.2f} < {MIN_TEXT_CONTRAST:.1f} "
+                    f"({colors['text']} on {colors['window_bg']})"
+                )
+            if cr_dim < MIN_DIM_TEXT_CONTRAST:
+                errors.append(
+                    f"text_dim/window_bg contrast {cr_dim:.2f} < {MIN_DIM_TEXT_CONTRAST:.1f} "
+                    f"({colors['text_dim']} on {colors['window_bg']})"
+                )
+            if "danger" in parsed_colors:
+                cr_danger = contrast_ratio(parsed_colors["danger"], bg)
+                if cr_danger < MIN_DANGER_CONTRAST:
+                    errors.append(
+                        f"danger/window_bg contrast {cr_danger:.2f} < {MIN_DANGER_CONTRAST:.1f} "
+                        f"({colors['danger']} on {colors['window_bg']})"
+                    )
+
+        if expect_translucent_dock and "dock_bg" in parsed_colors:
+            dock_alpha = parsed_colors["dock_bg"][3]
+            if not (MIN_TRANSLUCENT_ALPHA <= dock_alpha < MAX_TRANSLUCENT_ALPHA):
+                errors.append(
+                    f"expected translucent dock_bg alpha in [{MIN_TRANSLUCENT_ALPHA}, {MAX_TRANSLUCENT_ALPHA}), "
+                    f"got {dock_alpha:.3f} ({colors['dock_bg']!r})"
+                )
+
+    # 4. Plugin UI slot counts
+    plugins = snapshot["plugins"]
+    if not isinstance(plugins, dict):
+        errors.append(f"plugins must be a dict, got {type(plugins).__name__}")
+    else:
+        for key in REQUIRED_PLUGIN_KEYS:
+            if key not in plugins:
+                errors.append(f"plugins missing required key {key!r}")
+            elif not _is_non_negative_int(plugins[key]):
+                errors.append(f"plugins.{key} must be a non-negative int, got {plugins[key]!r}")
+        if (
+            _is_non_negative_int(plugins.get("toolbar_visible"))
+            and _is_non_negative_int(plugins.get("toolbar_total"))
+        ):
+            if plugins["toolbar_visible"] > MAX_VISIBLE_TOOLBAR_BUTTONS:
+                errors.append(
+                    f"plugins.toolbar_visible={plugins['toolbar_visible']} exceeds cap {MAX_VISIBLE_TOOLBAR_BUTTONS}"
+                )
+            if plugins["toolbar_visible"] > plugins["toolbar_total"]:
+                errors.append(
+                    f"plugins.toolbar_visible={plugins['toolbar_visible']} > toolbar_total={plugins['toolbar_total']}"
+                )
+        if (
+            min_status_total is not None
+            and _is_non_negative_int(plugins.get("status_total"))
+            and plugins["status_total"] < min_status_total
+        ):
+            errors.append(
+                f"plugins.status_total={plugins['status_total']} < expected minimum {min_status_total}"
+            )
+
+    return errors
+
+
+def validate_hidden_panel_render_delta(
+    before_snapshot: dict[str, Any],
+    after_snapshot: dict[str, Any],
+    *,
+    max_delta: int = 0,
+) -> list[str]:
+    """Assert that a hidden plugin sidebar causes no redraw storm over an idle window."""
+    errors: list[str] = []
+    if before_snapshot.get("directory_open") is not False:
+        errors.append(
+            f"before_snapshot expected directory_open=False, got {before_snapshot.get('directory_open')!r}"
+        )
+    if after_snapshot.get("directory_open") is not False:
+        errors.append(
+            f"after_snapshot expected directory_open=False, got {after_snapshot.get('directory_open')!r}"
+        )
+    before_renders = before_snapshot.get("renders")
+    after_renders = after_snapshot.get("renders")
+    if not _is_non_negative_int(before_renders):
+        errors.append(f"invalid before renders count: {before_renders!r}")
+    if not _is_non_negative_int(after_renders):
+        errors.append(f"invalid after renders count: {after_renders!r}")
+    if errors:
+        return errors
+    delta = after_renders - before_renders
+    if delta < 0:
+        errors.append(f"renders counter decreased from {before_renders} to {after_renders}")
+    elif delta > max_delta:
+        errors.append(
+            f"hidden-panel redraw storm detected: renders increased by {delta} "
+            f"({before_renders} -> {after_renders}, max allowed {max_delta})"
+        )
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python synthetic PNG writer & PNG/BMP snapshot decoder + pixel diff
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ImageBuffer:
+    width: int
+    height: int
+    rgb: bytes
+
+    def __post_init__(self) -> None:
+        expected = self.width * self.height * 3
+        if self.width <= 0 or self.height <= 0 or len(self.rgb) != expected:
+            raise ValueError(
+                f"invalid ImageBuffer {self.width}x{self.height} with {len(self.rgb)} bytes"
+            )
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_rgb_png(width: int, height: int, rgb: bytes) -> bytes:
+    """Encode an 8-bit RGB pixel buffer into a valid PNG byte stream."""
+    if width <= 0 or height <= 0 or len(rgb) != width * height * 3:
+        raise ValueError(f"invalid RGB buffer dimensions {width}x{height}")
+    stride = width * 3
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)  # Filter type 0 (None)
+        start = y * stride
+        rows.extend(rgb[start : start + stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=6)
+    return (
+        _PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def write_synthetic_test_png(path: Path, width: int = 640, height: int = 360) -> Path:
+    """Generate a deterministic local 4-bar test card PNG so playback chrome activates."""
+    palette = (
+        (36, 40, 48),
+        (56, 118, 184),
+        (214, 148, 52),
+        (52, 168, 124),
+    )
+    row = bytearray(width * 3)
+    for x in range(width):
+        color = palette[min(len(palette) - 1, (x * len(palette)) // width)]
+        offset = x * 3
+        row[offset] = color[0]
+        row[offset + 1] = color[1]
+        row[offset + 2] = color[2]
+    rgb = bytes(row) * height
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(encode_rgb_png(width, height, rgb))
+    return path
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png(data: bytes) -> ImageBuffer:
+    """Decode an uncompressed/filtered 8-bit non-interlaced PNG (Gray/RGB/GA/RGBA) to RGB."""
+    if not data.startswith(_PNG_SIGNATURE):
+        raise ValueError("data is not a valid PNG (missing signature)")
+    pos = len(_PNG_SIGNATURE)
+    width = height = bit_depth = color_type = compression = filter_method = interlace = -1
+    idat_parts: list[bytes] = []
+    saw_ihdr = False
+    while pos + 8 <= len(data):
+        length, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+        pos += 8
+        if pos + length + 4 > len(data):
+            raise ValueError(f"truncated PNG chunk {chunk_type!r}")
+        payload = data[pos : pos + length]
+        pos += length + 4  # skip CRC
+        if chunk_type == b"IHDR":
+            if length != 13:
+                raise ValueError(f"invalid IHDR length {length}")
+            width, height, bit_depth, color_type, compression, filter_method, interlace = (
+                struct.unpack(">IIBBBBB", payload)
+            )
+            saw_ihdr = True
+        elif chunk_type == b"IDAT":
+            idat_parts.append(payload)
+        elif chunk_type == b"IEND":
+            break
+    if not saw_ihdr or width <= 0 or height <= 0:
+        raise ValueError("PNG missing valid IHDR chunk")
+    if bit_depth != 8 or compression != 0 or filter_method != 0 or interlace != 0:
+        raise ValueError(
+            f"unsupported PNG mode: bit_depth={bit_depth}, color_type={color_type}, interlace={interlace}"
+        )
+    channels_by_type = {0: 1, 2: 3, 4: 2, 6: 4}
+    if color_type not in channels_by_type:
+        raise ValueError(f"unsupported PNG color_type={color_type}")
+    bpp = channels_by_type[color_type]
+    row_bytes = width * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+    expected_raw = height * (1 + row_bytes)
+    if len(raw) < expected_raw:
+        raise ValueError(f"PNG IDAT truncated: got {len(raw)} bytes, expected {expected_raw}")
+
+    prev = bytearray(row_bytes)
+    rgb = bytearray(width * height * 3)
+    src = 0
+    dst = 0
+    for _ in range(height):
+        ftype = raw[src]
+        src += 1
+        line = bytearray(raw[src : src + row_bytes])
+        src += row_bytes
+        if ftype == 0:
+            pass
+        elif ftype == 1:
+            for i in range(bpp, row_bytes):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(row_bytes):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(row_bytes):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(row_bytes):
+                left = line[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            raise ValueError(f"unsupported PNG filter type {ftype}")
+
+        if color_type == 2:
+            rgb[dst : dst + row_bytes] = line
+            dst += row_bytes
+        elif color_type == 6:
+            for i in range(0, row_bytes, 4):
+                rgb[dst] = line[i]
+                rgb[dst + 1] = line[i + 1]
+                rgb[dst + 2] = line[i + 2]
+                dst += 3
+        elif color_type == 0:
+            for i in range(row_bytes):
+                v = line[i]
+                rgb[dst] = v
+                rgb[dst + 1] = v
+                rgb[dst + 2] = v
+                dst += 3
+        elif color_type == 4:
+            for i in range(0, row_bytes, 2):
+                v = line[i]
+                rgb[dst] = v
+                rgb[dst + 1] = v
+                rgb[dst + 2] = v
+                dst += 3
+        prev = line
+    return ImageBuffer(width=width, height=height, rgb=bytes(rgb))
+
+
+def decode_bmp(data: bytes) -> ImageBuffer:
+    """Decode an uncompressed 24-bit or 32-bit BMP (top-down or bottom-up) to RGB."""
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError("data is not a valid BMP")
+    pixel_offset = struct.unpack_from("<I", data, 10)[0]
+    dib_size = struct.unpack_from("<I", data, 14)[0]
+    if dib_size < 40:
+        raise ValueError(f"unsupported BMP DIB header size {dib_size}")
+    width, raw_height = struct.unpack_from("<ii", data, 18)
+    planes, bpp = struct.unpack_from("<HH", data, 26)
+    compression = struct.unpack_from("<I", data, 30)[0]
+    if width <= 0 or raw_height == 0 or planes != 1:
+        raise ValueError(f"invalid BMP geometry {width}x{raw_height}, planes={planes}")
+    if bpp not in (24, 32):
+        raise ValueError(f"unsupported BMP bit depth {bpp}; expected 24 or 32")
+    if compression not in (0, 3):
+        raise ValueError(f"unsupported BMP compression {compression}")
+    height = abs(raw_height)
+    top_down = raw_height < 0
+    bytes_per_px = bpp // 8
+    row_stride = ((width * bytes_per_px) + 3) & ~3
+    if pixel_offset + row_stride * height > len(data):
+        raise ValueError("truncated BMP pixel buffer")
+
+    rgb = bytearray(width * height * 3)
+    for y in range(height):
+        src_row = y if top_down else (height - 1 - y)
+        row_start = pixel_offset + src_row * row_stride
+        dst = y * width * 3
+        for x in range(width):
+            px_pos = row_start + x * bytes_per_px
+            b = data[px_pos]
+            g = data[px_pos + 1]
+            r = data[px_pos + 2]
+            rgb[dst] = r
+            rgb[dst + 1] = g
+            rgb[dst + 2] = b
+            dst += 3
+    return ImageBuffer(width=width, height=height, rgb=bytes(rgb))
+
+
+def load_image_rgb(path: Path) -> ImageBuffer:
+    """Load a PNG or BMP screenshot into an ``ImageBuffer`` (stdlib-only with optional Pillow fast path)."""
+    raw = Path(path).read_bytes()
+    if raw[:2] == b"BM":
+        return decode_bmp(raw)
+    if raw.startswith(_PNG_SIGNATURE):
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+        except ImportError:
+            return decode_png(raw)
+        with Image.open(path) as img:
+            converted = img.convert("RGB")
+            return ImageBuffer(
+                width=converted.width,
+                height=converted.height,
+                rgb=converted.tobytes(),
+            )
+    raise ValueError(f"unsupported snapshot format for {path} (expected PNG or BMP)")
+
+
+def image_mean_abs_diff(
+    img_a: ImageBuffer,
+    img_b: ImageBuffer,
+    *,
+    stride: int | None = None,
+) -> float:
+    """Compute mean absolute per-channel RGB difference in ``[0, 255]`` between two images."""
+    if img_a.width != img_b.width or img_a.height != img_b.height:
+        raise ValueError(
+            f"image dimension mismatch: {img_a.width}x{img_a.height} vs {img_b.width}x{img_b.height}"
+        )
+    pixel_count = img_a.width * img_a.height
+    if stride is None:
+        stride = 4 if pixel_count > 1_000_000 else 1
+    if stride <= 0:
+        raise ValueError(f"stride must be positive, got {stride}")
+    buf_a = img_a.rgb
+    buf_b = img_b.rgb
+    total_diff = 0
+    sampled_channels = 0
+    step = stride * 3
+    for offset in range(0, len(buf_a), step):
+        total_diff += abs(buf_a[offset] - buf_b[offset])
+        total_diff += abs(buf_a[offset + 1] - buf_b[offset + 1])
+        total_diff += abs(buf_a[offset + 2] - buf_b[offset + 2])
+        sampled_channels += 3
+    return total_diff / sampled_channels if sampled_channels else 0.0
+
+
+def verify_visual_recovery(
+    baseline: ImageBuffer,
+    restored: ImageBuffer,
+    *,
+    changed_sample: ImageBuffer | None = None,
+    max_mean_diff: float = 8.0,
+    min_change_diff: float = 12.0,
+    stride: int | None = None,
+) -> tuple[list[str], dict[str, float]]:
+    """Verify visual recovery after ``reset_appearance`` using snapshot pixel diffs."""
+    errors: list[str] = []
+    metrics: dict[str, float] = {}
+    try:
+        recovery_diff = image_mean_abs_diff(baseline, restored, stride=stride)
+    except ValueError as exc:
+        return [f"baseline vs restored comparison failed: {exc}"], metrics
+    metrics["baseline_vs_restored_mad"] = round(recovery_diff, 3)
+    if recovery_diff > max_mean_diff:
+        errors.append(
+            f"visual recovery mismatch: baseline vs restored mean abs diff {recovery_diff:.2f} > {max_mean_diff:.2f}"
+        )
+    if changed_sample is not None:
+        try:
+            change_diff = image_mean_abs_diff(baseline, changed_sample, stride=stride)
+        except ValueError as exc:
+            errors.append(f"baseline vs changed comparison failed: {exc}")
+        else:
+            metrics["baseline_vs_changed_mad"] = round(change_diff, 3)
+            if change_diff < min_change_diff:
+                errors.append(
+                    f"theme switch snapshot did not visibly change: mean abs diff {change_diff:.2f} < {min_change_diff:.2f}"
+                )
+    return errors, metrics
+
+
+# ---------------------------------------------------------------------------
+# Path & plugin discovery helpers
+# ---------------------------------------------------------------------------
+
+
+def normalized_media_path(path: str | os.PathLike[str]) -> str:
+    """Normalize a media file path for cross-platform comparison with mpv ``path``."""
+    text = os.path.normcase(os.path.normpath(os.fspath(path)))
+    if os.name == "nt":
+        if text.startswith("\\\\?\\unc\\"):
+            text = "\\\\" + text[8:]
+        elif text.startswith("\\\\?\\"):
+            text = text[4:]
+    return text
+
+
+def discover_plugin_artifact(
+    repo_root: Path,
+    dir_name: str,
+    plugin_id: str,
+    plugins_dir: Path | None = None,
+) -> Path | None:
+    """Find a loadable ``.irisplugin`` archive or dev directory for an example plugin."""
+    archive_name = f"{plugin_id}.irisplugin"
+    candidates: list[Path] = []
+    if plugins_dir is not None:
+        candidates.append(plugins_dir / archive_name)
+    candidates.append(repo_root / "target" / "plugin-v2" / "examples" / archive_name)
+    for archive in candidates:
+        if archive.is_file():
+            return archive.resolve()
+
+    dev_dir = repo_root / "examples" / "plugins" / dir_name
+    manifest_path = dev_dir / "plugin.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    entry = manifest.get("entry")
+    if entry is None:
+        return dev_dir.resolve()
+    if isinstance(entry, str) and (dev_dir / entry).is_file():
+        return dev_dir.resolve()
+    return None
+
+
+def expected_effective_chrome_style(theme_id: str, chrome_style_pref: str) -> str:
+    """Compute the expected resolved chrome style under A1+B2 single precedence."""
+    if chrome_style_pref != "auto":
+        return chrome_style_pref
+    for spec in EXAMPLE_THEMES:
+        if spec.plugin_id == theme_id:
+            return spec.preferred_chrome_style
+    return "standard"
+
+
+# ---------------------------------------------------------------------------
+# Isolated live Iris process controller (mirrors scripts/photo-harness.py)
+# ---------------------------------------------------------------------------
+
+
+class IrisHarnessSession:
+    """Manages an isolated devtools Iris instance via ``IRIS_CONTROL``."""
+
+    def __init__(
+        self,
+        binary: Path,
+        *,
+        timeout: float = 20.0,
+        log_path: Path | None = None,
+    ) -> None:
+        self.binary = binary
+        self.timeout = timeout
+        self.private = tempfile.TemporaryDirectory(
+            prefix="iris-plugin-ui-",
+            dir="/tmp" if sys.platform == "darwin" else None,
+        )
+        self.private_dir = Path(self.private.name)
+        self.endpoint = (
+            r"\\.\pipe\iris-" + self.private_dir.name
+            if os.name == "nt"
+            else str(self.private_dir / "control.sock")
+        )
+        self.log_path = log_path or (self.private_dir / "iris-stderr.log")
+        self.control: Any = None
+        self.proc: subprocess.Popen[str] | None = None
+        self.reader: threading.Thread | None = None
+        self.lines: queue.Queue[tuple[float, str | None]] = queue.Queue()
+        self.stderr_tail: list[str] = []
+        self._log_fh: Any = None
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_fh = open(self.log_path, "a", encoding="utf-8", newline="\n")
+            env = dict(
+                os.environ,
+                IRIS_CONTROL=self.endpoint,
+                IRIS_SETTINGS=str(self.private_dir / "settings.conf"),
+                IRIS_LOG_DIR=str(self.private_dir / "logs"),
+                IRIS_PLUGINS_V2=str(self.private_dir / "plugins-v2"),
+                IRIS_TEST_VAULT=str(self.private_dir / "vault.json"),
+            )
+            for stale_var in (
+                "IRIS_LOG",
+                "IRIS_PLUGINS",
+                "IRIS_KEYMAP",
+                "IRIS_PRESETS",
+                "IRIS_EVENTS_LOG",
+                "GPUI_DISABLE_DIRECT_COMPOSITION",
+            ):
+                env.pop(stale_var, None)
+            self.proc = subprocess.Popen(
+                [str(self.binary)],
+                env=env,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            self.reader = threading.Thread(target=self._read_stderr, daemon=True)
+            self.reader.start()
+            control_cls = _load_control_client_class()
+            self.control = control_cls(self.endpoint, timeout=self.timeout, process=self.proc)
+        except BaseException:
+            self.close()
+            raise
+
+    def _read_stderr(self) -> None:
+        assert self.proc is not None and self.proc.stderr is not None
+        try:
+            for line in self.proc.stderr:
+                ts = time.perf_counter()
+                if self._log_fh is not None:
+                    self._log_fh.write(f"{ts:.4f} {line}")
+                    self._log_fh.flush()
+                clean = line.rstrip("\r\n")
+                self.stderr_tail.append(clean)
+                if len(self.stderr_tail) > 80:
+                    del self.stderr_tail[:-80]
+                self.lines.put((ts, clean))
+        finally:
+            self.proc.stderr.close()
+            if self._log_fh is not None:
+                self._log_fh.close()
+                self._log_fh = None
+            self.lines.put((time.perf_counter(), None))
+
+    def drain_lines(self) -> None:
+        while True:
+            try:
+                self.lines.get_nowait()
+            except queue.Empty:
+                return
+
+    def send(self, command: str) -> None:
+        self.control.send(command)
+
+    def wait_for(self, prefixes: str | tuple[str, ...], timeout: float | None = None) -> tuple[float, str]:
+        wanted = (prefixes,) if isinstance(prefixes, str) else prefixes
+        deadline = time.perf_counter() + (self.timeout if timeout is None else timeout)
+        while True:
+            left = deadline - time.perf_counter()
+            if left <= 0:
+                raise TimeoutError(f"timed out waiting for {wanted!r}")
+            try:
+                ts, line = self.lines.get(timeout=left)
+            except queue.Empty as exc:
+                raise TimeoutError(f"timed out waiting for {wanted!r}") from exc
+            if line is None:
+                rc = self.proc.poll() if self.proc is not None else None
+                raise RuntimeError(f"Iris process exited (code={rc}) while waiting for {wanted!r}")
+            if any(line.startswith(prefix) for prefix in wanted):
+                return ts, line
+            if line.startswith("[iris/control] unknown command:"):
+                raise RuntimeError(f"Iris binary rejected control command: {line}")
+
+    def get_prop(self, prop: str) -> str | None:
+        self.send(f"get {prop}")
+        _, line = self.wait_for(f"[iris/control] get {prop} ")
+        match = re.match(rf"\[iris/control\] get {re.escape(prop)} = (.*)$", line)
+        return match.group(1) if match else None
+
+    def query_ui_json(self) -> dict[str, Any]:
+        self.send("ui_json")
+        _, line = self.wait_for(UI_JSON_PREFIX)
+        return parse_ui_json_reply(line)
+
+    def query_ui_line(self) -> str:
+        self.send("ui")
+        _, line = self.wait_for("[iris/control] ui ")
+        return line
+
+    def send_key(self, keystroke: str) -> bool:
+        self.send(f"key {keystroke}")
+        _, line = self.wait_for((f"[iris/control] key {keystroke} ", f"[iris/control] bad keystroke {keystroke}"))
+        if line.startswith("[iris/control] bad keystroke"):
+            raise RuntimeError(line)
+        return line.endswith("handled=true")
+
+    def move_mouse(self, x: float, y: float) -> None:
+        self.send(f"move {x:.1f} {y:.1f}")
+        self.wait_for("[iris/control] move ")
+
+    def resize(self, width: int, height: int, settle_s: float = 0.25) -> dict[str, Any]:
+        self.send(f"resize {width} {height}")
+        self.wait_for("[iris/control] resize ")
+        time.sleep(settle_s)
+        deadline = time.perf_counter() + 1.5
+        snap = self.query_ui_json()
+        while time.perf_counter() < deadline:
+            w, h = normalize_window_size(snap["window"])
+            if abs(w - width) <= 2.0 and abs(h - height) <= 2.0:
+                return snap
+            time.sleep(0.08)
+            snap = self.query_ui_json()
+        return snap
+
+    def set_theme(self, theme_id: str, settle_s: float = 0.12) -> tuple[bool, str]:
+        self.send(f"set_theme {theme_id}")
+        _, line = self.wait_for("[iris/control] set_theme")
+        ok = re.search(r"\b(?:failed|error|denied)\b", line, re.IGNORECASE) is None
+        if ok:
+            time.sleep(settle_s)
+        return ok, line
+
+    def set_chrome_style(self, style: str, settle_s: float = 0.12) -> tuple[bool, str]:
+        self.send(f"set_chrome_style {style}")
+        _, line = self.wait_for("[iris/control] set_chrome_style")
+        ok = re.search(r"\b(?:failed|error)\b", line, re.IGNORECASE) is None
+        if ok:
+            time.sleep(settle_s)
+        return ok, line
+
+    def pause_playback(self) -> bool:
+        self.send("mpv set pause yes")
+        _, line = self.wait_for("[iris/control] mpv set pause yes")
+        return line.endswith(" ok")
+
+    def snap(self, path: Path) -> bool:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.send(f"snap {path}")
+        _, line = self.wait_for("[iris/control] snap")
+        return line.endswith("ok") and path.is_file()
+
+    def open_and_wait(self, media_path: Path, timeout: float | None = None) -> float:
+        deadline = time.perf_counter() + (self.timeout if timeout is None else timeout)
+        t0 = time.perf_counter()
+        self.send(f"open {media_path}")
+        wanted = normalized_media_path(media_path)
+        while time.perf_counter() < deadline:
+            current = self.get_prop("path")
+            if current is not None and normalized_media_path(current) == wanted:
+                vw = self.get_prop("video-params/w")
+                if vw is not None:
+                    return time.perf_counter() - t0
+            time.sleep(0.05)
+        raise TimeoutError(f"media failed to load within timeout: {media_path}")
+
+    def install_dev_plugin(
+        self,
+        artifact: Path,
+        *,
+        approve_timeout: float | None = None,
+        settle_s: float = 0.25,
+    ) -> None:
+        self.send(f"plugin_dev_open {artifact}")
+        _, line = self.wait_for("[iris/control] plugin_dev_open ")
+        if " failed:" in line:
+            raise RuntimeError(f"plugin_dev_open failed for {artifact}: {line}")
+        deadline = time.perf_counter() + (
+            min(self.timeout, 12.0) if approve_timeout is None else approve_timeout
+        )
+        while time.perf_counter() < deadline:
+            if self.send_key("enter"):
+                if settle_s > 0:
+                    time.sleep(settle_s)
+                return
+            time.sleep(0.1)
+        raise TimeoutError(f"HostConsent review modal never accepted 'enter' for {artifact}")
+
+    def wait_for_toast_clear(self, max_wait: float = 4.0) -> None:
+        deadline = time.perf_counter() + max_wait
+        while time.perf_counter() < deadline:
+            line = self.query_ui_line()
+            if "toast=None" in line:
+                return
+            time.sleep(0.15)
+
+    def close(self) -> None:
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                try:
+                    if self.control is not None:
+                        self.send("quit")
+                        self.proc.wait(timeout=5)
+                    else:
+                        self.proc.kill()
+                        self.proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+        finally:
+            if self.control is not None:
+                self.control.close()
+                self.control = None
+            if self.reader is not None:
+                self.reader.join(timeout=5)
+                self.reader = None
+            elif self._log_fh is not None:
+                self._log_fh.close()
+                self._log_fh = None
+            if self.endpoint and os.name != "nt":
+                try:
+                    os.unlink(self.endpoint)
+                except FileNotFoundError:
+                    pass
+            self.private.cleanup()
+
+    def __enter__(self) -> IrisHarnessSession:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# End-to-end Layer 2 regression workflow
+# ---------------------------------------------------------------------------
+
+
+def _select_theme_with_retry(
+    iris: IrisHarnessSession,
+    theme_id: str,
+    *,
+    timeout: float,
+    settle_s: float,
+) -> dict[str, Any]:
+    deadline = time.perf_counter() + timeout
+    last_reply = ""
+    while time.perf_counter() < deadline:
+        ok, reply = iris.set_theme(theme_id, settle_s=settle_s)
+        last_reply = reply
+        if ok:
+            snap = iris.query_ui_json()
+            if snap.get("theme_id") == theme_id:
+                return snap
+        time.sleep(0.15)
+    raise RuntimeError(f"failed to activate theme {theme_id!r} within {timeout:.1f}s (last reply: {last_reply})")
+
+
+def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    repo_root = Path(args.repo).resolve()
+    default_bin = repo_root / "target" / "release" / ("iris.exe" if os.name == "nt" else "iris")
+    binary = Path(args.bin).resolve() if args.bin else default_bin
+    if not binary.is_file():
+        raise FileNotFoundError(
+            f"Iris binary not found at {binary}; build with `cargo build --release --features devtools` or pass --bin"
+        )
+
+    plugins_dir = Path(args.plugins_dir).resolve() if args.plugins_dir else None
+    snapshots_dir = Path(args.snapshots_dir).resolve() if args.snapshots_dir else None
+    settle_s = args.settle_ms / 1000.0
+    resize_settle_s = min(0.25, settle_s * 2.1)
+    bounds_tolerance = 0.5
+
+    report: dict[str, Any] = {
+        "binary": str(binary),
+        "platform": sys.platform,
+        "ok": False,
+        "stages": {},
+        "failures": [],
+    }
+
+    log_path = (snapshots_dir / "iris-stderr.log") if snapshots_dir else None
+    with IrisHarnessSession(binary, timeout=args.timeout, log_path=log_path) as iris:
+        snap_root = snapshots_dir or (iris.private_dir / "snaps")
+        snap_root.mkdir(parents=True, exist_ok=True)
+
+        # Wait briefly for initial window paint.
+        if settle_s > 0:
+            time.sleep(min(0.6, settle_s * 5.0))
+        iris.resize(1440, 900, settle_s=resize_settle_s)
+
+        # Stage 1: Empty state verification.
+        empty_snap = iris.query_ui_json()
+        empty_errors = validate_ui_snapshot(
+            empty_snap,
+            expect_empty_state=True,
+            expect_dock_visible=False,
+            expect_directory_open=False,
+            bounds_tolerance=bounds_tolerance,
+        )
+        report["stages"]["empty_state"] = {
+            "ok": not empty_errors,
+            "errors": empty_errors,
+            "snapshot": empty_snap,
+        }
+        report["failures"].extend(f"empty_state: {e}" for e in empty_errors)
+
+        # Stage 2: Open local media (provided or synthetic) so playback chrome activates.
+        if args.media:
+            media_path = Path(args.media).resolve()
+            if not media_path.is_file():
+                raise FileNotFoundError(f"media file not found: {media_path}")
+        else:
+            media_path = write_synthetic_test_png(iris.private_dir / "synthetic-test-card.png")
+        load_seconds = iris.open_and_wait(media_path, timeout=max(args.timeout, 30.0))
+        iris.pause_playback()
+        if settle_s > 0:
+            time.sleep(min(0.3, settle_s * 2.5))
+        playback_snap = iris.query_ui_json()
+        playback_errors = validate_ui_snapshot(
+            playback_snap,
+            expect_dock_visible=True,
+            bounds_tolerance=bounds_tolerance,
+        )
+        report["stages"]["playback_activation"] = {
+            "ok": not playback_errors,
+            "media": str(media_path),
+            "load_seconds": round(load_seconds, 3),
+            "errors": playback_errors,
+        }
+        report["failures"].extend(f"playback_activation: {e}" for e in playback_errors)
+
+        # Stage 3: Baseline graphite snapshot + load example themes & optional watch-stats.
+        _select_theme_with_retry(iris, "graphite", timeout=args.timeout, settle_s=settle_s)
+        iris.set_chrome_style("auto", settle_s=settle_s)
+        iris.resize(1440, 900, settle_s=resize_settle_s)
+        iris.wait_for_toast_clear(max_wait=2.0)
+
+        baseline_img: ImageBuffer | None = None
+        changed_img: ImageBuffer | None = None
+        if not args.skip_snap:
+            baseline_path = snap_root / "baseline-graphite.png"
+            if iris.snap(baseline_path):
+                baseline_img = load_image_rgb(baseline_path)
+            else:
+                report["failures"].append("visual_recovery: failed to capture baseline graphite snapshot")
+
+        loaded_example_themes: list[ExampleThemeSpec] = []
+        theme_load_results: dict[str, Any] = {}
+        for spec in EXAMPLE_THEMES:
+            artifact = discover_plugin_artifact(repo_root, spec.dir_name, spec.plugin_id, plugins_dir)
+            if artifact is None:
+                msg = f"example theme artifact missing for {spec.plugin_id}"
+                theme_load_results[spec.plugin_id] = {"ok": False, "error": msg}
+                report["failures"].append(f"example_theme_load: {msg}")
+                continue
+            try:
+                iris.install_dev_plugin(artifact, settle_s=resize_settle_s)
+                _select_theme_with_retry(iris, spec.plugin_id, timeout=min(args.timeout, 10.0), settle_s=settle_s)
+                loaded_example_themes.append(spec)
+                theme_load_results[spec.plugin_id] = {"ok": True, "artifact": str(artifact)}
+            except Exception as exc:  # noqa: BLE001
+                theme_load_results[spec.plugin_id] = {"ok": False, "error": str(exc)}
+                report["failures"].append(f"example_theme_load({spec.plugin_id}): {exc}")
+
+        watch_stats_artifact = discover_plugin_artifact(
+            repo_root, WATCH_STATS_DIR_NAME, WATCH_STATS_PLUGIN_ID, plugins_dir
+        )
+        watch_stats_loaded = False
+        watch_stats_info: dict[str, Any] = {"loaded": False, "artifact": None}
+        if watch_stats_artifact is not None:
+            try:
+                iris.install_dev_plugin(watch_stats_artifact, settle_s=resize_settle_s)
+                watch_stats_loaded = True
+                watch_stats_info = {"loaded": True, "artifact": str(watch_stats_artifact)}
+            except Exception as exc:  # noqa: BLE001
+                watch_stats_info = {
+                    "loaded": False,
+                    "artifact": str(watch_stats_artifact),
+                    "error": str(exc),
+                }
+                report["failures"].append(f"watch_stats_load: {exc}")
+        else:
+            watch_stats_info["skipped_reason"] = (
+                "no built watch-stats wasm/archive found (pass --plugins-dir or run scripts/build-example-plugins.py)"
+            )
+        report["stages"]["plugin_loading"] = {
+            "example_themes": theme_load_results,
+            "watch_stats": watch_stats_info,
+        }
+
+        # Stage 4: Full matrix sweep across sizes x themes x chrome styles.
+        sweep_themes: list[tuple[str, bool]] = [(tid, False) for tid in BUILTIN_THEMES] + [
+            (spec.plugin_id, spec.expect_translucent_dock) for spec in loaded_example_themes
+        ]
+        sweep_total = 0
+        sweep_passed = 0
+        sweep_failures: list[dict[str, Any]] = []
+
+        for width, height in WINDOW_SIZES:
+            iris.resize(width, height, settle_s=resize_settle_s)
+            for theme_id, expect_translucent in sweep_themes:
+                try:
+                    _select_theme_with_retry(
+                        iris, theme_id, timeout=min(args.timeout, 8.0), settle_s=settle_s
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    sweep_total += len(CHROME_STYLES)
+                    err = f"could not select theme {theme_id!r} at {width}x{height}: {exc}"
+                    sweep_failures.append({"size": f"{width}x{height}", "theme": theme_id, "errors": [err]})
+                    report["failures"].append(f"sweep: {err}")
+                    continue
+
+                for style in CHROME_STYLES:
+                    sweep_total += 1
+                    expected_eff = expected_effective_chrome_style(theme_id, style)
+                    ok_style, reply = iris.set_chrome_style(style, settle_s=settle_s)
+                    cell_errors: list[str] = []
+                    if not ok_style:
+                        cell_errors.append(f"set_chrome_style {style!r} rejected: {reply}")
+                    if expected_eff == "floating":
+                        # Wake floating titlebar & floating dock before measuring anchors.
+                        iris.move_mouse(max(20.0, width / 2.0), 12.0)
+                        time.sleep(settle_s)
+                    snap = iris.query_ui_json()
+                    cell_errors.extend(
+                        validate_ui_snapshot(
+                            snap,
+                            expect_dock_visible=True,
+                            expected_theme_id=theme_id,
+                            expected_chrome_style_pref=style,
+                            expected_effective_chrome_style=expected_eff,
+                            expect_translucent_dock=expect_translucent,
+                            bounds_tolerance=bounds_tolerance,
+                        )
+                    )
+                    if (
+                        not args.skip_snap
+                        and changed_img is None
+                        and (width, height) == (1440, 900)
+                        and theme_id == "daylight"
+                        and style == "standard"
+                    ):
+                        changed_path = snap_root / "changed-daylight.png"
+                        if iris.snap(changed_path):
+                            changed_img = load_image_rgb(changed_path)
+                    if cell_errors:
+                        sweep_failures.append(
+                            {
+                                "size": f"{width}x{height}",
+                                "theme": theme_id,
+                                "chrome_style": style,
+                                "errors": cell_errors,
+                            }
+                        )
+                        report["failures"].extend(
+                            f"sweep[{width}x{height}/{theme_id}/{style}]: {e}" for e in cell_errors
+                        )
+                    else:
+                        sweep_passed += 1
+
+        report["stages"]["matrix_sweep"] = {
+            "ok": not sweep_failures,
+            "total": sweep_total,
+            "passed": sweep_passed,
+            "failed": len(sweep_failures),
+            "failures": sweep_failures,
+        }
+
+        # Stage 5: ResetAppearance & visual pixel recovery verification.
+        iris.resize(1440, 900, settle_s=resize_settle_s)
+        _select_theme_with_retry(iris, "daylight", timeout=args.timeout, settle_s=settle_s)
+        iris.set_chrome_style("floating", settle_s=settle_s)
+        reset_errors: list[str] = []
+        reset_metrics: dict[str, Any] = {}
+        handled_reset = iris.send_key("secondary-alt-shift-r")
+        if resize_settle_s > 0:
+            time.sleep(resize_settle_s)
+        restored_snap = iris.query_ui_json()
+        if not handled_reset:
+            reset_errors.append("key 'secondary-alt-shift-r' (reset_appearance) was not handled")
+        reset_errors.extend(
+            validate_ui_snapshot(
+                restored_snap,
+                expect_dock_visible=True,
+                expected_theme_id="graphite",
+                expected_chrome_style_pref="auto",
+                expected_effective_chrome_style="standard",
+                bounds_tolerance=bounds_tolerance,
+            )
+        )
+        if not args.skip_snap:
+            iris.wait_for_toast_clear(max_wait=4.0)
+            restored_path = snap_root / "restored-graphite.png"
+            if baseline_img is None:
+                reset_errors.append("cannot verify pixel recovery because baseline snapshot was missing")
+            elif not iris.snap(restored_path):
+                reset_errors.append("failed to capture post-reset graphite snapshot")
+            else:
+                restored_img = load_image_rgb(restored_path)
+                diff_errors, diff_metrics = verify_visual_recovery(
+                    baseline_img,
+                    restored_img,
+                    changed_sample=changed_img,
+                )
+                reset_errors.extend(diff_errors)
+                reset_metrics.update(diff_metrics)
+        report["stages"]["reset_appearance"] = {
+            "ok": not reset_errors,
+            "handled_shortcut": handled_reset,
+            "metrics": reset_metrics,
+            "errors": reset_errors,
+        }
+        report["failures"].extend(f"reset_appearance: {e}" for e in reset_errors)
+
+        # Stage 6: Plugin counts & hidden-panel redraw-storm check (2s idle renders delta == 0).
+        iris.set_chrome_style("standard", settle_s=settle_s)
+        iris.move_mouse(720.0, 450.0)
+        plugin_check_snap = iris.query_ui_json()
+        if plugin_check_snap.get("directory_open") is True:
+            iris.send_key("tab")
+            time.sleep(0.25)
+            plugin_check_snap = iris.query_ui_json()
+
+        plugin_errors = validate_ui_snapshot(
+            plugin_check_snap,
+            expect_dock_visible=True,
+            expect_directory_open=False,
+            require_plugins_tab=True,
+            min_status_total=1 if watch_stats_loaded else None,
+            bounds_tolerance=bounds_tolerance,
+        )
+        iris.wait_for_toast_clear(max_wait=3.0)
+        if settle_s > 0:
+            time.sleep(min(0.4, settle_s * 3.5))
+        idle_before = iris.query_ui_json()
+        if args.idle_wait > 0:
+            time.sleep(args.idle_wait)
+        idle_after = iris.query_ui_json()
+        delta_errors = validate_hidden_panel_render_delta(idle_before, idle_after, max_delta=0)
+        plugin_errors.extend(delta_errors)
+
+        report["stages"]["plugins_and_idle"] = {
+            "ok": not plugin_errors,
+            "watch_stats_loaded": watch_stats_loaded,
+            "plugins": idle_after.get("plugins"),
+            "sidebar_tabs": idle_after.get("sidebar_tabs"),
+            "renders_before": idle_before.get("renders"),
+            "renders_after": idle_after.get("renders"),
+            "renders_delta": (
+                idle_after["renders"] - idle_before["renders"]
+                if _is_non_negative_int(idle_before.get("renders"))
+                and _is_non_negative_int(idle_after.get("renders"))
+                else None
+            ),
+            "idle_wait_seconds": args.idle_wait,
+            "errors": plugin_errors,
+        }
+        report["failures"].extend(f"plugins_and_idle: {e}" for e in plugin_errors)
+
+        if report["failures"]:
+            report["stderr_tail"] = list(iris.stderr_tail[-30:])
+
+    report["ok"] = len(report["failures"]) == 0
+    return (0 if report["ok"] else 1), report
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Real-window UI & Plugin geometry/visual regression harness for Iris "
+            "(drives a devtools binary over IRIS_CONTROL inside an isolated temp dir)."
+        )
+    )
+    parser.add_argument(
+        "--bin",
+        help="Path to built Iris debug/devtools binary (default: <repo>/target/release/iris[.exe])",
+    )
+    parser.add_argument(
+        "--repo",
+        default=str(DEFAULT_REPO),
+        help="Repository root directory (default: parent of scripts/)",
+    )
+    parser.add_argument(
+        "--media",
+        help="Optional local media path to open (default: generates a synthetic local PNG in temp dir)",
+    )
+    parser.add_argument(
+        "--plugins-dir",
+        help="Optional directory with built .irisplugin archives (e.g. target/plugin-v2/examples)",
+    )
+    parser.add_argument(
+        "--output-report",
+        help="Optional file path to write the complete JSON report",
+    )
+    parser.add_argument(
+        "--snapshots-dir",
+        help="Optional directory to keep captured PNG snapshots and iris-stderr.log",
+    )
+    parser.add_argument(
+        "--skip-snap",
+        action="store_true",
+        help="Skip window snap capture and pixel recovery assertions",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=20.0,
+        help="Per-command / IPC connection timeout in seconds (default: 20.0)",
+    )
+    parser.add_argument(
+        "--idle-wait",
+        type=float,
+        default=2.0,
+        help="Seconds to observe hidden-panel render stability (default: 2.0)",
+    )
+    parser.add_argument(
+        "--settle-ms",
+        type=int,
+        default=120,
+        help="UI settle delay in milliseconds between sweep transitions (default: 120)",
+    )
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    args = build_arg_parser().parse_args(argv)
+    if args.timeout <= 0:
+        raise SystemExit("--timeout must be > 0")
+    if args.idle_wait < 0:
+        raise SystemExit("--idle-wait must be >= 0")
+    if args.settle_ms < 0:
+        raise SystemExit("--settle-ms must be >= 0")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        code, report = run_harness(args)
+    except Exception as exc:  # noqa: BLE001
+        report = {
+            "ok": False,
+            "error": str(exc),
+            "failures": [str(exc)],
+        }
+        code = 1
+
+    if args.output_report:
+        out_path = Path(args.output_report)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

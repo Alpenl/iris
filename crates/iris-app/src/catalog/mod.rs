@@ -19,11 +19,10 @@ use std::time::Instant;
 use iris_base::net::http_client::HttpCancel;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
 pub use iris_core::catalog::QueueOrder;
-use iris_core::catalog::{CatalogItem, LocalDirectory, MediaFilter, PlayQueue};
+use iris_core::catalog::{CatalogItem, LocalDirectory, MediaFilter, PlayQueue, SidebarMode};
 use iris_core::library::{ScanResult, SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::preset::SidebarMode;
 use iris_core::store::{QueueStore, Store};
 
 use crate::plugins::{ActiveSource, PluginController};

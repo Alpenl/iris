@@ -595,7 +595,6 @@ fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::CycleAspect => "CycleAspect",
         HostCommand::TakeScreenshot => "TakeScreenshot",
         HostCommand::ToggleFullscreen => "ToggleFullscreen",
-        HostCommand::ActivatePreset { .. } => "ActivatePreset",
         HostCommand::ShowToast { .. } => "ShowToast",
         HostCommand::SetSidebar { .. } => "SetSidebar",
         HostCommand::SetStatus { .. } => "SetStatus",

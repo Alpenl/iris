@@ -16,6 +16,12 @@ const RETIRED_KEYS: &[&str] = &[
     "fake_ip_doh_fallback",
     "doh_resolvers",
     "hidden_dock_buttons",
+    "active_preset",
+    "floating_dock",
+    "hide_titlebar",
+    "show_titlebar_meta",
+    "compact_controls",
+    "layout_template",
 ];
 
 pub(super) fn validate_conf_text(text: &str) -> Result<(), String> {

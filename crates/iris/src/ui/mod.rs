@@ -14,8 +14,8 @@
 //!    strict reverse Z-order (`HostConsent > ShortcutRecorder > PluginModal > BuiltinDialog > Palette
 //!    > Settings > ContextMenu > Popover > MediaInfo > FullscreenDirPopup > SidebarForm > Search`).
 //! 4. **`Workspace` / `Viewport` Keymap** (`KeyContext: Workspace` + `Viewport[media=...]`):
-//!    dispatches active scheme (`Modern` / `MpvClassic` / `PotPlayer`) + user overrides + preset/plugin
-//!    bindings when unobstructed by layers 1–3.
+//!    dispatches active scheme (`Modern` / `MpvClassic` / `PotPlayer` / `Iina`) + user overrides
+//!    + plugin bindings when unobstructed by layers 1–3.
 //! 5. **Fullscreen `Esc` Exit**: reached only after layers 1–3 have zero active overlays or inputs.
 
 mod action_playback;
@@ -36,7 +36,6 @@ mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
 mod popover;
-mod preset_ctrl;
 mod settings;
 mod sidebar;
 mod state;
@@ -47,6 +46,7 @@ mod vfs_ctrl;
 mod viewport;
 mod viewport_cards;
 mod views;
+mod workbench_ctrl;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -55,9 +55,8 @@ use futures::StreamExt;
 use gpui::{
     App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     InteractiveElement, IntoElement, KeyContext, ParentElement, Point, Render, Styled,
-    Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
+    Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
 };
-use iris_api::BarPlacement;
 use iris_app::{
     AppModel, CatalogController, MediaKeyInput, MediaKeyOutcome, PlaybackController, PlaybackView,
     PluginController, StartupWorkbench, WindowShutdownCoordinator,
@@ -67,14 +66,13 @@ use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::player::Session;
-use iris_core::preset::PresetManager;
-use iris_core::settings::{Settings, Side};
+use iris_core::settings::{ResolvedChromeStyle, Settings, Side};
 
 pub(crate) use actions::{Quit, app_menus, rebind_keys};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
-use state::{CatalogUiState, OverlayState, PopoverKind};
+use state::{CatalogUiState, OverlayState};
 use viewport::Viewport;
 use views::model_listener;
 
@@ -415,18 +413,8 @@ impl WindowShell {
     }
 
     #[inline]
-    pub(in crate::ui) fn presets(&self) -> &PresetManager {
-        self.app.presets()
-    }
-
-    #[inline]
     pub(in crate::ui) fn keymap(&self) -> &Keymap {
         self.app.keymap()
-    }
-
-    #[inline]
-    pub(in crate::ui) fn is_preset_modified(&self) -> bool {
-        self.app.is_preset_modified()
     }
 
     #[inline]
@@ -461,16 +449,10 @@ impl WindowShell {
             self.notify_ui(cx);
         }
         let t = ThemeTokens::of(cx);
-        let active_dock = self.effective_active_dock();
-        let bottom_floating = active_dock.visible
-            && (self.chrome.fullscreen || active_dock.placement == BarPlacement::BottomFloating)
-            && !matches!(
-                active_dock.placement,
-                BarPlacement::TopDocked | BarPlacement::TopFloating
-            );
-        let inset = if bottom_floating && self.chrome.chrome_visible {
-            let extra = if active_dock.floating_max_width.is_some() {
-                18.
+        let dock_floating = self.dock_is_visible() && self.floating_dock_active();
+        let inset = if dock_floating && self.chrome.chrome_visible {
+            let extra = if self.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
+                14.
             } else {
                 8.
             };
@@ -603,16 +585,13 @@ impl Render for IrisWindow {
 
         let t = ThemeTokens::of(cx);
         let fullscreen = m.chrome.fullscreen;
-        let hide_tb = m.effective_hide_titlebar();
-        let active_dock = m.effective_active_dock();
-        let dock_visible = active_dock.visible;
-        let dock_placement = active_dock.placement;
-        let dock_top_docked =
-            !fullscreen && dock_visible && dock_placement == BarPlacement::TopDocked;
-        let dock_bottom_docked =
-            !fullscreen && dock_visible && dock_placement == BarPlacement::BottomDocked;
+        let frameless_tb = m.frameless_titlebar_active();
+        let dock_visible = m.dock_is_visible();
+        let floating_dock = m.floating_dock_active();
+        let dock_bottom_docked = !fullscreen && dock_visible && !floating_dock;
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
+        let probes_reset = m.chrome.probes.clone();
 
         let root_ctx = build_root_key_context(
             recording,
@@ -621,10 +600,10 @@ impl Render for IrisWindow {
         );
 
         let show_overlay_tb = !fullscreen
-            && hide_tb
+            && frameless_tb
             && !m.has_active_modal()
             && m.overlays.context_menu.is_none()
-            && (m.chrome.titlebar_hover || m.overlays.popover == Some(PopoverKind::Presets));
+            && (m.chrome.titlebar_hover || m.chrome.chrome_visible);
 
         let root = div()
             .id("root")
@@ -656,7 +635,7 @@ impl Render for IrisWindow {
             .text_color(t.text);
 
         let resizing = m.chrome.resizing_dir.is_some();
-        let hide_cursor = !m.chrome_shown() && !m.has_host_consent();
+        let hide_cursor = fullscreen && !m.chrome_shown() && !m.has_host_consent();
         let dir_open = m.settings().directory_open;
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
@@ -673,7 +652,16 @@ impl Render for IrisWindow {
             ))
             .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
             .when(hide_cursor, |d| d.cursor(CursorStyle::None))
-            .when(!fullscreen && !hide_tb, |d| {
+            // Reset frame layout probes at the start of prepaint so hidden controls report `None`.
+            .child(
+                canvas(
+                    move |_, _, _| probes_reset.reset_frame_anchors(),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size(px(0.)),
+            )
+            .when(!fullscreen && !frameless_tb, |d| {
                 d.child(titlebar::render_titlebar(&self.model, false, window, cx))
             })
             .child({
@@ -686,9 +674,6 @@ impl Render for IrisWindow {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when(dock_top_docked, |d| {
-                        d.child(controls::render_dock(&self.model, false, window, cx))
-                    })
                     .child(viewport::render_viewport(&self.model, window, cx))
                     .when(dock_bottom_docked, |d| {
                         d.child(controls::render_dock(&self.model, false, window, cx))

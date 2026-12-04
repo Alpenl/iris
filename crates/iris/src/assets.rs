@@ -25,11 +25,16 @@ pub(crate) fn set_theme_icon_overrides(overrides: Option<&BTreeMap<String, Strin
         for (raw_name, svg) in map {
             if let Some(icon) = Icon::from_name(raw_name) {
                 let trimmed = svg.trim();
-                if trimmed.len() <= 16 * 1024
-                    && trimmed.starts_with("<svg")
-                    && trimmed.ends_with("</svg>")
+                let bytes = trimmed.as_bytes();
+                if bytes.len() <= 16 * 1024
+                    && bytes
+                        .get(..4)
+                        .is_some_and(|head| head.eq_ignore_ascii_case(b"<svg"))
+                    && bytes
+                        .get(bytes.len().saturating_sub(6)..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(b"</svg>"))
                 {
-                    next.insert(icon.name().to_string(), trimmed.as_bytes().to_vec());
+                    next.insert(icon.name().to_string(), bytes.to_vec());
                 }
             }
         }
@@ -61,6 +66,7 @@ macro_rules! icons {
         }
 
         impl Icon {
+            #[cfg(test)]
             pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),*];
 
             pub(crate) fn name(self) -> &'static str {
@@ -230,10 +236,15 @@ mod tests {
         }
     }
 
+    static OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn theme_svg_icon_overrides_use_versioned_paths_and_clear_cleanly() {
         use std::collections::BTreeMap;
 
+        let _guard = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut map = BTreeMap::new();
         let custom_svg = r#"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
         map.insert("play".to_string(), custom_svg.to_string());
@@ -246,5 +257,38 @@ mod tests {
 
         let _ = super::set_theme_icon_overrides(None);
         assert_eq!(super::icon_path(Icon::Play).as_ref(), "icons/play.svg");
+    }
+
+    #[test]
+    fn theme_svg_icon_overrides_accept_case_insensitive_svg_tags() {
+        use std::collections::BTreeMap;
+
+        let _guard = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = BTreeMap::new();
+        let upper_svg = r#"<SVG viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></SVG>"#;
+        let mixed_svg =
+            r#"<SvG viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12"/></sVg>"#;
+        let invalid = r#"<svg viewBox="0 0 16 16">"#;
+        map.insert("play".to_string(), upper_svg.to_string());
+        map.insert("pause".to_string(), mixed_svg.to_string());
+        map.insert("next".to_string(), invalid.to_string());
+
+        let ver = super::set_theme_icon_overrides(Some(&map));
+        let play_path = super::icon_path(Icon::Play);
+        let pause_path = super::icon_path(Icon::Pause);
+        assert_eq!(play_path.as_ref(), format!("theme-icons/{ver}/play.svg"));
+        assert_eq!(pause_path.as_ref(), format!("theme-icons/{ver}/pause.svg"));
+        assert_eq!(super::icon_path(Icon::Next).as_ref(), "icons/next.svg");
+        assert_eq!(
+            Assets.load(play_path.as_ref()).unwrap().unwrap().as_ref(),
+            upper_svg.as_bytes()
+        );
+        assert_eq!(
+            Assets.load(pause_path.as_ref()).unwrap().unwrap().as_ref(),
+            mixed_svg.as_bytes()
+        );
+        let _ = super::set_theme_icon_overrides(None);
     }
 }

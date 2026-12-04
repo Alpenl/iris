@@ -52,10 +52,31 @@ pub const DEFAULT_UI_FONT_SCALE: f32 = 1.0;
 pub const MIN_UI_FONT_SCALE: f32 = 0.85;
 pub const MAX_UI_FONT_SCALE: f32 = 1.35;
 
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1280., 800.);
+
 pub(super) const DEFAULT_THEME_ID: &str = "graphite";
-pub(super) const DEFAULT_PRESET_ID: &str = "default";
-pub const DEFAULT_LAYOUT_TEMPLATE: &str = "iris_default";
 pub(super) const DEFAULT_AUDIO_DEVICE: &str = "auto";
+
+/// User preference for host chrome layout style (`auto` follows the active plugin theme hint).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeStylePreference {
+    #[default]
+    Auto,
+    Standard,
+    Floating,
+    DualRow,
+}
+
+/// Concrete host chrome layout style applied by the window shell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedChromeStyle {
+    #[default]
+    Standard,
+    Floating,
+    DualRow,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -467,6 +488,17 @@ impl ConfEnum for SortBy {
 impl ConfEnum for SortOrder {
     const NAMES: &'static [(&'static str, Self)] =
         &[("asc", SortOrder::Asc), ("desc", SortOrder::Desc)];
+}
+
+impl ConfEnum for ChromeStylePreference {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", ChromeStylePreference::Auto),
+        ("follow_theme", ChromeStylePreference::Auto),
+        ("standard", ChromeStylePreference::Standard),
+        ("floating", ChromeStylePreference::Floating),
+        ("dual_row", ChromeStylePreference::DualRow),
+        ("dual-row", ChromeStylePreference::DualRow),
+    ];
 }
 
 impl ConfEnum for OsdAnchor {

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use iris_api::v2::{Capability, ErrorCode, HostEvent};
+use iris_api::v2::{ErrorCode, HostEvent};
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::settings::Settings;
 use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, Store};
@@ -340,29 +340,8 @@ impl PluginController {
         out
     }
 
-    pub fn send_exit_commands<P: SessionPort>(
-        &mut self,
-        mut ctx: PluginContext<'_, P>,
-        commands: Vec<(String, String)>,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        let mut out = PluginBatchOutcome::default();
-        for (pid, cmd_id) in commands {
-            let snap = self.playback_snapshot(ctx.player, ctx.store);
-            let report = self.window.send_to(
-                &pid,
-                HostEvent::Command {
-                    id: cmd_id,
-                    snapshot: Some(snap),
-                },
-            );
-            out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
-        }
-        out
-    }
-
-    /// Disables all active `UiTheme` plugins, dismisses all plugin modals, and updates
-    /// `settings.disabled_plugins` during `ResetAppearance`.
+    /// Disables all active `UiTheme` plugins, dismisses all plugin modals, clears active
+    /// plugin theme selection, and updates `settings.disabled_plugins` during `ResetAppearance`.
     pub fn reset_theme_plugins_and_modals<P: SessionPort>(
         &mut self,
         player: &mut P,
@@ -376,12 +355,7 @@ impl PluginController {
             .window
             .list()
             .iter()
-            .filter(|p| {
-                p.enabled
-                    && p.binding
-                        .as_ref()
-                        .is_some_and(|b| b.installed.grants.contains(&Capability::UiTheme))
-            })
+            .filter(|p| p.enabled && p.has_ui_theme_grant())
             .map(|p| p.id.clone())
             .collect();
         for pid in &theme_plugin_ids {
@@ -408,6 +382,7 @@ impl PluginController {
             let plugin = plugin.to_owned();
             self.window.dismiss_modal(&plugin);
         }
+        let _ = self.window.select_theme(None);
         out.merge(self.reconcile_active_source(active_source));
         self.modal.mark_focus_pending();
         out.domain.modal_changed = true;

@@ -23,10 +23,10 @@
 | A-B 循环 | 原生 Session 能力；不再依赖计时插件 |
 | `example.watch-stats` | 窗口计时、富播放快照概览、安全回放控制和右键重置；不持久化、不联网 |
 | `example.virtual-audio` | 独立 StreamStore 的 RandomAccess PCM 示例，演示连续滑块、列表缩略图与 SDK 构建器，无外网请求 |
-| `example.cinema-ui` | 纯声明式暗琥珀 Theme v2 + 悬浮胶囊布局示例，无 Wasm 实例 |
-| `example.daylight-studio` | 纯声明式浅色 Theme v2 + 细线静态 SVG 图标包示例，无 Wasm 实例 |
-| `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2 + IINA 风格悬浮双行胶囊与圆润静态 SVG 图标包示例，无 Wasm 实例 |
-| `example.pot-studio` | 纯声明式高密度双行工具栏 Theme v2 + 动作快捷按钮与几何静态 SVG 图标包示例，无 Wasm 实例 |
+| `example.cinema-ui` | 纯声明式暗琥珀 Theme v2（`preferred_chrome_style: floating`，保留半透明 `dock_bg` 与显式 `danger`），无 Wasm 实例 |
+| `example.daylight-studio` | 纯声明式浅色 Theme v2（`preferred_chrome_style: standard`，显式 `danger` 与细线静态 SVG 图标包），无 Wasm 实例 |
+| `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（`preferred_chrome_style: floating`，保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
+| `example.pot-studio` | 纯声明式高密度双行工作台 Theme v2（`preferred_chrome_style: dual_row`，显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
 官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，在构建前生成到 `Resources/Plugins/` 并嵌入宿主。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件（如 YouTube、Bilibili、百度网盘等）在各自独立仓库中通过公开 `iris-plugin-sdk` 构建并发布 `.irisplugin` 归档包。
 
@@ -61,7 +61,19 @@ python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --releas
 }
 ```
 
-命令面板、快捷键与当前视口右键共用声明的命令；每插件最多 16 个右键项，菜单总共最多 32 个。右键命令不自动获得文件列表选择或额外权限。没有 `read_state` 时，命令事件的播放快照仍为空；拥有 `read_state` 时，只读 `PlaybackSnapshot` 还向后兼容地附带 `tracks`、`video_width`/`video_height`、`hwdec`、`subs_visible`/`sub_delay`、`fullscreen` 与 `ab_start`/`ab_end` 字段（私密流下不泄露外挂轨标题）。`control_playback` 另开放高阶安全指令：`SelectSubtitleTrack`、`SelectAudioTrack`、`ToggleSubtitles`、`SetSubtitleDelay`、`CycleAspect`、`TakeScreenshot`、`ToggleFullscreen` 与 `ActivatePreset`。声明式 UI 使用 `Widget`（含支持可选远端缩略图 `thumbnail: Option<RemoteResource>` 的 `ListItem`——需同时声明 `net_http` 与 `ui_sidebar`/`ui_modal`，经宿主 URL/头校验后复用共享 LRU 缩略图缓存与 `Ledger` 租约并在禁用/卸载/重载时自动失效；支持点击与左键连续拖拽且带吸附去重的 `Slider`；二次域名确认打开的 `Link`；通用 `PixelGrid` 矩阵网格）、`ViewTimer`（`1_000..=300_000 ms` 视图级定时回调，适用于二维码状态轮询或看板刷新）、`OverlayNode`、Theme v2 `UiThemeSpec`（明暗极性、组件级配色、字体提示、密度与静态安全子集 SVG 图标覆盖）与 `ChromeLayoutSpec`（含完整声明式 `ShellLayoutSpec` 槽位编排，支持在「设置 → 工具栏与布局」一键导出零代码主题包 `plugin.json`）；宿主对 `SetTheme` 实施 500ms 限流，并永久保留 WCAG 对比度底线、右键/命令面板恢复默认外观和无边框逃生入口。插件可无需额外权限发送 `HostCommand::Log { level, message }`，由宿主统一 20 条/秒限流、脱敏后写入结构化日志及每插件 64 条诊断环形缓冲（超限丢弃记入 `dropped_logs`），与 `GuestError`、命令校验失败、Wasm trap 和实时 `Ledger` 配额一并呈现在插件诊断抽屉中。
+命令面板、快捷键与当前视口右键共用声明的命令；每插件最多 16 个右键项，菜单总共最多 32 个。右键命令不自动获得文件列表选择或额外权限。没有 `read_state` 时，命令事件的播放快照仍为空；拥有 `read_state` 时，只读 `PlaybackSnapshot` 还向后兼容地附带 `tracks`、`video_width`/`video_height`、`hwdec`、`subs_visible`/`sub_delay`、`fullscreen` 与 `ab_start`/`ab_end` 字段（私密流下不泄露外挂轨标题）。`control_playback` 另开放高阶安全指令：`SelectSubtitleTrack`、`SelectAudioTrack`、`ToggleSubtitles`、`SetSubtitleDelay`、`CycleAspect`、`TakeScreenshot`、`ToggleFullscreen`（已移除 `ActivatePreset`）。
+
+**声明式 UI 槽位与多插件可见上限**：
+- **侧栏与弹窗（`UiSidebar` / `UiModal`）**：共用 `Widget` 控件树（含支持可选远端缩略图 `thumbnail: Option<RemoteResource>` 的 `ListItem`——需同时声明 `net_http` 与 `ui_sidebar`/`ui_modal`，经宿主 URL/头校验后复用共享 LRU 缩略图缓存与 `Ledger` 租约并在禁用/卸载/重载时自动失效；支持点击与左键连续拖拽且带吸附去重的 `Slider`；二次域名确认打开的 `Link`；通用 `PixelGrid` 矩阵网格）与 `ViewTimer`（`1_000..=300_000 ms` 视图级定时回调，适用于二维码状态轮询或看板刷新）。侧栏仅在存在活跃插件面板时显示「插件」标签，最后一个面板移除时自动切回「文件」。
+- **底栏状态与工具栏槽位（`UiStatus` / `UiToolbar`）**：多插件并发时，宿主对底栏可见数量强制封顶——`UiStatus` 最多同时显示 **2** 枚（超出合并为 `+N` 提示），`UiToolbar` 最多同时显示 **4** 枚（超出自动收纳至 `+N` 溢出按钮打开的 `PluginOverflow` 浮层），且所有槽位元素 ID 均绑定 `plugin_id` 消除跨插件错位。
+- **视口叠层（`UiOverlay` / `TimedOverlay`）**：`OverlayNode::Line` 支持任意角度斜线绘制；大面积 `OverlayNode::Box`（`w * h > 0.65` 且含填充色）自动将有效填充透明度封顶至 `≤ 0.75` 以防遮死画面；`OverlayNode::Button` 坐标钳位在 `x ∈ [0.02, 0.94]`、`y ∈ [0.02, 0.92]` 防贴边裁切；`TimedOverlay` 矢量节点在全视口归一化 `[0..1]` 坐标系内直接渲染，消除外层叠加偏移。
+
+**纯声明式与运行期主题契约（`UiThemeSpec`）**：
+- 插件仅通过 `Manifest.theme` 或运行期 `HostCommand::SetTheme { theme: Option<Box<UiThemeSpec>> }` 声明纯视觉皮肤，包含明暗极性 `mode`、22 项组件级配色与显式危警示色 `danger`（`#RRGGBB` / `#RRGGBBAA`）、栏高/行高/圆角/密度、`ui_font`/`mono_font` 字体提示、大小写不敏感校验的静态安全子集 `<svg>...</svg>` 图标覆盖，以及可选 `preferred_chrome_style`（`standard` / `floating` / `dual_row`）界面样式建议。已移除 `UiThemeSpec.border_width`、`Manifest.chrome`、`ChromeLayoutSpec` 与 `ShellLayoutSpec`；纯声明式主题包无须 `entry`，清单校验要求 `entry` 与 `theme` 至少存在其一。
+- **权限与单一优先级**：选用或动态覆写主题均须已授予 `ui_theme`（`Capability::UiTheme`）权限——未授权插件在「设置 → 外观」中被过滤，宿主对未授权 `select_theme` 返回 `Err(ErrorCode::Denied)` 并提示错误。界面样式遵循唯一优先级 `用户显式选择 > 活跃主题 preferred_chrome_style > Standard`，宿主永久保留不可变锚点（左上 `SidebarToggle`、右上 `Settings`）、`⌘⌥⇧R`/`Ctrl+Alt+Shift+R` 恢复默认外观、全局 `ThemeFonts` 渲染管线及分层对比度与保色相护栏（`text`/`text_muted` ≥ 4.5、`text_dim` ≥ 3.0、`text_faint` ≥ 1.8 且亮度单调；`accent`/`danger` 保色相搜索 ≥ 3.0；`dock_bg` 与 `overlay` 保留半透明，仅过低透明度钳位至 ≥ 0.85）。
+- **3 态运行期 `SetTheme` 语义**：`HostCommand::SetTheme` 受 500ms 限流，并在宿主内按 `Manifest` / `Runtime` / `Cleared` 三态管理——初始生效静态 `Manifest`；`SetTheme { theme: Some(spec) }` 切换为 `Runtime` 覆盖；`SetTheme { theme: None }` 进入 `Cleared` 彻底清空（不回滚到 `manifest.theme`）；仅在插件重绑或重载时恢复 `Manifest`。非当前选中主题的插件发送 `SetTheme` 仅更新自身槽位，不置脏也不触发主窗口重绘。
+
+插件可无需额外权限发送 `HostCommand::Log { level, message }`，由宿主统一 20 条/秒限流、脱敏后写入结构化日志及每插件 64 条诊断环形缓冲（超限丢弃记入 `dropped_logs`），与 `GuestError`、命令校验失败、Wasm trap 和实时 `Ledger` 配额一并呈现在插件诊断抽屉中。
 
 ## 3. 运行时、ABI 与异步生命周期
 
@@ -104,6 +116,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 python -B scripts/test-plugin-v2.py --zig <Zig-0.14.1可执行文件>
 python -B scripts/test-plugin-v2-official.py
 python -B scripts/test-plugin-v2-examples.py
+python -B scripts/plugin-ui-harness.py --bin target/release/iris   # 需 --features devtools，实窗几何与主题视觉回归
 iris --check-plugin-runtime
 ```
 

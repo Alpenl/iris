@@ -23,10 +23,7 @@ pub use catalog::{
     plan_open_paths, playlist_entries_to_queue_items, resolve_queue_paths,
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
-pub use model::{
-    AppModel, MediaOpenCommit, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
-    ResetAppearanceOutcome,
-};
+pub use model::{AppModel, MediaOpenCommit, ResetAppearanceOutcome, ThemeSelectError};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
 pub use playback::{
@@ -48,16 +45,15 @@ pub use plugins::{
     PLUGIN_AUTO_CHECK_INTERVAL, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
     PluginController, PluginDiagnosticsSnapshot, PluginDirectoryState, PluginDomainChanges,
     PluginGithubCardState, PluginLogEntry, PluginModalState, PluginRegistry, PluginSideEffect,
-    PluginSourceView, QuotaItem, RegistryEntry, RegistryKind, StartedThumbnailFetch, ThumbKey,
-    ThumbnailCache, ViewTimerSlot, can_seek_skip_range, capability_audit_groups, error_code_label,
-    error_code_label_for, filtered_registry_entries, find_plugin_playlist_index,
-    remote_search_query, resolve_playlist_current, run_view_timer, should_record_progress,
-    should_suppress_playback_error_toast,
+    PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem, RegistryEntry, RegistryKind,
+    StartedThumbnailFetch, ThumbKey, ThumbnailCache, ViewTimerSlot, api_to_resolved_chrome_style,
+    can_seek_skip_range, capability_audit_groups, error_code_label, error_code_label_for,
+    filtered_registry_entries, find_plugin_playlist_index, plugin_theme_options,
+    plugin_theme_status_for, remote_search_query, resolve_playlist_current, run_view_timer,
+    should_record_progress, should_suppress_playback_error_toast,
 };
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{
-    BUILTIN_LAYOUT_TEMPLATES, BackupImportOutcome, LayoutTemplateInfo, LayoutZone,
-    PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ShellLayoutStore, ShortcutRecordOutcome,
-    StartupWorkbench, WorkbenchController, WorkbenchDomainChanges, apply_appearance_reset_defaults,
-    builtin_shell_layout, initial_window_size,
+    BackupImportOutcome, ShortcutRecordOutcome, StartupWorkbench, WorkbenchController,
+    WorkbenchDomainChanges, apply_appearance_reset_defaults, initial_window_size,
 };

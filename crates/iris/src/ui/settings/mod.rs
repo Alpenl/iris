@@ -1,16 +1,17 @@
 //! In-window centered modal settings center built on
-//! `kit::modal::modal_shell` with a 7-tab left navigation rail.
+//! `kit::modal::modal_shell` with a 6-tab left navigation rail (`1..=6`).
 
 mod appearance;
 mod backup;
 mod file_associations;
-mod layout_editor;
-mod playback_and_view;
+mod general;
+mod playback;
 mod plugin_diagnostics;
 mod plugin_directory;
 mod plugin_github;
-mod presets_and_plugins;
+mod plugins;
 mod shortcuts;
+mod tracks;
 mod updates;
 
 use std::rc::Rc;
@@ -36,15 +37,13 @@ use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
-pub(in crate::ui) const SETTINGS_TABS: [SettingsTab; 8] = [
+pub(in crate::ui) const SETTINGS_TABS: [SettingsTab; 6] = [
+    SettingsTab::General,
     SettingsTab::Appearance,
-    SettingsTab::Layout,
-    SettingsTab::Presets,
     SettingsTab::Playback,
     SettingsTab::Tracks,
-    SettingsTab::View,
-    SettingsTab::Plugins,
     SettingsTab::Shortcuts,
+    SettingsTab::Plugins,
 ];
 
 pub(in crate::ui) fn settings_tab_for_digit(key: &str) -> Option<SettingsTab> {
@@ -55,8 +54,6 @@ pub(in crate::ui) fn settings_tab_for_digit(key: &str) -> Option<SettingsTab> {
         "4" => 3,
         "5" => 4,
         "6" => 5,
-        "7" => 6,
-        "8" => 7,
         _ => return None,
     };
     SETTINGS_TABS.get(idx).copied()
@@ -163,6 +160,7 @@ fn render_global_search_results(
     focused_index: Option<usize>,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let matches = matching_settings_entries_for(loc, query);
     let focused_ix = ListCursor::clamp(focused_index, matches.len());
@@ -219,7 +217,7 @@ fn render_global_search_results(
                         .child(
                             hbetween(8.)
                                 .child(div().text_size(t.text_md).text_color(t.text).child(title))
-                                .child(hstack(4.).child(badge_pill(tab_label, kb_focused, t))),
+                                .child(hstack(4.).child(badge_pill(tab_label, kb_focused, t, cx))),
                         )
                 }),
         )
@@ -237,13 +235,10 @@ impl WindowShell {
         self.overlays.settings_tab = tab;
         self.overlays.settings_search_index = None;
         self.overlays.settings_tab_kb_focused = kb_focused;
-        if tab != SettingsTab::Layout {
-            self.overlays.layout_action_builder_open = false;
-        }
         self.set_form_value("settings:global-search", "");
         self.text_inputs.active_form_key = None;
         self.focus.focus(window);
-        if tab == SettingsTab::Appearance {
+        if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
         }
@@ -260,10 +255,7 @@ impl WindowShell {
         self.overlays.settings_search_index = None;
         self.overlays.settings_tab = tab;
         self.overlays.settings_tab_kb_focused = kb_focused;
-        if tab != SettingsTab::Layout {
-            self.overlays.layout_action_builder_open = false;
-        }
-        if tab == SettingsTab::Appearance {
+        if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
         }
@@ -372,28 +364,20 @@ pub(in crate::ui) fn render_settings(
     let tab_kb_focused = m.overlays.settings_tab_kb_focused;
 
     let page: AnyElement = if !global_query.is_empty() {
-        render_global_search_results(model, &global_query, search_focused_ix, loc, t)
+        render_global_search_results(model, &global_query, search_focused_ix, loc, t, cx)
     } else {
         match cur_tab {
+            SettingsTab::General => general::settings_general(model, t, cx).into_any_element(),
             SettingsTab::Appearance => {
                 appearance::settings_appearance(model, window, t, cx).into_any_element()
             }
-            SettingsTab::Layout => layout_editor::settings_layout(model, t, cx).into_any_element(),
-            SettingsTab::Presets => {
-                presets_and_plugins::settings_presets(model, t, cx).into_any_element()
-            }
-            SettingsTab::Playback => {
-                playback_and_view::settings_playback(model, t, cx).into_any_element()
-            }
-            SettingsTab::Tracks => {
-                playback_and_view::settings_tracks(model, t, cx).into_any_element()
-            }
-            SettingsTab::View => playback_and_view::settings_view(model, t, cx).into_any_element(),
-            SettingsTab::Plugins => {
-                presets_and_plugins::settings_plugins(model, window, t, cx).into_any_element()
-            }
+            SettingsTab::Playback => playback::settings_playback(model, t, cx).into_any_element(),
+            SettingsTab::Tracks => tracks::settings_tracks(model, t, cx).into_any_element(),
             SettingsTab::Shortcuts => {
                 shortcuts::settings_shortcuts(model, window, t, cx).into_any_element()
+            }
+            SettingsTab::Plugins => {
+                plugins::settings_plugins(model, window, t, cx).into_any_element()
             }
         }
     };
@@ -450,6 +434,7 @@ pub(in crate::ui) fn render_settings(
                 active && tab_kb_focused,
                 false,
                 t,
+                cx,
             )
             .px(px(12.))
             .when(active, |d| {
@@ -535,5 +520,6 @@ pub(in crate::ui) fn render_settings(
             footer: None,
         },
         t,
+        cx,
     )
 }

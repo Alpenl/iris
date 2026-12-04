@@ -8,11 +8,10 @@ use std::time::Instant;
 
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{CatalogItem, QueueItem, QueueOrder};
+use iris_core::catalog::{CatalogItem, QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{self, Entry, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
-use iris_core::preset::SidebarMode;
 use iris_core::settings::Settings;
 
 use super::CatalogController;

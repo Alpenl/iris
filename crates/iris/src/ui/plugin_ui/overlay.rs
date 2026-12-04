@@ -3,8 +3,8 @@
 
 use gpui::{
     AnyElement, App, Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Rgba, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
-    relative,
+    PathBuilder, Rgba, SharedString, StatefulInteractiveElement, Styled, canvas, div, point,
+    prelude::FluentBuilder, px, relative,
 };
 use iris_api::{Color, OverlayNode, TextAlign};
 
@@ -12,7 +12,7 @@ use super::super::WindowShell;
 use super::super::kit::icon;
 use super::super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, FONT_UI, ThemeTokens, parse_hex_rgba};
+use crate::theme::{ThemeFonts, ThemeTokens, parse_hex_rgba};
 
 pub(in crate::ui) fn resolve_overlay_color(color: &Color, opacity: f32, t: ThemeTokens) -> Rgba {
     let mut c = match color {
@@ -40,6 +40,18 @@ fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+/// Caps fill opacity at `0.75` for large (`w * h > 0.65`) overlay boxes so a plugin
+/// cannot black out the viewport.
+pub(in crate::ui) fn clamp_overlay_box_opacity(w: f32, h: f32, opacity: f32) -> f32 {
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.6
+    };
+    let area = finite_clamp(w, 0., 1.) * finite_clamp(h, 0., 1.);
+    if area > 0.65 { op.min(0.75) } else { op }
+}
+
 pub(in crate::ui) fn render_plugin_overlay(
     model: &Entity<WindowShell>,
     cx: &App,
@@ -57,6 +69,7 @@ pub(in crate::ui) fn render_overlay_nodes<'a>(
     tagged_nodes.peek()?;
 
     let t = ThemeTokens::of(cx);
+    let fonts = ThemeFonts::of(cx);
     let mut elements: Vec<AnyElement> = Vec::new();
 
     for (idx, (pid, node)) in tagged_nodes.enumerate() {
@@ -65,7 +78,7 @@ pub(in crate::ui) fn render_overlay_nodes<'a>(
             OverlayNode::Line { .. } => elements.extend(line_node(node, t)),
             OverlayNode::Grid { .. } => elements.extend(grid_node(node, t)),
             OverlayNode::Crosshair { .. } => elements.extend(crosshair_node(node, t)),
-            OverlayNode::Text { .. } => elements.extend(text_node(node, t)),
+            OverlayNode::Text { .. } => elements.extend(text_node(node, t, &fonts)),
             OverlayNode::Bars { .. } => elements.extend(bars_node(node, t)),
             OverlayNode::Button { .. } => elements.extend(button_node(model, idx, pid, node, t)),
         }
@@ -108,10 +121,11 @@ fn box_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
     } else {
         1.
     };
+    let fill_opacity = clamp_overlay_box_opacity(w, h, opacity);
     Some(
         normalized_rect(x, y, w, h)
             .when_some(fill.as_ref(), |d, fc| {
-                d.bg(resolve_overlay_color(fc, opacity, t))
+                d.bg(resolve_overlay_color(fc, fill_opacity, t))
             })
             .when(rad > 0., |d| d.rounded(px(rad)))
             .when_some(border.as_ref().filter(|_| bw > 0.), |d, bc| {
@@ -142,24 +156,36 @@ fn line_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
         1.
     };
     let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(|v| finite_clamp(v, 0., 1.));
-    let dx = (x2 - x1).abs();
-    let dy = (y2 - y1).abs();
-    let line = if dx <= dy {
-        div()
-            .absolute()
-            .left(relative(((x1 + x2) * 0.5).clamp(0., 1.)))
-            .top(relative(y1.min(y2).clamp(0., 1.)))
-            .w(px(lw))
-            .h(relative(dy.clamp(0., 1.)))
-    } else {
-        div()
-            .absolute()
-            .left(relative(x1.min(x2).clamp(0., 1.)))
-            .top(relative(((y1 + y2) * 0.5).clamp(0., 1.)))
-            .w(relative(dx.clamp(0., 1.)))
-            .h(px(lw))
-    };
-    Some(line.bg(c).into_any_element())
+    Some(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                    return;
+                }
+                let p1 = point(
+                    bounds.origin.x + bounds.size.width * x1,
+                    bounds.origin.y + bounds.size.height * y1,
+                );
+                let p2 = point(
+                    bounds.origin.x + bounds.size.width * x2,
+                    bounds.origin.y + bounds.size.height * y2,
+                );
+                if (p2.x - p1.x).abs() < px(0.01) && (p2.y - p1.y).abs() < px(0.01) {
+                    return;
+                }
+                let mut builder = PathBuilder::stroke(px(lw));
+                builder.move_to(p1);
+                builder.line_to(p2);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, c);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
 }
 
 fn grid_node(node: &OverlayNode, t: ThemeTokens) -> Vec<AnyElement> {
@@ -233,7 +259,7 @@ fn crosshair_node(node: &OverlayNode, t: ThemeTokens) -> Vec<AnyElement> {
     ]
 }
 
-fn text_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
+fn text_node(node: &OverlayNode, t: ThemeTokens, fonts: &ThemeFonts) -> Option<AnyElement> {
     let OverlayNode::Text {
         x,
         y,
@@ -257,7 +283,11 @@ fn text_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
     let x = finite_clamp(x, 0., 1.);
     let y_clamped = finite_clamp(y, 0., 0.98);
     let chip = div()
-        .font_family(if mono { FONT_MONO } else { FONT_UI })
+        .font_family(if mono {
+            fonts.mono.clone()
+        } else {
+            fonts.ui.clone()
+        })
         .text_size(px(sz))
         .text_color(fg)
         .when_some(bg.as_ref(), |d, bg_col| {
@@ -360,8 +390,8 @@ fn button_node(
         div()
             .id(btn_id)
             .absolute()
-            .left(relative(finite_clamp(x, 0., 0.95)))
-            .top(relative(finite_clamp(y, 0., 0.95)))
+            .left(relative(finite_clamp(x, 0.02, 0.94)))
+            .top(relative(finite_clamp(y, 0.02, 0.92)))
             .h(px((f32::from(t.text_sm) * 2.1).ceil()))
             .px(px(10.))
             .flex()
@@ -392,7 +422,7 @@ fn button_node(
 
 #[cfg(test)]
 mod tests {
-    use super::finite_clamp;
+    use super::{clamp_overlay_box_opacity, finite_clamp};
 
     #[test]
     fn overlay_geometry_is_finite_before_arithmetic() {
@@ -405,5 +435,14 @@ mod tests {
         ] {
             assert!((0. ..=1.).contains(&finite_clamp(value, 0., 1.)));
         }
+    }
+
+    #[test]
+    fn large_overlay_boxes_cap_fill_opacity_at_075() {
+        assert!((clamp_overlay_box_opacity(0.9, 0.9, 1.0) - 0.75).abs() < 1e-6);
+        assert!((clamp_overlay_box_opacity(1.0, 1.0, 0.95) - 0.75).abs() < 1e-6);
+        assert!((clamp_overlay_box_opacity(1.0, 1.0, 0.4) - 0.4).abs() < 1e-6);
+        assert!((clamp_overlay_box_opacity(0.5, 0.5, 1.0) - 1.0).abs() < 1e-6);
+        assert!((clamp_overlay_box_opacity(0.9, 0.9, f32::NAN) - 0.6).abs() < 1e-6);
     }
 }

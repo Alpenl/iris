@@ -1,32 +1,39 @@
-//! Windowed and frameless-overlay title bar: immutable native platform window buttons
-//! (Core) paired with declarative slot-driven titlebar items from [`iris_api::ShellLayoutSpec`].
+//! Windowed and frameless-overlay title bar: permanent immutable host chrome across
+//! all `ResolvedChromeStyle` modes and media kinds.
+//!
+//! Left: platform window buttons + `SidebarToggle` (probed to `anchor_sidebar_toggle`) +
+//! clean breadcrumb (`IRIS` on empty state; folder/filename during playback).
+//! Right: conditional `UpdateBadge` + `AlwaysOnTop` (`Icon::Pin`) + permanent `Settings`
+//! gear (probed to `anchor_settings`).
 
 use gpui::{
-    App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, canvas,
+    div, prelude::FluentBuilder, px,
 };
-use iris_api::TimelineStyle;
+use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
+use iris_core::settings::Side;
 
 use super::WindowShell;
-use super::controls::{BarRenderCtx, render_bar_items};
-use super::kit::{icon, tip};
+use super::actions::{OpenSettings, ToggleAlwaysOnTop, ToggleDirectory};
+use super::kit::{icon, icon_button, tip};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(super) fn render_titlebar(
     model: &Entity<WindowShell>,
     overlay_mode: bool,
-    window: &Window,
+    _window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let modal_open = m.has_active_modal();
-    let drag_area = drag_area(model, m, modal_open, t, window, cx);
+    let drag_area = drag_area(model, m, modal_open, t, cx);
 
     let bar = div()
         .h(t.titlebar_h)
@@ -49,26 +56,81 @@ pub(super) fn render_titlebar(
     }
 }
 
-/// Draggable middle of the bar: declarative slots from `ShellLayoutSpec.titlebar`.
 fn drag_area(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     modal_open: bool,
     t: ThemeTokens,
-    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
-    let layout = m.effective_shell_layout();
-    let rows = layout.titlebar.map(|b| b.rows).unwrap_or_default();
-    let first_row = rows.first().map(Vec::as_slice).unwrap_or(&[]);
-    let avail_w = (f32::from(window.viewport_size().width) - 100.).max(240.);
-    let bar_ctx = BarRenderCtx {
-        avail_w,
-        compact: true,
-        modal_open,
-        timeline_style: TimelineStyle::Seam,
-    };
-    let items = render_bar_items(model, first_row, bar_ctx, t, Some(window), cx, "tb");
+    let loc = m.ui_locale();
+    let dir_open = m.sidebar_is_visible();
+    let left_side = m.settings().directory_side == Side::Left;
+    let sidebar_slot = m.chrome.probes.anchor_sidebar_toggle.clone();
+    let settings_slot = m.chrome.probes.anchor_settings.clone();
+    let settings_open = m.overlays.settings_open;
+
+    let sidebar_btn = div()
+        .relative()
+        .flex_none()
+        .child(
+            icon_button(
+                ("tb-dir", usize::from(dir_open)),
+                if left_side {
+                    Icon::PanelLeft
+                } else {
+                    Icon::PanelRight
+                },
+                dir_open,
+                t,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(tip(
+                if dir_open {
+                    loc.pick("收起侧栏", "Hide Sidebar")
+                } else {
+                    loc.pick("展开侧栏", "Show Sidebar")
+                },
+                m.key_hint("toggle_directory"),
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.toggle_directory(&ToggleDirectory, w, cx);
+            })),
+        )
+        .child(
+            canvas(move |b, _, _| sidebar_slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        );
+
+    let settings_btn = div()
+        .relative()
+        .flex_none()
+        .child(
+            icon_button(
+                ("tb-settings", usize::from(settings_open)),
+                Icon::Settings,
+                settings_open,
+                t,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(tip(
+                loc.pick("设置", "Settings"),
+                m.key_hint("open_settings"),
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_settings(&OpenSettings, w, cx);
+            })),
+        )
+        .child(
+            canvas(move |b, _, _| settings_slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        );
+
+    let update_pill = render_update_pill(model, m.app.updater_state(), modal_open, loc, t);
+    let pin_btn = render_pin_button(model, m, modal_open, t);
+    let breadcrumb = render_title_breadcrumb(m, t, cx);
 
     div()
         .id("drag")
@@ -78,8 +140,7 @@ fn drag_area(
         .flex()
         .items_center()
         .gap(px(8.))
-        .pl(px(if platform::IS_MACOS { 12. } else { 14. }))
-        .pr(px(10.))
+        .px(px(10.))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, ev: &MouseDownEvent, window, _| {
@@ -93,7 +154,280 @@ fn drag_area(
                 }
             }),
         )
-        .children(items)
+        .child(sidebar_btn)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .child(breadcrumb),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children(update_pill)
+                .child(pin_btn)
+                .child(settings_btn),
+        )
+}
+
+fn render_title_breadcrumb(m: &WindowShell, t: ThemeTokens, cx: &App) -> AnyElement {
+    let session = m.playback_view();
+    let file = session
+        .current()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| session.current_title().map(str::to_string));
+    let Some(file) = file else {
+        return div()
+            .flex_none()
+            .font_weight(FontWeight::BOLD)
+            .text_size(t.text_lg)
+            .text_color(t.text)
+            .child("IRIS")
+            .into_any_element();
+    };
+    let remote_badge = !m.catalog().active_source().is_local();
+    let folder = m
+        .catalog()
+        .titlebar_folder_label(session.current_uri().is_some());
+    div()
+        .flex_shrink()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .font_family(ThemeFonts::of(cx).mono)
+        .text_size(t.text_sm)
+        .when(!folder.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_shrink()
+                    .min_w(px(0.))
+                    .max_w(px(140.))
+                    .truncate()
+                    .text_color(if remote_badge { t.accent } else { t.text_dim })
+                    .child(folder),
+            )
+            .child(div().flex_none().text_color(t.text_faint).child("/"))
+        })
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_color(t.text)
+                .child(file),
+        )
+        .into_any_element()
+}
+
+fn render_pin_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    let loc = m.ui_locale();
+    let pinned = m.settings().always_on_top;
+    let pin_hint = m.key_hint("toggle_always_on_top");
+    div()
+        .id(("win-pin", usize::from(pinned)))
+        .group("win-pin")
+        .size(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(if pinned { t.accent } else { t.line })
+        .when(pinned, |d| d.bg(t.selected))
+        .when(!pinned && !modal_open, |d| {
+            d.hover(|s| s.bg(t.hover).border_color(t.line_strong))
+        })
+        .tooltip(tip(
+            if pinned {
+                loc.pick("取消窗口置顶", "Disable Always on Top")
+            } else {
+                loc.pick("窗口置顶", "Always on Top")
+            },
+            pin_hint,
+        ))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!modal_open, |d| {
+            d.cursor_pointer()
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+                }))
+        })
+        .child(
+            icon(Icon::Pin, 12., if pinned { t.accent } else { t.text_dim })
+                .group_hover("win-pin", move |s| {
+                    s.text_color(if pinned { t.accent } else { t.text })
+                }),
+        )
+}
+
+fn render_update_pill(
+    model: &Entity<WindowShell>,
+    state: &UpdaterState,
+    modal_open: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Option<AnyElement> {
+    #[derive(Clone, Copy)]
+    enum PillAction {
+        Restart,
+        Download,
+        OpenSettings,
+    }
+
+    let (id, glyph, label, tooltip_text, highlight, action) = match state {
+        UpdaterState::ReadyToRestart {
+            info,
+            can_replace_in_place,
+            ..
+        } => {
+            if *can_replace_in_place {
+                let lbl = match loc {
+                    UiLocale::ZhHans => format!("v{} 就绪 · 重启更新", info.version),
+                    UiLocale::En => format!("v{} Ready · Restart", info.version),
+                };
+                (
+                    "win-upd-ready",
+                    Icon::ArrowUp,
+                    lbl,
+                    loc.pick(
+                        "新版本已完成 SHA-256 校验，点击立即替换并重启 Iris",
+                        "SHA-256 verified — click to replace and restart Iris",
+                    ),
+                    true,
+                    PillAction::Restart,
+                )
+            } else {
+                let lbl = match loc {
+                    UiLocale::ZhHans => format!("新版本 v{}", info.version),
+                    UiLocale::En => format!("Update v{}", info.version),
+                };
+                (
+                    "win-upd-staged",
+                    Icon::ArrowUp,
+                    lbl,
+                    loc.pick(
+                        "新版本已下载完成，点击定位更新包",
+                        "Update downloaded — click to reveal package",
+                    ),
+                    true,
+                    PillAction::Restart,
+                )
+            }
+        }
+        UpdaterState::Available {
+            info,
+            can_replace_in_place,
+            ..
+        } => {
+            let lbl = match loc {
+                UiLocale::ZhHans => format!("新版本 v{}", info.version),
+                UiLocale::En => format!("Update v{}", info.version),
+            };
+            (
+                "win-upd-avail",
+                Icon::ArrowUp,
+                lbl,
+                if *can_replace_in_place {
+                    loc.pick(
+                        "发现新版本，点击后台下载并准备更新",
+                        "Update available — click to download in background",
+                    )
+                } else {
+                    loc.pick(
+                        "发现新版本，点击打开更新设置",
+                        "Update available — click to open Update Settings",
+                    )
+                },
+                true,
+                if *can_replace_in_place {
+                    PillAction::Download
+                } else {
+                    PillAction::OpenSettings
+                },
+            )
+        }
+        UpdaterState::Downloading {
+            info,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let label = if let Some(total) = total_bytes.filter(|&tot| tot > 0) {
+                let pct = (downloaded_bytes.saturating_mul(100) / total).min(100);
+                match loc {
+                    UiLocale::ZhHans => format!("更新 {pct}%"),
+                    UiLocale::En => format!("Updating {pct}%"),
+                }
+            } else {
+                match loc {
+                    UiLocale::ZhHans => format!("下载 v{}…", info.version),
+                    UiLocale::En => format!("Downloading v{}…", info.version),
+                }
+            };
+            (
+                "win-upd-dl",
+                Icon::Refresh,
+                label,
+                loc.pick(
+                    "正在后台下载并校验更新包，点击查看进度",
+                    "Downloading and verifying update — click for details",
+                ),
+                false,
+                PillAction::OpenSettings,
+            )
+        }
+        _ => return None,
+    };
+
+    Some(
+        div()
+            .id(id)
+            .group(id)
+            .flex_shrink()
+            .min_w(px(0.))
+            .max_w(px(168.))
+            .h(px((f32::from(t.control_h_sm) - 2.).max(22.)))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(t.radius_md)
+            .border_1()
+            .border_color(if highlight { t.accent } else { t.line_strong })
+            .bg(if highlight { t.selected } else { t.panel })
+            .tooltip(tip(tooltip_text, None))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!modal_open, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(t.hover).border_color(t.accent))
+                    .on_click(model_listener(model, move |this, _, _, cx| match action {
+                        PillAction::Restart => this.apply_ready_update_and_restart(cx),
+                        PillAction::Download => this.trigger_update_download(cx),
+                        PillAction::OpenSettings => this.open_update_settings(cx),
+                    }))
+            })
+            .child(icon(glyph, 11., t.accent))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(t.text_sm)
+                    .text_color(if highlight { t.text } else { t.text_muted })
+                    .child(label),
+            )
+            .into_any_element(),
+    )
 }
 
 /// One 22px window-control button (close / minimize / maximize / fullscreen).

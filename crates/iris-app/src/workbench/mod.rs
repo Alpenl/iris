@@ -1,11 +1,9 @@
 //! Headless workbench vertical slice (`crates/iris-app/src/workbench/`).
 //!
-//! Single authoritative owner of [`Settings`], [`PresetManager`], [`PresetRuntime`],
+//! Single authoritative owner of [`Settings`] (with Fail-Closed write protection)
 //! and [`Keymap`].
 
 mod backup;
-mod layout;
-mod presets;
 mod settings_ops;
 mod shortcuts;
 
@@ -13,25 +11,18 @@ use std::path::PathBuf;
 
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
-use iris_core::preset::{DEFAULT_WINDOW_SIZE, PresetManager, PresetRuntime};
-use iris_core::settings::{MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
+use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
 
 pub use backup::BackupImportOutcome;
-pub use layout::{
-    BUILTIN_LAYOUT_TEMPLATES, LayoutTemplateInfo, LayoutZone, ShellLayoutStore,
-    builtin_shell_layout, core_to_api_osd_anchor, merge_shell_layout, validate_shell_layout,
-};
-pub use presets::{
-    PresetDeleteStep, PresetSaveStep, PresetSwitchStep, apply_appearance_reset_defaults,
-};
+pub use settings_ops::apply_appearance_reset_defaults;
 pub use shortcuts::ShortcutRecordOutcome;
 
-/// Domain change summary emitted by workbench settings, preset, and keymap commands.
+/// Domain change summary emitted by workbench settings and keymap commands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkbenchDomainChanges {
-    /// Any workbench setting, preset, or keymap state changed (UI should repaint).
+    /// Any workbench setting or keymap state changed (UI should repaint).
     pub changed: bool,
-    /// Theme ID, UI font scale, or plugin theme/chrome overrides changed (`ThemeTokens` global update).
+    /// Theme ID, UI font scale, custom fonts, or plugin theme overrides changed (`ThemeTokens` global update).
     pub theme_changed: bool,
     /// Viewport-affecting layout or chrome preference changed (`sync_viewport_effects` required).
     pub layout_changed: bool,
@@ -41,8 +32,6 @@ pub struct WorkbenchDomainChanges {
     pub locale_changed: bool,
     /// Target native `always_on_top` window attribute when changed.
     pub always_on_top_changed: Option<bool>,
-    /// Target window logical dimensions `(width, height)` requested by a preset switch.
-    pub window_resize: Option<(f32, f32)>,
 }
 
 impl WorkbenchDomainChanges {
@@ -54,7 +43,6 @@ impl WorkbenchDomainChanges {
             keymap_changed: false,
             locale_changed: false,
             always_on_top_changed: None,
-            window_resize: None,
         }
     }
 
@@ -99,16 +87,12 @@ impl WorkbenchDomainChanges {
         if other.always_on_top_changed.is_some() {
             self.always_on_top_changed = other.always_on_top_changed;
         }
-        if other.window_resize.is_some() {
-            self.window_resize = other.window_resize;
-        }
     }
 }
 
 /// Computes the initial window logical `(width, height)` from restored startup `settings`.
 pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
-    let use_saved_size = settings.remember_window_size || settings.active_preset != "default";
-    if use_saved_size {
+    if settings.remember_window_size {
         (
             settings
                 .window_width
@@ -127,64 +111,29 @@ pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
-    pub(crate) deferred_plugin_commands: Vec<(String, String)>,
 }
 
 impl StartupWorkbench {
-    /// Loads `Keymap`, `PresetManager`, `Settings`, and `ShellLayoutStore` from default user config
-    /// paths and restores the active preset over the clean personal baseline.
+    /// Loads `Keymap` and `Settings` from default user config paths with Fail-Closed protection.
     pub fn load() -> Self {
         let keymap = Keymap::load();
-        let presets = PresetManager::load();
         let loaded_settings = Settings::load_checked();
-        let layout = ShellLayoutStore::load();
-        Self::from_loaded(
-            loaded_settings,
-            presets,
-            keymap,
-            layout,
-            iris_core::settings::path(),
-        )
+        let settings_path = iris_core::settings::path();
+        Self {
+            workbench: WorkbenchController::from_loaded(loaded_settings, keymap, settings_path),
+        }
     }
 
     /// Deterministic constructor using explicit backing paths.
-    pub fn from_paths(settings_path: PathBuf, presets_path: PathBuf, keymap_path: PathBuf) -> Self {
+    pub fn from_paths(settings_path: PathBuf, keymap_path: PathBuf) -> Self {
         let keymap = Keymap::load_from(&keymap_path);
-        let presets = PresetManager::load_from(&presets_path);
         let loaded_settings = Settings::load_from_checked(&settings_path);
-        let layout_file = settings_path
-            .parent()
-            .map(|p| p.join("layout.json"))
-            .unwrap_or_else(|| PathBuf::from("layout.json"));
-        let layout = ShellLayoutStore::load_from(&layout_file);
-        Self::from_loaded(
-            loaded_settings,
-            presets,
-            keymap,
-            layout,
-            Some(settings_path),
-        )
-    }
-
-    fn from_loaded(
-        loaded_settings: SettingsLoad,
-        presets: PresetManager,
-        keymap: Keymap,
-        layout: ShellLayoutStore,
-        settings_path: Option<PathBuf>,
-    ) -> Self {
-        let (active_settings, preset_rt, deferred_plugin_commands) =
-            PresetRuntime::restore_on_startup_checked(&presets, loaded_settings, settings_path);
-        let workbench = WorkbenchController::new_with_layout(
-            active_settings,
-            presets,
-            preset_rt,
-            keymap,
-            layout,
-        );
         Self {
-            workbench,
-            deferred_plugin_commands,
+            workbench: WorkbenchController::from_loaded(
+                loaded_settings,
+                keymap,
+                Some(settings_path),
+            ),
         }
     }
 
@@ -201,48 +150,54 @@ impl StartupWorkbench {
     }
 }
 
-/// Single authoritative owner of `Settings`, `PresetManager`, `PresetRuntime`,
-/// `Keymap`, and `ShellLayoutStore`.
+/// Single authoritative owner of `Settings` and `Keymap`.
 pub struct WorkbenchController {
     pub(crate) settings: Settings,
-    pub(crate) presets: PresetManager,
-    pub(crate) preset_rt: PresetRuntime,
+    pub(crate) settings_path: Option<PathBuf>,
+    pub(crate) settings_write_blocked: bool,
     pub(crate) keymap: Keymap,
-    pub(crate) layout: ShellLayoutStore,
     pub(crate) locale: UiLocale,
 }
 
 impl WorkbenchController {
-    pub fn new(
-        settings: Settings,
-        presets: PresetManager,
-        preset_rt: PresetRuntime,
-        keymap: Keymap,
-    ) -> Self {
-        Self::new_with_layout(
-            settings,
-            presets,
-            preset_rt,
-            keymap,
-            ShellLayoutStore::default(),
-        )
-    }
-
-    pub fn new_with_layout(
-        settings: Settings,
-        presets: PresetManager,
-        preset_rt: PresetRuntime,
-        keymap: Keymap,
-        layout: ShellLayoutStore,
-    ) -> Self {
+    /// In-memory workbench controller (no disk writes to user config directories).
+    pub fn new(settings: Settings, keymap: Keymap) -> Self {
         Self {
             settings,
-            presets,
-            preset_rt,
+            settings_path: None,
+            settings_write_blocked: false,
             keymap,
-            layout,
             locale: UiLocale::default(),
         }
+    }
+
+    pub(crate) fn from_loaded(
+        loaded: SettingsLoad,
+        keymap: Keymap,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            settings: loaded.settings,
+            settings_path,
+            settings_write_blocked: loaded.write_blocked,
+            keymap,
+            locale: UiLocale::default(),
+        }
+    }
+
+    pub(crate) fn save_settings(&self) {
+        if self.settings_write_blocked {
+            return;
+        }
+        if let Some(ref path) = self.settings_path
+            && let Err(e) = self.settings.save_to(path)
+        {
+            log::error!("saving settings to {} failed: {e}", path.display());
+        }
+    }
+
+    pub fn is_settings_write_blocked(&self) -> bool {
+        self.settings_write_blocked
     }
 
     pub fn ui_locale(&self, system_tag: Option<&str>) -> UiLocale {
@@ -254,7 +209,7 @@ impl WorkbenchController {
             return None;
         }
         self.settings.locale = locale;
-        self.preset_rt.record_user_edit(&self.settings);
+        self.save_settings();
         Some(WorkbenchDomainChanges {
             changed: true,
             locale_changed: true,
@@ -264,7 +219,6 @@ impl WorkbenchController {
 
     pub(crate) fn set_resolved_locale(&mut self, locale: UiLocale) {
         self.locale = locale;
-        self.layout.set_locale(locale);
     }
 
     pub const fn resolved_locale(&self) -> UiLocale {
@@ -275,47 +229,25 @@ impl WorkbenchController {
         &self.settings
     }
 
-    pub fn baseline_settings(&self) -> &Settings {
-        self.preset_rt.baseline()
-    }
-
-    pub fn presets(&self) -> &PresetManager {
-        &self.presets
-    }
-
-    pub fn is_preset_modified(&self) -> bool {
-        self.preset_rt.is_modified(&self.settings)
-    }
-
     pub fn keymap(&self) -> &Keymap {
         &self.keymap
-    }
-
-    pub fn layout_store(&self) -> &ShellLayoutStore {
-        &self.layout
     }
 
     /// Returns config filenames whose disk copies failed to load/parse and are protected
     /// by Fail-Closed write blocking.
     pub fn write_blocked_configs(&self) -> Vec<&'static str> {
         let mut blocked = Vec::new();
-        if self.preset_rt.is_settings_write_blocked() {
+        if self.settings_write_blocked {
             blocked.push("settings.conf");
-        }
-        if self.presets.is_write_blocked() {
-            blocked.push("presets.json");
         }
         if self.keymap.is_write_blocked() {
             blocked.push("keymap.json");
         }
-        if self.layout.is_write_blocked() {
-            blocked.push("layout.json");
-        }
         blocked
     }
 
-    /// Persists user-edited `volume`, `speed`, and optional windowed `(width, height)` into the
-    /// clean personal baseline during graceful window shutdown.
+    /// Persists user-edited `volume`, `speed`, and optional windowed `(width, height)` into
+    /// `settings.conf` during graceful window shutdown.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
@@ -332,7 +264,7 @@ impl WorkbenchController {
             self.settings.window_width = Some(w);
             self.settings.window_height = Some(h);
         }
-        self.preset_rt.record_user_edit(&self.settings);
+        self.save_settings();
     }
 }
 

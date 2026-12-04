@@ -1,0 +1,509 @@
+//! OSD / Toast / buffering feedback pill rendering and window-level pointer capture
+//! state machine (timeline scrubbing, volume dragging, sidebar resizing, frameless drag).
+
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+};
+use iris_core::settings::OsdAnchor;
+
+use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome};
+use crate::platform;
+use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
+use crate::ui::WindowShell;
+use crate::ui::views::model_listener;
+
+const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Renders independent feedback layers:
+/// 1) Persistent status pill (`缓冲中…` / `加载中…`) that never gets clobbered by transient OSD.
+/// 2) Transient OSD / Toast banner anchored according to `OsdAnchor`, with error-toast click-to-copy.
+pub(in crate::ui) fn render_top_pill(
+    model: &Entity<WindowShell>,
+    fullscreen: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let mono_font = ThemeFonts::of(cx).mono;
+    let mut out = Vec::new();
+    let top_margin = if fullscreen {
+        FLOAT_GAP
+    } else if m.frameless_titlebar_active() {
+        12.
+    } else {
+        f32::from(t.titlebar_h) + 12.
+    };
+    let bottom_margin = m.effective_dock_height(t) + 16.;
+    let anchor = m.app.effective_osd_anchor();
+
+    if let Some((msg, is_toast, is_error)) = m
+        .chrome
+        .toast
+        .clone()
+        .map(|msg| (msg, true, m.chrome.toast_is_error))
+        .or_else(|| m.chrome.osd.clone().map(|msg| (msg, false, false)))
+    {
+        let dot_color = if is_error { t.danger } else { t.accent };
+        let border_color = if is_error { t.danger } else { t.line };
+        let copy_msg = msg.to_string();
+        let pill = div()
+            .id("top-feedback-pill")
+            .max_w(px(560.))
+            .min_h(t.control_h_md)
+            .px(px(10.))
+            .py(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .border_1()
+            .border_color(border_color)
+            .when(is_toast, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if is_error {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_msg.clone()));
+                            let loc = this.ui_locale();
+                            this.show_toast(
+                                loc.pick("已复制错误信息到剪贴板", "Error copied to clipboard"),
+                                cx,
+                            );
+                        } else {
+                            this.chrome.toast = None;
+                            this.chrome.toast_is_error = false;
+                            this.chrome.toast_seq += 1;
+                            this.notify_ui(cx);
+                        }
+                    }))
+            })
+            .child(div().flex_none().size(px(6.)).bg(dot_color))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(mono_font.clone())
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(msg),
+            )
+            .when(is_error, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(loc.pick("点击复制", "Click to copy")),
+                )
+            });
+
+        let container = match anchor {
+            OsdAnchor::TopCenter => div()
+                .absolute()
+                .top(px(top_margin))
+                .left(px(12.))
+                .right(px(12.))
+                .flex()
+                .justify_center(),
+            OsdAnchor::TopLeft => div()
+                .absolute()
+                .top(px(top_margin))
+                .left(px(16.))
+                .flex()
+                .justify_start(),
+            OsdAnchor::TopRight => div()
+                .absolute()
+                .top(px(top_margin))
+                .right(px(16.))
+                .flex()
+                .justify_end(),
+            OsdAnchor::BottomCenter => div()
+                .absolute()
+                .bottom(px(bottom_margin))
+                .left(px(12.))
+                .right(px(12.))
+                .flex()
+                .justify_center(),
+        };
+        out.push(container.child(pill).into_any_element());
+    }
+
+    let status_msg = if m.playback_view().state().buffering {
+        Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
+    } else if m.playback().loading_visible() {
+        Some(SharedString::from(loc.pick("加载中…", "Loading…")))
+    } else {
+        None
+    };
+    if let Some(msg) = status_msg {
+        let status_top = if out.is_empty() || anchor != OsdAnchor::TopCenter {
+            top_margin
+        } else {
+            top_margin + f32::from(t.control_h_md) + 8.
+        };
+        let pill = div()
+            .id("status-feedback-pill")
+            .min_h(t.control_h_sm)
+            .px(px(10.))
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .border_1()
+            .border_color(t.line)
+            .child(div().flex_none().size(px(6.)).bg(t.accent))
+            .child(
+                div()
+                    .font_family(mono_font)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(msg),
+            );
+        out.push(
+            div()
+                .absolute()
+                .top(px(status_top))
+                .left(px(12.))
+                .right(px(12.))
+                .flex()
+                .justify_center()
+                .child(pill)
+                .into_any_element(),
+        );
+    }
+
+    out
+}
+
+impl WindowShell {
+    pub(in crate::ui) fn update_seek_preview(&mut self, x: Pixels) {
+        let Some(b) = self.chrome.probes.progress_bounds.get() else {
+            return;
+        };
+        if b.size.width > px(0.) {
+            self.chrome.scrub.seek_preview_ratio =
+                Some(((x - b.origin.x) / b.size.width).clamp(0., 1.));
+        }
+    }
+
+    pub(in crate::ui) fn seek_to_x(&mut self, x: Pixels, exact: bool) {
+        let Some(b) = self.chrome.probes.progress_bounds.get() else {
+            return;
+        };
+        if self.playback_view().state().duration <= 0. || b.size.width <= px(0.) {
+            return;
+        }
+        let pct = (((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.;
+        if let Err(e) = self.app.playback_mut().seek_percent(pct, exact) {
+            log::error!("seek: {e}");
+        }
+    }
+
+    pub(in crate::ui) fn set_volume_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(b) = self.chrome.probes.vol_bounds.get() else {
+            return;
+        };
+        if b.size.width <= px(0.) {
+            return;
+        }
+        let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64)
+            * self.settings().max_volume())
+        .round();
+        let out = self.app.playback_mut().set_volume(vol, Instant::now());
+        self.apply_playback_action(out, cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn damped_volume_delta(&mut self, ev: &ScrollWheelEvent) -> f64 {
+        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
+        if ev.delta.precise() {
+            self.chrome.scrub.wheel_accum += raw_y * 0.14;
+            let whole = self.chrome.scrub.wheel_accum.trunc();
+            if whole.abs() >= 1. {
+                self.chrome.scrub.wheel_accum -= whole;
+                whole.clamp(-8., 8.)
+            } else {
+                0.
+            }
+        } else {
+            (raw_y / 10.).clamp(-10., 10.)
+        }
+    }
+
+    pub(in crate::ui) fn damped_wheel_steps(
+        &mut self,
+        ev: &ScrollWheelEvent,
+        threshold: f64,
+    ) -> isize {
+        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
+        if ev.delta.precise() {
+            self.chrome.scrub.wheel_accum += raw_y;
+            if self.chrome.scrub.wheel_accum.abs() >= threshold {
+                let dir = if self.chrome.scrub.wheel_accum > 0. {
+                    1
+                } else {
+                    -1
+                };
+                self.chrome.scrub.wheel_accum = 0.;
+                dir
+            } else {
+                0
+            }
+        } else if raw_y > 0. {
+            1
+        } else if raw_y < 0. {
+            -1
+        } else {
+            0
+        }
+    }
+
+    fn directory_hover_allowed(&self, window: &Window) -> bool {
+        !self.has_blocking_overlay() && !self.text_inputs.is_any_focused(window)
+    }
+
+    pub(in crate::ui) fn on_window_pointer_exit(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.mouse_pos = None;
+        let tb_changed = std::mem::take(&mut self.chrome.titlebar_hover);
+        let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
+        let mut dirty = tb_changed || tl_changed;
+        if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
+        {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
+            self.sync_view_timer(cx);
+            self.bump_activity(cx);
+            dirty = true;
+        } else if self.auto_hide_chrome_active() && self.chrome.chrome_visible {
+            self.arm_chrome_hide(cx);
+        }
+        if dirty {
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn on_root_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.chrome.mouse_pos.replace(ev.position);
+        let wake_chrome = should_wake_chrome(
+            self.chrome.last_pointer_pos,
+            ev.position,
+            ev.pressed_button.is_some(),
+        );
+        if wake_chrome {
+            self.chrome.last_pointer_pos = Some(ev.position);
+        }
+        let t = ThemeTokens::of(cx);
+        if self.chrome.fullscreen
+            && ev.pressed_button.is_none()
+            && self.directory_hover_allowed(window)
+        {
+            let viewport = window.viewport_size();
+            let zone = |position| {
+                DirectoryZone::at(
+                    position,
+                    viewport,
+                    px(self.effective_dock_height(t)),
+                    self.settings().directory_side,
+                    px(self.settings().directory_width),
+                )
+            };
+            let next = self.overlays.dir_popup.on_pointer(
+                previous.map_or(DirectoryZone::Outside, zone),
+                zone(ev.position),
+            );
+            if next != self.overlays.dir_popup {
+                self.overlays.dir_popup = next;
+                self.sync_view_timer(cx);
+                self.notify_ui(cx);
+            }
+        }
+        let hot_h = f32::from(t.titlebar_h) + 8.;
+        let in_hot = !self.chrome.fullscreen
+            && !self.has_active_modal()
+            && self.overlays.context_menu.is_none()
+            && ev.position.x >= px(0.)
+            && ev.position.x < window.viewport_size().width
+            && ev.position.y >= px(0.)
+            && ev.position.y <= px(hot_h);
+        if in_hot != self.chrome.titlebar_hover {
+            self.chrome.titlebar_hover = in_hot;
+            if self.frameless_titlebar_active() {
+                self.notify_ui(cx);
+            }
+        }
+        if let Some((start_x, start_w)) = self.chrome.resizing_dir {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                let wb = self.app.workbench_mut().drag_sidebar_width(
+                    f32::from(ev.position.x),
+                    f32::from(window.viewport_size().width),
+                    start_x,
+                    start_w,
+                );
+                self.apply_workbench_changes(wb, None, cx);
+            } else {
+                self.chrome.resizing_dir = None;
+                let wb = self.app.workbench_mut().commit_directory_width();
+                self.apply_workbench_changes(wb, None, cx);
+                self.notify_ui(cx);
+            }
+            return;
+        }
+        if self.handle_scrollbar_drag_move(ev, cx) {
+            return;
+        }
+        if self.chrome.scrub.dragging_volume {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.set_volume_from_x(ev.position.x, cx);
+            } else {
+                self.chrome.scrub.dragging_volume = false;
+                self.notify_ui(cx);
+            }
+            return;
+        }
+        if self.chrome.scrub.seeking {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.chrome.scrub.seek_dragged = true;
+                self.update_seek_preview(ev.position.x);
+                if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL {
+                    self.chrome.scrub.last_seek_drag = Instant::now();
+                    self.seek_to_x(ev.position.x, false);
+                }
+            } else {
+                self.finish_seek(ev.position.x, cx);
+            }
+            self.notify_ui(cx);
+        } else if self.chrome_shown() && self.chrome.scrub.timeline_hover {
+            self.notify_ui(cx);
+        }
+        if ev.pressed_button == Some(MouseButton::Left) {
+            if self
+                .active()
+                .pending_click_origin
+                .is_some_and(|start| pointer_distance(start, ev.position) > 5.)
+            {
+                self.active_mut().pending_click_origin = None;
+            }
+            if let Some(start) = self.active().pending_win_drag_origin
+                && pointer_distance(start, ev.position) > 5.
+            {
+                self.active_mut().pending_win_drag_origin = None;
+                self.active_mut().pending_click_origin = None;
+                self.chrome.scrub.click_seq += 1;
+                platform::begin_window_drag(window);
+                return;
+            }
+            if let Some(origin) = self.active().drag_origin
+                && self.image_geometry_ready()
+            {
+                self.active_mut().drag_origin = Some(ev.position);
+                let delta = [
+                    f32::from(ev.position.x - origin.x) as f64,
+                    f32::from(ev.position.y - origin.y) as f64,
+                ];
+                let (viewport, media) = self.image_geometry();
+                self.active_mut().image.pan_by(delta, viewport, media);
+                self.apply_image_view(cx);
+            }
+        } else {
+            self.active_mut().pending_win_drag_origin = None;
+            self.active_mut().pending_click_origin = None;
+            if self.active_mut().drag_origin.take().is_some() {
+                self.notify_ui(cx);
+            }
+        }
+        if self.auto_hide_chrome_active() && (wake_chrome || in_hot) {
+            self.bump_activity(cx);
+        }
+    }
+
+    pub(in crate::ui) fn on_root_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_mut().pending_win_drag_origin = None;
+        if let Some(start) = self.active_mut().pending_click_origin.take()
+            && pointer_distance(start, ev.position) <= 5.
+            && ev.position.x >= px(0.)
+            && ev.position.y >= px(0.)
+            && ev.position.x < window.viewport_size().width
+            && ev.position.y < window.viewport_size().height
+            && !self.input_context().overlay
+        {
+            self.chrome.scrub.click_seq += 1;
+            let seq = self.chrome.scrub.click_seq;
+            let generation = self.playback().load_generation();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.chrome.scrub.click_seq == seq
+                        && this.playback().load_generation() == generation
+                        && !this.input_context().overlay
+                    {
+                        let out = this.app.playback_mut().toggle_pause();
+                        this.apply_playback_action(out, cx);
+                        this.notify_ui(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        if self.chrome.resizing_dir.take().is_some() {
+            let wb = self.app.workbench_mut().commit_directory_width();
+            self.apply_workbench_changes(wb, None, cx);
+            self.notify_ui(cx);
+        }
+        if self.chrome.scrub.dragging_volume {
+            self.chrome.scrub.dragging_volume = false;
+            self.notify_ui(cx);
+        }
+        self.finish_scrollbar_drag(cx);
+        if self.active_mut().drag_origin.take().is_some() {
+            self.notify_ui(cx);
+        }
+        self.finish_seek(ev.position.x, cx);
+    }
+
+    fn finish_seek(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.chrome.scrub.seeking) {
+            return;
+        }
+        let dragged = std::mem::take(&mut self.chrome.scrub.seek_dragged);
+        if dragged {
+            self.update_seek_preview(x);
+            self.seek_to_x(x, true);
+        }
+        self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.chrome.scrub.seeking
+                    && this.chrome.scrub.seek_preview_ratio.take().is_some()
+                {
+                    this.notify_ui(cx);
+                }
+            });
+        }));
+        self.notify_ui(cx);
+    }
+}

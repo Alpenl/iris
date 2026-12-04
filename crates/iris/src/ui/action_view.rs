@@ -1,20 +1,19 @@
-//! Window, preset, sidebar, overlay, screenshot, and photo-view action handlers.
+//! Window, sidebar, overlay, screenshot, and photo-view action handlers.
 
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
 use iris_app::ActiveSource;
+use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
-use iris_core::preset::SidebarMode;
 
 use super::WindowShell;
 use super::actions::{
-    ActivatePreset, CycleAspect, CyclePreset, ExitFullscreen, FitImage, JumpToTime,
-    OpenCommandPalette, OpenFile, OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw,
-    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
-    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip,
-    TriggerPluginCommand, ZoomIn, ZoomOut,
+    CycleAspect, ExitFullscreen, FitImage, JumpToTime, OpenCommandPalette, OpenFile, OpenSettings,
+    OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
+    ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip,
+    ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
@@ -130,31 +129,6 @@ impl WindowShell {
             return;
         }
         self.open_builtin_dialog(BuiltinDialog::JumpToTime, window, cx);
-    }
-
-    pub(super) fn cycle_preset_action(
-        &mut self,
-        _: &CyclePreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_active_modal() {
-            return;
-        }
-        let next = self.app.workbench().next_preset_id();
-        self.activate_preset(&next, window, cx);
-    }
-
-    pub(super) fn activate_preset_action(
-        &mut self,
-        act: &ActivatePreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_active_modal() {
-            return;
-        }
-        self.activate_preset(&act.id, window, cx);
     }
 
     pub(super) fn trigger_plugin_command_action(

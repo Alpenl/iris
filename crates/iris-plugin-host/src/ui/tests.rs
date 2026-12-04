@@ -720,3 +720,478 @@ fn monitor_lut_and_scoped_stream_ports_hold_ledger_until_consumer_releases_handl
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::RelayWorker), 0);
 }
+
+fn build_plugin_zip_with_theme(
+    id: &str,
+    perms: &[Capability],
+    theme: Option<&iris_api::UiThemeSpec>,
+    wat_src: &str,
+) -> Vec<u8> {
+    let wasm = wat::parse_str(wat_src).expect("valid WAT");
+    let mut manifest = serde_json::json!({
+        "id": id,
+        "name": id,
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": perms,
+        "commands": [{"id": "a", "title": "A"}, {"id": "b", "title": "B"}]
+    });
+    if let Some(theme) = theme {
+        manifest["theme"] = serde_json::to_value(theme).unwrap();
+    }
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.start_file("plugin.wasm", opts).unwrap();
+    zip.write_all(&wasm).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn build_declarative_theme_zip(id: &str, theme: &iris_api::UiThemeSpec) -> Vec<u8> {
+    let manifest = serde_json::json!({
+        "id": id,
+        "name": id,
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": [Capability::UiTheme],
+        "theme": theme,
+    });
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn command_two_reply_wat(reply_a: &str, reply_b: &str) -> String {
+    assert!(reply_a.len() < 4096 && reply_b.len() < 4096);
+    let encode = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
+    let data_a = encode(reply_a);
+    let data_b = encode(reply_b);
+    format!(
+        r#"(module
+            (memory (export "memory") 4 8)
+            (data (i32.const 2048) "{data_a}")
+            (data (i32.const 8192) "{data_b}")
+            (data (i32.const 16384) "\7b\22ok\22:[]\7d")
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 32768)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $has8 (param $ptr i32) (param $len i32) (param $needle i64) (result i32)
+                (local $i i32)
+                (block $end (loop $scan
+                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $end
+                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $needle i64.eq
+                    if i32.const 1 return end
+                    local.get $i i32.const 1 i32.add local.set $i br $scan))
+                i32.const 0)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                local.get $ptr local.get $len i64.const {needle_a} call $has8
+                if (result i64)
+                    i64.const {ptr_a}
+                else
+                    local.get $ptr local.get $len i64.const {needle_b} call $has8
+                    if (result i64) i64.const {ptr_b} else i64.const {empty} end
+                end)
+        )"#,
+        ptr_a = (2048_u64 << 32) | reply_a.len() as u64,
+        ptr_b = (8192_u64 << 32) | reply_b.len() as u64,
+        empty = (16384_u64 << 32) | 9,
+        needle_a = u64::from_le_bytes(*b"\"id\":\"a\""),
+        needle_b = u64::from_le_bytes(*b"\"id\":\"b\""),
+    )
+}
+
+fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
+    let pkg = Package::from_zip(zip_bytes, Provenance::User).unwrap();
+    installer
+        .install(
+            zip_bytes,
+            Approval {
+                digest: pkg.digest,
+                grants: pkg.manifest.permissions.into_iter().collect(),
+                network: pkg.manifest.network,
+                previous: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_manifest() {
+    use iris_api::{ChromeStyle, UiThemeSpec, v2::HostCommand, v2::Reply};
+
+    let dir = TestDir::new("theme-slot-isolation");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+
+    let theme_a0 = UiThemeSpec {
+        name: Some("Alpha Manifest".into()),
+        accent: Some("#FF6600".into()),
+        danger: Some("#F87171".into()),
+        preferred_chrome_style: Some(ChromeStyle::Standard),
+        ..Default::default()
+    };
+    let theme_b0 = UiThemeSpec {
+        name: Some("Beta Manifest".into()),
+        accent: Some("#22AAFF".into()),
+        danger: Some("#F87171".into()),
+        preferred_chrome_style: Some(ChromeStyle::Floating),
+        ..Default::default()
+    };
+    let theme_b1 = UiThemeSpec {
+        name: Some("Beta Runtime".into()),
+        accent: Some("#33DD88".into()),
+        danger: Some("#EF4444".into()),
+        preferred_chrome_style: Some(ChromeStyle::DualRow),
+        ..Default::default()
+    };
+
+    let set_b1 = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetTheme {
+            theme: Some(Box::new(theme_b1.clone())),
+        }],
+    })
+    .unwrap();
+    let clear_theme = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetTheme { theme: None }],
+    })
+    .unwrap();
+    let noop = serde_json::to_string(&Reply::<HostCommand>::Ok { ok: Vec::new() }).unwrap();
+
+    install_approved(
+        &mut installer,
+        &build_plugin_zip_with_theme(
+            "test.theme-a",
+            &[Capability::UiTheme],
+            Some(&theme_a0),
+            &command_two_reply_wat(&clear_theme, &noop),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip_with_theme(
+            "test.theme-b",
+            &[Capability::UiTheme],
+            Some(&theme_b0),
+            &command_two_reply_wat(&set_b1, &clear_theme),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip_with_theme(
+            "test.no-theme",
+            &[Capability::UiStatus],
+            None,
+            &command_two_reply_wat(&noop, &noop),
+        ),
+    );
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, Some("test.theme-a".into()));
+
+    wait(|| {
+        ws.poll();
+        ws.is_ready("test.theme-a")
+            && ws.is_ready("test.theme-b")
+            && ws.is_ready("test.no-theme")
+            && ws
+                .list()
+                .iter()
+                .filter(|p| p.status == crate::hub::PluginStatus::Ready)
+                .count()
+                == 3
+            && ws.active_theme().as_ref() == Some(&theme_a0)
+    });
+    while wake_rx.try_recv().is_ok() {}
+    let _ = ws.poll();
+
+    // `PluginInfo::has_ui_theme_grant` accurately separates granted vs non-granted plugins.
+    let info_a = ws.list().iter().find(|p| p.id == "test.theme-a").unwrap();
+    let info_no = ws.list().iter().find(|p| p.id == "test.no-theme").unwrap();
+    assert!(info_a.has_ui_theme_grant());
+    assert!(!info_no.has_ui_theme_grant());
+    assert_eq!(
+        ws.select_theme(Some("test.no-theme".into())),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(ws.active_theme(), Some(theme_a0.clone()));
+
+    // Non-selected plugin `test.theme-b` calls `SetTheme(Some(B1))`: must NOT dirty theme
+    // or alter active theme, while still updating its slot for later selection.
+    assert!(
+        ws.send_to(
+            "test.theme-b",
+            HostEvent::Command {
+                id: "a".into(),
+                snapshot: None,
+            },
+        )
+        .notices
+        .is_empty()
+    );
+    wait(|| wake_rx.try_recv().is_ok());
+    let report = ws.poll();
+    assert!(
+        !report.dirty.theme,
+        "non-selected plugin SetTheme must not set dirty.theme"
+    );
+    assert_eq!(ws.active_theme(), Some(theme_a0));
+
+    // Selecting `test.theme-b` immediately exposes its cached runtime theme B1.
+    ws.select_theme(Some("test.theme-b".into())).unwrap();
+    assert_eq!(ws.active_theme(), Some(theme_b1));
+
+    // Respect the 500ms SetTheme rate limit, then have selected `test.theme-b` emit
+    // `SetTheme { theme: None }` -> must mark dirty.theme and clear to `None` (NOT manifest B0).
+    std::thread::sleep(Duration::from_millis(520));
+    while wake_rx.try_recv().is_ok() {}
+    assert!(
+        ws.send_to(
+            "test.theme-b",
+            HostEvent::Command {
+                id: "b".into(),
+                snapshot: None,
+            },
+        )
+        .notices
+        .is_empty()
+    );
+    wait(|| wake_rx.try_recv().is_ok());
+    let clear_report = ws.poll();
+    assert!(
+        clear_report.dirty.theme,
+        "selected plugin SetTheme(None) must set dirty.theme"
+    );
+    assert_eq!(
+        ws.active_theme(),
+        None,
+        "SetTheme(None) must clear theme instead of falling back to manifest.theme"
+    );
+
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_deterministically() {
+    use iris_api::{
+        ChromeStyle, Color, OverlayNode, StatusBadge, ToolbarButton, UiThemeSpec,
+        v2::{HostCommand, Reply},
+    };
+
+    let dir = TestDir::new("multi-plugin-ui-slots");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+
+    let theme_1 = UiThemeSpec {
+        name: Some("Theme One".into()),
+        danger: Some("#F87171".into()),
+        preferred_chrome_style: Some(ChromeStyle::Floating),
+        ..Default::default()
+    };
+    let theme_2 = UiThemeSpec {
+        name: Some("Theme Two".into()),
+        danger: Some("#DC2626".into()),
+        preferred_chrome_style: Some(ChromeStyle::DualRow),
+        ..Default::default()
+    };
+    // 2 declarative theme-only plugins (0 WasmBytes, leaving 7 Wasm control actors <= 1024 MiB cap)
+    install_approved(
+        &mut installer,
+        &build_declarative_theme_zip("test.t1", &theme_1),
+    );
+    install_approved(
+        &mut installer,
+        &build_declarative_theme_zip("test.t2", &theme_2),
+    );
+
+    // 3 toolbar plugins contributing 2 buttons each (6 total)
+    for idx in 1..=3 {
+        let reply = serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetToolbar {
+                buttons: vec![
+                    ToolbarButton {
+                        id: "btn-1".into(),
+                        label: format!("P{idx} One"),
+                        icon: Some("layers".into()),
+                        tooltip: None,
+                        active: false,
+                        accent: false,
+                        action_id: "a".into(),
+                    },
+                    ToolbarButton {
+                        id: "btn-2".into(),
+                        label: format!("P{idx} Two"),
+                        icon: None,
+                        tooltip: None,
+                        active: idx == 2,
+                        accent: false,
+                        action_id: "b".into(),
+                    },
+                ],
+            }],
+        })
+        .unwrap();
+        install_approved(
+            &mut installer,
+            &build_plugin_zip(
+                &format!("test.tb-{idx}"),
+                &[Capability::UiToolbar],
+                &single_reply_wat(&reply),
+            ),
+        );
+    }
+
+    // 2 status badge plugins
+    for idx in 1..=2 {
+        let reply = serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetStatus {
+                badge: Some(Box::new(StatusBadge {
+                    id: "st".into(),
+                    text: format!("Badge {idx}"),
+                    tooltip: None,
+                    accent: idx == 1,
+                    action_id: None,
+                })),
+            }],
+        })
+        .unwrap();
+        install_approved(
+            &mut installer,
+            &build_plugin_zip(
+                &format!("test.st-{idx}"),
+                &[Capability::UiStatus],
+                &single_reply_wat(&reply),
+            ),
+        );
+    }
+
+    // 2 overlay plugins
+    for idx in 1..=2 {
+        let reply = serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetOverlay {
+                nodes: vec![OverlayNode::Line {
+                    x1: 0.1 * idx as f32,
+                    y1: 0.1,
+                    x2: 0.9,
+                    y2: 0.9,
+                    color: Color::Accent,
+                    width: 1.5,
+                    opacity: 0.8,
+                }],
+            }],
+        })
+        .unwrap();
+        install_approved(
+            &mut installer,
+            &build_plugin_zip(
+                &format!("test.ov-{idx}"),
+                &[Capability::UiOverlay],
+                &single_reply_wat(&reply),
+            ),
+        );
+    }
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, Some("test.t1".into()));
+
+    wait(|| {
+        ws.poll();
+        ws.is_ready("test.t1")
+            && ws.is_ready("test.t2")
+            && ws
+                .list()
+                .iter()
+                .filter(|p| p.status == crate::hub::PluginStatus::Ready)
+                .count()
+                == 9
+            && ws.active_theme().as_ref() == Some(&theme_1)
+            && ws.toolbar_buttons().len() == 6
+            && ws.status_badges().len() == 2
+            && ws.overlay_nodes().count() == 2
+    });
+
+    // Only selected theme wins; switching selects theme_2 cleanly.
+    assert_eq!(ws.active_theme(), Some(theme_1));
+    ws.select_theme(Some("test.t2".into())).unwrap();
+    assert_eq!(ws.active_theme(), Some(theme_2));
+
+    // Toolbar buttons have stable, unique `(plugin_id, button.id)` keys in BTreeMap order.
+    let tb_keys: Vec<(&str, &str)> = ws
+        .toolbar_buttons()
+        .into_iter()
+        .map(|(pid, b)| (pid, b.id.as_str()))
+        .collect();
+    assert_eq!(
+        tb_keys,
+        vec![
+            ("test.tb-1", "btn-1"),
+            ("test.tb-1", "btn-2"),
+            ("test.tb-2", "btn-1"),
+            ("test.tb-2", "btn-2"),
+            ("test.tb-3", "btn-1"),
+            ("test.tb-3", "btn-2"),
+        ]
+    );
+    let st_keys: Vec<(&str, &str)> = ws
+        .status_badges()
+        .into_iter()
+        .map(|(pid, b)| (pid, b.id.as_str()))
+        .collect();
+    assert_eq!(st_keys, vec![("test.st-1", "st"), ("test.st-2", "st")]);
+    let ov_owners: Vec<&str> = ws.overlay_nodes().map(|(pid, _)| pid).collect();
+    assert_eq!(ov_owners, vec!["test.ov-1", "test.ov-2"]);
+
+    // Disabling one toolbar plugin drops only its buttons while preserving all others.
+    let _ = ws.set_enabled_with_snapshot("test.tb-2", false, Default::default());
+    wait(|| {
+        ws.poll();
+        ws.toolbar_buttons().len() == 4
+    });
+    assert!(
+        ws.toolbar_buttons()
+            .iter()
+            .all(|(pid, _)| *pid != "test.tb-2")
+    );
+    assert_eq!(ws.status_badges().len(), 2);
+    assert_eq!(ws.overlay_nodes().count(), 2);
+
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}

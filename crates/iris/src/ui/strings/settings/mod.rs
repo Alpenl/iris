@@ -1,14 +1,15 @@
-//! Centralized bilingual (`zh-Hans` / `en`) copy for the Settings modal,
-//! navigation tabs, global settings search index, Appearance & General tab,
-//! auto-update section, and file associations section.
+//! Centralized bilingual (`zh-Hans` / `en`) copy for the 6-tab Settings modal,
+//! global settings search index, General tab, and Appearance tab.
 
 pub(in crate::ui) mod backup;
-pub(in crate::ui) mod layout;
 pub(in crate::ui) mod media;
+mod system;
 pub(in crate::ui) mod workspace;
 
+pub(in crate::ui) use system::*;
+
 use iris_core::locale::{AppLocale, UiLocale};
-use iris_core::settings::{AutoUpdateMode, OsdAnchor, Side};
+use iris_core::settings::{ChromeStylePreference, OsdAnchor, ResolvedChromeStyle, Side};
 
 use crate::ui::state::SettingsTab;
 
@@ -25,14 +26,12 @@ pub(in crate::ui) const fn search_placeholder(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'static str {
     match tab {
-        SettingsTab::Appearance => loc.pick("外观与常规", "Appearance & General"),
-        SettingsTab::Layout => loc.pick("工具栏与布局", "Toolbar & Layout"),
-        SettingsTab::Presets => loc.pick("工作区预设", "Workspace Presets"),
+        SettingsTab::General => loc.pick("常规", "General"),
+        SettingsTab::Appearance => loc.pick("外观", "Appearance"),
         SettingsTab::Playback => loc.pick("播放", "Playback"),
         SettingsTab::Tracks => loc.pick("字幕与音频", "Subtitles & Audio"),
-        SettingsTab::View => loc.pick("看图", "Photos"),
-        SettingsTab::Plugins => loc.pick("插件", "Plugins"),
         SettingsTab::Shortcuts => loc.pick("快捷键", "Shortcuts"),
+        SettingsTab::Plugins => loc.pick("插件", "Plugins"),
     }
 }
 
@@ -51,10 +50,28 @@ impl SettingsSearchEntry {
 
 pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
+        tab: SettingsTab::General,
         title_zh: "语言 / Language（界面与原生菜单语言）",
         title_en: "Language / 语言 (UI & Native Menus)",
         keywords: "语言 界面 中文 英文 跟随系统 language locale chinese english system i18n",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        title_zh: "自动更新与文件关联",
+        title_en: "Auto-Update & File Associations",
+        keywords: "更新 版本 文件关联 默认打开 update version association default app",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        title_zh: "配置备份与还原（导入 / 导出）",
+        title_en: "Config Backup & Restore (Import / Export)",
+        keywords: "备份 还原 导出 导入 迁移 backup restore export import bundle profile",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        title_zh: "配置目录、日志与历史清理",
+        title_en: "Config Folder, Logs & History Cleanup",
+        keywords: "配置 日志 清除 最近 进度 data log recent progress history",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -64,33 +81,27 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        title_zh: "界面样式（跟随主题 / 标准停靠 / 悬浮沉浸 / 双行工作台）",
+        title_en: "Chrome Style (Auto / Standard / Floating / Dual Row)",
+        keywords: "样式 风格 标准 悬浮 双行 控制栏 标题栏 chrome style auto standard floating dual row dock",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
         title_zh: "界面字体缩放与自定义字体",
         title_en: "UI Font Scale & Custom Fonts",
         keywords: "字号 缩放 字体 font scale mono ui",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        title_zh: "隐藏标题栏与 OSD 提示位置",
-        title_en: "Hide Titlebar & OSD Position",
-        keywords: "标题栏 隐藏 osd 提示 anchor titlebar",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
-        title_zh: "全屏界面隐藏时间",
-        title_en: "Fullscreen Auto-Hide Delay",
-        keywords: "全屏 隐藏 光标 工具栏 hide fullscreen cursor delay",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
-        title_zh: "侧栏停靠位置与宽度",
-        title_en: "Sidebar Dock Side & Width",
+        title_zh: "侧栏停靠位置、宽度与首启展开",
+        title_en: "Sidebar Dock Side, Width & Visibility",
         keywords: "侧栏 目录 左侧 右侧 宽度 sidebar dock width",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        title_zh: "悬浮控制栏与紧凑模式",
-        title_en: "Floating Dock & Compact Controls",
-        keywords: "控制栏 底栏 悬浮 紧凑 dock floating compact",
+        title_zh: "OSD 提示位置与自动隐藏延迟",
+        title_en: "OSD Position & Auto-Hide Delay",
+        keywords: "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -99,58 +110,10 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         keywords: "置顶 窗口 尺寸 pin window size always on top",
     },
     SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
-        title_zh: "自动更新与文件关联",
-        title_en: "Auto-Update & File Associations",
-        keywords: "更新 版本 文件关联 默认打开 update version association default app",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
-        title_zh: "配置备份与还原（导入 / 导出）",
-        title_en: "Config Backup & Restore (Import / Export)",
-        keywords: "备份 还原 导出 导入 迁移 backup restore export import bundle profile",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
-        title_zh: "配置目录、日志与历史清理",
-        title_en: "Config Folder, Logs & History Cleanup",
-        keywords: "配置 日志 清除 最近 进度 data log recent progress history",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Layout,
-        title_zh: "布局模板（Iris / IINA / PotPlayer / 极简）",
-        title_en: "Layout Templates (Iris / IINA / PotPlayer / Minimal)",
-        keywords: "布局 模板 悬浮 胶囊 双行 layout template iina potplayer minimal",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Layout,
-        title_zh: "标题栏与底栏按钮编排、空白与分隔线",
-        title_en: "Titlebar & Dock Slots, Spacers & Separators",
-        keywords: "工具栏 槽位 排序 按钮 进度条 贴顶 贴底 spacer separator timeline slot",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Layout,
-        title_zh: "侧栏标签页排序与布局 JSON 导入导出",
-        title_en: "Sidebar Tab Order & Layout JSON Import/Export",
-        keywords: "侧栏 标签页 导出 导入 json sidebar tabs export import",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Presets,
-        title_zh: "工作区与场景预设",
-        title_en: "Workspace & Scene Presets",
-        keywords: "预设 观影 审片 小窗 音乐 preset cinema review study pip",
-    },
-    SettingsSearchEntry {
         tab: SettingsTab::Playback,
-        title_zh: "播完后行为",
-        title_en: "End-of-File Behavior",
-        keywords: "播完 结束 下一项 单曲循环 eof loop next pause",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Playback,
-        title_zh: "方向键跳转步长",
-        title_en: "Arrow Key Seek Step",
-        keywords: "快进 快退 步长 seek step arrow",
+        title_zh: "播完后行为与方向键跳转步长",
+        title_en: "End-of-File Behavior & Arrow Seek Step",
+        keywords: "播完 结束 下一项 单曲循环 快进 快退 步长 eof loop next pause seek step",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -160,9 +123,15 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
-        title_zh: "硬件解码、去隔行与续播策略",
-        title_en: "Hardware Decoding, Deinterlace & Resume",
+        title_zh: "硬件解码、去隔行、续播与截图",
+        title_en: "Hardware Decoding, Deinterlace, Resume & Screenshots",
         keywords: "硬解 软解 去隔行 进度 倍速 截图 hwdec deinterlace resume speed screenshot",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Playback,
+        title_zh: "照片默认视图、双击与缩略图条",
+        title_en: "Default Photo View, Double-Click & Filmstrip",
+        keywords: "照片 看图 1:1 适应窗口 缩略图 photo filmstrip zoom fit actual",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,
@@ -177,10 +146,10 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 增益 音调 audio device channels eq boost pitch",
     },
     SettingsSearchEntry {
-        tab: SettingsTab::View,
-        title_zh: "照片默认视图与看图双击行为",
-        title_en: "Default Photo View & Double-Click Behavior",
-        keywords: "照片 看图 1:1 适应窗口 缩略图 photo filmstrip zoom fit actual",
+        tab: SettingsTab::Shortcuts,
+        title_zh: "快捷键方案、录制、冲突与导入导出",
+        title_en: "Keymap Schemes, Recording, Conflicts & JSON Import/Export",
+        keywords: "快捷键 键位 录制 冲突 解绑 导出 导入 iina mpv potplayer keymap shortcut",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Plugins,
@@ -193,12 +162,6 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "社区插件与主题目录及权限审计",
         title_en: "Community Plugin Directory & Capability Audit",
         keywords: "目录 市场 发现 社区 审计 权限 directory registry discover community audit capability",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Shortcuts,
-        title_zh: "快捷键方案、录制、冲突与导入导出",
-        title_en: "Keymap Schemes, Recording, Conflicts & JSON Import/Export",
-        keywords: "快捷键 键位 录制 冲突 解绑 导出 导入 iina mpv potplayer keymap shortcut",
     },
 ];
 
@@ -222,10 +185,6 @@ pub(in crate::ui) const fn cancel_label(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn clear_label(loc: UiLocale) -> &'static str {
     loc.pick("清除", "Clear")
-}
-
-pub(in crate::ui) const fn remove_label(loc: UiLocale) -> &'static str {
-    loc.pick("移除", "Remove")
 }
 
 pub(in crate::ui) const fn delete_label(loc: UiLocale) -> &'static str {
@@ -277,12 +236,12 @@ pub(in crate::ui) const fn clear_search_label(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn search_empty_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "未找到匹配的设置项，试试输入“语言 / 主题 / 字幕 / 快捷键 / 滚轮 / 插件”",
-        "No matching settings. Try \"language / theme / subtitle / shortcut / wheel / plugin\".",
+        "未找到匹配的设置项，试试输入“语言 / 主题 / 样式 / 字幕 / 快捷键 / 插件”",
+        "No matching settings. Try \"language / theme / style / subtitle / shortcut / plugin\".",
     )
 }
 
-// ── Appearance & General tab ──────────────────────────────────────────────────
+// ── General & Appearance tabs ─────────────────────────────────────────────────
 
 pub(in crate::ui) const fn language_row_desc(loc: UiLocale) -> &'static str {
     loc.pick(
@@ -322,7 +281,7 @@ pub(in crate::ui) fn plugin_theme_switched_toast(loc: UiLocale, name: &str) -> S
 }
 
 pub(in crate::ui) const fn plugin_theme_override_badge(loc: UiLocale) -> &'static str {
-    loc.pick("插件外观覆盖中", "Plugin Theme Active")
+    loc.pick("插件主题生效中", "Plugin Theme Active")
 }
 
 pub(in crate::ui) const fn theme_section_title(loc: UiLocale) -> &'static str {
@@ -331,13 +290,74 @@ pub(in crate::ui) const fn theme_section_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn theme_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "内置深色 / 浅色工作台配色与已启用插件主题，实时无重启切换",
-        "Built-in dark / light palettes and enabled plugin themes, applied live",
+        "内置深色 / 浅色工作台配色与已授权插件主题，实时无重启切换",
+        "Built-in dark / light palettes and granted plugin themes, applied live",
     )
 }
 
 pub(in crate::ui) const fn enabled_plugin_themes_label(loc: UiLocale) -> &'static str {
-    loc.pick("已启用的插件主题", "Enabled Plugin Themes")
+    loc.pick("已授权的插件主题", "Granted Plugin Themes")
+}
+
+pub(in crate::ui) const fn chrome_style_section_title(loc: UiLocale) -> &'static str {
+    loc.pick("界面样式", "Chrome Style")
+}
+
+pub(in crate::ui) const fn chrome_style_section_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "控制标题栏与底部播放控制栏形态；「跟随主题」将采纳当前插件主题的推荐风格",
+        "Choose titlebar and bottom dock layout; Auto follows the active plugin theme's preferred style",
+    )
+}
+
+pub(in crate::ui) const fn chrome_style_pref_options(
+    loc: UiLocale,
+) -> [(&'static str, ChromeStylePreference); 4] {
+    [
+        (loc.pick("跟随主题", "Auto"), ChromeStylePreference::Auto),
+        (
+            loc.pick("标准停靠", "Standard"),
+            ChromeStylePreference::Standard,
+        ),
+        (
+            loc.pick("悬浮沉浸", "Floating"),
+            ChromeStylePreference::Floating,
+        ),
+        (
+            loc.pick("双行工作台", "Dual Row"),
+            ChromeStylePreference::DualRow,
+        ),
+    ]
+}
+
+pub(in crate::ui) const fn resolved_chrome_style_label(
+    loc: UiLocale,
+    style: ResolvedChromeStyle,
+) -> &'static str {
+    match style {
+        ResolvedChromeStyle::Standard => loc.pick("标准停靠", "Standard"),
+        ResolvedChromeStyle::Floating => loc.pick("悬浮沉浸", "Floating"),
+        ResolvedChromeStyle::DualRow => loc.pick("双行工作台", "Dual Row"),
+    }
+}
+
+pub(in crate::ui) fn chrome_style_auto_suggested_hint(
+    loc: UiLocale,
+    theme_name: &str,
+    style: ResolvedChromeStyle,
+) -> String {
+    let style_lbl = resolved_chrome_style_label(loc, style);
+    match loc {
+        UiLocale::ZhHans => format!("当前由「{theme_name}」建议：{style_lbl}"),
+        UiLocale::En => format!("Suggested by \"{theme_name}\": {style_lbl}"),
+    }
+}
+
+pub(in crate::ui) const fn chrome_style_auto_default_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "当前主题未指定推荐风格，默认使用「标准停靠」",
+        "Current theme has no style preference; using Standard",
+    )
 }
 
 pub(in crate::ui) const fn ui_scale_title(loc: UiLocale) -> &'static str {
@@ -346,8 +366,8 @@ pub(in crate::ui) const fn ui_scale_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn ui_scale_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "全局缩放界面字号与控件行高（85%–135%），实时生效且不随预设覆盖",
-        "Scale UI text and control heights globally (85%–135%) live; preserved across presets",
+        "全局缩放界面字号与控件行高（85%–135%），实时生效",
+        "Scale UI text and control heights globally (85%–135%) live",
     )
 }
 
@@ -391,46 +411,6 @@ pub(in crate::ui) const fn show_sidebar_hint(loc: UiLocale) -> &'static str {
     )
 }
 
-pub(in crate::ui) const fn hide_titlebar_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("隐藏窗口标题栏", "Hide Window Titlebar"),
-        loc.pick(
-            "无边框沉浸播放；鼠标移至窗口顶部边缘或右键菜单可随时恢复",
-            "Borderless playback; hover the top edge or use the context menu anytime",
-        ),
-    )
-}
-
-pub(in crate::ui) const fn floating_dock_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("窗口悬浮控制栏", "Floating Controls in Window"),
-        loc.pick(
-            "窗口模式下也将底部播放控制栏悬浮在画面上方",
-            "Float the bottom playback dock over video in windowed mode as well",
-        ),
-    )
-}
-
-pub(in crate::ui) const fn compact_controls_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("紧凑控制栏模式", "Compact Controls"),
-        loc.pick(
-            "收紧底栏按钮间距与尺寸，为迷你小窗留出更多画面空间",
-            "Tighten dock button spacing and size to save space in compact windows",
-        ),
-    )
-}
-
-pub(in crate::ui) const fn titlebar_meta_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("标题栏显示编码元信息", "Show Codec Info in Titlebar"),
-        loc.pick(
-            "在顶部标题栏右侧展示分辨率、硬解状态或色彩空间",
-            "Show resolution, hardware decode state, or color space on the titlebar right",
-        ),
-    )
-}
-
 pub(in crate::ui) const fn remember_win_size_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("记住窗口尺寸", "Remember Window Size"),
@@ -465,13 +445,13 @@ pub(in crate::ui) const fn osd_anchor_options(loc: UiLocale) -> [(&'static str, 
 }
 
 pub(in crate::ui) const fn fullscreen_hide_title(loc: UiLocale) -> &'static str {
-    loc.pick("全屏界面隐藏时间", "Fullscreen Auto-Hide Delay")
+    loc.pick("自动隐藏延迟", "Controls Auto-Hide Delay")
 }
 
 pub(in crate::ui) const fn fullscreen_hide_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "鼠标静止多久后自动隐藏全屏工具栏与光标",
-        "Idle delay before hiding fullscreen controls and cursor",
+        "全屏或「悬浮沉浸」模式下，鼠标静止多久后自动隐藏控制栏与光标",
+        "Idle delay before auto-hiding controls and cursor in fullscreen or Floating style",
     )
 }
 
@@ -484,21 +464,6 @@ pub(in crate::ui) const fn always_on_top_hint(loc: UiLocale) -> &'static str {
         "使播放器窗口悬浮在其他应用上方",
         "Keep the player window above other applications",
     )
-}
-
-pub(in crate::ui) const fn layout_shortcut_title(loc: UiLocale) -> &'static str {
-    loc.pick("工具栏与槽位布局", "Toolbar & Slot Layout")
-}
-
-pub(in crate::ui) const fn layout_shortcut_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "自由编排标题栏、底栏与全屏控制栏按钮顺序、双行进度条、贴顶/悬浮胶囊与侧栏标签页",
-        "Arrange titlebar, dock, and fullscreen buttons, dual-row timelines, capsules, and sidebar tabs",
-    )
-}
-
-pub(in crate::ui) const fn layout_shortcut_btn(loc: UiLocale) -> &'static str {
-    loc.pick("自定义布局 →", "Customize Layout →")
 }
 
 pub(in crate::ui) const fn custom_fonts_title(loc: UiLocale) -> &'static str {
@@ -608,335 +573,16 @@ pub(in crate::ui) fn cleared_progress_toast(loc: UiLocale, count: usize) -> Stri
     }
 }
 
-// ── Software Version & Auto-Update section ────────────────────────────────────
-
-pub(in crate::ui) const fn update_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("软件版本与自动更新", "Software Version & Auto-Update")
-}
-
-pub(in crate::ui) fn client_version_title(loc: UiLocale, ver: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("客户端版本 · v{ver}"),
-        UiLocale::En => format!("Client Version · v{ver}"),
-    }
-}
-
-pub(in crate::ui) const fn update_idle_desc(loc: UiLocale, mode: AutoUpdateMode) -> &'static str {
-    match mode {
-        AutoUpdateMode::AutoDownload => loc.pick(
-            "启动后自动检查 GitHub Releases 正式版，并在后台静默下载与 SHA-256 校验",
-            "Checks GitHub Releases on launch, silently downloading and SHA-256 verifying updates",
-        ),
-        AutoUpdateMode::NotifyOnly => loc.pick(
-            "启动后自动检查新版本并提示，需手动确认后下载",
-            "Checks for releases on launch and notifies you before downloading",
-        ),
-        AutoUpdateMode::Off => loc.pick(
-            "已关闭自动检查，可随时点击右侧按钮手动检查更新",
-            "Automatic checks are off; click the button to check manually anytime",
-        ),
-    }
-}
-
-pub(in crate::ui) const fn update_check_btn(loc: UiLocale) -> &'static str {
-    loc.pick("检查更新", "Check Updates")
-}
-
-pub(in crate::ui) const fn update_checking_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "正在连接更新源检查最新稳定版本…",
-        "Contacting release feed for the latest stable version…",
-    )
-}
-
-pub(in crate::ui) const fn update_checking_btn(loc: UiLocale) -> &'static str {
-    loc.pick("检查中…", "Checking…")
-}
-
-pub(in crate::ui) fn update_up_to_date_desc(loc: UiLocale, ver: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("当前已是最新正式版本（v{ver}）"),
-        UiLocale::En => format!("You are up to date (v{ver})"),
-    }
-}
-
-pub(in crate::ui) const fn update_recheck_btn(loc: UiLocale) -> &'static str {
-    loc.pick("重新检查", "Check Again")
-}
-
-pub(in crate::ui) fn update_available_download_desc(loc: UiLocale, ver: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("发现新版本 v{ver}，点击右侧按钮后台下载并校验更新包"),
-        UiLocale::En => {
-            format!("Version v{ver} is available. Click to download and verify in the background.")
-        }
-    }
-}
-
-pub(in crate::ui) const fn update_download_btn(loc: UiLocale) -> &'static str {
-    loc.pick("下载并准备更新", "Download Update")
-}
-
-pub(in crate::ui) fn update_available_fallback_desc(
-    loc: UiLocale,
-    ver: &str,
-    reason: Option<&str>,
-) -> String {
-    let why = reason.unwrap_or_else(|| {
-        loc.pick(
-            "请前往发布页面下载对应安装包",
-            "Download the installer from the release page",
-        )
-    });
-    match loc {
-        UiLocale::ZhHans => format!("发现新版本 v{ver}（{why}）"),
-        UiLocale::En => format!("Version v{ver} available ({why})"),
-    }
-}
-
-pub(in crate::ui) const fn update_open_release_btn(loc: UiLocale) -> &'static str {
-    loc.pick("前往发布页", "Open Release Page")
-}
-
-pub(in crate::ui) fn update_downloading_desc(
-    loc: UiLocale,
-    ver: &str,
-    downloaded: u64,
-    total: Option<u64>,
-) -> String {
-    let dl_mib = downloaded as f64 / (1024.0 * 1024.0);
-    if let Some(tot) = total.filter(|&tot| tot > 0) {
-        let tot_mib = tot as f64 / (1024.0 * 1024.0);
-        let pct = (downloaded.saturating_mul(100) / tot).min(100);
-        match loc {
-            UiLocale::ZhHans => format!(
-                "正在后台下载 v{ver}（{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%），不打断当前播放…"
-            ),
-            UiLocale::En => format!(
-                "Downloading v{ver} in background ({dl_mib:.1} / {tot_mib:.1} MiB · {pct}%) without interrupting playback…"
-            ),
-        }
-    } else {
-        match loc {
-            UiLocale::ZhHans => format!("正在后台下载 v{ver}（已接收 {dl_mib:.1} MiB）…"),
-            UiLocale::En => format!("Downloading v{ver} in background ({dl_mib:.1} MiB received)…"),
-        }
-    }
-}
-
-pub(in crate::ui) const fn update_downloading_btn(loc: UiLocale) -> &'static str {
-    loc.pick("下载中…", "Downloading…")
-}
-
-pub(in crate::ui) fn update_ready_restart_desc(loc: UiLocale, ver: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => {
-            format!("新版本 v{ver} 已通过 SHA-256 校验并解压就绪，重启即可自动完成替换")
-        }
-        UiLocale::En => {
-            format!(
-                "Version v{ver} is verified (SHA-256) and unpacked. Restart to apply automatically."
-            )
-        }
-    }
-}
-
-pub(in crate::ui) const fn update_restart_btn(loc: UiLocale) -> &'static str {
-    loc.pick("立即重启更新", "Restart to Update")
-}
-
-pub(in crate::ui) fn update_ready_fallback_desc(
-    loc: UiLocale,
-    ver: &str,
-    reason: Option<&str>,
-) -> String {
-    let why = reason.unwrap_or_else(|| {
-        loc.pick(
-            "当前目录只读，请定位已校验更新包手动替换",
-            "Install folder is read-only; reveal the verified package to replace manually",
-        )
-    });
-    match loc {
-        UiLocale::ZhHans => format!("新版本 v{ver} 已校验完成（{why}）"),
-        UiLocale::En => format!("Version v{ver} verified ({why})"),
-    }
-}
-
-pub(in crate::ui) const fn update_retry_btn(loc: UiLocale, has_retry: bool) -> &'static str {
-    if has_retry {
-        loc.pick("重试下载", "Retry Download")
-    } else {
-        loc.pick("重试检查", "Retry Check")
-    }
-}
-
-pub(in crate::ui) const fn auto_update_policy_title(loc: UiLocale) -> &'static str {
-    loc.pick("自动检查与更新策略", "Auto-Update Policy")
-}
-
-pub(in crate::ui) const fn auto_update_policy_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "后台静默校验更新包并支持原地覆盖替换（macOS 自动清理隔离属性免输 xattr）",
-        "Verifies updates in the background and applies them in place (clears macOS quarantine automatically)",
-    )
-}
-
-pub(in crate::ui) const fn auto_update_options(
-    loc: UiLocale,
-) -> [(&'static str, AutoUpdateMode); 3] {
-    [
-        (
-            loc.pick("自动下载", "Auto Download"),
-            AutoUpdateMode::AutoDownload,
-        ),
-        (
-            loc.pick("仅提醒", "Notify Only"),
-            AutoUpdateMode::NotifyOnly,
-        ),
-        (loc.pick("关闭", "Off"), AutoUpdateMode::Off),
-    ]
-}
-
-// ── File Associations section ─────────────────────────────────────────────────
-
-pub(in crate::ui) const fn file_assoc_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("文件关联与默认播放器", "File Associations & Default Player")
-}
-
-pub(in crate::ui) const fn file_assoc_win_row_title(loc: UiLocale) -> &'static str {
-    loc.pick("系统文件关联", "System File Associations")
-}
-
-pub(in crate::ui) const fn file_assoc_registered_badge(loc: UiLocale) -> &'static str {
-    loc.pick("已注册", "Registered")
-}
-
-pub(in crate::ui) fn file_assoc_registered_desc(loc: UiLocale, ext_count: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!(
-            "当前程序已向当前用户注册全部 {ext_count} 种音视频与图片格式，可在 Windows「默认应用」中将 Iris 设为默认播放器"
-        ),
-        UiLocale::En => format!(
-            "Registered all {ext_count} video, audio, and photo formats for this user. Set Iris as default in Windows Default Apps."
-        ),
-    }
-}
-
-pub(in crate::ui) const fn file_assoc_other_path_badge(loc: UiLocale) -> &'static str {
-    loc.pick("指向其他位置", "Other Location")
-}
-
-pub(in crate::ui) const fn file_assoc_other_path_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "当前系统文件关联指向其他目录的 Iris 程序，点击下方按钮可更新为当前程序并打开默认应用设置",
-        "Current file associations point to another Iris executable. Click below to update to this build and open Default Apps.",
-    )
-}
-
-pub(in crate::ui) const fn file_assoc_unregistered_badge(loc: UiLocale) -> &'static str {
-    loc.pick("未注册", "Not Registered")
-}
-
-pub(in crate::ui) fn file_assoc_unregistered_desc(loc: UiLocale, ext_count: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!(
-            "尚未写入当前用户（HKCU）文件关联；支持全部 {ext_count} 种音视频与图片格式，无需管理员权限"
-        ),
-        UiLocale::En => format!(
-            "Per-user (HKCU) file associations are not registered yet. Supports {ext_count} media formats with no admin rights required."
-        ),
-    }
-}
-
-pub(in crate::ui) const fn file_assoc_register_open_btn(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "注册文件关联并打开默认应用设置",
-        "Register & Open Default Apps",
-    )
-}
-
-pub(in crate::ui) const fn file_assoc_unregister_btn(loc: UiLocale) -> &'static str {
-    loc.pick("移除文件关联", "Remove Associations")
-}
-
-pub(in crate::ui) const fn file_assoc_register_ok_toast(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "已注册文件关联，请在系统默认应用中将 Iris 设为默认播放器",
-        "Registered file associations. Choose Iris in Default Apps.",
-    )
-}
-
-pub(in crate::ui) fn file_assoc_open_default_err_toast(
-    loc: UiLocale,
-    err: impl std::fmt::Display,
-) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已注册文件关联，但未能打开系统默认应用设置 · {err}"),
-        UiLocale::En => format!("Registered associations, but failed to open Default Apps · {err}"),
-    }
-}
-
-pub(in crate::ui) fn file_assoc_register_err_toast(
-    loc: UiLocale,
-    err: impl std::fmt::Display,
-) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("注册文件关联失败 · {err}"),
-        UiLocale::En => format!("Failed to register file associations · {err}"),
-    }
-}
-
-pub(in crate::ui) const fn file_assoc_unregister_ok_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已移除文件关联", "Removed file associations")
-}
-
-pub(in crate::ui) fn file_assoc_unregister_err_toast(
-    loc: UiLocale,
-    err: impl std::fmt::Display,
-) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("移除文件关联失败 · {err}"),
-        UiLocale::En => format!("Failed to remove file associations · {err}"),
-    }
-}
-
-pub(in crate::ui) const fn file_assoc_macos_row_title(loc: UiLocale) -> &'static str {
-    loc.pick("系统默认打开方式", "System Default Handler")
-}
-
-pub(in crate::ui) const fn file_assoc_macos_badge(loc: UiLocale) -> &'static str {
-    loc.pick("系统管理", "System Managed")
-}
-
-pub(in crate::ui) fn file_assoc_macos_desc(loc: UiLocale, ext_count: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!(
-            "Iris 应用包已声明 {ext_count} 种音视频与图片格式支持，macOS 由系统访达统一管理默认应用："
-        ),
-        UiLocale::En => format!(
-            "The Iris app bundle declares {ext_count} video, audio, and photo formats. macOS manages default apps in Finder:"
-        ),
-    }
-}
-
-pub(in crate::ui) const fn file_assoc_macos_guidance(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "访达 → 文件右键显示简介 → 打开方式选择 Iris → 全部更改",
-        "Finder → Right-click file → Get Info → Open with: Iris → Change All",
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use iris_api::{ControlDisplayStyle, HostControlId};
-    use iris_app::{DiagnosticSource, LayoutZone};
+    use iris_app::DiagnosticSource;
     use iris_core::locale::{AppLocale, UiLocale};
-    use iris_core::settings::AutoUpdateMode;
+    use iris_core::settings::{AutoUpdateMode, ResolvedChromeStyle};
 
     use super::{
-        LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, auto_update_options, layout,
-        locale_switched_toast, media, osd_anchor_options, side_options, tab_label,
-        update_idle_desc, workspace,
+        LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, auto_update_options, chrome_style_pref_options,
+        locale_switched_toast, media, osd_anchor_options, resolved_chrome_style_label,
+        side_options, tab_label, update_idle_desc, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
 
@@ -947,6 +593,7 @@ mod tests {
 
     #[test]
     fn settings_tabs_and_search_index_are_bilingual_and_complete() {
+        assert_eq!(SETTINGS_TABS.len(), 6);
         assert!(LANGUAGE_ROW_TITLE.contains("Language") && LANGUAGE_ROW_TITLE.contains("语言"));
         for tab in SETTINGS_TABS {
             let zh = tab_label(UiLocale::ZhHans, tab);
@@ -985,9 +632,23 @@ mod tests {
             assert!(!update_idle_desc(UiLocale::ZhHans, mode).is_empty());
             assert!(!en.is_empty() && !has_cjk(en));
         }
+        for style in [
+            ResolvedChromeStyle::Standard,
+            ResolvedChromeStyle::Floating,
+            ResolvedChromeStyle::DualRow,
+        ] {
+            let en = resolved_chrome_style_label(UiLocale::En, style);
+            assert!(!resolved_chrome_style_label(UiLocale::ZhHans, style).is_empty());
+            assert!(!en.is_empty() && !has_cjk(en));
+        }
         for lbl in auto_update_options(UiLocale::En)
             .into_iter()
             .map(|(l, _)| l)
+            .chain(
+                chrome_style_pref_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
             .chain(side_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(osd_anchor_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
@@ -1005,21 +666,6 @@ mod tests {
                     .into_iter()
                     .map(|(l, _)| l),
             )
-            .chain(
-                layout::layout_zone_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                layout::placement_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                layout::ab_category_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
         {
             assert!(!lbl.is_empty() && !has_cjk(lbl), "CJK in EN option: {lbl}");
         }
@@ -1030,24 +676,6 @@ mod tests {
             DiagnosticSource::Lifecycle,
         ] {
             let en = workspace::diagnostic_source_label(UiLocale::En, src);
-            assert!(!en.is_empty() && !has_cjk(en));
-        }
-        for &id in HostControlId::ALL {
-            let zh = layout::control_label(UiLocale::ZhHans, id);
-            let en = layout::control_label(UiLocale::En, id);
-            assert!(!zh.is_empty() && !en.is_empty() && !has_cjk(en));
-        }
-        for style in [
-            ControlDisplayStyle::Default,
-            ControlDisplayStyle::IconOnly,
-            ControlDisplayStyle::Label,
-            ControlDisplayStyle::Compact,
-        ] {
-            let en = layout::control_style_label(UiLocale::En, style);
-            assert!(!en.is_empty() && !has_cjk(en));
-        }
-        for &zone in LayoutZone::ALL {
-            let en = layout::layout_zone_label(UiLocale::En, zone);
             assert!(!en.is_empty() && !has_cjk(en));
         }
         for raw in [

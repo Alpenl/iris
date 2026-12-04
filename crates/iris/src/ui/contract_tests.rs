@@ -248,25 +248,20 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
     use gpui::{Action, Keystroke};
     use iris_core::keymap::{Keymap, format_keystroke_display, normalize_gpui_keystroke};
 
-    use super::actions::{ActivatePreset, TakeScreenshot, TriggerPluginCommand, runtime_bindings};
+    use super::actions::{TakeScreenshot, TriggerPluginCommand, runtime_bindings};
 
     let mut keymap = Keymap::default();
     keymap.overrides.extend([
         ("take_screenshot".into(), "secondary-shift-/".into()),
-        ("preset:review".into(), "secondary-!".into()),
         ("plugin:demo:command".into(), "secondary-shift--".into()),
     ]);
     let bindings = runtime_bindings(&keymap);
-    let preset = ActivatePreset {
-        id: "review".into(),
-    };
     let plugin = TriggerPluginCommand {
         plugin_id: "demo".into(),
         command_id: "command".into(),
     };
     for (action, glyph, base) in [
         (&TakeScreenshot as &dyn Action, "?", "/"),
-        (&preset, "!", "1"),
         (&plugin, "_", "-"),
     ] {
         // GPUI reports the shifted glyph with Shift cleared on all supported platforms.
@@ -917,20 +912,21 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         RootNavLayer::Workspace
     );
 
-    // Settings tab Alt+1..=8 and '[' / ']' stepping cover all 8 tabs cleanly.
+    // Settings tab Alt+1..=6 and '[' / ']' stepping cover all 6 tabs cleanly.
+    assert_eq!(SETTINGS_TABS.len(), 6);
     for (idx, &expected) in SETTINGS_TABS.iter().enumerate() {
         let key = (idx + 1).to_string();
         assert_eq!(settings_tab_for_digit(&key), Some(expected));
     }
     assert_eq!(settings_tab_for_digit("0"), None);
-    assert_eq!(settings_tab_for_digit("9"), None);
+    assert_eq!(settings_tab_for_digit("7"), None);
     assert_eq!(
-        step_settings_tab(SettingsTab::Appearance, -1),
-        SettingsTab::Shortcuts
+        step_settings_tab(SettingsTab::General, -1),
+        SettingsTab::Plugins
     );
     assert_eq!(
-        step_settings_tab(SettingsTab::Shortcuts, 1),
-        SettingsTab::Appearance
+        step_settings_tab(SettingsTab::Plugins, 1),
+        SettingsTab::General
     );
     assert!(matching_settings_entries("   ").is_empty());
     assert!(
@@ -1047,5 +1043,136 @@ fn chinese_ime_marked_range_blocks_text_field_nav_interception() {
         assert!(!should_intercept_text_field_nav(
             false, false, false, false, non_nav
         ));
+    }
+}
+
+#[test]
+fn dock_separator_collapsing_strips_leading_trailing_adjacent_and_spacer_edges() {
+    use super::controls::{DockToken, collapse_dock_tokens};
+
+    let raw = vec![
+        DockToken::Separator,
+        DockToken::Separator,
+        DockToken::Item("play"),
+        DockToken::Separator,
+        DockToken::Separator,
+        DockToken::Item("loop"),
+        DockToken::Separator,
+        DockToken::Spacer,
+        DockToken::Separator,
+        DockToken::Item("vol"),
+        DockToken::Separator,
+        DockToken::Item("more"),
+        DockToken::Separator,
+        DockToken::Separator,
+    ];
+    assert_eq!(
+        collapse_dock_tokens(raw),
+        vec![
+            DockToken::Item("play"),
+            DockToken::Separator,
+            DockToken::Item("loop"),
+            DockToken::Spacer,
+            DockToken::Item("vol"),
+            DockToken::Separator,
+            DockToken::Item("more"),
+        ]
+    );
+    assert!(
+        collapse_dock_tokens::<&str>(vec![DockToken::Separator, DockToken::Separator]).is_empty()
+    );
+}
+
+#[test]
+fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_duplicates() {
+    use iris_core::library::Kind;
+    use iris_core::settings::ResolvedChromeStyle;
+
+    use super::controls::{
+        DockOverflowControl, DockVisibility, MAX_VISIBLE_TOOLBAR_BUTTONS, visible_toolbar_count,
+    };
+    use super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
+
+    assert_eq!(MAX_VISIBLE_TOOLBAR_BUTTONS, 4);
+    assert_eq!(MAX_VISIBLE_STATUS_BADGES, 2);
+    assert_eq!(visible_toolbar_count(0), 0);
+    assert_eq!(visible_toolbar_count(3), 3);
+    assert_eq!(visible_toolbar_count(6), 4);
+
+    let expected_video = [
+        DockOverflowControl::Subtitles,
+        DockOverflowControl::AudioTrack,
+        DockOverflowControl::Speed,
+        DockOverflowControl::Volume,
+        DockOverflowControl::Loop,
+        DockOverflowControl::Favorite,
+        DockOverflowControl::MediaInfo,
+    ];
+    let expected_audio = [
+        DockOverflowControl::AudioTrack,
+        DockOverflowControl::Speed,
+        DockOverflowControl::Volume,
+        DockOverflowControl::Loop,
+        DockOverflowControl::Favorite,
+        DockOverflowControl::MediaInfo,
+    ];
+    let expected_photo = [
+        DockOverflowControl::PhotoFit,
+        DockOverflowControl::PhotoActualSize,
+        DockOverflowControl::PhotoRotateCw,
+        DockOverflowControl::PhotoFlipH,
+        DockOverflowControl::PhotoFilmstrip,
+        DockOverflowControl::Favorite,
+        DockOverflowControl::MediaInfo,
+    ];
+
+    for width in [480.0_f32, 600.0, 960.0, 1440.0] {
+        for style in [
+            ResolvedChromeStyle::Standard,
+            ResolvedChromeStyle::Floating,
+            ResolvedChromeStyle::DualRow,
+        ] {
+            for (kind, expected) in [
+                (Kind::Video, expected_video.as_slice()),
+                (Kind::Audio, expected_audio.as_slice()),
+                (Kind::Photo, expected_photo.as_slice()),
+            ] {
+                let vis = DockVisibility::for_width(width, kind, style);
+                let visible = vis.visible_secondary_controls(kind);
+                let overflow = vis.overflow_controls(kind);
+
+                // Strictly disjoint and complete: every control is either on the dock OR in MoreMenu.
+                for ctrl in &visible {
+                    assert!(
+                        !overflow.contains(ctrl),
+                        "{ctrl:?} duplicated at w={width}, kind={kind:?}, style={style:?}"
+                    );
+                }
+                assert_eq!(
+                    visible.len() + overflow.len(),
+                    expected.len(),
+                    "control count mismatch at w={width}, kind={kind:?}, style={style:?}"
+                );
+                for ctrl in expected {
+                    assert!(
+                        visible.contains(ctrl) || overflow.contains(ctrl),
+                        "{ctrl:?} unreachable at w={width}, kind={kind:?}, style={style:?}"
+                    );
+                }
+
+                if width <= 480.0 {
+                    assert!(
+                        !overflow.is_empty(),
+                        "narrow 480px window should overflow secondary controls for {kind:?}"
+                    );
+                }
+                if width >= 1440.0 {
+                    assert!(
+                        overflow.is_empty(),
+                        "wide 1440px window should keep all secondary controls visible for {kind:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -71,6 +71,22 @@ pub struct PluginInfo {
     pub binding: Option<Arc<Binding>>,
     pub sources: Option<Arc<SourceSnapshot>>,
 }
+impl PluginInfo {
+    /// Returns whether the installed or live binding for this plugin currently holds `capability`.
+    pub fn has_capability(&self, capability: Capability) -> bool {
+        self.binding
+            .as_ref()
+            .filter(|b| b.is_live())
+            .map(|b| &b.installed)
+            .or(self.installed.as_ref())
+            .is_some_and(|installed| installed.grants.contains(&capability))
+    }
+
+    /// Returns whether this plugin has been granted [`Capability::UiTheme`].
+    pub fn has_ui_theme_grant(&self) -> bool {
+        self.has_capability(Capability::UiTheme)
+    }
+}
 pub struct SourceSnapshot {
     pub sources: Vec<SourceDescriptor>,
     _lease: Reservation,

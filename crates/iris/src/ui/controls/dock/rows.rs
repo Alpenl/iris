@@ -1,0 +1,465 @@
+//! Typed Video/Audio and Photo transport token builders for the bottom dock.
+
+use gpui::{
+    AnyElement, App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px,
+};
+use iris_core::library::Kind;
+use iris_core::player::{TrackKind, format_time};
+use iris_core::settings::ResolvedChromeStyle;
+
+use super::super::super::WindowShell;
+use super::super::super::actions::{
+    ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, RotateCw, ToggleFilmstrip,
+    ToggleHFlip, ToggleImageSize, TogglePause, ZoomIn, ZoomOut,
+};
+use super::super::super::kit::{
+    ghost, hstack, icon_button, icon_button_disabled, icon_on_ghost, text_button, tip,
+};
+use super::super::super::plugin_ui::render_plugin_status_slot;
+use super::super::super::state::PopoverKind;
+use super::super::super::views::model_listener;
+use super::super::fields::{
+    loop_button, render_plugin_toolbar_slot, render_variant_selector, speed_button, step_button,
+};
+use super::super::{anchor_wrap, render_volume};
+use super::{
+    DockToken, DockVisibility, render_favorite_button, render_fullscreen_button,
+    render_info_button, render_more_button, render_time_readout,
+};
+use crate::assets::Icon;
+use crate::theme::{ThemeFonts, ThemeTokens};
+
+pub(super) fn build_av_tokens(
+    model: &Entity<WindowShell>,
+    kind: Kind,
+    style: ResolvedChromeStyle,
+    vis: DockVisibility,
+    t: ThemeTokens,
+    cx: &App,
+) -> Vec<DockToken<AnyElement>> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let session = m.playback_view();
+    let state = session.state();
+    let dual_video = style == ResolvedChromeStyle::DualRow && kind == Kind::Video && !vis.compact;
+    let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(22);
+
+    toks.push(DockToken::Item(
+        step_button(model, "prev", -1, t, cx).into_any_element(),
+    ));
+    let (play_glyph, play_lbl) = if state.paused {
+        (Icon::Play, loc.pick("播放", "Play"))
+    } else {
+        (Icon::Pause, loc.pick("暂停", "Pause"))
+    };
+    toks.push(DockToken::Item(
+        ghost(("play", usize::from(state.paused)), false, t)
+            .child(icon_on_ghost(play_glyph, t.text, t))
+            .tooltip(m.act_tip(play_lbl, "toggle_pause"))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.toggle_pause(&TogglePause, w, cx);
+            }))
+            .into_any_element(),
+    ));
+    toks.push(DockToken::Item(
+        step_button(model, "next", 1, t, cx).into_any_element(),
+    ));
+
+    if dual_video {
+        toks.push(DockToken::Item(
+            text_button("frame-back", "-1f", t, cx)
+                .tooltip(m.act_tip(loc.pick("上一帧", "Previous Frame"), "frame_back"))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.frame_back(&FrameBack, w, cx);
+                }))
+                .into_any_element(),
+        ));
+        toks.push(DockToken::Item(
+            text_button("frame-fwd", "+1f", t, cx)
+                .tooltip(m.act_tip(loc.pick("下一帧", "Next Frame"), "frame_forward"))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.frame_forward(&FrameForward, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
+    if style != ResolvedChromeStyle::Floating {
+        toks.push(DockToken::Item(render_time_readout(
+            model,
+            m,
+            vis.show_time_total,
+            vis.compact,
+            t,
+            cx,
+        )));
+    }
+
+    if let Some(ab_start) = state.ab_start {
+        let a = format_time(ab_start);
+        let label = state.ab_end.map_or_else(
+            || format!("A {a}"),
+            |b| format!("A-B {a}–{}", format_time(b)),
+        );
+        toks.push(DockToken::Item(
+            text_button("native-ab", label, t, cx)
+                .text_color(t.accent)
+                .tooltip(tip(
+                    loc.pick("点击清除 A-B 循环", "Click to clear A-B loop"),
+                    None,
+                ))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.clear_ab_loop(&ClearAbLoop, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    } else if dual_video {
+        toks.push(DockToken::Item(
+            text_button("native-ab-set", "A-B", t, cx)
+                .text_color(t.text_dim)
+                .tooltip(m.act_tip(
+                    loc.pick("设置 A / B 点循环", "Set A-B Loop Points"),
+                    "cycle_ab_loop",
+                ))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.cycle_ab_loop(&CycleAbLoop, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
+    if vis.show_loop {
+        toks.push(DockToken::Separator);
+        toks.push(DockToken::Item(
+            loop_button(model, state.loop_file, t, cx).into_any_element(),
+        ));
+    }
+
+    toks.push(DockToken::Spacer);
+
+    if vis.show_plugin_status
+        && let Some(status_el) = render_plugin_status_slot(model, cx)
+    {
+        toks.push(DockToken::Item(status_el.into_any_element()));
+        toks.push(DockToken::Separator);
+    }
+
+    if vis.show_stream_variant
+        && let Some(var_el) = render_variant_selector(model, t, cx)
+    {
+        toks.push(DockToken::Item(var_el.into_any_element()));
+    }
+
+    if vis.show_subtitles && kind == Kind::Video {
+        let subs = state.subs_visible;
+        let sub_pop = m.overlays.popover == Some(PopoverKind::Subtitles);
+        let slot = m.chrome.probes.anchor_sub.clone();
+        let sub_btn = icon_button(
+            ("subs", usize::from(subs) * 2 + usize::from(sub_pop)),
+            Icon::Subtitles,
+            subs || sub_pop,
+            t,
+        )
+        .tooltip(m.act_tip(
+            loc.pick("字幕 · 点击选轨与偏移", "Subtitles · Tracks & delay"),
+            "cycle_sub",
+        ))
+        .on_click(model_listener(model, |this, _, _, cx| {
+            this.toggle_popover(PopoverKind::Subtitles, cx);
+        }));
+        toks.push(DockToken::Item(
+            anchor_wrap(slot, sub_btn).into_any_element(),
+        ));
+    }
+
+    if vis.show_audio_track {
+        let audio_pop = m.overlays.popover == Some(PopoverKind::Audio);
+        let slot = m.chrome.probes.anchor_audio.clone();
+        let audio_col = if audio_pop { t.text } else { t.text_dim };
+        let audio_btn = if vis.show_audio_lang {
+            let audio = session.selected_track(TrackKind::Audio).map_or_else(
+                || match state.audio.as_str() {
+                    "" | "no" => "—".to_string(),
+                    track => track.to_string(),
+                },
+                |tr| {
+                    if tr.lang.is_empty() {
+                        tr.id.to_string()
+                    } else {
+                        tr.lang.to_ascii_uppercase()
+                    }
+                },
+            );
+            ghost(("audio", usize::from(audio_pop)), audio_pop, t)
+                .px(px(6.))
+                .gap(px(5.))
+                .child(icon_on_ghost(Icon::Audio, audio_col, t))
+                .child(
+                    div()
+                        .font_family(ThemeFonts::of(cx).mono)
+                        .text_size(t.text_sm)
+                        .child(audio),
+                )
+                .tooltip(m.act_tip(
+                    loc.pick(
+                        "音轨与输出设备 · 点击选择",
+                        "Audio Tracks & Output · Click to choose",
+                    ),
+                    "cycle_audio",
+                ))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.toggle_popover(PopoverKind::Audio, cx);
+                }))
+        } else {
+            icon_button(("audio", usize::from(audio_pop)), Icon::Audio, audio_pop, t)
+                .tooltip(m.act_tip(
+                    loc.pick("音轨与输出设备", "Audio Tracks & Output"),
+                    "cycle_audio",
+                ))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.toggle_popover(PopoverKind::Audio, cx);
+                }))
+        };
+        toks.push(DockToken::Item(
+            anchor_wrap(slot, audio_btn).into_any_element(),
+        ));
+    }
+
+    if vis.show_speed {
+        toks.push(DockToken::Item(
+            speed_button(model, state.speed, kind == Kind::Video, t, cx).into_any_element(),
+        ));
+    }
+
+    toks.push(DockToken::Separator);
+    toks.push(DockToken::Item(
+        render_volume(model, !vis.show_volume_bars, vis.compact, t, cx).into_any_element(),
+    ));
+
+    if vis.show_favorite
+        && let Some(fav) = render_favorite_button(model, m, t)
+    {
+        toks.push(DockToken::Item(fav));
+    }
+    if vis.show_info {
+        toks.push(DockToken::Item(render_info_button(model, m, t)));
+    }
+
+    if vis.show_plugin_toolbar
+        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, cx)
+    {
+        toks.push(DockToken::Separator);
+        toks.push(DockToken::Item(tb.into_any_element()));
+    }
+
+    toks.push(DockToken::Separator);
+    toks.push(DockToken::Item(render_more_button(model, m, kind, t)));
+    toks.push(DockToken::Item(render_fullscreen_button(model, m, t)));
+    toks
+}
+
+pub(super) fn build_photo_tokens(
+    model: &Entity<WindowShell>,
+    vis: DockVisibility,
+    t: ThemeTokens,
+    window: &Window,
+    cx: &App,
+) -> Vec<DockToken<AnyElement>> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let session = m.playback_view();
+    let state = session.state();
+    let cur_uri = session.current_media_uri();
+    let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(18);
+
+    toks.push(DockToken::Item(
+        step_button(model, "prev", -1, t, cx).into_any_element(),
+    ));
+    let (pos_str, total_str) = m.catalog().photo_counter_strings(
+        cur_uri.as_ref(),
+        session.current().is_some(),
+        session.current_uri().is_some(),
+    );
+    toks.push(DockToken::Item(
+        hstack(if vis.compact { 4. } else { 6. })
+            .px(px(if vis.compact { 4. } else { 6. }))
+            .font_family(ThemeFonts::of(cx).mono)
+            .text_size(t.text_md)
+            .child(div().text_color(t.text).child(pos_str))
+            .child(div().text_color(t.text_faint).child("/"))
+            .child(div().text_color(t.text_dim).child(total_str))
+            .into_any_element(),
+    ));
+    toks.push(DockToken::Item(
+        step_button(model, "next", 1, t, cx).into_any_element(),
+    ));
+
+    toks.push(DockToken::Spacer);
+
+    if vis.show_plugin_status
+        && let Some(status_el) = render_plugin_status_slot(model, cx)
+    {
+        toks.push(DockToken::Item(status_el.into_any_element()));
+        toks.push(DockToken::Separator);
+    }
+
+    let view = &m.active().image;
+    let at_min_zoom = view.zoom <= -3.99;
+    let at_max_zoom = view.zoom >= 5.99;
+    let scale_factor = window.scale_factor() as f64;
+    let (viewport, media) = m.image_geometry();
+    let pct_str = (viewport[0] > 0. && state.video_size.0 > 0)
+        .then(|| view.pixel_scale(viewport, media, scale_factor) * 100.)
+        .map_or_else(|| "—".to_string(), |p| format!("{p:.0}%"));
+    let zoom_out_btn = if at_min_zoom {
+        icon_button_disabled("zoom-out", Icon::Minus, false, t).tooltip(tip(
+            loc.pick("已达最小缩放比例", "Minimum zoom reached"),
+            None,
+        ))
+    } else {
+        icon_button("zoom-out", Icon::Minus, false, t)
+            .tooltip(m.act_tip(loc.pick("缩小", "Zoom Out"), "zoom_out"))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.zoom_out(&ZoomOut, w, cx);
+            }))
+    };
+    let zoom_in_btn = if at_max_zoom {
+        icon_button_disabled("zoom-in", Icon::Plus, false, t).tooltip(tip(
+            loc.pick("已达最大缩放比例", "Maximum zoom reached"),
+            None,
+        ))
+    } else {
+        icon_button("zoom-in", Icon::Plus, false, t)
+            .tooltip(m.act_tip(loc.pick("放大", "Zoom In"), "zoom_in"))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.zoom_in(&ZoomIn, w, cx);
+            }))
+    };
+    let mono_font = ThemeFonts::of(cx).mono;
+    toks.push(DockToken::Item(
+        hstack(if vis.compact { 1. } else { 2. })
+            .child(zoom_out_btn)
+            .when(vis.show_photo_zoom_pct, |d| {
+                d.child(
+                    div()
+                        .w(px(48.))
+                        .flex()
+                        .justify_center()
+                        .font_family(mono_font)
+                        .text_size(t.text_md)
+                        .text_color(t.text_dim)
+                        .child(pct_str),
+                )
+            })
+            .child(zoom_in_btn)
+            .into_any_element(),
+    ));
+
+    if vis.show_photo_fit {
+        let fit_on = !m.active().image.zoomed();
+        let fit_el = if fit_on {
+            icon_button_disabled(("fit", 1usize), Icon::Fit, true, t)
+                .tooltip(tip(
+                    loc.pick("当前已适应窗口", "Already fit to window"),
+                    None,
+                ))
+                .into_any_element()
+        } else {
+            icon_button(("fit", 0usize), Icon::Fit, false, t)
+                .tooltip(m.act_tip(loc.pick("适应窗口", "Fit to Window"), "fit_image"))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.fit_image(&FitImage, w, cx);
+                }))
+                .into_any_element()
+        };
+        toks.push(DockToken::Item(fit_el));
+    }
+
+    if vis.show_photo_actual {
+        toks.push(DockToken::Item(
+            text_button("actual", "1:1", t, cx)
+                .tooltip(m.act_tip(loc.pick("原始大小", "Actual Size"), "toggle_image_size"))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_image_size(&ToggleImageSize, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
+    if vis.show_photo_rotate {
+        toks.push(DockToken::Item(
+            icon_button("rotate", Icon::Rotate, false, t)
+                .tooltip(m.act_tip(loc.pick("顺时针旋转 90°", "Rotate 90° CW"), "rotate_cw"))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.rotate_cw(&RotateCw, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
+    if vis.show_photo_flip_h {
+        let (hflip, _) = session.display_flips();
+        toks.push(DockToken::Item(
+            icon_button(("hflip", usize::from(hflip)), Icon::FlipH, hflip, t)
+                .tooltip(m.act_tip(
+                    loc.pick("水平镜像翻转", "Flip Horizontally"),
+                    "toggle_hflip",
+                ))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_hflip(&ToggleHFlip, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
+    if vis.show_photo_filmstrip {
+        let strip_on = m.settings().photo_filmstrip;
+        toks.push(DockToken::Item(
+            icon_button(
+                ("filmstrip", usize::from(strip_on)),
+                Icon::Filmstrip,
+                strip_on,
+                t,
+            )
+            .tooltip(m.act_tip(
+                if strip_on {
+                    loc.pick("隐藏缩略图条", "Hide Filmstrip")
+                } else {
+                    loc.pick("显示缩略图条", "Show Filmstrip")
+                },
+                "toggle_filmstrip",
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
+            }))
+            .into_any_element(),
+        ));
+    }
+
+    if vis.show_favorite
+        && let Some(fav) = render_favorite_button(model, m, t)
+    {
+        toks.push(DockToken::Item(fav));
+    }
+    if vis.show_info {
+        toks.push(DockToken::Item(render_info_button(model, m, t)));
+    }
+
+    if vis.show_plugin_toolbar
+        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, cx)
+    {
+        toks.push(DockToken::Separator);
+        toks.push(DockToken::Item(tb.into_any_element()));
+    }
+
+    toks.push(DockToken::Separator);
+    toks.push(DockToken::Item(render_more_button(
+        model,
+        m,
+        Kind::Photo,
+        t,
+    )));
+    toks.push(DockToken::Item(render_fullscreen_button(model, m, t)));
+    toks
+}

@@ -4,14 +4,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 
 use super::{bordered_button, icon, icon_button, panel_header, tip};
 use crate::assets::Icon;
-use crate::theme::{ActiveLocale, FONT_MONO, ThemeTokens};
+use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
 pub(in crate::ui) type ModalCallback<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
 
@@ -89,6 +89,7 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
     entity: &Entity<V>,
     spec: ModalShellSpec<V>,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let weak = entity.downgrade();
     let (cancel_bd, cancel_x, cancel_btn) = (
@@ -107,7 +108,7 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
             let _ = weak_x.update(cx, |this, cx| cancel_x(this, w, cx));
         })
         .into_any_element();
-    let header = panel_header(spec.title, spec.header_hint, Some(close_btn), t);
+    let header = panel_header(spec.title, spec.header_hint, Some(close_btn), t, cx);
 
     let error_banner = spec.error.filter(|msg| !msg.trim().is_empty()).map(|msg| {
         div()
@@ -239,7 +240,9 @@ pub(in crate::ui) fn menu_row(
     shortcut: Option<SharedString>,
     active_accent: bool,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
         .id(id)
         .h(t.row_h)
@@ -275,7 +278,7 @@ pub(in crate::ui) fn menu_row(
             d.child(
                 div()
                     .flex_none()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_dim)
                     .child(key),

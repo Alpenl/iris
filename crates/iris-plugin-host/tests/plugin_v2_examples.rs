@@ -1,7 +1,7 @@
 //! Executable authoring examples are exercised as untrusted user packages
 //! strictly through the public [`PluginHost`] and [`WindowSession`] facade.
 use iris_api::{
-    LayoutItem, MediaKind, ThemeMode, Widget,
+    ChromeStyle, MediaKind, ThemeMode, Widget,
     v2::{
         HostEvent, Id, Manifest,
         source::{PlaybackSnapshot, TrackSummary},
@@ -160,76 +160,43 @@ fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &
     });
 }
 
-fn assert_layout_items_have_no_plugin_prefix(items: &[LayoutItem]) {
-    for item in items {
-        match item {
-            LayoutItem::ActionButton {
-                action, alt_action, ..
-            } => {
-                assert!(
-                    !action.starts_with("plugin:"),
-                    "plugin theme action must not use plugin: prefix: {action}"
-                );
-                if let Some(alt) = alt_action {
-                    assert!(
-                        !alt.starts_with("plugin:"),
-                        "plugin theme alt_action must not use plugin: prefix: {alt}"
-                    );
-                }
-            }
-            LayoutItem::Group { items, .. } => assert_layout_items_have_no_plugin_prefix(items),
-            _ => {}
-        }
-    }
-}
-
 fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession) {
     assert_eq!(host.control_stores_used(), 0);
-    let (theme, chrome) = manager.active_ui_overrides();
-    let theme = theme.unwrap_or_else(|| panic!("{name}: expected active UiThemeSpec"));
-    let chrome = chrome.unwrap_or_else(|| panic!("{name}: expected active ChromeLayoutSpec"));
-    let layout = chrome
-        .layout
-        .as_ref()
-        .unwrap_or_else(|| panic!("{name}: expected declarative chrome.layout"));
-    for bar in [
-        &layout.titlebar,
-        &layout.dock_video,
-        &layout.dock_audio,
-        &layout.dock_photo,
-        &layout.dock_fullscreen,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for row in &bar.rows {
-            assert_layout_items_have_no_plugin_prefix(row);
-        }
-    }
+    let theme = manager
+        .active_theme()
+        .unwrap_or_else(|| panic!("{name}: expected active UiThemeSpec"));
+    assert!(
+        theme
+            .danger
+            .as_deref()
+            .is_some_and(iris_api::is_valid_hex_color),
+        "{name}: expected valid danger hex color"
+    );
     match name {
         "cinema-ui" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert!(layout.dock_video.is_some());
+            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Floating));
+            assert_eq!(theme.danger.as_deref(), Some("#F87171"));
+            assert_eq!(theme.dock_bg.as_deref(), Some("#1E1813EB"));
         }
         "daylight-studio" => {
             assert_eq!(theme.mode, Some(ThemeMode::Light));
+            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Standard));
+            assert_eq!(theme.danger.as_deref(), Some("#DC2626"));
             assert!(theme.icons.len() >= 10);
-            assert!(layout.titlebar.is_some());
-            assert!(layout.dock_video.is_some());
-            assert!(layout.dock_photo.is_some());
         }
         "nordic-glass" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert_eq!(chrome.hide_titlebar, Some(true));
+            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Floating));
+            assert_eq!(theme.danger.as_deref(), Some("#F87171"));
+            assert_eq!(theme.dock_bg.as_deref(), Some("#131C28E6"));
             assert!(theme.icons.len() >= 10);
-            assert!(layout.dock_video.is_some());
-            assert!(layout.dock_fullscreen.is_some());
         }
         "pot-studio" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert_eq!(chrome.floating_dock, Some(false));
+            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::DualRow));
+            assert_eq!(theme.danger.as_deref(), Some("#F87171"));
             assert!(theme.icons.len() >= 10);
-            assert_eq!(layout.dock_video.as_ref().unwrap().rows.len(), 2);
         }
         other => panic!("unexpected theme example {other}"),
     }
@@ -271,7 +238,7 @@ fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
     }
 
     // Exercise all 4 zero-Wasm declarative themes through full host review & activation
-    // (runs Package::from_zip, validation::manifest, validate_safe_svg, and shell_layout).
+    // (runs Package::from_zip, validation::manifest, validate_safe_svg, and danger/style fields).
     for name in DECLARATIVE_THEME_EXAMPLES {
         let id = format!("example.{name}");
         let manifest_bytes = std::fs::read(root_dir.join(name).join("plugin.json")).unwrap();

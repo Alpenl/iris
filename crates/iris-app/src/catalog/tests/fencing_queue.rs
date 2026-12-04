@@ -11,12 +11,11 @@ use iris_api::v2::{
 use iris_api::{CommandSpec, SourceEntryKind, StatusBadge};
 use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{
-    CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, QueueOrder,
+    CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, QueueOrder, SidebarMode,
 };
 use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::playlist::PlaylistError;
-use iris_core::preset::SidebarMode;
 use iris_core::store::{QueueStoreError, Store};
 
 use super::CatalogRig;

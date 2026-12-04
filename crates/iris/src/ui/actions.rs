@@ -74,18 +74,11 @@ actions!(
         OpenPreviousMedia,
         OpenFile,
         OpenStreamUrl,
-        CyclePreset,
         ResetAppearance,
         ToggleFavorite,
         Quit
     ]
 );
-
-#[derive(Clone, PartialEq, Debug, Action)]
-#[action(namespace = iris, no_json)]
-pub(super) struct ActivatePreset {
-    pub(super) id: String,
-}
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = iris, no_json)]
@@ -161,7 +154,6 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "toggle_slideshow" => KeyBinding::new(key, ToggleSlideshow, Some(ctx)),
         "open_file" => KeyBinding::new(key, OpenFile, Some(ctx)),
         "open_url" => KeyBinding::new(key, OpenStreamUrl, Some(ctx)),
-        "cycle_preset" => KeyBinding::new(key, CyclePreset, Some(ctx)),
         "toggle_favorite" => KeyBinding::new(key, ToggleFavorite, Some(ctx)),
         "quit" => KeyBinding::new(key, Quit, Some(ctx)),
         "exit_fullscreen" => KeyBinding::new(key, ExitFullscreen, Some(ctx)),
@@ -201,22 +193,6 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
             _ => "Workspace && !Modal",
         };
         push_action_binding(&mut bindings, action, key, context);
-    }
-
-    for (preset_id, key) in keymap.preset_bindings() {
-        if keymap::reserved_shortcut(key).is_none()
-            && let Some(binding) = keymap::gpui_binding(key)
-            && gpui::Keystroke::parse(&binding).is_ok()
-            && let Some(ctx) = keymap::effective_gpui_context("Workspace", key)
-        {
-            bindings.push(KeyBinding::new(
-                &binding,
-                ActivatePreset {
-                    id: preset_id.to_string(),
-                },
-                Some(ctx),
-            ));
-        }
     }
 
     for (plugin_id, cmd_id, key) in keymap.plugin_bindings() {
@@ -331,7 +307,6 @@ impl WindowShell {
             "export_playlist" => self.prompt_export_playlist(window, cx),
             "copy_markers_markdown" => self.copy_markers_markdown(cx),
             "copy_markers_ffmetadata" => self.copy_markers_ffmetadata(cx),
-            "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
             "reset_appearance" => self.reset_appearance(window, cx),
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => cx.quit(),
@@ -415,8 +390,6 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::prev_item))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_stream_url_action))
-        .on_action(model_listener(model, WindowShell::cycle_preset_action))
-        .on_action(model_listener(model, WindowShell::activate_preset_action))
         .on_action(model_listener(
             model,
             WindowShell::trigger_plugin_command_action,
@@ -467,7 +440,6 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
             name: locale.pick("视图", "View").into(),
             items: vec![
                 MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
-                MenuItem::action(action_title(locale, "cycle_preset"), CyclePreset),
                 MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
                 MenuItem::separator(),
                 MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),

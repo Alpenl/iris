@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, FONT_UI, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
+use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
 /// Group name registered by every ghost button so its icon brightens on hover.
 const GHOST: &str = "ghost";
@@ -25,8 +25,6 @@ pub(in crate::ui) enum ButtonVariant {
     Primary,
     Secondary,
     Ghost,
-    /// Ghost button whose label stays in the accent color, including on hover.
-    GhostAccent,
     Danger,
 }
 
@@ -112,10 +110,11 @@ pub(super) fn text_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
     ghost(id, false, t)
         .px(px(6.))
-        .font_family(FONT_MONO)
+        .font_family(ThemeFonts::of(cx).mono)
         .text_size(t.text_sm)
         .child(label.into())
 }
@@ -173,10 +172,6 @@ pub(in crate::ui) fn button(
             .text_color(t.text_muted)
             .hover(|s| s.bg(t.hover).text_color(t.text))
             .active(|s| s.bg(t.selected)),
-        ButtonVariant::GhostAccent => base
-            .text_color(t.accent)
-            .hover(|s| s.bg(t.hover).text_color(t.accent))
-            .active(|s| s.bg(t.selected)),
         ButtonVariant::Danger => base
             .border_1()
             .bg(t.window_bg)
@@ -215,7 +210,9 @@ pub(in crate::ui) fn panel_header(
     hint: Option<SharedString>,
     trailing: Option<AnyElement>,
     t: ThemeTokens,
+    cx: &App,
 ) -> Div {
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
         .min_h(px((f32::from(t.control_h_md) + 10.).max(34.)))
         .flex_none()
@@ -247,7 +244,7 @@ pub(in crate::ui) fn panel_header(
                     d.child(
                         div()
                             .flex_none()
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font)
                             .text_size(t.text_sm)
                             .text_color(t.text_faint)
                             .child(hint),
@@ -296,6 +293,7 @@ pub(in crate::ui) fn tab_strip_item(
     badge: Option<SharedString>,
     active: bool,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -316,11 +314,16 @@ pub(in crate::ui) fn tab_strip_item(
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
         .child(div().min_w(px(0.)).truncate().child(label.into()))
-        .when_some(badge, |d, b| d.child(badge_pill(b, active, t)))
+        .when_some(badge, |d, b| d.child(badge_pill(b, active, t, cx)))
 }
 
-/// Compact monospace badge pill (`LIVE`, count, or preset status).
-pub(super) fn badge_pill(label: impl Into<SharedString>, accent: bool, t: ThemeTokens) -> Div {
+/// Compact monospace badge pill (`LIVE`, count, or theme status).
+pub(super) fn badge_pill(
+    label: impl Into<SharedString>,
+    accent: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
     div()
         .flex_none()
         .px(px(5.))
@@ -329,7 +332,7 @@ pub(super) fn badge_pill(label: impl Into<SharedString>, accent: bool, t: ThemeT
         .border_1()
         .border_color(if accent { t.accent } else { t.line })
         .bg(if accent { t.selected } else { t.window_bg })
-        .font_family(FONT_MONO)
+        .font_family(ThemeFonts::of(cx).mono)
         .text_size(t.text_xs)
         .text_color(if accent { t.accent } else { t.text_dim })
         .child(label.into())
@@ -363,6 +366,7 @@ struct Tip {
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = ThemeTokens::of(cx);
+        let fonts = ThemeFonts::of(cx);
         div().pt(px(SPACE_SM)).px(px(SPACE_SM)).pb(px(28.)).child(
             div()
                 .h(t.control_h_sm)
@@ -374,7 +378,7 @@ impl Render for Tip {
                 .bg(t.panel)
                 .border_1()
                 .border_color(t.line_strong)
-                .font_family(FONT_UI)
+                .font_family(fonts.ui)
                 .text_size(t.text_md)
                 .text_color(t.text)
                 .whitespace_nowrap()
@@ -382,7 +386,7 @@ impl Render for Tip {
                 .when_some(self.key.clone(), |d, key| {
                     d.child(
                         div()
-                            .font_family(FONT_MONO)
+                            .font_family(fonts.mono)
                             .text_size(t.text_sm)
                             .text_color(t.text_dim)
                             .child(key),

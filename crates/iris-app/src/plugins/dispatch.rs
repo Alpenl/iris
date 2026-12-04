@@ -218,9 +218,6 @@ impl PluginController {
             ActionKind::ToggleFullscreen => {
                 out.effects.push(PluginSideEffect::ToggleFullscreen);
             }
-            ActionKind::ActivatePreset { id } => {
-                out.effects.push(PluginSideEffect::ActivatePreset { id });
-            }
             ActionKind::ShowToast { message } => {
                 out.domain.modal_changed = true;
                 if self.modal.clear_submitting_for(&pid)

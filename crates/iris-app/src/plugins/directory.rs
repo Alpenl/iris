@@ -3,12 +3,136 @@
 
 use std::collections::BTreeSet;
 
-use iris_api::v2::Capability;
+use iris_api::v2::{Capability, Manifest};
+use iris_api::{ChromeStyle, UiThemeSpec};
 use iris_core::locale::UiLocale;
+use iris_core::settings::ResolvedChromeStyle;
 use iris_plugin_host::{PluginInfo, PluginRegistry, RegistryEntry, RegistryKind};
 
 use super::PluginController;
 use super::ports::PluginBatchOutcome;
+
+/// Maps a plugin-provided [`ChromeStyle`] hint to the host [`ResolvedChromeStyle`].
+pub const fn api_to_resolved_chrome_style(style: ChromeStyle) -> ResolvedChromeStyle {
+    match style {
+        ChromeStyle::Standard => ResolvedChromeStyle::Standard,
+        ChromeStyle::Floating => ResolvedChromeStyle::Floating,
+        ChromeStyle::DualRow => ResolvedChromeStyle::DualRow,
+    }
+}
+
+/// Selectable plugin theme entry exposed to Settings -> Appearance and Command Palette.
+///
+/// Only emitted for enabled plugins that BOTH declare a theme AND hold [`Capability::UiTheme`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginThemeOption {
+    pub plugin_id: String,
+    pub theme_id: String,
+    pub display_name: String,
+    pub preferred_chrome_style: Option<ResolvedChromeStyle>,
+}
+
+/// Theme capability and permission status for an installed plugin card in Settings -> Plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginThemeStatus {
+    /// Plugin does not declare a UI theme.
+    None,
+    /// Plugin declares a UI theme and holds an active [`Capability::UiTheme`] grant.
+    Granted { enabled: bool, active: bool },
+    /// Plugin declares a UI theme, but [`Capability::UiTheme`] has not been granted.
+    PermissionDenied,
+}
+
+fn manifest_of(info: &PluginInfo) -> Option<&Manifest> {
+    info.binding
+        .as_ref()
+        .map(|b| b.manifest.as_ref())
+        .or(info.manifest.as_deref())
+}
+
+/// Lists enabled plugins that BOTH declare a theme AND hold an active [`Capability::UiTheme`] grant.
+pub fn plugin_theme_options(plugins: &[PluginInfo]) -> Vec<PluginThemeOption> {
+    plugins
+        .iter()
+        .filter(|info| info.enabled && info.has_ui_theme_grant())
+        .filter_map(|info| {
+            let manifest = manifest_of(info)?;
+            let theme = manifest.theme.as_ref()?;
+            let display_name = theme
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let m = manifest.name.trim();
+                    (!m.is_empty()).then_some(m)
+                })
+                .unwrap_or(info.id.as_str())
+                .to_owned();
+            Some(PluginThemeOption {
+                plugin_id: info.id.clone(),
+                theme_id: format!("plugin:{}", info.id),
+                display_name,
+                preferred_chrome_style: theme
+                    .preferred_chrome_style
+                    .map(api_to_resolved_chrome_style),
+            })
+        })
+        .collect()
+}
+
+/// Returns the explicit theme grant/activation status of `info` relative to `active_theme_id`.
+pub fn plugin_theme_status_for(info: &PluginInfo, active_theme_id: &str) -> PluginThemeStatus {
+    if manifest_of(info).is_none_or(|m| m.theme.is_none()) {
+        return PluginThemeStatus::None;
+    }
+    if !info.has_ui_theme_grant() {
+        return PluginThemeStatus::PermissionDenied;
+    }
+    let active = active_theme_id
+        .strip_prefix("plugin:")
+        .is_some_and(|pid| pid.eq_ignore_ascii_case(&info.id));
+    PluginThemeStatus::Granted {
+        enabled: info.enabled,
+        active,
+    }
+}
+
+/// Resolves the best display name for an active plugin theme (falling back through
+/// runtime `UiThemeSpec::name`, manifest `theme.name`, manifest `name`, and `plugin_id`).
+pub(crate) fn plugin_theme_display_name(
+    plugins: &[PluginInfo],
+    plugin_id: &str,
+    active_spec: Option<&UiThemeSpec>,
+) -> String {
+    if let Some(name) = active_spec
+        .and_then(|s| s.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    if let Some(manifest) = plugins
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(plugin_id))
+        .and_then(manifest_of)
+    {
+        if let Some(name) = manifest
+            .theme
+            .as_ref()
+            .and_then(|t| t.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_owned();
+        }
+        let m = manifest.name.trim();
+        if !m.is_empty() {
+            return m.to_owned();
+        }
+    }
+    plugin_id.to_owned()
+}
 
 /// High-signal security capability buckets surfaced in the Plugin Capability Audit card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -288,7 +412,10 @@ mod tests {
         Installed, PluginInfo, PluginRegistry, PluginStatus, RegistryEntry, RegistryKind,
     };
 
-    use super::{AuditCapabilityGroup, capability_audit_groups, filtered_registry_entries};
+    use super::{
+        AuditCapabilityGroup, PluginThemeStatus, capability_audit_groups,
+        filtered_registry_entries, plugin_theme_options, plugin_theme_status_for,
+    };
 
     fn sample_registry() -> PluginRegistry {
         PluginRegistry {
@@ -414,5 +541,92 @@ mod tests {
         assert_eq!(count_for(AuditCapabilityGroup::PlaybackControl), 1);
         assert_eq!(count_for(AuditCapabilityGroup::AnnotationsWrite), 1);
         assert_eq!(count_for(AuditCapabilityGroup::UiTheme), 1);
+    }
+
+    #[test]
+    fn plugin_theme_options_requires_both_declared_theme_and_ui_theme_grant() {
+        use iris_core::settings::ResolvedChromeStyle;
+
+        let mk_theme_plugin = |id: &str, enabled: bool, has_theme: bool, granted_ui_theme: bool| {
+            let grants: Vec<Capability> = if granted_ui_theme {
+                vec![Capability::UiTheme]
+            } else {
+                Vec::new()
+            };
+            let installed: Installed = serde_json::from_value(serde_json::json!({
+                "plugin_id": id,
+                "installation_id": format!("inst-{id}"),
+                "digest": vec![0u8; 32],
+                "object": "",
+                "grants": grants,
+                "network": {}
+            }))
+            .expect("valid Installed");
+            let mut m_val = serde_json::json!({
+                "id": id,
+                "name": format!("Name {id}"),
+                "version": "0.1.0",
+                "protocol": 2,
+                "abi": 2,
+                "entry": "plugin.wasm",
+                "permissions": grants
+            });
+            if has_theme {
+                m_val["theme"] = serde_json::json!({
+                    "name": format!("Theme {id}"),
+                    "preferred_chrome_style": "floating"
+                });
+            }
+            let manifest: Manifest = serde_json::from_value(m_val).expect("valid Manifest");
+            PluginInfo {
+                id: id.into(),
+                enabled,
+                status: PluginStatus::Ready,
+                installed: Some(installed),
+                manifest: Some(Arc::new(manifest)),
+                binding: None,
+                sources: None,
+            }
+        };
+
+        let plugins = vec![
+            mk_theme_plugin("good.theme", true, true, true),
+            mk_theme_plugin("denied.theme", true, true, false),
+            mk_theme_plugin("disabled.theme", false, true, true),
+            mk_theme_plugin("no-theme.granted", true, false, true),
+        ];
+
+        let options = plugin_theme_options(&plugins);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].plugin_id, "good.theme");
+        assert_eq!(options[0].theme_id, "plugin:good.theme");
+        assert_eq!(options[0].display_name, "Theme good.theme");
+        assert_eq!(
+            options[0].preferred_chrome_style,
+            Some(ResolvedChromeStyle::Floating)
+        );
+
+        assert_eq!(
+            plugin_theme_status_for(&plugins[0], "plugin:good.theme"),
+            PluginThemeStatus::Granted {
+                enabled: true,
+                active: true,
+            }
+        );
+        assert_eq!(
+            plugin_theme_status_for(&plugins[1], "graphite"),
+            PluginThemeStatus::PermissionDenied
+        );
+        assert_eq!(
+            plugin_theme_status_for(&plugins[2], "graphite"),
+            PluginThemeStatus::Granted {
+                enabled: false,
+                active: false,
+            }
+        );
+        assert_eq!(
+            plugin_theme_status_for(&plugins[3], "graphite"),
+            PluginThemeStatus::None
+        );
     }
 }

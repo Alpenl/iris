@@ -28,12 +28,6 @@ pub(crate) fn single_line(value: &str, limit: usize) -> Result<(), ErrorCode> {
     }
     Ok(())
 }
-pub(crate) fn chrome(chrome: &iris_api::ChromeLayoutSpec) -> Result<(), ErrorCode> {
-    if let Some(layout) = &chrome.layout {
-        ui::shell_layout(layout)?;
-    }
-    Ok(())
-}
 pub(crate) fn manifest(manifest: &iris_api::v2::Manifest) -> Result<(), ErrorCode> {
     single_line(&manifest.name, 256)?;
     single_line(&manifest.version, 64)?;
@@ -62,9 +56,6 @@ pub(crate) fn manifest(manifest: &iris_api::v2::Manifest) -> Result<(), ErrorCod
     }
     if let Some(value) = &manifest.theme {
         theme(value)?;
-    }
-    if let Some(value) = &manifest.chrome {
-        chrome(value)?;
     }
     super::url_resolver::validate_declaration(&mut manifest.network.clone())?;
     for pattern in &manifest.url_patterns {
@@ -203,7 +194,6 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
         }
         SetSubtitleDelay { seconds } => finite(*seconds, -60., 60.),
-        ActivatePreset { id } => identifier(id),
         ShowToast { message } => text(message, 512),
         SetOverlay { nodes } => overlay(nodes, true),
         SetSidebar { panel } => {
@@ -293,15 +283,9 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             Ok(())
         }
-        SetTheme {
-            theme: value,
-            chrome: layout,
-        } => {
+        SetTheme { theme: value } => {
             if let Some(value) = value {
                 theme(value)?;
-            }
-            if let Some(layout) = layout {
-                chrome(layout)?;
             }
             Ok(())
         }
@@ -536,14 +520,21 @@ mod tests {
             Err(ErrorCode::InvalidArgument)
         );
         assert_eq!(
-            command(&HostCommand::ActivatePreset {
-                id: "review".into()
+            command(&HostCommand::SetTheme {
+                theme: Some(Box::new(iris_api::UiThemeSpec {
+                    danger: Some("#F87171".into()),
+                    preferred_chrome_style: Some(iris_api::ChromeStyle::Floating),
+                    ..Default::default()
+                })),
             }),
             Ok(())
         );
         assert_eq!(
-            command(&HostCommand::ActivatePreset {
-                id: "../bad".into()
+            command(&HostCommand::SetTheme {
+                theme: Some(Box::new(iris_api::UiThemeSpec {
+                    danger: Some("red".into()),
+                    ..Default::default()
+                })),
             }),
             Err(ErrorCode::InvalidArgument)
         );

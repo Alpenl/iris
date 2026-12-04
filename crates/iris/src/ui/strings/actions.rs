@@ -3,10 +3,8 @@
 
 use iris_core::keymap::{ActionCategory, ConflictTarget, KeymapScheme};
 use iris_core::locale::UiLocale;
-use iris_core::preset::PresetManager;
 
 use super::chrome::{media_info_label, open_stream_label};
-use super::presets::preset_name;
 
 pub(in crate::ui) const fn keymap_scheme_label(
     locale: UiLocale,
@@ -133,7 +131,6 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_info" => media_info_label(locale),
         "open_palette" => locale.pick("打开命令面板…", "Command Palette…"),
         "open_settings" => locale.pick("打开设置…", "Settings…"),
-        "cycle_preset" => locale.pick("切换工作区预设", "Cycle Workspace Preset"),
         "quit" => locale.pick("退出 Iris", "Quit Iris"),
         _ => locale.pick("快捷键操作", "Shortcut Action"),
     }
@@ -208,7 +205,6 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_info" => "info stats media codec fps xq xiangqing tongji",
         "open_palette" => "command palette ml minglingmianban",
         "open_settings" => "settings preferences sz shezhi",
-        "cycle_preset" => "preset workspace ys yushe",
         "quit" => "quit exit close tc tuichu",
         _ => "",
     }
@@ -227,23 +223,10 @@ fn reserved_shortcut_label(locale: UiLocale, action_id: &str) -> &'static str {
     }
 }
 
-pub(in crate::ui) fn describe_conflict(
-    locale: UiLocale,
-    target: &ConflictTarget,
-    presets: &PresetManager,
-) -> String {
+pub(in crate::ui) fn describe_conflict(locale: UiLocale, target: &ConflictTarget) -> String {
     match target {
         ConflictTarget::Reserved(id) => reserved_shortcut_label(locale, id).to_string(),
         ConflictTarget::Action(id) => action_title(locale, id).to_string(),
-        ConflictTarget::Preset(id) => {
-            let name = presets
-                .get(id)
-                .map_or(id.as_str(), |p| preset_name(locale, p));
-            match locale {
-                UiLocale::ZhHans => format!("工作区预设 ({name})"),
-                UiLocale::En => format!("Workspace Preset ({name})"),
-            }
-        }
         ConflictTarget::Plugin(plugin_ref) => match locale {
             UiLocale::ZhHans => format!("插件命令 ({plugin_ref})"),
             UiLocale::En => format!("Plugin Command ({plugin_ref})"),

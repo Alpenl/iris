@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{RenderImage, ScrollHandle, SharedString, UniformListScrollHandle};
-use iris_app::LayoutZone;
 use iris_core::keymap::ConflictTarget;
-use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
 use super::chrome::DirectoryPopup;
@@ -27,23 +25,21 @@ pub(crate) enum PopoverKind {
     Audio,
     Speed,
     More,
-    Presets,
+    PluginOverflow,
     Variants,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsTab {
+    General,
     Appearance,
-    Layout,
-    Presets,
     Playback,
     Tracks,
-    View,
-    Plugins,
     Shortcuts,
+    Plugins,
 }
 
-/// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `SavePreset`, `ConfirmUninstallPlugin`).
+/// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
     OpenUrl,
@@ -55,9 +51,6 @@ pub(crate) enum BuiltinDialog {
         color: Option<ColorLabel>,
     },
     InstallGithubPlugin,
-    SavePreset {
-        scope: PresetCaptureScope,
-    },
     ConfirmUninstallPlugin {
         plugin_id: String,
         plugin_name: String,
@@ -112,47 +105,6 @@ pub(super) struct ShortcutConflictInfo {
     pub(super) conflict_target: ConflictTarget,
 }
 
-/// Action picker tab in the Layout Editor's visual `ActionButton` builder.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum LayoutActionCategory {
-    #[default]
-    Playback,
-    AudioSub,
-    View,
-    Photo,
-    Files,
-    Window,
-    Plugins,
-}
-
-/// Working draft for creating or editing a custom `LayoutItem::ActionButton`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct LayoutActionDraft {
-    pub(super) editing_slot: Option<usize>,
-    pub(super) action: String,
-    pub(super) alt_action: Option<String>,
-    pub(super) icon: Option<String>,
-    pub(super) label_seed: String,
-    pub(super) priority: u8,
-    pub(super) picking_alt: bool,
-    pub(super) category: LayoutActionCategory,
-}
-
-impl Default for LayoutActionDraft {
-    fn default() -> Self {
-        Self {
-            editing_slot: None,
-            action: "take_screenshot".to_string(),
-            alt_action: None,
-            icon: Some("camera".to_string()),
-            label_seed: String::new(),
-            priority: 1,
-            picking_alt: false,
-            category: LayoutActionCategory::Playback,
-        }
-    }
-}
-
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
     pub(super) dir_popup: DirectoryPopup,
@@ -160,11 +112,6 @@ pub(super) struct OverlayState {
     pub(super) settings_tab: SettingsTab,
     pub(super) settings_search_index: Option<usize>,
     pub(super) settings_tab_kb_focused: bool,
-    pub(super) layout_editor_zone: LayoutZone,
-    pub(super) layout_editor_row: usize,
-    pub(super) layout_editor_selected_slot: Option<usize>,
-    pub(super) layout_action_builder_open: bool,
-    pub(super) layout_action_draft: LayoutActionDraft,
     pub(super) info_open: bool,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
@@ -186,14 +133,9 @@ impl Default for OverlayState {
         Self {
             dir_popup: DirectoryPopup::Hidden,
             settings_open: false,
-            settings_tab: SettingsTab::Appearance,
+            settings_tab: SettingsTab::General,
             settings_search_index: None,
             settings_tab_kb_focused: false,
-            layout_editor_zone: LayoutZone::DockVideo,
-            layout_editor_row: 0,
-            layout_editor_selected_slot: None,
-            layout_action_builder_open: false,
-            layout_action_draft: LayoutActionDraft::default(),
             info_open: false,
             popover: None,
             popover_index: None,
@@ -268,7 +210,6 @@ impl OverlayState {
         self.settings_open = false;
         self.settings_search_index = None;
         self.settings_tab_kb_focused = false;
-        self.layout_action_builder_open = false;
         self.palette_open = false;
         self.context_menu = None;
         self.context_menu_index = None;
@@ -293,7 +234,6 @@ impl OverlayState {
             self.settings_open = false;
             self.settings_search_index = None;
             self.settings_tab_kb_focused = false;
-            self.layout_action_builder_open = false;
             self.recording_shortcut = None;
         } else {
             self.open_settings(None);

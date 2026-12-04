@@ -13,7 +13,7 @@ use super::WindowShell;
 use super::kit::{icon_button, panel_header, tip};
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
+use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 pub(super) fn render_info_overlay(
     model: &Entity<WindowShell>,
@@ -24,6 +24,7 @@ pub(super) fn render_info_overlay(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
+    let mono_font = ThemeFonts::of(cx).mono;
     let stats = m.playback().cached_stats().cloned().unwrap_or_default();
     let kind = m.playback_view().kind();
     let video_color = stats.video_color_summary_text();
@@ -198,6 +199,7 @@ pub(super) fn render_info_overlay(
             video_hdr.then(|| SharedString::from("HDR")),
             Some(close_btn),
             t,
+            cx,
         ))
         .child(
             div()
@@ -220,7 +222,7 @@ pub(super) fn render_info_overlay(
                                 div()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .font_family(FONT_MONO)
+                                    .font_family(mono_font.clone())
                                     .text_color(t.text)
                                     .child(v),
                             )

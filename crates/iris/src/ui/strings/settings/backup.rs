@@ -1,5 +1,5 @@
 //! Bilingual (`zh-Hans` / `en`) copy for portable configuration backup & restore
-//! in Settings -> Appearance & General.
+//! in Settings -> General.
 
 use iris_core::backup::{BackupError, BackupSummary};
 use iris_core::locale::UiLocale;
@@ -10,8 +10,8 @@ pub(in crate::ui) const fn backup_section_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn backup_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "便携导出或导入设置、自定义预设、工具栏布局与快捷键（严格排除凭据库、插件密钥与观看历史）",
-        "Export or restore settings, custom presets, toolbar layout, and shortcuts (strictly excludes credentials, plugin secrets, and watch history)",
+        "便携导出或导入设置、快捷键与常驻书签（严格排除凭据库、插件密钥与观看历史）",
+        "Export or restore settings, shortcuts, and pinned bookmarks (strictly excludes credentials, plugin secrets, and watch history)",
     )
 }
 
@@ -66,15 +66,6 @@ pub(in crate::ui) fn restored_summary_toast(loc: UiLocale, summary: &BackupSumma
     if summary.has_settings {
         parts.push(loc.pick("设置", "settings").to_owned());
     }
-    if let Some(n) = summary.preset_count {
-        parts.push(match loc {
-            UiLocale::ZhHans => format!("{n} 个预设"),
-            UiLocale::En => format!("{n} preset(s)"),
-        });
-    }
-    if summary.has_layout {
-        parts.push(loc.pick("布局", "layout").to_owned());
-    }
     if let Some(n) = summary.keymap_override_count {
         parts.push(match loc {
             UiLocale::ZhHans => format!("快捷键（{n} 项覆写）"),
@@ -118,12 +109,6 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
         BackupError::InvalidSettings(_) => loc
             .pick("备份中的设置内容无效", "Invalid settings section in backup")
             .to_owned(),
-        BackupError::InvalidPresets(_) => loc
-            .pick(
-                "备份中的工作区预设内容无效",
-                "Invalid workspace presets section in backup",
-            )
-            .to_owned(),
         BackupError::InvalidKeymap(_) => loc
             .pick("备份中的快捷键配置无效", "Invalid keymap section in backup")
             .to_owned(),
@@ -131,12 +116,6 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
             .pick(
                 "备份中的书签内容无效或包含私密链接",
                 "Invalid bookmarks section or private URI in backup",
-            )
-            .to_owned(),
-        BackupError::InvalidLayout(_) => loc
-            .pick(
-                "备份中的工具栏布局校验失败",
-                "Invalid toolbar layout section in backup",
             )
             .to_owned(),
         BackupError::WriteBlocked(files) => {

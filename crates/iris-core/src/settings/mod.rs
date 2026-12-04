@@ -15,20 +15,21 @@ use parse::{
     WINDOW_HEIGHT, WINDOW_WIDTH, join_id_list, list_id, parse_bool, parse_finite,
     preserved_unknown_entries, sanitize_line_value, validate_conf_text,
 };
-use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_PRESET_ID, DEFAULT_THEME_ID};
+use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
 
 pub use parse::sanitize_sub_font;
 pub use types::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,
-    DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_LAYOUT_TEMPLATE,
-    DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
-    DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, Hwdec,
+    ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
+    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
+    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DeinterlaceMode, Hwdec,
     MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY,
     MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET,
     MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED,
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
-    MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat, Side,
-    SideButtonsMode, SubLang, VideoEqProfile, VideoWheel, WheelAction, sub_back_color_hex,
+    MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, ResolvedChromeStyle,
+    ScreenshotFormat, Side, SideButtonsMode, SubLang, VideoEqProfile, VideoWheel, WheelAction,
+    sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,20 +110,10 @@ pub struct Settings {
     pub photo_filmstrip: bool,
     /// Plugin IDs explicitly disabled by the user.
     pub disabled_plugins: Vec<String>,
-    /// Active UI color/chrome theme ID (built-in or plugin-provided).
+    /// Active UI visual theme ID (built-in or plugin-provided).
     pub theme_id: String,
-    /// Active workspace layout/scene preset ID.
-    pub active_preset: String,
-    /// Render the control bar as a floating dock even in windowed mode.
-    pub floating_dock: bool,
-    /// Hide the top window titlebar in windowed mode (hover top edge or use Esc / menu to restore).
-    pub hide_titlebar: bool,
-    /// Show media resolution and codec metadata in the titlebar.
-    pub show_titlebar_meta: bool,
-    /// Prefer compact control bar density.
-    pub compact_controls: bool,
-    /// Active built-in declarative shell layout template (`"iris_default"`, `"iina_floating"`, `"potplayer_dual"`, `"minimal"`).
-    pub layout_template: String,
+    /// Host chrome style preference (`auto`, `standard`, `floating`, or `dual_row`).
+    pub chrome_style: ChromeStylePreference,
     /// Viewport anchor position for transient OSD and toast banners.
     pub osd_anchor: OsdAnchor,
     /// Preferred audio output device name (`"auto"` by default).
@@ -148,7 +139,7 @@ impl Default for Settings {
         Self {
             directory_side: Side::Left,
             directory_width: DEFAULT_DIRECTORY_WIDTH,
-            directory_open: true,
+            directory_open: false,
             remember_window_size: true,
             window_width: None,
             window_height: None,
@@ -189,12 +180,7 @@ impl Default for Settings {
             photo_filmstrip: true,
             disabled_plugins: Vec::new(),
             theme_id: DEFAULT_THEME_ID.into(),
-            active_preset: DEFAULT_PRESET_ID.into(),
-            floating_dock: false,
-            hide_titlebar: false,
-            show_titlebar_meta: true,
-            compact_controls: false,
-            layout_template: DEFAULT_LAYOUT_TEMPLATE.into(),
+            chrome_style: ChromeStylePreference::Auto,
             osd_anchor: OsdAnchor::TopCenter,
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
             volume_boost: false,
@@ -571,12 +557,7 @@ const FIELDS: &[Field] = &[
     field!(photo_filmstrip: bool),
     field!(disabled_plugins: ids),
     field!(theme_id: text or DEFAULT_THEME_ID),
-    field!(active_preset: text or DEFAULT_PRESET_ID),
-    field!(floating_dock: bool),
-    field!(hide_titlebar: bool),
-    field!(show_titlebar_meta: bool),
-    field!(compact_controls: bool),
-    field!(layout_template: text or DEFAULT_LAYOUT_TEMPLATE),
+    field!(chrome_style: enum),
     field!(osd_anchor: enum),
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
     field!(volume_boost: bool),
@@ -615,8 +596,8 @@ fn saved_window_size(s: &Settings) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, ConfEnum,
-        DEFAULT_LAYOUT_TEMPLATE, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
+        AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
+        ChromeStylePreference, ConfEnum, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
         DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, FIELDS,
         Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
         MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY,
@@ -675,12 +656,7 @@ mod tests {
             photo_filmstrip: false,
             disabled_plugins: vec!["foo".into(), "bar".into()],
             theme_id: "oled".into(),
-            active_preset: "cinema".into(),
-            floating_dock: true,
-            hide_titlebar: true,
-            show_titlebar_meta: false,
-            compact_controls: true,
-            layout_template: "iina_floating".into(),
+            chrome_style: ChromeStylePreference::Floating,
             osd_anchor: OsdAnchor::BottomCenter,
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             volume_boost: true,
@@ -723,12 +699,7 @@ mod tests {
         assert_eq!(clamped.screenshot_format, ScreenshotFormat::Jpg);
         assert_eq!(clamped.volume, None);
         assert_eq!(clamped.theme_id, "graphite");
-        assert_eq!(clamped.active_preset, "default");
-        assert!(!clamped.floating_dock);
-        assert!(!clamped.hide_titlebar);
-        assert!(clamped.show_titlebar_meta);
-        assert!(!clamped.compact_controls);
-        assert_eq!(clamped.layout_template, DEFAULT_LAYOUT_TEMPLATE);
+        assert_eq!(clamped.chrome_style, ChromeStylePreference::Auto);
         assert_eq!(clamped.osd_anchor, OsdAnchor::TopCenter);
         assert_eq!(clamped.audio_device, "auto");
         assert!(!clamped.volume_boost);
@@ -815,7 +786,7 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
             text,
-            "directory_side = left\ndirectory_width = 288\ndirectory_open = true\n\
+            "directory_side = left\ndirectory_width = 288\ndirectory_open = false\n\
              remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\nvolume = 55\n\
              speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
@@ -826,9 +797,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\ntheme_id = graphite\nactive_preset = default\n\
-             floating_dock = false\nhide_titlebar = false\nshow_titlebar_meta = true\ncompact_controls = false\n\
-             layout_template = iris_default\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\ntheme_id = graphite\nchrome_style = auto\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_font_scale = 1.00\nauto_update = auto\nlocale = system\n"
         );
@@ -901,6 +870,21 @@ mod tests {
             AudioEqPreset::LateNight,
         ]);
         written(&[AppLocale::System, AppLocale::ZhHans, AppLocale::En]);
+        written(&[
+            ChromeStylePreference::Auto,
+            ChromeStylePreference::Standard,
+            ChromeStylePreference::Floating,
+            ChromeStylePreference::DualRow,
+        ]);
+        assert_eq!(
+            ChromeStylePreference::from_conf("follow_theme"),
+            Some(ChromeStylePreference::Auto)
+        );
+        assert_eq!(
+            ChromeStylePreference::from_conf("dual-row"),
+            Some(ChromeStylePreference::DualRow)
+        );
+        assert_eq!(ChromeStylePreference::DualRow.conf_name(), "dual_row");
         assert_eq!(AppLocale::System.conf_name(), "system");
         assert_eq!(AppLocale::ZhHans.conf_name(), "zh-hans");
         assert_eq!(AppLocale::En.conf_name(), "en");
@@ -943,12 +927,19 @@ mod tests {
         let file = dir.join("settings.conf");
         std::fs::write(
             &file,
-            "volume = 42\nfuture_hdr_mode = pq\nproxy_mode = manual\ndoh_resolvers = https://dns.test\nfuture_hdr_mode = hlg\nfuture_flag = true\n",
+            "volume = 42\nfuture_hdr_mode = pq\nproxy_mode = manual\ndoh_resolvers = https://dns.test\n\
+             active_preset = cinema\nfloating_dock = true\nhide_titlebar = true\n\
+             show_titlebar_meta = false\ncompact_controls = true\nlayout_template = iina_floating\n\
+             future_hdr_mode = hlg\nfuture_flag = true\n",
         )
         .unwrap();
 
-        let mut loaded = Settings::load_from(&file);
+        let checked = Settings::load_from_checked(&file);
+        assert!(!checked.write_blocked);
+        assert!(checked.error.is_none());
+        let mut loaded = checked.settings;
         assert_eq!(loaded.volume, Some(42.0));
+        assert_eq!(loaded.chrome_style, ChromeStylePreference::Auto);
         loaded.volume = Some(60.0);
         loaded.save_to(&file).unwrap();
 
@@ -957,8 +948,21 @@ mod tests {
         assert!(saved.contains("future_hdr_mode = hlg\n"));
         assert!(!saved.contains("future_hdr_mode = pq\n"));
         assert!(saved.contains("future_flag = true\n"));
-        assert!(!saved.contains("proxy_mode"));
-        assert!(!saved.contains("doh_resolvers"));
+        for retired in [
+            "proxy_mode",
+            "doh_resolvers",
+            "active_preset",
+            "floating_dock",
+            "hide_titlebar",
+            "show_titlebar_meta",
+            "compact_controls",
+            "layout_template",
+        ] {
+            assert!(
+                !saved.contains(retired),
+                "retired key `{retired}` must be stripped on save"
+            );
+        }
     }
 
     #[test]

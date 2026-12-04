@@ -6,10 +6,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
     prelude::FluentBuilder, px,
 };
+use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
-use iris_core::preset::SidebarMode;
 
 use super::WindowShell;
 use super::actions::OpenFile;
@@ -17,10 +17,15 @@ use super::kit::{badge_pill, icon};
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
-pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoElement + use<> {
+pub(super) fn render_audio_card(
+    m: &WindowShell,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let loc = m.ui_locale();
+    let mono_font = ThemeFonts::of(cx).mono;
     let session = m.playback_view();
     let st = session.state();
     let name = session
@@ -96,7 +101,7 @@ pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoEle
                 )
                 .child(
                     div()
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font)
                         .text_size(t.text_md)
                         .text_color(if st.is_live { t.accent } else { t.text_dim })
                         .child(status),
@@ -125,6 +130,7 @@ pub(super) fn render_empty_state(
     let open_local_key = m.key_hint("open_file");
     let open_url_key = m.key_hint("open_url");
     let confirm_recent = m.is_confirming("clear-recent");
+    let mono_font = ThemeFonts::of(cx).mono;
 
     let cta_btn = |id: &'static str,
                    glyph: Icon,
@@ -156,7 +162,7 @@ pub(super) fn render_empty_state(
             .when_some(key, |d, k| {
                 d.child(
                     div()
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font.clone())
                         .text_size(t.text_sm)
                         .text_color(t.text_dim)
                         .child(k),
@@ -341,7 +347,7 @@ pub(super) fn render_empty_state(
                                     if remote { t.accent } else { t.text_faint },
                                 ))
                                 .child(div().flex_1().min_w(px(0.)).truncate().child(label))
-                                .when_some(badge, |r, b| r.child(badge_pill(b, false, t)))
+                                .when_some(badge, |r, b| r.child(badge_pill(b, false, t, cx)))
                                 .on_click(model_listener(model, move |this, _, _, cx| {
                                     this.open_media_uri(&uri, stored_title.clone(), cx);
                                 }))
@@ -353,7 +359,7 @@ pub(super) fn render_empty_state(
 
 pub(super) fn render_photo_filmstrip(
     model: &Entity<WindowShell>,
-    fullscreen: bool,
+    _fullscreen: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<impl IntoElement> {
@@ -369,9 +375,9 @@ pub(super) fn render_photo_filmstrip(
         .saturating_sub(WINDOW / 2)
         .min(photos.len().saturating_sub(WINDOW));
     let slice = &photos[start..(start + WINDOW).min(photos.len())];
-    let floating_dock = fullscreen || m.effective_floating_dock();
+    let floating_dock = m.floating_dock_active();
     let bottom = if floating_dock && m.chrome.chrome_visible {
-        f32::from(t.dock_h) + 8.
+        m.effective_dock_height(t) + 12.
     } else {
         10.
     };

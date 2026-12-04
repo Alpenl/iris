@@ -1,6 +1,6 @@
 # 决策记录与路线图
 
-来源：2026-11-20 的长期规划讨论稿、对其逐条复核（对照本机 mpv 0.42 头文件、GPUI 0.2.2 源码、仓库代码和 `Cargo.lock`），以及 2026-11-22 的播放器体验完善、控制面插件系统落地与中期架构校准。这里只记录复核后成立、或明确拍板的结论；**每次决议背后的核心考量、候选方案对比与为什么这样取舍详见 [DISCUSSIONS.md](DISCUSSIONS.md)**；被复核否定的说法单独列在第 8 节，避免以后再被当成依据。
+来源：2026-11-20 的长期规划讨论稿、对其逐条复核（对照本机 mpv 0.42 头文件、GPUI 0.2.2 源码、仓库代码和 `Cargo.lock`）、2026-11-22 的播放器体验完善与控制面插件系统落地，以及 2026-12-04 的宿主 UI 壳层与插件外观收口（A1 + B2）。这里只记录复核后成立、或明确拍板的结论；**每次决议背后的核心考量、候选方案对比与为什么这样取舍详见 [DISCUSSIONS.md](DISCUSSIONS.md)**；被复核否定的说法单独列在第 8 节，避免以后再被当成依据。
 
 状态：**已完成** / **进行中** / **计划**（已同意，未开始）/ **待决**（需要用户决定）。
 
@@ -11,11 +11,11 @@
 | 1.1 | 定位：高性能本地照片 / 视频 / 音频播放器内核 + 高自由度控制面、界面形态与虚拟数据源插件扩展。本体默认保持克制与视觉一致，解码与色彩渲染由内核独占；本地内核只留通用网络流传输与安全凭据底座，所有具体远程存储协议（含官方标配 WebDAV）一律由插件实现。 | 方向已定 |
 | 1.2 | 插件系统演进：MVP 阶段先把播放器本体做扎实；v1 曾验证 JSON-lines stdio 原型，现已由 [PLUGIN_V2_DECISIONS.md](PLUGIN_V2_DECISIONS.md) 取代并统一升级为 **`protocol: 2 / ABI: 2`（Wasmtime 沙箱 + 官方 Wasm 包 `iris.guides` / `iris.webdav` + 宿主单向隔离边界）**，同时 `A-B 循环` 回归播放内核原生能力。 | 已被 `PLUGIN_V2_DECISIONS.md` 取代（现为 `protocol: 2`） |
 | 1.3 | 插件只在控制面、虚拟数据源与参数化工作台工作，**不经手实时像素数据**；像素管线由内核独占。 | 已落实 |
-| 1.4 | 界面的渲染管线与焦点纪律由内核掌握，插件通过统一的 `Widget` 控件树（侧栏面板与异步校验弹窗共用）、`StatusBadge`、`ToolbarButton`、`OverlayNode` 视口叠层、`UiThemeSpec`/`ChromeLayoutSpec`（允许自由定制配色、圆角/栏高与 `hide_titlebar` 无边框影院窗，宿主提供顶缘悬浮唤醒、视口拖拽与对比度逃生护栏）及支持动态多实例管理的 `MediaSource`（`SetSources` / `SourceManage`）契约与宿主通信。 | 已落实 |
+| 1.4 | 界面的渲染管线、焦点纪律与不可变核心锚点由宿主内核独占（左上 `SidebarToggle`、右上永久钉死 `Settings`、空态隐藏纯媒体底栏、首次启动默认收起侧栏、6 标签设置中心与窄窗 `MoreMenu` 动态溢出兜底）；外观严格收口为 `Theme`（纯视觉皮肤 `UiThemeSpec` + 可选 `preferred_chrome_style` 建议，须显式授予 `UiTheme` 权限）× `ChromeStyle`（`Standard` / `Floating` / `DualRow`，单一优先级 `用户显式选择 > 主题建议 > Standard`）双正交轴，退役 `ChromeLayoutSpec`、`hide_titlebar`、`ShellLayoutSpec`、`layout.json`、`layout_editor` 与 `PresetManager`/`PresetRuntime`。插件仅通过加固后的声明式槽位与宿主通信：`Widget` 控件树（`UiSidebar` 与 `UiModal` 共用）、`UiStatus`（最多可见 2 枚 + `+N` 提示）、`UiToolbar`（最多可见 4 枚 + `+N` 溢出浮层）、`UiOverlay` / `TimedOverlay` 视口叠层（含任意斜线 `OverlayNode::Line` 与大面积 `Box` 填充透明度 ≤ 0.75 封顶）、受分层对比度与保色相护栏约束且统一经 `ThemeFonts` 渲染的 `UiThemeSpec`，以及支持动态多实例管理的 `MediaSource`（`SetSources` / `SourceManage`）。 | 已落实（A1 + B2） |
 | 1.5 | 不做多轨合成的非线性剪辑；mpv 是单管线前向播放，做不了。 | 方向已定 |
 | 1.6 | UI 发语义化命令 → 会话改状态 → 语义事件 → UI 重绘；UI 不直接使用 mpv 属性（渲染层仅持窄能力 `RenderHandle`）；坐标换算显式建模；机制和策略分开。 | 已收口到 `Session` / `RenderHandle` / `geometry.rs` / `input.rs` / `plugin_v2/` |
 | 1.7 | 当前不做：Lua/JS 脚本引擎、SQLite 媒体库、Linux 移植。外部扩展已演进为受控 Wasmtime 沙箱（详见 [PLUGIN_V2_DECISIONS.md](PLUGIN_V2_DECISIONS.md)），取消旧版无沙箱 Python/stdio 子进程模型。 | 已更新（见 `PLUGIN_V2_DECISIONS.md`） |
-| 1.8 | 本体默认界面保持方向 C 的配色和整体风格（细节参照 Zed 和 Sooty：默认直角、36px 标题栏、44px 单行工具栏、60fps 跟手拖拽时间轴、16px SVG、可调宽虚拟滚动侧栏），但**不以此限制插件的定制自由度**；圆角与栏高经 `ThemeTokens` 统一封装进 `ui/kit/` 原语。照片的缩放比例按原始像素算，1:1 即 100%。 | 已完成（2026-11-23 Windows 11 双屏实机核验通过；macOS 本轮新界面人工走查待补） |
+| 1.8 | 本体默认界面保持方向 C 的配色与克制风格（细节参照 Zed 和 Sooty：默认直角、36px 标题栏、44px 单行纯媒体底栏、60fps 跟手拖拽时间轴、16px SVG、可调宽单顶栏虚拟滚动侧栏），圆角、栏高、色彩与字体分别经 `ThemeTokens`（含分层对比度与保色相 `accent`/`danger` 护栏，保留 `dock_bg`/`overlay` 半透明）和 `ThemeFonts` 统一封装进 `ui/kit/` 原语；外观由 `Theme × ChromeStyle`（`Standard` / `Floating` / `DualRow`）双正交轴决定，`Floating` 仅在侧栏收起时顶缘悬浮唤醒、展开侧栏自动停靠避让标题栏，且宿主核心锚点永不漂移或消失。照片的缩放比例按原始像素算，1:1 即 100%。 | 已完成（A1 + B2 壳层与外观收口待双平台实机走查；历史 2026-11-23 Windows 11 双屏核验见 `TESTING.md`） |
 
 ## 2. 技术栈与依赖
 
@@ -72,7 +72,8 @@
 | 4.5 | 拆出 `iris-core`（无头内核）；UI 只发语义命令，不定义假想 `MediaBackend`。 | 已完成 |
 | 4.6 | 成熟播放器细节打磨：可调宽虚拟目录、搜索与排序、子目录导航、设置面板、60fps 跟手进度条与章节标记、连续音量条、音频支持、字幕自动加载与偏移、画面比例/旋转/翻转/截图、防休眠、窗口置顶、独立轻量 OSD、右键菜单、媒体信息与 EXIF、照片缩略图底条、macOS 捏合缩放与媒体键。 | 已完成（2026-11-22，CI 双端通过） |
 | 4.7 | 落地统一控制面与矢量叠加面插件运行时：`iris-api` 无头协议 crate（`PROTOCOL_VERSION = 1`）、`PluginManager` 与外部 stdio 子进程运行时、内置官方插件与外部参考插件。 | 已完成（2026-11-22） |
-| 4.8 | 中期方向校准、工作区预设重塑与全远程协议插件化收口（见 `DISCUSSIONS.md`）。HTTP(S) 播放通过会话专属 `PlaybackRelay`，内部仍用结构化 libmpv 命令。WebDAV 按标准插件协议实现，凭据按作用域存入系统安全凭据库。工作区预设保护个人基线，统一 `MediaUri`、`CatalogItem`、`PlayQueue` 和 `Store`。生产代码行数由 `check-project.py` 按 650 行提示、850 行上限检查。 | 已完成 |
+| 4.8 | 中期方向校准与全远程协议插件化收口（见 `DISCUSSIONS.md`）。HTTP(S) 播放通过会话专属 `PlaybackRelay`，内部仍用结构化 libmpv 命令。WebDAV 按标准插件协议实现，凭据按作用域存入系统安全凭据库，统一 `MediaUri`、`CatalogItem`、`PlayQueue` 和 `Store`。生产代码行数由 `check-project.py` 按 650 行提示、850 行上限检查（同期引入的工作区预设子系统已于 4.9 退役）。 | 已完成 |
+| 4.9 | 宿主 UI 壳层与插件外观收口（A1 + B2）：退役 `PresetManager`/`PresetRuntime`、`layout.json`、`ShellLayoutSpec`、`ChromeLayoutSpec` 与 `layout_editor`，外观收敛为 `Theme`（纯视觉 `UiThemeSpec` + 可选 `preferred_chrome_style`）× `ChromeStyle`（`Standard` / `Floating` / `DualRow`）双正交轴；固化宿主不可变核心锚点（左上 `SidebarToggle`、右上永久 `Settings`、空态隐藏底栏、首启收起侧栏、6 标签设置与窄窗 `MoreMenu` 动态溢出）；加固插件 UI 槽位（`UiStatus` ≤ 2、`UiToolbar` ≤ 4 + 溢出浮层、分层对比度与保色相护栏、斜线 `Line`、大面积 `Box` 透明度封顶与 `ThemeFonts`）并建立三层验证闭环。 | 已完成（待双平台 CI 与实机走查） |
 
 ## 5. 许可：路线 B
 
@@ -135,12 +136,13 @@
 
 - **v0.1 基础内核验收**（2026-11-21）：打开方式、视频精确跳转与重播、照片缩放平移与色彩/方向/超大图修补、音轨字幕、自然排序目录、全屏字幕避让、设置落盘、Windows D3D11 原生合成、LGPL 源码自建 SDK 与未签名本地包。
 - **成熟播放器体验完善**（2026-11-22）：可调宽虚拟化目录、搜索/排序/子目录导航、窗内设置中心、60fps 跟手时间轴与章节刻度、连续音量条、音频播放卡片、外挂字幕模糊自动加载与延迟调节、画面比例/旋转/镜像/截图、防休眠、窗口置顶、独立轻量 OSD、右键上下文菜单、媒体详情与 EXIF、照片内存缩略图底条、macOS 原生捏合缩放与媒体键。
-- **模块化工作台、全插件化远程数据源与中期工程收敛**（2026-11-22，后于 `0.0.2` 统一演进为 `protocol: 2`）：`PresetManager` + `PresetRuntime`（`1B+` 稀疏补丁与个人基线自动回正）、`Keymap` 多方案与 `!TextInput` 打字安全防火墙、`ThemeTokens` GPUI 全局令牌与无标题栏三重安全护栏、三元 `MediaUri`（`Local | HttpUrl | Plugin`）+ 统一 `CatalogItem` + 独立 `PlayQueue` + 单表 `Store`、慢速共享盘免 `stat` 扫描、`mpv_command_node_async` 零注入远程流直通、`CredentialVault` 系统凭据分桶托管、`photo::probe_bytes` 远程照片色彩与方向探测、音频输出设备切换、画面均衡器、缓冲条/直播状态 UI；原 v1 插件底座与示例已于 `0.0.2` 统一切换为 Wasm `protocol: 2`（官方包 `iris.guides`、`iris.webdav`，原生 `Session` A-B 循环，以及 `examples/plugins/{cinema-ui,watch-stats,virtual-audio,bilibili,baidupan}`）。
+- **全插件化远程数据源与中期工程收敛**（2026-11-22，后于 `0.0.2` 统一演进为 `protocol: 2`）：`Keymap` 多方案与 `!TextInput` 打字安全防火墙、`ThemeTokens` GPUI 全局令牌、三元 `MediaUri`（`Local | HttpUrl | Plugin`）+ 统一 `CatalogItem` + 独立 `PlayQueue` + 单表 `Store`、慢速共享盘免 `stat` 扫描、`mpv_command_node_async` 零注入远程流直通、`CredentialVault` 系统凭据分桶托管、`photo::probe_bytes` 远程照片色彩与方向探测、音频输出设备切换、画面均衡器、缓冲条/直播状态 UI；原 v1 插件底座与示例已于 `0.0.2` 统一切换为 Wasm `protocol: 2`（官方包 `iris.guides`、`iris.webdav`，原生 `Session` A-B 循环，以及 `examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,watch-stats,virtual-audio}`）；同期试验的 `PresetManager`/`PresetRuntime` 与 `hide_titlebar` 无边框方案已于下方 A1 + B2 阶段退役。
+- **宿主 UI 壳层与插件外观收口（A1 + B2，2026-12-04）**：彻底退役 `PresetManager`/`PresetRuntime`、`layout.json`、`ShellLayoutSpec`、`ChromeLayoutSpec`、`hide_titlebar` 与 `layout_editor`，`settings.conf` 将 6 个旧键（`active_preset`、`floating_dock`、`hide_titlebar`、`show_titlebar_meta`、`compact_controls`、`layout_template`）登记入 `RETIRED_KEYS` 保持零报错前向兼容（保存时自动清理且保留未知扩展键），便携备份收敛为 `settings_conf` / `keymap_json` / `bookmarks` 三段。宿主固化不可变核心锚点（左上 `SidebarToggle`、右上永久 `Settings`、空态隐藏纯媒体底栏、首次启动默认收起侧栏、单顶栏侧栏、6 标签设置中心与基于 `DockVisibility` 的窄窗 `MoreMenu` 动态溢出），外观按 `Theme × ChromeStyle`（`用户显式 > 主题建议 > Standard`，`Floating` 展开侧栏时自动停靠）两正交轴驱动；插件 UI 槽位全面加固（`UiTheme` 显式授权、3 态 `SetTheme`、`UiStatus` ≤ 2、`UiToolbar` ≤ 4 + `PluginOverflow`、分层对比度与保色相 `accent`/`danger` 护栏、保留 `dock_bg`/`overlay` 半透明、全仓 `ThemeFonts`、任意斜线 `OverlayNode::Line`、大面积 `Box` 填充透明度 ≤ 0.75 封顶及 `TimedOverlay` 矢量定位修复）。
 
 ## 10. 待决问题
 
 - **版权安排**：许可证已定为 `MIT OR Apache-2.0`；是否需要 CLA 或版权归属安排仍待决（5.9）。
-- **macOS 新功能实机走查**：Windows 11 双屏实体机已于 2026-11-23 完成全量 72 项测试、三套 Clippy、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发、`1B+` 稀疏预设、`iris.webdav`（Windows 凭据管理器）及外部插件/无边框护栏实测核销（见 `TESTING.md`）；macOS 侧的触控板双指捏合、系统媒体键以及中期重构后的 GUI 仍待在实体 Mac 上人工点验。
+- **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 壳层与插件外观收口后的双平台实窗回归（含 `scripts/plugin-ui-harness.py`）以及 macOS 侧的触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
 - **最低系统版本**：打包脚本当前以 macOS 11 为构建目标；实际支持下限仍需对应系统验证。
 - **商业模式**：是否走 Open-Core，仍未决定。
 - **正式分发签名**：`scripts/release/package.py` 与发行工作流已实现未签名本地包（`--mode local`）及正式签名发布模式（`--mode release`：macOS Developer ID 逐项签名与 `notarytool` 公证装订、Windows Authenticode 签名）；实际产出已签名发行包需提供对应发行证书凭据。

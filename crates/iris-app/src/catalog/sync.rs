@@ -4,12 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use iris_core::catalog::{
-    CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, filter_catalog_items,
+    CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, SidebarMode, filter_catalog_items,
     sort_catalog_items_with_order,
 };
 use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
-use iris_core::preset::SidebarMode;
 use iris_plugin_host::catalog_item_from_source_entry;
 
 use super::{CatalogController, DirRow};

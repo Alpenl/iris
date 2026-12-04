@@ -1,6 +1,6 @@
 # 2026-11-24 · 插件系统 v2 战略转向与决策记录
 
-> **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
+> **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`），并于 2026-12-04（A1 + B2）完成主题契约收敛与多插件 UI 槽位加固（见 §4.7）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
 > 本文记录方向、取舍及复审结论；接口、配额、错误语义、迁移顺序与验收矩阵以 [PLUGIN_V2_ARCHITECTURE.md](PLUGIN_V2_ARCHITECTURE.md) 为准。开发入口的实现和验证记录见 [PLUGIN_V2_IMPLEMENTATION.md](PLUGIN_V2_IMPLEMENTATION.md)；未记录通过的契约仍待验收，性能目标不是实测结果。
 
 ## 一、为何提前建设插件 v2
@@ -17,7 +17,7 @@
 
 1. **远程存储与媒体服务连接器**：WebDAV、OpenList、S3/R2、SMB/SFTP、Emby/Jellyfin/Plex、Immich、云盘与在线音视频服务。
 2. **实用扩展**：字幕搜索/翻译/转写、时间轴弹幕与歌词、审片标记导出、切片、同步观影、观看进度同步。
-3. **外观扩展**：保留现有声明式控件、主题与布局能力；主题改为单一激活槽，避免多插件按字典序混合覆盖。新增视觉能力服务于媒体工作流，不开放实时像素管线或任意原生 UI 代码。
+3. **外观扩展**：保留声明式控件槽位与纯视觉主题能力（`UiThemeSpec`），**移除插件壳层布局覆写（`Manifest.chrome` / `ChromeLayoutSpec` / `ShellLayoutSpec`）与预设切换指令（`ActivatePreset`）**；主题保持需 `UiTheme` 授权的单一激活槽并由宿主按 `Theme × ChromeStyle` 统一仲裁，避免多插件混合覆盖或破坏宿主核心锚点。新增视觉能力服务于媒体工作流，不开放实时像素管线或任意原生 UI 代码。
 
 这些是能力方向，不构成对某网站、任意编解码格式或任意硬件的兼容保证。
 
@@ -129,6 +129,20 @@ ABI 明确 wasm32 内存模型、UTF-8 JSON 控制编码、`u64 (ptr, len)` 布�
 
 1. `scripts/build-official-plugins.py` 将 SHA-256 锁定的 `linux/amd64` 镜像（`rust:1.100.0-slim-bookworm@sha256:5d3170f8660a07782d5ff42abc55601d2df51d49e5397a8f22247341a658e128`）定为唯一规范构建环境：Linux `x86_64` 直接原生构建，macOS（Intel / Apple Silicon）与 Windows 自动调度 Docker/Podman `linux/amd64` 容器（Windows 无容器时自动回退 WSL2 `x86_64`），任何开发主机均可重建出与仓库逐字节一致的 `.irisplugin` 产物。
 2. 移除 `--verify-embedded` 的平台跳过分支：`check.yml` 与 `release-build.yml` 先在锁定 `linux/amd64` 容器内从源码重编并逐字节比对 `Resources/Plugins`，再将重编产物分发至 macOS（ARM64 / Intel）与 Windows 节点执行逐字节归档比对、本机无宿主路径泄漏编译检查及 `pulley64` 运行时自检。
+
+### 4.7 外观主题契约收敛与多插件 UI 槽位护栏（A1 + B2，2026-12-04）
+
+为消除插件布局覆写与宿主壳层之间的状态冲突、无边框遮挡及多插件槽位膨胀，外观与 UI 协议在 `protocol: 2` 内收敛如下：
+
+1. **纯视觉 `UiThemeSpec`（移除壳层拓扑与预设指令）**：
+   - `UiThemeSpec` 保留视觉色彩、字号/密度、栏高/圆角与大小写不敏感校验的安全子集 SVG 图标覆盖，新增显式危警示色 `danger` 与界面样式建议 `preferred_chrome_style: Option<ChromeStyle>`（`standard` / `floating` / `dual_row`）；移除 `UiThemeSpec.border_width`、`Manifest.chrome`、`ChromeLayoutSpec`、`ShellLayoutSpec` 与 `HostCommand::ActivatePreset`。
+   - `HostCommand::SetTheme` 收敛为 `SetTheme { theme: Option<Box<UiThemeSpec>> }`；无 `entry` 的纯声明式包仅校验 `theme` 非空。界面样式由宿主按单一优先级 `用户显式选择 > 活跃主题 preferred_chrome_style > Standard` 决定，核心锚点（左上 `SidebarToggle`、右上永久 `Settings`、空态隐藏底栏等）不可被插件移除或遮挡。
+2. **`UiTheme` 显式授权与 3 态运行期 `SetTheme` 语义**：
+   - 激活或切换插件主题必须具备 `Capability::UiTheme` 授权；设置页仅展示已授权插件，`WindowSession::select_theme` 对未授权目标返回 `Err(ErrorCode::Denied)` 且宿主显式报错、不静默吞错。
+   - 宿主槽位采用 3 态机 `ThemeSlotState::{Manifest, Runtime(Slot), Cleared}`：`SetTheme { theme: Some(_) }` 进入 `Runtime` 覆盖；`SetTheme { theme: None }` 进入 `Cleared` 彻底清空（不再意外回滚至 `manifest.theme`）；仅在重绑或重载时恢复 `Manifest`。非选中主题插件调用 `SetTheme` 仍受 500ms 限流并更新自身槽位，但仅当 `is_selected && changed` 时才置 `dirty.theme = true` 触发主窗口重绘。
+3. **多插件可见上限与渲染护栏**：
+   - 底栏槽位实施硬性可见上限：`UiStatus` 最多可见 **2** 枚（超限合并 `+N` 提示），`UiToolbar` 最多可见 **4** 枚（超限自动收纳至 `+N` 触发的 `PluginOverflow` 浮层），元素 ID 绑定 `plugin_id` 防止跨插件冲突。
+   - 主题令牌实施分层对比度与保色相 `accent`/`danger` 搜索（保留 `dock_bg`/`overlay` 半透明、全仓字体统一走 `ThemeFonts`）；视口叠层支持任意斜线 `OverlayNode::Line`，对大面积 `OverlayNode::Box`（`w * h > 0.65`）将填充透明度封顶至 `≤ 0.75`，钳位 `OverlayNode::Button` 防裁切，并消除 `TimedOverlay` 矢量节点的双重偏移。
 
 ## 五、存量内置插件：二拆一升与原子切换
 

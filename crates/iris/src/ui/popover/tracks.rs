@@ -73,6 +73,7 @@ pub(super) fn render_sub_popover(
                         false,
                         false,
                         t,
+                        cx,
                     )
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         let out = this.app.playback_mut().select_subtitle(id);
@@ -124,6 +125,7 @@ pub(super) fn render_sub_popover(
             loc.pick("字幕轨道", "Subtitles"),
             sub_hint,
             t,
+            cx,
         ))
         .child(
             select_row(
@@ -138,6 +140,7 @@ pub(super) fn render_sub_popover(
                 false,
                 false,
                 t,
+                cx,
             )
             .border_b_1()
             .border_color(t.line)
@@ -170,6 +173,7 @@ pub(super) fn render_sub_popover(
                     delay.abs() > 0.001,
                     loc,
                     t,
+                    cx,
                     model_listener(model, |this, _, _, cx| {
                         let out = this.app.playback_mut().adjust_sub_delay(-0.1);
                         this.apply_playback_action(out, cx);
@@ -209,6 +213,7 @@ pub(super) fn render_sub_popover(
                     sub_pos != DEFAULT_SUB_POS,
                     loc,
                     t,
+                    cx,
                     model_listener(model, |this, _, _, cx| {
                         let (out, wb) = this.app.step_sub_pos(-5);
                         this.apply_playback_action(out, cx);
@@ -304,6 +309,7 @@ pub(super) fn render_audio_popover(
             false,
             false,
             t,
+            cx,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             let out = this.app.playback_mut().select_audio(id);
@@ -349,20 +355,29 @@ pub(super) fn render_audio_popover(
             let dev_name = dev.name.clone();
             let dev_label = super::super::strings::chrome::audio_device_label(loc, &dev, false);
             let osd_label = dev_label.clone();
-            select_row(("audio-dev", i), dev_label, None, active, false, false, t)
-                .text_size(t.text_sm)
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    let loc = this.ui_locale();
-                    let (playback_out, wb) = this.app.set_audio_device(dev_name.clone());
-                    this.apply_playback_action(playback_out, cx);
-                    this.overlays.popover = None;
-                    this.show_osd(
-                        format!("{} · {osd_label}", loc.pick("音频输出", "Audio Output")),
-                        cx,
-                    );
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }))
+            select_row(
+                ("audio-dev", i),
+                dev_label,
+                None,
+                active,
+                false,
+                false,
+                t,
+                cx,
+            )
+            .text_size(t.text_sm)
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                let loc = this.ui_locale();
+                let (playback_out, wb) = this.app.set_audio_device(dev_name.clone());
+                this.apply_playback_action(playback_out, cx);
+                this.overlays.popover = None;
+                this.show_osd(
+                    format!("{} · {osd_label}", loc.pick("音频输出", "Audio Output")),
+                    cx,
+                );
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }))
         });
 
     let channel_opts = audio_channels_options(loc);
@@ -377,6 +392,7 @@ pub(super) fn render_audio_popover(
             loc.pick("音轨", "Audio Tracks"),
             audio_hint,
             t,
+            cx,
         ))
         .child(
             div()
@@ -400,6 +416,7 @@ pub(super) fn render_audio_popover(
                     audio_delay.abs() > 0.001,
                     loc,
                     t,
+                    cx,
                     model_listener(model, |this, _, _, cx| {
                         let out = this.app.playback_mut().adjust_audio_delay(-0.05);
                         this.apply_playback_action(out, cx);

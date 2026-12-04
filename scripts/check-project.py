@@ -953,7 +953,8 @@ def main():
                 f"{manifest_path}: missing SDK source",
             )
         else:
-            _require(bool(plugin_data.get("theme") or plugin_data.get("chrome")), f"{manifest_path}: missing declarative theme")
+            _require(bool(plugin_data.get("theme")), f"{manifest_path}: missing declarative theme")
+            _require("chrome" not in plugin_data, f"{manifest_path}: retired 'chrome' field is forbidden")
     _require(
         "pub const PROTOCOL_VERSION: u32 = 2;" in (ROOT / "crates/iris-api/src/lib.rs").read_text(encoding="utf-8"),
         "iris-api PROTOCOL_VERSION must be 2",

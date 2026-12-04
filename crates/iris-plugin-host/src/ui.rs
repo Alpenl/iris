@@ -23,8 +23,8 @@ use iris_api::v2::{
     source::{PlaybackSnapshot, SourceDescriptor},
 };
 use iris_api::{
-    ChromeLayoutSpec, CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec,
-    StatusBadge, ToolbarButton, UiThemeSpec,
+    CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec, StatusBadge,
+    ToolbarButton, UiThemeSpec,
 };
 use iris_core::player::PlaybackSnapshotInput;
 pub use overlay_rt::ThumbnailReceiver;
@@ -56,7 +56,7 @@ impl PollReport {
     }
 }
 
-type UiOverrides = (Option<UiThemeSpec>, Option<ChromeLayoutSpec>);
+type UiOverrides = Option<UiThemeSpec>;
 
 /// Unified window-scoped plugin facade owning declarative view slots, active
 /// [`crate::stream::session::StreamSession`] registration, and bounded [`ReadyEffect`] delivery.
@@ -379,14 +379,20 @@ impl WindowSession {
             if !Arc::ptr_eq(&state.binding, &batch.binding) {
                 continue;
             }
+            let is_selected_theme = self.selected_theme.as_deref() == Some(id.as_str());
             for index in batch.indices {
                 let command = &batch.update.commands[index];
                 if let HostCommand::OpenModal { .. } = command {
                     self.modal_order = self.modal_order.saturating_add(1);
                 }
-                if !state.apply(&batch.update, index, self.modal_order, &mut report.dirty)
-                    && let Some(action) =
-                        effects::classify_command(&batch.binding, &batch.update, index)
+                if !state.apply(
+                    &batch.update,
+                    index,
+                    self.modal_order,
+                    is_selected_theme,
+                    &mut report.dirty,
+                ) && let Some(action) =
+                    effects::classify_command(&batch.binding, &batch.update, index)
                     && action.is_live(current_generation)
                 {
                     report.actions.push(action);
@@ -630,14 +636,13 @@ impl WindowSession {
         }
     }
 
-    /// One explicit host selection controls theme/chrome. Disabled or failed
+    /// One explicit host selection controls the active plugin theme. Disabled or failed
     /// plugins immediately fall back to native host appearance and escape keys.
     pub fn select_theme(&mut self, id: Option<String>) -> Result<(), ErrorCode> {
         if let Some(id) = &id {
             super::validation::identifier(id)?;
-            if self
-                .binding(id)
-                .is_some_and(|b| !b.installed.grants.contains(&Capability::UiTheme))
+            if let Some(info) = self.catalog.plugins.iter().find(|p| p.id == *id)
+                && !info.has_ui_theme_grant()
             {
                 return Err(ErrorCode::Denied);
             }
@@ -649,13 +654,13 @@ impl WindowSession {
         Ok(())
     }
 
-    pub fn active_ui_overrides(&self) -> UiOverrides {
+    pub fn active_theme(&self) -> Option<UiThemeSpec> {
         if self
             .selected_theme
             .as_ref()
             .is_none_or(|id| !self.enabled(id))
         {
-            return (None, None);
+            return None;
         }
         if let Some(cached) = self.overrides.borrow().as_ref() {
             return cached.clone();
@@ -665,7 +670,7 @@ impl WindowSession {
             .as_ref()
             .filter(|id| self.enabled(id))
             .and_then(|id| self.slots.get(id))
-            .map_or((None, None), |s| (s.theme().cloned(), s.chrome().cloned()));
+            .and_then(|s| s.theme().cloned());
         *self.overrides.borrow_mut() = Some(value.clone());
         value
     }

@@ -97,9 +97,6 @@ pub enum PluginSideEffect {
     },
     TakeScreenshot,
     ToggleFullscreen,
-    ActivatePreset {
-        id: String,
-    },
     OpenExternalUrl(String),
     ScheduleBrowseTimeout {
         plugin_id: String,

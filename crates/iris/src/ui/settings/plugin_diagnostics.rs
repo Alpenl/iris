@@ -3,8 +3,9 @@
 //! rate-limit drop counter, copy-report clipboard export, and clear action.
 
 use gpui::{
-    AnyElement, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Rgba, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    AnyElement, App, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px, relative,
 };
 use iris_api::v2::LogLevel;
 use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label_for};
@@ -15,7 +16,7 @@ use super::super::kit::form::chip_button;
 use super::super::kit::{badge_pill, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 fn log_level_badge(level: LogLevel, t: ThemeTokens) -> (&'static str, Rgba) {
     match level {
@@ -26,7 +27,12 @@ fn log_level_badge(level: LogLevel, t: ThemeTokens) -> (&'static str, Rgba) {
     }
 }
 
-fn render_quota_tile(item: &QuotaItem, loc: UiLocale, t: ThemeTokens) -> AnyElement {
+fn render_quota_tile(
+    item: &QuotaItem,
+    loc: UiLocale,
+    t: ThemeTokens,
+    mono_font: SharedString,
+) -> AnyElement {
     let ratio = item.ratio();
     let bar_col = if ratio >= 0.85 { t.danger } else { t.accent };
     let usage = item.format_usage();
@@ -50,7 +56,7 @@ fn render_quota_tile(item: &QuotaItem, loc: UiLocale, t: ThemeTokens) -> AnyElem
                 .child(
                     div()
                         .flex_none()
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font)
                         .text_size(t.text_xs)
                         .text_color(if ratio >= 0.85 {
                             t.danger
@@ -71,7 +77,12 @@ fn render_quota_tile(item: &QuotaItem, loc: UiLocale, t: ThemeTokens) -> AnyElem
         .into_any_element()
 }
 
-fn render_log_row(entry: &PluginLogEntry, loc: UiLocale, t: ThemeTokens) -> AnyElement {
+fn render_log_row(
+    entry: &PluginLogEntry,
+    loc: UiLocale,
+    t: ThemeTokens,
+    mono_font: SharedString,
+) -> AnyElement {
     let (lvl_tag, lvl_col) = log_level_badge(entry.level, t);
     let src_label = s_ws::diagnostic_source_label(loc, entry.source);
     let prefix = match entry.code {
@@ -92,7 +103,7 @@ fn render_log_row(entry: &PluginLogEntry, loc: UiLocale, t: ThemeTokens) -> AnyE
         .child(
             div()
                 .flex_none()
-                .font_family(FONT_MONO)
+                .font_family(mono_font.clone())
                 .text_size(t.text_xs)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(lvl_col)
@@ -101,7 +112,7 @@ fn render_log_row(entry: &PluginLogEntry, loc: UiLocale, t: ThemeTokens) -> AnyE
         .child(
             div()
                 .flex_none()
-                .font_family(FONT_MONO)
+                .font_family(mono_font.clone())
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .child(prefix),
@@ -110,7 +121,7 @@ fn render_log_row(entry: &PluginLogEntry, loc: UiLocale, t: ThemeTokens) -> AnyE
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .font_family(FONT_MONO)
+                .font_family(mono_font)
                 .text_size(t.text_xs)
                 .text_color(if entry.level == LogLevel::Error {
                     t.danger
@@ -122,6 +133,7 @@ fn render_log_row(entry: &PluginLogEntry, loc: UiLocale, t: ThemeTokens) -> AnyE
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_plugin_diagnostics_panel(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -130,8 +142,10 @@ pub(super) fn render_plugin_diagnostics_panel(
     status_text: &str,
     status_error: bool,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
+    let mono_font = ThemeFonts::of(cx).mono;
     let snap = m.app.plugin_diagnostics(plugin_id);
     let pid_copy = plugin_id.to_owned();
     let pid_clear = plugin_id.to_owned();
@@ -152,8 +166,10 @@ pub(super) fn render_plugin_diagnostics_panel(
                         .text_color(t.text)
                         .child(s_ws::diag_title(loc)),
                 )
-                .child(badge_pill(status_text.to_owned(), status_error, t))
-                .when_some(inst_short, |d, inst| d.child(badge_pill(inst, false, t))),
+                .child(badge_pill(status_text.to_owned(), status_error, t, cx))
+                .when_some(inst_short, |d, inst| {
+                    d.child(badge_pill(inst, false, t, cx))
+                }),
         )
         .child(
             hstack(5.)
@@ -219,7 +235,7 @@ pub(super) fn render_plugin_diagnostics_panel(
             )
             .child(
                 div()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font.clone())
                     .text_size(t.text_xs)
                     .text_color(t.text)
                     .child(err.message.clone()),
@@ -230,13 +246,13 @@ pub(super) fn render_plugin_diagnostics_panel(
     let quota_tiles: Vec<AnyElement> = snap
         .quotas
         .iter()
-        .map(|q| render_quota_tile(q, loc, t))
+        .map(|q| render_quota_tile(q, loc, t, mono_font.clone()))
         .collect();
     let log_rows: Vec<AnyElement> = snap
         .entries
         .iter()
         .rev()
-        .map(|entry| render_log_row(entry, loc, t))
+        .map(|entry| render_log_row(entry, loc, t, mono_font.clone()))
         .collect();
     let log_count = snap.entries.len();
     let dropped_logs = snap.dropped_logs;
@@ -277,6 +293,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                                 s_ws::diag_dropped_badge(loc, dropped_logs),
                                 true,
                                 t,
+                                cx,
                             ))
                         }),
                 )

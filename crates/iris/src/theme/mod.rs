@@ -2,11 +2,15 @@
 //!
 //! Detail rules follow Zed and Sooty: ghost buttons with no frame at rest,
 //! one filled step for hover and another for selected, list rows without
-//! separators, and text in three weights of grey.
+//! separators, and text in four calibrated grey tiers.
+
+mod contrast;
 
 use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgba};
 use iris_api::{ControlDensity, ThemeMode, UiThemeSpec};
 use iris_core::locale::UiLocale;
+
+use self::contrast::{GuardedComponentSurfaces, guard_plugin_palette};
 
 /// GPUI `Global` carrying the active resolved [`UiLocale`] for instant bilingual rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,8 +24,8 @@ impl ActiveLocale {
     }
 }
 
-pub(crate) const FONT_UI: &str = "Space Grotesk";
-pub(crate) const FONT_MONO: &str = "IBM Plex Mono";
+const FONT_UI: &str = "Space Grotesk";
+const FONT_MONO: &str = "IBM Plex Mono";
 
 pub(crate) const SPACE_XS: f32 = 4.;
 pub(crate) const SPACE_SM: f32 = 8.;
@@ -29,16 +33,12 @@ pub(crate) const SPACE_MD: f32 = 12.;
 pub(crate) const SPACE_LG: f32 = 16.;
 
 const TITLEBAR_H: f32 = 36.;
-/// The control bar under the picture; floating in fullscreen.
+/// The control bar under the picture; floating in fullscreen or Floating chrome style.
 const DOCK_H: f32 = 44.;
 /// Padding for fullscreen overlays such as the media title and info panel.
 pub(crate) const FLOAT_GAP: f32 = SPACE_LG;
 const ROW_H: f32 = 28.;
-
 const DEFAULT_CORNER_RADIUS: f32 = 0.0;
-const MIN_TEXT_CONTRAST: f32 = 4.5;
-const HIGH_CONTRAST_LIGHT: u32 = 0xF2F4F8FF;
-const HIGH_CONTRAST_DARK: u32 = 0x111317FF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuiltinThemeInfo {
@@ -105,26 +105,26 @@ pub(crate) const BUILTIN_THEMES: &[BuiltinThemeInfo] = &[
 ];
 
 #[derive(Clone, Copy)]
-struct ThemePalette {
-    window_bg: u32,
-    panel: u32,
-    hover: u32,
-    selected: u32,
-    line: u32,
-    line_strong: u32,
-    text: u32,
-    text_muted: u32,
-    text_dim: u32,
-    text_faint: u32,
-    accent: u32,
-    danger: u32,
-    overlay: u32,
-    scrim: u32,
+pub(super) struct ThemePalette {
+    pub(super) window_bg: u32,
+    pub(super) panel: u32,
+    pub(super) hover: u32,
+    pub(super) selected: u32,
+    pub(super) line: u32,
+    pub(super) line_strong: u32,
+    pub(super) text: u32,
+    pub(super) text_muted: u32,
+    pub(super) text_dim: u32,
+    pub(super) text_faint: u32,
+    pub(super) accent: u32,
+    pub(super) danger: u32,
+    pub(super) overlay: u32,
+    pub(super) scrim: u32,
 }
 
 const DANGER_DEFAULT: u32 = 0xF05252FF;
 
-const GRAPHITE_PALETTE: ThemePalette = ThemePalette {
+pub(super) const GRAPHITE_PALETTE: ThemePalette = ThemePalette {
     window_bg: 0x0E0F11FF,
     panel: 0x15171AFF,
     hover: 0x1F2226FF,
@@ -192,7 +192,7 @@ const GLACIER_PALETTE: ThemePalette = ThemePalette {
     scrim: 0x04070CA6,
 };
 
-const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
+pub(super) const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
     window_bg: 0xF5F6F8FF,
     panel: 0xFFFFFFFF,
     hover: 0xECEEF2FF,
@@ -209,7 +209,7 @@ const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
     scrim: 0x0F172A66,
 };
 
-const PAPER_PALETTE: ThemePalette = ThemePalette {
+pub(super) const PAPER_PALETTE: ThemePalette = ThemePalette {
     window_bg: 0xEFECE6FF,
     panel: 0xF8F6F1FF,
     hover: 0xE6E2DAFF,
@@ -227,7 +227,7 @@ const PAPER_PALETTE: ThemePalette = ThemePalette {
 };
 
 impl ThemePalette {
-    fn for_id(id: &str) -> Self {
+    pub(super) fn for_id(id: &str) -> Self {
         let key = id.trim();
         if key.eq_ignore_ascii_case("oled") {
             OLED_PALETTE
@@ -421,6 +421,7 @@ impl ThemeTokens {
             apply_hex_override(&mut p.text_dim, spec.text_dim.as_deref());
             apply_hex_override(&mut p.text_faint, spec.text_faint.as_deref());
             apply_hex_override(&mut p.accent, spec.accent.as_deref());
+            apply_hex_override(&mut p.danger, spec.danger.as_deref());
             apply_hex_override(&mut p.overlay, spec.overlay.as_deref());
             apply_hex_override(&mut p.scrim, spec.scrim.as_deref());
 
@@ -456,119 +457,30 @@ impl ThemeTokens {
                     ControlDensity::Comfortable => 1.12,
                 };
             }
-        }
 
-        if plugin_override.is_some() {
-            p.window_bg |= 0xFF;
-            // Pick a common foreground polarity. Independently accepting a black panel and
-            // white window can leave no usable foreground shared by the two surfaces.
-            let window = rgba(p.window_bg);
-            let preferred =
-                if contrast(rgba(0xFFFFFFFF), window) >= contrast(rgba(0x000000FF), window) {
-                    HIGH_CONTRAST_LIGHT
-                } else {
-                    HIGH_CONTRAST_DARK
-                };
-            let extreme = if preferred == HIGH_CONTRAST_LIGHT {
-                0xFFFFFFFF
-            } else {
-                0x000000FF
-            };
-            for surface in [
-                &mut p.panel,
-                &mut p.hover,
-                &mut p.selected,
-                &mut titlebar_bg,
-                &mut dock_bg,
-                &mut sidebar_bg,
-                &mut card_bg,
-            ] {
-                *surface |= 0xFF;
-                if contrast(rgba(extreme), rgba(*surface)) < MIN_TEXT_CONTRAST {
-                    *surface = p.window_bg;
-                }
-            }
-            // The overlay can sit over arbitrary media, so test the worst case for the
-            // fallback foreground as well as checking each foreground over both extremes.
-            let mut overlay = rgba(p.overlay);
-            let black = rgba(0x000000FF);
-            let white = rgba(0xFFFFFFFF);
-            if overlay.a < 0.9
-                || [black, white]
-                    .map(|bg| composite(overlay, bg))
-                    .into_iter()
-                    .any(|bg| contrast(rgba(extreme), bg) < MIN_TEXT_CONTRAST)
-            {
-                p.overlay = p.window_bg;
-                overlay = window;
-            }
-            let surfaces = [
-                window,
-                rgba(p.panel),
-                rgba(p.hover),
-                rgba(p.selected),
-                rgba(titlebar_bg),
-                rgba(dock_bg),
-                rgba(sidebar_bg),
-                rgba(card_bg),
-                composite(overlay, black),
-                composite(overlay, white),
-            ];
-            let curated = if preferred == HIGH_CONTRAST_DARK {
-                DAYLIGHT_PALETTE
-            } else {
-                ThemePalette::for_id(base_id)
-            };
-            for (slot, fallback) in [
-                (&mut p.text, curated.text),
-                (&mut p.text_muted, curated.text_muted),
-                (&mut p.text_dim, curated.text_dim),
-                (&mut p.text_faint, curated.text_faint),
-                (&mut p.accent, curated.accent),
-                (&mut p.danger, curated.danger),
-            ] {
-                *slot = [*slot, fallback, preferred, extreme]
-                    .into_iter()
-                    .find(|&value| {
-                        let foreground = rgba(value);
-                        foreground.a >= 0.9
-                            && surfaces
-                                .iter()
-                                .all(|&bg| contrast(foreground, bg) >= MIN_TEXT_CONTRAST)
-                    })
-                    .unwrap_or(extreme);
-            }
-            for (slot, fallback, minimum) in [
-                (&mut p.line, curated.line, 1.2),
-                (&mut p.line_strong, curated.line_strong, 1.5),
-            ] {
-                *slot = [*slot, fallback, preferred, extreme]
-                    .into_iter()
-                    .find(|&value| {
-                        let outline = rgba(value);
-                        outline.a >= 0.9
-                            && [window, rgba(p.panel)]
-                                .into_iter()
-                                .all(|bg| contrast(outline, bg) >= minimum)
-                    })
-                    .unwrap_or(extreme);
-            }
-            if rgba(p.scrim).a < 0.35 {
-                p.scrim = curated.scrim;
-            }
-            if plugin_override.is_some_and(|sp| sp.timeline_track.is_none()) {
+            guard_plugin_palette(
+                base_id,
+                &mut p,
+                GuardedComponentSurfaces {
+                    titlebar_bg: &mut titlebar_bg,
+                    dock_bg: &mut dock_bg,
+                    sidebar_bg: &mut sidebar_bg,
+                    card_bg: &mut card_bg,
+                },
+            );
+            if spec.timeline_track.is_none() {
                 timeline_track = p.line;
             }
-            if plugin_override.is_some_and(|sp| sp.timeline_buffer.is_none()) {
+            if spec.timeline_buffer.is_none() {
                 timeline_buffer = p.line_strong;
             }
-            if plugin_override.is_some_and(|sp| sp.timeline_fill.is_none()) {
+            if spec.timeline_fill.is_none() {
                 timeline_fill = p.accent;
             }
-            if plugin_override.is_some_and(|sp| sp.timeline_ab.is_none()) {
+            if spec.timeline_ab.is_none() {
                 timeline_ab = p.text;
             }
-            if plugin_override.is_some_and(|sp| sp.timeline_marker.is_none()) {
+            if spec.timeline_marker.is_none() {
                 timeline_marker = p.accent;
             }
         }
@@ -632,58 +544,10 @@ impl ThemeTokens {
             ui_scale: s,
         }
     }
-
-    /// Exports the resolved palette, metrics, and fonts into a valid declarative [`UiThemeSpec`].
-    pub(crate) fn to_theme_spec(self, fonts: &ThemeFonts) -> UiThemeSpec {
-        let scale = self.ui_scale.max(0.5);
-        let is_light = relative_luminance(self.window_bg) > 0.5;
-        UiThemeSpec {
-            name: Some("Custom Iris Theme".into()),
-            mode: Some(if is_light {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            }),
-            window_bg: Some(rgba_to_hex(self.window_bg)),
-            panel: Some(rgba_to_hex(self.panel)),
-            hover: Some(rgba_to_hex(self.hover)),
-            selected: Some(rgba_to_hex(self.selected)),
-            line: Some(rgba_to_hex(self.line)),
-            line_strong: Some(rgba_to_hex(self.line_strong)),
-            text: Some(rgba_to_hex(self.text)),
-            text_muted: Some(rgba_to_hex(self.text_muted)),
-            text_dim: Some(rgba_to_hex(self.text_dim)),
-            text_faint: Some(rgba_to_hex(self.text_faint)),
-            accent: Some(rgba_to_hex(self.accent)),
-            overlay: Some(rgba_to_hex(self.overlay)),
-            scrim: Some(rgba_to_hex(self.scrim)),
-            titlebar_bg: Some(rgba_to_hex(self.titlebar_bg)),
-            dock_bg: Some(rgba_to_hex(self.dock_bg)),
-            sidebar_bg: Some(rgba_to_hex(self.sidebar_bg)),
-            card_bg: Some(rgba_to_hex(self.card_bg)),
-            timeline_track: Some(rgba_to_hex(self.timeline_track)),
-            timeline_buffer: Some(rgba_to_hex(self.timeline_buffer)),
-            timeline_fill: Some(rgba_to_hex(self.timeline_fill)),
-            timeline_ab: Some(rgba_to_hex(self.timeline_ab)),
-            timeline_marker: Some(rgba_to_hex(self.timeline_marker)),
-            corner_radius: Some(f32::from(self.radius_lg).clamp(0.0, 14.0)),
-            border_width: None,
-            density: None,
-            titlebar_height: Some(
-                (f32::from(self.titlebar_h) / scale)
-                    .round()
-                    .clamp(28.0, 56.0),
-            ),
-            dock_height: Some((f32::from(self.dock_h) / scale).round().clamp(36.0, 64.0)),
-            row_height: Some((f32::from(self.row_h) / scale).round().clamp(22.0, 40.0)),
-            ui_font: (fonts.ui.as_ref() != FONT_UI).then(|| fonts.ui.to_string()),
-            mono_font: (fonts.mono.as_ref() != FONT_MONO).then(|| fonts.mono.to_string()),
-            icons: Default::default(),
-        }
-    }
 }
 
-fn rgba_to_hex(c: Rgba) -> String {
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn rgba_to_hex(c: Rgba) -> String {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
     let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -693,37 +557,6 @@ fn rgba_to_hex(c: Rgba) -> String {
     } else {
         format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
     }
-}
-
-fn linearize_srgb(channel: f32) -> f32 {
-    let c = channel.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn relative_luminance(color: Rgba) -> f32 {
-    0.2126 * linearize_srgb(color.r)
-        + 0.7152 * linearize_srgb(color.g)
-        + 0.0722 * linearize_srgb(color.b)
-}
-
-fn composite(foreground: Rgba, background: Rgba) -> Rgba {
-    let a = foreground.a;
-    Rgba {
-        r: foreground.r * a + background.r * (1. - a),
-        g: foreground.g * a + background.g * (1. - a),
-        b: foreground.b * a + background.b * (1. - a),
-        a: 1.,
-    }
-}
-
-fn contrast(foreground: Rgba, background: Rgba) -> f32 {
-    let a = relative_luminance(composite(foreground, background));
-    let b = relative_luminance(background);
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn parse_hex_packed(s: &str) -> Option<u32> {
@@ -761,12 +594,18 @@ fn apply_metric_override(slot: &mut f32, value: Option<f32>, min: f32, max: f32)
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use gpui::{px, rgb, rgba};
     use iris_api::UiThemeSpec;
+    use iris_api::v2::Manifest;
 
+    use super::contrast::{
+        MIN_BRAND_CONTRAST, MIN_DIM_CONTRAST, MIN_FAINT_CONTRAST, MIN_TEXT_CONTRAST, contrast,
+        relative_luminance,
+    };
     use super::{
-        BUILTIN_THEMES, DOCK_H, MIN_TEXT_CONTRAST, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens,
-        contrast, parse_hex_rgba,
+        BUILTIN_THEMES, DOCK_H, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens, parse_hex_rgba,
     };
 
     #[test]
@@ -815,6 +654,7 @@ mod tests {
         assert_eq!(g.text_dim, rgba(0x8D939AFF));
         assert_eq!(g.text_faint, rgba(0x5C6168FF));
         assert_eq!(g.accent, rgba(0xFF5B1FFF));
+        assert_eq!(g.danger, rgba(0xF05252FF));
         assert_eq!(g.overlay, rgba(0x15171AE6));
         assert_eq!(g.scrim, rgba(0x00000099));
         assert_eq!(g.radius_lg, px(0.0));
@@ -835,8 +675,92 @@ mod tests {
     }
 
     #[test]
+    fn empty_plugin_spec_causes_zero_distortion_to_graphite() {
+        let base = ThemeTokens::resolve("graphite", None);
+        let empty = UiThemeSpec::default();
+        let with_empty = ThemeTokens::resolve("graphite", Some(&empty));
+        assert_eq!(with_empty.accent, base.accent);
+        assert_eq!(with_empty.danger, base.danger);
+        assert_eq!(with_empty.text, base.text);
+        assert_eq!(with_empty.text_muted, base.text_muted);
+        assert_eq!(with_empty.text_dim, base.text_dim);
+        assert_eq!(with_empty.text_faint, base.text_faint);
+        assert_eq!(with_empty.dock_bg, base.dock_bg);
+        assert_eq!(with_empty.overlay, base.overlay);
+    }
+
+    #[test]
+    fn example_plugin_manifests_preserve_hue_monotonicity_and_translucent_dock() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        for (dir_name, expect_translucent) in [
+            ("cinema-ui", true),
+            ("daylight-studio", false),
+            ("nordic-glass", true),
+            ("pot-studio", false),
+        ] {
+            let manifest_path = repo_root
+                .join("examples/plugins")
+                .join(dir_name)
+                .join("plugin.json");
+            let raw = std::fs::read_to_string(&manifest_path)
+                .unwrap_or_else(|e| panic!("read {manifest_path:?}: {e}"));
+            let manifest: Manifest = iris_base::bounded_json::decode(raw.as_bytes(), 256 * 1024)
+                .unwrap_or_else(|e| panic!("parse {manifest_path:?}: {e}"));
+            let spec = manifest.theme.expect("example plugin theme spec");
+            let t = ThemeTokens::resolve_scaled("graphite", Some(&spec), 1.0);
+
+            assert!(
+                t.danger.r > t.danger.g && t.danger.r > t.danger.b && t.danger.a >= 0.9,
+                "{dir_name}: danger lost red hue: {:?}",
+                t.danger
+            );
+            assert!(
+                contrast(t.danger, t.window_bg) >= MIN_BRAND_CONTRAST,
+                "{dir_name}: danger contrast too low"
+            );
+            assert!(
+                contrast(t.accent, t.window_bg) >= MIN_BRAND_CONTRAST,
+                "{dir_name}: accent contrast too low"
+            );
+            assert!(
+                t.accent != rgb(0xFFFFFF) && t.accent != rgb(0x000000),
+                "{dir_name}: accent washed to extreme: {:?}",
+                t.accent
+            );
+
+            let is_dark = relative_luminance(t.window_bg) < 0.5;
+            let (l_text, l_muted, l_dim, l_faint) = (
+                relative_luminance(t.text),
+                relative_luminance(t.text_muted),
+                relative_luminance(t.text_dim),
+                relative_luminance(t.text_faint),
+            );
+            if is_dark {
+                assert!(
+                    l_text > l_muted && l_muted > l_dim && l_dim >= l_faint,
+                    "{dir_name}: dark monotonicity broken: {l_text}, {l_muted}, {l_dim}, {l_faint}"
+                );
+            } else {
+                assert!(
+                    l_text < l_muted && l_muted < l_dim && l_dim <= l_faint,
+                    "{dir_name}: light monotonicity broken: {l_text}, {l_muted}, {l_dim}, {l_faint}"
+                );
+            }
+            if expect_translucent {
+                assert!(
+                    (0.78..0.99).contains(&t.dock_bg.a),
+                    "{dir_name}: expected translucent dock_bg, got alpha {}",
+                    t.dock_bg.a
+                );
+            }
+        }
+    }
+
+    #[test]
     fn clamps_extreme_and_non_finite_metrics_table_driven() {
-        // (input_radius, input_tb, input_dock, input_row, exp_r_lg, exp_r_md, exp_r_sm, exp_tb, exp_dock, exp_row)
         let cases = [
             (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 28.0, 34.0, 22.0),
             (999.0, 999.0, 999.0, 999.0, 14.0, 6.0, 3.0, 52.0, 64.0, 40.0),
@@ -875,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_or_transparent_theme_colors_preserve_text_contrast() {
+    fn conflicting_or_transparent_theme_colors_preserve_layered_contrast_and_red_danger() {
         for (window, panel) in [("#00000000", "#FFFFFF"), ("#FFFFFF00", "#000000")] {
             let spec = UiThemeSpec {
                 window_bg: Some(window.into()),
@@ -883,21 +807,26 @@ mod tests {
                 hover: Some(panel.into()),
                 selected: Some(panel.into()),
                 overlay: Some("#00000000".into()),
+                dock_bg: Some("#11223320".into()),
                 text: Some("#FFFFFF00".into()),
                 text_muted: Some("#00000000".into()),
                 text_dim: Some("#FFFFFF00".into()),
                 text_faint: Some("#FFFFFF00".into()),
                 accent: Some("#FFFFFF00".into()),
+                danger: Some("#440000FF".into()),
                 ..Default::default()
             };
             let resolved = ThemeTokens::resolve("graphite", Some(&spec));
             assert_eq!(resolved.window_bg.a, 1.);
-            for fg in [
-                resolved.text,
-                resolved.text_muted,
-                resolved.text_dim,
-                resolved.text_faint,
-                resolved.accent,
+            assert!(resolved.dock_bg.a >= 0.78);
+            assert!(resolved.danger.r > resolved.danger.g && resolved.danger.r > resolved.danger.b);
+            for (fg, min_cr) in [
+                (resolved.text, MIN_TEXT_CONTRAST),
+                (resolved.text_muted, MIN_TEXT_CONTRAST),
+                (resolved.text_dim, MIN_DIM_CONTRAST),
+                (resolved.text_faint, MIN_FAINT_CONTRAST),
+                (resolved.accent, MIN_BRAND_CONTRAST),
+                (resolved.danger, MIN_BRAND_CONTRAST),
             ] {
                 assert!(fg.a >= 0.9);
                 for bg in [
@@ -907,7 +836,7 @@ mod tests {
                     resolved.selected,
                     resolved.overlay,
                 ] {
-                    assert!(contrast(fg, bg) >= MIN_TEXT_CONTRAST);
+                    assert!(contrast(fg, bg) >= min_cr);
                 }
             }
         }
