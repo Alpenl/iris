@@ -23,6 +23,43 @@ pub(super) use imageio::decode_thumbnail_imageio;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use imageio::snapshot_window;
 
+pub(super) fn system_locale_tag() -> Option<String> {
+    unsafe {
+        let pool: id = msg_send![class!(NSAutoreleasePool), new];
+        let tag = read_preferred_language();
+        if pool != nil {
+            let _: () = msg_send![pool, drain];
+        }
+        tag
+    }
+}
+
+fn read_preferred_language() -> Option<String> {
+    unsafe {
+        let langs: id = msg_send![class!(NSLocale), preferredLanguages];
+        if langs == nil {
+            return None;
+        }
+        let count: usize = msg_send![langs, count];
+        if count == 0 {
+            return None;
+        }
+        let first: id = msg_send![langs, objectAtIndex: 0usize];
+        if first == nil {
+            return None;
+        }
+        let utf8: *const c_char = msg_send![first, UTF8String];
+        if utf8.is_null() {
+            return None;
+        }
+        let value = std::ffi::CStr::from_ptr(utf8)
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        (!value.is_empty()).then_some(value)
+    }
+}
+
 pub(super) fn ns_view(window: &gpui::Window) -> Option<id> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(h) = handle.as_raw() else {

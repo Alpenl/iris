@@ -14,6 +14,7 @@ pub(in crate::ui) fn render_source_filters(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let filters = m.plugins().source_filters().to_vec();
     div()
@@ -26,7 +27,8 @@ pub(in crate::ui) fn render_source_filters(
         .children(filters.into_iter().map(|filter| {
             let id = filter.id;
             let selected = filter.selected;
-            let mut options: Vec<(Option<String>, String)> = vec![(None, "不限".into())];
+            let mut options: Vec<(Option<String>, String)> =
+                vec![(None, loc.pick("不限", "Any").into())];
             options.extend(filter.options.into_iter().map(|o| (Some(o.value), o.label)));
             div()
                 .flex()
@@ -77,10 +79,19 @@ pub(in crate::ui) fn render_url_resolver_choice(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let mut choices = vec![
-        ("auto".to_owned(), "自动匹配解析插件".to_owned()),
-        ("direct".into(), "直接播放媒体地址".into()),
+        (
+            "auto".to_owned(),
+            loc.pick("自动匹配解析插件", "Auto-match Resolver Plugin")
+                .to_owned(),
+        ),
+        (
+            "direct".into(),
+            loc.pick("直接播放媒体地址", "Play Media URL Directly")
+                .into(),
+        ),
     ];
     choices.extend(m.plugins().url_resolvers(None));
     let selected = m.form_value("url-resolver");
@@ -98,7 +109,7 @@ pub(in crate::ui) fn render_url_resolver_choice(
             div()
                 .text_size(t.text_sm)
                 .text_color(t.text_muted)
-                .child("打开方式"),
+                .child(loc.pick("打开方式", "Open With")),
         )
         .child(
             div()

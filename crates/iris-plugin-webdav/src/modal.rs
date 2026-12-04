@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use iris_plugin_sdk::api::{
-    PluginModal, SelectOption, Widget, is_valid_id,
-    v2::{HostCommand, source::SourceDescriptor},
+use iris_plugin_sdk::{
+    api::{
+        PluginModal, is_valid_id,
+        v2::{HostCommand, source::SourceDescriptor},
+    },
+    ui::{self, ModalBuilder},
 };
 
 use super::protocol::validate_stream_url;
@@ -15,20 +18,7 @@ pub(super) const ADD_MODAL_ID: &str = "webdav.add";
 pub(super) const EDIT_MODAL_ID: &str = "webdav.edit";
 
 pub(super) fn toast(msg: impl Into<String>) -> Vec<HostCommand> {
-    vec![HostCommand::ShowToast {
-        message: msg.into(),
-    }]
-}
-
-fn input_widget(id: &str, label: &str, value: &str, placeholder: &str, secret: bool) -> Widget {
-    Widget::Input {
-        id: id.into(),
-        label: Some(label.into()),
-        value: value.into(),
-        placeholder: placeholder.into(),
-        secret,
-        action_id: None,
-    }
+    vec![ui::toast(msg)]
 }
 
 fn clean_descriptor_text(raw: &str, max_bytes: usize) -> String {
@@ -113,8 +103,8 @@ fn allocate_id(servers: &[WebDavConnection], name: &str, endpoint: &str) -> Stri
 
 pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool) -> PluginModal {
     let (modal_id, title) = match existing {
-        Some(c) => (EDIT_MODAL_ID.into(), format!("编辑 WebDAV · {}", c.name)),
-        None => (ADD_MODAL_ID.into(), "添加 WebDAV 服务器".into()),
+        Some(c) => (EDIT_MODAL_ID, format!("编辑 WebDAV · {}", c.name)),
+        None => (ADD_MODAL_ID, "添加 WebDAV 服务器".into()),
     };
     let (auth_key, username) = match existing.map(|c| &c.auth) {
         Some(WebDavAuth::Basic { username }) => ("basic", username.as_str()),
@@ -135,52 +125,37 @@ pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool)
     } else {
         "输入密码或 Bearer Token（保存到系统凭据库）"
     };
-    let options = [
-        ("none", "无需认证 (None)"),
-        ("basic", "账号密码 (HTTP Basic)"),
-        ("bearer", "访问令牌 (Bearer Token)"),
-    ]
-    .into_iter()
-    .map(|(v, l)| SelectOption {
-        value: v.into(),
-        label: l.into(),
-    })
-    .collect();
-
-    PluginModal {
-        id: modal_id,
-        title,
-        subtitle: Some("支持 NAS、Nextcloud、AList、dufs 等 HTTP/HTTPS WebDAV 存储".into()),
-        widgets: vec![
-            input_widget(
-                "name",
-                "连接名称",
-                existing.map_or("", |c| &c.name),
-                "例如：家庭 NAS",
-                false,
-            ),
-            input_widget(
-                "endpoint",
-                "服务器地址",
-                existing.map_or("", |c| &c.endpoint),
-                "https://nas.example.com:5006/dav",
-                false,
-            ),
-            input_widget("base_path", "根目录路径", base_val, "/Movies", false),
-            Widget::Select {
-                id: "auth".into(),
-                label: Some("认证方式".into()),
-                selected: auth_key.into(),
-                options,
-                action_id: None,
-            },
-            input_widget("username", "用户名", username, "Basic 认证必填", false),
-            input_widget("secret", "密码 / 令牌", "", sec_hint, true),
-        ],
-        submit_label: Some("保存".into()),
-        cancel_label: Some("取消".into()),
-        timer: None,
-    }
+    ModalBuilder::new(modal_id, title)
+        .subtitle("支持 NAS、Nextcloud、AList、dufs 等 HTTP/HTTPS WebDAV 存储")
+        .input(
+            "name",
+            "连接名称",
+            existing.map_or("", |c| &c.name),
+            "例如：家庭 NAS",
+        )
+        .input(
+            "endpoint",
+            "服务器地址",
+            existing.map_or("", |c| &c.endpoint),
+            "https://nas.example.com:5006/dav",
+        )
+        .input("base_path", "根目录路径", base_val, "/Movies")
+        .select_pairs(
+            "auth",
+            Some("认证方式".into()),
+            auth_key,
+            [
+                ("none", "无需认证 (None)"),
+                ("basic", "账号密码 (HTTP Basic)"),
+                ("bearer", "访问令牌 (Bearer Token)"),
+            ],
+            None,
+        )
+        .input("username", "用户名", username, "Basic 认证必填")
+        .secret_input("secret", "密码 / 令牌", sec_hint)
+        .submit_label("保存")
+        .cancel_label("取消")
+        .build()
 }
 
 pub(super) struct ValidatedServer {

@@ -1,12 +1,14 @@
 //! Windows native window, sleep prevention, WIC thumbnail, GDI capture, and
 //! same-user named pipe helpers.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::RenderImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -17,11 +19,14 @@ use windows::Media::{
     SystemMediaTransportControlsDisplayUpdater, SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Win32::{
-    Foundation::{GENERIC_READ, HWND, LPARAM, WPARAM},
-    Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
-        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::{
+        Gdi::ScreenToClient,
+        Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
+            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+            WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+        },
     },
     System::{
         Com::{
@@ -48,6 +53,24 @@ fn hwnd(window: &gpui::Window) -> Option<HWND> {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+}
+
+pub(super) fn system_locale_tag() -> Option<String> {
+    // `LOCALE_NAME_MAX_LENGTH` is 85 UTF-16 code units including the NUL terminator.
+    let mut buf = [0u16; 128];
+    let written = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if written <= 0 {
+        return None;
+    }
+    let cap = (written as usize).min(buf.len());
+    let len = buf[..cap].iter().position(|&c| c == 0).unwrap_or(cap);
+    let tag = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
+    (!tag.is_empty()).then_some(tag)
 }
 
 pub(super) fn known_screenshot_dir() -> Option<PathBuf> {
@@ -119,10 +142,167 @@ impl Drop for SleepPreventer {
     }
 }
 
-pub(crate) struct PinchMonitor;
+const GID_ZOOM: u32 = 3;
+const GF_BEGIN: u32 = 0x0000_0001;
+const GF_END: u32 = 0x0000_0004;
+
+#[repr(C)]
+#[derive(Default)]
+struct WinPoints {
+    x: i16,
+    y: i16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct GestureInfo {
+    cb_size: u32,
+    dw_flags: u32,
+    dw_id: u32,
+    hwnd_target: isize,
+    pts_location: WinPoints,
+    dw_instance_id: u32,
+    dw_sequence_id: u32,
+    ull_arguments: u64,
+    cb_extra_args: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetGestureInfo(hgestureinfo: isize, pgestureinfo: *mut GestureInfo) -> i32;
+    fn CloseGestureInfoHandle(hgestureinfo: isize) -> i32;
+}
+
+struct WinPinchState {
+    prev_wndproc: WNDPROC,
+    tx: UnboundedSender<PinchEvent>,
+    scale_factor: f64,
+    last_distance: Option<f64>,
+}
+
+static WIN_PINCH_STATES: LazyLock<Mutex<HashMap<isize, WinPinchState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+unsafe extern "system" fn pinch_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let key = hwnd.0 as isize;
+    let prev = {
+        let guard = WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key).and_then(|s| s.prev_wndproc)
+    };
+    if msg == WM_GESTURE {
+        let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
+            let mut info = GestureInfo {
+                cb_size: std::mem::size_of::<GestureInfo>() as u32,
+                ..Default::default()
+            };
+            if GetGestureInfo(lparam.0, &mut info) != 0 && info.dw_id == GID_ZOOM {
+                let dist = (info.ull_arguments & 0xFFFF_FFFF) as f64;
+                let mut pt = POINT {
+                    x: i32::from(info.pts_location.x),
+                    y: i32::from(info.pts_location.y),
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let mut guard = WIN_PINCH_STATES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(st) = guard.get_mut(&key) {
+                    if (info.dw_flags & GF_BEGIN) != 0 {
+                        st.last_distance = (dist > 0.).then_some(dist);
+                    } else {
+                        if let Some(prev_d) = st.last_distance
+                            && prev_d > 0.
+                            && dist > 0.
+                        {
+                            let delta = (dist / prev_d).log2() * 1.4;
+                            if delta.is_finite() && delta.abs() > 1e-4 {
+                                let scale = st.scale_factor.max(1.0);
+                                let _ = st.tx.unbounded_send(PinchEvent {
+                                    delta,
+                                    position: [f64::from(pt.x) / scale, f64::from(pt.y) / scale],
+                                });
+                            }
+                        }
+                        st.last_distance = if (info.dw_flags & GF_END) != 0 {
+                            None
+                        } else if dist > 0. {
+                            Some(dist)
+                        } else {
+                            st.last_distance
+                        };
+                    }
+                }
+                let _ = CloseGestureInfoHandle(lparam.0);
+                return true;
+            }
+            false
+        }))
+        .unwrap_or(false);
+        if handled {
+            return LRESULT(0);
+        }
+    }
+    unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+}
+
+/// Intercepts Windows touch/precision-touchpad `WM_GESTURE` (`GID_ZOOM`) events via
+/// safe `WNDPROC` subclassing and restores the original `WNDPROC` on drop.
+pub(crate) struct PinchMonitor {
+    hwnd: HWND,
+    prev_wndproc: isize,
+}
+
 impl PinchMonitor {
-    pub(crate) fn attach(_window: &gpui::Window) -> Option<(Self, UnboundedReceiver<PinchEvent>)> {
-        None
+    pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<PinchEvent>)> {
+        let hwnd = hwnd(window)?;
+        let key = hwnd.0 as isize;
+        let (tx, rx) = unbounded();
+        let scale_factor = f64::from(window.scale_factor()).max(1.0);
+        let prev_raw =
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, pinch_wndproc as *const () as isize) };
+        if prev_raw == 0 {
+            return None;
+        }
+        let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
+        WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                key,
+                WinPinchState {
+                    prev_wndproc,
+                    tx,
+                    scale_factor,
+                    last_distance: None,
+                },
+            );
+        Some((
+            Self {
+                hwnd,
+                prev_wndproc: prev_raw,
+            },
+            rx,
+        ))
+    }
+}
+
+impl Drop for PinchMonitor {
+    fn drop(&mut self) {
+        let key = self.hwnd.0 as isize;
+        unsafe {
+            let _ = SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self.prev_wndproc);
+        }
+        WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
     }
 }
 

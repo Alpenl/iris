@@ -1,23 +1,56 @@
 {
   "id": "example.cinema-ui",
   "name": "影院琥珀主题",
-  "version": "0.0.7",
+  "version": "0.0.11",
   "protocol": 2,
   "abi": 2,
   "entry": null,
-  "description": "纯声明式主题示例，不执行 Guest 代码。",
+  "description": "纯声明式 Theme v2 与悬浮胶囊布局示例，不执行 Guest 代码。",
   "permissions": [
     "ui_theme"
   ],
   "theme": {
     "name": "影院琥珀",
+    "mode": "dark",
     "window_bg": "#161310",
     "panel": "#201A15",
     "accent": "#E7AB55",
-    "text": "#F4EEE5"
+    "text": "#F4EEE5",
+    "dock_bg": "#1E1813EB",
+    "timeline_fill": "#E7AB55",
+    "timeline_ab": "#F4EEE5",
+    "corner_radius": 10.0,
+    "density": "compact"
   },
   "chrome": {
     "floating_dock": true,
-    "compact_controls": true
+    "compact_controls": true,
+    "layout": {
+      "dock_video": {
+        "visible": true,
+        "placement": "bottom_floating",
+        "floating_max_width": 680.0,
+        "timeline_style": "pill",
+        "rows": [
+          [
+            { "kind": "control", "id": "time_readout" },
+            { "kind": "control", "id": "timeline" }
+          ],
+          [
+            { "kind": "control", "id": "prev_media" },
+            { "kind": "control", "id": "play_pause" },
+            { "kind": "control", "id": "next_media" },
+            { "kind": "spacer" },
+            { "kind": "plugin_status_slot" },
+            { "kind": "plugin_toolbar_slot" },
+            { "kind": "control", "id": "subtitles" },
+            { "kind": "control", "id": "audio_track" },
+            { "kind": "control", "id": "speed" },
+            { "kind": "control", "id": "volume" },
+            { "kind": "control", "id": "fullscreen" }
+          ]
+        ]
+      }
+    }
   }
 }

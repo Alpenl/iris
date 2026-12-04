@@ -3,6 +3,8 @@
 //! Single authoritative owner of [`Settings`], [`PresetManager`], [`PresetRuntime`],
 //! and [`Keymap`].
 
+mod backup;
+mod layout;
 mod presets;
 mod settings_ops;
 mod shortcuts;
@@ -10,9 +12,15 @@ mod shortcuts;
 use std::path::PathBuf;
 
 use iris_core::keymap::Keymap;
+use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{DEFAULT_WINDOW_SIZE, PresetManager, PresetRuntime};
-use iris_core::settings::{MAX_SPEED, MIN_SPEED, Settings};
+use iris_core::settings::{MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
 
+pub use backup::BackupImportOutcome;
+pub use layout::{
+    BUILTIN_LAYOUT_TEMPLATES, LayoutTemplateInfo, LayoutZone, ShellLayoutStore,
+    builtin_shell_layout, core_to_api_osd_anchor, merge_shell_layout, validate_shell_layout,
+};
 pub use presets::{
     PresetDeleteStep, PresetSaveStep, PresetSwitchStep, apply_appearance_reset_defaults,
 };
@@ -29,6 +37,8 @@ pub struct WorkbenchDomainChanges {
     pub layout_changed: bool,
     /// Keymap scheme or shortcut overrides changed (`ui::rebind_keys` required).
     pub keymap_changed: bool,
+    /// UI language preference changed (`ActiveLocale` global and app menus update required).
+    pub locale_changed: bool,
     /// Target native `always_on_top` window attribute when changed.
     pub always_on_top_changed: Option<bool>,
     /// Target window logical dimensions `(width, height)` requested by a preset switch.
@@ -42,6 +52,7 @@ impl WorkbenchDomainChanges {
             theme_changed: false,
             layout_changed: false,
             keymap_changed: false,
+            locale_changed: false,
             always_on_top_changed: None,
             window_resize: None,
         }
@@ -84,6 +95,7 @@ impl WorkbenchDomainChanges {
         self.theme_changed |= other.theme_changed;
         self.layout_changed |= other.layout_changed;
         self.keymap_changed |= other.keymap_changed;
+        self.locale_changed |= other.locale_changed;
         if other.always_on_top_changed.is_some() {
             self.always_on_top_changed = other.always_on_top_changed;
         }
@@ -119,16 +131,18 @@ pub struct StartupWorkbench {
 }
 
 impl StartupWorkbench {
-    /// Loads `Keymap`, `PresetManager`, and `Settings` from default user config paths
-    /// and restores the active preset over the clean personal baseline.
+    /// Loads `Keymap`, `PresetManager`, `Settings`, and `ShellLayoutStore` from default user config
+    /// paths and restores the active preset over the clean personal baseline.
     pub fn load() -> Self {
         let keymap = Keymap::load();
         let presets = PresetManager::load();
-        let loaded_settings = Settings::load();
+        let loaded_settings = Settings::load_checked();
+        let layout = ShellLayoutStore::load();
         Self::from_loaded(
             loaded_settings,
             presets,
             keymap,
+            layout,
             iris_core::settings::path(),
         )
     }
@@ -137,19 +151,37 @@ impl StartupWorkbench {
     pub fn from_paths(settings_path: PathBuf, presets_path: PathBuf, keymap_path: PathBuf) -> Self {
         let keymap = Keymap::load_from(&keymap_path);
         let presets = PresetManager::load_from(&presets_path);
-        let loaded_settings = Settings::load_from(&settings_path);
-        Self::from_loaded(loaded_settings, presets, keymap, Some(settings_path))
+        let loaded_settings = Settings::load_from_checked(&settings_path);
+        let layout_file = settings_path
+            .parent()
+            .map(|p| p.join("layout.json"))
+            .unwrap_or_else(|| PathBuf::from("layout.json"));
+        let layout = ShellLayoutStore::load_from(&layout_file);
+        Self::from_loaded(
+            loaded_settings,
+            presets,
+            keymap,
+            layout,
+            Some(settings_path),
+        )
     }
 
     fn from_loaded(
-        loaded_settings: Settings,
+        loaded_settings: SettingsLoad,
         presets: PresetManager,
         keymap: Keymap,
+        layout: ShellLayoutStore,
         settings_path: Option<PathBuf>,
     ) -> Self {
         let (active_settings, preset_rt, deferred_plugin_commands) =
-            PresetRuntime::restore_on_startup_with_path(&presets, loaded_settings, settings_path);
-        let workbench = WorkbenchController::new(active_settings, presets, preset_rt, keymap);
+            PresetRuntime::restore_on_startup_checked(&presets, loaded_settings, settings_path);
+        let workbench = WorkbenchController::new_with_layout(
+            active_settings,
+            presets,
+            preset_rt,
+            keymap,
+            layout,
+        );
         Self {
             workbench,
             deferred_plugin_commands,
@@ -169,12 +201,15 @@ impl StartupWorkbench {
     }
 }
 
-/// Single authoritative owner of `Settings`, `PresetManager`, `PresetRuntime`, and `Keymap`.
+/// Single authoritative owner of `Settings`, `PresetManager`, `PresetRuntime`,
+/// `Keymap`, and `ShellLayoutStore`.
 pub struct WorkbenchController {
     pub(crate) settings: Settings,
     pub(crate) presets: PresetManager,
     pub(crate) preset_rt: PresetRuntime,
     pub(crate) keymap: Keymap,
+    pub(crate) layout: ShellLayoutStore,
+    pub(crate) locale: UiLocale,
 }
 
 impl WorkbenchController {
@@ -184,12 +219,56 @@ impl WorkbenchController {
         preset_rt: PresetRuntime,
         keymap: Keymap,
     ) -> Self {
+        Self::new_with_layout(
+            settings,
+            presets,
+            preset_rt,
+            keymap,
+            ShellLayoutStore::default(),
+        )
+    }
+
+    pub fn new_with_layout(
+        settings: Settings,
+        presets: PresetManager,
+        preset_rt: PresetRuntime,
+        keymap: Keymap,
+        layout: ShellLayoutStore,
+    ) -> Self {
         Self {
             settings,
             presets,
             preset_rt,
             keymap,
+            layout,
+            locale: UiLocale::default(),
         }
+    }
+
+    pub fn ui_locale(&self, system_tag: Option<&str>) -> UiLocale {
+        iris_core::locale::resolve_locale(self.settings.locale, system_tag)
+    }
+
+    pub fn set_locale(&mut self, locale: AppLocale) -> Option<WorkbenchDomainChanges> {
+        if self.settings.locale == locale {
+            return None;
+        }
+        self.settings.locale = locale;
+        self.preset_rt.record_user_edit(&self.settings);
+        Some(WorkbenchDomainChanges {
+            changed: true,
+            locale_changed: true,
+            ..WorkbenchDomainChanges::empty()
+        })
+    }
+
+    pub(crate) fn set_resolved_locale(&mut self, locale: UiLocale) {
+        self.locale = locale;
+        self.layout.set_locale(locale);
+    }
+
+    pub const fn resolved_locale(&self) -> UiLocale {
+        self.locale
     }
 
     pub fn settings(&self) -> &Settings {
@@ -212,6 +291,29 @@ impl WorkbenchController {
         &self.keymap
     }
 
+    pub fn layout_store(&self) -> &ShellLayoutStore {
+        &self.layout
+    }
+
+    /// Returns config filenames whose disk copies failed to load/parse and are protected
+    /// by Fail-Closed write blocking.
+    pub fn write_blocked_configs(&self) -> Vec<&'static str> {
+        let mut blocked = Vec::new();
+        if self.preset_rt.is_settings_write_blocked() {
+            blocked.push("settings.conf");
+        }
+        if self.presets.is_write_blocked() {
+            blocked.push("presets.json");
+        }
+        if self.keymap.is_write_blocked() {
+            blocked.push("keymap.json");
+        }
+        if self.layout.is_write_blocked() {
+            blocked.push("layout.json");
+        }
+        blocked
+    }
+
     /// Persists user-edited `volume`, `speed`, and optional windowed `(width, height)` into the
     /// clean personal baseline during graceful window shutdown.
     pub(crate) fn persist_shutdown_baseline(
@@ -220,7 +322,7 @@ impl WorkbenchController {
         speed: f64,
         window_size_to_save: Option<(f32, f32)>,
     ) {
-        self.settings.volume = Some(volume.clamp(0., 100.));
+        self.settings.volume = Some(volume.clamp(0., self.settings.max_volume()));
         if self.settings.remember_speed {
             self.settings.speed = Some(speed.clamp(MIN_SPEED, MAX_SPEED));
         }

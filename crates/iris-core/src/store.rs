@@ -1,7 +1,7 @@
 //! Unified URI-keyed personal records and recent media list (`records.tsv`, `recent.tsv`).
 //! Stored in the application data directory, never beside media files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,12 +11,14 @@ use crate::fs_util;
 use crate::media_uri::MediaUri;
 use iris_base::rt::CancelToken;
 mod annotations;
+mod queue;
 mod recent;
 mod tsv;
 pub use annotations::{
     AnnotationEdit, AnnotationError, AnnotationPage, AnnotationSnapshot, AnnotationTarget,
-    Annotations, ColorLabel, TimeMarker,
+    Annotations, ColorLabel, TimeMarker, format_markers_ffmetadata, format_markers_markdown,
 };
+pub use queue::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
 use recent::read_recent;
 use tsv::{canonical_hex_matches, decode_any_media_uri, push_hex, read_tsv};
 
@@ -139,6 +141,7 @@ pub struct Store {
     in_flight: BTreeMap<String, (f64, f64)>,
     in_flight_abort: Option<CancelToken>,
     recent_pushes: Vec<(MediaUri, Option<String>)>,
+    recent_removals: HashSet<MediaUri>,
     recent_title_updates: BTreeMap<String, (String, bool)>,
     clear_all_progress: bool,
     clear_all_recent: bool,
@@ -340,6 +343,7 @@ impl Store {
             || self.clear_all_progress
             || self.clear_all_recent
             || !self.recent_pushes.is_empty()
+            || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()
             || self.edits.is_empty()
             || self.edits.values().any(|e| e.favorite.is_some())
@@ -401,6 +405,7 @@ impl Store {
         if (self.refresh_recent
             || self.clear_all_recent
             || !self.recent_pushes.is_empty()
+            || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty())
             && let Err(e) = self.sync_recent(dir)
         {
@@ -415,6 +420,7 @@ impl Store {
             || self.clear_all_recent
             || !self.edits.is_empty()
             || !self.recent_pushes.is_empty()
+            || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()
     }
 
@@ -658,6 +664,60 @@ impl Store {
         self.clear_all_progress = true;
         self.save();
         cleared
+    }
+
+    /// Removes records and recent entries for local files confirmed missing (`ErrorKind::NotFound`).
+    ///
+    /// Explicitly skips network/remote paths detected by [`crate::library::is_slow_network_path`]
+    /// so offline SMB/UNC/NFS shares are never stat-blocked or erroneously pruned.
+    pub fn prune_missing_local_records(&mut self) -> usize {
+        let mut candidates: Vec<MediaUri> = Vec::new();
+        let mut seen: HashSet<MediaUri> = HashSet::new();
+        for key in self.records.keys() {
+            let uri = MediaUri::parse(key);
+            if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
+                candidates.push(uri);
+            }
+        }
+        for uri in &self.recent {
+            if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
+                candidates.push(uri.clone());
+            }
+        }
+
+        let mut missing = Vec::new();
+        for uri in candidates {
+            let MediaUri::Local(ref path) = uri else {
+                continue;
+            };
+            if crate::library::is_slow_network_path(path) {
+                continue;
+            }
+            if matches!(std::fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                missing.push(uri);
+            }
+        }
+        if missing.is_empty() {
+            return 0;
+        }
+
+        self.abort_in_flight_flush();
+        for uri in &missing {
+            let key = uri.to_uri_string();
+            if self.records.remove(&key).is_some() {
+                let edit = self.edits.entry(key.clone()).or_default();
+                edit.favorite = Some(false);
+                edit.progress = Some((0., 0.));
+                edit.progress_before = None;
+            }
+            self.recent.retain(|u| u != uri);
+            self.recent_titles.remove(&key);
+            self.recent_pushes.retain(|(u, _)| u != uri);
+            self.recent_title_updates.remove(&key);
+            self.recent_removals.insert(uri.clone());
+        }
+        self.save();
+        missing.len()
     }
 }
 

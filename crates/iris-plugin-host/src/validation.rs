@@ -29,11 +29,8 @@ pub(crate) fn single_line(value: &str, limit: usize) -> Result<(), ErrorCode> {
     Ok(())
 }
 pub(crate) fn chrome(chrome: &iris_api::ChromeLayoutSpec) -> Result<(), ErrorCode> {
-    if chrome.hidden_dock_buttons.len() > 64 {
-        return Err(ErrorCode::QuotaExceeded);
-    }
-    for value in &chrome.hidden_dock_buttons {
-        identifier(value)?;
+    if let Some(layout) = &chrome.layout {
+        ui::shell_layout(layout)?;
     }
     Ok(())
 }
@@ -196,6 +193,17 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
                 Ok(())
             }
         }
+        SelectSubtitleTrack { id } | SelectAudioTrack { id } => {
+            if let Some(id) = id
+                && !(1..=1024).contains(id)
+            {
+                Err(ErrorCode::InvalidArgument)
+            } else {
+                Ok(())
+            }
+        }
+        SetSubtitleDelay { seconds } => finite(*seconds, -60., 60.),
+        ActivatePreset { id } => identifier(id),
         ShowToast { message } => text(message, 512),
         SetOverlay { nodes } => overlay(nodes, true),
         SetSidebar { panel } => {
@@ -431,6 +439,10 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         | OpenPrevious
         | ToggleFavorite
         | ClearAbLoop
+        | ToggleSubtitles
+        | CycleAspect
+        | TakeScreenshot
+        | ToggleFullscreen
         | UpdateStreamContext { .. }
         | UpdateManifest { .. }
         | SetMonitorLut { .. } => Ok(()),
@@ -503,6 +515,38 @@ mod tests {
             .is_err()
         );
         assert!(command(&HostCommand::SetAbLoop { start: 2., end: 1. }).is_err());
+        assert_eq!(
+            command(&HostCommand::SelectSubtitleTrack { id: Some(1) }),
+            Ok(())
+        );
+        assert_eq!(
+            command(&HostCommand::SelectSubtitleTrack { id: Some(0) }),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            command(&HostCommand::SelectAudioTrack { id: Some(2000) }),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            command(&HostCommand::SetSubtitleDelay { seconds: -12.5 }),
+            Ok(())
+        );
+        assert_eq!(
+            command(&HostCommand::SetSubtitleDelay { seconds: 90.0 }),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            command(&HostCommand::ActivatePreset {
+                id: "review".into()
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            command(&HostCommand::ActivatePreset {
+                id: "../bad".into()
+            }),
+            Err(ErrorCode::InvalidArgument)
+        );
         let bad = iris_api::OverlayNode::Crosshair {
             x: f32::NAN,
             y: 0.5,

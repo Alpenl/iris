@@ -1,6 +1,6 @@
-use iris_plugin_sdk::api::v2::HostCommand;
-use iris_plugin_sdk::api::{
-    ButtonSpec, Color, OverlayNode, SidebarPanel, SidebarSection, StatusBadge, TextAlign, Widget,
+use iris_plugin_sdk::{
+    api::{Color, OverlayNode, TextAlign, v2::HostCommand},
+    ui::{SectionBuilder, SidebarBuilder, StatusBadgeBuilder, button_spec, toast},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,80 +194,34 @@ impl GuidesView {
             cmds.push(HostCommand::SetStatus { badge: None });
         } else {
             cmds.push(HostCommand::SetOverlay { nodes });
-            cmds.push(HostCommand::SetStatus {
-                badge: Some(Box::new(StatusBadge {
-                    id: "guide-badge".into(),
-                    text: self.mode.label().into(),
-                    tooltip: Some("构图辅助线 · 点击切换".into()),
-                    accent: true,
-                    action_id: Some("cycle".into()),
-                })),
-            });
+            cmds.push(
+                StatusBadgeBuilder::new("guide-badge", self.mode.label())
+                    .tooltip("构图辅助线 · 点击切换")
+                    .accent(true)
+                    .action("cycle")
+                    .into_command(),
+            );
         }
-        cmds.push(HostCommand::SetSidebar {
-            panel: Some(Box::new(SidebarPanel {
-                title: "构图辅助线".into(),
-                sections: vec![SidebarSection {
-                    heading: "矢量参考线（仅叠加，不改像素）".into(),
-                    widgets: vec![
-                        Widget::Stat {
-                            label: "当前模式".into(),
-                            value: self.mode.label().into(),
-                            accent: self.mode != GuideMode::Off,
-                        },
-                        Widget::ButtonGroup {
-                            buttons: vec![
-                                ButtonSpec {
-                                    label: "关闭".into(),
-                                    action_id: "off".into(),
-                                    icon: None,
-                                    accent: self.mode == GuideMode::Off,
-                                },
-                                ButtonSpec {
-                                    label: "三分线".into(),
-                                    action_id: "thirds".into(),
-                                    icon: None,
-                                    accent: self.mode == GuideMode::RuleOfThirds,
-                                },
-                                ButtonSpec {
-                                    label: "黄金分割".into(),
-                                    action_id: "golden".into(),
-                                    icon: None,
-                                    accent: self.mode == GuideMode::GoldenRatio,
-                                },
-                            ],
-                        },
-                        Widget::ButtonGroup {
-                            buttons: vec![
-                                ButtonSpec {
-                                    label: "十字".into(),
-                                    action_id: "cross".into(),
-                                    icon: None,
-                                    accent: self.mode == GuideMode::Crosshair,
-                                },
-                                ButtonSpec {
-                                    label: "2.39:1".into(),
-                                    action_id: "cinema".into(),
-                                    icon: None,
-                                    accent: self.mode == GuideMode::Cinema239,
-                                },
-                                ButtonSpec {
-                                    label: "安全区".into(),
-                                    action_id: "safe".into(),
-                                    icon: None,
-                                    accent: self.mode == GuideMode::ActionSafe,
-                                },
-                            ],
-                        },
-                    ],
-                }],
-                timer: None,
-            })),
-        });
+        cmds.push(
+            SidebarBuilder::new("构图辅助线")
+                .section(
+                    SectionBuilder::new("矢量参考线（仅叠加，不改像素）")
+                        .stat("当前模式", self.mode.label(), self.mode != GuideMode::Off)
+                        .button_group(vec![
+                            button_spec("关闭", "off", self.mode == GuideMode::Off),
+                            button_spec("三分线", "thirds", self.mode == GuideMode::RuleOfThirds),
+                            button_spec("黄金分割", "golden", self.mode == GuideMode::GoldenRatio),
+                        ])
+                        .button_group(vec![
+                            button_spec("十字", "cross", self.mode == GuideMode::Crosshair),
+                            button_spec("2.39:1", "cinema", self.mode == GuideMode::Cinema239),
+                            button_spec("安全区", "safe", self.mode == GuideMode::ActionSafe),
+                        ]),
+                )
+                .into_command(),
+        );
         if persist_and_announce {
-            cmds.push(HostCommand::ShowToast {
-                message: format!("构图辅助线 · {}", self.mode.label()),
-            });
+            cmds.push(toast(format!("构图辅助线 · {}", self.mode.label())));
         }
         cmds
     }

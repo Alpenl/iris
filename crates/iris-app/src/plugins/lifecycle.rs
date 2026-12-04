@@ -15,16 +15,16 @@ use iris_plugin_host::PluginStatus;
 use super::PluginController;
 use super::consent::HostConsentState;
 use super::enhance::PendingHostAnnotation;
-use super::ports::{PluginBatchOutcome, PluginContext, SessionPort};
+use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
 use super::sources::ActiveSource;
 
 impl PluginController {
     pub fn review_package_path(&mut self, path: PathBuf) -> PluginBatchOutcome {
-        HostConsentState::review_package(&self.window, path)
+        HostConsentState::review_package(&self.window, path, self.locale)
     }
 
     pub fn approve_host_consent(&mut self) -> PluginBatchOutcome {
-        self.consent.approve_front(&self.window)
+        self.consent.approve_front(&self.window, self.locale)
     }
 
     pub fn cancel_host_consent(&mut self) -> PluginBatchOutcome {
@@ -120,7 +120,8 @@ impl PluginController {
         store: &Store,
         edit: Option<StoreAnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
-        self.annotations.begin(&self.host, player, store, edit)
+        self.annotations
+            .begin(&self.host, player, store, edit, self.locale)
     }
 
     pub fn finish_host_annotation(
@@ -129,7 +130,7 @@ impl PluginController {
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
     ) -> (bool, PluginBatchOutcome) {
-        self.annotations.finish(store, saving, result)
+        self.annotations.finish(store, saving, result, self.locale)
     }
 
     pub fn invoke_command<P: SessionPort>(
@@ -246,6 +247,7 @@ impl PluginController {
         let mut out = PluginBatchOutcome::default();
         if !enabled {
             out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None));
+            push_reset_thumbnails(&mut out);
         }
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.set_enabled_with_snapshot(id, enabled, snap);
@@ -263,10 +265,17 @@ impl PluginController {
     ) -> (bool, PluginBatchOutcome) {
         let mut out = PluginBatchOutcome::default();
         if id.to_ascii_lowercase().starts_with("iris.") {
-            out.push_toast("官方内置插件不可删除", false);
+            out.push_toast(
+                self.locale.pick(
+                    "官方内置插件不可删除",
+                    "Built-in official plugins cannot be removed",
+                ),
+                false,
+            );
             return (true, out);
         }
         out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None));
+        push_reset_thumbnails(&mut out);
         self.window.dismiss_modal(id);
         let report = self.window.uninstall(id, keep_data);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
@@ -281,6 +290,7 @@ impl PluginController {
         now: Instant,
     ) -> (Vec<String>, PluginBatchOutcome) {
         let mut out = self.cleanup_playback_ref(&mut ctx, None, None);
+        push_reset_thumbnails(&mut out);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.reload_with_snapshot(disabled_plugins, snap);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
@@ -292,7 +302,11 @@ impl PluginController {
             .map(|p| p.id.clone())
             .collect();
         out.merge(self.reconcile_active_source(ctx.active_source));
-        out.push_toast("插件列表已重新扫描", false);
+        out.push_toast(
+            self.locale
+                .pick("插件列表已重新扫描", "Plugin list rescanned"),
+            false,
+        );
         (enabled_ids, out)
     }
 
@@ -387,6 +401,9 @@ impl PluginController {
                 out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
             }
         }
+        if !theme_plugin_ids.is_empty() {
+            push_reset_thumbnails(&mut out);
+        }
         while let Some((plugin, _)) = self.window.active_modal() {
             let plugin = plugin.to_owned();
             self.window.dismiss_modal(&plugin);
@@ -396,5 +413,11 @@ impl PluginController {
         out.domain.modal_changed = true;
         out.domain.theme_changed = true;
         (theme_plugin_ids, out)
+    }
+}
+
+fn push_reset_thumbnails(out: &mut PluginBatchOutcome) {
+    if !out.effects.contains(&PluginSideEffect::ResetThumbnails) {
+        out.effects.push(PluginSideEffect::ResetThumbnails);
     }
 }

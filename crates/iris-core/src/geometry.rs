@@ -1,7 +1,7 @@
 //! Image coordinates are physical pixels; viewport and pointer coordinates are
 //! logical window units. mpv pan uses fractions of the displayed image size.
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImageView {
     pub zoom: f64,
     pub pan: [f64; 2],
@@ -149,6 +149,344 @@ fn fit(viewport: [f64; 2], media: [f64; 2]) -> f64 {
     (viewport[0] / media[0].max(1.)).min(viewport[1] / media[1].max(1.))
 }
 
+/// Canonical 90°-step image orientation: source-space mirror (`hflip` / `vflip`)
+/// followed by clockwise rotation (`0 | 90 | 180 | 270`).
+///
+/// [`Self::normalized`] canonicalizes every member of the 8-element dihedral group
+/// into `vflip == false`, `hflip: bool`, and `rotate_cw ∈ {0, 90, 180, 270}` (using
+/// the identity `vflip + R(θ) == hflip + R((θ + 180) mod 360)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrientationTransform {
+    pub rotate_cw: u16,
+    pub hflip: bool,
+    pub vflip: bool,
+}
+
+impl OrientationTransform {
+    pub const IDENTITY: Self = Self {
+        rotate_cw: 0,
+        hflip: false,
+        vflip: false,
+    };
+
+    const fn snap_quarter_turn(deg: u16) -> u16 {
+        ((deg % 360) / 90 * 90) % 360
+    }
+
+    pub const fn normalized(self) -> Self {
+        let mut rot = ((self.rotate_cw % 360) / 90 * 90) % 360;
+        let mut hflip = self.hflip;
+        if self.vflip {
+            hflip = !hflip;
+            rot = (rot + 180) % 360;
+        }
+        Self {
+            rotate_cw: rot,
+            hflip,
+            vflip: false,
+        }
+    }
+
+    /// Converts an EXIF orientation tag (`1..=8`) into a normalized [`OrientationTransform`].
+    pub const fn from_exif_orientation(exif: u16) -> Self {
+        let raw = match exif {
+            2 => Self {
+                rotate_cw: 0,
+                hflip: true,
+                vflip: false,
+            },
+            3 => Self {
+                rotate_cw: 180,
+                hflip: false,
+                vflip: false,
+            },
+            4 => Self {
+                rotate_cw: 0,
+                hflip: false,
+                vflip: true,
+            },
+            5 => Self {
+                rotate_cw: 90,
+                hflip: false,
+                vflip: true,
+            },
+            6 => Self {
+                rotate_cw: 90,
+                hflip: false,
+                vflip: false,
+            },
+            7 => Self {
+                rotate_cw: 270,
+                hflip: false,
+                vflip: true,
+            },
+            8 => Self {
+                rotate_cw: 270,
+                hflip: false,
+                vflip: false,
+            },
+            _ => Self::IDENTITY,
+        };
+        raw.normalized()
+    }
+
+    /// Converts this transform back to its equivalent EXIF orientation tag (`1..=8`).
+    pub const fn to_exif_orientation(self) -> u16 {
+        let norm = self.normalized();
+        match (norm.hflip, norm.rotate_cw) {
+            (false, 90) => 6,
+            (false, 180) => 3,
+            (false, 270) => 8,
+            (true, 0) => 2,
+            (true, 90) => 7,
+            (true, 180) => 4,
+            (true, 270) => 5,
+            _ => 1,
+        }
+    }
+
+    /// Composes source-space user flips and extra clockwise rotation matching `Photo` filter order.
+    pub const fn with_user_transforms(
+        self,
+        extra_rotate_cw: u16,
+        extra_hflip: bool,
+        extra_vflip: bool,
+    ) -> Self {
+        let extra = Self::snap_quarter_turn(extra_rotate_cw);
+        Self {
+            rotate_cw: (Self::snap_quarter_turn(self.rotate_cw) + extra) % 360,
+            hflip: self.hflip ^ extra_hflip,
+            vflip: self.vflip ^ extra_vflip,
+        }
+        .normalized()
+    }
+
+    pub const fn is_axis_swapped(self) -> bool {
+        matches!(Self::snap_quarter_turn(self.rotate_cw), 90 | 270)
+    }
+
+    pub const fn transformed_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        if self.is_axis_swapped() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// Maps normalized unrotated source coordinates `[u, v]` in `[0, 1]` into oriented display coordinates `[x, y]`.
+    pub fn map_source_norm(self, u: f64, v: f64) -> [f64; 2] {
+        let u1 = if self.hflip { 1.0 - u } else { u };
+        let v1 = if self.vflip { 1.0 - v } else { v };
+        match Self::snap_quarter_turn(self.rotate_cw) {
+            90 => [1.0 - v1, u1],
+            180 => [1.0 - u1, 1.0 - v1],
+            270 => [v1, 1.0 - u1],
+            _ => [u1, v1],
+        }
+    }
+
+    /// Exact inverse of [`Self::map_source_norm`], mapping oriented display `[x, y]` back to unrotated source `[u, v]`.
+    pub fn unmap_oriented_norm(self, x: f64, y: f64) -> [f64; 2] {
+        let [u1, v1] = match Self::snap_quarter_turn(self.rotate_cw) {
+            90 => [y, 1.0 - x],
+            180 => [1.0 - x, 1.0 - y],
+            270 => [1.0 - y, x],
+            _ => [x, y],
+        };
+        let u = if self.hflip { 1.0 - u1 } else { u1 };
+        let v = if self.vflip { 1.0 - v1 } else { v1 };
+        [u, v]
+    }
+}
+
+/// Axis-aligned rectangle in `f64` logical viewport or physical source pixel coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectF64 {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl RectF64 {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.w.is_finite()
+            || !self.h.is_finite()
+            || self.w <= 0.0
+            || self.h <= 0.0
+    }
+
+    pub fn intersect(&self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::ZERO;
+        }
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        if x1 <= x0 || y1 <= y0 {
+            Self::ZERO
+        } else {
+            Self {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            }
+        }
+    }
+}
+
+/// Pure viewport-to-source affine geometry combining [`ImageView`] zoom/pan with [`OrientationTransform`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhotoViewportTransform {
+    pub view: ImageView,
+    pub orientation: OrientationTransform,
+}
+
+impl PhotoViewportTransform {
+    pub const fn new(view: ImageView, orientation: OrientationTransform) -> Self {
+        Self {
+            view,
+            orientation: orientation.normalized(),
+        }
+    }
+
+    fn oriented_media(
+        source_size: [f64; 2],
+        orientation: OrientationTransform,
+    ) -> Option<[f64; 2]> {
+        if !source_size[0].is_finite()
+            || !source_size[1].is_finite()
+            || source_size[0] <= 0.0
+            || source_size[1] <= 0.0
+        {
+            return None;
+        }
+        Some(if orientation.is_axis_swapped() {
+            [source_size[1], source_size[0]]
+        } else {
+            source_size
+        })
+    }
+
+    /// Logical-units-per-source-pixel scale at fit-to-viewport (`zoom == 0`).
+    pub fn fit_scale_oriented(
+        viewport: [f64; 2],
+        source_size: [f64; 2],
+        orientation: OrientationTransform,
+    ) -> f64 {
+        let Some(media) = Self::oriented_media(source_size, orientation) else {
+            return 0.0;
+        };
+        fit(viewport, media)
+    }
+
+    /// Computes the displayed oriented photo rectangle in logical viewport coordinates.
+    pub fn source_to_viewport_rect(&self, viewport: [f64; 2], source_size: [f64; 2]) -> RectF64 {
+        let Some(media) = Self::oriented_media(source_size, self.orientation) else {
+            return RectF64::ZERO;
+        };
+        let displayed = self.view.displayed(viewport, media);
+        if displayed[0] <= 0.0 || displayed[1] <= 0.0 {
+            return RectF64::ZERO;
+        }
+        let pan_x = if self.view.pan[0].is_finite() {
+            self.view.pan[0]
+        } else {
+            0.0
+        };
+        let pan_y = if self.view.pan[1].is_finite() {
+            self.view.pan[1]
+        } else {
+            0.0
+        };
+        RectF64 {
+            x: viewport[0] * 0.5 + pan_x * displayed[0] - displayed[0] * 0.5,
+            y: viewport[1] * 0.5 + pan_y * displayed[1] - displayed[1] * 0.5,
+            w: displayed[0],
+            h: displayed[1],
+        }
+    }
+
+    /// Maps a logical viewport coordinate back to unrotated source pixel coordinates `[sx, sy]`.
+    pub fn viewport_to_source_point(
+        &self,
+        viewport: [f64; 2],
+        source_size: [f64; 2],
+        point: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return None;
+        }
+        let rect = self.source_to_viewport_rect(viewport, source_size);
+        if rect.is_empty() {
+            return None;
+        }
+        let ox = (point[0] - rect.x) / rect.w;
+        let oy = (point[1] - rect.y) / rect.h;
+        let [u, v] = self.orientation.unmap_oriented_norm(ox, oy);
+        Some([u * source_size[0], v * source_size[1]])
+    }
+
+    /// Computes the visible sub-rectangle in unrotated source pixel coordinates `[0..src_w, 0..src_h]`.
+    pub fn visible_source_crop(&self, viewport: [f64; 2], source_size: [f64; 2]) -> RectF64 {
+        let img_rect = self.source_to_viewport_rect(viewport, source_size);
+        if img_rect.is_empty() {
+            return RectF64::ZERO;
+        }
+        let vp_rect = RectF64 {
+            x: 0.0,
+            y: 0.0,
+            w: viewport[0],
+            h: viewport[1],
+        };
+        let vis = img_rect.intersect(vp_rect);
+        if vis.is_empty() {
+            return RectF64::ZERO;
+        }
+        let ox0 = ((vis.x - img_rect.x) / img_rect.w).clamp(0.0, 1.0);
+        let oy0 = ((vis.y - img_rect.y) / img_rect.h).clamp(0.0, 1.0);
+        let ox1 = ((vis.x + vis.w - img_rect.x) / img_rect.w).clamp(0.0, 1.0);
+        let oy1 = ((vis.y + vis.h - img_rect.y) / img_rect.h).clamp(0.0, 1.0);
+        let corners = [
+            self.orientation.unmap_oriented_norm(ox0, oy0),
+            self.orientation.unmap_oriented_norm(ox1, oy0),
+            self.orientation.unmap_oriented_norm(ox1, oy1),
+            self.orientation.unmap_oriented_norm(ox0, oy1),
+        ];
+        let mut min_u = 1.0_f64;
+        let mut max_u = 0.0_f64;
+        let mut min_v = 1.0_f64;
+        let mut max_v = 0.0_f64;
+        for [u, v] in corners {
+            min_u = min_u.min(u.clamp(0.0, 1.0));
+            max_u = max_u.max(u.clamp(0.0, 1.0));
+            min_v = min_v.min(v.clamp(0.0, 1.0));
+            max_v = max_v.max(v.clamp(0.0, 1.0));
+        }
+        if max_u <= min_u || max_v <= min_v {
+            RectF64::ZERO
+        } else {
+            RectF64 {
+                x: min_u * source_size[0],
+                y: min_v * source_size[1],
+                w: (max_u - min_u) * source_size[0],
+                h: (max_v - min_v) * source_size[1],
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +527,88 @@ mod tests {
         assert_eq!(view.pan, [0.25, -0.25]);
         view.reset();
         assert_eq!(view.displayed([800., 600.], [1600., 1200.]), [800., 600.]);
+    }
+
+    #[test]
+    fn orientation_exif_roundtrip_and_forward_inverse_bijection() {
+        for exif in 1..=8 {
+            let base = OrientationTransform::from_exif_orientation(exif);
+            assert_eq!(base.to_exif_orientation(), exif, "exif={exif}");
+            assert!(!base.vflip, "canonical form clears vflip for exif={exif}");
+            for rot in [0, 90, 180, 270] {
+                for hflip in [false, true] {
+                    for vflip in [false, true] {
+                        let composed = base.with_user_transforms(rot, hflip, vflip);
+                        assert!(
+                            (1..=8).contains(&composed.to_exif_orientation()),
+                            "exif={exif} rot={rot} h={hflip} v={vflip}"
+                        );
+                        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.25, 0.75), (0.8, 0.1)] {
+                            let [x, y] = composed.map_source_norm(u, v);
+                            let [ru, rv] = composed.unmap_oriented_norm(x, y);
+                            assert!((ru - u).abs() < 1e-12 && (rv - v).abs() < 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            OrientationTransform::from_exif_orientation(6).transformed_dimensions(4000, 3000),
+            (3000, 4000)
+        );
+        assert_eq!(
+            OrientationTransform::from_exif_orientation(3).transformed_dimensions(4000, 3000),
+            (4000, 3000)
+        );
+    }
+
+    #[test]
+    fn photo_viewport_transform_crops_and_rejects_degenerate_bounds() {
+        let vp = [1000.0, 1000.0];
+        let src = [4000.0, 2000.0];
+        // EXIF 6 (90° CW): oriented media is 2000×4000; fit scale in 1000×1000 is 0.25 -> 500×1000 centered at x=250.
+        let orient = OrientationTransform::from_exif_orientation(6);
+        assert!((PhotoViewportTransform::fit_scale_oriented(vp, src, orient) - 0.25).abs() < 1e-9);
+        let mut xform = PhotoViewportTransform::new(ImageView::default(), orient);
+        let rect = xform.source_to_viewport_rect(vp, src);
+        assert!((rect.x - 250.0).abs() < 1e-9 && rect.y.abs() < 1e-9);
+        assert!((rect.w - 500.0).abs() < 1e-9 && (rect.h - 1000.0).abs() < 1e-9);
+
+        // At fit zoom, the entire unrotated source is visible.
+        let full_crop = xform.visible_source_crop(vp, src);
+        assert!(full_crop.x.abs() < 1e-9 && full_crop.y.abs() < 1e-9);
+        assert!((full_crop.w - 4000.0).abs() < 1e-9 && (full_crop.h - 2000.0).abs() < 1e-9);
+
+        // Top-right of oriented display (x=750, y=0) corresponds to unrotated top-left (0, 0) under 90° CW.
+        let tl_src = xform
+            .viewport_to_source_point(vp, src, [750.0, 0.0])
+            .unwrap();
+        assert!(tl_src[0].abs() < 1e-9 && tl_src[1].abs() < 1e-9);
+
+        // Zoom in 2× (`zoom = 1.0` -> displayed 1000×2000) centered (`pan = [0, 0]`):
+        // oriented vertical visible span is [0.25..0.75], which maps to source X `[1000..3000]`!
+        xform.view.zoom = 1.0;
+        let zoomed_crop = xform.visible_source_crop(vp, src);
+        assert!((zoomed_crop.x - 1000.0).abs() < 1e-9);
+        assert!((zoomed_crop.w - 2000.0).abs() < 1e-9);
+        assert!(zoomed_crop.y.abs() < 1e-9 && (zoomed_crop.h - 2000.0).abs() < 1e-9);
+
+        // Degenerate / NaN inputs return empty rects and None points safely.
+        assert!(xform.source_to_viewport_rect([0.0, 600.0], src).is_empty());
+        assert!(
+            xform
+                .source_to_viewport_rect(vp, [f64::NAN, 2000.0])
+                .is_empty()
+        );
+        assert!(
+            xform
+                .visible_source_crop([f64::INFINITY, 600.0], src)
+                .is_empty()
+        );
+        assert!(
+            xform
+                .viewport_to_source_point(vp, src, [f64::NAN, 0.0])
+                .is_none()
+        );
     }
 }

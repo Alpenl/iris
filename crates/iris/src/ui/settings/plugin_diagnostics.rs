@@ -1,0 +1,306 @@
+//! Expandable per-plugin diagnostics drawer inside Settings -> Plugins:
+//! last error detail, live `Ledger` quota usage bars, redacted recent log feed,
+//! rate-limit drop counter, copy-report clipboard export, and clear action.
+
+use gpui::{
+    AnyElement, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Rgba, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+};
+use iris_api::v2::LogLevel;
+use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label_for};
+use iris_core::locale::UiLocale;
+
+use super::super::WindowShell;
+use super::super::kit::form::chip_button;
+use super::super::kit::{badge_pill, hbetween, hstack, vstack};
+use super::super::strings::settings::workspace as s_ws;
+use super::super::views::model_listener;
+use crate::theme::{FONT_MONO, ThemeTokens};
+
+fn log_level_badge(level: LogLevel, t: ThemeTokens) -> (&'static str, Rgba) {
+    match level {
+        LogLevel::Debug => ("DBG", t.text_faint),
+        LogLevel::Info => ("INF", t.text_dim),
+        LogLevel::Warn => ("WRN", t.accent),
+        LogLevel::Error => ("ERR", t.danger),
+    }
+}
+
+fn render_quota_tile(item: &QuotaItem, loc: UiLocale, t: ThemeTokens) -> AnyElement {
+    let ratio = item.ratio();
+    let bar_col = if ratio >= 0.85 { t.danger } else { t.accent };
+    let usage = item.format_usage();
+    vstack(4.)
+        .w(px(156.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(t.radius_sm)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            hbetween(6.)
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .truncate()
+                        .child(s_ws::quota_item_label(loc, item.name)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(FONT_MONO)
+                        .text_size(t.text_xs)
+                        .text_color(if ratio >= 0.85 {
+                            t.danger
+                        } else {
+                            t.text_muted
+                        })
+                        .child(usage),
+                ),
+        )
+        .child(
+            div()
+                .h(px(3.))
+                .w_full()
+                .rounded(t.radius_sm)
+                .bg(t.line)
+                .child(div().h_full().w(relative(ratio)).bg(bar_col)),
+        )
+        .into_any_element()
+}
+
+fn render_log_row(entry: &PluginLogEntry, loc: UiLocale, t: ThemeTokens) -> AnyElement {
+    let (lvl_tag, lvl_col) = log_level_badge(entry.level, t);
+    let src_label = s_ws::diagnostic_source_label(loc, entry.source);
+    let prefix = match entry.code {
+        Some(code) => format!(
+            "#{} [{}] [{}]",
+            entry.seq,
+            src_label,
+            error_code_label_for(loc, code)
+        ),
+        None => format!("#{} [{}]", entry.seq, src_label),
+    };
+    hstack(6.)
+        .items_start()
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(t.radius_sm)
+        .bg(t.panel)
+        .child(
+            div()
+                .flex_none()
+                .font_family(FONT_MONO)
+                .text_size(t.text_xs)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(lvl_col)
+                .child(lvl_tag),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_family(FONT_MONO)
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+                .child(prefix),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .font_family(FONT_MONO)
+                .text_size(t.text_xs)
+                .text_color(if entry.level == LogLevel::Error {
+                    t.danger
+                } else {
+                    t.text_muted
+                })
+                .child(entry.message.clone()),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_plugin_diagnostics_panel(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    card_ix: usize,
+    plugin_id: &str,
+    status_text: &str,
+    status_error: bool,
+    t: ThemeTokens,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let snap = m.app.plugin_diagnostics(plugin_id);
+    let pid_copy = plugin_id.to_owned();
+    let pid_clear = plugin_id.to_owned();
+    let inst_short = snap.installation_id.as_deref().map(|id| {
+        let short: String = id.chars().take(8).collect();
+        s_ws::diag_instance_badge(loc, &short)
+    });
+
+    let header = hbetween(8.)
+        .flex_wrap()
+        .child(
+            hstack(6.)
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(s_ws::diag_title(loc)),
+                )
+                .child(badge_pill(status_text.to_owned(), status_error, t))
+                .when_some(inst_short, |d, inst| d.child(badge_pill(inst, false, t))),
+        )
+        .child(
+            hstack(5.)
+                .flex_none()
+                .child(
+                    chip_button(
+                        ("pl-diag-refresh", card_ix),
+                        s_ws::diag_refresh_btn(loc),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        this.notify_ui(cx);
+                    })),
+                )
+                .child(
+                    chip_button(
+                        ("pl-diag-copy", card_ix),
+                        s_ws::diag_copy_btn(loc),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        let report = this.app.format_plugin_diagnostics(&pid_copy);
+                        cx.write_to_clipboard(ClipboardItem::new_string(report));
+                        let cur = this.ui_locale();
+                        this.show_toast(s_ws::diag_copied_toast(cur), cx);
+                    })),
+                )
+                .child(
+                    chip_button(
+                        ("pl-diag-clear", card_ix),
+                        s_ws::diag_clear_btn(loc),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.app.clear_plugin_diagnostics(&pid_clear);
+                        this.notify_ui(cx);
+                    })),
+                ),
+        );
+
+    let last_error_box = snap.last_error.as_ref().map(|err| {
+        let title = s_ws::diag_last_error_title(
+            loc,
+            err.code.map(|code| error_code_label_for(loc, code)),
+            s_ws::diagnostic_source_label(loc, err.source),
+        );
+        vstack(3.)
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(t.radius_sm)
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.danger)
+            .child(
+                div()
+                    .text_size(t.text_xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.danger)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(t.text_xs)
+                    .text_color(t.text)
+                    .child(err.message.clone()),
+            )
+            .into_any_element()
+    });
+
+    let quota_tiles: Vec<AnyElement> = snap
+        .quotas
+        .iter()
+        .map(|q| render_quota_tile(q, loc, t))
+        .collect();
+    let log_rows: Vec<AnyElement> = snap
+        .entries
+        .iter()
+        .rev()
+        .map(|entry| render_log_row(entry, loc, t))
+        .collect();
+    let log_count = snap.entries.len();
+    let dropped_logs = snap.dropped_logs;
+
+    vstack(8.)
+        .p(px(8.))
+        .rounded(t.radius_sm)
+        .bg(t.window_bg)
+        .border_1()
+        .border_color(t.line)
+        .child(header)
+        .when_some(last_error_box, |d, el| d.child(el))
+        .when(!quota_tiles.is_empty(), |d| {
+            d.child(
+                vstack(4.)
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint)
+                            .child(s_ws::diag_quotas_heading(loc)),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(quota_tiles)),
+            )
+        })
+        .child(
+            vstack(4.)
+                .child(
+                    hbetween(6.)
+                        .child(div().text_size(t.text_xs).text_color(t.text_faint).child(
+                            s_ws::diag_recent_logs_heading(
+                                loc,
+                                log_count,
+                                MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
+                            ),
+                        ))
+                        .when(dropped_logs > 0, |row| {
+                            row.child(badge_pill(
+                                s_ws::diag_dropped_badge(loc, dropped_logs),
+                                true,
+                                t,
+                            ))
+                        }),
+                )
+                .child(if log_rows.is_empty() {
+                    div()
+                        .px(px(8.))
+                        .py(px(8.))
+                        .rounded(t.radius_sm)
+                        .bg(t.panel)
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(s_ws::diag_empty_logs(loc))
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(("pl-diag-log-scroll", card_ix))
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .children(log_rows)
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
+}

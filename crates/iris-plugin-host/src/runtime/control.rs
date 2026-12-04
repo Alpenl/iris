@@ -1,6 +1,7 @@
 use super::{Control, events};
 use crate::{
     actor::{Actor, Executor, Status, Update},
+    diagnostics::DiagnosticSource,
     enhancement::AttachmentRegistry,
     json_error,
 };
@@ -143,23 +144,35 @@ impl Control {
                 HostCommand::SetSources { sources } => {
                     self.sources = sources.clone();
                 }
-                HostCommand::Log { level, message } if self.log_limiter.allow() => {
-                    let lvl = match level {
-                        LogLevel::Debug => EventLevel::Debug,
-                        LogLevel::Info => EventLevel::Info,
-                        LogLevel::Warn => EventLevel::Warn,
-                        LogLevel::Error => EventLevel::Error,
-                    };
-                    let redacted = logging::redact_text(message);
-                    logging::event_kv(
-                        lvl,
-                        "plugin",
-                        "log",
-                        &[
-                            ("plugin", self.installed.plugin_id.as_str()),
-                            ("message", redacted.as_str()),
-                        ],
-                    );
+                HostCommand::Log { level, message } => {
+                    if self.log_limiter.allow() {
+                        let lvl = match level {
+                            LogLevel::Debug => EventLevel::Debug,
+                            LogLevel::Info => EventLevel::Info,
+                            LogLevel::Warn => EventLevel::Warn,
+                            LogLevel::Error => EventLevel::Error,
+                        };
+                        let redacted = logging::redact_text(message);
+                        logging::event_kv(
+                            lvl,
+                            "plugin",
+                            "log",
+                            &[
+                                ("plugin", self.installed.plugin_id.as_str()),
+                                ("message", redacted.as_str()),
+                            ],
+                        );
+                        self.setup.resources.diagnostics.record_log(
+                            &self.installed.plugin_id,
+                            *level,
+                            message,
+                        );
+                    } else {
+                        self.setup
+                            .resources
+                            .diagnostics
+                            .record_dropped_log(&self.installed.plugin_id);
+                    }
                 }
                 _ => {}
             }
@@ -167,6 +180,12 @@ impl Control {
         Some(update)
     }
     fn quarantine(&mut self, error: ErrorCode) {
+        self.setup.resources.diagnostics.record_fallback_error(
+            &self.installed.plugin_id,
+            DiagnosticSource::HostError,
+            error,
+            &format!("插件控制实例已隔离 ({error:?})"),
+        );
         self.quarantined = Some(error);
         self.stop();
     }

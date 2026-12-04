@@ -2,13 +2,16 @@ use super::super::{
     media::Kind,
     protocol::{self, WebDavConnection, WebDavEntry, WebDavFolder, WebDavListResult},
 };
-use iris_plugin_sdk::api::{
-    SourceEntryKind,
-    v2::{
-        ErrorCode, HostCommand, Id, WireU64,
-        source::{PlaylistEntry, ResolvedMedia, SourceEntry, SourcePage},
-        stream::{Attachment, RemoteResource, StreamSource, StreamSpec},
+use iris_plugin_sdk::{
+    api::{
+        RemoteResource, SourceEntryKind,
+        v2::{
+            ErrorCode, HostCommand, Id,
+            source::{PlaylistEntry, SourceEntry},
+            stream::Attachment,
+        },
     },
+    source::{PageBuilder, SourceEntryBuilder, StreamBuilder},
 };
 use std::rc::Rc;
 
@@ -100,28 +103,13 @@ impl Cache {
             }
             fn into_source_entry(self) -> SourceEntry {
                 match self {
-                    Self::Folder(f) => SourceEntry {
-                        id: f.path.clone(),
-                        name: f.name.clone(),
-                        kind: SourceEntryKind::Folder,
-                        size: None,
-                        modified_secs: (f.modified_secs > 0).then_some(WireU64(f.modified_secs)),
-                        duration: None,
-                        subtitle: None,
-                        variants: Vec::new(),
-                        thumbnail: None,
-                    },
-                    Self::Entry(e) => SourceEntry {
-                        id: e.path.clone(),
-                        name: e.name.clone(),
-                        kind: kind(e.kind),
-                        size: Some(WireU64(e.size)),
-                        modified_secs: (e.modified_secs > 0).then_some(WireU64(e.modified_secs)),
-                        duration: None,
-                        subtitle: None,
-                        variants: Vec::new(),
-                        thumbnail: None,
-                    },
+                    Self::Folder(f) => SourceEntryBuilder::folder(&f.path, &f.name)
+                        .modified_secs_nonzero(f.modified_secs)
+                        .build(),
+                    Self::Entry(e) => SourceEntryBuilder::media(&e.path, &e.name, kind(e.kind))
+                        .size(e.size)
+                        .modified_secs_nonzero(e.modified_secs)
+                        .build(),
                 }
             }
         }
@@ -136,56 +124,26 @@ impl Cache {
         for _ in 0..offset {
             items.next().ok_or(ErrorCode::StaleHandle)?;
         }
-        let mut entries = Vec::new();
-        // Leave envelope, path, title and cursor headroom below the 64 KiB ABI.
-        let mut bytes = 0;
-        let mut more = false;
-        for item in items {
-            if entries.len() >= 128 {
-                more = true;
-                break;
-            }
-            let entry = item.into_source_entry();
-            let len = serde_json::to_vec(&entry)
-                .map_err(|_| ErrorCode::Internal)?
-                .len();
-            if bytes + len > 40 * 1024 {
-                more = true;
-                break;
-            }
-            bytes += len + 1;
-            entries.push(entry);
-        }
-        if more && entries.is_empty() {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        let next_page = more.then(|| format!("{}:{}", self.serial.0, offset + entries.len()));
-        let page = SourcePage {
-            source_id: self.conn.id.clone(),
+        let title = if self.listing.path == "/" {
+            self.conn.name.clone()
+        } else {
+            self.listing
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&self.conn.name)
+                .into()
+        };
+        let serial = self.serial.0;
+        let page = PageBuilder::new(&self.conn.id, title)
             // The host binds replies to the exact requested identity. None and
             // Some("/") share a DAV path, but remain distinct browse targets.
-            folder_id: folder_id.map(str::to_owned),
-            parent_id: self.listing.parent_path.clone(),
-            title: if self.listing.path == "/" {
-                self.conn.name.clone()
-            } else {
-                self.listing
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&self.conn.name)
-                    .into()
-            },
-            entries,
-            next_page,
-            authenticated: true,
-            auth_hint: None,
-            filters: Vec::new(),
-        };
-        Ok(vec![HostCommand::ProvideSourcePage {
-            request_id: request,
-            page: Box::new(page),
-        }])
+            .folder_id(folder_id.map(str::to_owned))
+            .parent_id(self.listing.parent_path.clone())
+            .push_paged(items.map(PageItem::into_source_entry), offset, |next| {
+                format!("{serial}:{next}")
+            })?;
+        Ok(vec![page.into_command(request)])
     }
     pub fn resolve(
         &self,
@@ -211,25 +169,10 @@ impl Cache {
                 origin_grant: grant,
             })
         };
-        let mut media = ResolvedMedia {
-            stream: StreamSpec {
-                source_id: Some(self.conn.id.clone()),
-                entry_id: Some(entry.into()),
-                title: Some(found.name.clone()),
-                kind: Some(kind(found.kind)),
-                is_live: false,
-                source: StreamSource::DirectHttp {
-                    primary: resource(entry)?,
-                    fallback_urls: Vec::new(),
-                    identity: None,
-                },
-                variants: Vec::new(),
-                active_variant: None,
-                audio_tracks: Vec::new(),
-                subtitles: Vec::new(),
-            },
-            playlist: Vec::new(),
-        };
+        let mut stream = StreamBuilder::direct_http(resource(entry)?)
+            .source_entry(&self.conn.id, entry)
+            .title(&found.name)
+            .kind(kind(found.kind));
         if found.kind == Kind::Video {
             for (i, sub) in protocol::matching_subtitles(&self.listing.subtitles, &found.name)
                 .into_iter()
@@ -243,13 +186,7 @@ impl Cache {
                     resource: resource(&sub.path)?,
                     default: i == 0,
                 };
-                media.stream.subtitles.push(attachment);
-                if serde_json::to_vec(&media)
-                    .map_err(|_| ErrorCode::Internal)?
-                    .len()
-                    > 48 * 1024
-                {
-                    media.stream.subtitles.pop();
+                if !stream.try_push_subtitle(attachment, 48 * 1024)? {
                     break;
                 }
             }
@@ -265,24 +202,16 @@ impl Cache {
         let index = siblings.iter().position(|e| e.path == entry).unwrap();
         let start = index.saturating_sub(16);
         for item in siblings.into_iter().skip(start).take(64) {
-            media.playlist.push(PlaylistEntry {
+            let entry = PlaylistEntry {
                 source_id: self.conn.id.clone(),
                 entry_id: item.path.clone(),
                 title: item.name.clone(),
-            });
-            if serde_json::to_vec(&media)
-                .map_err(|_| ErrorCode::Internal)?
-                .len()
-                > 56 * 1024
-            {
-                media.playlist.pop();
+            };
+            if !stream.try_push_playlist_entry(entry, 56 * 1024)? {
                 break;
             }
         }
-        Ok(vec![HostCommand::ResolveStream {
-            request_id: request,
-            media: Box::new(media),
-        }])
+        Ok(vec![stream.into_command(request)])
     }
 }
 fn kind(value: Kind) -> SourceEntryKind {

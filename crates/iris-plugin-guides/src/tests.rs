@@ -1,45 +1,30 @@
 use super::*;
-use iris_plugin_sdk::{api::OverlayNode, serde_json::json};
-#[derive(Default)]
-struct Mock {
-    next: u64,
-    tasks: Vec<Task>,
-}
-impl Host for Mock {
-    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
-        self.next += 1;
-        self.tasks.push(task.clone());
-        Ok(Id(self.next))
-    }
-    fn blob(&mut self, _: &[u8]) -> Result<Id, ErrorCode> {
-        Err(ErrorCode::Unsupported)
-    }
-    fn take_blob(&mut self, _: Id) -> Result<Vec<u8>, ErrorCode> {
-        Err(ErrorCode::Unsupported)
-    }
-    fn close(&mut self, _: Id) {}
-}
+use iris_plugin_sdk::{
+    api::{
+        OverlayNode,
+        v2::{Generation, Id},
+    },
+    serde_json::json,
+    testing::{MockHost, completed_ok, scoped_event},
+};
+
 fn scoped(window: u64, seek: u64, body: HostEvent<Value>) -> HostEvent<Value> {
-    HostEvent::Window {
-        window: Id(window),
-        generation: Generation {
+    scoped_event(
+        window,
+        Generation {
             seek: Id(seek),
             ..Generation::default()
         },
-        body: Box::new(body),
-    }
+        body,
+    )
 }
 fn completion(id: u64, mode: &str) -> HostEvent<Value> {
-    HostEvent::Completed {
-        operation_id: Id(id),
-        generation: Generation::default(),
-        result: json!({"ok":{"store_value":mode,"revision":"1"}}),
-    }
+    completed_ok(Id(id), json!({"store_value": mode, "revision": "1"}))
 }
 #[test]
 fn persisted_modes_are_window_scoped_and_late_reads_cannot_override_actions() {
     let mut plugin = Guides::default();
-    let mut host = Mock::default();
+    let mut host = MockHost::default();
     plugin
         .event(
             scoped(1, 0, HostEvent::WindowOpened { snapshot: None }),
@@ -78,9 +63,10 @@ fn persisted_modes_are_window_scoped_and_late_reads_cannot_override_actions() {
             .iter()
             .any(|c| matches!(c, HostCommand::SetOverlay { .. }))
     );
-    assert!(
-        matches!(host.tasks.last(), Some(Task::StateWrite { value: Some(v), .. }) if v == "cross")
-    );
+    assert!(matches!(
+        host.tasks.back().map(|(_, task)| task),
+        Some(Task::StateWrite { value: Some(v), .. }) if v == "cross"
+    ));
     let first_cycle = plugin
         .event(
             scoped(
@@ -120,7 +106,7 @@ fn persisted_modes_are_window_scoped_and_late_reads_cannot_override_actions() {
 #[test]
 fn extra_windows_past_cap_are_ignored_without_failing_plugin() {
     let mut plugin = Guides::default();
-    let mut host = Mock::default();
+    let mut host = MockHost::default();
     for id in 1..=4 {
         plugin
             .event(

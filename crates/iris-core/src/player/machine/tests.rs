@@ -5,7 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 
 use crate::library::Kind;
-use crate::settings::{Hwdec, OnEof};
+use crate::settings::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BORDER_SIZE,
+    DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, Hwdec, MAX_SUB_BORDER_SIZE, MAX_SUB_SHADOW_OFFSET,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_SHADOW_OFFSET, OnEof, VideoEqProfile,
+};
 
 use super::{
     CommandReceipts, EnhancementView, FailedTransport, LoadedTransport, MediaIdentity,
@@ -474,4 +478,307 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
     assert!(matches!(coalesced[1].event, SessionEvent::Position(1.2)));
     assert!(matches!(coalesced[2].event, SessionEvent::Seek));
     assert!(matches!(coalesced[3].event, SessionEvent::Position(5.1)));
+}
+
+#[test]
+fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_cleanly() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+
+    // 1. Secondary subtitles select, clear, toggle, and backend events.
+    let ops = machine
+        .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(3)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.secondary_sub, "3");
+    assert!(machine.state.secondary_subs_visible);
+    assert_eq!(
+        ops,
+        vec![
+            MpvOp::cmd_async(&["set", "secondary-sid", "3"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
+        ]
+    );
+    let toggle_ops = machine
+        .reduce_pure_command(&Command::ToggleSecondarySubtitles)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        toggle_ops,
+        vec![MpvOp::cmd_async(&["cycle", "secondary-sub-visibility"])]
+    );
+    machine.reduce_event(
+        &SessionEvent::SecondarySubtitles(false),
+        EnhancementView::default(),
+    );
+    assert!(!machine.state.secondary_subs_visible);
+    machine.reduce_event(
+        &SessionEvent::SecondarySubtitleTrack("no".into()),
+        EnhancementView::default(),
+    );
+    assert!(machine.state.secondary_sub.is_empty());
+
+    let clear_ops = machine
+        .reduce_pure_command(&Command::SelectSecondarySubtitle(None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        clear_ops,
+        vec![MpvOp::cmd_async(&["set", "secondary-sid", "no"])]
+    );
+
+    // 2. Audio delay rounding, clamping [-10, 10], and NaN handling.
+    let ad_ops = machine
+        .reduce_pure_command(&Command::AudioDelayBy(0.05))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_delay, 0.05);
+    assert_eq!(
+        ad_ops,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "audio-delay".into(),
+            value: 0.05,
+        }]
+    );
+    let ad_clamp = machine
+        .reduce_pure_command(&Command::SetAudioDelay(25.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_delay, 10.0);
+    assert_eq!(
+        ad_clamp,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "audio-delay".into(),
+            value: 10.0,
+        }]
+    );
+    assert!(
+        machine
+            .reduce_pure_command(&Command::AudioDelayBy(f64::NAN))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Sub-pos clamping [0, 100].
+    let sp_ops = machine
+        .reduce_pure_command(&Command::SetSubPos(140))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.sub_pos, 100);
+    assert_eq!(sp_ops, vec![MpvOp::cmd_async(&["set", "sub-pos", "100"])]);
+    let sp_ops_2 = machine
+        .reduce_pure_command(&Command::SetSubPos(-5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.sub_pos, 0);
+    assert_eq!(sp_ops_2, vec![MpvOp::cmd_async(&["set", "sub-pos", "0"])]);
+
+    // 4. Softvol volume boost expands max_volume to 150% and clamps back to 100% on disable.
+    let boost_on = machine
+        .reduce_pure_command(&Command::SetVolumeBoost(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.max_volume, 150.0);
+    assert_eq!(
+        boost_on,
+        vec![MpvOp::cmd_async(&["set", "volume-max", "150"])]
+    );
+    machine.state.volume = 100.0;
+    let boosted_vol = machine
+        .reduce_pure_command(&Command::VolumeBy(40.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 140.0);
+    assert_eq!(
+        boosted_vol,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "volume".into(),
+            value: 140.0,
+        }]
+    );
+    let boost_off = machine
+        .reduce_pure_command(&Command::SetVolumeBoost(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.max_volume, 100.0);
+    assert_eq!(machine.state.volume, 100.0);
+    assert_eq!(
+        boost_off,
+        vec![
+            MpvOp::cmd_async(&["set", "volume-max", "100"]),
+            MpvOp::SetPropertyF64Async {
+                name: "volume".into(),
+                value: 100.0,
+            },
+        ]
+    );
+
+    // 5. Audio pitch correction toggle.
+    let pitch_off = machine
+        .reduce_pure_command(&Command::SetAudioPitchCorrection(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pitch_off,
+        vec![MpvOp::cmd_async(&["set", "audio-pitch-correction", "no"])]
+    );
+
+    // 6. New load resets per-file audio_delay and secondary_sub.
+    machine.state.secondary_sub = "2".into();
+    machine.state.audio_delay = 0.5;
+    machine.begin_load(
+        1,
+        identity("file:///next.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(machine.state.secondary_sub.is_empty());
+    assert_eq!(machine.state.audio_delay, 0.0);
+}
+
+#[test]
+fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safely() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+
+    // 1. Deinterlace uses mpv's native property (never mutates vf / monitor_lut).
+    for (mode, expected) in [
+        (DeinterlaceMode::Auto, "auto"),
+        (DeinterlaceMode::Yes, "yes"),
+        (DeinterlaceMode::No, "no"),
+    ] {
+        let ops = machine
+            .reduce_pure_command(&Command::SetDeinterlace(mode))
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state.deinterlace, mode);
+        assert_eq!(
+            ops,
+            vec![MpvOp::cmd_async(&["set", "deinterlace", expected])]
+        );
+    }
+
+    // 2. Audio channels downmix policy.
+    for (mode, expected) in [
+        (AudioChannelsMode::AutoSafe, "auto-safe"),
+        (AudioChannelsMode::Stereo, "stereo"),
+        (AudioChannelsMode::Mono, "mono"),
+    ] {
+        let ops = machine
+            .reduce_pure_command(&Command::SetAudioChannels(mode))
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state.audio_channels, mode);
+        assert_eq!(
+            ops,
+            vec![MpvOp::cmd_async(&["set", "audio-channels", expected])]
+        );
+    }
+
+    // 3. Static lavfi audio EQ presets (zero runtime string interpolation).
+    for preset in AudioEqPreset::ALL {
+        let ops = machine
+            .reduce_pure_command(&Command::SetAudioEqPreset(preset))
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state.audio_eq_preset, preset);
+        assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "af", preset.mpv_af()])]);
+    }
+
+    // 4. Video EQ one-click profiles update all 4 channels and emit 4 async property writes.
+    for profile in VideoEqProfile::ALL {
+        let (b, c, s, g) = profile.eq_values();
+        let ops = machine
+            .reduce_pure_command(&Command::ApplyVideoEqProfile(profile))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                machine.state.eq_brightness,
+                machine.state.eq_contrast,
+                machine.state.eq_saturation,
+                machine.state.eq_gamma,
+            ),
+            (b, c, s, g)
+        );
+        assert_eq!(
+            ops,
+            vec![
+                MpvOp::SetPropertyF64Async {
+                    name: "brightness".into(),
+                    value: b as f64,
+                },
+                MpvOp::SetPropertyF64Async {
+                    name: "contrast".into(),
+                    value: c as f64,
+                },
+                MpvOp::SetPropertyF64Async {
+                    name: "saturation".into(),
+                    value: s as f64,
+                },
+                MpvOp::SetPropertyF64Async {
+                    name: "gamma".into(),
+                    value: g as f64,
+                },
+            ]
+        );
+    }
+
+    // 5. Subtitle styling sanitizes font (control + bidi), clamps numeric bounds, maps opacity to #AARRGGBB.
+    let sub_ops = machine
+        .reduce_pure_command(&Command::SetSubStyle {
+            font: "  Noto\u{202E}Sans\n\0SC  ".into(),
+            border_size: 99.0,
+            shadow_offset: -5.0,
+            back_opacity: 50,
+            ass_override: AssOverride::Force,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sub_ops,
+        vec![
+            MpvOp::cmd_async(&["set", "sub-font", "NotoSansSC"]),
+            MpvOp::SetPropertyF64Async {
+                name: "sub-border-size".into(),
+                value: MAX_SUB_BORDER_SIZE,
+            },
+            MpvOp::SetPropertyF64Async {
+                name: "sub-shadow-offset".into(),
+                value: MIN_SUB_SHADOW_OFFSET,
+            },
+            MpvOp::cmd_async(&["set", "sub-back-color", "#80000000"]),
+            MpvOp::cmd_async(&["set", "sub-ass-override", "force"]),
+        ]
+    );
+
+    // Empty font falls back to mpv's built-in "sans-serif"; NaN falls back to defaults.
+    let fallback_ops = machine
+        .reduce_pure_command(&Command::SetSubStyle {
+            font: "  \u{202E}\n\t  ".into(),
+            border_size: f64::NAN,
+            shadow_offset: f64::INFINITY,
+            back_opacity: 200,
+            ass_override: AssOverride::Strip,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fallback_ops,
+        vec![
+            MpvOp::cmd_async(&["set", "sub-font", "sans-serif"]),
+            MpvOp::SetPropertyF64Async {
+                name: "sub-border-size".into(),
+                value: DEFAULT_SUB_BORDER_SIZE,
+            },
+            MpvOp::SetPropertyF64Async {
+                name: "sub-shadow-offset".into(),
+                value: DEFAULT_SUB_SHADOW_OFFSET,
+            },
+            MpvOp::cmd_async(&["set", "sub-back-color", "#FF000000"]),
+            MpvOp::cmd_async(&["set", "sub-ass-override", "strip"]),
+        ]
+    );
+    assert_eq!(MIN_SUB_BORDER_SIZE, 0.0);
+    assert_eq!(MAX_SUB_SHADOW_OFFSET, 4.0);
 }

@@ -429,6 +429,7 @@ impl CatalogController {
     }
 
     pub fn sidebar_header_title(&self) -> String {
+        let loc = self.locale;
         match self.sidebar_mode {
             SidebarMode::Files => match &self.active_source {
                 ActiveSource::Local => self
@@ -436,20 +437,21 @@ impl CatalogController {
                     .folder()
                     .and_then(Path::file_name)
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "本地目录".into()),
+                    .unwrap_or_else(|| {
+                        crate::i18n::sidebar_mode_heading(loc, SidebarMode::Files).into()
+                    }),
                 ActiveSource::Plugin(ps) => ps.title.clone(),
             },
-            SidebarMode::Sources => "数据源与书签".into(),
-            SidebarMode::Queue => "独立播放队列".into(),
-            SidebarMode::Plugins => "插件工作台".into(),
+            mode => crate::i18n::sidebar_mode_heading(loc, mode).into(),
         }
     }
 
     pub fn titlebar_folder_label(&self, has_remote_session_uri: bool) -> String {
+        let loc = self.locale;
         if !self.active_source.is_local() {
             self.active_source
                 .display_badge()
-                .unwrap_or_else(|| "远程数据源".into())
+                .unwrap_or_else(|| loc.pick("远程数据源", "Remote Source").into())
         } else {
             self.local_dir
                 .folder()
@@ -457,9 +459,9 @@ impl CatalogController {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| {
                     if has_remote_session_uri {
-                        "远程媒体".into()
+                        loc.pick("远程媒体", "Remote Media").into()
                     } else {
-                        "未打开".into()
+                        loc.pick("未打开", "No Media").into()
                     }
                 })
         }

@@ -47,6 +47,7 @@ pub(in crate::ui) struct PluginUiState {
     pub(super) glyphs: overlay::GlyphCache,
     pub(super) thumbnails: ThumbnailCache<Arc<RenderImage>>,
     pub(super) marker_page: usize,
+    pub(in crate::ui) expanded_diagnostics: Option<String>,
 }
 
 pub(super) fn desired_view_timers_for_ui(
@@ -67,6 +68,23 @@ pub(super) fn desired_view_timers_for_ui(
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn is_plugin_diagnostics_open(&self, plugin_id: &str) -> bool {
+        self.plugin_ui.expanded_diagnostics.as_deref() == Some(plugin_id)
+    }
+
+    pub(in crate::ui) fn toggle_plugin_diagnostics(
+        &mut self,
+        plugin_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_ui.expanded_diagnostics.as_deref() == Some(plugin_id) {
+            self.plugin_ui.expanded_diagnostics = None;
+        } else {
+            self.plugin_ui.expanded_diagnostics = Some(plugin_id.to_owned());
+        }
+        self.notify_ui(cx);
+    }
+
     pub(in crate::ui) fn plugin_source_icon(&self, plugin_id: &str, source_id: &str) -> Icon {
         source_icon_for_name(
             self.plugins()

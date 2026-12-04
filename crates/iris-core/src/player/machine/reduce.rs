@@ -1,5 +1,8 @@
-//! Pure event/command reducers, local subtitle deferral, and update coalescing
-//! for [`PlayerMachine`].
+//! Pure event reducers, local subtitle deferral, and update coalescing
+//! for [`PlayerMachine`]. Pure command reduction lives in `reduce_commands.rs`.
+
+#[path = "reduce_commands.rs"]
+mod reduce_commands;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,12 +10,10 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 
 use crate::library::Kind;
-use crate::settings::{MAX_SPEED, MIN_SPEED};
+use crate::settings::{MAX_SUB_POS, MIN_SUB_POS};
 
 use super::super::enhance::ExternalTrack;
-use super::super::model::{
-    AspectMode, Command, PlayerActionError, SessionEvent, SessionUpdate, TrackKind,
-};
+use super::super::model::{SessionEvent, SessionUpdate, TrackKind};
 use super::super::mpv_path;
 use super::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PlayerMachine};
 
@@ -162,7 +163,16 @@ impl PlayerMachine {
                     }
                 }
             }
+            SessionEvent::SecondarySubtitles(v) => self.state.secondary_subs_visible = *v,
+            SessionEvent::SecondarySubtitleTrack(v) => {
+                if v == "no" {
+                    self.state.secondary_sub.clear();
+                } else {
+                    self.state.secondary_sub.clone_from(v);
+                }
+            }
             SessionEvent::SubDelay(v) => self.state.sub_delay = *v,
+            SessionEvent::SubPos(v) => self.state.sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS),
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
                 if *v {
@@ -183,6 +193,9 @@ impl PlayerMachine {
                         }
                     }
                 }
+            }
+            SessionEvent::AudioDelay(v) => {
+                self.state.audio_delay = if v.is_finite() { *v } else { 0. };
             }
             SessionEvent::Rotation(v) => self.state.rotation = *v,
             SessionEvent::SourceRotation(_) => {}
@@ -221,275 +234,6 @@ impl PlayerMachine {
             }
         }
         (ops, reattach)
-    }
-
-    /// Reduces pure playback commands (`TogglePlayback`, `SetAbLoop`, `CycleAbLoop`,
-    /// `ClearAbLoop`, `Seek*`, `SetVolume`, `SetSpeed`, `SetAspect`, `SetVideoEq`, etc.)
-    /// into state updates and [`MpvOp`]s without touching `libmpv`.
-    pub fn reduce_pure_command(&mut self, command: &Command) -> Option<Result<Vec<MpvOp>>> {
-        match command {
-            Command::SetAbLoop { start, end } => {
-                if !(self.state.loaded
-                    && !self.state.is_live
-                    && matches!(self.kind(), Some(Kind::Video | Kind::Audio))
-                    && start.is_finite()
-                    && end.is_finite()
-                    && *start >= 0.
-                    && start < end
-                    && (self.state.duration <= 0. || *end <= self.state.duration))
-                {
-                    return Some(Err(PlayerActionError::InvalidAbRange.into()));
-                }
-                Some(Ok(vec![
-                    MpvOp::cmd_async(&["set", "ab-loop-b", "no"]),
-                    MpvOp::SetPropertyF64Async {
-                        name: "ab-loop-a".into(),
-                        value: *start,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "ab-loop-b".into(),
-                        value: *end,
-                    },
-                    MpvOp::cmd_async(&["set", "ab-loop-count", "inf"]),
-                ]))
-            }
-            Command::CycleAbLoop => {
-                if !(self.state.loaded
-                    && !self.state.is_live
-                    && matches!(self.kind(), Some(Kind::Video | Kind::Audio)))
-                {
-                    return Some(Err(PlayerActionError::NotSeekable.into()));
-                }
-                Some(Ok(vec![MpvOp::cmd_async(&["ab-loop"])]))
-            }
-            Command::ClearAbLoop => {
-                self.state.ab_start = None;
-                self.state.ab_end = None;
-                Some(Ok(vec![
-                    MpvOp::cmd_async(&["set", "ab-loop-b", "no"]),
-                    MpvOp::cmd_async(&["set", "ab-loop-a", "no"]),
-                ]))
-            }
-            Command::TogglePlayback => {
-                if self.state.ended {
-                    Some(Ok(vec![
-                        MpvOp::cmd_async(&["seek", "0", "absolute+exact"]),
-                        MpvOp::cmd_async(&["set", "pause", "no"]),
-                    ]))
-                } else {
-                    Some(Ok(vec![MpvOp::cmd_async(&["cycle", "pause"])]))
-                }
-            }
-            Command::SeekRelative(s) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &s.to_string(),
-                "relative+exact",
-            ])])),
-            Command::SeekAbsolute(s) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &s.max(0.).to_string(),
-                "absolute+exact",
-            ])])),
-            Command::SeekPercent(p) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &p.clamp(0., 100.).to_string(),
-                "absolute-percent+exact",
-            ])])),
-            Command::SeekPercentFast(p) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &p.clamp(0., 100.).to_string(),
-                "absolute-percent+keyframes",
-            ])])),
-            Command::FrameStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-step"])])),
-            Command::FrameBackStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-back-step"])])),
-            Command::ToggleMute => Some(Ok(vec![MpvOp::cmd_async(&["cycle", "mute"])])),
-            Command::SetVolume(volume) => {
-                let clamped = volume.clamp(0., 100.);
-                let mut ops = Vec::new();
-                if clamped > 0. && self.state.muted {
-                    ops.push(MpvOp::cmd_async(&["set", "mute", "no"]));
-                }
-                ops.push(MpvOp::SetPropertyF64Async {
-                    name: "volume".into(),
-                    value: clamped,
-                });
-                Some(Ok(ops))
-            }
-            Command::VolumeBy(delta) => {
-                if !delta.is_finite() || *delta == 0. {
-                    return Some(Ok(Vec::new()));
-                }
-                let next = (self.state.volume + delta).clamp(0., 100.);
-                self.state.volume = next;
-                let mut ops = Vec::new();
-                if next > 0. && self.state.muted {
-                    self.state.muted = false;
-                    ops.push(MpvOp::cmd_async(&["set", "mute", "no"]));
-                }
-                ops.push(MpvOp::SetPropertyF64Async {
-                    name: "volume".into(),
-                    value: next,
-                });
-                Some(Ok(ops))
-            }
-            Command::SetSpeed(s) => Some(Ok(vec![MpvOp::SetPropertyF64Async {
-                name: "speed".into(),
-                value: s.clamp(MIN_SPEED, MAX_SPEED),
-            }])),
-            Command::ToggleSubtitles => {
-                Some(Ok(vec![MpvOp::cmd_async(&["cycle", "sub-visibility"])]))
-            }
-            Command::NextSubtitle => {
-                let mut ops = Vec::new();
-                if !self.state.subs_visible {
-                    ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
-                }
-                ops.push(MpvOp::cmd_async(&["cycle", "sub"]));
-                Some(Ok(ops))
-            }
-            Command::SelectSubtitle(Some(id)) => Some(Ok(vec![
-                MpvOp::cmd_async(&["set", "sid", &id.to_string()]),
-                MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-            ])),
-            Command::SelectSubtitle(None) => {
-                Some(Ok(vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]))
-            }
-            Command::SubSeekPrev => Some(Ok(vec![MpvOp::cmd_async(&["sub-seek", "-1"])])),
-            Command::SubSeekNext => Some(Ok(vec![MpvOp::cmd_async(&["sub-seek", "1"])])),
-            Command::SubDelayBy(delta) => {
-                let next = ((self.state.sub_delay + delta) * 100.).round() / 100.;
-                Some(Ok(vec![MpvOp::SetPropertyF64Async {
-                    name: "sub-delay".into(),
-                    value: next.clamp(-60., 60.),
-                }]))
-            }
-            Command::SetSubDelay(d) => Some(Ok(vec![MpvOp::SetPropertyF64Async {
-                name: "sub-delay".into(),
-                value: d.clamp(-60., 60.),
-            }])),
-            Command::NextAudio => Some(Ok(vec![MpvOp::cmd_async(&["cycle", "audio"])])),
-            Command::SelectAudio(Some(id)) => {
-                Some(Ok(vec![MpvOp::cmd_async(&["set", "aid", &id.to_string()])]))
-            }
-            Command::SelectAudio(None) => Some(Ok(vec![MpvOp::cmd_async(&["set", "aid", "no"])])),
-            Command::SetAudioDevice(dev) => {
-                let clean = if dev.trim().is_empty() || dev.chars().any(char::is_control) {
-                    "auto".into()
-                } else {
-                    dev.trim().to_string()
-                };
-                self.state.audio_device.clone_from(&clean);
-                Some(Ok(vec![MpvOp::cmd_async(&["set", "audio-device", &clean])]))
-            }
-            Command::SetLoop(enable) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "set",
-                "loop-file",
-                if *enable && !self.state.is_live {
-                    "inf"
-                } else {
-                    "no"
-                },
-            ])])),
-            Command::SetAspect(mode) => {
-                self.state.aspect = *mode;
-                let (aspect_str, panscan) = match mode {
-                    AspectMode::Original => ("no", 0.),
-                    AspectMode::Ratio16x9 => ("16:9", 0.),
-                    AspectMode::Ratio4x3 => ("4:3", 0.),
-                    AspectMode::Ratio21x9 => ("21:9", 0.),
-                    AspectMode::FillCrop => ("no", 1.),
-                };
-                Some(Ok(vec![
-                    MpvOp::cmd_async(&["set", "video-aspect-override", aspect_str]),
-                    MpvOp::SetPropertyF64Async {
-                        name: "panscan".into(),
-                        value: panscan,
-                    },
-                ]))
-            }
-            Command::SetVideoEq {
-                brightness,
-                contrast,
-                saturation,
-                gamma,
-            } => {
-                let (b, c, s, g) = (
-                    (*brightness).clamp(-100, 100),
-                    (*contrast).clamp(-100, 100),
-                    (*saturation).clamp(-100, 100),
-                    (*gamma).clamp(-100, 100),
-                );
-                self.state.eq_brightness = b;
-                self.state.eq_contrast = c;
-                self.state.eq_saturation = s;
-                self.state.eq_gamma = g;
-                Some(Ok(vec![
-                    MpvOp::SetPropertyF64Async {
-                        name: "brightness".into(),
-                        value: b as f64,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "contrast".into(),
-                        value: c as f64,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "saturation".into(),
-                        value: s as f64,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "gamma".into(),
-                        value: g as f64,
-                    },
-                ]))
-            }
-            Command::ResetVideoEq => {
-                self.state.eq_brightness = 0;
-                self.state.eq_contrast = 0;
-                self.state.eq_saturation = 0;
-                self.state.eq_gamma = 0;
-                Some(Ok(vec![
-                    MpvOp::SetPropertyF64Async {
-                        name: "brightness".into(),
-                        value: 0.,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "contrast".into(),
-                        value: 0.,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "saturation".into(),
-                        value: 0.,
-                    },
-                    MpvOp::SetPropertyF64Async {
-                        name: "gamma".into(),
-                        value: 0.,
-                    },
-                ]))
-            }
-            Command::NextChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "1"])])),
-            Command::PrevChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "-1"])])),
-            Command::SelectChapter(ix) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "set",
-                "chapter",
-                &ix.to_string(),
-            ])])),
-            Command::Screenshot { path, with_subs } => {
-                let target = match mpv_path(path) {
-                    Ok(t) => t,
-                    Err(e) => return Some(Err(e)),
-                };
-                let flags = if *with_subs { "subtitles" } else { "video" };
-                Some(Ok(vec![MpvOp::cmd_async(&[
-                    "screenshot-to-file",
-                    target,
-                    flags,
-                ])]))
-            }
-            Command::LoadSubtitle(_)
-            | Command::RotateMedia(_)
-            | Command::ToggleHFlip
-            | Command::ToggleVFlip => None,
-        }
     }
 
     /// Consumes `dirty` flags in [`MediaSourceState::Loaded`] and emits refresh ops.
@@ -544,6 +288,9 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::TracksChanged => Some(18),
         SessionEvent::ChaptersChanged => Some(19),
         SessionEvent::AudioDevices(_) => Some(20),
+        SessionEvent::SecondarySubtitles(_) => Some(21),
+        SessionEvent::SubPos(_) => Some(22),
+        SessionEvent::AudioDelay(_) => Some(23),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.

@@ -12,7 +12,6 @@ use iris_plugin_host::{
 use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhancement_step};
 use super::ports::{
     DEFAULT_PLUGIN_MEDIA_TITLE, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
-    error_code_label,
 };
 use super::sources::{
     ActiveSource, ActiveStreamMeta, StreamReply, resolve_playlist_current,
@@ -146,6 +145,7 @@ impl PluginController {
                 &mut self.overlay_frame,
                 effect,
                 now,
+                self.locale,
             );
             out.merge(eff_out);
             for rep in nested {
@@ -201,6 +201,26 @@ impl PluginController {
                     out.domain.catalog_changed = true;
                 }
             }
+            ActionKind::CycleAspect => {
+                let next = ctx.player.state().aspect.next();
+                out.domain.playback_changed = true;
+                if let Err(err) = ctx
+                    .player
+                    .execute(iris_core::player::Command::SetAspect(next))
+                {
+                    log::warn!("cycle aspect command failed: {err:#}");
+                    out.push_toast(crate::playback::player_action_error_label(&err), true);
+                }
+            }
+            ActionKind::TakeScreenshot => {
+                out.effects.push(PluginSideEffect::TakeScreenshot);
+            }
+            ActionKind::ToggleFullscreen => {
+                out.effects.push(PluginSideEffect::ToggleFullscreen);
+            }
+            ActionKind::ActivatePreset { id } => {
+                out.effects.push(PluginSideEffect::ActivatePreset { id });
+            }
             ActionKind::ShowToast { message } => {
                 out.domain.modal_changed = true;
                 if self.modal.clear_submitting_for(&pid)
@@ -218,7 +238,13 @@ impl PluginController {
                 });
             }
             ActionKind::Enhancement(request) => {
-                match execute_enhancement_step(&mut self.window, ctx.player, ctx.store, request) {
+                match execute_enhancement_step(
+                    &mut self.window,
+                    ctx.player,
+                    ctx.store,
+                    request,
+                    self.locale,
+                ) {
                     EnhancementStep::Done(step_out) => out.merge(step_out),
                     EnhancementStep::Effect(effect, step_out) => {
                         out.merge(step_out);
@@ -229,6 +255,7 @@ impl PluginController {
                             &mut self.overlay_frame,
                             effect,
                             now,
+                            self.locale,
                         );
                         out.merge(eff_out);
                         for rep in nested {
@@ -342,9 +369,10 @@ impl PluginController {
                 };
                 if playback.title.trim().is_empty() || playback.title == DEFAULT_PLUGIN_MEDIA_TITLE
                 {
+                    let loc = self.locale;
                     playback.title = fallback_title
                         .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| DEFAULT_PLUGIN_MEDIA_TITLE.into());
+                        .unwrap_or_else(|| crate::i18n::default_plugin_media_title(loc).into());
                 }
                 let requested_target = match &ticket.target {
                     RequestTarget::Resolve { source, entry, .. } => {
@@ -449,7 +477,13 @@ impl PluginController {
                         log::warn!("open_scoped failed for {pid}: {error:#}");
                         out.effects
                             .push(PluginSideEffect::MediaOpenFailed { show_toast: true });
-                        out.push_toast("无法打开插件媒体，请检查网络或鉴权状态", true);
+                        out.push_toast(
+                            self.locale.pick(
+                                "无法打开插件媒体，请检查网络或鉴权状态",
+                                "Failed to open plugin media; check network or login status",
+                            ),
+                            true,
+                        );
                     }
                     Err(code) => {
                         log::warn!("admit_playback rejected for {pid}: {code:?}");
@@ -458,7 +492,13 @@ impl PluginController {
                         out.effects
                             .push(PluginSideEffect::MediaOpenFailed { show_toast });
                         if show_toast {
-                            out.push_toast("无法打开插件媒体，请检查网络或鉴权状态", true);
+                            out.push_toast(
+                                self.locale.pick(
+                                    "无法打开插件媒体，请检查网络或鉴权状态",
+                                    "Failed to open plugin media; check network or login status",
+                                ),
+                                true,
+                            );
                         }
                     }
                 }
@@ -485,7 +525,8 @@ impl PluginController {
                 {
                     out.domain.modal_changed = true;
                 }
-                let detail = message.unwrap_or_else(|| error_code_label(code).to_owned());
+                let detail = message
+                    .unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
                 let matched_source = if let (Some(pid), Some(id)) = (plugin.as_deref(), request) {
                     let (matched, err_out) =
                         self.handle_source_error(ctx.active_source, pid, id, detail.clone());
@@ -495,8 +536,9 @@ impl PluginController {
                     false
                 };
                 if !matched_source && should_fallback_error_toast(matched_source, code) {
+                    let fallback = self.locale.pick("插件", "Plugin");
                     out.push_toast(
-                        format!("{} · {detail}", plugin.as_deref().unwrap_or("插件")),
+                        format!("{} · {detail}", plugin.as_deref().unwrap_or(fallback)),
                         false,
                     );
                 }
@@ -524,10 +566,12 @@ impl PluginController {
             Notice::Installed(record) => {
                 self.on_plugin_installed_github(&record.plugin_id);
                 let has_modal = self.window.active_modal().is_some();
-                out.merge(
-                    self.consent
-                        .on_installed(&record.plugin_id, has_modal, &mut self.modal),
-                );
+                out.merge(self.consent.on_installed(
+                    &record.plugin_id,
+                    has_modal,
+                    &mut self.modal,
+                    self.locale,
+                ));
             }
             Notice::Uninstalled(plugin_id) => {
                 self.on_plugin_uninstalled_github(&plugin_id);
@@ -535,7 +579,11 @@ impl PluginController {
                 out.merge(self.reconcile_active_source(ctx.active_source));
                 out.domain.theme_changed = true;
                 out.domain.uninstalled_changed = true;
-                out.push_toast(format!("已删除插件 {plugin_id}"), false);
+                let msg = match self.locale {
+                    iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {plugin_id}"),
+                    iris_core::locale::UiLocale::En => format!("Removed plugin {plugin_id}"),
+                };
+                out.push_toast(msg, false);
             }
             Notice::GithubUpdated {
                 installed,
@@ -546,10 +594,16 @@ impl PluginController {
                 out.status_changed = true;
                 out.domain.theme_changed = true;
                 if manual {
-                    out.push_toast(
-                        format!("已将 {} 更新至 v{version}", installed.plugin_id),
-                        false,
-                    );
+                    let pid = &installed.plugin_id;
+                    let msg = match self.locale {
+                        iris_core::locale::UiLocale::ZhHans => {
+                            format!("已将 {pid} 更新至 v{version}")
+                        }
+                        iris_core::locale::UiLocale::En => {
+                            format!("Updated {pid} to v{version}")
+                        }
+                    };
+                    out.push_toast(msg, false);
                 }
             }
             Notice::GithubEscalated {
@@ -566,10 +620,19 @@ impl PluginController {
                     network_changed,
                 );
                 out.status_changed = true;
-                let message = if prior_manifest_unavailable {
-                    format!("插件 {plugin_id} v{version}：无法确认已安装版本，需要人工确认")
-                } else {
-                    format!("插件 {plugin_id} 发现新版本 v{version}，需确认新增权限后升级")
+                let message = match (self.locale, prior_manifest_unavailable) {
+                    (iris_core::locale::UiLocale::ZhHans, true) => {
+                        format!("插件 {plugin_id} v{version}：无法确认已安装版本，需要人工确认")
+                    }
+                    (iris_core::locale::UiLocale::ZhHans, false) => {
+                        format!("插件 {plugin_id} 发现新版本 v{version}，需确认新增权限后升级")
+                    }
+                    (iris_core::locale::UiLocale::En, true) => format!(
+                        "Plugin {plugin_id} v{version}: could not verify prior version; manual confirmation required"
+                    ),
+                    (iris_core::locale::UiLocale::En, false) => format!(
+                        "Plugin {plugin_id} v{version} available; review new permissions to upgrade"
+                    ),
                 };
                 out.push_toast(message, false);
             }

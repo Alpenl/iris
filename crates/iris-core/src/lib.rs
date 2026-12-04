@@ -5,6 +5,7 @@
 
 pub use iris_base::{bounded_json, fs_util, semver};
 
+pub mod backup;
 pub mod bookmarks;
 pub mod catalog;
 pub mod geometry;
@@ -12,10 +13,12 @@ pub mod input;
 pub mod keymap;
 pub mod legacy;
 pub mod library;
+pub mod locale;
 pub mod logging;
 pub mod media_uri;
 pub mod photo;
 pub mod player;
+pub mod playlist;
 pub mod plugin_ids;
 pub mod preset;
 pub mod settings;

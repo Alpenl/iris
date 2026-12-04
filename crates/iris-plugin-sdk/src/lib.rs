@@ -5,6 +5,12 @@ pub use iris_api as api;
 pub use serde_json;
 pub mod client;
 pub mod json;
+pub mod ops;
+pub mod source;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod testing;
+pub mod ui;
+pub mod window;
 
 #[cfg(target_arch = "wasm32")]
 pub mod guest;

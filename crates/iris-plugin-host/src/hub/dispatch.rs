@@ -4,6 +4,7 @@ use super::{
     worker::{Window, Worker},
 };
 use crate::actor::Update;
+use crate::diagnostics::DiagnosticSource;
 use crate::ledger::Resource;
 use crate::requests::RequestTicket;
 use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role};
@@ -268,6 +269,8 @@ impl Worker {
                     if review.review.is_some() {
                         self.review_slots.remove(&id);
                     }
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    self.dev_review_sources.remove(&id);
                     review.cancel.cancel();
                 }
             }
@@ -279,6 +282,22 @@ impl Worker {
             } => {
                 if let Err(error) = self.confirm_origin(window, id, allow, insecure_auth) {
                     self.error(window, None, Some(id), error, None);
+                }
+            }
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            Command::DevReview { window, id, path } => {
+                if let Err(error) = self.review_dev_path(window, id, path) {
+                    self.error(window, None, Some(id), error, None);
+                }
+            }
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            Command::DevReload {
+                window,
+                plugin,
+                path,
+            } => {
+                if let Err(error) = self.submit_dev_reload(window, plugin.clone(), path) {
+                    self.error(window, Some(plugin), None, error, None);
                 }
             }
         }
@@ -345,6 +364,8 @@ impl Worker {
         }
         let lease = self.reserve_job_lease()?;
         let review = self.reviews.remove(&id).unwrap().review.unwrap();
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let dev_source = self.dev_review_sources.remove(&id);
         let is_bundled = review.is_bundled();
         let bootstrap = self.config.bootstrap.clone();
         let mut installer = self.config.installer.clone();
@@ -352,6 +373,8 @@ impl Worker {
         let result = self.submit_reserved(false, "install", lease, move || Work::Installed {
             window,
             id,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            dev_source,
             result: guarded(|| {
                 let (installed, superseded) =
                     review.approve_with_cleanup(&mut installer, grants, keep)?;
@@ -474,6 +497,12 @@ impl Worker {
                         update.generation.context,
                     );
                     if result.is_ok() {
+                        self.config.runtime.resources.diagnostics.record_error(
+                            plugin,
+                            DiagnosticSource::HostError,
+                            ErrorCode::IoError,
+                            &format!("数据源请求 #{}: {message}", request_id.0),
+                        );
                         self.error(
                             window,
                             Some(plugin.into()),

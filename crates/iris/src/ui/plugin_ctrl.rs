@@ -9,6 +9,7 @@ use iris_app::{PluginBatchOutcome, PluginSideEffect};
 use iris_core::preset::SidebarMode;
 
 use super::WindowShell;
+use super::actions::{TakeScreenshot, ToggleFullscreen};
 use super::views::should_repaint_plugin_outcome;
 
 impl WindowShell {
@@ -64,7 +65,7 @@ impl WindowShell {
     pub(in crate::ui) fn apply_plugin_outcome(
         &mut self,
         outcome: PluginBatchOutcome,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let d = outcome.domain;
@@ -125,6 +126,24 @@ impl WindowShell {
                 } => {
                     self.refresh_plugin_source(&plugin_id, &source_id, cx);
                     dirty = true;
+                }
+                PluginSideEffect::TakeScreenshot => {
+                    if let Some(w) = window.as_deref_mut() {
+                        self.take_screenshot(&TakeScreenshot, w, cx);
+                        dirty = true;
+                    }
+                }
+                PluginSideEffect::ToggleFullscreen => {
+                    if let Some(w) = window.as_deref_mut() {
+                        self.toggle_fullscreen(&ToggleFullscreen, w, cx);
+                        dirty = true;
+                    }
+                }
+                PluginSideEffect::ActivatePreset { id } => {
+                    if let Some(w) = window.as_deref_mut() {
+                        self.activate_preset(&id, w, cx);
+                        dirty = true;
+                    }
                 }
                 PluginSideEffect::OpenExternalUrl(url) => {
                     cx.open_url(&url);
@@ -353,20 +372,42 @@ impl WindowShell {
         only_plugin: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let loc = self.ui_locale();
         let (started, count) =
             self.app
                 .check_github_plugin_updates(true, only_plugin, Instant::now());
         if started {
             if only_plugin.is_some() {
-                self.show_toast("正在检查插件更新…", cx);
+                self.show_toast(
+                    loc.pick("正在检查插件更新…", "Checking plugin updates…"),
+                    cx,
+                );
             } else {
-                self.show_toast("正在后台检查全部 GitHub 插件更新…", cx);
+                self.show_toast(
+                    loc.pick(
+                        "正在后台检查全部 GitHub 插件更新…",
+                        "Checking updates for all GitHub plugins…",
+                    ),
+                    cx,
+                );
             }
             self.notify_ui(cx);
         } else if count == 0 {
-            self.show_toast("当前没有可检查更新的未锁定 GitHub 插件", cx);
+            self.show_toast(
+                loc.pick(
+                    "当前没有可检查更新的未锁定 GitHub 插件",
+                    "No unpinned GitHub plugins eligible for update checks",
+                ),
+                cx,
+            );
         } else {
-            self.show_toast("插件更新检查正在进行中，请稍候…", cx);
+            self.show_toast(
+                loc.pick(
+                    "插件更新检查正在进行中，请稍候…",
+                    "Plugin update check already in progress…",
+                ),
+                cx,
+            );
         }
     }
 
@@ -383,7 +424,14 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
         self.notify_ui(cx);
         if unpin {
-            self.show_toast("已解除版本锁定并开启自动更新", cx);
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick(
+                    "已解除版本锁定并开启自动更新",
+                    "Version unpinned and auto-update enabled",
+                ),
+                cx,
+            );
         }
     }
 

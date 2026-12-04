@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     actor::Status,
+    diagnostics::DiagnosticSource,
     installation::{Installed, Review},
     ledger::Resource,
     pool::WorkPool,
@@ -11,6 +12,8 @@ use crate::{
 };
 use iris_api::v2::{ErrorCode, Generation, Id, source::PlaybackSnapshot};
 use iris_base::rt::{CancelToken, Deadline};
+#[cfg(any(debug_assertions, feature = "devtools"))]
+use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
@@ -77,6 +80,8 @@ pub(super) struct Worker {
     pub window: Option<Window>,
     pub reviews: BTreeMap<Id, PendingReview>,
     pub review_slots: BTreeSet<Id>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub dev_review_sources: BTreeMap<Id, PathBuf>,
     pub official_reviews: BTreeMap<String, Review>,
     pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
     pub origin_slots: BTreeSet<Id>,
@@ -104,6 +109,8 @@ impl Worker {
             window: None,
             reviews: BTreeMap::new(),
             review_slots: BTreeSet::new(),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            dev_review_sources: BTreeMap::new(),
             official_reviews: BTreeMap::new(),
             origins: BTreeMap::new(),
             origin_slots: BTreeSet::new(),
@@ -268,6 +275,8 @@ impl Worker {
             .collect();
         for id in stale {
             if let Some(review) = self.reviews.remove(&id) {
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                self.dev_review_sources.remove(&id);
                 let expired = review.expires.is_expired();
                 let window_gone = active_id != Some(review.window);
                 if review.review.is_some() {
@@ -509,6 +518,16 @@ impl Worker {
     }
 
     pub(crate) fn fail_plugin(&mut self, id: &str, error: ErrorCode) {
+        self.config
+            .runtime
+            .resources
+            .diagnostics
+            .record_fallback_error(
+                id,
+                DiagnosticSource::HostError,
+                error,
+                &format!("插件运行失败并停止 ({error:?})"),
+            );
         let mut installation_id = None;
         if let Some(plugin) = self.plugins.get_mut(id) {
             plugin.stop();
@@ -534,6 +553,16 @@ impl Worker {
             if plugin.failure.is_some() {
                 return;
             }
+            self.config
+                .runtime
+                .resources
+                .diagnostics
+                .record_fallback_error(
+                    id,
+                    DiagnosticSource::HostError,
+                    error,
+                    &format!("插件控制面异常 ({error:?})"),
+                );
             plugin.restart = false;
             plugin.status = PluginStatus::Failed(error);
             plugin.failure = Some(error);

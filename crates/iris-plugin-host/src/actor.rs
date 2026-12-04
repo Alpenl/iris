@@ -9,6 +9,7 @@ use read::ReadSlot;
 pub(crate) use read::{ReadResult, ReadTicket};
 
 use super::{
+    diagnostics::{DiagnosticSource, DiagnosticsStore},
     engine::{CompiledModule, RuntimeEngine},
     instance::{Blob, DetachedBlob, Instance, InstanceConfig, next_id},
     json_error,
@@ -148,8 +149,28 @@ pub(crate) struct Spawn {
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+type ActorDiag = Option<(String, DiagnosticsStore)>;
+
+fn record_actor_error(diag: &ActorDiag, code: ErrorCode, detail: &str) {
+    if let Some((plugin_id, store)) = diag {
+        store.record_error(plugin_id, DiagnosticSource::HostError, code, detail);
+    }
+}
+
 impl Actor {
     pub(crate) fn spawn(config: Spawn) -> Result<Self, ErrorCode> {
+        Self::spawn_inner(config, None)
+    }
+
+    pub(crate) fn spawn_with_diagnostics(
+        config: Spawn,
+        plugin_id: String,
+        diagnostics: DiagnosticsStore,
+    ) -> Result<Self, ErrorCode> {
+        Self::spawn_inner(config, Some((plugin_id, diagnostics)))
+    }
+
+    fn spawn_inner(config: Spawn, diag: ActorDiag) -> Result<Self, ErrorCode> {
         let reservation = Instance::reserve(&config.ledger, &config.owner, config.role)?;
         let shared = Arc::new(Mailbox::new(
             config.owner.clone(),
@@ -176,7 +197,7 @@ impl Actor {
                     request_cancel: None,
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut instance = Instance::with_reservation(
+                    let mut instance = match Instance::with_reservation(
                         InstanceConfig {
                             engine: config.engine,
                             module: config.module,
@@ -188,11 +209,26 @@ impl Actor {
                         },
                         Some(Box::new(bridge)),
                         reservation,
-                    )?;
+                    ) {
+                        Ok(instance) => instance,
+                        Err(code) => {
+                            if code != ErrorCode::Cancelled {
+                                record_actor_error(
+                                    &diag,
+                                    code,
+                                    &format!("Wasm 实例化失败 ({code:?})"),
+                                );
+                            }
+                            return Err(code);
+                        }
+                    };
                     thread_shared.set_status(Status::Ready);
-                    run(&mut instance, &thread_shared, &thread_updates)
+                    run(&mut instance, &thread_shared, &thread_updates, &diag)
                 }))
-                .unwrap_or(Err(ErrorCode::Internal));
+                .unwrap_or_else(|_| {
+                    record_actor_error(&diag, ErrorCode::Internal, "插件宿主执行发生内部异常");
+                    Err(ErrorCode::Internal)
+                });
                 thread_shared.stop();
                 thread_shared.set_status(match result {
                     Ok(()) | Err(ErrorCode::Cancelled) => Status::Stopped,
@@ -367,6 +403,7 @@ fn run(
     instance: &mut Instance,
     shared: &Arc<Mailbox>,
     updates: &SharedUpdates,
+    diag: &ActorDiag,
 ) -> Result<(), ErrorCode> {
     while let Some(mut message) = shared.next() {
         let (global, windows) = shared.contexts();
@@ -531,21 +568,59 @@ fn run(
                 ..
             }
         );
-        let reply = if initialization {
-            instance.call(&bytes, Duration::from_secs(5))?
+        let reply = match if initialization {
+            instance.call(&bytes, Duration::from_secs(5))
         } else {
-            instance.on_event(&bytes)?
+            instance.on_event(&bytes)
+        } {
+            Ok(reply) => reply,
+            Err(code) => {
+                if code != ErrorCode::Cancelled {
+                    let phase = if initialization {
+                        "初始化回调"
+                    } else {
+                        "事件回调"
+                    };
+                    let detail = match code {
+                        ErrorCode::Timeout => format!("{phase}执行超时 (Timeout)"),
+                        ErrorCode::QuotaExceeded => {
+                            format!("{phase}超出内存或消息配额 (QuotaExceeded)")
+                        }
+                        _ => format!("{phase} Wasm 陷阱或 ABI 编解码异常 ({code:?})"),
+                    };
+                    record_actor_error(diag, code, &detail);
+                }
+                return Err(code);
+            }
         };
         match reply {
             Reply::Ok { ok } if !ok.is_empty() => {
-                shared.validate_commands(&ok)?;
+                if let Err((code, detail)) = shared.validate_commands_detailed(&ok) {
+                    record_actor_error(diag, code, &detail);
+                    return Err(code);
+                }
                 let mut ids = BTreeSet::new();
                 for id in ok.iter().flat_map(HostCommand::blobs) {
                     if !ids.insert(id) {
+                        record_actor_error(
+                            diag,
+                            ErrorCode::InvalidArgument,
+                            "返回指令重复引用了同一个 Blob 句柄",
+                        );
                         return Err(ErrorCode::InvalidArgument);
                     }
                 }
-                let blobs = instance.detach_blobs(&ids)?;
+                let blobs = match instance.detach_blobs(&ids) {
+                    Ok(blobs) => blobs,
+                    Err(code) => {
+                        record_actor_error(
+                            diag,
+                            code,
+                            &format!("提取返回指令 Blob 句柄失败 ({code:?})"),
+                        );
+                        return Err(code);
+                    }
+                };
                 if !shared.is_current(window, generation)
                     || request_cancel
                         .as_ref()
@@ -570,7 +645,14 @@ fn run(
                 }
             }
             Reply::Error { error } => {
-                return Err(ErrorCode::from_i32(error.code).unwrap_or(ErrorCode::Internal));
+                let code = ErrorCode::from_i32(error.code).unwrap_or(ErrorCode::Internal);
+                let detail = if error.message.trim().is_empty() {
+                    format!("插件返回错误 ({code:?})")
+                } else {
+                    format!("插件返回错误 ({code:?}): {}", error.message)
+                };
+                record_actor_error(diag, code, &detail);
+                return Err(code);
             }
             _ => {}
         }

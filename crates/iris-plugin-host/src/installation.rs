@@ -1,5 +1,7 @@
 //! Content-addressed packages plus a single atomic installation record. Grant
 //! confirmation is supplied by trusted host interaction, never by a guest form.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod dev;
 mod github;
 mod review;
 pub(crate) use super::crypto::{random_identity, valid_identity};
@@ -9,6 +11,8 @@ use super::{
     ledger::{Ledger, Resource},
     package::{PACKAGE_LIMIT, Package, Provenance},
 };
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) use dev::DevReloadDecision;
 pub(crate) use github::GithubUpgradeDecision;
 use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration};
 use iris_core::bounded_json::decode;

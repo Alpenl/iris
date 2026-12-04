@@ -32,6 +32,46 @@ pub trait Host {
     ) -> Result<Vec<u8>, ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    /// Allocate a host blob wrapped in an RAII [`ScopedBlob`] guard that closes
+    /// the handle on drop unless transferred into a returned `HostCommand`.
+    fn scoped_blob(&mut self, bytes: &[u8]) -> Result<ScopedBlob<'_, Self>, ErrorCode> {
+        ScopedBlob::new(self, bytes)
+    }
+}
+
+/// Portable RAII blob guard that closes its handle on drop unless transferred.
+/// Works identically on `wasm32` (`WasmHost`) and native test hosts (`MockHost`).
+pub struct ScopedBlob<'a, H: Host + ?Sized> {
+    host: &'a mut H,
+    id: Option<Id>,
+}
+
+impl<'a, H: Host + ?Sized> ScopedBlob<'a, H> {
+    pub fn new(host: &'a mut H, bytes: &[u8]) -> Result<Self, ErrorCode> {
+        let id = host.blob(bytes)?;
+        Ok(Self { host, id: Some(id) })
+    }
+
+    pub fn id(&self) -> Id {
+        self.id.unwrap_or(Id(0))
+    }
+
+    pub fn host(&mut self) -> &mut H {
+        self.host
+    }
+
+    /// Disarm RAII close and transfer ownership into a returned `HostCommand`.
+    pub fn transfer(mut self) -> Id {
+        self.id.take().unwrap_or(Id(0))
+    }
+}
+
+impl<H: Host + ?Sized> Drop for ScopedBlob<'_, H> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.host.close(id);
+        }
+    }
 }
 #[cfg(target_arch = "wasm32")]
 pub struct WasmHost;
@@ -83,4 +123,44 @@ pub fn completed<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Re
     }
     let value = value.get("ok").ok_or(ErrorCode::InvalidArgument)?;
     serde_json::from_value(value.clone()).map_err(|_| ErrorCode::InvalidArgument)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Host;
+    use crate::testing::MockHost;
+    use iris_api::v2::{ErrorCode, Id, task::Task};
+
+    #[test]
+    fn scoped_blob_closes_on_drop_and_early_error_but_not_after_transfer() {
+        let mut host = MockHost::default();
+        let auto_closed = {
+            let mut blob = host.scoped_blob(b"propfind").unwrap();
+            let id = blob.id();
+            blob.host()
+                .submit(&Task::StateRead { key: "k".into() })
+                .unwrap();
+            id
+        };
+        assert_eq!(host.closed, vec![auto_closed]);
+        assert!(!host.blobs.contains_key(&auto_closed));
+
+        let err_closed = (|| -> Result<Id, ErrorCode> {
+            let blob = host.scoped_blob(b"temp")?;
+            let _id = blob.id();
+            Err(ErrorCode::Backpressure)
+        })();
+        assert_eq!(err_closed, Err(ErrorCode::Backpressure));
+        assert_eq!(host.closed.len(), 2);
+
+        let transferred = {
+            let blob = host.scoped_blob(b"ctx").unwrap();
+            blob.transfer()
+        };
+        assert!(!host.closed.contains(&transferred));
+        assert_eq!(
+            host.blobs.get(&transferred).map(Vec::as_slice),
+            Some(&b"ctx"[..])
+        );
+    }
 }

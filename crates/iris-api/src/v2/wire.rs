@@ -194,6 +194,22 @@ pub enum HostCommand {
         end: f64,
     },
     ClearAbLoop,
+    SelectSubtitleTrack {
+        id: Option<i64>,
+    },
+    SelectAudioTrack {
+        id: Option<i64>,
+    },
+    ToggleSubtitles,
+    SetSubtitleDelay {
+        seconds: f64,
+    },
+    CycleAspect,
+    TakeScreenshot,
+    ToggleFullscreen,
+    ActivatePreset {
+        id: String,
+    },
     ShowToast {
         message: String,
     },
@@ -353,7 +369,15 @@ impl HostCommand {
             | Self::OpenPrevious
             | Self::ToggleFavorite
             | Self::SetAbLoop { .. }
-            | Self::ClearAbLoop => grants.contains(&Capability::ControlPlayback),
+            | Self::ClearAbLoop
+            | Self::SelectSubtitleTrack { .. }
+            | Self::SelectAudioTrack { .. }
+            | Self::ToggleSubtitles
+            | Self::SetSubtitleDelay { .. }
+            | Self::CycleAspect
+            | Self::TakeScreenshot
+            | Self::ToggleFullscreen
+            | Self::ActivatePreset { .. } => grants.contains(&Capability::ControlPlayback),
             Self::ShowToast { .. } => grants.contains(&Capability::Notifications),
             Self::SetSidebar { .. } => grants.contains(&Capability::UiSidebar),
             Self::SetStatus { .. } => grants.contains(&Capability::UiStatus),
@@ -421,6 +445,14 @@ impl HostCommand {
             | Self::ToggleFavorite
             | Self::SetAbLoop { .. }
             | Self::ClearAbLoop
+            | Self::SelectSubtitleTrack { .. }
+            | Self::SelectAudioTrack { .. }
+            | Self::ToggleSubtitles
+            | Self::SetSubtitleDelay { .. }
+            | Self::CycleAspect
+            | Self::TakeScreenshot
+            | Self::ToggleFullscreen
+            | Self::ActivatePreset { .. }
             | Self::ShowToast { .. }
             | Self::SetSidebar { .. }
             | Self::SetStatus { .. }
@@ -481,6 +513,25 @@ mod tests {
             document: Id(2),
         };
         assert!(manifest_cmd.authorized(&BTreeSet::from([Capability::UrlResolver])));
+
+        let playback_grant = BTreeSet::from([Capability::ControlPlayback]);
+        let denied_grant = BTreeSet::from([Capability::Notifications]);
+        for cmd in [
+            HostCommand::SelectSubtitleTrack { id: Some(2) },
+            HostCommand::SelectAudioTrack { id: None },
+            HostCommand::ToggleSubtitles,
+            HostCommand::SetSubtitleDelay { seconds: -0.5 },
+            HostCommand::CycleAspect,
+            HostCommand::TakeScreenshot,
+            HostCommand::ToggleFullscreen,
+            HostCommand::ActivatePreset {
+                id: "review".into(),
+            },
+        ] {
+            assert!(cmd.authorized(&playback_grant), "{cmd:?} should authorize");
+            assert!(!cmd.authorized(&denied_grant), "{cmd:?} should deny");
+            assert!(cmd.blobs().is_empty());
+        }
     }
 
     #[test]
@@ -504,6 +555,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snap.position, 1.0);
+        assert!(snap.tracks.is_empty());
+        assert_eq!(snap.video_width, None);
+        assert!(!snap.fullscreen);
+
+        let snap_rich: PlaybackSnapshot = serde_json::from_str(
+            r#"{"media":"2","uri":null,"title":null,"kind":"video","position":10.0,"duration":60.0,"paused":false,"volume":80.0,"muted":false,"speed":1.0,"favorite":false,"chapter":0,"is_live":false,"buffering":false,"tracks":[{"id":1,"kind":"sub","title":"中文","lang":"zh","codec":"ass","selected":true,"external":false,"future_track_flag":1}],"video_width":3840,"video_height":2160,"hwdec":"videotoolbox","subs_visible":true,"sub_delay":0.25,"fullscreen":true,"ab_start":5.0,"ab_end":20.0}"#,
+        )
+        .unwrap();
+        assert_eq!(snap_rich.tracks.len(), 1);
+        assert_eq!(snap_rich.video_width, Some(3840));
+        assert_eq!(snap_rich.video_height, Some(2160));
+        assert_eq!(snap_rich.hwdec.as_deref(), Some("videotoolbox"));
+        assert!(snap_rich.subs_visible);
+        assert_eq!(snap_rich.sub_delay, 0.25);
+        assert!(snap_rich.fullscreen);
+        assert_eq!(snap_rich.ab_start, Some(5.0));
+        assert_eq!(snap_rich.ab_end, Some(20.0));
 
         let read: StoreRead =
             serde_json::from_str(r#"{"store_value":"ok","revision":"1","future_meta":123}"#)

@@ -3,6 +3,7 @@
 use super::{
     actor::{Executor, Operation, TaskContext},
     auth::{AuthExecutor, BrowserOpen},
+    diagnostics::DiagnosticsStore,
     engine::RuntimeEngine,
     files::{ArtifactCleaner, CleanerQueue, FileExecutor, FileSetup},
     instance::Blob,
@@ -24,6 +25,7 @@ pub(crate) struct Resources {
     pub engine: RuntimeEngine,
     pub io: IoPool,
     pub ledger: Ledger,
+    pub diagnostics: DiagnosticsStore,
     pub(crate) cleaner: ArtifactCleaner,
 }
 
@@ -33,6 +35,7 @@ impl Resources {
             engine: RuntimeEngine::new()?,
             io: IoPool::new()?,
             ledger: Ledger::default(),
+            diagnostics: DiagnosticsStore::default(),
             cleaner: ArtifactCleaner::new(),
         })
     }

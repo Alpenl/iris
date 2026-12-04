@@ -372,5 +372,22 @@ Windows 媒体库已在 WSL 中从固定源码实际编译：mpv `d11ffba253def0
   - **`1B+` 稀疏预设、`iris.webdav` + Windows 凭据管理器与外部插件**：`seek_step = 12` 个人基线下切换 `精听与学习 (3.0) -> 小窗置顶 (自动回退 12.0 + 置顶) -> 默认工作区`，磁盘基线零污染；`iris.webdav` 实连 Windows Credential Manager（`CredWriteW` / `CredReadW` / 测试后 `CredDeleteW` 清理）完成本地 WebDAV `PROPFIND`、带认证视频流与同名 `.srt` 字幕自动挂载、远程 Display P3 PNG `bytes=0-262143` 头探测与色彩滤镜注入；同时挂载 `watch-stats`、`cloud-media-demo`、`cinema-ui` 三个外部 Python 插件，`EnumWindows` 实测 **0 个控制台弹窗**（`CREATE_NO_WINDOW`），`cinema-ui` 无标题栏 `hide_titlebar` 顶缘悬浮唤醒零画面抖动、「恢复默认外观」一键逃生生效，退出后子进程 **0 残留**。
 - **仍待后续环境验证的边界**：本轮中期重构后的 macOS 实体机人工点验（含触控板双指捏合与 macOS 媒体键）待在 Mac 设备上补齐。
 
+### v0.0.8–v0.0.11 Linux 持续开发波次与待验收边界（2026-12-04）
+
+范围：无头核心、插件宿主、应用编排与 UI 代码已完成 `v0.0.8`（Fail-Closed 设置保护、快捷键与命令面板大升级）、`v0.0.9`（声明式槽位布局、Theme v2 + 安全 SVG 图标包、受控插件协议增量、鼠标/手势映射）、`v0.0.10`（专业字幕/音频/视频 EQ 与 HDR 信息、`.m3u/.m3u8` + `queue.json` + `TimeMarker`、全量中英双语、幻灯片/时间快跳/键盘导航、`iris-plugin.py` CLI + SDK 构建器 + 诊断抽屉）与 `v0.0.11`（`PhotoViewportTransform` + 150 MiB 三槽 `PhotoPrefetchPlan`、便携配置备份与还原 `ProfileBundle`、历史逐条清理与安全清理失效本地记录、命令面板章节/标记快跳、只读社区插件目录 `registry.json` + 权限审计总览、发布文档整合）。
+
+- **已在 Linux 开发环境实测通过**：
+  - `python3 -B scripts/check-project.py`：依赖分层、模块零环、线程清单登记、SVG 图标、插件清单与工具链同步全绿；
+  - `cargo fmt --all -- --check`：全仓格式一致；
+  - `cargo clippy --locked -p iris-base -p iris-api -p iris-plugin-sdk -p iris-updater -p iris-core -p iris-plugin-host -p iris-app --all-targets -- -D warnings`：零告警通过；
+  - 可在本机无 `libmpv` 链接运行的纯 Rust 单元测试（`iris-base`、`iris-api`、`iris-plugin-sdk`、`iris-updater` 及 `geometry.rs` 等独立测试）、`scripts/test_iris_plugin_cli.py`、`scripts/build-example-plugins.py`、`examples/registry.json` Schema 校验与 `crates/iris/src/ui/settings/` 零残留 CJK / 双语 `.pick()` 对齐审计全部通过。
+- **未在本机验证（待 GitHub Actions macOS / Windows CI 实测）**：
+  - `crates/iris` GPUI 0.2.2 编译与 `cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings`；
+  - 链接 `libmpv` 后的完整 `cargo test --locked --workspace`（含 `iris-core::backup`、`iris-core::store`、`iris-plugin-host::github::registry`、`iris-app::workbench::backup`、`iris-app::plugins::directory`、`iris-app::i18n` 与 `tests/presets.rs`）；
+  - `python3 -B scripts/test-plugin-v2-examples.py --release` 与 `python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins`。
+- **未实机验证（待 macOS Apple Silicon/Intel 与 Windows 11 实体机验收）**：
+  - 完整逐项点验清单及 Track 2A（原生色彩管理照片管线）/ Track 2B（HDR / EDR）硬件门控说明见 [docs/PLUGIN_REGISTRY.md §4](PLUGIN_REGISTRY.md#4-v008v0011-双平台-ci-与实机验收操作手册)。
+
+
 
 

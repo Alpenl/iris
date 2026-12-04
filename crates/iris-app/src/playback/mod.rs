@@ -9,15 +9,23 @@ mod actions;
 mod events;
 mod ports;
 mod shutdown;
+mod slideshow;
 mod state;
 mod view;
 
+pub use actions::{
+    audio_channels_label, audio_channels_label_for, audio_eq_preset_label,
+    audio_eq_preset_label_for, deinterlace_label, deinterlace_label_for, video_eq_profile_label,
+    video_eq_profile_label_for,
+};
 pub use ports::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
     PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlayerProgress, SessionPort,
-    SubtitleFlushOutcome, aspect_label, player_action_error_label, track_label,
+    SubtitleFlushOutcome, aspect_label, aspect_label_for, player_action_error_label,
+    player_action_error_label_for, track_label, track_label_for,
 };
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
+pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};
 pub use state::{
     NOW_PLAYING_MIN_INTERVAL, PendingSubtitles, PlaybackController, PlaybackOrchestrator,
     STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,

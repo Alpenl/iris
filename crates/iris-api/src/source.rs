@@ -1,4 +1,16 @@
+use crate::integer::Id;
 use serde::{Deserialize, Serialize};
+
+/// Authenticated or public HTTP(S) resource fetched by the host under the plugin's
+/// own `NetworkGrant` (reused by `StreamSpec`, `SourceEntry`, and `Widget::ListItem`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteResource {
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub origin_grant: Option<Id>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

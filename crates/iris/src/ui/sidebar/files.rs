@@ -8,7 +8,7 @@ use gpui::{
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, uniform_list,
 };
-use iris_app::{ActiveSource, DirRow, PluginSourceView};
+use iris_app::{ActiveSource, DirRow, PluginSourceView, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
@@ -16,15 +16,24 @@ use iris_core::player::format_time;
 
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
-    MediaRowSpec, folder_row, media_row, row_action_icon, thin_scrollbar,
+    MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon,
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{bordered_button, icon, tab_strip, tab_strip_item};
+use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
+use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
+
+struct DirRowCtx<'a> {
+    cur_uri: Option<&'a MediaUri>,
+    focused_ix: Option<usize>,
+    loc: UiLocale,
+    t: ThemeTokens,
+}
 
 fn item_meta(item: &CatalogItem) -> Option<SharedString> {
     if let Some(dur) = item.duration.filter(|d| *d > 0.) {
@@ -41,6 +50,7 @@ fn source_banner(
     model: &Entity<WindowShell>,
     ps: &PluginSourceView,
     has_source_filters: bool,
+    loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
@@ -78,31 +88,35 @@ fn source_banner(
                 .text_size(t.text_xs)
                 .text_color(t.text_dim)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
-                .child("返回本地")
+                .child(loc.pick("返回本地", "Local"))
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.browse_local_source(cx);
                 })),
         );
-    let auth_row =
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(auth_hint.unwrap_or_else(|| "需要登录授权".into())),
-            )
-            .when_some(auth_cmd, |r, cmd| {
-                r.child(bordered_button("src-auth-btn", "去认证", true, t).on_click(
+    let auth_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(
+                    auth_hint
+                        .unwrap_or_else(|| loc.pick("需要登录授权", "Sign in required").into()),
+                ),
+        )
+        .when_some(auth_cmd, |r, cmd| {
+            r.child(
+                bordered_button("src-auth-btn", loc.pick("去认证", "Sign In"), true, t).on_click(
                     model_listener(model, move |this, _, w, cx| {
                         this.invoke_plugin_command(&pid, &cmd, w, cx);
                     }),
-                ))
-            });
+                ),
+            )
+        });
     div()
         .flex_none()
         .px(px(10.))
@@ -122,7 +136,7 @@ fn source_banner(
                 div()
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
-                    .child("正在加载远程目录…"),
+                    .child(loc.pick("正在加载远程目录…", "Loading remote folder…")),
             )
         })
         .when_some(ps.error.clone(), |d, err| {
@@ -131,7 +145,13 @@ fn source_banner(
         .when(!ps.authenticated, |d| d.child(auth_row))
 }
 
-fn search_bar(model: &Entity<WindowShell>, window: &Window, t: ThemeTokens, cx: &App) -> Div {
+fn search_bar(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
     div()
         .flex_none()
         .p(px(6.))
@@ -142,7 +162,12 @@ fn search_bar(model: &Entity<WindowShell>, window: &Window, t: ThemeTokens, cx: 
             TextFieldSpec {
                 id: "sidebar-search-input".into(),
                 kind: TextFieldKind::Search,
-                placeholder: "筛选当前列表（远程源按 Enter 搜索）…".into(),
+                placeholder: loc
+                    .pick(
+                        "筛选当前列表（远程源按 Enter 搜索）…",
+                        "Filter list (Enter to search remote)…",
+                    )
+                    .into(),
                 height: px(28.),
                 leading_icon: Some(Icon::Search),
                 borderless: false,
@@ -156,15 +181,20 @@ fn filter_tabs(
     model: &Entity<WindowShell>,
     filter: MediaFilter,
     counts: [usize; 5],
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> Div {
     let [all, video, audio, photo, favorite] = counts;
     let tabs = [
-        ("全部", all, MediaFilter::All),
-        ("视频", video, MediaFilter::Video),
-        ("音频", audio, MediaFilter::Audio),
-        ("图片", photo, MediaFilter::Photo),
-        ("收藏", favorite, MediaFilter::FavoritesOnly),
+        (loc.pick("全部", "All"), all, MediaFilter::All),
+        (loc.pick("视频", "Video"), video, MediaFilter::Video),
+        (loc.pick("音频", "Audio"), audio, MediaFilter::Audio),
+        (loc.pick("图片", "Photo"), photo, MediaFilter::Photo),
+        (
+            loc.pick("收藏", "Fav"),
+            favorite,
+            MediaFilter::FavoritesOnly,
+        ),
     ];
     tab_strip(t).children(tabs.into_iter().enumerate().map(|(i, (lbl, cnt, f))| {
         tab_strip_item(
@@ -175,6 +205,7 @@ fn filter_tabs(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
+            this.catalog_ui.dir_focus_index = None;
             this.app.set_filter(f);
             this.scan_visible_favorites(cx);
             this.notify_ui(cx);
@@ -221,6 +252,7 @@ fn folder_item_row(
     model: &Entity<WindowShell>,
     ix: usize,
     item: CatalogItem,
+    kb_focused: bool,
     t: ThemeTokens,
 ) -> AnyElement {
     let sub = item.subtitle.clone().map(SharedString::from);
@@ -230,7 +262,7 @@ fn folder_item_row(
         CatalogItemKind::Media(_) => None,
     };
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
-    folder_row(("dir-folder", ix), false, title, sub, t)
+    folder_row(("dir-folder", ix), false, title, sub, kb_focused, t)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_catalog_item(item.clone(), cx);
@@ -263,9 +295,8 @@ fn media_item_row(
     model: &Entity<WindowShell>,
     ix: usize,
     item: CatalogItem,
-    cur_uri: Option<&MediaUri>,
+    ctx: &DirRowCtx<'_>,
     missing_thumbs: &mut Vec<MediaUri>,
-    t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let m = model.read(cx);
@@ -275,20 +306,27 @@ fn media_item_row(
     }
     let kind = item.media_kind().unwrap_or(Kind::Video);
     let store = m.catalog().store();
-    let star_btn = favorite_star(model, ix, item.uri.clone(), store.is_favorite(&item.uri), t);
+    let star_btn = favorite_star(
+        model,
+        ix,
+        item.uri.clone(),
+        store.is_favorite(&item.uri),
+        ctx.t,
+    );
     let spec = MediaRowSpec {
         thumbnail,
         kind,
         title: item.name.clone().into(),
         meta: item_meta(&item),
-        is_current: cur_uri == Some(&item.uri),
+        is_current: ctx.cur_uri == Some(&item.uri),
+        kb_focused: ctx.focused_ix == Some(ix),
         is_live: item.is_live,
         progress: store.progress_ratio(&item.uri),
         trailing: Some(star_btn),
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
-    media_row(("dir-media", ix), spec, t)
+    media_row(("dir-media", ix), spec, ctx.t)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_catalog_item(item.clone(), cx);
@@ -300,43 +338,59 @@ fn render_dir_row(
     model: &Entity<WindowShell>,
     ix: usize,
     row: DirRow,
-    cur_uri: Option<&MediaUri>,
+    ctx: &DirRowCtx<'_>,
     missing_thumbs: &mut Vec<MediaUri>,
-    t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let kb_focused = ctx.focused_ix == Some(ix);
     match row {
         DirRow::Up {
             parent_local,
             parent_plugin,
-        } => folder_row(("dir-up", ix), true, ".. 返回上级", None, t)
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if let Some(p) = &parent_local {
-                    this.open_path(p, cx);
-                } else if let Some((pid, sid, fid)) = &parent_plugin {
-                    this.browse_plugin_source(pid, sid, fid.clone(), None, None, cx);
-                }
-            }))
-            .into_any_element(),
+        } => folder_row(
+            ("dir-up", ix),
+            true,
+            ctx.loc.pick(".. 返回上级", ".. Parent Folder"),
+            None,
+            kb_focused,
+            ctx.t,
+        )
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if let Some(p) = &parent_local {
+                this.open_path(p, cx);
+            } else if let Some((pid, sid, fid)) = &parent_plugin {
+                this.browse_plugin_source(pid, sid, fid.clone(), None, None, cx);
+            }
+        }))
+        .into_any_element(),
         DirRow::LoadMore {
             plugin_id,
             source_id,
             folder_id,
             next_page,
-        } => folder_row(("dir-more", ix), false, "加载更多…", None, t)
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.browse_plugin_source(
-                    &plugin_id,
-                    &source_id,
-                    folder_id.clone(),
-                    Some(next_page.clone()),
-                    None,
-                    cx,
-                );
-            }))
-            .into_any_element(),
-        DirRow::Item(item) if item.is_folder() => folder_item_row(model, ix, item, t),
-        DirRow::Item(item) => media_item_row(model, ix, item, cur_uri, missing_thumbs, t, cx),
+        } => folder_row(
+            ("dir-more", ix),
+            false,
+            ctx.loc.pick("加载更多…", "Load More…"),
+            None,
+            kb_focused,
+            ctx.t,
+        )
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.browse_plugin_source(
+                &plugin_id,
+                &source_id,
+                folder_id.clone(),
+                Some(next_page.clone()),
+                None,
+                cx,
+            );
+        }))
+        .into_any_element(),
+        DirRow::Item(item) if item.is_folder() => {
+            folder_item_row(model, ix, item, kb_focused, ctx.t)
+        }
+        DirRow::Item(item) => media_item_row(model, ix, item, ctx, missing_thumbs, cx),
     }
 }
 
@@ -346,6 +400,7 @@ pub(super) fn render_sidebar_files(
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let filter = m.catalog().filter();
     let row_count = m.catalog().rows().len();
@@ -366,14 +421,30 @@ pub(super) fn render_sidebar_files(
 
     let banner = match m.catalog().active_source() {
         ActiveSource::Local => None,
-        ActiveSource::Plugin(ps) => Some(source_banner(model, ps, has_source_filters, t, cx)),
+        ActiveSource::Plugin(ps) => Some(source_banner(model, ps, has_source_filters, loc, t, cx)),
     };
     let search = m
         .text_inputs
         .search_open
-        .then(|| search_bar(model, window, t, cx));
+        .then(|| search_bar(model, window, loc, t, cx));
 
-    let scrollbar = thin_scrollbar(&dir_scroll, t);
+    let dragging_scroll = m
+        .chrome
+        .scrub
+        .scrollbar_drag
+        .is_some_and(|d| d.target == ScrollbarTarget::Files);
+    let weak_scroll = model.downgrade();
+    let scrollbar = interactive_scrollbar(
+        "files-vscroll",
+        &dir_scroll,
+        dragging_scroll,
+        t,
+        move |grab_offset, _, cx| {
+            let _ = weak_scroll.update(cx, |this, cx| {
+                this.begin_scrollbar_drag(ScrollbarTarget::Files, grab_offset, cx);
+            });
+        },
+    );
     let list = uniform_list(
         "sidebar-files-list",
         row_count,
@@ -382,19 +453,22 @@ pub(super) fn render_sidebar_files(
             let m = model.read(cx);
             let t = ThemeTokens::of(cx);
             let cur_uri = m.playback_view().current_media_uri();
+            let focused_ix = if m.text_inputs.search_open {
+                ListCursor::clamp(m.catalog_ui.dir_focus_index, m.catalog().rows().len())
+            } else {
+                None
+            };
+            let row_ctx = DirRowCtx {
+                cur_uri: cur_uri.as_ref(),
+                focused_ix,
+                loc: m.ui_locale(),
+                t,
+            };
             let mut missing_thumbs: Vec<MediaUri> = Vec::new();
 
             let elements: Vec<AnyElement> = range
                 .map(|ix| match m.catalog().rows().get(ix).cloned() {
-                    Some(row) => render_dir_row(
-                        &model,
-                        ix,
-                        row,
-                        cur_uri.as_ref(),
-                        &mut missing_thumbs,
-                        t,
-                        cx,
-                    ),
+                    Some(row) => render_dir_row(&model, ix, row, &row_ctx, &mut missing_thumbs, cx),
                     None => div().into_any_element(),
                 })
                 .collect();
@@ -414,9 +488,9 @@ pub(super) fn render_sidebar_files(
     .size_full();
 
     let empty_hint = if favorites_loading {
-        "正在加载收藏…"
+        loc.pick("正在加载收藏…", "Loading favorites…")
     } else {
-        "暂无匹配的目录条目"
+        loc.pick("暂无匹配的目录条目", "No matching items")
     };
     div()
         .flex_1()
@@ -425,7 +499,7 @@ pub(super) fn render_sidebar_files(
         .flex_col()
         .children(banner)
         .children(search)
-        .child(filter_tabs(model, filter, tab_counts, t))
+        .child(filter_tabs(model, filter, tab_counts, loc, t))
         .child(
             div()
                 .relative()

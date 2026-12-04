@@ -690,3 +690,362 @@ fn stacked_consent_sheets_and_modal_error_clear_do_not_clobber_active_state() {
     assert!(modal_state.clear_submitting_for("iris.webdav"));
     assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
 }
+
+#[test]
+fn scrollbar_pointer_offset_and_hit_test_cover_bounds_and_round_trip() {
+    use super::kit::list_row::{
+        ThumbHit, scrollbar_geometry, scrollbar_offset_for_pointer, thumb_hit_test,
+    };
+
+    for bad in [
+        scrollbar_offset_for_pointer(f32::NAN, 300., 900., 12.),
+        scrollbar_offset_for_pointer(40., f32::INFINITY, 900., 12.),
+        scrollbar_offset_for_pointer(40., 300., f32::NEG_INFINITY, 12.),
+        scrollbar_offset_for_pointer(40., 300., 900., f32::NAN),
+        scrollbar_offset_for_pointer(40., 0., 900., 12.),
+        scrollbar_offset_for_pointer(40., 20., 900., 12.),
+        scrollbar_offset_for_pointer(40., 300., 1., 12.),
+    ] {
+        assert_eq!(bad, 0.);
+    }
+    assert!(thumb_hit_test(f32::NAN, 300., 900., 0.).is_none());
+    assert!(thumb_hit_test(10., 20., 900., 0.).is_none());
+    assert!(thumb_hit_test(10., 300., 0.5, 0.).is_none());
+
+    // Round-trip: dragging from the thumb's painted top + grab_offset recovers the same scroll offset.
+    let (view_h, max_y) = (240.0_f32, 960.0_f32);
+    for sample_offset in [0.0_f32, -120., -480., -840., -960.] {
+        let (top, thumb_h) = scrollbar_geometry(view_h, max_y, sample_offset).unwrap();
+        let grab = thumb_h * 0.35;
+        match thumb_hit_test(top + grab, view_h, max_y, sample_offset) {
+            Some(ThumbHit::OnThumb { grab_offset }) => {
+                assert!(
+                    (grab_offset - grab).abs() < 1e-4,
+                    "grab={grab} grab_offset={grab_offset}"
+                );
+            }
+            other => panic!("expected OnThumb for offset={sample_offset}, got {other:?}"),
+        }
+        let recovered = scrollbar_offset_for_pointer(top + grab, view_h, max_y, grab);
+        assert!(
+            (recovered - sample_offset).abs() < 1e-3,
+            "offset={sample_offset} recovered={recovered}"
+        );
+    }
+
+    // Clicking outside the thumb jumps cleanly and clamps at both ends of the track.
+    let expected_half_thumb = scrollbar_geometry(view_h, max_y, -480.).unwrap().1 * 0.5;
+    match thumb_hit_test(-50., view_h, max_y, -480.) {
+        Some(ThumbHit::TrackJump {
+            grab_offset,
+            new_offset,
+        }) => {
+            assert!((grab_offset - expected_half_thumb).abs() < 1e-4);
+            assert_eq!(new_offset, 0.);
+        }
+        other => panic!("expected top TrackJump, got {other:?}"),
+    }
+    match thumb_hit_test(view_h + 50., view_h, max_y, 0.) {
+        Some(ThumbHit::TrackJump {
+            grab_offset,
+            new_offset,
+        }) => {
+            assert!((grab_offset - expected_half_thumb).abs() < 1e-4);
+            assert_eq!(new_offset, -max_y);
+        }
+        other => panic!("expected bottom TrackJump, got {other:?}"),
+    }
+}
+
+#[test]
+fn list_cursor_skips_dividers_and_plugin_headers_in_both_directions() {
+    use super::nav::ListCursor;
+
+    // Layout: [Divider, Item(1), Divider, Header, Item(4), Item(5), Divider, Header, Item(8), Divider]
+    let selectable = [
+        false, true, false, false, true, true, false, false, true, false,
+    ];
+    let len = selectable.len();
+
+    assert_eq!(
+        ListCursor::skip_non_selectable(None, 1, len, |i| selectable[i]),
+        Some(1)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(None, -1, len, |i| selectable[i]),
+        Some(8)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(1), 1, len, |i| selectable[i]),
+        Some(4)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(4), 1, len, |i| selectable[i]),
+        Some(5)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(5), 1, len, |i| selectable[i]),
+        Some(8)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(8), 1, len, |i| selectable[i]),
+        Some(1)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(1), -1, len, |i| selectable[i]),
+        Some(8)
+    );
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(4), -1, len, |i| selectable[i]),
+        Some(1)
+    );
+    assert_eq!(
+        ListCursor::edge_selectable(false, len, |i| selectable[i]),
+        Some(1)
+    );
+    assert_eq!(
+        ListCursor::edge_selectable(true, len, |i| selectable[i]),
+        Some(8)
+    );
+
+    // Degenerate cases: empty or all dividers/headers never panic or loop.
+    assert_eq!(ListCursor::skip_non_selectable(None, 1, 0, |_| true), None);
+    assert_eq!(
+        ListCursor::skip_non_selectable(Some(0), 1, 4, |_| false),
+        None
+    );
+    assert_eq!(ListCursor::edge_selectable(false, 3, |_| false), None);
+    assert_eq!(ListCursor::clamp(Some(9), 4), Some(3));
+    assert_eq!(ListCursor::clamp(Some(0), 0), None);
+    assert_eq!(ListCursor::move_by(Some(0), -1, 3), Some(2));
+    assert_eq!(ListCursor::move_by(Some(2), 1, 3), Some(0));
+    assert_eq!(ListCursor::edge(false, 5), Some(0));
+    assert_eq!(ListCursor::edge(true, 5), Some(4));
+}
+
+#[test]
+fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack() {
+    use super::nav::{
+        DirSearchEnterAction, RootNavLayer, RootNavSnapshot, resolve_dir_search_enter,
+        resolve_root_nav_layer,
+    };
+    use super::settings::{
+        SETTINGS_TABS, matching_settings_entries, settings_tab_for_digit, step_settings_tab,
+    };
+
+    // Layer 1 & Layer 2 always block #root navigation, even when modals/popovers are open.
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            recording_shortcut: true,
+            settings_open: true,
+            has_popover: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Blocked
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            text_input_focused: true,
+            settings_open: true,
+            has_context_menu: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Blocked
+    );
+
+    // Layer 3 strict reverse Z-order: HostConsent > PluginModal > BuiltinDialog > Palette > Settings > ContextMenu > Popover > Workspace.
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_host_consent: true,
+            has_plugin_modal: true,
+            settings_open: true,
+            ..Default::default()
+        }),
+        RootNavLayer::HostConsent
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_plugin_modal: true,
+            has_builtin_dialog: true,
+            settings_open: true,
+            ..Default::default()
+        }),
+        RootNavLayer::PluginModal
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_builtin_dialog: true,
+            settings_open: true,
+            ..Default::default()
+        }),
+        RootNavLayer::BuiltinDialog
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            palette_open: true,
+            settings_open: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Palette
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            settings_open: true,
+            has_context_menu: true,
+            has_popover: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Settings
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_context_menu: true,
+            has_popover: true,
+            ..Default::default()
+        }),
+        RootNavLayer::ContextMenu
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_popover: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Popover
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot::default()),
+        RootNavLayer::Workspace
+    );
+
+    // Settings tab Alt+1..=8 and '[' / ']' stepping cover all 8 tabs cleanly.
+    for (idx, &expected) in SETTINGS_TABS.iter().enumerate() {
+        let key = (idx + 1).to_string();
+        assert_eq!(settings_tab_for_digit(&key), Some(expected));
+    }
+    assert_eq!(settings_tab_for_digit("0"), None);
+    assert_eq!(settings_tab_for_digit("9"), None);
+    assert_eq!(
+        step_settings_tab(SettingsTab::Appearance, -1),
+        SettingsTab::Shortcuts
+    );
+    assert_eq!(
+        step_settings_tab(SettingsTab::Shortcuts, 1),
+        SettingsTab::Appearance
+    );
+    assert!(matching_settings_entries("   ").is_empty());
+    assert!(
+        matching_settings_entries("字幕")
+            .iter()
+            .any(|(tab, _, _)| *tab == SettingsTab::Tracks)
+    );
+    assert!(
+        matching_settings_entries("快捷键 录制")
+            .iter()
+            .any(|(tab, _, _)| *tab == SettingsTab::Shortcuts)
+    );
+
+    // Files sidebar search Enter decision: explicit cursor wins, else remote search, else local first row.
+    assert_eq!(
+        resolve_dir_search_enter(Some(2), 5, "ep", true),
+        DirSearchEnterAction::OpenFocused(2)
+    );
+    assert_eq!(
+        resolve_dir_search_enter(Some(9), 3, "ep", false),
+        DirSearchEnterAction::OpenFocused(2)
+    );
+    assert_eq!(
+        resolve_dir_search_enter(None, 5, "ep", true),
+        DirSearchEnterAction::RemoteSearch
+    );
+    assert_eq!(
+        resolve_dir_search_enter(None, 5, "ep", false),
+        DirSearchEnterAction::OpenFirst
+    );
+    assert_eq!(
+        resolve_dir_search_enter(None, 5, "   ", false),
+        DirSearchEnterAction::SubmitOnly
+    );
+    assert_eq!(
+        resolve_dir_search_enter(Some(0), 0, "ep", false),
+        DirSearchEnterAction::SubmitOnly
+    );
+
+    // Overlay cursor fields reset cleanly on menu/overlay transitions & Esc dismissal.
+    let mut ov = OverlayState {
+        popover: Some(PopoverKind::Subtitles),
+        popover_index: Some(2),
+        context_menu: Some(ContextMenu {
+            pos: Point::new(px(12.), px(12.)),
+            target: ContextTarget::Viewport,
+        }),
+        context_menu_index: Some(3),
+        settings_open: true,
+        settings_search_index: Some(1),
+        settings_tab_kb_focused: true,
+        ..Default::default()
+    };
+    let mut buf = TextInputBuffers::default();
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::CloseSettings
+    );
+    assert_eq!(ov.settings_search_index, None);
+    assert!(!ov.settings_tab_kb_focused);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::CloseContextMenu
+    );
+    assert_eq!(ov.context_menu_index, None);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::ClosePopover
+    );
+    assert_eq!(ov.popover_index, None);
+}
+
+#[test]
+fn chinese_ime_marked_range_blocks_text_field_nav_interception() {
+    use super::nav::should_intercept_text_field_nav;
+
+    let mut input = TextInputState::default();
+    input.replace_and_mark_utf16(None, "zimu", None);
+    assert!(input.marked_range.is_some());
+
+    // During active Chinese IME composition, Up/Down/Enter must NEVER be stolen by list navigation.
+    for key in ["up", "down", "enter"] {
+        assert!(!should_intercept_text_field_nav(
+            input.marked_range.is_some(),
+            false,
+            false,
+            false,
+            key,
+        ));
+    }
+
+    // Once the IME commits the candidate text, marked_range clears and list navigation resumes.
+    input.replace_utf16(None, "字幕");
+    assert!(input.marked_range.is_none());
+    for key in ["up", "down", "enter"] {
+        assert!(should_intercept_text_field_nav(
+            input.marked_range.is_some(),
+            false,
+            false,
+            false,
+            key,
+        ));
+        assert!(!should_intercept_text_field_nav(
+            false, true, false, false, key
+        ));
+        assert!(!should_intercept_text_field_nav(
+            false, false, true, false, key
+        ));
+        assert!(!should_intercept_text_field_nav(
+            false, false, false, true, key
+        ));
+    }
+    for non_nav in ["left", "right", "home", "end", "a", "escape"] {
+        assert!(!should_intercept_text_field_nav(
+            false, false, false, false, non_nav
+        ));
+    }
+}

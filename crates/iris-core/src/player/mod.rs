@@ -11,6 +11,7 @@ mod prepare;
 mod recovery;
 mod relay;
 mod scoped;
+mod time_parse;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -47,6 +48,7 @@ pub use recovery::{ActiveVideoTrack, VideoRecoveryHandle};
 #[doc(hidden)]
 pub use relay::fuzz_hls;
 pub use scoped::{ScopedAttachment, ScopedPlayback, ScopedStream, StreamProfile};
+pub use time_parse::parse_jump_timestamp;
 
 /// Validated CPU preview LUT filter provider (decoupled from plugin file/artifact internals).
 pub trait MonitorLutFilter: Send + Sync {

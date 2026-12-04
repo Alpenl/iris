@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
+use crate::geometry::OrientationTransform;
 pub use exif::ExifSummary;
 pub use icc::Colour;
 pub use sparse::probe_remote;
@@ -68,6 +69,29 @@ impl Photo {
                 _ => 0,
             }
         }
+    }
+
+    /// Canonical [`OrientationTransform`] combining container (`irot`/`imir`) and EXIF orientation.
+    pub fn normalized_orientation(&self) -> OrientationTransform {
+        if self.uses_filter_orientation() || self.is_heif() {
+            OrientationTransform {
+                rotate_cw: self.rotate_cw,
+                hflip: self.mirror == Some(Mirror::Horizontal),
+                vflip: self.mirror == Some(Mirror::Vertical),
+            }
+            .normalized()
+        } else {
+            OrientationTransform::from_exif_orientation(self.exif_orientation.unwrap_or(1))
+        }
+    }
+
+    /// Effective displayed pixel `(width, height)` after container/EXIF orientation and `extra_rotate_cw`.
+    pub fn display_dimensions(&self, extra_rotate_cw: u16) -> Option<(u32, u32)> {
+        self.size.map(|(w, h)| {
+            self.normalized_orientation()
+                .with_user_transforms(extra_rotate_cw, false, false)
+                .transformed_dimensions(w, h)
+        })
     }
 
     /// Video filter chain with an optional extra clockwise rotation (`0/90/180/270`).
@@ -481,5 +505,20 @@ mod tests {
             probed_o2.vf_chain(0).as_deref(),
             Some("hflip,format=rotate=0")
         );
+        assert_eq!(probed_o2.normalized_orientation().to_exif_orientation(), 2);
+
+        // Non-mirrored JPEG EXIF=6 (`rotate_cw == 0` for decoder displaymatrix) still reports
+        // 90° CW `normalized_orientation` and swapped `display_dimensions`.
+        let probed_jpeg_o6 = probe_bytes(&jpeg_bytes, None);
+        assert_eq!(
+            probed_jpeg_o6
+                .normalized_orientation()
+                .to_exif_orientation(),
+            6
+        );
+        assert_eq!(probed_jpeg_o6.display_dimensions(0), Some((3000, 4000)));
+        assert_eq!(probed_jpeg_o6.display_dimensions(90), Some((4000, 3000)));
+        assert_eq!(probed_png.display_dimensions(0), Some((100, 200)));
+        assert_eq!(Photo::default().display_dimensions(90), None);
     }
 }

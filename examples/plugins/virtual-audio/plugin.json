@@ -1,18 +1,23 @@
 {
   "id": "example.virtual-audio",
   "name": "虚拟音频数据源",
-  "version": "0.0.7",
+  "version": "0.0.11",
   "protocol": 2,
   "abi": 2,
+  "author": "Iris Examples",
+  "description": "独立 StreamStore 提供三秒可调频 PCM 音频，并演示 v0.0.9 侧栏连续滑块、列表项可选缩略图与 SDK 构建器；不联网。",
   "entry": "plugin.wasm",
-  "description": "独立 StreamStore 提供三秒 PCM 音频，演示 read_at、短读与 EOF；不联网。",
   "permissions": [
-    "media_source"
+    "media_source",
+    "ui_sidebar"
   ],
   "sources": [
     {
       "id": "audio",
       "name": "虚拟 PCM 音频",
+      "subtitle": "本地确定性 WAV 合成器",
+      "icon": "music",
+      "badge": "PCM",
       "supports_search": true
     }
   ]

@@ -6,10 +6,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, SharedString, Size,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent,
+    SharedString, Size, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    px,
 };
+use iris_api::OsdAnchor;
 use iris_core::settings::Side;
 
 use super::WindowShell;
@@ -172,76 +174,170 @@ impl WindowChromeState {
     }
 }
 
+/// Renders independent feedback layers:
+/// 1) Persistent status pill (`缓冲中…` / `加载中…`) that never gets clobbered by transient OSD.
+/// 2) Transient OSD / Toast banner anchored according to `OsdAnchor`, with error-toast click-to-copy.
 pub(super) fn render_top_pill(
     model: &Entity<WindowShell>,
     fullscreen: bool,
     t: ThemeTokens,
     cx: &App,
-) -> Option<impl IntoElement> {
+) -> Vec<AnyElement> {
     let m = model.read(cx);
-    let (msg, is_toast, is_error) = if let Some(msg) = m.chrome.toast.clone() {
-        (msg, true, m.chrome.toast_is_error)
-    } else if let Some(msg) = m.chrome.osd.clone() {
-        (msg, false, false)
-    } else if m.playback_view().state().buffering {
-        (SharedString::from("缓冲中…"), false, false)
-    } else if m.playback().loading_visible() {
-        (SharedString::from("加载中…"), false, false)
-    } else {
-        return None;
-    };
-    let top = if fullscreen {
+    let loc = m.ui_locale();
+    let mut out = Vec::new();
+    let top_margin = if fullscreen {
         FLOAT_GAP
     } else if m.effective_hide_titlebar() {
         12.
     } else {
         f32::from(t.titlebar_h) + 12.
     };
-    let dot_color = if is_error { t.danger } else { t.accent };
-    let border_color = if is_error { t.danger } else { t.line };
-    let pill = div()
-        .id("top-feedback-pill")
-        .max_w(px(560.))
-        .min_h(t.control_h_md)
-        .px(px(10.))
-        .py(px(4.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .rounded(t.radius_lg)
-        .bg(t.overlay)
-        .border_1()
-        .border_color(border_color)
-        .when(is_toast, |d| {
-            d.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.chrome.toast = None;
-                    this.chrome.toast_is_error = false;
-                    this.chrome.toast_seq += 1;
-                    this.notify_ui(cx);
-                }))
-        })
-        .child(div().flex_none().size(px(6.)).bg(dot_color))
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .font_family(FONT_MONO)
-                .text_size(t.text_md)
-                .text_color(t.text)
-                .child(msg),
-        );
-    Some(
-        div()
-            .absolute()
-            .top(px(top))
-            .left(px(12.))
-            .right(px(12.))
+    let bottom_margin = m.effective_dock_height(t) + 16.;
+    let anchor = m.app.effective_osd_anchor();
+
+    // 1. Transient Toast or OSD pill at configured `OsdAnchor`.
+    if let Some((msg, is_toast, is_error)) = m
+        .chrome
+        .toast
+        .clone()
+        .map(|msg| (msg, true, m.chrome.toast_is_error))
+        .or_else(|| m.chrome.osd.clone().map(|msg| (msg, false, false)))
+    {
+        let dot_color = if is_error { t.danger } else { t.accent };
+        let border_color = if is_error { t.danger } else { t.line };
+        let copy_msg = msg.to_string();
+        let pill = div()
+            .id("top-feedback-pill")
+            .max_w(px(560.))
+            .min_h(t.control_h_md)
+            .px(px(10.))
+            .py(px(4.))
             .flex()
-            .justify_center()
-            .child(pill),
-    )
+            .items_center()
+            .gap(px(8.))
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .border_1()
+            .border_color(border_color)
+            .when(is_toast, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if is_error {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_msg.clone()));
+                            let loc = this.ui_locale();
+                            this.show_toast(
+                                loc.pick("已复制错误信息到剪贴板", "Error copied to clipboard"),
+                                cx,
+                            );
+                        } else {
+                            this.chrome.toast = None;
+                            this.chrome.toast_is_error = false;
+                            this.chrome.toast_seq += 1;
+                            this.notify_ui(cx);
+                        }
+                    }))
+            })
+            .child(div().flex_none().size(px(6.)).bg(dot_color))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(msg),
+            )
+            .when(is_error, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(loc.pick("点击复制", "Click to copy")),
+                )
+            });
+
+        let container = match anchor {
+            OsdAnchor::TopCenter => div()
+                .absolute()
+                .top(px(top_margin))
+                .left(px(12.))
+                .right(px(12.))
+                .flex()
+                .justify_center(),
+            OsdAnchor::TopLeft => div()
+                .absolute()
+                .top(px(top_margin))
+                .left(px(16.))
+                .flex()
+                .justify_start(),
+            OsdAnchor::TopRight => div()
+                .absolute()
+                .top(px(top_margin))
+                .right(px(16.))
+                .flex()
+                .justify_end(),
+            OsdAnchor::BottomCenter => div()
+                .absolute()
+                .bottom(px(bottom_margin))
+                .left(px(12.))
+                .right(px(12.))
+                .flex()
+                .justify_center(),
+        };
+        out.push(container.child(pill).into_any_element());
+    }
+
+    // 2. Persistent buffering / loading status pill (never clobbered by transient OSD).
+    let status_msg = if m.playback_view().state().buffering {
+        Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
+    } else if m.playback().loading_visible() {
+        Some(SharedString::from(loc.pick("加载中…", "Loading…")))
+    } else {
+        None
+    };
+    if let Some(msg) = status_msg {
+        let status_top = if out.is_empty() || anchor != OsdAnchor::TopCenter {
+            top_margin
+        } else {
+            top_margin + f32::from(t.control_h_md) + 8.
+        };
+        let pill = div()
+            .id("status-feedback-pill")
+            .min_h(t.control_h_sm)
+            .px(px(10.))
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .border_1()
+            .border_color(t.line)
+            .child(div().flex_none().size(px(6.)).bg(t.accent))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(msg),
+            );
+        out.push(
+            div()
+                .absolute()
+                .top(px(status_top))
+                .left(px(12.))
+                .right(px(12.))
+                .flex()
+                .justify_center()
+                .child(pill)
+                .into_any_element(),
+        );
+    }
+
+    out
 }
 
 impl WindowShell {
@@ -276,6 +372,9 @@ impl WindowShell {
             return;
         }
         self.chrome.fullscreen = fs;
+        self.app.set_window_fullscreen(fs);
+        let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
+        self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.overlays.dir_popup = DirectoryPopup::Hidden;
         self.sync_view_timer(cx);
         let pos = window.mouse_position();
@@ -332,6 +431,7 @@ impl WindowShell {
             && self.chrome.resizing_dir.is_none()
             && !self.chrome.scrub.seeking
             && !self.chrome.scrub.dragging_volume
+            && self.chrome.scrub.scrollbar_drag.is_none()
             && !over_dock
         {
             let hide_ms = self.settings().fullscreen_hide_ms;
@@ -418,11 +518,12 @@ impl WindowShell {
             return;
         };
         self.apply_workbench_changes(wb, None, cx);
+        let loc = self.ui_locale();
         self.show_toast(
             if side == Side::Left {
-                "侧栏移到左侧"
+                loc.pick("侧栏移到左侧", "Sidebar moved to left")
             } else {
-                "侧栏移到右侧"
+                loc.pick("侧栏移到右侧", "Sidebar moved to right")
             },
             cx,
         );
@@ -458,7 +559,9 @@ impl WindowShell {
         if b.size.width <= px(0.) {
             return;
         }
-        let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.).round();
+        let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64)
+            * self.settings().max_volume())
+        .round();
         let out = self.app.playback_mut().set_volume(vol, Instant::now());
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);
@@ -552,7 +655,7 @@ impl WindowShell {
                 DirectoryZone::at(
                     position,
                     viewport,
-                    t.dock_h,
+                    px(self.effective_dock_height(t)),
                     self.settings().directory_side,
                     px(self.settings().directory_width),
                 )
@@ -596,6 +699,9 @@ impl WindowShell {
                 self.apply_workbench_changes(wb, None, cx);
                 self.notify_ui(cx);
             }
+            return;
+        }
+        if self.handle_scrollbar_drag_move(ev, cx) {
             return;
         }
         if self.chrome.scrub.dragging_volume {
@@ -707,6 +813,7 @@ impl WindowShell {
             self.chrome.scrub.dragging_volume = false;
             self.notify_ui(cx);
         }
+        self.finish_scrollbar_drag(cx);
         if self.active_mut().drag_origin.take().is_some() {
             self.notify_ui(cx);
         }

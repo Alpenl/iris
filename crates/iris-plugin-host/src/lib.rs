@@ -4,6 +4,7 @@
 mod actor;
 mod auth;
 mod crypto;
+mod diagnostics;
 mod engine;
 mod enhancement;
 mod files;
@@ -32,10 +33,16 @@ mod ui;
 mod url_resolver;
 mod validation;
 
+pub use diagnostics::{
+    DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS,
+    PluginDiagnosticsSnapshot, PluginLogEntry, QuotaItem,
+};
 pub use github::{
-    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, GithubCheckTarget, GithubPluginSpec,
-    GithubPluginTarget, GithubSourceRecord, PluginUpdaterConfig, PluginUpdaterEvent,
-    PluginUpdaterHandle, parse_github_plugin_spec,
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_PLUGIN_REGISTRY_URL,
+    GithubCheckTarget, GithubPluginSpec, GithubPluginTarget, GithubSourceRecord,
+    MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PluginRegistry, PluginUpdaterConfig,
+    PluginUpdaterEvent, PluginUpdaterHandle, RegistryEntry, RegistryKind, parse_github_plugin_spec,
+    parse_registry_json,
 };
 pub use hub::{
     Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ReviewSummary,

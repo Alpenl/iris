@@ -20,6 +20,7 @@ use crate::assets::Icon;
 use crate::theme::{FONT_MONO, ThemeTokens};
 
 pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoElement + use<> {
+    let loc = m.ui_locale();
     let session = m.playback_view();
     let st = session.state();
     let name = session
@@ -27,9 +28,16 @@ pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoEle
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .or_else(|| session.current_title().map(str::to_string))
-        .unwrap_or_else(|| "音频".into());
+        .unwrap_or_else(|| loc.pick("音频", "Audio").into());
     let status = if st.is_live {
-        format!("● LIVE · {}", if st.paused { "已暂停" } else { "直播中" })
+        format!(
+            "● LIVE · {}",
+            if st.paused {
+                loc.pick("已暂停", "Paused")
+            } else {
+                loc.pick("直播中", "Live")
+            }
+        )
     } else {
         let dur = if st.duration > 0. {
             format_time(st.duration)
@@ -40,7 +48,11 @@ pub(super) fn render_audio_card(m: &WindowShell, t: ThemeTokens) -> impl IntoEle
             "{} / {} · {}",
             format_time(st.time_pos),
             dur,
-            if st.paused { "已暂停" } else { "播放中" }
+            if st.paused {
+                loc.pick("已暂停", "Paused")
+            } else {
+                loc.pick("播放中", "Playing")
+            }
         )
     };
     div()
@@ -98,6 +110,7 @@ pub(super) fn render_empty_state(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let store = m.catalog().store();
     let recents: Vec<(MediaUri, Option<String>, String)> = store
         .recent()
@@ -164,7 +177,10 @@ pub(super) fn render_empty_state(
             div()
                 .text_size(t.text_lg)
                 .text_color(t.text_dim)
-                .child("拖入本地媒体 / 文件夹，或连接网络流与远程数据源"),
+                .child(loc.pick(
+                    "拖入本地媒体 / 文件夹，或连接网络流与远程数据源",
+                    "Drop local media or folders, or connect a network stream or remote source",
+                )),
         )
         .child(
             div()
@@ -178,7 +194,7 @@ pub(super) fn render_empty_state(
                         "open-file",
                         Icon::FolderOpen,
                         false,
-                        super::strings::actions::action_title("open_file"),
+                        super::strings::actions::action_title(loc, "open_file"),
                         open_local_key,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
@@ -190,7 +206,7 @@ pub(super) fn render_empty_state(
                         "open-remote-stream",
                         Icon::Globe,
                         true,
-                        super::strings::chrome::OPEN_STREAM_LABEL,
+                        super::strings::chrome::open_stream_label(loc),
                         open_url_key,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
@@ -212,7 +228,10 @@ pub(super) fn render_empty_state(
                 .hover(|s| s.text_color(t.text))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(icon(Icon::Bookmark, 11., t.text_faint))
-                .child("管理 WebDAV / 云盘 / 插件数据源 →")
+                .child(loc.pick(
+                    "管理 WebDAV / 云盘 / 插件数据源 →",
+                    "Manage WebDAV / Cloud / Plugin Sources →",
+                ))
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.set_sidebar_mode(SidebarMode::Sources, cx);
                 })),
@@ -244,7 +263,7 @@ pub(super) fn render_empty_state(
                                 div()
                                     .text_size(t.text_sm)
                                     .text_color(t.text_dim)
-                                    .child("最近打开"),
+                                    .child(loc.pick("最近打开", "Recent")),
                             )
                             .child(
                                 div()
@@ -260,15 +279,22 @@ pub(super) fn render_empty_state(
                                         s.text_color(if confirm_recent { t.danger } else { t.text })
                                     })
                                     .child(if confirm_recent {
-                                        "再次点击确认清空"
+                                        loc.pick("再次点击确认清空", "Click again to clear")
                                     } else {
-                                        "清空"
+                                        loc.pick("清空", "Clear")
                                     })
                                     .on_click(model_listener(model, |this, _, _, cx| {
                                         if this.confirm_destructive("clear-recent", cx) {
                                             this.app.clear_recent();
                                             this.notify_ui(cx);
-                                            this.show_toast("已清除最近打开记录", cx);
+                                            let loc = this.ui_locale();
+                                            this.show_toast(
+                                                loc.pick(
+                                                    "已清除最近打开记录",
+                                                    "Cleared recent items",
+                                                ),
+                                                cx,
+                                            );
                                         }
                                     })),
                             ),
@@ -294,7 +320,9 @@ pub(super) fn render_empty_state(
                                     Some(m.plugin_source_badge(plugin_id, source_id)),
                                     true,
                                 ),
-                                MediaUri::HttpUrl(_) => (Icon::Link, Some("网络流".into()), true),
+                                MediaUri::HttpUrl(_) => {
+                                    (Icon::Link, Some(loc.pick("网络流", "Stream").into()), true)
+                                }
                             };
                             div()
                                 .id(("recent-item", i))

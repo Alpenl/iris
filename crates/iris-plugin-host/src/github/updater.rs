@@ -9,6 +9,7 @@ use crate::package::{Package, Provenance};
 use iris_api::v2::ErrorCode;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
+use super::registry::{DEFAULT_PLUGIN_REGISTRY_URL, PluginRegistry, fetch_plugin_registry};
 use super::remote::{download_verified_plugin_bytes, resolve_github_plugin_release};
 use super::spec::{
     GithubPluginSpec, GithubPluginTarget, GithubSourceRecord, is_strictly_newer_version,
@@ -22,6 +23,7 @@ pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub struct PluginUpdaterConfig {
     pub github_web_base: String,
     pub github_api_base: String,
+    pub registry_url: String,
     pub allow_loopback_http: bool,
 }
 
@@ -30,6 +32,7 @@ impl Default for PluginUpdaterConfig {
         Self {
             github_web_base: DEFAULT_GITHUB_WEB_BASE.to_owned(),
             github_api_base: DEFAULT_GITHUB_API_BASE.to_owned(),
+            registry_url: DEFAULT_PLUGIN_REGISTRY_URL.to_owned(),
             allow_loopback_http: false,
         }
     }
@@ -83,6 +86,9 @@ pub enum PluginUpdaterEvent {
         updates_found: usize,
         errors: usize,
     },
+    RegistryFetched {
+        result: Result<PluginRegistry, String>,
+    },
 }
 
 enum PendingJob {
@@ -96,6 +102,7 @@ enum PendingJob {
         download_url: String,
         source: GithubSourceRecord,
     },
+    FetchRegistry,
 }
 
 struct SharedUpdaterQueue {
@@ -230,6 +237,28 @@ impl PluginUpdaterHandle {
             });
         }
         self.ensure_worker_spawned()
+    }
+
+    /// Enqueues a read-only community plugin & theme directory (`registry.json`) fetch on the
+    /// existing [`ThreadRole::PluginUpdater`] worker, coalescing duplicate queued fetches.
+    pub fn start_registry_fetch(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.jobs
+                .iter()
+                .any(|j| matches!(j, PendingJob::FetchRegistry))
+            {
+                return false;
+            }
+            if q.jobs.len() >= 8 {
+                return false;
+            }
+            q.jobs.push_back(PendingJob::FetchRegistry);
+        }
+        self.ensure_worker_spawned().is_ok()
     }
 
     pub fn shutdown(&self) {
@@ -411,6 +440,20 @@ fn run_worker_loop(
                         &queue,
                         &waker,
                         PluginUpdaterEvent::ReviewFetched { plugin_id, result },
+                    );
+                }
+            }
+            PendingJob::FetchRegistry => {
+                let result = fetch_plugin_registry(
+                    &config.registry_url,
+                    config.allow_loopback_http,
+                    &cancel,
+                );
+                if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                    push_event(
+                        &queue,
+                        &waker,
+                        PluginUpdaterEvent::RegistryFetched { result },
                     );
                 }
             }

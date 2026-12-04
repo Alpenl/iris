@@ -2,10 +2,11 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_core::library::{Kind, format_size};
+use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
 use super::WindowShell;
@@ -21,48 +22,60 @@ pub(super) fn render_info_overlay(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let stats = m.playback().cached_stats().cloned().unwrap_or_default();
     let kind = m.playback_view().kind();
+    let video_color = stats.video_color_summary_text();
+    let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
     let mut rows: Vec<(&'static str, String)> = Vec::new();
 
     if !stats.file_name.is_empty() {
-        rows.push(("文件", stats.file_name));
+        rows.push((loc.pick("文件", "File"), stats.file_name));
     }
     if stats.file_size > 0 {
-        rows.push(("大小", format_size(stats.file_size)));
+        rows.push((loc.pick("大小", "Size"), format_size(stats.file_size)));
     }
     if !stats.file_format.is_empty() {
-        rows.push(("容器", stats.file_format));
+        rows.push((loc.pick("容器", "Container"), stats.file_format));
     }
     let (w, h) = m.playback_view().display_size();
     if w > 0 && h > 0 && kind != Some(Kind::Audio) {
-        rows.push(("分辨率", format!("{w} × {h}")));
+        rows.push((loc.pick("分辨率", "Resolution"), format!("{w} × {h}")));
     }
     match kind {
         Some(Kind::Video) => {
             if !stats.video_codec.is_empty() {
-                rows.push(("视频编码", stats.video_codec));
+                rows.push((loc.pick("视频编码", "Video Codec"), stats.video_codec));
             }
             if !stats.pixel_format.is_empty() {
-                rows.push(("像素格式", stats.pixel_format));
+                rows.push((loc.pick("像素格式", "Pixel Format"), stats.pixel_format));
+            }
+            if let Some(color) = video_color {
+                rows.push((loc.pick("色彩 / 动态范围", "Color / HDR"), color));
             }
             if let Some(fps) = stats.video_fps.filter(|v| *v > 0.) {
-                rows.push(("帧率", format!("{fps:.2} fps")));
+                rows.push((loc.pick("帧率", "Frame Rate"), format!("{fps:.2} fps")));
             }
             if let Some(br) = stats.video_bitrate.filter(|v| *v > 0.) {
-                rows.push(("视频码率", format!("{:.2} Mbps", br / 1_000_000.)));
+                rows.push((
+                    loc.pick("视频码率", "Video Bitrate"),
+                    format!("{:.2} Mbps", br / 1_000_000.),
+                ));
             }
             rows.push((
-                "解码器",
+                loc.pick("解码器", "Decoder"),
                 if stats.hwdec.is_empty() || stats.hwdec == "no" {
-                    "软件解码".into()
+                    loc.pick("软件解码", "Software").into()
                 } else {
-                    format!("硬件解码 ({})", stats.hwdec)
+                    match loc {
+                        UiLocale::ZhHans => format!("硬件解码 ({})", stats.hwdec),
+                        UiLocale::En => format!("Hardware ({})", stats.hwdec),
+                    }
                 },
             ));
             if let Some(drops) = stats.dropped_frames {
-                rows.push(("丢帧", drops.to_string()));
+                rows.push((loc.pick("丢帧", "Dropped Frames"), drops.to_string()));
             }
             if !stats.audio_codec.is_empty() {
                 let mut audio = stats.audio_codec.to_ascii_uppercase();
@@ -72,38 +85,54 @@ pub(super) fn render_info_overlay(
                 if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
                     audio.push_str(&format!(" · {:.1} kHz", sr as f64 / 1000.));
                 }
-                rows.push(("音频", audio));
+                rows.push((loc.pick("音频", "Audio"), audio));
             }
             let chapters = m.playback_view().state().chapters.len();
             if chapters > 0 {
-                rows.push(("章节", format!("{chapters} 个")));
+                let ch_val = match loc {
+                    UiLocale::ZhHans => format!("{chapters} 个"),
+                    UiLocale::En => chapters.to_string(),
+                };
+                rows.push((loc.pick("章节", "Chapters"), ch_val));
             }
         }
         Some(Kind::Audio) => {
             if !stats.audio_codec.is_empty() {
-                rows.push(("音频编码", stats.audio_codec.to_ascii_uppercase()));
+                rows.push((
+                    loc.pick("音频编码", "Audio Codec"),
+                    stats.audio_codec.to_ascii_uppercase(),
+                ));
             }
             if !stats.audio_channels.is_empty() {
-                rows.push(("声道", stats.audio_channels));
+                rows.push((loc.pick("声道", "Channels"), stats.audio_channels));
             }
             if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
-                rows.push(("采样率", format!("{:.1} kHz", sr as f64 / 1000.)));
+                rows.push((
+                    loc.pick("采样率", "Sample Rate"),
+                    format!("{:.1} kHz", sr as f64 / 1000.),
+                ));
             }
             if let Some(br) = stats.audio_bitrate.filter(|v| *v > 0.) {
-                rows.push(("码率", format!("{:.0} kbps", br / 1000.)));
+                rows.push((
+                    loc.pick("码率", "Bitrate"),
+                    format!("{:.0} kbps", br / 1000.),
+                ));
             }
         }
         Some(Kind::Photo) => {
             rows.push((
-                "色彩空间",
-                stats.photo_colour.unwrap_or("sRGB (默认)").into(),
+                loc.pick("色彩空间", "Color Space"),
+                stats
+                    .photo_colour
+                    .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
+                    .into(),
             ));
             if let Some(exif) = stats.photo_exif {
                 if let Some(cam) = exif.camera {
-                    rows.push(("相机", cam));
+                    rows.push((loc.pick("相机", "Camera"), cam));
                 }
                 if let Some(lens) = exif.lens {
-                    rows.push(("镜头", lens));
+                    rows.push((loc.pick("镜头", "Lens"), lens));
                 }
                 let mut shot = Vec::new();
                 if let Some(fl) = exif.focal_length {
@@ -119,10 +148,10 @@ pub(super) fn render_info_overlay(
                     shot.push(format!("ISO {iso}"));
                 }
                 if !shot.is_empty() {
-                    rows.push(("曝光参数", shot.join(" · ")));
+                    rows.push((loc.pick("曝光参数", "Exposure"), shot.join(" · ")));
                 }
                 if let Some(date) = exif.date_taken {
-                    rows.push(("拍摄时间", date));
+                    rows.push((loc.pick("拍摄时间", "Date Taken"), date));
                 }
             }
         }
@@ -134,7 +163,10 @@ pub(super) fn render_info_overlay(
     let panel_w = (f32::from(vp.width) - 24.).clamp(200., 330.);
     let max_h = (f32::from(vp.height) - top - 16.).max(160.);
     let close_btn = icon_button("info-close", Icon::Close, false, t)
-        .tooltip(tip("关闭详情", m.key_hint("toggle_info")))
+        .tooltip(tip(
+            loc.pick("关闭详情", "Close Info"),
+            m.key_hint("toggle_info"),
+        ))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.overlays.info_open = false;
             this.notify_ui(cx);
@@ -162,8 +194,8 @@ pub(super) fn render_info_overlay(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(panel_header(
-            super::strings::chrome::MEDIA_INFO_LABEL,
-            None,
+            super::strings::chrome::media_info_label(loc),
+            video_hdr.then(|| SharedString::from("HDR")),
             Some(close_btn),
             t,
         ))

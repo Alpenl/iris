@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bounded_json::{self, BoundedJsonError};
 use crate::media_uri::MediaUri;
+use crate::player::Chapter;
 
 const BYTE_LIMIT: usize = 16 << 20;
 const MEDIA_LIMIT: usize = 4096;
@@ -113,6 +115,20 @@ pub enum ColorLabel {
     Blue,
     Purple,
     Gray,
+}
+
+impl ColorLabel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Gray => "gray",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,14 +315,183 @@ pub(super) fn validate(records: &Records) -> Result<(), AnnotationError> {
     Ok(())
 }
 
+fn format_marker_timestamp_ms(position_ms: u64) -> String {
+    let total_secs = position_ms / 1000;
+    let millis = position_ms % 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs / 60) % 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        if millis > 0 {
+            format!("{hours}:{mins:02}:{secs:02}.{millis:03}")
+        } else {
+            format!("{hours}:{mins:02}:{secs:02}")
+        }
+    } else if millis > 0 {
+        format!("{mins:02}:{secs:02}.{millis:03}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn sanitize_single_line_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')) || is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_ffmetadata(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                continue;
+            }
+            out.push_str("\\\n");
+            continue;
+        }
+        if (ch.is_control() && !matches!(ch, '\n' | '\t')) || is_bidi_control(ch) {
+            continue;
+        }
+        if matches!(ch, '=' | ';' | '#' | '\\' | '\n') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats `markers` and `chapters` into a clean, chronologically ordered Markdown document.
+pub fn format_markers_markdown(
+    title: &str,
+    markers: &[TimeMarker],
+    chapters: &[Chapter],
+) -> String {
+    let heading = sanitize_single_line_text(title);
+    let heading = if heading.is_empty() {
+        "Media Markers"
+    } else {
+        heading.as_str()
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# {heading}");
+
+    let mut sorted_markers: Vec<&TimeMarker> = markers.iter().collect();
+    sorted_markers.sort_by(|a, b| a.position_ms.cmp(&b.position_ms).then(a.id.cmp(&b.id)));
+    if !sorted_markers.is_empty() {
+        out.push_str("\n## Markers\n");
+        for marker in sorted_markers {
+            let ts = format_marker_timestamp_ms(marker.position_ms);
+            let label = sanitize_single_line_text(&marker.label);
+            let label = if label.is_empty() {
+                "Marker"
+            } else {
+                label.as_str()
+            };
+            if let Some(color) = marker.color {
+                let _ = writeln!(out, "- `{ts}` [{}] {label}", color.as_str());
+            } else {
+                let _ = writeln!(out, "- `{ts}` {label}");
+            }
+        }
+    }
+
+    let mut sorted_chapters: Vec<(u64, String)> = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, ch)| {
+            if !ch.time.is_finite() || ch.time < 0.0 {
+                return None;
+            }
+            let ms = (ch.time * 1000.0).round() as u64;
+            let name = sanitize_single_line_text(&ch.title);
+            let name = if name.is_empty() {
+                format!("Chapter {}", ix + 1)
+            } else {
+                name
+            };
+            Some((ms, name))
+        })
+        .collect();
+    sorted_chapters.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    if !sorted_chapters.is_empty() {
+        out.push_str("\n## Chapters\n");
+        for (ms, name) in sorted_chapters {
+            let ts = format_marker_timestamp_ms(ms);
+            let _ = writeln!(out, "- `{ts}` {name}");
+        }
+    }
+
+    out
+}
+
+/// Formats `markers` and `chapters` into an FFmpeg `;FFMETADATA1` chapter document with
+/// spec-compliant escaping of `=`, `;`, `#`, `\`, and newlines.
+pub fn format_markers_ffmetadata(markers: &[TimeMarker], chapters: &[Chapter]) -> String {
+    let mut points: Vec<(u64, u8, String)> = Vec::with_capacity(markers.len() + chapters.len());
+    for marker in markers {
+        let label = if marker.label.trim().is_empty() {
+            format_marker_timestamp_ms(marker.position_ms)
+        } else {
+            marker.label.clone()
+        };
+        points.push((marker.position_ms, 0, label));
+    }
+    for (ix, ch) in chapters.iter().enumerate() {
+        if !ch.time.is_finite() || ch.time < 0.0 {
+            continue;
+        }
+        let ms = (ch.time * 1000.0).round() as u64;
+        let title = if ch.title.trim().is_empty() {
+            format!("Chapter {}", ix + 1)
+        } else {
+            ch.title.clone()
+        };
+        points.push((ms, 1, title));
+    }
+    points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut out = String::from(";FFMETADATA1\n");
+    for (ix, (start_ms, _, title)) in points.iter().enumerate() {
+        let end_ms = points
+            .get(ix + 1)
+            .map_or(*start_ms, |(next_start, _, _)| (*next_start).max(*start_ms));
+        let escaped = escape_ffmetadata(title);
+        let _ = writeln!(
+            out,
+            "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART={start_ms}\nEND={end_ms}\ntitle={escaped}"
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AnnotationEdit, AnnotationError, AnnotationStore, AnnotationTarget, ColorLabel, TimeMarker,
-        read,
+        format_markers_ffmetadata, format_markers_markdown, read,
     };
     use crate::fs_util;
     use crate::media_uri::MediaUri;
+    use crate::player::Chapter;
     use crate::test_util::TestDir;
     use std::any::Any;
     use std::sync::Arc;
@@ -417,5 +602,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&json_path), Err(AnnotationError::InvalidArgument));
+    }
+
+    #[test]
+    fn formats_markers_and_chapters_as_markdown_in_chronological_order() {
+        let markers = vec![
+            TimeMarker {
+                id: "m2".into(),
+                position_ms: 90_000,
+                label: "Key\nScene".into(),
+                color: None,
+            },
+            TimeMarker {
+                id: "m1".into(),
+                position_ms: 1_250,
+                label: "Opening Cut".into(),
+                color: Some(ColorLabel::Blue),
+            },
+            TimeMarker {
+                id: "m3".into(),
+                position_ms: 3_661_050,
+                label: "".into(),
+                color: Some(ColorLabel::Red),
+            },
+        ];
+        let chapters = vec![
+            Chapter {
+                title: "Act 2".into(),
+                time: 120.0,
+            },
+            Chapter {
+                title: "Invalid".into(),
+                time: f64::NAN,
+            },
+            Chapter {
+                title: "Intro".into(),
+                time: 0.0,
+            },
+        ];
+
+        let md = format_markers_markdown("Episode 01\nDirector's Cut", &markers, &chapters);
+        let expected = concat!(
+            "# Episode 01 Director's Cut\n",
+            "\n## Markers\n",
+            "- `00:01.250` [blue] Opening Cut\n",
+            "- `01:30` Key Scene\n",
+            "- `1:01:01.050` [red] Marker\n",
+            "\n## Chapters\n",
+            "- `00:00` Intro\n",
+            "- `02:00` Act 2\n",
+        );
+        assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn formats_ffmetadata_with_spec_escaping_and_monotonic_chapter_bounds() {
+        assert_eq!(format_markers_ffmetadata(&[], &[]), ";FFMETADATA1\n");
+
+        let markers = vec![TimeMarker {
+            id: "esc".into(),
+            position_ms: 12_500,
+            label: "a=b;c#d\\e\r\nline2".into(),
+            color: Some(ColorLabel::Green),
+        }];
+        let chapters = vec![
+            Chapter {
+                title: "Opening".into(),
+                time: 0.0,
+            },
+            Chapter {
+                title: "Finale=End".into(),
+                time: 60.0,
+            },
+        ];
+
+        let meta = format_markers_ffmetadata(&markers, &chapters);
+        let expected = concat!(
+            ";FFMETADATA1\n",
+            "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=12500\ntitle=Opening\n",
+            "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=12500\nEND=60000\ntitle=a\\=b\\;c\\#d\\\\e\\\nline2\n",
+            "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=60000\nEND=60000\ntitle=Finale\\=End\n",
+        );
+        assert_eq!(meta, expected);
     }
 }

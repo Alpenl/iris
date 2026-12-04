@@ -3,8 +3,55 @@
 //! The SVGs in `Resources/Icons` are drawn on a 16x16 grid with square
 //! corners; GPUI uses only their alpha, tinted with the element's text colour.
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 use gpui::{AssetSource, SharedString};
+
+#[derive(Default)]
+struct ThemeIconPack {
+    version: u64,
+    icons: BTreeMap<String, Vec<u8>>,
+}
+
+static THEME_ICONS: LazyLock<RwLock<ThemeIconPack>> =
+    LazyLock::new(|| RwLock::new(ThemeIconPack::default()));
+
+/// Updates the active theme SVG icon override pack. Returns the monotonic pack version
+/// used in `"theme-icons/{version}/{name}.svg"` cache-busting asset paths.
+pub(crate) fn set_theme_icon_overrides(overrides: Option<&BTreeMap<String, String>>) -> u64 {
+    let mut next = BTreeMap::new();
+    if let Some(map) = overrides {
+        for (raw_name, svg) in map {
+            if let Some(icon) = Icon::from_name(raw_name) {
+                let trimmed = svg.trim();
+                if trimmed.len() <= 16 * 1024
+                    && trimmed.starts_with("<svg")
+                    && trimmed.ends_with("</svg>")
+                {
+                    next.insert(icon.name().to_string(), trimmed.as_bytes().to_vec());
+                }
+            }
+        }
+    }
+    let mut guard = THEME_ICONS.write().unwrap_or_else(PoisonError::into_inner);
+    if guard.icons != next {
+        guard.version = guard.version.wrapping_add(1);
+        guard.icons = next;
+    }
+    guard.version
+}
+
+/// Returns the active GPUI asset path for `icon`, resolving to a versioned
+/// `"theme-icons/{version}/{name}.svg"` override when provided by the active theme.
+pub(crate) fn icon_path(icon: Icon) -> SharedString {
+    let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
+    if guard.icons.contains_key(icon.name()) {
+        SharedString::from(format!("theme-icons/{}/{}.svg", guard.version, icon.name()))
+    } else {
+        SharedString::from(icon.path())
+    }
+}
 
 macro_rules! icons {
     ($($variant:ident => $file:literal),* $(,)?) => {
@@ -14,6 +61,14 @@ macro_rules! icons {
         }
 
         impl Icon {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            pub(crate) fn name(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => $file),*
+                }
+            }
+
             pub(crate) fn path(self) -> &'static str {
                 match self {
                     $(Icon::$variant => concat!("icons/", $file, ".svg")),*
@@ -97,6 +152,15 @@ pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(rest) = path.strip_prefix("theme-icons/")
+            && let Some((_, file_name)) = rest.split_once('/')
+            && let Some(name) = file_name.strip_suffix(".svg")
+        {
+            let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(bytes) = guard.icons.get(name) {
+                return Ok(Some(Cow::Owned(bytes.clone())));
+            }
+        }
         Ok(ICONS
             .iter()
             .find(|(p, _)| *p == path)
@@ -160,5 +224,27 @@ mod tests {
 
         assert_eq!(Icon::from_name("swap"), None);
         assert_eq!(Icon::from_name("nonexistent-icon"), None);
+        assert_eq!(Icon::ALL.len(), super::ICONS.len());
+        for &ic in Icon::ALL {
+            assert_eq!(Icon::from_name(ic.name()), Some(ic));
+        }
+    }
+
+    #[test]
+    fn theme_svg_icon_overrides_use_versioned_paths_and_clear_cleanly() {
+        use std::collections::BTreeMap;
+
+        let mut map = BTreeMap::new();
+        let custom_svg = r#"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
+        map.insert("play".to_string(), custom_svg.to_string());
+        let ver = super::set_theme_icon_overrides(Some(&map));
+        let path = super::icon_path(Icon::Play);
+        assert_eq!(path.as_ref(), format!("theme-icons/{ver}/play.svg"));
+        let loaded = Assets.load(path.as_ref()).unwrap().expect("override bytes");
+        assert_eq!(loaded.as_ref(), custom_svg.as_bytes());
+        assert_eq!(super::icon_path(Icon::Pause).as_ref(), "icons/pause.svg");
+
+        let _ = super::set_theme_icon_overrides(None);
+        assert_eq!(super::icon_path(Icon::Play).as_ref(), "icons/play.svg");
     }
 }

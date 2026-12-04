@@ -9,7 +9,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_api::Widget;
+use iris_core::locale::UiLocale;
+use iris_core::player::{format_time, parse_jump_timestamp};
 use iris_core::preset::PresetCaptureScope;
+use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
 
 use super::WindowShell;
 use super::kit::form::{checkbox, chip_button};
@@ -17,6 +20,7 @@ use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
+use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::theme::ThemeTokens;
@@ -71,7 +75,7 @@ impl WindowShell {
             .insert(key.into(), TextInputState::with_text(value));
     }
 
-    pub(super) fn open_builtin_dialog(
+    pub(in crate::ui) fn open_builtin_dialog(
         &mut self,
         dialog: BuiltinDialog,
         window: &mut Window,
@@ -85,6 +89,25 @@ impl WindowShell {
                 self.set_form_value("url", "");
                 self.set_form_value("url-resolver", "auto");
                 self.text_inputs.active_form_key = Some("url".into());
+                self.text_inputs.form_focus.focus(window);
+                self.overlays.open_dialog(dialog);
+            }
+            BuiltinDialog::JumpToTime => {
+                let cur = format_time(self.playback_view().state().time_pos);
+                self.set_form_value("jump_time", cur);
+                if let Some(st) = self.text_inputs.form_fields.get_mut("jump_time") {
+                    st.select_all();
+                }
+                self.text_inputs.active_form_key = Some("jump_time".into());
+                self.text_inputs.form_focus.focus(window);
+                self.overlays.open_dialog(dialog);
+            }
+            BuiltinDialog::EditTimeMarker { label, .. } => {
+                self.set_form_value("marker_label", label.as_str());
+                if let Some(st) = self.text_inputs.form_fields.get_mut("marker_label") {
+                    st.select_all();
+                }
+                self.text_inputs.active_form_key = Some("marker_label".into());
                 self.text_inputs.form_focus.focus(window);
                 self.overlays.open_dialog(dialog);
             }
@@ -150,11 +173,15 @@ impl WindowShell {
         let Some(dialog) = self.overlays.dialog.clone() else {
             return;
         };
+        let loc = self.ui_locale();
         match dialog {
             BuiltinDialog::OpenUrl => {
                 let url = self.form_value("url").trim().to_string();
                 if url.is_empty() {
-                    self.overlays.dialog_error = Some("请输入网络流或媒体地址".into());
+                    self.overlays.dialog_error = Some(
+                        loc.pick("请输入网络流或媒体地址", "Enter a stream or media URL")
+                            .into(),
+                    );
                     self.notify_ui(cx);
                     return;
                 }
@@ -167,6 +194,97 @@ impl WindowShell {
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
                 self.notify_ui(cx);
+            }
+            BuiltinDialog::JumpToTime => {
+                let raw = self.form_value("jump_time").trim().to_string();
+                let (cur_pos, duration, is_live) = {
+                    let st = self.playback_view().state();
+                    (st.time_pos, st.duration, st.is_live)
+                };
+                if is_live || !duration.is_finite() || duration <= 0. {
+                    self.overlays.dialog_error = Some(
+                        loc.pick(
+                            "当前媒体不支持按时间跳转",
+                            "Current media does not support seeking to time",
+                        )
+                        .into(),
+                    );
+                    self.notify_ui(cx);
+                    return;
+                }
+                let Some(target) = parse_jump_timestamp(&raw, cur_pos, duration) else {
+                    self.overlays.dialog_error = Some(
+                        loc.pick(
+                            "时间格式无效或超出时长（支持 90、01:30、1:02:03、45%、+30、-15）",
+                            "Invalid or out-of-range time (use 90, 01:30, 1:02:03, 45%, +30, -15)",
+                        )
+                        .into(),
+                    );
+                    self.notify_ui(cx);
+                    return;
+                };
+                self.overlays.dialog = None;
+                self.overlays.dialog_error = None;
+                self.text_inputs.active_form_key = None;
+                self.focus.focus(w);
+                let out = self.app.playback_mut().seek_absolute(target);
+                let ok = out.error.is_none();
+                self.apply_playback_action(out, cx);
+                if ok {
+                    let prefix = loc.pick("跳转至", "Seek");
+                    self.show_osd(format!("{prefix} · {}", format_time(target)), cx);
+                }
+                self.notify_ui(cx);
+            }
+            BuiltinDialog::EditTimeMarker {
+                id,
+                position_ms,
+                color,
+                ..
+            } => {
+                let raw = self.form_value("marker_label").trim().to_string();
+                let label = if raw.is_empty() {
+                    format_time(position_ms as f64 / 1000.)
+                } else {
+                    raw
+                };
+                if label.len() > 256 {
+                    self.overlays.dialog_error = Some(
+                        loc.pick(
+                            "标记说明不能超过 256 字节",
+                            "Marker label cannot exceed 256 bytes",
+                        )
+                        .into(),
+                    );
+                    self.notify_ui(cx);
+                    return;
+                }
+                if label.chars().any(|c| {
+                    (c.is_control() && c != '\n' && c != '\t')
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                }) {
+                    self.overlays.dialog_error = Some(
+                        loc.pick(
+                            "标记说明包含不允许的控制字符",
+                            "Marker label contains disallowed control characters",
+                        )
+                        .into(),
+                    );
+                    self.notify_ui(cx);
+                    return;
+                }
+                let marker = TimeMarker {
+                    id,
+                    position_ms,
+                    label,
+                    color,
+                };
+                self.overlays.dialog = None;
+                self.overlays.dialog_error = None;
+                self.text_inputs.active_form_key = None;
+                self.focus.focus(w);
+                self.notify_ui(cx);
+                self.native_annotation(Some(AnnotationEdit::UpsertMarker { marker }), cx);
             }
             BuiltinDialog::InstallGithubPlugin => {
                 let spec = self.form_value("github_plugin_spec").trim().to_string();
@@ -219,6 +337,7 @@ struct DialogCx<'a> {
     model: &'a Entity<WindowShell>,
     window: &'a Window,
     cx: &'a App,
+    loc: UiLocale,
     t: ThemeTokens,
     on_enter: FormEnterCallback,
 }
@@ -245,19 +364,148 @@ impl DialogCx<'_> {
         )
     }
 
+    fn jump_to_time(&self, cur_pos: f64, duration: f64, cur_val: &str) -> DialogParts {
+        let (loc, t) = (self.loc, self.t);
+        let inp = self.input(
+            "dlg-jump-time",
+            "jump_time",
+            loc.pick(
+                "例如 01:30、1:02:03、90、45%、+30、-15",
+                "e.g. 01:30, 1:02:03, 90, 45%, +30, -15",
+            ),
+        );
+        let quick = [
+            ("-30s", "-30"),
+            ("+30s", "+30"),
+            ("25%", "25%"),
+            ("50%", "50%"),
+            ("75%", "75%"),
+        ];
+        let quick_row =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(quick.into_iter().enumerate().map(|(ix, (label, spec))| {
+                    let active = cur_val.trim() == spec;
+                    chip_button(("jump-preset", ix), label, active, t).on_click(model_listener(
+                        self.model,
+                        move |this, _, w, cx| {
+                            this.set_form_value("jump_time", spec);
+                            this.overlays.dialog_error = None;
+                            this.text_inputs.active_form_key = Some("jump_time".into());
+                            this.text_inputs.form_focus.focus(w);
+                            this.notify_ui(cx);
+                        },
+                    ))
+                }));
+        let dur_text = if duration.is_finite() && duration > 0. {
+            format_time(duration)
+        } else {
+            "--:--".into()
+        };
+        let pos_text = format_time(cur_pos);
+        let summary = match loc {
+            UiLocale::ZhHans => format!("当前 {pos_text} / 总计 {dur_text}"),
+            UiLocale::En => format!("Current {pos_text} / Total {dur_text}"),
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(summary, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
+            .child(inp)
+            .child(quick_row)
+            .child(note(
+                loc.pick(
+                    "支持秒数（90）、分:秒（01:30）、时:分:秒（1:02:03）、百分比（45%）及相对偏移（+30 / -15）",
+                    "Supports seconds (90), mm:ss (01:30), hh:mm:ss (1:02:03), percent (45%), and relative offsets (+30 / -15)",
+                ),
+                t.text_xs,
+                t.text_faint,
+            ))
+            .into_any_element();
+        (
+            loc.pick("跳转到指定时间", "Jump to Time"),
+            loc.pick("跳转", "Jump"),
+            content,
+        )
+    }
+
+    fn edit_time_marker(
+        &self,
+        id: String,
+        position_ms: u64,
+        color: Option<ColorLabel>,
+    ) -> DialogParts {
+        let (loc, t) = (self.loc, self.t);
+        let inp = self.input(
+            "dlg-marker-label",
+            "marker_label",
+            loc.pick("输入标记备注说明", "Enter marker note"),
+        );
+        let color_row = div().flex().flex_wrap().gap(px(4.)).children(
+            COLOR_LABELS.iter().copied().enumerate().map(|(ix, opt)| {
+                let id = id.clone();
+                let name = color_label_opt_name(loc, opt);
+                chip_button(("marker-dlg-color", ix), name, color == opt, t).on_click(
+                    model_listener(self.model, move |this, _, _, cx| {
+                        let cur_label = this.form_value("marker_label").to_owned();
+                        this.overlays.dialog = Some(BuiltinDialog::EditTimeMarker {
+                            id: id.clone(),
+                            position_ms,
+                            label: cur_label,
+                            color: opt,
+                        });
+                        this.notify_ui(cx);
+                    }),
+                )
+            }),
+        );
+        let ts = format_time(position_ms as f64 / 1000.);
+        let ts_line = match loc {
+            UiLocale::ZhHans => format!("时间点 {ts}"),
+            UiLocale::En => format!("Timestamp {ts}"),
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(ts_line, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
+            .child(inp)
+            .child(note(
+                loc.pick("颜色标签", "Color Tag"),
+                t.text_xs,
+                t.text_dim,
+            ))
+            .child(color_row)
+            .into_any_element();
+        (
+            loc.pick("编辑时间标记", "Edit Time Marker"),
+            loc.pick("保存标记", "Save Marker"),
+            content,
+        )
+    }
+
     fn open_url(&self) -> DialogParts {
-        let t = self.t;
+        let (loc, t) = (self.loc, self.t);
         let inp = self.input(
             "dlg-open-url",
             "url",
-            "https://example.com/live/stream.m3u8 或 video.mp4",
+            loc.pick(
+                "https://example.com/live/stream.m3u8 或 video.mp4",
+                "https://example.com/live/stream.m3u8 or video.mp4",
+            ),
         );
         let content = div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(note(
-                "支持 HTTP / HTTPS 视频、HLS (.m3u8)、音频与远程图片直链",
+                loc.pick(
+                    "支持 HTTP / HTTPS 视频、HLS (.m3u8)、音频与远程图片直链",
+                    "Supports HTTP/HTTPS video, HLS (.m3u8), audio, and direct remote image URLs",
+                ),
                 t.text_sm,
                 t.text_dim,
             ))
@@ -267,23 +515,29 @@ impl DialogCx<'_> {
             ))
             .into_any_element();
         (
-            super::strings::chrome::OPEN_STREAM_DIALOG_TITLE,
-            "打开播放",
+            super::strings::chrome::open_stream_dialog_title(loc),
+            loc.pick("打开播放", "Open"),
             content,
         )
     }
 
     fn install_github_plugin(&self, cur_val: &str) -> DialogParts {
-        let t = self.t;
+        let (loc, t) = (self.loc, self.t);
         let inp = self.input(
             "dlg-gh-plugin-spec",
             "github_plugin_spec",
-            "Alpenl/iris-plugin-youtube 或 github:owner/repo#v0.0.2",
+            loc.pick(
+                "Alpenl/iris-plugin-youtube 或 github:owner/repo#v0.0.2",
+                "Alpenl/iris-plugin-youtube or github:owner/repo#v0.0.2",
+            ),
         );
         let presets = [
             ("Bilibili", "Alpenl/iris-plugin-bilibili"),
             ("YouTube", "Alpenl/iris-plugin-youtube"),
-            ("百度网盘", "Alpenl/iris-plugin-baidupan"),
+            (
+                loc.pick("百度网盘", "Baidu Drive"),
+                "Alpenl/iris-plugin-baidupan",
+            ),
         ];
         let quick_row =
             div()
@@ -307,26 +561,48 @@ impl DialogCx<'_> {
             .flex_col()
             .gap(px(8.))
             .child(note(
-                "支持 npm 风格简写（owner/repo、github:owner/repo）、#tag 或 @tag 版本锁定，以及完整 GitHub 仓库/Release 链接。",
+                loc.pick(
+                    "支持 npm 风格简写（owner/repo、github:owner/repo）、#tag 或 @tag 版本锁定，以及完整 GitHub 仓库/Release 链接。",
+                    "Supports owner/repo, github:owner/repo, #tag/@tag version pins, or full GitHub repo/release URLs.",
+                ),
                 t.text_sm,
                 t.text_dim,
             ))
             .child(inp)
-            .child(note("常用社区插件快捷填入：", t.text_xs, t.text_faint))
+            .child(note(
+                loc.pick("常用社区插件快捷填入：", "Popular community plugins:"),
+                t.text_xs,
+                t.text_faint,
+            ))
             .child(quick_row)
             .child(note(
-                "将从仓库 GitHub Releases 下载预编译 .irisplugin 并强校验 SHA-256，首次安装需确认权限；未锁版本时后续自动更新并保留登录态。",
+                loc.pick(
+                    "将从仓库 GitHub Releases 下载预编译 .irisplugin 并强校验 SHA-256，首次安装需确认权限；未锁版本时后续自动更新并保留登录态。",
+                    "Downloads prebuilt .irisplugin from GitHub Releases with SHA-256 verification and permission review; unpinned installs auto-update while keeping credentials.",
+                ),
                 t.text_xs,
                 t.text_faint,
             ))
             .into_any_element();
-        ("从 GitHub 安装插件", "拉取并审核", content)
+        (
+            loc.pick("从 GitHub 安装插件", "Install Plugin from GitHub"),
+            loc.pick("拉取并审核", "Fetch & Review"),
+            content,
+        )
     }
 
     fn save_preset(&self, scope: PresetCaptureScope) -> DialogParts {
-        let t = self.t;
-        let name_inp = self.input("dlg-preset-name", "preset_name", "例如：夜间审片工作区");
-        let desc_inp = self.input("dlg-preset-desc", "preset_desc", "可选简短说明");
+        let (loc, t) = (self.loc, self.t);
+        let name_inp = self.input(
+            "dlg-preset-name",
+            "preset_name",
+            loc.pick("例如：夜间审片工作区", "e.g. Night Review Workspace"),
+        );
+        let desc_inp = self.input(
+            "dlg-preset-desc",
+            "preset_desc",
+            loc.pick("可选简短说明", "Optional short description"),
+        );
         let labeled = |label: &'static str, field: AnyElement| {
             div()
                 .flex()
@@ -339,39 +615,50 @@ impl DialogCx<'_> {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(labeled("预设名称", name_inp))
-            .child(labeled("备注说明", desc_inp))
+            .child(labeled(loc.pick("预设名称", "Preset Name"), name_inp))
+            .child(labeled(loc.pick("备注说明", "Description"), desc_inp))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .pt(px(4.))
-                    .child(note("包含配置范围", t.text_sm, t.text_dim))
+                    .child(note(
+                        loc.pick("包含配置范围", "Capture Scope"),
+                        t.text_sm,
+                        t.text_dim,
+                    ))
                     .child(self.scope_checkbox(
                         "sp-layout",
                         scope,
                         scope.layout,
-                        "界面布局与主题外观",
+                        loc.pick("界面布局与主题外观", "Layout & theme appearance"),
                         |s| s.layout = !s.layout,
                     ))
                     .child(self.scope_checkbox(
                         "sp-playback",
                         scope,
                         scope.playback,
-                        "播放倍速、画面比例与播完动作",
+                        loc.pick(
+                            "播放倍速、画面比例与播完动作",
+                            "Playback speed, aspect ratio & EOF",
+                        ),
                         |s| s.playback = !s.playback,
                     ))
                     .child(self.scope_checkbox(
                         "sp-plugins",
                         scope,
                         scope.plugins,
-                        "当前插件启停组合",
+                        loc.pick("当前插件启停组合", "Active plugin set"),
                         |s| s.plugins = !s.plugins,
                     )),
             )
             .into_any_element();
-        ("保存当前状态为工作区预设", "保存预设", content)
+        (
+            loc.pick("保存当前状态为工作区预设", "Save Workspace Preset"),
+            loc.pick("保存预设", "Save Preset"),
+            content,
+        )
     }
 
     fn scope_checkbox(
@@ -402,28 +689,37 @@ impl DialogCx<'_> {
         plugin_name: String,
         keep_data: bool,
     ) -> DialogParts {
-        let t = self.t;
+        let (loc, t) = (self.loc, self.t);
         let pid_toggle = plugin_id.clone();
         let name_toggle = plugin_name.clone();
         let desc = if keep_data {
-            "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。"
+            loc.pick(
+                "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。",
+                "Stops and removes the plugin package while keeping credentials and preferences locally for future reinstall.",
+            )
         } else {
-            "将立即停止该插件并彻底清除其安装包、登录凭据、本地状态与网络授权记录。"
+            loc.pick(
+                "将立即停止该插件并彻底清除其安装包、登录凭据、本地状态与网络授权记录。",
+                "Stops the plugin and permanently removes its package, credentials, local state, and network grants.",
+            )
+        };
+        let prompt = match loc {
+            UiLocale::ZhHans => format!("确定要删除插件「{plugin_name}」吗？"),
+            UiLocale::En => format!("Remove plugin \"{plugin_name}\"?"),
         };
         let content = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(note(
-                format!("确定要删除插件「{plugin_name}」吗？"),
-                t.text_md,
-                t.text,
-            ))
+            .child(note(prompt, t.text_md, t.text))
             .child(note(plugin_id, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
             .child(checkbox(
                 "uninstall-keep-data",
                 keep_data,
-                "保留登录凭据与偏好设置（供后续重装恢复）",
+                loc.pick(
+                    "保留登录凭据与偏好设置（供后续重装恢复）",
+                    "Keep credentials and preferences for future reinstall",
+                ),
                 t,
                 model_listener(self.model, move |this, _, _, cx| {
                     this.overlays.dialog = Some(BuiltinDialog::ConfirmUninstallPlugin {
@@ -436,7 +732,11 @@ impl DialogCx<'_> {
             ))
             .child(note(desc, t.text_sm, t.text_dim))
             .into_any_element();
-        ("删除插件", "确认删除", content)
+        (
+            loc.pick("删除插件", "Remove Plugin"),
+            loc.pick("确认删除", "Remove"),
+            content,
+        )
     }
 }
 
@@ -451,6 +751,7 @@ pub(super) fn render_builtin_dialog(
     cx: &App,
 ) -> Option<AnyElement> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let dialog = m.overlays.dialog.clone()?;
     let dialog_error = m.overlays.dialog_error.clone();
     let t = ThemeTokens::of(cx);
@@ -474,11 +775,23 @@ pub(super) fn render_builtin_dialog(
         model,
         window,
         cx,
+        loc,
         t,
         on_enter: submit_cb.clone(),
     };
+    let (cur_pos, cur_dur) = {
+        let st = m.playback_view().state();
+        (st.time_pos, st.duration)
+    };
     let (title, submit_label, body) = match dialog {
         BuiltinDialog::OpenUrl => dcx.open_url(),
+        BuiltinDialog::JumpToTime => dcx.jump_to_time(cur_pos, cur_dur, m.form_value("jump_time")),
+        BuiltinDialog::EditTimeMarker {
+            id,
+            position_ms,
+            color,
+            ..
+        } => dcx.edit_time_marker(id, position_ms, color),
         BuiltinDialog::InstallGithubPlugin => {
             dcx.install_github_plugin(m.form_value("github_plugin_spec"))
         }
@@ -497,7 +810,7 @@ pub(super) fn render_builtin_dialog(
             title,
             modal_w,
             max_h,
-            "取消",
+            loc.pick("取消", "Cancel"),
             submit_label,
             body,
             cancel_cb,

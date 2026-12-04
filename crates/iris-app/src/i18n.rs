@@ -1,0 +1,573 @@
+//! Zero-dependency bilingual (`zh-Hans` / `en`) strings and domain formatters for `iris-app`.
+//!
+//! Leaf module: depends only on `iris-core`, `iris-api`, and `std` (zero GPUI deps, zero cycles).
+
+use iris_api::v2::ErrorCode;
+pub use iris_core::locale::{AppLocale, UiLocale};
+use iris_core::player::{AspectMode, PlayerActionError, Track};
+use iris_core::preset::SidebarMode;
+use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
+
+/// Fallback display title when a plugin item has no title.
+pub const fn default_plugin_media_title(locale: UiLocale) -> &'static str {
+    locale.pick("插件媒体", "Plugin Media")
+}
+
+/// Human-readable description of a plugin v2 [`ErrorCode`].
+pub const fn error_code_label(locale: UiLocale, code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::AuthFailed => locale.pick(
+            "鉴权失败或播放源拒绝访问",
+            "Authentication failed or access denied",
+        ),
+        ErrorCode::Denied => locale.pick(
+            "播放地址或权限被策略拒绝",
+            "Playback URL or permission denied by policy",
+        ),
+        ErrorCode::QuotaExceeded => locale.pick("插件资源配额不足", "Plugin quota exceeded"),
+        ErrorCode::Timeout => locale.pick("请求超时", "Request timed out"),
+        ErrorCode::IoError => locale.pick("网络或文件读取失败", "Network or file I/O failed"),
+        ErrorCode::StaleHandle => {
+            locale.pick("会话已过期，请重试", "Session expired, please retry")
+        }
+        ErrorCode::Unsupported => locale.pick(
+            "不支持的媒体格式或操作",
+            "Unsupported media format or action",
+        ),
+        ErrorCode::Backpressure => locale.pick(
+            "请求过于频繁，请稍后重试",
+            "Too many requests, please try again shortly",
+        ),
+        ErrorCode::Cancelled => locale.pick("操作已取消", "Operation cancelled"),
+        ErrorCode::InvalidArgument => locale.pick("参数格式无效", "Invalid argument"),
+        ErrorCode::RangeInvalid => locale.pick("分片范围无效", "Invalid byte range"),
+        ErrorCode::BadState => {
+            locale.pick("插件状态异常，请重试", "Invalid plugin state, please retry")
+        }
+        ErrorCode::OutOfWindow => locale.pick(
+            "请求超出当前播放窗口范围",
+            "Request outside active playback window",
+        ),
+        ErrorCode::Internal => locale.pick("插件内部错误", "Internal plugin error"),
+    }
+}
+
+/// Human-readable description of a player command failure.
+pub fn player_action_error_label(locale: UiLocale, err: &anyhow::Error) -> &'static str {
+    if let Some(action_err) = err.downcast_ref::<PlayerActionError>() {
+        return match action_err {
+            PlayerActionError::NotSeekable => locale.pick(
+                "当前媒体不支持设置 A-B 循环",
+                "Current media does not support A-B loop",
+            ),
+            PlayerActionError::InvalidAbRange => locale.pick(
+                "A-B 循环区间无效或超出时长范围",
+                "Invalid A-B loop range or out of duration bounds",
+            ),
+            PlayerActionError::NoVisualMedia => locale.pick(
+                "LUT 预览仅适用于已加载的视频或图片",
+                "LUT preview requires a loaded video or photo",
+            ),
+            PlayerActionError::InvalidSubtitlePath => locale.pick(
+                "本地字幕不支持远程或内部协议路径",
+                "Local subtitles do not support remote or internal URLs",
+            ),
+            PlayerActionError::SubtitleFileNotFound => locale.pick(
+                "字幕文件不存在或不可读取",
+                "Subtitle file not found or unreadable",
+            ),
+            PlayerActionError::NonUnicodePath => locale.pick(
+                "文件路径含有无法识别的字符，无法交给播放器",
+                "File path contains invalid characters and cannot be opened",
+            ),
+        };
+    }
+    locale.pick(
+        "当前状态无法执行此操作",
+        "Action unavailable in current state",
+    )
+}
+
+/// Localized label for a video aspect ratio mode.
+pub const fn aspect_label(locale: UiLocale, mode: AspectMode) -> &'static str {
+    match mode {
+        AspectMode::Original => locale.pick("原始比例", "Original"),
+        AspectMode::Ratio16x9 => "16:9",
+        AspectMode::Ratio4x3 => "4:3",
+        AspectMode::Ratio21x9 => "21:9",
+        AspectMode::FillCrop => locale.pick("铺满裁剪", "Fill & Crop"),
+    }
+}
+
+/// Localized label for an audio or subtitle track.
+pub fn track_label(locale: UiLocale, track: &Track) -> String {
+    let mut parts = Vec::new();
+    if !track.title.is_empty() {
+        parts.push(track.title.clone());
+    }
+    if !track.lang.is_empty()
+        && !track
+            .title
+            .to_ascii_lowercase()
+            .contains(&track.lang.to_ascii_lowercase())
+    {
+        parts.push(track.lang.clone());
+    }
+    if !track.codec.is_empty() {
+        parts.push(track.codec.to_ascii_uppercase());
+    }
+    if parts.is_empty() {
+        parts.push(match locale {
+            UiLocale::ZhHans => format!("轨道 {}", track.id),
+            UiLocale::En => format!("Track {}", track.id),
+        });
+    }
+    let mut text = parts.join(" · ");
+    if track.external {
+        text.push_str(locale.pick(" [外挂]", " [External]"));
+    }
+    text
+}
+
+/// Localized label for a one-click video EQ profile.
+pub const fn video_eq_profile_label(locale: UiLocale, profile: VideoEqProfile) -> &'static str {
+    match profile {
+        VideoEqProfile::Standard => locale.pick("标准", "Standard"),
+        VideoEqProfile::Cinema => locale.pick("影院", "Cinema"),
+        VideoEqProfile::Vivid => locale.pick("鲜艳", "Vivid"),
+        VideoEqProfile::Night => locale.pick("夜间", "Night"),
+        VideoEqProfile::Warm => locale.pick("暖色", "Warm"),
+    }
+}
+
+/// Localized label for a video deinterlace mode.
+pub const fn deinterlace_label(locale: UiLocale, mode: DeinterlaceMode) -> &'static str {
+    match mode {
+        DeinterlaceMode::Auto => locale.pick("自动", "Auto"),
+        DeinterlaceMode::Yes => locale.pick("开启", "On"),
+        DeinterlaceMode::No => locale.pick("关闭", "Off"),
+    }
+}
+
+/// Localized label for an audio channel downmix mode.
+pub const fn audio_channels_label(locale: UiLocale, mode: AudioChannelsMode) -> &'static str {
+    match mode {
+        AudioChannelsMode::AutoSafe => locale.pick("自动", "Auto"),
+        AudioChannelsMode::Stereo => locale.pick("立体声", "Stereo"),
+        AudioChannelsMode::Mono => locale.pick("单声道", "Mono"),
+    }
+}
+
+/// Localized label for an audio EQ / loudness preset.
+pub const fn audio_eq_preset_label(locale: UiLocale, preset: AudioEqPreset) -> &'static str {
+    match preset {
+        AudioEqPreset::Flat => locale.pick("平直", "Flat"),
+        AudioEqPreset::Voice => locale.pick("人声", "Voice"),
+        AudioEqPreset::BassBoost => locale.pick("重低音", "Bass Boost"),
+        AudioEqPreset::Cinema => locale.pick("影院", "Cinema"),
+        AudioEqPreset::LateNight => locale.pick("夜间", "Late Night"),
+    }
+}
+
+/// Localized sidebar heading for each non-local [`SidebarMode`].
+pub const fn sidebar_mode_heading(locale: UiLocale, mode: SidebarMode) -> &'static str {
+    match mode {
+        SidebarMode::Files => locale.pick("本地目录", "Local Folder"),
+        SidebarMode::Sources => locale.pick("数据源与书签", "Sources & Bookmarks"),
+        SidebarMode::Queue => locale.pick("独立播放队列", "Play Queue"),
+        SidebarMode::Plugins => locale.pick("插件工作台", "Plugins"),
+    }
+}
+
+/// Localized hardware/software video decoding badge shown in titlebar metadata.
+pub fn hwdec_badge(locale: UiLocale, hwdec: &str) -> String {
+    if hwdec.is_empty() || hwdec == "no" {
+        locale.pick("软解", "SW").to_owned()
+    } else {
+        match locale {
+            UiLocale::ZhHans => format!("硬解 {hwdec}"),
+            UiLocale::En => format!("HW {hwdec}"),
+        }
+    }
+}
+
+/// Localized badge for audio-only media in titlebar metadata.
+pub const fn audio_kind_label(locale: UiLocale) -> &'static str {
+    locale.pick("音频", "Audio")
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_api::v2::ErrorCode;
+    use iris_core::locale::UiLocale;
+    use iris_core::player::{AspectMode, PlayerActionError, Track, TrackKind};
+    use iris_core::preset::SidebarMode;
+    use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
+
+    use super::{
+        aspect_label, audio_channels_label, audio_eq_preset_label, audio_kind_label,
+        default_plugin_media_title, deinterlace_label, error_code_label, hwdec_badge,
+        player_action_error_label, sidebar_mode_heading, track_label, video_eq_profile_label,
+    };
+
+    #[test]
+    fn all_error_codes_and_player_errors_have_bilingual_copy() {
+        let codes = [
+            ErrorCode::AuthFailed,
+            ErrorCode::Denied,
+            ErrorCode::QuotaExceeded,
+            ErrorCode::Timeout,
+            ErrorCode::IoError,
+            ErrorCode::StaleHandle,
+            ErrorCode::Unsupported,
+            ErrorCode::Backpressure,
+            ErrorCode::Cancelled,
+            ErrorCode::InvalidArgument,
+            ErrorCode::RangeInvalid,
+            ErrorCode::BadState,
+            ErrorCode::OutOfWindow,
+            ErrorCode::Internal,
+        ];
+        for code in codes {
+            let zh = error_code_label(UiLocale::ZhHans, code);
+            let en = error_code_label(UiLocale::En, code);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en, "{code:?}");
+        }
+
+        let player_errors = [
+            PlayerActionError::NotSeekable,
+            PlayerActionError::InvalidAbRange,
+            PlayerActionError::NoVisualMedia,
+            PlayerActionError::InvalidSubtitlePath,
+            PlayerActionError::SubtitleFileNotFound,
+            PlayerActionError::NonUnicodePath,
+        ];
+        for err in player_errors {
+            let wrapped = anyhow::Error::new(err);
+            let zh = player_action_error_label(UiLocale::ZhHans, &wrapped);
+            let en = player_action_error_label(UiLocale::En, &wrapped);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+        }
+        let fallback = anyhow::anyhow!("other");
+        assert_ne!(
+            player_action_error_label(UiLocale::ZhHans, &fallback),
+            player_action_error_label(UiLocale::En, &fallback)
+        );
+    }
+
+    #[test]
+    fn playback_and_sidebar_labels_localize_cleanly() {
+        assert_eq!(default_plugin_media_title(UiLocale::ZhHans), "插件媒体");
+        assert_eq!(default_plugin_media_title(UiLocale::En), "Plugin Media");
+        assert_eq!(aspect_label(UiLocale::En, AspectMode::Original), "Original");
+        assert_eq!(
+            aspect_label(UiLocale::En, AspectMode::FillCrop),
+            "Fill & Crop"
+        );
+        assert_eq!(aspect_label(UiLocale::En, AspectMode::Ratio16x9), "16:9");
+
+        for p in VideoEqProfile::ALL {
+            assert_ne!(
+                video_eq_profile_label(UiLocale::ZhHans, p),
+                video_eq_profile_label(UiLocale::En, p)
+            );
+        }
+        for m in [
+            DeinterlaceMode::Auto,
+            DeinterlaceMode::Yes,
+            DeinterlaceMode::No,
+        ] {
+            assert_ne!(
+                deinterlace_label(UiLocale::ZhHans, m),
+                deinterlace_label(UiLocale::En, m)
+            );
+        }
+        for m in [
+            AudioChannelsMode::AutoSafe,
+            AudioChannelsMode::Stereo,
+            AudioChannelsMode::Mono,
+        ] {
+            assert_ne!(
+                audio_channels_label(UiLocale::ZhHans, m),
+                audio_channels_label(UiLocale::En, m)
+            );
+        }
+        for p in AudioEqPreset::ALL {
+            assert_ne!(
+                audio_eq_preset_label(UiLocale::ZhHans, p),
+                audio_eq_preset_label(UiLocale::En, p)
+            );
+        }
+        for m in [
+            SidebarMode::Files,
+            SidebarMode::Sources,
+            SidebarMode::Queue,
+            SidebarMode::Plugins,
+        ] {
+            assert_ne!(
+                sidebar_mode_heading(UiLocale::ZhHans, m),
+                sidebar_mode_heading(UiLocale::En, m)
+            );
+        }
+
+        let unnamed_ext = Track {
+            id: 3,
+            kind: TrackKind::Sub,
+            title: String::new(),
+            lang: String::new(),
+            codec: String::new(),
+            selected: false,
+            external: true,
+        };
+        assert_eq!(track_label(UiLocale::ZhHans, &unnamed_ext), "轨道 3 [外挂]");
+        assert_eq!(
+            track_label(UiLocale::En, &unnamed_ext),
+            "Track 3 [External]"
+        );
+        assert_eq!(hwdec_badge(UiLocale::ZhHans, "no"), "软解");
+        assert_eq!(hwdec_badge(UiLocale::En, "no"), "SW");
+        assert_eq!(hwdec_badge(UiLocale::En, "videotoolbox"), "HW videotoolbox");
+        assert_eq!(audio_kind_label(UiLocale::En), "Audio");
+    }
+
+    fn contains_cjk(s: &str) -> bool {
+        s.chars().any(|c| {
+            matches!(
+                c,
+                '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+            )
+        })
+    }
+
+    fn strip_tests_and_comments(src: &str) -> String {
+        let code = src.find("\n#[cfg(test)]").map_or(src, |idx| &src[..idx]);
+        let bytes = code.as_bytes();
+        let mut out = String::with_capacity(code.len());
+        let mut i = 0;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if in_str {
+                let ch = code[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                if ch == '\\' && i + 1 < bytes.len() {
+                    let next = code[i + 1..].chars().next().unwrap_or('\0');
+                    out.push(next);
+                    i += 1 + next.len_utf8();
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = false;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            let ch = code[i..].chars().next().unwrap_or('\0');
+            if ch == '"' {
+                in_str = true;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn parse_quoted_string(src: &str, quote_pos: usize) -> Option<(String, usize)> {
+        let bytes = src.as_bytes();
+        if bytes.get(quote_pos) != Some(&b'"') {
+            return None;
+        }
+        let mut i = quote_pos + 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let ch = src[i..].chars().next()?;
+            if ch == '\\' && i + 1 < bytes.len() {
+                let next = src[i + 1..].chars().next()?;
+                out.push(next);
+                i += 1 + next.len_utf8();
+                continue;
+            }
+            if ch == '"' {
+                return Some((out, i + 1));
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn english_app_i18n_labels_contain_no_cjk() {
+        for mode in [
+            AspectMode::Original,
+            AspectMode::Ratio16x9,
+            AspectMode::Ratio4x3,
+            AspectMode::Ratio21x9,
+            AspectMode::FillCrop,
+        ] {
+            let en = aspect_label(UiLocale::En, mode);
+            assert!(!en.is_empty() && !contains_cjk(en), "{mode:?}: {en}");
+        }
+        for profile in VideoEqProfile::ALL {
+            let en = video_eq_profile_label(UiLocale::En, profile);
+            assert!(!en.is_empty() && !contains_cjk(en), "{profile:?}: {en}");
+        }
+        for preset in AudioEqPreset::ALL {
+            let en = audio_eq_preset_label(UiLocale::En, preset);
+            assert!(!en.is_empty() && !contains_cjk(en), "{preset:?}: {en}");
+        }
+        for mode in [
+            SidebarMode::Files,
+            SidebarMode::Sources,
+            SidebarMode::Queue,
+            SidebarMode::Plugins,
+        ] {
+            let en = sidebar_mode_heading(UiLocale::En, mode);
+            assert!(!en.is_empty() && !contains_cjk(en), "{mode:?}: {en}");
+        }
+        assert!(!contains_cjk(default_plugin_media_title(UiLocale::En)));
+        assert!(!contains_cjk(audio_kind_label(UiLocale::En)));
+        assert!(!contains_cjk(&hwdec_badge(UiLocale::En, "no")));
+    }
+
+    #[test]
+    fn ui_bilingual_pick_parity_and_zero_stray_cjk_in_settings() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let iris_src = manifest_dir.join("../iris/src");
+        let app_src = manifest_dir.join("src");
+        let mut all_files = Vec::new();
+        collect_rs_files(&iris_src, &mut all_files);
+        collect_rs_files(&app_src, &mut all_files);
+        assert!(!all_files.is_empty());
+
+        let mut pick_count = 0usize;
+        for path in &all_files {
+            let raw = std::fs::read_to_string(path).expect("read source file");
+            let code = strip_tests_and_comments(&raw);
+            let mut offset = 0usize;
+            while let Some(rel) = code[offset..].find(".pick(") {
+                let mut pos = offset + rel + ".pick(".len();
+                let rest = &code[pos..];
+                let ws1 = rest.len() - rest.trim_start().len();
+                pos += ws1;
+                if let Some((zh, after_zh)) = parse_quoted_string(&code, pos) {
+                    let after_comma = code[after_zh..].trim_start();
+                    if let Some(after_comma) = after_comma.strip_prefix(',') {
+                        let en_start = code.len() - after_comma.trim_start().len();
+                        if let Some((en, after_en)) = parse_quoted_string(&code, en_start) {
+                            pick_count += 1;
+                            assert!(
+                                !zh.trim().is_empty() && !en.trim().is_empty(),
+                                "empty .pick() literal in {}",
+                                path.display()
+                            );
+                            assert!(
+                                !contains_cjk(&en) || en == "简体中文",
+                                "unexpected CJK in English .pick() arg in {}: {en:?}",
+                                path.display()
+                            );
+                            offset = after_en;
+                            continue;
+                        }
+                    }
+                }
+                offset += rel + ".pick(".len();
+            }
+        }
+        assert!(
+            pick_count >= 500,
+            "expected >= 500 .pick() calls across UI/app, found {pick_count}"
+        );
+
+        // Every settings UI file must delegate all localized copy to `ui/strings/settings/`.
+        let mut settings_files = Vec::new();
+        collect_rs_files(&iris_src.join("ui/settings"), &mut settings_files);
+        assert!(settings_files.len() >= 10);
+        for path in &settings_files {
+            let raw = std::fs::read_to_string(path).expect("read settings file");
+            let code = strip_tests_and_comments(&raw);
+            let mut i = 0usize;
+            while i < code.len() {
+                if code.as_bytes()[i] == b'"'
+                    && let Some((lit, next)) = parse_quoted_string(&code, i)
+                {
+                    assert!(
+                        !contains_cjk(&lit) || lit == "简体中文",
+                        "stray CJK literal in {}: {lit:?}",
+                        path.display()
+                    );
+                    i = next;
+                    continue;
+                }
+                i += code[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+
+        // Verify compat hooks are fully cleaned up across `crates/iris/src`.
+        let mut iris_files = Vec::new();
+        collect_rs_files(&iris_src, &mut iris_files);
+        for path in &iris_files {
+            let raw = std::fs::read_to_string(path).expect("read iris file");
+            let code = strip_tests_and_comments(&raw);
+            for forbidden in [
+                "REVEAL_IN_FILE_MANAGER_LABEL",
+                "FILE_ASSOC_SECTION_TITLE",
+                "pub(in crate::ui) fn stepper(",
+            ] {
+                assert!(
+                    !code.contains(forbidden),
+                    "stale WP-10C1 compat wrapper `{forbidden}` still present in {}",
+                    path.display()
+                );
+            }
+        }
+
+        // Verify language selector & search index exist in `ui/strings/settings/mod.rs`.
+        let settings_strings = std::fs::read_to_string(iris_src.join("ui/strings/settings/mod.rs"))
+            .expect("read settings strings");
+        assert!(settings_strings.contains("语言 / Language"));
+        assert!(
+            settings_strings.contains("language") && settings_strings.contains("语言"),
+            "settings search index must include bilingual language keywords"
+        );
+    }
+}

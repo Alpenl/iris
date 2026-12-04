@@ -17,7 +17,6 @@ use iris_plugin_host::{AcceptedPage, Binding, BrowseTarget, PluginStatus, Window
 
 use super::ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginSideEffect, SessionPort,
-    error_code_label,
 };
 
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -449,38 +448,60 @@ pub(super) fn select_url_resolver(
     window: &WindowSession,
     url: &str,
     selected: &str,
+    locale: iris_core::locale::UiLocale,
 ) -> Result<Option<(String, String)>, OpenUrlOutcome> {
     let matches = window.url_resolvers(Some(url));
     let plugin = match selected {
         "direct" => None,
         "auto" | "" if matches.len() > 1 => {
             return Err(OpenUrlOutcome::ValidationError(
-                "多个插件匹配此地址，请选择打开方式".into(),
+                locale
+                    .pick(
+                        "多个插件匹配此地址，请选择打开方式",
+                        "Multiple plugins match this URL; choose how to open it",
+                    )
+                    .into(),
             ));
         }
         "auto" | "" => matches.first().map(|(id, _)| id.clone()),
         id if window.url_resolvers(None).iter().any(|(p, _)| p == id) => Some(id.into()),
         _ => {
             return Err(OpenUrlOutcome::ValidationError(
-                "所选解析插件已不可用".into(),
+                locale
+                    .pick(
+                        "所选解析插件已不可用",
+                        "Selected resolver plugin is unavailable",
+                    )
+                    .into(),
             ));
         }
     };
     if let Some(plugin) = plugin {
         let Ok(parsed) = validate_stream_url(url) else {
             return Err(OpenUrlOutcome::ValidationError(
-                "请输入合法的 HTTP/HTTPS 地址".into(),
+                locale
+                    .pick(
+                        "请输入合法的 HTTP/HTTPS 地址",
+                        "Enter a valid HTTP/HTTPS URL",
+                    )
+                    .into(),
             ));
         };
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(OpenUrlOutcome::ValidationError(
-                "解析地址不能内嵌账号密码，请通过插件登录".into(),
+                locale
+                    .pick(
+                        "解析地址不能内嵌账号密码，请通过插件登录",
+                        "URL cannot embed credentials; sign in through the plugin",
+                    )
+                    .into(),
             ));
         }
         if let Err(error) = window.precheck_capability(&plugin, Capability::UrlResolver) {
+            let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
             return Err(OpenUrlOutcome::ValidationError(format!(
-                "解析请求未能提交 · {}",
-                error_code_label(error)
+                "{prefix} · {}",
+                crate::i18n::error_code_label(locale, error)
             )));
         }
         Ok(Some((plugin, parsed.to_string())))
@@ -488,7 +509,12 @@ pub(super) fn select_url_resolver(
         let trimmed = url.trim();
         if trimmed.contains("://") && validate_stream_url(trimmed).is_err() {
             return Err(OpenUrlOutcome::ValidationError(
-                "仅支持合法的 http:// 或 https:// 媒体地址".into(),
+                locale
+                    .pick(
+                        "仅支持合法的 http:// 或 https:// 媒体地址",
+                        "Only valid http:// or https:// media URLs are supported",
+                    )
+                    .into(),
             ));
         }
         Ok(None)

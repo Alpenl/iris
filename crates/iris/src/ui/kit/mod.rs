@@ -39,7 +39,7 @@ pub(in crate::ui) enum ButtonSize {
 
 pub(super) fn icon(glyph: Icon, size: f32, color: Rgba) -> Svg {
     svg()
-        .path(glyph.path())
+        .path(crate::assets::icon_path(glyph))
         .size(px(size))
         .flex_none()
         .text_color(color)
@@ -257,12 +257,12 @@ pub(in crate::ui) fn panel_header(
         .when_some(trailing, |d, el| d.child(el))
 }
 
-/// Standard Direction C bordered card surface (`t.window_bg` + 1px `t.line`).
+/// Standard Direction C bordered card surface (`t.card_bg` + 1px `t.line`).
 pub(in crate::ui) fn surface_card(gap: f32, t: ThemeTokens) -> Div {
     vstack(gap)
         .p(px(10.))
         .rounded(t.radius_md)
-        .bg(t.window_bg)
+        .bg(t.card_bg)
         .border_1()
         .border_color(t.line)
 }

@@ -154,6 +154,20 @@ impl LocationStore {
         }
     }
 
+    pub fn is_write_blocked(&self) -> bool {
+        self.write_blocked
+    }
+
+    pub fn replace_bookmarks(&mut self, bookmarks: Vec<PinnedBookmark>) -> Result<usize, String> {
+        if self.write_blocked {
+            return Err("locations.json is write-blocked".into());
+        }
+        let count = bookmarks.len();
+        self.bookmarks = bookmarks;
+        self.save();
+        Ok(count)
+    }
+
     pub fn save(&self) {
         if self.write_blocked {
             log::warn!("refusing to overwrite unreadable or corrupt locations.json");

@@ -4,32 +4,36 @@
 
 Iris 是一个以 [mpv](https://mpv.io) 为播放核心的高性能跨平台照片 / 视频 / 音频播放器，面向 macOS 和 Windows。界面用 Rust 基于 [GPUI](https://www.gpui.rs) 编写；解码与色彩管线由原生视频渲染层独占，本体默认保持硬朗克制的方向 C 模块面板风格，同时通过正交插件系统（`iris-api`）提供**全插件化远程存储（标配免挂载 `iris.webdav`）**、**带个人基线保护的工作区预设**、**多方案可录制快捷键**以及**高自由度界面与视口叠层定制**。
 
-> **当前版本为 0.0.7。** 项目只构建和打包与工作区版本一致的 `0.0.x`。启用 `0.1.x` 需要项目维护者手动授权并修改版本门禁。正式签名与公证需要发行凭据。
+> **当前版本为 0.0.11（完整演进记录见 [CHANGELOG.md](CHANGELOG.md)）。** 项目只构建和打包与工作区版本一致的 `0.0.x`。启用 `0.1.x` 需要项目维护者手动授权并修改版本门禁。正式签名与公证需要发行凭据。
 
-文档：[架构](docs/ARCHITECTURE.md) · [插件开发指南](docs/PLUGINS.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md) · [Plugin V2 决议](docs/PLUGIN_V2_DECISIONS.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [测试与实测记录](docs/TESTING.md)
+文档：[变更日志](CHANGELOG.md) · [架构](docs/ARCHITECTURE.md) · [插件开发指南](docs/PLUGINS.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md) · [Plugin V2 决议](docs/PLUGIN_V2_DECISIONS.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [测试与实测记录](docs/TESTING.md)
 
 ## 核心特性
 
 - **视频、音频与远程流播放**：
-  - libmpv 原生硬解（macOS VideoToolbox，Windows D3D11VA），支持软硬解切换、精确/大步跳转、逐帧步进（`,` / `.`）、播完策略、本地与远程统一 `MediaUri` 续播记忆。
-  - 可拖动时间轴、网络流缓冲区间、直播模式、多清晰度和线路切换、MKV/MP4 章节、连续音量条与 `0.25×–4.00×` 倍速。
-  - 画面比例与铺满裁剪（`C`）、临时旋转（`R`）与镜像（`H`）、**画面均衡器（亮度 / 对比度 / 饱和度 / 伽马微调）**、**音频输出设备实时枚举与切换**、截图保存（`⌘S` / `Ctrl+S`）、播放期防休眠，以及 macOS 控制中心和 Windows 系统媒体控件。
+  - libmpv 原生硬解（macOS VideoToolbox，Windows D3D11VA），支持软硬解切换、去隔行（自动 / 开启 / 关闭）、精确/大步跳转、精确时间跳转（`MM:SS` / `HH:MM:SS`）、逐帧步进（`,` / `.`）、A-B 循环、播完策略、本地与远程统一 `MediaUri` 续播记忆（支持单条最近记录删除/重置进度，以及跳过离线 SMB/UNC 共享盘的失效本地记录安全清理）。
+  - 可拖动时间轴、网络流缓冲区间、直播模式、多清晰度和线路切换、MKV/MP4 章节与时间标记（`TimeMarker` 编辑、Markdown/FFmetadata 导出及命令面板 `⌘P` 直接搜索快跳）、连续音量条与 `0.25×–4.00×` 倍速。
+  - **专业字幕与音视频处理**：字幕字体/描边/阴影/背景透明度与 ASS 覆盖策略、声道混音（自动 / 立体声 / 单声道）、静态安全 `lavfi` 音频 EQ 预设、5 套一键视频 EQ 方案、**媒体信息面板只读 HDR / 色域元数据摘要**、画面比例与铺满裁剪（`C`）、临时旋转（`R`）与镜像（`H`）、音频输出设备实时枚举与切换、截图保存（`⌘S` / `Ctrl+S`）、播放期防休眠，以及 macOS 控制中心和 Windows 系统媒体控件。
 - **广色域照片浏览（本地 & 远程/网盘同享）**：
-  - 滚轮 / macOS 触控板双指捏合围绕光标缩放、拖拽平移、`0` 适应窗口、`Space` 或双击切换 1:1、底部内存缩略图条（`G`）。
-  - 根据容器元数据识别内嵌 ICC、照片尺寸、HEIC 旋转与镜像、EXIF 拍摄参数。远程照片先读 256 KiB，再通过 HTTP Range 按需补读后置元数据。每张最多 16 次请求、总计 5 MiB；服务器忽略 Range 时使用已读前缀。
+  - 滚轮 / macOS 触控板与 Windows `WM_GESTURE` 双指捏合围绕光标缩放、拖拽平移、`0` 适应窗口、`Space` 或双击切换 1:1、幻灯片定时自动轮播、底部内存缩略图条（`G`）。
+  - 根据容器元数据识别内嵌 ICC、照片尺寸、HEIC 旋转与镜像、EXIF 拍摄参数（并内置 EXIF 8 方向仿射几何与 150 MiB 三槽预取规划底座）。远程照片先读 256 KiB，再通过 HTTP Range 按需补读后置元数据。每张最多 16 次请求、总计 5 MiB；服务器忽略 Range 时使用已读前缀。
 - **四合一统一侧栏与全插件化远程存储**：
-  - 侧栏支持 **「目录 / 数据源 / 队列 / 插件」** 四视图，可拖拽调宽、左右换边。进入全屏时目录自动收起，鼠标移到停靠侧边缘即可展开，移回画面后收起。全屏播放栏贴合画面底边，目录展开时视频与进度条保持原位。
-  - **统一目录项（`CatalogItem`）与独立播放队列（`PlayQueue`）**：跨文件夹/跨远程源自由排队，切集绝不冲掉自定义队列；支持常驻位置书签与慢速 SMB/UNC 网络共享盘免 `stat` 风暴快速扫描。
+  - 侧栏支持 **「目录 / 数据源 / 队列 / 插件」** 四视图（可在布局设置调整顺序或隐藏），可拖拽调宽、左右换边。进入全屏时目录自动收起，鼠标移到停靠侧边缘即可展开，移回画面后收起。全屏播放栏贴合画面底边，目录展开时视频与进度条保持原位。
+  - **统一目录项（`CatalogItem`）与 Fail-Closed 持久化播放队列（`queue.json`）**：跨文件夹/跨远程源自由排队，支持本地 `.m3u/.m3u8` 播放列表安全导入/导出，重启自动恢复队列；支持常驻位置书签与慢速 SMB/UNC 网络共享盘免 `stat` 风暴快速扫描。
   - **远程源与凭据**：HTTP(S) 流由宿主的会话转发器打开，凭据只发给授权源。内置 `iris.webdav` 支持多台 NAS、系统凭据库和外挂字幕，`⌘U` / `Ctrl+U` 可打开网络直链。
+- **高自由度声明式界面布局、Theme v2、双语切换与便携配置备份**：
+  - **声明式工具栏槽位布局（`layout.json`）**：标题栏、视频/音频/照片底栏与全屏独立 HUD 全部由槽位表驱动，支持单/双行、贴顶/贴底/悬浮胶囊、按钮增删排序、动作快捷按钮左右键映射、窄窗溢出与自适应 Popover 方向；内置 **Iris / IINA 悬浮 / PotPlayer 双行 / 极简** 模板，并支持在 **设置 → 工具栏与布局** 可视化编排或一键导出零代码主题包 `plugin.json`。
+  - **Theme v2 与安全静态 SVG 图标包**：支持浅色与暗色双基调、组件级配色、自定义 UI/等宽字体、`85%–135%` 界面缩放及经白名单校验的单色 SVG 图标覆盖；安全确认窗与损坏保护横幅永久锁定宿主原生高对比度主题。
+  - **完整双语界面（`简体中文` / `English`）**：支持自动识别系统语言或设置内实时热切换，覆盖主界面、设置中心与原生应用菜单。
+  - **便携配置备份与还原（`ProfileBundle`）**：在 **设置 → 外观与常规** 一键导出或还原 `settings.conf`、自定义预设、`layout.json`、`keymap.json` 与可选书签（文件或剪贴板），严格排除凭据库、插件密钥与观看历史，且任一目标配置处于 Fail-Closed 锁定态时中止还原零覆写。
 - **工作区与场景预设（`1B+` 稀疏场景宏）**：
   - 标题栏一键切换或通过 `Alt+W` / `⌘P` 秒切预设；内置 **「默认工作区」「沉浸观影」「审片与选片」「精听与学习」「小窗置顶」** 五套预设，并支持保存自定义预设（可选包含布局、播放策略与插件差量组合）。
-  - `settings.conf` 始终保护用户的纯净个人日常基线，切换预设自动通过内存 `PresetRevert` 回正上个预设改动的参数并触发退出指令，手动微调实时感知且绝不误启无关禁用插件。
-- **多方案可录制快捷键系统（Keymap）**：
-  - 内置 **Iris 默认 / mpv 经典 / PotPlayer 风格** 三套零冲突键位方案一键热切换，内置 `!TextInput` 打字安全防火墙（单键快捷键绝不干扰搜索框与表单输入），全局按钮悬停提示随当前键位方案实时联动。
-- **高自由度主题与正交插件系统（`iris-api`，`protocol: 2`）**：
-  - GPUI 全局 `ThemeTokens` 引擎（内置 **石墨模块 / OLED 纯黑暗房 / 胶片暖灰审片 / 冰川高对比** 四套色板，支持 `85%–135%` 全局界面字号缩放与防裁切自适应栏高）。
-  - 支持 **npm 风格 GitHub 插件安装与自动更新**（输入 `owner/repo`、`github:owner/repo` 或 `#tag` 锁定版本即可流式拉取 GitHub Releases 并校验 `SHA-256`，如 `Alpenl/iris-plugin-bilibili`、`Alpenl/iris-plugin-youtube`、`Alpenl/iris-plugin-baidupan`；同源未扩权新版本自动保留登录态与凭据后台热更新，活跃播放期自动暂存至播完生效，新增权限则挂起待审核）。
-  - 插件可在受控权限内动态扩展多实例数据源（`SetSources` 含通用 `badge`）、定制配色/圆角/栏高与无标题栏影院窗（`hide_titlebar`，宿主内置顶缘悬浮唤醒、视口拖拽与「恢复默认外观」三重安全护栏）、挂载声明式 `Widget`（含正交 `PixelGrid` + `ViewTimer`）侧栏/弹窗、7 类视口 `OverlayNode` 交互式矢量 HUD，并通过 `HostCommand::Log` 写入经宿主限流脱敏的结构化日志。详见 [插件开发指南](docs/PLUGINS.md)。
+  - `settings.conf` 始终采用 Fail-Closed 保护与纯净个人日常基线，切换预设自动通过内存 `PresetRevert` 回正上个预设改动的参数并触发退出指令，手动微调实时感知且绝不误启无关禁用插件。
+- **多方案可录制快捷键与鼠标映射系统**：
+  - 内置 **Iris 默认 / mpv 经典 / PotPlayer 风格 / IINA 风格** 四套零冲突键位方案一键热切换，支持设置全局搜索、快捷键实时过滤、解绑清空、冲突一键覆盖/定位、JSON 导入导出以及完整鼠标按键与修饰键+滚轮动作映射；内置 `!TextInput` 打字安全防火墙，命令面板自动收录全部核心动作并支持中英文/拼音模糊搜索。
+- **正交 Wasm 插件系统（`iris-api`，`protocol: 2`）、社区目录与开发工具链**：
+  - 内置只读 **社区插件与主题目录（`registry.json`）** 与 **已装插件权限审计总览**，支持按分类与关键词发现社区主题与插件；安装 100% 路由至 **npm 风格 GitHub 插件安装与自动更新**（`SHA-256` 流式校验 + 宿主原生权限审核弹窗，未扩权同源更新保留凭据且播放期暂存热更新）。
+  - 配备零依赖 `scripts/iris-plugin.py` 脚手架/打包/热重载 CLI、`iris-plugin-sdk` 高层构建器与 `MockHost`、插件诊断日志/配额抽屉，以及 6 个覆盖纯声明式主题与 Wasm SDK 的官方示例插件。详见 [插件开发指南](docs/PLUGINS.md) 与 [社区目录规范](docs/PLUGIN_REGISTRY.md)。
 
 ## 默认快捷键（Iris 标准方案，可在设置中切换 mpv / PotPlayer 方案或自由录制）
 
@@ -82,10 +86,13 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 - **Windows**：`%APPDATA%\Iris\`（凭据存于 Windows Credential Manager，日志：`%LOCALAPPDATA%\Iris\iris.log`）
 
 目录下包含：
-- `settings.conf`：用户的个人日常基线偏好与当前激活预设 ID
-- `presets.json`：用户保存的自定义工作区预设
-- `keymap.json`：快捷键方案与自定义按键映射
-- `locations.json`：常驻位置书签
+- `settings.conf`：用户的个人日常基线偏好与当前激活预设 ID（Fail-Closed 保护）
+- `presets.json`：用户保存的自定义工作区预设（Fail-Closed 保护）
+- `layout.json`：用户自定义声明式工具栏与壳层布局覆盖（Fail-Closed 保护）
+- `keymap.json`：快捷键方案与自定义按键映射（Fail-Closed 保护）
+- `locations.json`：常驻位置书签（Fail-Closed 保护）
+- `queue.json`：持久化独立播放队列（Fail-Closed 保护）
+- `annotations.json`：个人时间标记（`TimeMarker`）、评分与颜色标签
 - `records.tsv` / `recent.tsv`：保存收藏、续播进度与最近打开记录。包含用户信息、查询或片段的 HTTP(S) 直链仅用于当前会话；具有稳定条目 ID 的插件媒体仍可收藏与续播。
 - `plugin-v2-state/`：按安装身份保存非敏感配置；敏感凭据保存在系统凭据库。旧 `plugin_state/` 为官方迁移输入，成功前保留旧资料。
 - `credential_index.json` 仅索引凭据的作用域和键名。密钥正文保存在系统凭据库。
@@ -110,10 +117,15 @@ crates/
 ├── iris-plugin-sdk/       Wasm 插件（Guest 侧）开发 SDK
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides）
-examples/plugins/
-├── cinema-ui/             纯声明式主题示例（不含 Wasm 代码）
-├── watch-stats/           观影计时 Rust Wasm 插件示例
-└── virtual-audio/         虚拟音频流 Rust Wasm 插件示例
+examples/
+├── registry.json          社区插件与主题目录种子清单（schema_version = 1）
+└── plugins/
+    ├── daylight-studio/   纯声明式浅色 Theme v2 + 细线 SVG 图标包示例
+    ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + IINA 悬浮双行胶囊示例
+    ├── pot-studio/        纯声明式高密度双行工作台 Theme v2 示例
+    ├── cinema-ui/         纯声明式暗琥珀主题示例（不含 Wasm 代码）
+    ├── watch-stats/       观影计时与富播放快照 Rust Wasm 插件示例
+    └── virtual-audio/     虚拟音频流与 SDK 构建器 Rust Wasm 插件示例
 docs/                      架构、决策与插件规范
 scripts/                   项目检查与构建工具
 ```

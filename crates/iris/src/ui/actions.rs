@@ -2,10 +2,11 @@
 //! dynamic `key_hint` lookup, and `#root` action listener registration.
 
 use gpui::{
-    Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, SharedString, Stateful,
-    Window, actions,
+    Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem,
+    SharedString, Stateful, Window, actions,
 };
 use iris_core::keymap::{self, Keymap};
+use iris_core::locale::UiLocale;
 
 use super::WindowShell;
 use super::views::model_listener;
@@ -49,8 +50,16 @@ actions!(
         SubDelayForward,
         SubDelayReset,
         CycleAudio,
+        AudioDelayBack,
+        AudioDelayForward,
+        AudioDelayReset,
+        LoadSubtitle,
         PrevChapter,
         NextChapter,
+        JumpToTime,
+        AddTimeMarker,
+        PrevTimeMarker,
+        NextTimeMarker,
         ToggleImageSize,
         FitImage,
         ZoomIn,
@@ -60,6 +69,7 @@ actions!(
         ToggleHFlip,
         ToggleVFlip,
         ToggleFilmstrip,
+        ToggleSlideshow,
         OpenNextMedia,
         OpenPreviousMedia,
         OpenFile,
@@ -127,8 +137,16 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "sub_delay_forward" => KeyBinding::new(key, SubDelayForward, Some(ctx)),
         "sub_delay_reset" => KeyBinding::new(key, SubDelayReset, Some(ctx)),
         "cycle_audio" => KeyBinding::new(key, CycleAudio, Some(ctx)),
+        "audio_delay_back" => KeyBinding::new(key, AudioDelayBack, Some(ctx)),
+        "audio_delay_forward" => KeyBinding::new(key, AudioDelayForward, Some(ctx)),
+        "audio_delay_reset" => KeyBinding::new(key, AudioDelayReset, Some(ctx)),
+        "load_subtitle" => KeyBinding::new(key, LoadSubtitle, Some(ctx)),
         "prev_chapter" => KeyBinding::new(key, PrevChapter, Some(ctx)),
         "next_chapter" => KeyBinding::new(key, NextChapter, Some(ctx)),
+        "jump_to_time" => KeyBinding::new(key, JumpToTime, Some(ctx)),
+        "add_time_marker" => KeyBinding::new(key, AddTimeMarker, Some(ctx)),
+        "prev_time_marker" => KeyBinding::new(key, PrevTimeMarker, Some(ctx)),
+        "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
         "photo_prev" | "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
         "photo_next" | "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
         "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
@@ -140,6 +158,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "toggle_hflip" => KeyBinding::new(key, ToggleHFlip, Some(ctx)),
         "toggle_vflip" => KeyBinding::new(key, ToggleVFlip, Some(ctx)),
         "toggle_filmstrip" => KeyBinding::new(key, ToggleFilmstrip, Some(ctx)),
+        "toggle_slideshow" => KeyBinding::new(key, ToggleSlideshow, Some(ctx)),
         "open_file" => KeyBinding::new(key, OpenFile, Some(ctx)),
         "open_url" => KeyBinding::new(key, OpenStreamUrl, Some(ctx)),
         "cycle_preset" => KeyBinding::new(key, CyclePreset, Some(ctx)),
@@ -237,6 +256,100 @@ impl WindowShell {
     ) {
         self.reset_appearance(window, cx);
     }
+
+    /// Dispatches a canonical keymap `action_id` directly on `WindowShell`.
+    /// Shared by Command Palette, custom toolbar `ActionButton`s, and mouse action bindings.
+    pub(in crate::ui) fn dispatch_action_id(
+        &mut self,
+        action_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action_id {
+            "toggle_pause" => self.toggle_pause(&TogglePause, window, cx),
+            "seek_back" => self.seek_back(&SeekBackwardExact, window, cx),
+            "seek_forward" => self.seek_forward(&SeekForwardExact, window, cx),
+            "seek_back_large" => self.seek_back_large(&SeekBackwardLarge, window, cx),
+            "seek_forward_large" => self.seek_forward_large(&SeekForwardLarge, window, cx),
+            "frame_back" => self.frame_back(&FrameBack, window, cx),
+            "frame_forward" => self.frame_forward(&FrameForward, window, cx),
+            "volume_up" => self.volume_up(&VolumeUp, window, cx),
+            "volume_down" => self.volume_down(&VolumeDown, window, cx),
+            "toggle_mute" => self.toggle_mute(&ToggleMute, window, cx),
+            "speed_down" => self.speed_down(&SpeedDown, window, cx),
+            "speed_up" => self.speed_up(&SpeedUp, window, cx),
+            "reset_speed" => self.reset_speed(&ResetSpeed, window, cx),
+            "toggle_loop" => self.toggle_loop(&ToggleLoop, window, cx),
+            "cycle_ab_loop" => self.cycle_ab_loop(&CycleAbLoop, window, cx),
+            "clear_ab_loop" => self.clear_ab_loop(&ClearAbLoop, window, cx),
+            "toggle_directory" => self.toggle_directory(&ToggleDirectory, window, cx),
+            "toggle_search" => self.toggle_search(&ToggleSearch, window, cx),
+            "refresh_directory" => self.refresh_directory(&RefreshDirectory, window, cx),
+            "open_settings" => self.open_settings(&OpenSettings, window, cx),
+            "open_palette" => self.open_command_palette(&OpenCommandPalette, window, cx),
+            "toggle_always_on_top" => self.toggle_always_on_top(&ToggleAlwaysOnTop, window, cx),
+            "toggle_info" => self.toggle_info(&ToggleInfo, window, cx),
+            "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
+            "cycle_aspect" => self.cycle_aspect(&CycleAspect, window, cx),
+            "toggle_fullscreen" => self.toggle_fullscreen(&ToggleFullscreen, window, cx),
+            "exit_fullscreen" => self.exit_fullscreen(&ExitFullscreen, window, cx),
+            "toggle_subs" => self.toggle_subs(&ToggleSubs, window, cx),
+            "cycle_sub" => self.cycle_sub(&CycleSub, window, cx),
+            "sub_seek_prev" => self.sub_seek_prev(&SubSeekPrev, window, cx),
+            "sub_seek_next" => self.sub_seek_next(&SubSeekNext, window, cx),
+            "sub_delay_back" => self.sub_delay_back(&SubDelayBack, window, cx),
+            "sub_delay_forward" => self.sub_delay_forward(&SubDelayForward, window, cx),
+            "sub_delay_reset" => self.sub_delay_reset(&SubDelayReset, window, cx),
+            "cycle_audio" => self.cycle_audio(&CycleAudio, window, cx),
+            "audio_delay_back" => self.audio_delay_back(&AudioDelayBack, window, cx),
+            "audio_delay_forward" => self.audio_delay_forward(&AudioDelayForward, window, cx),
+            "audio_delay_reset" => self.audio_delay_reset(&AudioDelayReset, window, cx),
+            "load_subtitle" => self.load_subtitle(&LoadSubtitle, window, cx),
+            "prev_chapter" => self.prev_chapter(&PrevChapter, window, cx),
+            "next_chapter" => self.next_chapter(&NextChapter, window, cx),
+            "jump_to_time" => self.jump_to_time(&JumpToTime, window, cx),
+            "add_time_marker" => self.add_time_marker(&AddTimeMarker, window, cx),
+            "prev_time_marker" => self.prev_time_marker(&PrevTimeMarker, window, cx),
+            "next_time_marker" => self.next_time_marker(&NextTimeMarker, window, cx),
+            "toggle_image_size" => self.toggle_image_size(&ToggleImageSize, window, cx),
+            "fit_image" => self.fit_image(&FitImage, window, cx),
+            "zoom_in" => self.zoom_in(&ZoomIn, window, cx),
+            "zoom_out" => self.zoom_out(&ZoomOut, window, cx),
+            "rotate_cw" => self.rotate_cw(&RotateCw, window, cx),
+            "rotate_ccw" => self.rotate_ccw(&RotateCcw, window, cx),
+            "toggle_hflip" => self.toggle_hflip(&ToggleHFlip, window, cx),
+            "toggle_vflip" => self.toggle_vflip(&ToggleVFlip, window, cx),
+            "toggle_filmstrip" => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
+            "toggle_slideshow" => self.toggle_slideshow(&ToggleSlideshow, window, cx),
+            "photo_prev" | "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
+            "photo_next" | "open_next" => self.next_item(&OpenNextMedia, window, cx),
+            "open_file" => self.open_file(&OpenFile, window, cx),
+            "open_url" | "open_stream_url" => {
+                self.open_stream_url_action(&OpenStreamUrl, window, cx)
+            }
+            "import_playlist" => self.prompt_import_playlist(window, cx),
+            "export_playlist" => self.prompt_export_playlist(window, cx),
+            "copy_markers_markdown" => self.copy_markers_markdown(cx),
+            "copy_markers_ffmetadata" => self.copy_markers_ffmetadata(cx),
+            "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
+            "reset_appearance" => self.reset_appearance(window, cx),
+            "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
+            "quit" => cx.quit(),
+            _ => {
+                if let Some(rest) = action_id.strip_prefix("plugin:")
+                    && let Some((pid, cid)) = rest.split_once(':')
+                    && !pid.is_empty()
+                    && !cid.is_empty()
+                    && !cid.contains(':')
+                {
+                    self.invoke_plugin_command(pid, cid, window, cx);
+                    return true;
+                }
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub(super) fn bind_window_actions(
@@ -278,8 +391,16 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::sub_delay_forward))
         .on_action(model_listener(model, WindowShell::sub_delay_reset))
         .on_action(model_listener(model, WindowShell::cycle_audio))
+        .on_action(model_listener(model, WindowShell::audio_delay_back))
+        .on_action(model_listener(model, WindowShell::audio_delay_forward))
+        .on_action(model_listener(model, WindowShell::audio_delay_reset))
+        .on_action(model_listener(model, WindowShell::load_subtitle))
         .on_action(model_listener(model, WindowShell::prev_chapter))
         .on_action(model_listener(model, WindowShell::next_chapter))
+        .on_action(model_listener(model, WindowShell::jump_to_time))
+        .on_action(model_listener(model, WindowShell::add_time_marker))
+        .on_action(model_listener(model, WindowShell::prev_time_marker))
+        .on_action(model_listener(model, WindowShell::next_time_marker))
         .on_action(model_listener(model, WindowShell::toggle_image_size))
         .on_action(model_listener(model, WindowShell::fit_image))
         .on_action(model_listener(model, WindowShell::zoom_in))
@@ -289,6 +410,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_hflip))
         .on_action(model_listener(model, WindowShell::toggle_vflip))
         .on_action(model_listener(model, WindowShell::toggle_filmstrip))
+        .on_action(model_listener(model, WindowShell::toggle_slideshow))
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
         .on_action(model_listener(model, WindowShell::open_file))
@@ -301,4 +423,63 @@ pub(super) fn bind_window_actions(
         ))
         .on_action(model_listener(model, WindowShell::reset_appearance_action))
         .on_action(model_listener(model, WindowShell::toggle_favorite))
+}
+
+/// Builds the localized native macOS/Windows application menu bar for `locale`.
+pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
+    use super::strings::{actions::action_title, chrome};
+    vec![
+        Menu {
+            name: "Iris".into(),
+            items: vec![
+                MenuItem::action(action_title(locale, "open_settings"), OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "quit"), Quit),
+            ],
+        },
+        Menu {
+            name: locale.pick("文件", "File").into(),
+            items: vec![
+                MenuItem::action(action_title(locale, "open_file"), OpenFile),
+                MenuItem::action(chrome::open_stream_label(locale), OpenStreamUrl),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "toggle_search"), ToggleSearch),
+                MenuItem::action(action_title(locale, "refresh_directory"), RefreshDirectory),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "take_screenshot"), TakeScreenshot),
+            ],
+        },
+        Menu {
+            name: locale.pick("播放", "Playback").into(),
+            items: vec![
+                MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
+                MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
+                MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
+                MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
+                MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
+            ],
+        },
+        Menu {
+            name: locale.pick("视图", "View").into(),
+            items: vec![
+                MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
+                MenuItem::action(action_title(locale, "cycle_preset"), CyclePreset),
+                MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),
+                MenuItem::action(chrome::media_info_label(locale), ToggleInfo),
+                MenuItem::action(
+                    action_title(locale, "toggle_always_on_top"),
+                    ToggleAlwaysOnTop,
+                ),
+                MenuItem::action(action_title(locale, "cycle_aspect"), CycleAspect),
+                MenuItem::separator(),
+                MenuItem::action(action_title(locale, "toggle_fullscreen"), ToggleFullscreen),
+            ],
+        },
+    ]
 }

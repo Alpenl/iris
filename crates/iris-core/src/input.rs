@@ -1,69 +1,182 @@
 //! Pointer policy mirrors keyboard contexts; controls stop events before the viewport.
 use crate::library::Kind;
+use crate::settings::{MouseAction, SideButtonsMode, VideoWheel, WheelAction};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct InputContext {
     pub media: Option<Kind>,
     pub zoomed: bool,
     pub overlay: bool,
-    pub video_wheel_volume: bool,
+    pub video_wheel: VideoWheel,
+    pub ctrl_wheel: WheelAction,
+    pub shift_wheel: WheelAction,
+    pub middle_click: MouseAction,
+    pub video_double_click: MouseAction,
+    pub side_buttons: SideButtonsMode,
     pub single_click_pause: bool,
     pub photo_double_click_actual: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum PointerInput {
-    Wheel(f64),
+    Wheel { delta: f64, ctrl: bool, shift: bool },
     Pinch(f64),
     SingleClick,
     DoubleClick,
+    MiddleClick,
+    SideBack,
+    SideForward,
     BeginDrag,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerCommand {
     Zoom(f64),
     VolumeBy(f64),
+    /// Relative seek direction/magnitude (`+1.0` = forward one step, `-1.0` = backward one step).
+    SeekStep(f64),
+    /// Relative playback speed step (`+1` faster, `-1` slower).
+    SpeedStep(i32),
     TogglePlayback,
     ToggleFullscreen,
+    ToggleMute,
+    ToggleAlwaysOnTop,
+    OpenPalette,
+    OpenPrevMedia,
+    OpenNextMedia,
     ToggleActualAtCursor,
     BeginPan,
     CloseOverlay,
 }
 
+fn map_mouse_action(action: MouseAction) -> Option<PointerCommand> {
+    match action {
+        MouseAction::None => None,
+        MouseAction::TogglePlayback => Some(PointerCommand::TogglePlayback),
+        MouseAction::ToggleFullscreen => Some(PointerCommand::ToggleFullscreen),
+        MouseAction::ToggleMute => Some(PointerCommand::ToggleMute),
+        MouseAction::ToggleAlwaysOnTop => Some(PointerCommand::ToggleAlwaysOnTop),
+        MouseAction::OpenPalette => Some(PointerCommand::OpenPalette),
+    }
+}
+
+fn map_wheel_action(
+    action: WheelAction,
+    delta: f64,
+    media: Option<Kind>,
+) -> Option<PointerCommand> {
+    match action {
+        WheelAction::None => None,
+        WheelAction::Zoom if matches!(media, Some(Kind::Photo | Kind::Video)) => {
+            Some(PointerCommand::Zoom(delta))
+        }
+        WheelAction::Volume if matches!(media, Some(Kind::Video | Kind::Audio)) => {
+            Some(PointerCommand::VolumeBy(delta))
+        }
+        WheelAction::Seek if matches!(media, Some(Kind::Video | Kind::Audio)) => {
+            Some(PointerCommand::SeekStep(delta))
+        }
+        WheelAction::Speed if matches!(media, Some(Kind::Video | Kind::Audio)) => {
+            let dir = if delta > 0. {
+                1
+            } else if delta < 0. {
+                -1
+            } else {
+                0
+            };
+            (dir != 0).then_some(PointerCommand::SpeedStep(dir))
+        }
+        _ => None,
+    }
+}
+
 pub fn resolve_pointer_input(input: PointerInput, context: InputContext) -> Option<PointerCommand> {
     if context.overlay {
         return match input {
-            PointerInput::SingleClick | PointerInput::DoubleClick | PointerInput::BeginDrag => {
-                Some(PointerCommand::CloseOverlay)
-            }
+            PointerInput::SingleClick
+            | PointerInput::DoubleClick
+            | PointerInput::MiddleClick
+            | PointerInput::BeginDrag => Some(PointerCommand::CloseOverlay),
             _ => None,
         };
     }
     match input {
-        PointerInput::Pinch(delta) if context.media == Some(Kind::Photo) => {
+        PointerInput::Pinch(delta) if matches!(context.media, Some(Kind::Photo | Kind::Video)) => {
             Some(PointerCommand::Zoom(delta))
         }
-        PointerInput::Wheel(delta) if context.media == Some(Kind::Photo) => {
-            Some(PointerCommand::Zoom(delta))
+        PointerInput::Wheel { delta, ctrl, shift } => {
+            if ctrl {
+                return map_wheel_action(context.ctrl_wheel, delta, context.media);
+            }
+            if shift {
+                return map_wheel_action(context.shift_wheel, delta, context.media);
+            }
+            if context.media == Some(Kind::Photo) {
+                return Some(PointerCommand::Zoom(delta));
+            }
+            if matches!(context.media, Some(Kind::Video | Kind::Audio)) {
+                return match context.video_wheel {
+                    VideoWheel::Volume => Some(PointerCommand::VolumeBy(delta)),
+                    VideoWheel::Seek => Some(PointerCommand::SeekStep(delta)),
+                    VideoWheel::Speed => {
+                        let dir = if delta > 0. {
+                            1
+                        } else if delta < 0. {
+                            -1
+                        } else {
+                            0
+                        };
+                        (dir != 0).then_some(PointerCommand::SpeedStep(dir))
+                    }
+                    VideoWheel::None => None,
+                };
+            }
+            None
         }
-        PointerInput::Wheel(delta)
-            if matches!(context.media, Some(Kind::Video | Kind::Audio))
-                && context.video_wheel_volume =>
-        {
-            Some(PointerCommand::VolumeBy(delta))
-        }
+        PointerInput::MiddleClick => map_mouse_action(context.middle_click),
+        PointerInput::SideBack => match context.side_buttons {
+            SideButtonsMode::MediaPrevNext => Some(PointerCommand::OpenPrevMedia),
+            SideButtonsMode::SeekStep
+                if matches!(context.media, Some(Kind::Video | Kind::Audio)) =>
+            {
+                Some(PointerCommand::SeekStep(-1.0))
+            }
+            SideButtonsMode::VolumeStep
+                if matches!(context.media, Some(Kind::Video | Kind::Audio)) =>
+            {
+                Some(PointerCommand::VolumeBy(-5.0))
+            }
+            _ => None,
+        },
+        PointerInput::SideForward => match context.side_buttons {
+            SideButtonsMode::MediaPrevNext => Some(PointerCommand::OpenNextMedia),
+            SideButtonsMode::SeekStep
+                if matches!(context.media, Some(Kind::Video | Kind::Audio)) =>
+            {
+                Some(PointerCommand::SeekStep(1.0))
+            }
+            SideButtonsMode::VolumeStep
+                if matches!(context.media, Some(Kind::Video | Kind::Audio)) =>
+            {
+                Some(PointerCommand::VolumeBy(5.0))
+            }
+            _ => None,
+        },
         PointerInput::DoubleClick
             if context.media == Some(Kind::Photo) && context.photo_double_click_actual =>
         {
             Some(PointerCommand::ToggleActualAtCursor)
         }
-        PointerInput::DoubleClick => Some(PointerCommand::ToggleFullscreen),
+        PointerInput::DoubleClick => map_mouse_action(context.video_double_click),
         PointerInput::SingleClick
             if matches!(context.media, Some(Kind::Video | Kind::Audio))
                 && context.single_click_pause =>
         {
             Some(PointerCommand::TogglePlayback)
         }
-        PointerInput::BeginDrag if context.media == Some(Kind::Photo) && context.zoomed => {
+        PointerInput::BeginDrag
+            if matches!(context.media, Some(Kind::Photo | Kind::Video)) && context.zoomed =>
+        {
             Some(PointerCommand::BeginPan)
         }
         _ => None,
@@ -79,7 +192,12 @@ mod tests {
             media,
             zoomed: false,
             overlay: false,
-            video_wheel_volume: true,
+            video_wheel: VideoWheel::Volume,
+            ctrl_wheel: WheelAction::Zoom,
+            shift_wheel: WheelAction::Seek,
+            middle_click: MouseAction::ToggleFullscreen,
+            video_double_click: MouseAction::ToggleFullscreen,
+            side_buttons: SideButtonsMode::MediaPrevNext,
             single_click_pause: true,
             photo_double_click_actual: true,
         }
@@ -89,87 +207,197 @@ mod tests {
     fn overlay_closes_on_click_and_drag_but_ignores_wheel_and_pinch() {
         let mut c = ctx(Some(Kind::Video));
         c.overlay = true;
-        assert!(matches!(
+        assert_eq!(
             resolve_pointer_input(PointerInput::SingleClick, c),
             Some(PointerCommand::CloseOverlay)
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             resolve_pointer_input(PointerInput::DoubleClick, c),
             Some(PointerCommand::CloseOverlay)
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
+            resolve_pointer_input(PointerInput::MiddleClick, c),
+            Some(PointerCommand::CloseOverlay)
+        );
+        assert_eq!(
             resolve_pointer_input(PointerInput::BeginDrag, c),
             Some(PointerCommand::CloseOverlay)
-        ));
-        assert!(resolve_pointer_input(PointerInput::Wheel(1.0), c).is_none());
+        );
+        assert!(
+            resolve_pointer_input(
+                PointerInput::Wheel {
+                    delta: 1.0,
+                    ctrl: false,
+                    shift: false
+                },
+                c
+            )
+            .is_none()
+        );
         assert!(resolve_pointer_input(PointerInput::Pinch(0.5), c).is_none());
     }
 
     #[test]
-    fn video_and_audio_pointer_policies_respect_settings() {
+    fn video_and_audio_pointer_policies_respect_all_wheel_and_button_settings() {
         for kind in [Kind::Video, Kind::Audio] {
             let mut c = ctx(Some(kind));
-            assert!(matches!(
+            assert_eq!(
                 resolve_pointer_input(PointerInput::SingleClick, c),
                 Some(PointerCommand::TogglePlayback)
-            ));
-            assert!(matches!(
+            );
+            assert_eq!(
                 resolve_pointer_input(PointerInput::DoubleClick, c),
                 Some(PointerCommand::ToggleFullscreen)
-            ));
-            assert!(matches!(
-                resolve_pointer_input(PointerInput::Wheel(5.0), c),
-                Some(PointerCommand::VolumeBy(d)) if (d - 5.0).abs() < 1e-9
-            ));
-            assert!(resolve_pointer_input(PointerInput::Pinch(0.3), c).is_none());
-            assert!(resolve_pointer_input(PointerInput::BeginDrag, c).is_none());
+            );
+            assert_eq!(
+                resolve_pointer_input(PointerInput::MiddleClick, c),
+                Some(PointerCommand::ToggleFullscreen)
+            );
+            assert_eq!(
+                resolve_pointer_input(PointerInput::SideBack, c),
+                Some(PointerCommand::OpenPrevMedia)
+            );
+            assert_eq!(
+                resolve_pointer_input(PointerInput::SideForward, c),
+                Some(PointerCommand::OpenNextMedia)
+            );
+            assert_eq!(
+                resolve_pointer_input(
+                    PointerInput::Wheel {
+                        delta: 5.0,
+                        ctrl: false,
+                        shift: false
+                    },
+                    c
+                ),
+                Some(PointerCommand::VolumeBy(5.0))
+            );
+            assert_eq!(
+                resolve_pointer_input(
+                    PointerInput::Wheel {
+                        delta: 1.0,
+                        ctrl: false,
+                        shift: true
+                    },
+                    c
+                ),
+                Some(PointerCommand::SeekStep(1.0))
+            );
 
+            c.video_wheel = VideoWheel::Speed;
+            assert_eq!(
+                resolve_pointer_input(
+                    PointerInput::Wheel {
+                        delta: 1.0,
+                        ctrl: false,
+                        shift: false
+                    },
+                    c
+                ),
+                Some(PointerCommand::SpeedStep(1))
+            );
+            c.side_buttons = SideButtonsMode::SeekStep;
+            assert_eq!(
+                resolve_pointer_input(PointerInput::SideBack, c),
+                Some(PointerCommand::SeekStep(-1.0))
+            );
+            c.middle_click = MouseAction::ToggleMute;
+            assert_eq!(
+                resolve_pointer_input(PointerInput::MiddleClick, c),
+                Some(PointerCommand::ToggleMute)
+            );
             c.single_click_pause = false;
-            c.video_wheel_volume = false;
+            c.video_wheel = VideoWheel::None;
             assert!(resolve_pointer_input(PointerInput::SingleClick, c).is_none());
-            assert!(resolve_pointer_input(PointerInput::Wheel(5.0), c).is_none());
+            assert!(
+                resolve_pointer_input(
+                    PointerInput::Wheel {
+                        delta: 5.0,
+                        ctrl: false,
+                        shift: false
+                    },
+                    c
+                )
+                .is_none()
+            );
         }
     }
 
     #[test]
     fn photo_pointer_policies_handle_zoom_pan_pinch_and_double_click() {
         let mut c = ctx(Some(Kind::Photo));
-        assert!(matches!(
-            resolve_pointer_input(PointerInput::Wheel(0.25), c),
-            Some(PointerCommand::Zoom(d)) if (d - 0.25).abs() < 1e-9
-        ));
-        assert!(matches!(
+        assert_eq!(
+            resolve_pointer_input(
+                PointerInput::Wheel {
+                    delta: 0.25,
+                    ctrl: false,
+                    shift: false
+                },
+                c
+            ),
+            Some(PointerCommand::Zoom(0.25))
+        );
+        assert_eq!(
             resolve_pointer_input(PointerInput::Pinch(0.5), c),
-            Some(PointerCommand::Zoom(d)) if (d - 0.5).abs() < 1e-9
-        ));
-        assert!(matches!(
+            Some(PointerCommand::Zoom(0.5))
+        );
+        assert_eq!(
             resolve_pointer_input(PointerInput::DoubleClick, c),
             Some(PointerCommand::ToggleActualAtCursor)
-        ));
+        );
         assert!(resolve_pointer_input(PointerInput::SingleClick, c).is_none());
         assert!(resolve_pointer_input(PointerInput::BeginDrag, c).is_none());
 
         c.zoomed = true;
-        assert!(matches!(
+        assert_eq!(
             resolve_pointer_input(PointerInput::BeginDrag, c),
             Some(PointerCommand::BeginPan)
-        ));
+        );
 
         c.photo_double_click_actual = false;
-        assert!(matches!(
+        assert_eq!(
             resolve_pointer_input(PointerInput::DoubleClick, c),
             Some(PointerCommand::ToggleFullscreen)
-        ));
+        );
     }
 
     #[test]
-    fn empty_viewport_only_toggles_fullscreen_on_double_click() {
+    fn zoomed_video_supports_drag_pan_parity_while_unzoomed_and_audio_do_not() {
+        let mut video = ctx(Some(Kind::Video));
+        assert!(resolve_pointer_input(PointerInput::BeginDrag, video).is_none());
+        video.zoomed = true;
+        assert_eq!(
+            resolve_pointer_input(PointerInput::BeginDrag, video),
+            Some(PointerCommand::BeginPan)
+        );
+
+        let mut audio = ctx(Some(Kind::Audio));
+        audio.zoomed = true;
+        assert!(resolve_pointer_input(PointerInput::BeginDrag, audio).is_none());
+    }
+
+    #[test]
+    fn empty_viewport_honors_double_click_and_middle_click() {
         let c = ctx(None);
-        assert!(matches!(
+        assert_eq!(
             resolve_pointer_input(PointerInput::DoubleClick, c),
             Some(PointerCommand::ToggleFullscreen)
-        ));
+        );
+        assert_eq!(
+            resolve_pointer_input(PointerInput::MiddleClick, c),
+            Some(PointerCommand::ToggleFullscreen)
+        );
         assert!(resolve_pointer_input(PointerInput::SingleClick, c).is_none());
-        assert!(resolve_pointer_input(PointerInput::Wheel(1.0), c).is_none());
+        assert!(
+            resolve_pointer_input(
+                PointerInput::Wheel {
+                    delta: 1.0,
+                    ctrl: false,
+                    shift: false
+                },
+                c
+            )
+            .is_none()
+        );
     }
 }

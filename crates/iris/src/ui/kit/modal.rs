@@ -11,7 +11,7 @@ use gpui::{
 
 use super::{bordered_button, icon, icon_button, panel_header, tip};
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ActiveLocale, FONT_MONO, ThemeTokens};
 
 pub(in crate::ui) type ModalCallback<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
 
@@ -99,7 +99,10 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
 
     let weak_x = weak.clone();
     let close_btn = icon_button((spec.id_prefix, 2usize), Icon::Close, false, t)
-        .tooltip(tip("关闭", Some("Esc".into())))
+        .tooltip(|w, cx| {
+            let label = ActiveLocale::of(cx).pick("关闭", "Close");
+            tip(label, Some("Esc".into()))(w, cx)
+        })
         .on_click(move |_, w, cx| {
             let _ = weak_x.update(cx, |this, cx| cancel_x(this, w, cx));
         })

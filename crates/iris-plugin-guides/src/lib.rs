@@ -2,39 +2,33 @@
 mod view;
 use iris_plugin_sdk::{
     api::v2::{
-        ErrorCode, Generation, HostCommand, HostEvent, Id,
+        ErrorCode, HostCommand, HostEvent,
         task::Task,
         task_result::{StoreRead, StoreWrite},
     },
     client::{Host, completed},
+    ops::PendingOps,
     serde_json::Value,
+    ui::toast,
+    window::WindowMap,
 };
-use std::collections::BTreeMap;
 use view::{GuideMode, GuidesView};
 
 enum Pending {
-    Read { id: Id, tries: u8 },
-    Write { id: Id, value: String, tries: u8 },
-}
-impl Pending {
-    fn id(&self) -> Id {
-        match self {
-            Self::Read { id, .. } | Self::Write { id, .. } => *id,
-        }
-    }
+    Read { tries: u8 },
+    Write { value: String, tries: u8 },
 }
 #[derive(Default)]
 struct WindowState {
-    generation: Generation,
     view: GuidesView,
     read_done: bool,
     changed: bool,
-    pending: Option<Pending>,
+    ops: PendingOps<Pending>,
     desired: Option<String>,
 }
 #[derive(Default)]
 pub struct Guides {
-    windows: BTreeMap<Id, WindowState>,
+    windows: WindowMap<WindowState>,
 }
 impl Guides {
     pub fn event(
@@ -47,27 +41,27 @@ impl Guides {
                 window,
                 generation,
                 body,
-            } => {
-                if self.windows.len() >= 4 && !self.windows.contains_key(&window) {
-                    // Ignore extra windows gracefully instead of returning an error
-                    // that causes the host to quarantine the entire plugin control actor.
-                    return Ok(Vec::new());
-                }
-                let state = self.windows.entry(window).or_default();
-                if state.generation != generation {
-                    // The host has already revoked old scoped operations. Do not
-                    // call close in the new scope using an old scope's handles.
-                    if let Some(Pending::Write { value, .. }) = state.pending.take()
-                        && state.desired.is_none()
-                    {
-                        state.desired = Some(value);
-                    }
-                    state.generation = generation;
-                }
-                state.event(*body, host)
-            }
+            } => self
+                .windows
+                .route(
+                    window,
+                    generation,
+                    |state, _, _| {
+                        // The host has already revoked old scoped operations. Do not
+                        // call close in the new scope using an old scope's handles.
+                        for pending in state.ops.clear_revoked() {
+                            if let Pending::Write { value, .. } = pending
+                                && state.desired.is_none()
+                            {
+                                state.desired = Some(value);
+                            }
+                        }
+                    },
+                    |state| state.event(*body, host),
+                )
+                .unwrap_or_else(|| Ok(Vec::new())),
             HostEvent::WindowClosed { window } => {
-                self.windows.remove(&window);
+                self.windows.remove(window);
                 Ok(Vec::new())
             }
             HostEvent::Shutdown => {
@@ -80,6 +74,16 @@ impl Guides {
     }
 }
 impl WindowState {
+    fn queue_initial_read(&mut self, host: &mut impl Host) {
+        if !self.read_done && !self.changed && self.ops.is_empty() {
+            let _ = self.ops.submit(
+                host,
+                &Task::StateRead { key: "mode".into() },
+                Pending::Read { tries: 0 },
+            );
+        }
+    }
+
     fn event(
         &mut self,
         event: HostEvent<Value>,
@@ -88,9 +92,11 @@ impl WindowState {
         let mut commands = Vec::new();
         match event {
             HostEvent::WindowOpened { .. } => {
-                if let Ok(id) = host.submit(&Task::StateRead { key: "mode".into() }) {
-                    self.pending = Some(Pending::Read { id, tries: 0 });
-                }
+                let _ = self.ops.submit(
+                    host,
+                    &Task::StateRead { key: "mode".into() },
+                    Pending::Read { tries: 0 },
+                );
                 commands = self.view.sync_ui(false);
             }
             HostEvent::Command { id, .. } | HostEvent::Action { id, .. } => {
@@ -113,18 +119,12 @@ impl WindowState {
                 result,
                 ..
             } => {
-                if self.pending.as_ref().is_none_or(|p| p.id() != operation_id) {
-                    if !self.read_done
-                        && !self.changed
-                        && self.pending.is_none()
-                        && let Ok(id) = host.submit(&Task::StateRead { key: "mode".into() })
-                    {
-                        self.pending = Some(Pending::Read { id, tries: 0 });
-                    }
+                let Some(pending) = self.ops.take(operation_id) else {
+                    self.queue_initial_read(host);
                     return Ok(commands);
-                }
-                match self.pending.take().unwrap() {
-                    Pending::Read { tries, .. } => match completed::<StoreRead>(result) {
+                };
+                match pending {
+                    Pending::Read { tries } => match completed::<StoreRead>(result) {
                         Ok(read) if !self.changed => {
                             self.read_done = true;
                             self.view.mode = read
@@ -136,31 +136,36 @@ impl WindowState {
                         }
                         Ok(_) => self.read_done = true,
                         Err(ErrorCode::Backpressure) if tries < 3 => {
-                            if let Ok(id) = host.submit(&Task::StateRead { key: "mode".into() }) {
-                                self.pending = Some(Pending::Read {
-                                    id,
-                                    tries: tries + 1,
-                                });
-                            }
+                            let _ = self.ops.submit(
+                                host,
+                                &Task::StateRead { key: "mode".into() },
+                                Pending::Read { tries: tries + 1 },
+                            );
                         }
                         Err(_) => {
                             self.read_done = true;
                             commands.push(toast("辅助线配置未读取，当前使用关闭状态"));
                         }
                     },
-                    Pending::Write { value, tries, .. } => match completed::<StoreWrite>(result) {
+                    Pending::Write { value, tries } => match completed::<StoreWrite>(result) {
                         Ok(_) => {}
                         Err(ErrorCode::Backpressure) if tries < 3 && self.desired.is_none() => {
-                            if let Ok(id) = host.submit(&Task::StateWrite {
+                            let task = Task::StateWrite {
                                 key: "mode".into(),
                                 value: Some(value.clone()),
-                            }) {
-                                self.pending = Some(Pending::Write {
-                                    id,
-                                    value,
-                                    tries: tries + 1,
-                                });
-                            } else {
+                            };
+                            if self
+                                .ops
+                                .submit(
+                                    host,
+                                    &task,
+                                    Pending::Write {
+                                        value: value.clone(),
+                                        tries: tries + 1,
+                                    },
+                                )
+                                .is_err()
+                            {
                                 self.desired = Some(value);
                             }
                         }
@@ -171,39 +176,24 @@ impl WindowState {
                     },
                 }
             }
-            _ => {
-                if !self.read_done
-                    && !self.changed
-                    && self.pending.is_none()
-                    && let Ok(id) = host.submit(&Task::StateRead { key: "mode".into() })
-                {
-                    self.pending = Some(Pending::Read { id, tries: 0 });
-                }
-            }
+            _ => self.queue_initial_read(host),
         }
-        if self.pending.is_none()
+        if self.ops.is_empty()
             && let Some(value) = self.desired.take()
         {
-            match host.submit(&Task::StateWrite {
+            let task = Task::StateWrite {
                 key: "mode".into(),
                 value: Some(value.clone()),
-            }) {
-                Ok(id) => {
-                    self.pending = Some(Pending::Write {
-                        id,
-                        value,
-                        tries: 0,
-                    })
-                }
-                Err(_) => commands.push(toast("辅助线模式已切换，但配置尚未保存")),
+            };
+            if self
+                .ops
+                .submit(host, &task, Pending::Write { value, tries: 0 })
+                .is_err()
+            {
+                commands.push(toast("辅助线模式已切换，但配置尚未保存"));
             }
         }
         Ok(commands)
-    }
-}
-fn toast(message: &str) -> HostCommand {
-    HostCommand::ShowToast {
-        message: message.into(),
     }
 }
 

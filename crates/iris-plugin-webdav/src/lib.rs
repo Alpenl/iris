@@ -8,26 +8,33 @@ mod protocol;
 use iris_plugin_sdk::{
     api::{
         SourceManageAction,
-        v2::{
-            ErrorCode, Generation, HostCommand, HostEvent, Id, task::Task, task_result::StoreRead,
-        },
+        v2::{ErrorCode, HostCommand, HostEvent, Id, task_result::StoreRead},
     },
     client::{Host, completed},
+    ops::{self, PendingOps},
+    window::WindowMap,
 };
 use protocol::WebDavConnection;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+enum WindowOp {
+    Config,
+    Job(Id),
+}
+
 #[derive(Default)]
 struct WindowState {
-    generation: Generation,
     jobs: BTreeMap<Id, browse::Job>,
+    ops: PendingOps<WindowOp>,
     cache: Option<browse::Cache>,
     config: Option<config::Transaction>,
     editing: Option<String>,
 }
 impl WindowState {
     fn cancel(&mut self, request: Id, host: &mut impl Host) {
+        self.ops
+            .cancel_where(host, |op| matches!(op, WindowOp::Job(id) if *id == request));
         if let Some(job) = self.jobs.remove(&request) {
             job.cancel(host);
         }
@@ -39,7 +46,7 @@ pub struct WebDav {
     loaded: bool,
     loading: Option<(Option<Id>, Id)>,
     config_owner: Option<Id>,
-    windows: BTreeMap<Id, WindowState>,
+    windows: WindowMap<WindowState>,
 }
 impl WebDav {
     pub fn event(
@@ -62,30 +69,29 @@ impl WebDav {
                 generation,
                 body,
             } => {
-                if self.windows.len() >= 4 && !self.windows.contains_key(&window) {
+                let Some(mut lease) = self.windows.checkout(window, generation) else {
                     return Err(ErrorCode::QuotaExceeded);
-                }
-                let mut state = self.windows.remove(&window).unwrap_or_default();
-                if state.generation != generation {
+                };
+                if let Some((old, next)) = lease.generation_changed() {
                     // The host revokes the old scope before delivering this one;
                     // directory pagination cache stays valid within the same context.
                     self.lost_scope(window);
-                    let same_context = state.generation.context == generation.context;
-                    let cache = same_context.then(|| state.cache.take()).flatten();
-                    let editing = same_context.then(|| state.editing.take()).flatten();
-                    state = WindowState {
-                        generation,
+                    let same_context = old.context == next.context;
+                    let cache = same_context.then(|| lease.state.cache.take()).flatten();
+                    let editing = same_context.then(|| lease.state.editing.take()).flatten();
+                    lease.state.ops.clear_revoked();
+                    lease.state = WindowState {
                         cache,
                         editing,
                         ..Default::default()
                     };
                 }
-                let result = self.window(window, &mut state, *body, host);
-                self.windows.insert(window, state);
+                let result = self.window(window, &mut lease.state, *body, host);
+                self.windows.checkin(lease);
                 result
             }
             HostEvent::WindowClosed { window } => {
-                self.windows.remove(&window);
+                self.windows.remove(window);
                 self.lost_scope(window);
                 Ok(Vec::new())
             }
@@ -109,12 +115,7 @@ impl WebDav {
     }
     fn reload(&mut self, scope: Option<Id>, host: &mut impl Host) -> Result<(), ErrorCode> {
         if self.loading.is_none() {
-            self.loading = Some((
-                scope,
-                host.submit(&Task::StateRead {
-                    key: "servers".into(),
-                })?,
-            ));
+            self.loading = Some((scope, ops::state_read(host, "servers")?));
         }
         Ok(())
     }
@@ -151,27 +152,29 @@ impl WebDav {
             if self.loading == Some((Some(window), operation_id)) {
                 return self.loaded_result(Some(window), operation_id, result);
             }
-            if state
-                .config
-                .as_ref()
-                .is_some_and(|c| c.operation == operation_id)
-            {
-                return self.config_completed(window, state, result, host);
-            }
-            let request = state
-                .jobs
-                .iter()
-                .find_map(|(r, j)| (j.operation() == Some(operation_id)).then_some(*r));
-            let Some(request) = request else {
+            let request = match state.ops.take(operation_id) {
+                Some(WindowOp::Config) => {
+                    return self.config_completed(window, state, result, host);
+                }
+                Some(WindowOp::Job(request)) => request,
+                None => return Ok(Vec::new()),
+            };
+            let Some(mut job) = state.jobs.remove(&request) else {
                 return Ok(Vec::new());
             };
-            let mut job = state.jobs.remove(&request).unwrap();
             if !self.servers.iter().any(|c| c == &job.conn) {
                 job.cancel(host);
                 return Ok(browse::error(request, "连接配置已更改，请重新加载"));
             }
             return Ok(match job.complete(result, host) {
-                Ok(browse::Progress::Pending(commands)) => {
+                Ok(browse::Progress::Pending { commands, next_op }) => {
+                    if let Some(op) = next_op
+                        && let Err(code) = state.ops.track(op, WindowOp::Job(request))
+                    {
+                        host.close(op);
+                        job.cancel(host);
+                        return Ok(browse::failure(request, code));
+                    }
                     state.jobs.insert(request, job);
                     commands
                 }
@@ -209,16 +212,25 @@ impl WebDav {
                 job.cancel(host);
                 return Ok(browse::error(request_id, "连接配置已更改，请重新加载"));
             }
-            return Ok(match job.authorized(origin, grant, insecure_auth, host) {
-                Ok(()) => {
-                    state.jobs.insert(request_id, job);
-                    Vec::new()
-                }
-                Err(code) => {
-                    job.cancel(host);
-                    browse::failure(request_id, code)
-                }
-            });
+            return Ok(
+                match job
+                    .authorized(origin, grant, insecure_auth, host)
+                    .and_then(|op| {
+                        state
+                            .ops
+                            .track(op, WindowOp::Job(request_id))
+                            .inspect_err(|_| host.close(op))
+                    }) {
+                    Ok(()) => {
+                        state.jobs.insert(request_id, job);
+                        Vec::new()
+                    }
+                    Err(code) => {
+                        job.cancel(host);
+                        browse::failure(request_id, code)
+                    }
+                },
+            );
         }
         if !self.loaded {
             let _ = self.reload(Some(window), host);
@@ -349,7 +361,12 @@ impl WebDav {
             return browse::error(request, "连接已被移除");
         };
         match browse::Job::start(request, conn.clone(), intent, state.cache.as_ref(), host) {
-            Ok(job) => {
+            Ok((job, op)) => {
+                if let Err(code) = state.ops.track(op, WindowOp::Job(request)) {
+                    host.close(op);
+                    job.cancel(host);
+                    return browse::failure(request, code);
+                }
                 state.jobs.insert(request, job);
                 Vec::new()
             }

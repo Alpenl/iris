@@ -1,0 +1,756 @@
+//! Safe, pure-Rust `.m3u` / `.m3u8` local playlist parser and serializer.
+//!
+//! Playlists are ALWAYS parsed in Rust and expanded into validated [`QueueItem`]s.
+//! Raw `.m3u`/`.m3u8` paths are NEVER passed to `libmpv` (`access-references=no` remains intact).
+
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use iris_base::net::http_client::validate_stream_url;
+
+use crate::catalog::QueueItem;
+use crate::fs_util;
+use crate::library::{self, Kind};
+use crate::media_uri::MediaUri;
+
+/// Hard upper bound on playlist file size (2 MiB).
+pub const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+/// Hard upper bound on accepted playlist entries.
+pub const MAX_PLAYLIST_ENTRIES: usize = 2000;
+const MAX_TITLE_BYTES: usize = 256;
+const MAX_ENTRY_LINE_BYTES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistError {
+    TooLarge { limit: usize },
+    TooManyEntries { limit: usize },
+    InvalidUtf8,
+    ForbiddenControlOrBidi,
+    HlsManifestNotSupported,
+    UnsupportedFormat,
+    Io(String),
+}
+
+impl fmt::Display for PlaylistError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { limit } => {
+                write!(f, "playlist exceeds maximum size ({} bytes)", limit)
+            }
+            Self::TooManyEntries { limit } => {
+                write!(f, "playlist exceeds maximum entry count ({limit})")
+            }
+            Self::InvalidUtf8 => f.write_str("playlist file is not valid UTF-8"),
+            Self::ForbiddenControlOrBidi => {
+                f.write_str("playlist contains forbidden NUL, control, or bidi characters")
+            }
+            Self::HlsManifestNotSupported => f.write_str(
+                "HLS segment/master manifests are not local playlists; open as a stream URL instead",
+            ),
+            Self::UnsupportedFormat => f.write_str("unsupported playlist format"),
+            Self::Io(msg) => write!(f, "playlist I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PlaylistError {}
+
+/// Single validated entry extracted from a local `.m3u` / `.m3u8` playlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistEntry {
+    Local {
+        path: PathBuf,
+        title: Option<String>,
+        kind: Kind,
+    },
+    Remote {
+        url: String,
+        title: Option<String>,
+    },
+}
+
+impl PlaylistEntry {
+    /// Converts this validated playlist entry into a [`QueueItem`] for `PlayQueue`.
+    pub fn into_queue_item(self) -> QueueItem {
+        match self {
+            Self::Local { path, title, kind } => {
+                let uri = MediaUri::from(path);
+                let label = title
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| uri.display_name());
+                QueueItem::new(uri, label, kind)
+            }
+            Self::Remote { url, title } => {
+                let kind = infer_remote_kind(&url);
+                let uri = MediaUri::HttpUrl(url);
+                let label = title
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| uri.display_name());
+                QueueItem::new(uri, label, kind)
+            }
+        }
+    }
+}
+
+/// Result of parsing a local `.m3u` / `.m3u8` playlist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedPlaylist {
+    pub entries: Vec<PlaylistEntry>,
+    pub skipped_count: usize,
+}
+
+/// Returns `true` when `path` has a `.m3u` or `.m3u8` extension (case-insensitive).
+pub fn is_playlist_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+}
+
+/// Reads and parses a local `.m3u` / `.m3u8` file with strict byte-size bounds.
+pub fn parse_local_playlist_file(path: &Path) -> Result<ParsedPlaylist, PlaylistError> {
+    let file = fs_util::retry_sharing_violation(|| std::fs::File::open(path))
+        .map_err(|e| PlaylistError::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAYLIST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| PlaylistError::Io(e.to_string()))?;
+    if bytes.len() > MAX_PLAYLIST_BYTES {
+        return Err(PlaylistError::TooLarge {
+            limit: MAX_PLAYLIST_BYTES,
+        });
+    }
+    let resolved = library::safe_resolve_path(path);
+    let base_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
+    parse_local_playlist(&bytes, base_dir)
+}
+
+/// Parses raw `.m3u` / `.m3u8` bytes against `base_dir`, enforcing all security invariants.
+pub fn parse_local_playlist(
+    bytes: &[u8],
+    base_dir: &Path,
+) -> Result<ParsedPlaylist, PlaylistError> {
+    if bytes.len() > MAX_PLAYLIST_BYTES {
+        return Err(PlaylistError::TooLarge {
+            limit: MAX_PLAYLIST_BYTES,
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(PlaylistError::ForbiddenControlOrBidi);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| PlaylistError::InvalidUtf8)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.chars().any(is_forbidden_char) {
+        return Err(PlaylistError::ForbiddenControlOrBidi);
+    }
+
+    let mut entries = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut pending_title: Option<String> = None;
+    let mut saw_first_non_empty = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !saw_first_non_empty {
+            saw_first_non_empty = true;
+            if strip_prefix_ci(line, "# mpv EDL").is_some() {
+                return Err(PlaylistError::UnsupportedFormat);
+            }
+        }
+        if line.starts_with('#') {
+            if is_hls_manifest_tag(line) {
+                return Err(PlaylistError::HlsManifestNotSupported);
+            }
+            if let Some(rest) = strip_prefix_ci(line, "#EXTINF:") {
+                pending_title = rest
+                    .split_once(',')
+                    .and_then(|(_, raw_title)| sanitize_title(raw_title));
+            }
+            continue;
+        }
+
+        let title = pending_title.take();
+        if line.len() > MAX_ENTRY_LINE_BYTES {
+            skipped_count += 1;
+            continue;
+        }
+
+        if strip_prefix_ci(line, "http://").is_some() || strip_prefix_ci(line, "https://").is_some()
+        {
+            match validate_stream_url(line) {
+                Ok(parsed) => {
+                    if entries.len() >= MAX_PLAYLIST_ENTRIES {
+                        return Err(PlaylistError::TooManyEntries {
+                            limit: MAX_PLAYLIST_ENTRIES,
+                        });
+                    }
+                    entries.push(PlaylistEntry::Remote {
+                        url: parsed.to_string(),
+                        title,
+                    });
+                }
+                Err(_) => skipped_count += 1,
+            }
+            continue;
+        }
+
+        let Some(resolved) = resolve_local_entry_path(line, base_dir) else {
+            skipped_count += 1;
+            continue;
+        };
+        let Some(kind) = library::kind_of(&resolved) else {
+            skipped_count += 1;
+            continue;
+        };
+        if entries.len() >= MAX_PLAYLIST_ENTRIES {
+            return Err(PlaylistError::TooManyEntries {
+                limit: MAX_PLAYLIST_ENTRIES,
+            });
+        }
+        entries.push(PlaylistEntry::Local {
+            path: resolved,
+            title,
+            kind,
+        });
+    }
+
+    Ok(ParsedPlaylist {
+        entries,
+        skipped_count,
+    })
+}
+
+/// Counts `(exportable, skipped)` items when serializing `items` to `.m3u8`.
+pub fn count_exportable_m3u8(items: &[QueueItem]) -> (usize, usize) {
+    let mut exported = 0usize;
+    let mut skipped = 0usize;
+    for item in items {
+        if format_m3u8_entry(item, None).is_some() {
+            exported += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    (exported, skipped)
+}
+
+/// Serializes `items` into an extended UTF-8 `.m3u8` playlist (`#EXTM3U` + `#EXTINF:-1,<title>`).
+///
+/// Local paths inside `base_dir` are emitted as portable forward-slash relative paths;
+/// non-exportable entries (such as `MediaUri::Plugin` or control-bearing paths) are skipped.
+pub fn serialize_m3u8(items: &[QueueItem], base_dir: Option<&Path>) -> String {
+    let mut out = String::with_capacity(items.len() * 96 + 16);
+    out.push_str("#EXTM3U\n");
+    for item in items {
+        let Some((title, location)) = format_m3u8_entry(item, base_dir) else {
+            continue;
+        };
+        if let Some(title) = title {
+            out.push_str("#EXTINF:-1,");
+            out.push_str(&title);
+            out.push('\n');
+        }
+        out.push_str(&location);
+        out.push('\n');
+    }
+    out
+}
+
+fn format_m3u8_entry(
+    item: &QueueItem,
+    base_dir: Option<&Path>,
+) -> Option<(Option<String>, String)> {
+    let location = match &item.uri {
+        MediaUri::Local(path) => format_local_export_path(path, base_dir)?,
+        MediaUri::HttpUrl(raw) => {
+            if raw.chars().any(is_forbidden_export_char) {
+                return None;
+            }
+            validate_stream_url(raw).ok()?.to_string()
+        }
+        MediaUri::Plugin { .. } => return None,
+    };
+    let title = sanitize_title(&item.title).or_else(|| sanitize_title(&item.uri.display_name()));
+    Some((title, location))
+}
+
+fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let rel_candidate = base_dir.and_then(|dir| path.strip_prefix(dir).ok());
+    let mut text = if let Some(rel) = rel_candidate {
+        let raw = rel.to_str()?;
+        let normalized = raw.replace('\\', "/");
+        if normalized.is_empty() {
+            return None;
+        }
+        if normalized.starts_with('#') || has_rfc3986_scheme_prefix(&normalized) {
+            format!("./{normalized}")
+        } else {
+            normalized
+        }
+    } else {
+        path.to_str()?.to_owned()
+    };
+    if text.is_empty()
+        || text.len() > MAX_ENTRY_LINE_BYTES
+        || text.chars().any(is_forbidden_export_char)
+        || text.starts_with(r"\\")
+        || text.starts_with("//")
+        || text.contains("://")
+    {
+        return None;
+    }
+    if text.starts_with('#') {
+        text.insert_str(0, "./");
+    }
+    Some(text)
+}
+
+fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
+    if line.is_empty() || line.starts_with(r"\\") || line.starts_with("//") || line.contains("://")
+    {
+        return None;
+    }
+    if is_windows_drive_abs(line) {
+        #[cfg(windows)]
+        {
+            return Some(library::safe_resolve_path(Path::new(line)));
+        }
+        #[cfg(not(windows))]
+        {
+            return None;
+        }
+    }
+    if starts_with_drive_letter_colon(line) || has_rfc3986_scheme_prefix(line) {
+        return None;
+    }
+    let candidate = Path::new(line);
+    if candidate.is_absolute() {
+        return Some(library::safe_resolve_path(candidate));
+    }
+    #[cfg(not(windows))]
+    let joined = {
+        if line.contains('\\') {
+            base_dir.join(line.replace('\\', "/"))
+        } else {
+            base_dir.join(candidate)
+        }
+    };
+    #[cfg(windows)]
+    let joined = base_dir.join(candidate);
+    Some(library::safe_resolve_path(&joined))
+}
+
+fn infer_remote_kind(url: &str) -> Kind {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                .and_then(|seg| library::kind_of(Path::new(seg)))
+        })
+        .unwrap_or(Kind::Video)
+}
+
+fn is_hls_manifest_tag(line: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "#EXT-X-TARGETDURATION",
+        "#EXT-X-STREAM-INF",
+        "#EXT-X-I-FRAME-STREAM-INF",
+    ];
+    TAGS.iter().any(|tag| {
+        strip_prefix_ci(line, tag).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
+        })
+    })
+}
+
+fn is_windows_drive_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn starts_with_drive_letter_colon(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn has_rfc3986_scheme_prefix(s: &str) -> bool {
+    let Some((prefix, _)) = s.split_once(':') else {
+        return false;
+    };
+    if prefix.len() < 2 || prefix.contains('/') || prefix.contains('\\') {
+        return false;
+    }
+    let b = prefix.as_bytes();
+    b[0].is_ascii_alphabetic()
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_forbidden_char(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) || is_bidi_control(ch)
+}
+
+fn is_forbidden_export_char(ch: char) -> bool {
+    ch.is_control() || is_bidi_control(ch)
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_TITLE_BYTES));
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || is_bidi_control(ch) {
+            if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        let extra = usize::from(pending_space) + ch.len_utf8();
+        if out.len() + extra > MAX_TITLE_BYTES {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES, ParsedPlaylist, PlaylistEntry, PlaylistError,
+        count_exportable_m3u8, is_playlist_path, parse_local_playlist, parse_local_playlist_file,
+        serialize_m3u8,
+    };
+    use crate::catalog::QueueItem;
+    use crate::library::Kind;
+    use crate::media_uri::MediaUri;
+    use crate::test_util::TestDir;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn parses_bom_extinf_relative_posix_and_windows_separators() {
+        let dir = TestDir::new("playlist-basic");
+        let sub = dir.join("Season 1");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ep1 = sub.join("ep01.mkv");
+        let ost = dir.join("theme.flac");
+        std::fs::write(&ep1, b"v").unwrap();
+        std::fs::write(&ost, b"a").unwrap();
+
+        let content = concat!(
+            "\u{feff}#EXTM3U\r\n",
+            "#EXTINF:1420,Opening Episode\r\n",
+            "Season 1\\ep01.mkv\r\n",
+            "#EXTINF:-1,  Theme   Song  \r\n",
+            "./theme.flac\r\n",
+            "#EXTINF:30,Remote Stream\r\n",
+            "https://cdn.example.com/live/ch1.m3u8\r\n",
+            "#EXTINF:0,Audio URL\r\n",
+            "https://cdn.example.com/tracks/demo.mp3\r\n",
+        );
+        let parsed = parse_local_playlist(content.as_bytes(), dir.path()).unwrap();
+        assert_eq!(parsed.skipped_count, 0);
+        assert_eq!(parsed.entries.len(), 4);
+
+        let expected_ep1 = crate::library::safe_resolve_path(&ep1);
+        let expected_ost = crate::library::safe_resolve_path(&ost);
+        assert_eq!(
+            parsed.entries[0],
+            PlaylistEntry::Local {
+                path: expected_ep1,
+                title: Some("Opening Episode".into()),
+                kind: Kind::Video,
+            }
+        );
+        assert_eq!(
+            parsed.entries[1],
+            PlaylistEntry::Local {
+                path: expected_ost,
+                title: Some("Theme Song".into()),
+                kind: Kind::Audio,
+            }
+        );
+        assert_eq!(
+            parsed.entries[2],
+            PlaylistEntry::Remote {
+                url: "https://cdn.example.com/live/ch1.m3u8".into(),
+                title: Some("Remote Stream".into()),
+            }
+        );
+
+        let q_audio = parsed.entries[3].clone().into_queue_item();
+        assert_eq!(q_audio.kind, Kind::Audio);
+        assert_eq!(q_audio.title, "Audio URL");
+    }
+
+    #[test]
+    fn rejects_adversarial_schemes_unc_ssrf_and_non_media_extensions() {
+        let dir = TestDir::new("playlist-adversarial");
+        let good = dir.join("clip.mp4");
+        std::fs::write(&good, b"v").unwrap();
+
+        let body = [
+            "#EXTM3U",
+            "edl://%10%secret.mp4",
+            "EDL://other.mkv",
+            "edl:inline.mp4",
+            "mpv://internal/cmd.mp4",
+            "lavfi://testsrc=duration=5.mp4",
+            "memory://payload.mp4",
+            "data://text/plain;base64,AAAA",
+            "data:video/mp4;base64,AAAA",
+            "file:///etc/passwd",
+            "file:///tmp/clip.mp4",
+            "ftp://files.example.com/a.mp4",
+            "smb://nas/share/a.mp4",
+            "iris-plugin://iris.webdav/nas/a.mp4",
+            "iris-local:%2Ftmp%2Fa.mp4",
+            r"\\evil.example\share\leak.mp4",
+            r"\\?\C:\Windows\win.mp4",
+            r"\\.\PhysicalDrive0.mp4",
+            "//evil.example/share/leak.mp4",
+            "C:drive-relative.mp4",
+            "http://169.254.169.254/latest/meta-data.mp4",
+            "http://127.0.0.1:80/admin.mp4",
+            "http://localhost:22/ssh.mp4",
+            "http://0.0.0.0:8080/a.mp4",
+            "nested.m3u8",
+            "notes.txt",
+            "subtitle.srt",
+            "clip.mp4",
+        ]
+        .join("\n");
+
+        let parsed = parse_local_playlist(body.as_bytes(), dir.path()).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.skipped_count, 26);
+        assert_eq!(
+            parsed.entries[0],
+            PlaylistEntry::Local {
+                path: crate::library::safe_resolve_path(&good),
+                title: None,
+                kind: Kind::Video,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_hls_manifests_control_bidi_oversize_and_entry_cap() {
+        let base = Path::new("/tmp");
+
+        let hls_media = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\nseg0.ts\n";
+        assert_eq!(
+            parse_local_playlist(hls_media, base),
+            Err(PlaylistError::HlsManifestNotSupported)
+        );
+
+        let hls_master =
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nhttps://cdn.example.com/low.m3u8\n";
+        assert_eq!(
+            parse_local_playlist(hls_master, base),
+            Err(PlaylistError::HlsManifestNotSupported)
+        );
+
+        let mpv_edl = b"# mpv EDL v0\nclip.mp4\n";
+        assert_eq!(
+            parse_local_playlist(mpv_edl, base),
+            Err(PlaylistError::UnsupportedFormat)
+        );
+
+        assert_eq!(
+            parse_local_playlist(b"#EXTM3U\nclip\0.mp4\n", base),
+            Err(PlaylistError::ForbiddenControlOrBidi)
+        );
+        assert_eq!(
+            parse_local_playlist("#EXTM3U\nclip\u{202E}4pm.mkv\n".as_bytes(), base),
+            Err(PlaylistError::ForbiddenControlOrBidi)
+        );
+        assert_eq!(
+            parse_local_playlist(b"#EXTM3U\n\x07bell.mp4\n", base),
+            Err(PlaylistError::ForbiddenControlOrBidi)
+        );
+        assert_eq!(
+            parse_local_playlist(&[0xff, 0xfe, 0xfd], base),
+            Err(PlaylistError::InvalidUtf8)
+        );
+
+        let oversized = vec![b'a'; MAX_PLAYLIST_BYTES + 1];
+        assert_eq!(
+            parse_local_playlist(&oversized, base),
+            Err(PlaylistError::TooLarge {
+                limit: MAX_PLAYLIST_BYTES
+            })
+        );
+
+        let mut too_many = String::from("#EXTM3U\n");
+        for i in 0..=MAX_PLAYLIST_ENTRIES {
+            too_many.push_str(&format!("clip_{i}.mp4\n"));
+        }
+        assert_eq!(
+            parse_local_playlist(too_many.as_bytes(), base),
+            Err(PlaylistError::TooManyEntries {
+                limit: MAX_PLAYLIST_ENTRIES
+            })
+        );
+    }
+
+    #[test]
+    fn serialize_m3u8_roundtrips_and_sanitizes_titles_and_special_filenames() {
+        let dir = TestDir::new("playlist-roundtrip");
+        let hash_clip = dir.join("#01_intro.mp4");
+        let sub_dir = dir.join("Disk 1");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let nested = sub_dir.join("track.flac");
+        std::fs::write(&hash_clip, b"v").unwrap();
+        std::fs::write(&nested, b"a").unwrap();
+
+        let base = crate::library::safe_resolve_path(dir.path());
+        let hash_clip_abs = crate::library::safe_resolve_path(&hash_clip);
+        let nested_abs = crate::library::safe_resolve_path(&nested);
+
+        let items = vec![
+            QueueItem::new(
+                MediaUri::Local(hash_clip_abs.clone()),
+                "Intro\r\n#EXT-X-TARGETDURATION:10",
+                Kind::Video,
+            ),
+            QueueItem::new(MediaUri::Local(nested_abs.clone()), "Track 1", Kind::Audio),
+            QueueItem::new(
+                MediaUri::HttpUrl("https://media.example.com/live/stream.m3u8".into()),
+                "Live Channel",
+                Kind::Video,
+            ),
+            QueueItem::new(
+                MediaUri::Plugin {
+                    plugin_id: "iris.webdav".into(),
+                    source_id: "nas".into(),
+                    entry_id: "/secret.mkv".into(),
+                },
+                "NAS Movie",
+                Kind::Video,
+            ),
+        ];
+
+        assert_eq!(count_exportable_m3u8(&items), (3, 1));
+        let m3u8 = serialize_m3u8(&items, Some(&base));
+        assert!(m3u8.starts_with("#EXTM3U\n"));
+        assert!(m3u8.contains("./#01_intro.mp4\n"));
+        assert!(m3u8.contains("Disk 1/track.flac\n"));
+        assert!(!m3u8.contains("iris-plugin://"));
+        assert!(!m3u8.contains("\n#EXT-X-TARGETDURATION"));
+
+        let playlist_file = base.join("mix.m3u8");
+        assert!(is_playlist_path(&playlist_file));
+        assert!(is_playlist_path(Path::new("old.M3U")));
+        assert!(!is_playlist_path(Path::new("movie.mp4")));
+
+        std::fs::write(&playlist_file, &m3u8).unwrap();
+        let ParsedPlaylist {
+            entries,
+            skipped_count,
+        } = parse_local_playlist_file(&playlist_file).unwrap();
+        assert_eq!(skipped_count, 0);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            PlaylistEntry::Local {
+                path: hash_clip_abs,
+                title: Some("Intro #EXT-X-TARGETDURATION:10".into()),
+                kind: Kind::Video,
+            }
+        );
+        assert_eq!(
+            entries[1],
+            PlaylistEntry::Local {
+                path: nested_abs,
+                title: Some("Track 1".into()),
+                kind: Kind::Audio,
+            }
+        );
+        assert_eq!(
+            entries[2],
+            PlaylistEntry::Remote {
+                url: "https://media.example.com/live/stream.m3u8".into(),
+                title: Some("Live Channel".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn relative_parent_traversal_normalizes_cleanly() {
+        let dir = TestDir::new("playlist-parent");
+        let lists = dir.join("lists");
+        let media = dir.join("media");
+        std::fs::create_dir_all(&lists).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let clip = media.join("scene.mp4");
+        std::fs::write(&clip, b"v").unwrap();
+
+        let parsed = parse_local_playlist(b"../media/scene.mp4\n", &lists).unwrap();
+        assert_eq!(parsed.skipped_count, 0);
+        assert_eq!(
+            parsed.entries,
+            vec![PlaylistEntry::Local {
+                path: crate::library::safe_resolve_path(&clip),
+                title: None,
+                kind: Kind::Video,
+            }]
+        );
+    }
+
+    #[test]
+    fn windows_drive_paths_behave_safely_per_platform() {
+        let parsed = parse_local_playlist(b"C:\\Videos\\clip.mp4\n", Path::new("/tmp")).unwrap();
+        #[cfg(windows)]
+        {
+            assert_eq!(parsed.skipped_count, 0);
+            assert_eq!(parsed.entries.len(), 1);
+            assert!(matches!(
+                &parsed.entries[0],
+                PlaylistEntry::Local { path, kind: Kind::Video, .. }
+                    if path == &PathBuf::from(r"C:\Videos\clip.mp4")
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(parsed.entries.is_empty());
+            assert_eq!(parsed.skipped_count, 1);
+            let _ = PathBuf::new();
+        }
+    }
+}

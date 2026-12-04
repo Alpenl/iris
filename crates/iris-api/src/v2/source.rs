@@ -100,6 +100,18 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackSummary {
+    pub id: i64,
+    /// `"audio"` or `"sub"`.
+    pub kind: String,
+    pub title: String,
+    pub lang: String,
+    pub codec: String,
+    pub selected: bool,
+    pub external: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackSnapshot {
     pub media: Option<Id>,
@@ -116,6 +128,24 @@ pub struct PlaybackSnapshot {
     pub chapter: Option<u32>,
     pub is_live: bool,
     pub buffering: bool,
+    #[serde(default)]
+    pub tracks: Vec<TrackSummary>,
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    #[serde(default)]
+    pub video_height: Option<u32>,
+    #[serde(default)]
+    pub hwdec: Option<String>,
+    #[serde(default)]
+    pub subs_visible: bool,
+    #[serde(default)]
+    pub sub_delay: f64,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub ab_start: Option<f64>,
+    #[serde(default)]
+    pub ab_end: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

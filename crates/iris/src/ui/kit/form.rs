@@ -1,4 +1,4 @@
-//! Reusable form controls (`setting_row`, `toggle`, `checkbox`, `segmented`, `stepper`)
+//! Reusable form controls (`setting_row`, `toggle`, `checkbox`, `segmented`, `stepper_for`)
 //! backed by [`ThemeTokens`] radii and colors, decoupled from any concrete root view.
 
 use gpui::{
@@ -6,6 +6,7 @@ use gpui::{
     ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
+use iris_core::locale::UiLocale;
 
 use super::icon;
 use crate::assets::Icon;
@@ -244,10 +245,12 @@ pub(in crate::ui) fn stepper_box(
         .child(step_btn(inc_id.into(), Icon::Plus, false).on_click(on_inc))
 }
 
-pub(in crate::ui) fn stepper(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn stepper_for(
     id: &'static str,
     display: impl Into<SharedString>,
     can_reset: bool,
+    loc: UiLocale,
     t: ThemeTokens,
     on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -270,7 +273,7 @@ pub(in crate::ui) fn stepper(
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
                     .hover(|s| s.bg(t.hover).text_color(t.text))
-                    .child("重置")
+                    .child(loc.pick("重置", "Reset"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(on_reset),
             )

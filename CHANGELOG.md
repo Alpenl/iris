@@ -1,0 +1,89 @@
+# Changelog
+
+All notable changes to Iris are documented in this file.
+
+> **Release note:** Version **v0.0.11** consolidates the continuous `v0.0.8`–`v0.0.11` development milestones (skipping intermediate `v0.0.8`–`v0.0.10` release tags).
+
+---
+
+## [v0.0.11] — 2026-12-04
+
+### Added
+- **Photo Viewport Geometry & 3-Slot Prefetch Planner (Track 2A Safe Pre-Work)**:
+  - Pure `OrientationTransform` (canonical EXIF 1–8 dihedral group × user rotation/flips, forward/inverse normalized coordinate bijection), `RectF64`, and `PhotoViewportTransform` (`fit_scale_oriented`, `source_to_viewport_rect`, `viewport_to_source_point`, `visible_source_crop`) in `crates/iris-core/src/geometry.rs`.
+  - `Photo::normalized_orientation()` and `Photo::display_dimensions(extra_rotate_cw)` in `crates/iris-core/src/photo/mod.rs`.
+  - Allocation-bounded 3-slot `[Current, Next, Prev]` `PhotoPrefetchPlan` with generation fencing and 150 MiB LRU eviction (`CatalogController::photo_prefetch_plan`) in `crates/iris-app/src/catalog/photo_prefetch.rs`.
+- **Portable Configuration Backup & Restore (`ProfileBundle`, `schema_version = 1`)**:
+  - Export and restore `settings.conf`, custom `presets.json`, `layout.json`, `keymap.json`, and optional `locations.json` bookmarks via JSON file dialogs or clipboard in **Settings → Appearance & General**.
+  - Strict privacy exclusion: never exports `CredentialVault`, plugin secrets/cookies, `records.tsv`, `recent.tsv`, `annotations.json`, or `queue.json`; scrubs machine-local `screenshot_dir` on export.
+  - Bounded JSON decoding (`<= 2 MiB`, duplicate-key/unknown-field/bidi rejection) and Fail-Closed refusal across all targeted stores if any store is `write_blocked`.
+- **Watch History Hygiene**:
+  - Single-item removal (`Store::remove_recent`) and single-item progress reset buttons on each row in **Sidebar → Sources → Recent**.
+  - Safe missing local file pruning (`Store::prune_missing_local_records`) with 2-click confirmation, explicitly skipping `library::is_slow_network_path` shares so offline SMB/UNC/NFS paths are never stat-blocked or pruned.
+- **Command Palette Chapter & TimeMarker Quick-Jump**:
+  - Live chapters and current-media `TimeMarker` entries appear directly in Command Palette (`⌘P` / `Ctrl+P`) with timestamps for instant search and jump.
+- **Read-Only Community Plugin & Theme Directory (`registry.json`) + Capability Audit Summary**:
+  - Bounded HTTPS CDN fetcher (`<= 512 KiB`, `<= 256` entries, `deny_unknown_fields`, bidi/control rejection, `iris.*` prohibition, `min_iris_version` semver gate) reusing `ThreadRole::PluginUpdater` (zero new OS threads).
+  - Canonical seed directory [`examples/registry.json`](examples/registry.json) listing all 4 declarative themes and 2 Wasm SDK reference examples; installing any entry routes 100% through `install_plugin_from_github` (full SHA-256 verification + native Host Permission Review modal).
+  - Grouped **Capability Audit Summary** card in **Settings → Plugins** showing installed plugins holding Network, Playback Control, Annotations, Theme & Layout, or Media Source grants.
+- **Release Readiness Documentation**:
+  - Added [`CHANGELOG.md`](CHANGELOG.md) and [`docs/PLUGIN_REGISTRY.md`](docs/PLUGIN_REGISTRY.md); synchronized bilingual `README.md` / `README.zh-CN.md` and `docs/{ARCHITECTURE,PLUGINS,TESTING}.md` with a macOS/Windows CI and hardware verification playbook.
+
+---
+
+## [v0.0.10] — Unreleased (Continuous Dev Wave)
+
+### Added
+- **Pro Subtitle Styling, Safe Audio Processing, Video EQ Presets & HDR Metadata Inspector**:
+  - Added `sub_font` (control/bidi sanitized, 128B bounded), `sub_border_size`, `sub_shadow_offset`, `sub_back_opacity`, `AssOverride`, `DeinterlaceMode`, `AudioChannelsMode`, static `&'static str` `lavfi` `AudioEqPreset` profiles (zero command injection), and 5 one-click `VideoEqProfile` presets — all integrated with `PlaybackPatch` / `PresetRuntime`.
+  - Extended `MediaStats` with read-only HDR/color-space inspection (`primaries`, `gamma`, `sig-peak`, `colormatrix`, `VideoColorSummary`) surfaced in the Media Info panel.
+- **Local `.m3u/.m3u8` Playlists, Fail-Closed Persistent Queue & TimeMarker Editing/Export**:
+  - Safe local `.m3u/.m3u8` import/export (`<= 2 MiB`, `<= 2,000` entries, rejects HLS manifests and control/bidi characters).
+  - Fail-Closed persistent play queue (`queue.json`, `QueueStore`) preserving queue state across restarts without overwriting corrupt files.
+  - Personal `TimeMarker` editing, Markdown export, and FFmpeg FFmetadata export commands.
+- **Full Bilingual UI & Native Menu Localization (`zh-Hans` / `en`)**:
+  - Added `AppLocale` (`System` / `ZhHans` / `En`) and `UiLocale` with OS locale detection (`NSLocale` on macOS, `GetUserDefaultLocaleName` on Windows), live switching across UI chrome, settings, native menus, and `iris-app` messages, enforced by static bilingual parity tests in `crates/iris-app/src/i18n.rs`.
+- **Slideshow Mode, Jump-to-Time & Keyboard Navigation**:
+  - Configurable photo slideshow timer (`SlideshowState`), `MM:SS` / `HH:MM:SS` jump-to-time dialog, and consistent keyboard cursor navigation across settings tabs, search results, and lists.
+- **Plugin Developer Experience (DX)**:
+  - Zero-dependency `scripts/iris-plugin.py` CLI (`init`, `pack`, `open`, `reload`) with unit tests (`scripts/test_iris_plugin_cli.py`).
+  - Guest SDK builders (`window::WindowMap`, `ops::PendingOps`, `ui::*`, `source::*`, `testing::MockHost`) and debug/`devtools`-only local directory sideloading + hot-reload.
+  - Per-plugin bounded diagnostics drawer (64-entry redacted ring buffer + live `Ledger` quota telemetry + copyable sanitized report).
+
+---
+
+## [v0.0.9] — Unreleased (Continuous Dev Wave)
+
+### Added
+- **Declarative Shell Slot Layout Engine (`ShellLayoutSpec` / `layout.json`)**:
+  - Replaced hardcoded titlebar and dock layouts with declarative slot lists (`HostControlId`, `ActionButton` with left/right `alt_action`, `Spacer`, `Separator`, `Group`, `PluginStatusSlot`, `PluginToolbarSlot`) supporting single/dual-row docks, bottom/top docked & floating pill placements, independent fullscreen HUD, responsive overflow priority, and adaptive Popover direction.
+  - Added visual **Settings → Toolbar & Layout** editor, built-in layout templates (`Iris`, `IINA Floating`, `PotPlayer Dual-Row`, `Minimal`), Fail-Closed `layout.json` store, and one-click zero-code theme pack `plugin.json` export.
+- **Theme v2 & Safe Static SVG Icon Packs**:
+  - Added light & dark polarity support, component-level tokens, custom UI/mono font preferences, density/corner-radius tokens, and validated static SVG icon overrides (`<= 16 KiB/icon`, `<= 64` icons, strict element/attribute allowlist rejecting scripts, external refs, and full-viewBox fills).
+  - Added 4 declarative zero-Wasm reference theme examples (`daylight-studio`, `nordic-glass`, `pot-studio`, `cinema-ui`) and modernized Wasm examples (`watch-stats`, `virtual-audio`).
+- **Expanded Controlled Plugin Protocol v2 (Backward-Compatible)**:
+  - Enriched read-only `PlaybackSnapshot` (`tracks`, video dimensions, `hwdec`, subtitle visibility/delay, `fullscreen`, A-B markers).
+  - Added high-level `ControlPlayback` commands (`SelectSubtitleTrack`, `SelectAudioTrack`, `ToggleSubtitles`, `SetSubtitleDelay`, `CycleAspect`, `TakeScreenshot`, `ToggleFullscreen`, `ActivatePreset`), continuous draggable `Widget::Slider`, optional thumbnail support on `Widget::ListItem`, and domain-confirmed `Widget::Link`.
+- **Unified Mouse & Gesture Mapping**:
+  - Configurable left click/double-click, middle click, side buttons, scroll wheel (+ modifier wheel actions), and Windows `WM_GESTURE` pinch support.
+
+---
+
+## [v0.0.8] — Unreleased (Continuous Dev Wave)
+
+### Added & Fixed
+- **Fail-Closed `settings.conf` Protection**: Added `Settings::load_checked()` and `write_blocked` tracking so unreadable or corrupt `settings.conf` is never silently overwritten with defaults; surfaced unified protection banner in Settings.
+- **Shortcuts & Command Palette Overhaul**:
+  - Added global Settings search, live Shortcut tab filtering, per-row unbind button, conflict override & locate actions, 2-click confirm on "Reset All", built-in `IINA` keymap scheme, and Keymap JSON import/export.
+  - Command Palette automatically exposes all core actions from `keymap::actions()` with English, action ID, and pinyin-initial fuzzy search.
+- **Plugin UI & Preset Fixes**:
+  - Fixed dynamic `SetTheme` activation entry and appearance tab highlighting; raised `PixelGrid` limit to 177×177 with adaptive scaling; fixed Settings tab placement and `review` preset copy/commands.
+
+---
+
+## [v0.0.7] — 2026-12-03
+
+- Simplified GitHub Release assets and published corresponding LGPL source archives with each release (#113, #117).
+- Added file associations and Windows default-player settings (#65, #112).
+- Hardened persistence, player state machine, logging redaction, proxy/HTTP/TLS transport, HLS parsing, updater lifecycle, and plugin host/SDK (#109, #110).
+- Added `AGENTS.md` architectural guardrails and simplified crate boundaries (`iris-updater` decoupled from `iris-core`, unified `SessionPort`, dismantled `DirtyRegions`) (#104–#108, #111).

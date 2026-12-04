@@ -50,7 +50,7 @@ impl Client {
         )
     }
 
-    fn live(&self) -> Result<(&Hub, &Arc<Inbox>), ErrorCode> {
+    pub(super) fn live(&self) -> Result<(&Hub, &Arc<Inbox>), ErrorCode> {
         match &self.state {
             ClientState::Connected { hub, inbox } => Ok((hub, inbox)),
             ClientState::Unavailable { .. } => Err(ErrorCode::Cancelled),
@@ -720,7 +720,7 @@ impl Client {
         })
     }
 
-    fn queue(&self, command: Command) -> Result<(), ErrorCode> {
+    pub(super) fn queue(&self, command: Command) -> Result<(), ErrorCode> {
         let (hub, inbox) = self.live()?;
         if inbox.is_closed() {
             return Err(ErrorCode::Cancelled);

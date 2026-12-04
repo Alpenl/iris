@@ -1,0 +1,570 @@
+//! Centralized bilingual (`zh-Hans` / `en`) copy for Settings -> Playback,
+//! Subtitles & Audio, and Photo View tabs.
+
+use iris_core::locale::UiLocale;
+use iris_core::settings::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, Hwdec, MouseAction, OnEof,
+    PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel, WheelAction,
+};
+
+// ── Playback tab ──────────────────────────────────────────────────────────────
+
+pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 6] {
+    [
+        (
+            loc.pick("全屏", "Fullscreen"),
+            MouseAction::ToggleFullscreen,
+        ),
+        (
+            loc.pick("播放暂停", "Play / Pause"),
+            MouseAction::TogglePlayback,
+        ),
+        (loc.pick("静音", "Mute"), MouseAction::ToggleMute),
+        (loc.pick("置顶", "Pin"), MouseAction::ToggleAlwaysOnTop),
+        (loc.pick("命令面板", "Palette"), MouseAction::OpenPalette),
+        (loc.pick("无", "None"), MouseAction::None),
+    ]
+}
+
+pub(in crate::ui) const fn on_eof_options(loc: UiLocale) -> [(&'static str, OnEof); 3] {
+    [
+        (loc.pick("停在末帧", "Pause at End"), OnEof::Pause),
+        (loc.pick("播放下一项", "Play Next"), OnEof::Next),
+        (loc.pick("单曲循环", "Loop"), OnEof::Loop),
+    ]
+}
+
+pub(in crate::ui) const fn video_wheel_options(loc: UiLocale) -> [(&'static str, VideoWheel); 4] {
+    [
+        (loc.pick("音量", "Volume"), VideoWheel::Volume),
+        (loc.pick("快进退", "Seek"), VideoWheel::Seek),
+        (loc.pick("倍速", "Speed"), VideoWheel::Speed),
+        (loc.pick("无", "None"), VideoWheel::None),
+    ]
+}
+
+pub(in crate::ui) const fn ctrl_wheel_options(loc: UiLocale) -> [(&'static str, WheelAction); 5] {
+    [
+        (loc.pick("缩放", "Zoom"), WheelAction::Zoom),
+        (loc.pick("音量", "Volume"), WheelAction::Volume),
+        (loc.pick("快进退", "Seek"), WheelAction::Seek),
+        (loc.pick("倍速", "Speed"), WheelAction::Speed),
+        (loc.pick("无", "None"), WheelAction::None),
+    ]
+}
+
+pub(in crate::ui) const fn shift_wheel_options(loc: UiLocale) -> [(&'static str, WheelAction); 5] {
+    [
+        (loc.pick("快进退", "Seek"), WheelAction::Seek),
+        (loc.pick("音量", "Volume"), WheelAction::Volume),
+        (loc.pick("倍速", "Speed"), WheelAction::Speed),
+        (loc.pick("缩放", "Zoom"), WheelAction::Zoom),
+        (loc.pick("无", "None"), WheelAction::None),
+    ]
+}
+
+pub(in crate::ui) const fn side_buttons_options(
+    loc: UiLocale,
+) -> [(&'static str, SideButtonsMode); 4] {
+    [
+        (
+            loc.pick("切换上下项", "Prev / Next"),
+            SideButtonsMode::MediaPrevNext,
+        ),
+        (loc.pick("快进退", "Seek"), SideButtonsMode::SeekStep),
+        (loc.pick("调节音量", "Volume"), SideButtonsMode::VolumeStep),
+        (loc.pick("无", "None"), SideButtonsMode::None),
+    ]
+}
+
+pub(in crate::ui) const fn hwdec_options(loc: UiLocale) -> [(&'static str, Hwdec); 2] {
+    [
+        (loc.pick("自动安全", "Auto Safe"), Hwdec::AutoSafe),
+        (loc.pick("软解", "Software"), Hwdec::Off),
+    ]
+}
+
+pub(in crate::ui) const fn deinterlace_options(
+    loc: UiLocale,
+) -> [(&'static str, DeinterlaceMode); 3] {
+    [
+        (
+            iris_app::deinterlace_label_for(loc, DeinterlaceMode::Auto),
+            DeinterlaceMode::Auto,
+        ),
+        (
+            iris_app::deinterlace_label_for(loc, DeinterlaceMode::Yes),
+            DeinterlaceMode::Yes,
+        ),
+        (
+            iris_app::deinterlace_label_for(loc, DeinterlaceMode::No),
+            DeinterlaceMode::No,
+        ),
+    ]
+}
+
+pub(in crate::ui) const fn screenshot_format_options() -> [(&'static str, ScreenshotFormat); 3] {
+    [
+        ("PNG", ScreenshotFormat::Png),
+        ("JPEG", ScreenshotFormat::Jpg),
+        ("WebP", ScreenshotFormat::Webp),
+    ]
+}
+
+pub(in crate::ui) fn screenshot_dir_desc(loc: UiLocale, dir: &str) -> String {
+    if dir.is_empty() {
+        loc.pick(
+            "当前：系统默认目录（Pictures / Desktop）",
+            "Current: System default folder (Pictures / Desktop)",
+        )
+        .to_owned()
+    } else {
+        match loc {
+            UiLocale::ZhHans => format!("当前：{dir}"),
+            UiLocale::En => format!("Current: {dir}"),
+        }
+    }
+}
+
+pub(in crate::ui) const fn on_eof_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("播完后行为", "End-of-File Action"),
+        loc.pick(
+            "视频播放到片尾时的动作",
+            "Action when video reaches the end",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn seek_step_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("方向键跳转步长", "Arrow Key Seek Step"),
+        loc.pick(
+            "快退快进单步秒数（大幅跳转为 6 倍）",
+            "Seconds per arrow seek (large seek is 6×)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn single_click_pause_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("单击画面暂停 / 播放", "Single-Click to Play / Pause"),
+        loc.pick(
+            "左键单击视频画面切换播放状态",
+            "Toggle playback on left-clicking the video canvas",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn mouse_gestures_section(loc: UiLocale) -> &'static str {
+    loc.pick("鼠标与手势", "Mouse & Gestures")
+}
+
+pub(in crate::ui) const fn video_wheel_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("视频画面滚轮行为", "Video Canvas Scroll Wheel"),
+        loc.pick(
+            "指针在视频画面上方直接滚动滚轮时的响应",
+            "Action when scrolling directly over the video viewport",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn ctrl_wheel_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("Ctrl / ⌘ + 滚轮", "Ctrl / ⌘ + Scroll"),
+        loc.pick(
+            "按住 Ctrl（Windows）或 ⌘（macOS）滚动滚轮时的响应",
+            "Action when scrolling while holding Ctrl (Windows) or ⌘ (macOS)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn shift_wheel_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("Shift + 滚轮", "Shift + Scroll"),
+        loc.pick(
+            "按住 Shift 滚动滚轮时的响应",
+            "Action when scrolling while holding Shift",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn video_dbl_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("视频画面双击", "Video Canvas Double-Click"),
+        loc.pick(
+            "左键双击视频 / 音频画面或空视口时的动作",
+            "Action on double-clicking video, audio canvas, or empty viewport",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn middle_click_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("鼠标中键点击", "Middle Mouse Click"),
+        loc.pick(
+            "在视口上按下鼠标中键时的动作",
+            "Action on middle-clicking the viewport",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn side_buttons_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick(
+            "鼠标侧键（后退 / 前进）",
+            "Mouse Side Buttons (Back / Forward)",
+        ),
+        loc.pick(
+            "按下鼠标侧键时的响应",
+            "Action when pressing mouse back/forward buttons",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn hwdec_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("硬件解码", "Hardware Decoding"),
+        loc.pick(
+            "遇到异常片源花屏时可切换为软解",
+            "Switch to software decoding if unusual files show artifacts",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn deinterlace_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("去隔行 (Deinterlace)", "Deinterlace"),
+        loc.pick(
+            "自动检测并消除隔行扫描视频的锯齿拉丝（不影响 LUT 滤镜链）",
+            "Automatically detect and remove interlacing artifacts without affecting LUT filters",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn resume_playback_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("记住播放进度", "Resume Playback"),
+        loc.pick(
+            "再次打开同一本地或远程视频时从上次位置续播",
+            "Resume from the last saved timestamp when reopening local or remote videos",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn remember_speed_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("启动时恢复倍速", "Remember Playback Speed"),
+        loc.pick(
+            "关闭后每次启动恢复为 1.00× 常速",
+            "When off, resets to 1.00× normal speed on launch",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn screenshot_subs_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("截图包含字幕", "Include Subtitles in Screenshots"),
+        loc.pick(
+            "关闭后截图仅保存原始视频帧画面",
+            "When off, screenshots capture clean video frames only",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn screenshot_format_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("截图保存格式", "Screenshot Format"),
+        loc.pick(
+            "截图输出图像编码格式（PNG 无损、JPEG 体积小、WebP 兼顾清晰度）",
+            "Image format for saved screenshots (lossless PNG, compact JPEG, or WebP)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn screenshot_dir_title(loc: UiLocale) -> &'static str {
+    loc.pick("截图保存目录", "Screenshot Folder")
+}
+
+pub(in crate::ui) const fn choose_folder_btn(loc: UiLocale) -> &'static str {
+    loc.pick("选择目录…", "Choose Folder…")
+}
+
+pub(in crate::ui) const fn shot_dir_reset_toast(loc: UiLocale) -> &'static str {
+    loc.pick("已恢复默认截图目录", "Restored default screenshot folder")
+}
+
+// ── Subtitles & Audio tab ─────────────────────────────────────────────────────
+
+pub(in crate::ui) const fn sub_font_applied_toast(loc: UiLocale) -> &'static str {
+    loc.pick("已应用字幕字体", "Applied subtitle font")
+}
+
+pub(in crate::ui) const fn sub_style_section_label(loc: UiLocale) -> &'static str {
+    loc.pick("字幕样式", "Subtitle Styling")
+}
+
+pub(in crate::ui) const fn reset_sub_style_all_btn(loc: UiLocale) -> &'static str {
+    loc.pick("重置全部样式", "Reset All Styles")
+}
+
+pub(in crate::ui) const fn sub_style_reset_toast(loc: UiLocale) -> &'static str {
+    loc.pick("已恢复默认字幕样式", "Restored default subtitle styling")
+}
+
+pub(in crate::ui) const fn sub_font_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕字体", "Subtitle Font"),
+        loc.pick(
+            "留空使用默认 sans-serif，可填写系统已安装字体家族名",
+            "Leave blank for default sans-serif, or enter an installed font family",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn sub_font_reset_toast(loc: UiLocale) -> &'static str {
+    loc.pick("已恢复默认字幕字体", "Restored default subtitle font")
+}
+
+pub(in crate::ui) const fn sub_font_placeholder(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "默认：sans-serif（例如 PingFang SC / Noto Sans CJK SC）",
+        "Default: sans-serif (e.g. Inter / Noto Sans)",
+    )
+}
+
+pub(in crate::ui) const fn sub_border_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕描边粗细", "Subtitle Outline Width"),
+        loc.pick(
+            "外挂或纯文本字幕的文字描边宽度（0.0–6.0，默认 3.0）",
+            "Outline thickness for external or plain-text subtitles (0.0–6.0, default 3.0)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn sub_shadow_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕阴影偏移", "Subtitle Shadow Offset"),
+        loc.pick(
+            "文字投影偏移距离（0.0–4.0，默认 0.0）",
+            "Drop-shadow offset distance (0.0–4.0, default 0.0)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn sub_back_opacity_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕背景盒不透明度", "Subtitle Background Box Opacity"),
+        loc.pick(
+            "在字幕后方叠加半透明黑色底框以提高亮画面可读性（0%–100%）",
+            "Add a translucent dark backdrop behind subtitles for bright scenes (0%–100%)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn sub_ass_override_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("ASS 特效样式覆盖", "ASS Style Override"),
+        loc.pick(
+            "控制自定义字幕字体与样式是否覆盖 ASS/SSA 字幕原有排版",
+            "Control whether custom font and style settings override ASS/SSA styling",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn ass_override_options(loc: UiLocale) -> [(&'static str, AssOverride); 4] {
+    [
+        (loc.pick("保持原样", "Original"), AssOverride::No),
+        (loc.pick("仅缩放", "Scale Only"), AssOverride::Scale),
+        (loc.pick("覆盖样式", "Force Style"), AssOverride::Force),
+        (loc.pick("去除特效", "Strip All"), AssOverride::Strip),
+    ]
+}
+
+pub(in crate::ui) const fn audio_processing_section(loc: UiLocale) -> &'static str {
+    loc.pick("音频处理", "Audio Processing")
+}
+
+pub(in crate::ui) const fn audio_channels_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("声道输出", "Audio Channels"),
+        loc.pick(
+            "多声道片源在耳机或双扬声器上的安全下混策略",
+            "Safe channel downmix policy for headphones or stereo speakers",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_channels_options(
+    loc: UiLocale,
+) -> [(&'static str, AudioChannelsMode); 3] {
+    [
+        (
+            loc.pick("自动安全", "Auto Safe"),
+            AudioChannelsMode::AutoSafe,
+        ),
+        (
+            iris_app::audio_channels_label_for(loc, AudioChannelsMode::Stereo),
+            AudioChannelsMode::Stereo,
+        ),
+        (
+            iris_app::audio_channels_label_for(loc, AudioChannelsMode::Mono),
+            AudioChannelsMode::Mono,
+        ),
+    ]
+}
+
+pub(in crate::ui) const fn audio_eq_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("音效均衡预设", "Audio EQ Preset"),
+        loc.pick(
+            "内置安全静态音频滤镜，实时调整对白、低频或夜间动态响度",
+            "Built-in safe static audio filters for dialogue clarity, bass, or late-night dynamics",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_eq_options(loc: UiLocale) -> [(&'static str, AudioEqPreset); 5] {
+    [
+        (
+            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::Flat),
+            AudioEqPreset::Flat,
+        ),
+        (
+            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::Voice),
+            AudioEqPreset::Voice,
+        ),
+        (
+            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::BassBoost),
+            AudioEqPreset::BassBoost,
+        ),
+        (
+            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::Cinema),
+            AudioEqPreset::Cinema,
+        ),
+        (loc.pick("夜间响度", "Late Night"), AudioEqPreset::LateNight),
+    ]
+}
+
+pub(in crate::ui) const fn sub_lang_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕优先语言", "Preferred Subtitle Language"),
+        loc.pick(
+            "多字幕轨视频自动选择的语言顺序",
+            "Automatic language priority when videos contain multiple subtitle tracks",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn sub_lang_options(loc: UiLocale) -> [(&'static str, SubLang); 4] {
+    [
+        (loc.pick("简中", "ZH-Hans"), SubLang::ZhHans),
+        (loc.pick("繁中", "ZH-Hant"), SubLang::ZhHant),
+        (loc.pick("英文", "English"), SubLang::En),
+        (loc.pick("自动", "Auto"), SubLang::Auto),
+    ]
+}
+
+pub(in crate::ui) const fn sub_scale_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕字号缩放", "Subtitle Scale"),
+        loc.pick("按比例放大或缩小视频字幕", "Scale video subtitle font size"),
+    )
+}
+
+pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("字幕垂直位置", "Subtitle Vertical Position"),
+        loc.pick(
+            "0% 为画面顶部，100% 为画面底部（默认 100%）",
+            "0% is top of frame, 100% is bottom of frame (default 100%)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn volume_boost_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("音量增益放大至 150%", "Boost Volume Up to 150%"),
+        loc.pick(
+            "开启软件增益以提升低音量片源响度（可能引入轻微削波失真）",
+            "Enable software amplification for quiet sources (may introduce mild clipping)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn pitch_correction_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("变速音调校正", "Speed Pitch Correction"),
+        loc.pick(
+            "倍速播放时保持原始人声音调不变（关闭后随倍速升降调）",
+            "Preserve original vocal pitch during speed changes",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_device_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("默认音频输出设备", "Default Audio Output Device"),
+        loc.pick(
+            "选择音频输出通道，切换立即生效并持久化",
+            "Select audio output device; switches live and persists",
+        ),
+    )
+}
+
+pub(in crate::ui) fn audio_device_toast(loc: UiLocale, device: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("音频输出 · {device}"),
+        UiLocale::En => format!("Audio Output · {device}"),
+    }
+}
+
+// ── Photo View tab ────────────────────────────────────────────────────────────
+
+pub(in crate::ui) const fn photo_default_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("照片默认视图", "Default Photo View"),
+        loc.pick(
+            "打开新照片时的初始缩放模式",
+            "Initial zoom mode when opening a new photo",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn photo_default_options(
+    loc: UiLocale,
+) -> [(&'static str, PhotoDefault); 2] {
+    [
+        (loc.pick("适应窗口", "Fit to Window"), PhotoDefault::Fit),
+        (loc.pick("原始 1:1", "Actual 1:1"), PhotoDefault::Actual),
+    ]
+}
+
+pub(in crate::ui) const fn photo_dbl_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("看图双击行为", "Photo Double-Click Action"),
+        loc.pick(
+            "双击照片时切换原始大小 1:1 或切换全屏",
+            "Toggle 1:1 actual size or fullscreen when double-clicking a photo",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn photo_dbl_options(loc: UiLocale) -> [(&'static str, bool); 2] {
+    [
+        (loc.pick("切换 1:1", "Toggle 1:1"), true),
+        (loc.pick("切换全屏", "Fullscreen"), false),
+    ]
+}
+
+pub(in crate::ui) const fn photo_filmstrip_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("照片底部缩略图条", "Bottom Photo Filmstrip"),
+        loc.pick(
+            "浏览多张照片时在画面下方显示内存缩略图快速跳转",
+            "Show an in-memory thumbnail strip along the bottom when browsing multiple photos",
+        ),
+    )
+}

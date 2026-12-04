@@ -59,13 +59,24 @@ impl WindowShell {
         if self.app.check_for_updates(true, Instant::now()) {
             self.notify_ui(cx);
         } else {
-            self.show_toast("正在执行更新任务，请稍候…", cx);
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick("正在执行更新任务，请稍候…", "Update task already running…"),
+                cx,
+            );
         }
     }
 
     pub(super) fn trigger_update_download(&mut self, cx: &mut Context<Self>) {
         if self.app.download_available_update() {
-            self.show_toast("正在后台下载并校验新版本更新包…", cx);
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick(
+                    "正在后台下载并校验新版本更新包…",
+                    "Downloading and verifying update in background…",
+                ),
+                cx,
+            );
             self.notify_ui(cx);
         } else if let UpdaterState::Available { info, .. } = self.app.updater_state() {
             let url = info.html_url.clone();

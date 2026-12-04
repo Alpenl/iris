@@ -1,0 +1,572 @@
+//! Dev-only (`debug_assertions` or `feature = "devtools"`) local plugin
+//! directory review and hot-reload with capability/network escalation gating.
+#![cfg(any(debug_assertions, feature = "devtools"))]
+
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use iris_api::v2::{Capability, ErrorCode};
+use iris_base::rt::CancelToken;
+
+use super::{Approval, Installed, Installer, Review, random_identity};
+use crate::{
+    package::{PACKAGE_LIMIT, Package, Provenance, open_regular_nofollow, read_bounded},
+    services::Resources,
+};
+
+pub(crate) enum DevReloadDecision {
+    Applied {
+        installed: Box<Installed>,
+        version: String,
+    },
+    Escalated {
+        plugin_id: String,
+        version: String,
+        new_permissions: Vec<Capability>,
+        network_changed: bool,
+        prior_manifest_unavailable: bool,
+        review: Box<Review>,
+    },
+}
+
+struct StagingFileGuard(PathBuf);
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+pub(crate) fn load_dev_candidate(path: &Path) -> Result<(Package, Vec<u8>), ErrorCode> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
+    if meta.file_type().is_symlink() {
+        return Err(ErrorCode::Unsupported);
+    }
+    if meta.is_dir() {
+        let package = Package::from_dev_dir(path)?;
+        let bytes = package.to_stored_zip()?;
+        Ok((package, bytes))
+    } else if meta.is_file() {
+        let file = open_regular_nofollow(path)?;
+        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
+        let package = Package::from_zip(&bytes, Provenance::User)?;
+        Ok((package, bytes))
+    } else {
+        Err(ErrorCode::Unsupported)
+    }
+}
+
+impl Installer {
+    /// Validates, Wasm-compiles, and builds a standard Host Permission [`Review`]
+    /// from a local dev plugin directory or `.irisplugin` file.
+    pub(crate) fn review_dev_path(
+        &self,
+        path: &Path,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<Review, ErrorCode> {
+        if cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        let (_package, bytes) = load_dev_candidate(path)?;
+        self.build_dev_review(&bytes, resources, cancel)
+    }
+
+    fn build_dev_review(
+        &self,
+        bytes: &[u8],
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<Review, ErrorCode> {
+        if cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        let staging_dir = self.root.join("dev-staging");
+        std::fs::create_dir_all(&staging_dir).map_err(|_| ErrorCode::IoError)?;
+        let staging_path = staging_dir.join(format!("{}.irisplugin", random_identity()?));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let _guard = StagingFileGuard(staging_path.clone());
+        let mut file = options
+            .open(&staging_path)
+            .map_err(|_| ErrorCode::IoError)?;
+        file.write_all(bytes).map_err(|_| ErrorCode::IoError)?;
+        file.sync_all().map_err(|_| ErrorCode::IoError)?;
+        drop(file);
+        Review::read(&staging_path, self, resources, cancel)
+    }
+
+    /// Validates, Wasm-compiles, and hot-reloads an already-installed user plugin
+    /// from a local dev directory (or `.irisplugin` file) when permissions and
+    /// static network rules have not expanded; otherwise returns
+    /// [`DevReloadDecision::Escalated`] holding a pre-compiled [`Review`].
+    pub(crate) fn apply_or_review_dev_reload(
+        &self,
+        expected_plugin_id: &str,
+        path: &Path,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<DevReloadDecision, ErrorCode> {
+        if cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        if !iris_api::is_valid_id(expected_plugin_id) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if self.is_bundled(expected_plugin_id) {
+            return Err(ErrorCode::Denied);
+        }
+        let (package, bytes) = load_dev_candidate(path)?;
+        let plugin_id = package.manifest.id.clone();
+        if plugin_id != expected_plugin_id {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if self.is_bundled(&plugin_id) {
+            return Err(ErrorCode::Denied);
+        }
+        let prior = self.record(&plugin_id)?.ok_or(ErrorCode::StaleHandle)?;
+        let prior_manifest = self.read_prior_manifest(&prior);
+        let new_permissions: Vec<Capability> = package
+            .manifest
+            .permissions
+            .iter()
+            .copied()
+            .filter(|cap| !prior.grants.contains(cap))
+            .collect();
+        let network_changed = prior.network != package.manifest.network;
+        let prior_manifest_unavailable = prior_manifest.is_none();
+
+        if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
+            let version = package.manifest.version.clone();
+            drop(package);
+            let mut review = self.build_dev_review(&bytes, resources, cancel)?;
+            review.bind_github_upgrade_previous(prior);
+            return Ok(DevReloadDecision::Escalated {
+                plugin_id,
+                version,
+                new_permissions,
+                network_changed,
+                prior_manifest_unavailable,
+                review: Box::new(review),
+            });
+        }
+
+        // Compile and verify Wasm bytecode BEFORE modifying installation state on disk.
+        if let Some(wasm) = package.wasm() {
+            let _ = resources.engine.compile(wasm, cancel)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+
+        let grants: BTreeSet<Capability> = prior
+            .grants
+            .iter()
+            .copied()
+            .filter(|cap| package.manifest.permissions.contains(cap))
+            .collect();
+        let version = package.manifest.version.clone();
+        let digest = package.digest;
+        let network = prior.network.clone();
+        let prev_pin = Some((prior.installation_id.clone(), prior.digest));
+        drop(package);
+
+        let (installed, _) = self.install_reviewed_with_github(
+            &bytes,
+            Approval {
+                digest,
+                grants,
+                network,
+                previous: prev_pin,
+            },
+            false,
+            None,
+            Some(&Some(prior)),
+            None,
+        )?;
+        Ok(DevReloadDecision::Applied {
+            installed: Box::new(installed),
+            version,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_api::v2::{HostRule, MESSAGE_LIMIT, NetworkDeclaration};
+
+    struct DevRig {
+        installer: Installer,
+        resources: Resources,
+        root: PathBuf,
+    }
+
+    impl DevRig {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("iris-dev-sideload-{}", random_identity().unwrap()));
+            std::fs::create_dir_all(&root).unwrap();
+            let resources = Resources::new().unwrap();
+            let installer = Installer::new(root.join("plugins"), resources.ledger.clone());
+            Self {
+                installer,
+                resources,
+                root,
+            }
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let p = self.root.join(name);
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        }
+    }
+
+    impl Drop for DevRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn minimal_wasm(marker: i32) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") 1 4)
+                (func (export "iris_abi_version") (result i32) i32.const 2)
+                (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "iris_dealloc") (param i32 i32))
+                (func (export "iris_on_event") (param i32 i32) (result i64)
+                    (drop (i32.const {marker}))
+                    i64.const 0)
+            )"#
+        ))
+        .unwrap()
+    }
+
+    fn write_dev_plugin(
+        dir: &Path,
+        id: &str,
+        version: &str,
+        permissions: &[&str],
+        network: Option<NetworkDeclaration>,
+        wasm_marker: i32,
+    ) {
+        let mut manifest = serde_json::json!({
+            "id": id,
+            "name": "Dev Test Plugin",
+            "version": version,
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": permissions,
+        });
+        if let Some(net) = network {
+            manifest["network"] = serde_json::to_value(net).unwrap();
+        }
+        std::fs::write(
+            dir.join("plugin.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("plugin.wasm"), minimal_wasm(wasm_marker)).unwrap();
+    }
+
+    #[test]
+    fn from_dev_dir_rejects_symlinks_reserved_ids_stray_files_and_oversized_entries() {
+        let rig = DevRig::new();
+
+        // Valid dev dir with assets roundtrips digest identically with stored zip.
+        let good = rig.dir("good");
+        write_dev_plugin(&good, "vendor.demo", "0.1.0", &["ui_status"], None, 1);
+        std::fs::create_dir_all(good.join("assets")).unwrap();
+        std::fs::write(good.join("assets/readme.txt"), b"hello").unwrap();
+        let pkg = Package::from_dev_dir(&good).unwrap();
+        let zipped = pkg.to_stored_zip().unwrap();
+        let from_zip = Package::from_zip(&zipped, Provenance::User).unwrap();
+        assert_eq!(pkg.digest, from_zip.digest);
+
+        // Reserved iris.* ID is rejected under User provenance.
+        let official = rig.dir("official");
+        write_dev_plugin(&official, "iris.fake", "0.1.0", &[], None, 1);
+        assert!(matches!(
+            Package::from_dev_dir(&official),
+            Err(ErrorCode::Denied)
+        ));
+
+        // Stray non-package file is rejected.
+        let stray = rig.dir("stray");
+        write_dev_plugin(&stray, "vendor.stray", "0.1.0", &[], None, 1);
+        std::fs::write(stray.join("Cargo.toml"), b"[package]\n").unwrap();
+        assert!(matches!(
+            Package::from_dev_dir(&stray),
+            Err(ErrorCode::Unsupported)
+        ));
+
+        // Reserved Windows stem in assets is rejected by validate_path.
+        let bad_path = rig.dir("bad-path");
+        write_dev_plugin(&bad_path, "vendor.badpath", "0.1.0", &[], None, 1);
+        std::fs::create_dir_all(bad_path.join("assets")).unwrap();
+        std::fs::write(bad_path.join("assets/CON.txt"), b"x").unwrap();
+        assert!(matches!(
+            Package::from_dev_dir(&bad_path),
+            Err(ErrorCode::InvalidArgument)
+        ));
+
+        // Oversized manifest exceeds MESSAGE_LIMIT.
+        let huge = rig.dir("huge");
+        std::fs::write(huge.join("plugin.json"), vec![b' '; MESSAGE_LIMIT + 1]).unwrap();
+        std::fs::write(huge.join("plugin.wasm"), minimal_wasm(1)).unwrap();
+        assert!(matches!(
+            Package::from_dev_dir(&huge),
+            Err(ErrorCode::QuotaExceeded)
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink inside assets/ is rejected.
+            let linked_asset = rig.dir("linked-asset");
+            write_dev_plugin(&linked_asset, "vendor.sym1", "0.1.0", &[], None, 1);
+            std::fs::create_dir_all(linked_asset.join("assets")).unwrap();
+            let outside = rig.root.join("outside.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            symlink(&outside, linked_asset.join("assets/escape.txt")).unwrap();
+            assert!(matches!(
+                Package::from_dev_dir(&linked_asset),
+                Err(ErrorCode::Unsupported)
+            ));
+
+            // Symlink as plugin.wasm is rejected.
+            let linked_wasm = rig.dir("linked-wasm");
+            write_dev_plugin(&linked_wasm, "vendor.sym2", "0.1.0", &[], None, 1);
+            std::fs::remove_file(linked_wasm.join("plugin.wasm")).unwrap();
+            symlink(&outside, linked_wasm.join("plugin.wasm")).unwrap();
+            assert!(matches!(
+                Package::from_dev_dir(&linked_wasm),
+                Err(ErrorCode::Unsupported)
+            ));
+
+            // Symlink as root dev dir is rejected.
+            let linked_root = rig.root.join("linked-root");
+            symlink(&good, &linked_root).unwrap();
+            assert!(matches!(
+                Package::from_dev_dir(&linked_root),
+                Err(ErrorCode::Unsupported)
+            ));
+        }
+    }
+
+    #[test]
+    fn dev_reload_preserves_installation_id_on_same_or_shrunk_grants() {
+        let mut rig = DevRig::new();
+        let dev = rig.dir("dev-plugin");
+        write_dev_plugin(
+            &dev,
+            "vendor.hot",
+            "0.1.0",
+            &["read_state", "ui_status"],
+            None,
+            1,
+        );
+
+        // Uninstalled plugin cannot bypass first-install Host Permission Review.
+        assert!(matches!(
+            rig.installer.apply_or_review_dev_reload(
+                "vendor.hot",
+                &dev,
+                &rig.resources,
+                &CancelToken::new(),
+            ),
+            Err(ErrorCode::StaleHandle)
+        ));
+
+        // First install through standard Review.
+        let review = rig
+            .installer
+            .review_dev_path(&dev, &rig.resources, &CancelToken::new())
+            .unwrap();
+        let grants = BTreeSet::from([Capability::ReadState, Capability::UiStatus]);
+        let (first, _) = review
+            .approve_with_cleanup(&mut rig.installer, grants, false)
+            .unwrap();
+        assert!(first.github.is_none());
+
+        // Hot-reload updated Wasm with identical grants -> preserves installation_id!
+        write_dev_plugin(
+            &dev,
+            "vendor.hot",
+            "0.1.0",
+            &["read_state", "ui_status"],
+            None,
+            2,
+        );
+        let DevReloadDecision::Applied { installed, version } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.hot", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("expected hot-swap Applied decision");
+        };
+        assert_eq!(version, "0.1.0");
+        assert_eq!(installed.installation_id, first.installation_id);
+        assert_ne!(installed.digest, first.digest);
+        assert_eq!(
+            installed.grants,
+            BTreeSet::from([Capability::ReadState, Capability::UiStatus])
+        );
+
+        // Dropping a permission still hot-swaps and shrinks grants while keeping identity.
+        write_dev_plugin(&dev, "vendor.hot", "0.1.1", &["ui_status"], None, 3);
+        let DevReloadDecision::Applied {
+            installed: shrunk, ..
+        } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.hot", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("expected hot-swap on shrunk grants");
+        };
+        assert_eq!(shrunk.installation_id, first.installation_id);
+        assert_eq!(shrunk.grants, BTreeSet::from([Capability::UiStatus]));
+    }
+
+    #[test]
+    fn dev_reload_escalates_on_permission_expansion_network_change_or_corrupt_prior() {
+        let mut rig = DevRig::new();
+        let dev = rig.dir("dev-escalate");
+        write_dev_plugin(&dev, "vendor.esc", "0.1.0", &["ui_status"], None, 1);
+        let review = rig
+            .installer
+            .review_dev_path(&dev, &rig.resources, &CancelToken::new())
+            .unwrap();
+        let (prior, _) = review
+            .approve_with_cleanup(
+                &mut rig.installer,
+                BTreeSet::from([Capability::UiStatus]),
+                false,
+            )
+            .unwrap();
+
+        // 1. Added permission escalates to Review without mutating installed record.
+        write_dev_plugin(
+            &dev,
+            "vendor.esc",
+            "0.2.0",
+            &["ui_status", "secrets"],
+            None,
+            2,
+        );
+        let DevReloadDecision::Escalated {
+            plugin_id,
+            new_permissions,
+            network_changed,
+            prior_manifest_unavailable,
+            review,
+            ..
+        } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.esc", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("expected permission expansion to escalate");
+        };
+        assert_eq!(plugin_id, "vendor.esc");
+        assert_eq!(new_permissions, vec![Capability::Secrets]);
+        assert!(!network_changed);
+        assert!(!prior_manifest_unavailable);
+        assert_eq!(review.previous(), Some(&prior));
+        assert_eq!(
+            rig.installer.record("vendor.esc").unwrap(),
+            Some(prior.clone())
+        );
+
+        // 2. Network rule change escalates to Review.
+        let net = NetworkDeclaration {
+            net_hosts: vec![HostRule {
+                host: "example.com".into(),
+                schemes: vec!["https".into()],
+                ports: vec![443],
+            }],
+            ..Default::default()
+        };
+        write_dev_plugin(&dev, "vendor.esc", "0.2.0", &["ui_status"], Some(net), 3);
+        let DevReloadDecision::Escalated {
+            new_permissions,
+            network_changed,
+            ..
+        } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.esc", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("expected network change to escalate");
+        };
+        assert!(new_permissions.is_empty());
+        assert!(network_changed);
+        assert_eq!(
+            rig.installer.record("vendor.esc").unwrap(),
+            Some(prior.clone())
+        );
+
+        // 3. Mismatched manifest ID and invalid Wasm fail before modifying disk.
+        write_dev_plugin(&dev, "vendor.other", "0.2.0", &["ui_status"], None, 4);
+        assert!(matches!(
+            rig.installer.apply_or_review_dev_reload(
+                "vendor.esc",
+                &dev,
+                &rig.resources,
+                &CancelToken::new(),
+            ),
+            Err(ErrorCode::InvalidArgument)
+        ));
+        write_dev_plugin(&dev, "vendor.esc", "0.2.0", &["ui_status"], None, 4);
+        std::fs::write(dev.join("plugin.wasm"), b"not-wasm").unwrap();
+        assert!(
+            rig.installer
+                .apply_or_review_dev_reload(
+                    "vendor.esc",
+                    &dev,
+                    &rig.resources,
+                    &CancelToken::new(),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            rig.installer.record("vendor.esc").unwrap(),
+            Some(prior.clone())
+        );
+
+        // 4. Corrupt prior archive forces escalation (fail-closed).
+        write_dev_plugin(&dev, "vendor.esc", "0.2.0", &["ui_status"], None, 5);
+        std::fs::write(
+            rig.root.join("plugins/objects").join(&prior.object),
+            b"corrupted",
+        )
+        .unwrap();
+        let DevReloadDecision::Escalated {
+            prior_manifest_unavailable,
+            ..
+        } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.esc", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("expected corrupt prior to escalate");
+        };
+        assert!(prior_manifest_unavailable);
+    }
+}

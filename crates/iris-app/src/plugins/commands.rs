@@ -10,7 +10,6 @@ use iris_core::media_uri::MediaUri;
 use super::PluginController;
 use super::ports::{
     OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
-    error_code_label,
 };
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PluginSourceView, SOURCE_TIMEOUT,
@@ -45,7 +44,8 @@ impl PluginController {
                 }
             }
         }
-        out.push_toast(format!("数据源错误 · {message}"), false);
+        let prefix = self.locale.pick("数据源错误", "Source Error");
+        out.push_toast(format!("{prefix} · {message}"), false);
         (true, out)
     }
 
@@ -56,12 +56,11 @@ impl PluginController {
         request_id: Id,
     ) -> PluginBatchOutcome {
         let _ = self.window.cancel_request(plugin_id, request_id);
-        let (_, out) = self.handle_source_error(
-            active_source,
-            plugin_id,
-            request_id,
-            "数据源请求超时".into(),
-        );
+        let msg = self
+            .locale
+            .pick("数据源请求超时", "Source request timed out")
+            .into();
+        let (_, out) = self.handle_source_error(active_source, plugin_id, request_id, msg);
         out
     }
 
@@ -84,7 +83,13 @@ impl PluginController {
             .find(|(pid, _, s)| *pid == plugin_id && s.id == source_id)
         else {
             out.merge(self.cancel_requests_for(active_source, Some(plugin_id), Some(source_id)));
-            out.push_toast("该插件数据源未启用或不可用", false);
+            out.push_toast(
+                self.locale.pick(
+                    "该插件数据源未启用或不可用",
+                    "This plugin source is disabled or unavailable",
+                ),
+                false,
+            );
             return (false, out);
         };
         let (pid, pname, sname, supports_search, auth_cmd) = (
@@ -138,8 +143,14 @@ impl PluginController {
             Err(error) => {
                 log::warn!("browse request rejected for {pid}: {error:?}");
                 out.domain.catalog_changed = true;
+                let prefix = self
+                    .locale
+                    .pick("目录请求未能提交", "Browse request rejected");
                 out.push_toast(
-                    format!("目录请求未能提交 · {}", error_code_label(error)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(self.locale, error)
+                    ),
                     true,
                 );
                 return (false, out);
@@ -203,8 +214,14 @@ impl PluginController {
         };
         if let Err(error) = precheck {
             log::warn!("resolve precheck rejected for {plugin_id}: {error:?}");
+            let prefix = self
+                .locale
+                .pick("解析请求未能提交", "Resolve request rejected");
             out.push_toast(
-                format!("解析请求未能提交 · {}", error_code_label(error)),
+                format!(
+                    "{prefix} · {}",
+                    crate::i18n::error_code_label(self.locale, error)
+                ),
                 true,
             );
             return out;
@@ -252,8 +269,14 @@ impl PluginController {
             }
             Err(error) => {
                 log::warn!("resolve request rejected for {plugin_id}: {error:?}");
+                let prefix = self
+                    .locale
+                    .pick("解析请求未能提交", "Resolve request rejected");
                 out.push_toast(
-                    format!("解析请求未能提交 · {}", error_code_label(error)),
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(self.locale, error)
+                    ),
                     true,
                 );
             }
@@ -334,7 +357,11 @@ impl PluginController {
         let len = self.stream.playlist.len() as isize;
         if !wrap && !(0..len).contains(&next) {
             let mut out = PluginBatchOutcome::default();
-            out.push_toast("已播完插件播放列表", false);
+            out.push_toast(
+                self.locale
+                    .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                false,
+            );
             return Some(out);
         }
         let item = self.stream.playlist[next.rem_euclid(len) as usize].clone();
@@ -357,7 +384,7 @@ impl PluginController {
         now: Instant,
     ) -> (OpenUrlOutcome, PluginBatchOutcome) {
         let mut out = PluginBatchOutcome::default();
-        let chosen = match select_url_resolver(&self.window, url, selected) {
+        let chosen = match select_url_resolver(&self.window, url, selected, self.locale) {
             Ok(chosen) => chosen,
             Err(validation) => return (validation, out),
         };
@@ -382,7 +409,11 @@ impl PluginController {
         out.merge(adv_out);
         if !advanced {
             return (
-                OpenUrlOutcome::ValidationError("媒体切换暂未完成".into()),
+                OpenUrlOutcome::ValidationError(
+                    self.locale
+                        .pick("媒体切换暂未完成", "Media switch incomplete")
+                        .into(),
+                ),
                 out,
             );
         }
@@ -407,10 +438,13 @@ impl PluginController {
             }
             Err(error) => {
                 log::warn!("resolve_url failed for {plugin}: {error:?}");
+                let prefix = self
+                    .locale
+                    .pick("解析请求未能提交", "Resolve request rejected");
                 (
                     OpenUrlOutcome::ValidationError(format!(
-                        "解析请求未能提交 · {}",
-                        error_code_label(error)
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(self.locale, error)
                     )),
                     out,
                 )

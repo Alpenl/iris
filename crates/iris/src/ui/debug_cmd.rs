@@ -1,7 +1,7 @@
 //! Handler for the local `IRIS_CONTROL` debug / devtools pipe commands,
 //! delegating headless diagnostic snapshots & debug commands to [`iris_app::AppModel`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{Context, Window, px, size};
 
@@ -132,6 +132,41 @@ impl WindowShell {
                         eprintln!("[iris/control] sim_device_reset ok");
                     } else {
                         eprintln!("[iris/control] sim_device_reset unsupported");
+                    }
+                }
+            }
+            "plugin_dev_open" => {
+                if arg.is_empty() {
+                    eprintln!("[iris/control] plugin_dev_open failed: missing path");
+                } else {
+                    let (res, out) = self.app.debug_dev_review_path(PathBuf::from(arg));
+                    self.apply_plugin_outcome(out, None, cx);
+                    match res {
+                        Ok(id) => {
+                            eprintln!("[iris/control] plugin_dev_open {arg} ok review={}", id.0)
+                        }
+                        Err(e) => eprintln!("[iris/control] plugin_dev_open {arg} failed: {e:?}"),
+                    }
+                }
+            }
+            "plugin_reload" => {
+                let mut it = arg.splitn(2, char::is_whitespace);
+                let plugin_id = it.next().unwrap_or("").trim();
+                let path = it
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                if plugin_id.is_empty() {
+                    eprintln!("[iris/control] plugin_reload failed: missing plugin_id");
+                } else {
+                    let (res, out) = self.app.debug_dev_reload_plugin(plugin_id, path);
+                    self.apply_plugin_outcome(out, None, cx);
+                    match res {
+                        Ok(()) => eprintln!("[iris/control] plugin_reload {plugin_id} ok"),
+                        Err(e) => {
+                            eprintln!("[iris/control] plugin_reload {plugin_id} failed: {e:?}")
+                        }
                     }
                 }
             }

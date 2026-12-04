@@ -1,0 +1,129 @@
+//! Deterministic in-memory [`Host`] test harness and event constructors for
+//! native (`cfg(not(target_arch = "wasm32"))`) plugin unit tests.
+
+use crate::client::Host;
+use iris_api::v2::{ErrorCode, Generation, HostEvent, Id, Role, task::Task};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Portable in-memory [`Host`] double recording submitted tasks, blobs, and
+/// closed handles for deterministic guest state-machine tests.
+#[derive(Default)]
+pub struct MockHost {
+    pub next: u64,
+    pub tasks: VecDeque<(Id, Task)>,
+    pub closed: Vec<Id>,
+    pub blobs: BTreeMap<Id, Vec<u8>>,
+    pub random_fill: u8,
+    pub clock_ms: u64,
+}
+
+impl MockHost {
+    pub fn with_random_fill(fill: u8) -> Self {
+        Self {
+            random_fill: fill,
+            ..Self::default()
+        }
+    }
+
+    /// Pop the next queued task, panicking with a clear message if none was submitted.
+    pub fn pop(&mut self) -> (Id, Task) {
+        self.tasks.pop_front().expect("expected asynchronous task")
+    }
+
+    pub fn pop_task(&mut self) -> Option<(Id, Task)> {
+        self.tasks.pop_front()
+    }
+
+    pub fn insert_blob(&mut self, id: Id, bytes: impl Into<Vec<u8>>) {
+        self.blobs.insert(id, bytes.into());
+    }
+
+    pub fn take_all_tasks(&mut self) -> Vec<(Id, Task)> {
+        self.tasks.drain(..).collect()
+    }
+}
+
+impl Host for MockHost {
+    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+        self.next += 1;
+        let id = Id(self.next);
+        self.tasks.push_back((id, task.clone()));
+        Ok(id)
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+        self.next += 1;
+        let id = Id(self.next);
+        self.blobs.insert(id, bytes.to_vec());
+        Ok(id)
+    }
+
+    fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+        self.blobs.remove(&id).ok_or(ErrorCode::StaleHandle)
+    }
+
+    fn close(&mut self, id: Id) {
+        self.closed.push(id);
+        self.blobs.remove(&id);
+    }
+
+    fn random(&mut self, bytes: &mut [u8]) -> Result<(), ErrorCode> {
+        bytes.fill(self.random_fill);
+        Ok(())
+    }
+
+    fn clock(&mut self, _monotonic: bool) -> Result<Id, ErrorCode> {
+        Ok(Id(self.clock_ms))
+    }
+}
+
+/// Wrap `body` in a [`HostEvent::Window`] envelope for `window` and `generation`.
+pub fn scoped_event(
+    window: u64,
+    generation: Generation,
+    body: HostEvent<Value>,
+) -> HostEvent<Value> {
+    HostEvent::Window {
+        window: Id(window),
+        generation,
+        body: Box::new(body),
+    }
+}
+
+/// Construct a successful [`HostEvent::Completed`] event carrying `{"ok": ok}`.
+pub fn completed_ok(operation_id: Id, ok: Value) -> HostEvent<Value> {
+    HostEvent::Completed {
+        operation_id,
+        generation: Generation::default(),
+        result: json!({ "ok": ok }),
+    }
+}
+
+/// Construct a failed [`HostEvent::Completed`] event carrying `{"error": ...}`.
+pub fn completed_err(operation_id: Id, code: ErrorCode, message: Option<&str>) -> HostEvent<Value> {
+    HostEvent::Completed {
+        operation_id,
+        generation: Generation::default(),
+        result: json!({
+            "error": {
+                "code": code as i32,
+                "message": message,
+            }
+        }),
+    }
+}
+
+/// Construct a minimal [`HostEvent::Init`] event for tests.
+pub fn init_event(role: Role) -> HostEvent<Value> {
+    HostEvent::Init {
+        protocol: iris_api::PROTOCOL_VERSION,
+        abi: iris_api::v2::ABI_VERSION,
+        host_version: "0.0.1".into(),
+        role,
+        generation: Generation::default(),
+        capabilities: BTreeSet::new(),
+        features: BTreeSet::new(),
+        snapshot: None,
+    }
+}

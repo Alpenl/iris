@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use iris_api::v2::ErrorCode;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, Store};
+use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, QueueStoreError, Store};
 
 use super::CatalogController;
 use crate::plugins::{
@@ -218,6 +218,17 @@ impl CatalogController {
         );
     }
 
+    /// Atomically persists pending `PlayQueue` changes to `queue.json` (fail-closed if corrupt).
+    pub fn save_queue(&mut self) -> Result<bool, QueueStoreError> {
+        let res = self.queue_store.sync_from_queue(&self.queue);
+        if let Err(err) = &res
+            && *err != QueueStoreError::WriteBlocked
+        {
+            log::warn!("saving persistent queue failed: {err}");
+        }
+        res
+    }
+
     fn save_progress_with(
         &mut self,
         progress: Option<PlayerProgress>,
@@ -232,6 +243,7 @@ impl CatalogController {
         if self.store.is_dirty() {
             save(&mut self.store);
         }
+        let _ = self.save_queue();
         self.last_save = now;
     }
 
@@ -292,6 +304,22 @@ impl CatalogController {
     pub fn clear_recent(&mut self) {
         self.store.clear_recent();
         self.reconcile_plugin_store_edits();
+    }
+
+    pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
+        let removed = self.store.remove_recent(uri);
+        self.reconcile_plugin_store_edits();
+        removed
+    }
+
+    pub fn prune_missing_local_records(&mut self) -> usize {
+        let pruned = self.store.prune_missing_local_records();
+        self.reconcile_plugin_store_edits();
+        pruned
+    }
+
+    pub(crate) fn locations_mut(&mut self) -> &mut iris_core::bookmarks::LocationStore {
+        &mut self.locations
     }
 
     pub fn resume_for_local(&self, resume_playback: bool, target: Option<&Path>) -> f64 {

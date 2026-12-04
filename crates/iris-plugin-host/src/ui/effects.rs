@@ -40,6 +40,10 @@ pub enum ActionKind {
     Player(PlayerCommand),
     StepQueue { delta: isize },
     ToggleFavorite,
+    CycleAspect,
+    TakeScreenshot,
+    ToggleFullscreen,
+    ActivatePreset { id: String },
     ShowToast { message: String },
     RefreshSource { source_id: String },
     Enhancement(EnhancementRequest),
@@ -94,6 +98,18 @@ pub(super) fn classify_command(
             end: *end,
         }),
         HostCommand::ClearAbLoop => ActionKind::Player(PlayerCommand::ClearAbLoop),
+        HostCommand::SelectSubtitleTrack { id } => {
+            ActionKind::Player(PlayerCommand::SelectSubtitle(*id))
+        }
+        HostCommand::SelectAudioTrack { id } => ActionKind::Player(PlayerCommand::SelectAudio(*id)),
+        HostCommand::ToggleSubtitles => ActionKind::Player(PlayerCommand::ToggleSubtitles),
+        HostCommand::SetSubtitleDelay { seconds } => {
+            ActionKind::Player(PlayerCommand::SetSubDelay(*seconds))
+        }
+        HostCommand::CycleAspect => ActionKind::CycleAspect,
+        HostCommand::TakeScreenshot => ActionKind::TakeScreenshot,
+        HostCommand::ToggleFullscreen => ActionKind::ToggleFullscreen,
+        HostCommand::ActivatePreset { id } => ActionKind::ActivatePreset { id: id.clone() },
         HostCommand::OpenNext => ActionKind::StepQueue { delta: 1 },
         HostCommand::OpenPrevious => ActionKind::StepQueue { delta: -1 },
         HostCommand::ToggleFavorite => ActionKind::ToggleFavorite,

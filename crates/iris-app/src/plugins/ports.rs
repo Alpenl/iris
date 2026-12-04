@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use iris_api::v2::{ErrorCode, Id};
+use iris_core::locale::UiLocale;
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::DirtySlots;
@@ -19,22 +20,12 @@ pub const DEFAULT_PLUGIN_MEDIA_TITLE: &str = "插件媒体";
 
 /// Localized user-facing description for a protocol-2 [`ErrorCode`].
 pub const fn error_code_label(code: ErrorCode) -> &'static str {
-    match code {
-        ErrorCode::AuthFailed => "鉴权失败或播放源拒绝访问",
-        ErrorCode::Denied => "播放地址或权限被策略拒绝",
-        ErrorCode::QuotaExceeded => "插件资源配额不足",
-        ErrorCode::Timeout => "请求超时",
-        ErrorCode::IoError => "网络或文件读取失败",
-        ErrorCode::StaleHandle => "会话已过期，请重试",
-        ErrorCode::Unsupported => "不支持的媒体格式或操作",
-        ErrorCode::Backpressure => "请求过于频繁，请稍后重试",
-        ErrorCode::Cancelled => "操作已取消",
-        ErrorCode::InvalidArgument => "参数格式无效",
-        ErrorCode::RangeInvalid => "分片范围无效",
-        ErrorCode::BadState => "插件状态异常，请重试",
-        ErrorCode::OutOfWindow => "请求超出当前播放窗口范围",
-        ErrorCode::Internal => "插件内部错误",
-    }
+    crate::i18n::error_code_label(UiLocale::ZhHans, code)
+}
+
+/// Locale-parameterized user-facing description for a protocol-2 [`ErrorCode`].
+pub const fn error_code_label_for(locale: UiLocale, code: ErrorCode) -> &'static str {
+    crate::i18n::error_code_label(locale, code)
 }
 
 /// Disjoint sibling domain state borrowed while executing [`super::PluginController`] operations.
@@ -103,6 +94,11 @@ pub enum PluginSideEffect {
     RefreshSource {
         plugin_id: String,
         source_id: String,
+    },
+    TakeScreenshot,
+    ToggleFullscreen,
+    ActivatePreset {
+        id: String,
     },
     OpenExternalUrl(String),
     ScheduleBrowseTimeout {

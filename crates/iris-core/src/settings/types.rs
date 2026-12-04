@@ -1,0 +1,552 @@
+//! Value enums, bounds constants, and `settings.conf` enum serialization mappings.
+
+use serde::{Deserialize, Serialize};
+
+use crate::library::{SortBy, SortOrder};
+use crate::locale::AppLocale;
+
+pub const MIN_SPEED: f64 = 0.25;
+pub const MAX_SPEED: f64 = 4.0;
+
+pub const DEFAULT_SUB_SCALE: f64 = 1.0;
+pub const MIN_SUB_SCALE: f64 = 0.5;
+pub const MAX_SUB_SCALE: f64 = 2.5;
+
+pub const DEFAULT_SUB_POS: i64 = 100;
+pub const MIN_SUB_POS: i64 = 0;
+pub const MAX_SUB_POS: i64 = 100;
+
+pub const MAX_SUB_FONT_LEN: usize = 128;
+
+pub const DEFAULT_SUB_BORDER_SIZE: f64 = 3.0;
+pub const MIN_SUB_BORDER_SIZE: f64 = 0.0;
+pub const MAX_SUB_BORDER_SIZE: f64 = 6.0;
+
+pub const DEFAULT_SUB_SHADOW_OFFSET: f64 = 0.0;
+pub const MIN_SUB_SHADOW_OFFSET: f64 = 0.0;
+pub const MAX_SUB_SHADOW_OFFSET: f64 = 4.0;
+
+pub const DEFAULT_SUB_BACK_OPACITY: u8 = 0;
+pub const MIN_SUB_BACK_OPACITY: u8 = 0;
+pub const MAX_SUB_BACK_OPACITY: u8 = 100;
+
+/// Maps subtitle box opacity (`0..=100%`) deterministically to mpv's `#AARRGGBB` black tint.
+pub fn sub_back_color_hex(opacity_percent: u8) -> String {
+    let clamped = opacity_percent.clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY);
+    let alpha = ((u16::from(clamped) * 255 + 50) / 100) as u8;
+    format!("#{alpha:02X}000000")
+}
+
+pub const DEFAULT_MAX_VOLUME: f64 = 100.0;
+pub const BOOST_MAX_VOLUME: f64 = 150.0;
+
+pub const DEFAULT_FULLSCREEN_HIDE_MS: u64 = 2000;
+pub const MIN_FULLSCREEN_HIDE_MS: u64 = 1000;
+pub const MAX_FULLSCREEN_HIDE_MS: u64 = 10_000;
+
+pub const DEFAULT_DIRECTORY_WIDTH: f32 = 288.;
+pub const MIN_DIRECTORY_WIDTH: f32 = 220.;
+pub const MAX_DIRECTORY_WIDTH: f32 = 520.;
+
+pub const DEFAULT_UI_FONT_SCALE: f32 = 1.0;
+pub const MIN_UI_FONT_SCALE: f32 = 0.85;
+pub const MAX_UI_FONT_SCALE: f32 = 1.35;
+
+pub(super) const DEFAULT_THEME_ID: &str = "graphite";
+pub(super) const DEFAULT_PRESET_ID: &str = "default";
+pub const DEFAULT_LAYOUT_TEMPLATE: &str = "iris_default";
+pub(super) const DEFAULT_AUDIO_DEVICE: &str = "auto";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
+/// What happens when a video reaches its end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnEof {
+    /// Stay on the last frame (Space replays from start).
+    #[default]
+    Pause,
+    /// Advance to the next item in the filtered directory.
+    Next,
+    /// Loop the current video seamlessly.
+    Loop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hwdec {
+    #[default]
+    AutoSafe,
+    Off,
+}
+
+impl Hwdec {
+    pub(crate) fn mpv_value(self) -> &'static str {
+        match self {
+            Hwdec::AutoSafe => "auto-safe",
+            Hwdec::Off => "no",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubLang {
+    #[default]
+    ZhHans,
+    ZhHant,
+    En,
+    Auto,
+}
+
+impl SubLang {
+    pub(crate) fn mpv_slang(self) -> &'static str {
+        match self {
+            SubLang::ZhHans => "zh-Hans,zh-CN,chs,sc,zh,chi,zho,zh-Hant,zh-TW,cht,tc,en,eng",
+            SubLang::ZhHant => "zh-Hant,zh-TW,cht,tc,zh,chi,zho,zh-Hans,zh-CN,chs,sc,en,eng",
+            SubLang::En => "en,eng,zh-Hans,zh-CN,chs,sc,zh,chi,zho",
+            SubLang::Auto => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoWheel {
+    #[default]
+    Volume,
+    Seek,
+    Speed,
+    None,
+}
+
+/// Modifier-assisted wheel action (`Ctrl/⌘ + Wheel`, `Shift + Wheel`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WheelAction {
+    #[default]
+    Zoom,
+    Volume,
+    Seek,
+    Speed,
+    None,
+}
+
+/// Configurable mouse click action (middle-click, video double-click).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAction {
+    None,
+    TogglePlayback,
+    #[default]
+    ToggleFullscreen,
+    ToggleMute,
+    ToggleAlwaysOnTop,
+    OpenPalette,
+}
+
+/// Configurable mouse side-button (Back / Forward) mapping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideButtonsMode {
+    #[default]
+    MediaPrevNext,
+    SeekStep,
+    VolumeStep,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoDefault {
+    #[default]
+    Fit,
+    Actual,
+}
+
+/// Output image format for screenshots (`mpv screenshot-to-file`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotFormat {
+    #[default]
+    Png,
+    Jpg,
+    Webp,
+}
+
+impl ScreenshotFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            ScreenshotFormat::Png => "png",
+            ScreenshotFormat::Jpg => "jpg",
+            ScreenshotFormat::Webp => "webp",
+        }
+    }
+}
+
+/// Viewport anchor for transient OSD pills and toasts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdAnchor {
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomCenter,
+}
+
+/// Controls how mpv applies custom subtitle styling over ASS/SSA subtitles (`sub-ass-override`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssOverride {
+    #[default]
+    No,
+    Scale,
+    Force,
+    Strip,
+}
+
+impl AssOverride {
+    pub const fn mpv_value(self) -> &'static str {
+        match self {
+            AssOverride::No => "no",
+            AssOverride::Scale => "scale",
+            AssOverride::Force => "force",
+            AssOverride::Strip => "strip",
+        }
+    }
+}
+
+/// Hardware/software video deinterlacing mode (`mpv deinterlace`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeinterlaceMode {
+    #[default]
+    Auto,
+    Yes,
+    No,
+}
+
+impl DeinterlaceMode {
+    pub const fn mpv_value(self) -> &'static str {
+        match self {
+            DeinterlaceMode::Auto => "auto",
+            DeinterlaceMode::Yes => "yes",
+            DeinterlaceMode::No => "no",
+        }
+    }
+}
+
+/// Output speaker channel downmix policy (`mpv audio-channels`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioChannelsMode {
+    #[default]
+    AutoSafe,
+    Stereo,
+    Mono,
+}
+
+impl AudioChannelsMode {
+    pub const fn mpv_value(self) -> &'static str {
+        match self {
+            AudioChannelsMode::AutoSafe => "auto-safe",
+            AudioChannelsMode::Stereo => "stereo",
+            AudioChannelsMode::Mono => "mono",
+        }
+    }
+}
+
+/// Safe static FFmpeg `lavfi` audio processing presets (never interpolates user input).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEqPreset {
+    #[default]
+    Flat,
+    Voice,
+    BassBoost,
+    Cinema,
+    LateNight,
+}
+
+impl AudioEqPreset {
+    pub const ALL: [AudioEqPreset; 5] = [
+        AudioEqPreset::Flat,
+        AudioEqPreset::Voice,
+        AudioEqPreset::BassBoost,
+        AudioEqPreset::Cinema,
+        AudioEqPreset::LateNight,
+    ];
+
+    /// Strictly static `lavfi` filter graph string for mpv `af` (empty string clears filters).
+    pub const fn mpv_af(self) -> &'static str {
+        match self {
+            AudioEqPreset::Flat => "",
+            AudioEqPreset::Voice => "lavfi=[highpass=f=100,equalizer=f=2500:t=q:w=1.2:g=4]",
+            AudioEqPreset::BassBoost => "lavfi=[equalizer=f=80:t=q:w=1.0:g=5]",
+            AudioEqPreset::Cinema => {
+                "lavfi=[equalizer=f=70:t=q:w=1.0:g=3,equalizer=f=2500:t=q:w=1.2:g=2,equalizer=f=10000:t=q:w=1.0:g=2]"
+            }
+            AudioEqPreset::LateNight => "lavfi=[dynaudnorm=f=150:g=15:p=0.9:m=10]",
+        }
+    }
+}
+
+/// One-click four-channel video equalizer profiles `(brightness, contrast, saturation, gamma)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoEqProfile {
+    #[default]
+    Standard,
+    Cinema,
+    Vivid,
+    Night,
+    Warm,
+}
+
+impl VideoEqProfile {
+    pub const ALL: [VideoEqProfile; 5] = [
+        VideoEqProfile::Standard,
+        VideoEqProfile::Cinema,
+        VideoEqProfile::Vivid,
+        VideoEqProfile::Night,
+        VideoEqProfile::Warm,
+    ];
+
+    /// Returns `(brightness, contrast, saturation, gamma)` within mpv's `-100..=100` range.
+    pub const fn eq_values(self) -> (i64, i64, i64, i64) {
+        match self {
+            VideoEqProfile::Standard => (0, 0, 0, 0),
+            VideoEqProfile::Cinema => (-3, 8, -4, -4),
+            VideoEqProfile::Vivid => (2, 10, 18, 2),
+            VideoEqProfile::Night => (-10, -4, -6, -8),
+            VideoEqProfile::Warm => (0, 4, 8, -2),
+        }
+    }
+
+    /// Matches an exact `(brightness, contrast, saturation, gamma)` tuple back to a profile.
+    pub fn from_eq_values(
+        brightness: i64,
+        contrast: i64,
+        saturation: i64,
+        gamma: i64,
+    ) -> Option<Self> {
+        let target = (brightness, contrast, saturation, gamma);
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.eq_values() == target)
+    }
+}
+
+/// Client self-update check and download policy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoUpdateMode {
+    /// Automatically check on startup, download and verify in the background, and offer 1-click restart.
+    #[default]
+    AutoDownload,
+    /// Automatically check on startup and notify when a newer release exists without pre-downloading.
+    NotifyOnly,
+    /// Disable automatic startup/periodic update checks (manual check in Settings still works).
+    Off,
+}
+
+/// Conf-file spelling of an enum setting. Every listed name is accepted on load;
+/// the first name listed for a variant is the one written.
+pub(super) trait ConfEnum: Copy + PartialEq + 'static {
+    const NAMES: &'static [(&'static str, Self)];
+
+    fn from_conf(v: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(n, _)| *n == v).map(|(_, x)| *x)
+    }
+
+    fn conf_name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, x)| *x == self)
+            .map_or("", |(n, _)| *n)
+    }
+}
+
+impl ConfEnum for Side {
+    const NAMES: &'static [(&'static str, Self)] = &[("left", Side::Left), ("right", Side::Right)];
+}
+
+impl ConfEnum for OnEof {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("pause", OnEof::Pause),
+        ("next", OnEof::Next),
+        ("loop", OnEof::Loop),
+    ];
+}
+
+impl ConfEnum for Hwdec {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto-safe", Hwdec::AutoSafe),
+        ("no", Hwdec::Off),
+        ("off", Hwdec::Off),
+    ];
+}
+
+impl ConfEnum for SubLang {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("zh-hans", SubLang::ZhHans),
+        ("zh-hant", SubLang::ZhHant),
+        ("en", SubLang::En),
+        ("auto", SubLang::Auto),
+    ];
+}
+
+impl ConfEnum for VideoWheel {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("volume", VideoWheel::Volume),
+        ("seek", VideoWheel::Seek),
+        ("speed", VideoWheel::Speed),
+        ("none", VideoWheel::None),
+    ];
+}
+
+impl ConfEnum for WheelAction {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("zoom", WheelAction::Zoom),
+        ("volume", WheelAction::Volume),
+        ("seek", WheelAction::Seek),
+        ("speed", WheelAction::Speed),
+        ("none", WheelAction::None),
+    ];
+}
+
+impl ConfEnum for MouseAction {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("none", MouseAction::None),
+        ("toggle_playback", MouseAction::TogglePlayback),
+        ("toggle_fullscreen", MouseAction::ToggleFullscreen),
+        ("toggle_mute", MouseAction::ToggleMute),
+        ("toggle_always_on_top", MouseAction::ToggleAlwaysOnTop),
+        ("open_palette", MouseAction::OpenPalette),
+    ];
+}
+
+impl ConfEnum for SideButtonsMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("media_prev_next", SideButtonsMode::MediaPrevNext),
+        ("seek_step", SideButtonsMode::SeekStep),
+        ("volume_step", SideButtonsMode::VolumeStep),
+        ("none", SideButtonsMode::None),
+    ];
+}
+
+impl ConfEnum for PhotoDefault {
+    const NAMES: &'static [(&'static str, Self)] =
+        &[("fit", PhotoDefault::Fit), ("actual", PhotoDefault::Actual)];
+}
+
+impl ConfEnum for ScreenshotFormat {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("png", ScreenshotFormat::Png),
+        ("jpg", ScreenshotFormat::Jpg),
+        ("jpeg", ScreenshotFormat::Jpg),
+        ("webp", ScreenshotFormat::Webp),
+    ];
+}
+
+impl ConfEnum for SortBy {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("name", SortBy::Name),
+        ("modified", SortBy::Modified),
+        ("size", SortBy::Size),
+    ];
+}
+
+impl ConfEnum for SortOrder {
+    const NAMES: &'static [(&'static str, Self)] =
+        &[("asc", SortOrder::Asc), ("desc", SortOrder::Desc)];
+}
+
+impl ConfEnum for OsdAnchor {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("top_center", OsdAnchor::TopCenter),
+        ("top-center", OsdAnchor::TopCenter),
+        ("top_left", OsdAnchor::TopLeft),
+        ("top-left", OsdAnchor::TopLeft),
+        ("top_right", OsdAnchor::TopRight),
+        ("top-right", OsdAnchor::TopRight),
+        ("bottom_center", OsdAnchor::BottomCenter),
+        ("bottom-center", OsdAnchor::BottomCenter),
+    ];
+}
+
+impl ConfEnum for AutoUpdateMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", AutoUpdateMode::AutoDownload),
+        ("auto_download", AutoUpdateMode::AutoDownload),
+        ("notify", AutoUpdateMode::NotifyOnly),
+        ("notify_only", AutoUpdateMode::NotifyOnly),
+        ("off", AutoUpdateMode::Off),
+        ("false", AutoUpdateMode::Off),
+        ("disabled", AutoUpdateMode::Off),
+    ];
+}
+
+impl ConfEnum for AssOverride {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("no", AssOverride::No),
+        ("scale", AssOverride::Scale),
+        ("yes", AssOverride::Scale),
+        ("force", AssOverride::Force),
+        ("strip", AssOverride::Strip),
+    ];
+}
+
+impl ConfEnum for DeinterlaceMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", DeinterlaceMode::Auto),
+        ("yes", DeinterlaceMode::Yes),
+        ("on", DeinterlaceMode::Yes),
+        ("no", DeinterlaceMode::No),
+        ("off", DeinterlaceMode::No),
+    ];
+}
+
+impl ConfEnum for AudioChannelsMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto-safe", AudioChannelsMode::AutoSafe),
+        ("auto_safe", AudioChannelsMode::AutoSafe),
+        ("auto", AudioChannelsMode::AutoSafe),
+        ("stereo", AudioChannelsMode::Stereo),
+        ("mono", AudioChannelsMode::Mono),
+    ];
+}
+
+impl ConfEnum for AudioEqPreset {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("flat", AudioEqPreset::Flat),
+        ("voice", AudioEqPreset::Voice),
+        ("bass_boost", AudioEqPreset::BassBoost),
+        ("bass-boost", AudioEqPreset::BassBoost),
+        ("cinema", AudioEqPreset::Cinema),
+        ("late_night", AudioEqPreset::LateNight),
+        ("late-night", AudioEqPreset::LateNight),
+    ];
+}
+
+impl ConfEnum for AppLocale {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("system", AppLocale::System),
+        ("auto", AppLocale::System),
+        ("zh-hans", AppLocale::ZhHans),
+        ("zh-Hans", AppLocale::ZhHans),
+        ("zh_hans", AppLocale::ZhHans),
+        ("zh-cn", AppLocale::ZhHans),
+        ("zh", AppLocale::ZhHans),
+        ("en", AppLocale::En),
+        ("en-us", AppLocale::En),
+        ("en-US", AppLocale::En),
+    ];
+}

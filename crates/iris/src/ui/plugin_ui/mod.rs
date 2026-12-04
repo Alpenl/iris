@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_api::{SidebarPanel, StatusBadge};
+use iris_api::{RemoteResource, SidebarPanel, StatusBadge};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
@@ -26,6 +26,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let badges: Vec<(String, StatusBadge)> = m
         .plugins()
         .status_badges()
@@ -43,7 +44,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
             let tip_str = badge
                 .tooltip
                 .clone()
-                .unwrap_or_else(|| format!("插件状态 · {pid}"));
+                .unwrap_or_else(|| format!("{} · {pid}", loc.pick("插件状态", "Plugin Status")));
             let status_id = SharedString::from(format!("plugin-status:{}:{pid}:{i}", pid.len()));
             div()
                 .id(status_id)
@@ -85,6 +86,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let panels: Vec<(String, SidebarPanel)> = m
         .plugins()
         .sidebar_panels()
@@ -95,6 +97,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
     let t = ThemeTokens::of(cx);
 
     let mut panel_els: Vec<AnyElement> = Vec::with_capacity(panels.len());
+    let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
     for (pid, panel_data) in panels {
         let mut section_els: Vec<AnyElement> = Vec::with_capacity(panel_data.sections.len());
         for (si, section) in panel_data.sections.into_iter().enumerate() {
@@ -109,6 +112,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
                         section_ix: si,
                         window,
                     },
+                    &mut missing_thumbs,
                     t,
                     cx,
                 ));
@@ -156,6 +160,15 @@ pub(in crate::ui) fn render_plugin_sidebar(
         );
     }
 
+    if !missing_thumbs.is_empty() {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.request_widget_thumbnails(missing_thumbs, cx);
+            });
+        });
+    }
+
     div()
         .id("plugin-sidebar-scroll")
         .flex_1()
@@ -177,13 +190,19 @@ pub(in crate::ui) fn render_plugin_sidebar(
                         div()
                             .text_size(t.text_md)
                             .text_color(t.text_dim)
-                            .child("没有提供侧栏面板的启用插件"),
+                            .child(loc.pick(
+                                "没有提供侧栏面板的启用插件",
+                                "No enabled plugins provide a sidebar panel",
+                            )),
                     )
                     .child(
                         div()
                             .text_size(t.text_sm)
                             .text_color(t.text_faint)
-                            .child("在 设置 → 插件 中启用或添加外部插件"),
+                            .child(loc.pick(
+                                "在 设置 → 插件 中启用或添加外部插件",
+                                "Enable or add plugins in Settings → Plugins",
+                            )),
                     ),
             )
         })
@@ -199,6 +218,7 @@ pub(in crate::ui) fn render_plugin_modal(
     if m.has_host_consent() {
         return None;
     }
+    let loc = m.ui_locale();
     let (pid, modal) = m
         .plugins()
         .active_modal()
@@ -217,19 +237,19 @@ pub(in crate::ui) fn render_plugin_modal(
         .map(|err| SharedString::from(err.to_owned()));
 
     let submit_label = if is_submitting {
-        "处理中…".into()
+        loc.pick("处理中…", "Working…").into()
     } else {
         modal
             .submit_label
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "确认".into())
+            .unwrap_or_else(|| loc.pick("确认", "Confirm").into())
     };
     let cancel_label = modal
         .cancel_label
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "取消".into());
+        .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
 
     let submit_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.submit_active_plugin_modal(w, cx);
@@ -239,6 +259,7 @@ pub(in crate::ui) fn render_plugin_modal(
     });
 
     let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(modal.widgets.len());
+    let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
     for (wi, widget) in modal.widgets.into_iter().enumerate() {
         widget_nodes.push(render_plugin_widget(
             model,
@@ -250,9 +271,18 @@ pub(in crate::ui) fn render_plugin_modal(
                 on_submit: submit_cb.clone(),
                 window,
             },
+            &mut missing_thumbs,
             t,
             cx,
         ));
+    }
+    if !missing_thumbs.is_empty() {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.request_widget_thumbnails(missing_thumbs, cx);
+            });
+        });
     }
 
     let body = div()

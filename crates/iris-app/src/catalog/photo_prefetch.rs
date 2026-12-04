@@ -1,0 +1,281 @@
+//! Bounded 3-slot photo decode/prefetch planner (`[Current, Next, Prev]`) with
+//! deterministic generation fencing and byte-budget LRU eviction.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use super::CatalogController;
+
+/// Default decoded photo surface cache budget (`150 MiB`).
+pub const DEFAULT_PHOTO_CACHE_BYTES: u64 = 150 * 1024 * 1024;
+
+/// Priority slot role in the 3-photo active window (`Current` -> `Next` -> `Prev`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoPrefetchRole {
+    Current,
+    Next,
+    Prev,
+}
+
+/// One target slot in a [`PhotoPrefetchPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoPrefetchSlot {
+    pub path: PathBuf,
+    pub role: PhotoPrefetchRole,
+    pub already_cached: bool,
+}
+
+/// Metadata summary of an already-decoded photo surface held by the UI layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedPhotoEntry {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub last_used_seq: u64,
+}
+
+/// Pure, allocation-bounded prefetch and LRU eviction plan for the active photo folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhotoPrefetchPlan {
+    pub generation: u64,
+    pub targets: Vec<PhotoPrefetchSlot>,
+    pub evict: Vec<PathBuf>,
+}
+
+/// Computes a bounded 3-slot `[Current, Next, Prev]` prefetch plan and LRU eviction list.
+pub fn compute_photo_prefetch_plan(
+    generation: u64,
+    photo_paths: &[PathBuf],
+    filmstrip_index: usize,
+    budget_bytes: u64,
+    cached: &[CachedPhotoEntry],
+) -> PhotoPrefetchPlan {
+    let mut cached_unique: Vec<&CachedPhotoEntry> = Vec::with_capacity(cached.len());
+    let mut seen_cached = HashSet::with_capacity(cached.len());
+    for entry in cached {
+        if seen_cached.insert(entry.path.as_path()) {
+            cached_unique.push(entry);
+        }
+    }
+
+    let mut targets = Vec::with_capacity(3);
+    if !photo_paths.is_empty() {
+        let cur_ix = filmstrip_index.min(photo_paths.len() - 1);
+        let mut candidates = Vec::with_capacity(3);
+        candidates.push((cur_ix, PhotoPrefetchRole::Current));
+        if cur_ix + 1 < photo_paths.len() {
+            candidates.push((cur_ix + 1, PhotoPrefetchRole::Next));
+        }
+        if cur_ix > 0 {
+            candidates.push((cur_ix - 1, PhotoPrefetchRole::Prev));
+        }
+        for (ix, role) in candidates {
+            let path = &photo_paths[ix];
+            if targets.iter().any(|t: &PhotoPrefetchSlot| &t.path == path) {
+                continue;
+            }
+            let already_cached = seen_cached.contains(path.as_path()) && budget_bytes > 0;
+            targets.push(PhotoPrefetchSlot {
+                path: path.clone(),
+                role,
+                already_cached,
+            });
+        }
+    }
+
+    let mut total_bytes: u64 = cached_unique
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+    let mut evict = Vec::new();
+
+    if total_bytes > budget_bytes {
+        let mut non_window: Vec<&CachedPhotoEntry> = cached_unique
+            .iter()
+            .copied()
+            .filter(|e| !targets.iter().any(|t| t.path == e.path))
+            .collect();
+        non_window.sort_by_key(|e| e.last_used_seq);
+        for entry in non_window {
+            if total_bytes <= budget_bytes {
+                break;
+            }
+            total_bytes = total_bytes.saturating_sub(entry.bytes);
+            evict.push(entry.path.clone());
+        }
+
+        // If pinned neighbors alone exceed budget, shed Prev first, then Next; keep Current unless budget == 0.
+        for shed_role in [
+            PhotoPrefetchRole::Prev,
+            PhotoPrefetchRole::Next,
+            PhotoPrefetchRole::Current,
+        ] {
+            if total_bytes <= budget_bytes {
+                break;
+            }
+            if shed_role == PhotoPrefetchRole::Current && budget_bytes > 0 {
+                break;
+            }
+            if let Some(slot) = targets.iter_mut().find(|t| t.role == shed_role)
+                && let Some(entry) = cached_unique.iter().copied().find(|e| e.path == slot.path)
+            {
+                total_bytes = total_bytes.saturating_sub(entry.bytes);
+                slot.already_cached = false;
+                evict.push(entry.path.clone());
+            }
+        }
+    }
+
+    PhotoPrefetchPlan {
+        generation,
+        targets,
+        evict,
+    }
+}
+
+impl CatalogController {
+    /// Returns the deterministic 3-slot `[Current, Next, Prev]` prefetch and LRU eviction plan
+    /// fenced by [`Self::dir_generation`].
+    pub fn photo_prefetch_plan(
+        &self,
+        budget_bytes: u64,
+        cached: &[CachedPhotoEntry],
+    ) -> PhotoPrefetchPlan {
+        compute_photo_prefetch_plan(
+            self.dir_generation(),
+            &self.photo_paths,
+            self.filmstrip_index,
+            budget_bytes,
+            cached,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{
+        CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchRole, compute_photo_prefetch_plan,
+    };
+
+    fn p(name: &str) -> PathBuf {
+        PathBuf::from(format!("/photos/{name}.heic"))
+    }
+
+    #[test]
+    fn prioritizes_current_next_prev_and_handles_edges() {
+        assert_eq!(DEFAULT_PHOTO_CACHE_BYTES, 150 * 1024 * 1024);
+
+        let empty = compute_photo_prefetch_plan(7, &[], 0, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        assert_eq!(empty.generation, 7);
+        assert!(empty.targets.is_empty());
+        assert!(empty.evict.is_empty());
+
+        let single = compute_photo_prefetch_plan(8, &[p("a")], 99, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        assert_eq!(single.targets.len(), 1);
+        assert_eq!(single.targets[0].role, PhotoPrefetchRole::Current);
+        assert_eq!(single.targets[0].path, p("a"));
+
+        let folder = vec![p("0"), p("1"), p("2"), p("3")];
+        let at_start = compute_photo_prefetch_plan(9, &folder, 0, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        assert_eq!(
+            at_start
+                .targets
+                .iter()
+                .map(|s| (&s.path, s.role))
+                .collect::<Vec<_>>(),
+            vec![
+                (&p("0"), PhotoPrefetchRole::Current),
+                (&p("1"), PhotoPrefetchRole::Next),
+            ]
+        );
+
+        let mid = compute_photo_prefetch_plan(
+            10,
+            &folder,
+            2,
+            DEFAULT_PHOTO_CACHE_BYTES,
+            &[CachedPhotoEntry {
+                path: p("3"),
+                bytes: 40 * 1024 * 1024,
+                last_used_seq: 1,
+            }],
+        );
+        assert_eq!(mid.generation, 10);
+        assert_eq!(mid.targets.len(), 3);
+        assert_eq!(mid.targets[0].role, PhotoPrefetchRole::Current);
+        assert_eq!(mid.targets[0].path, p("2"));
+        assert!(!mid.targets[0].already_cached);
+        assert_eq!(mid.targets[1].role, PhotoPrefetchRole::Next);
+        assert_eq!(mid.targets[1].path, p("3"));
+        assert!(mid.targets[1].already_cached);
+        assert_eq!(mid.targets[2].role, PhotoPrefetchRole::Prev);
+        assert_eq!(mid.targets[2].path, p("1"));
+    }
+
+    #[test]
+    fn evicts_non_window_entries_in_lru_order_and_protects_current() {
+        let folder = vec![p("0"), p("1"), p("2"), p("3"), p("4")];
+        let mb = 1024 * 1024;
+        let cached = vec![
+            CachedPhotoEntry {
+                path: p("0"),
+                bytes: 60 * mb,
+                last_used_seq: 10,
+            },
+            CachedPhotoEntry {
+                path: p("4"),
+                bytes: 60 * mb,
+                last_used_seq: 2,
+            },
+            CachedPhotoEntry {
+                path: p("2"),
+                bytes: 50 * mb,
+                last_used_seq: 20,
+            },
+            CachedPhotoEntry {
+                path: p("1"),
+                bytes: 50 * mb,
+                last_used_seq: 19,
+            },
+        ];
+        // Total = 220 MiB > 150 MiB budget; index=2 window is {2 (Current), 3 (Next), 1 (Prev)}.
+        // Non-window cached entries are p("4") (seq=2) and p("0") (seq=10).
+        // Evicting p("4") (60 MiB) -> 160 MiB; evicting p("0") (60 MiB) -> 100 MiB <= 150 MiB.
+        let plan = compute_photo_prefetch_plan(42, &folder, 2, DEFAULT_PHOTO_CACHE_BYTES, &cached);
+        assert_eq!(plan.evict, vec![p("4"), p("0")]);
+        assert!(
+            plan.targets
+                .iter()
+                .find(|t| t.path == p("2"))
+                .unwrap()
+                .already_cached
+        );
+        assert!(
+            plan.targets
+                .iter()
+                .find(|t| t.path == p("1"))
+                .unwrap()
+                .already_cached
+        );
+
+        // Tight 80 MiB budget sheds Prev (`p("1")`) while keeping Current (`p("2")`).
+        let tight = compute_photo_prefetch_plan(43, &folder, 2, 80 * mb, &cached);
+        assert_eq!(tight.evict, vec![p("4"), p("0"), p("1")]);
+        assert!(
+            tight
+                .targets
+                .iter()
+                .find(|t| t.path == p("2"))
+                .unwrap()
+                .already_cached
+        );
+        assert!(
+            !tight
+                .targets
+                .iter()
+                .find(|t| t.path == p("1"))
+                .unwrap()
+                .already_cached
+        );
+    }
+}

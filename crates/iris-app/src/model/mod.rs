@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::keymap::Keymap;
+use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
 use iris_core::preset::{PresetManager, SidebarMode};
 use iris_core::settings::Settings;
@@ -47,6 +48,8 @@ pub struct AppModel<S = Session> {
     pub(crate) plugins: PluginController,
     pub(crate) workbench: WorkbenchController,
     pub(crate) updater: UpdaterController,
+    pub(crate) system_locale_tag: Option<String>,
+    pub(crate) active_locale: UiLocale,
 }
 
 impl AppModel<Session> {
@@ -114,10 +117,53 @@ impl<S> AppModel<S> {
             plugins,
             workbench,
             updater: UpdaterController::disabled(),
+            system_locale_tag: None,
+            active_locale: UiLocale::default(),
         }
     }
 
-    pub fn set_updater_controller(&mut self, updater: UpdaterController) {
+    /// Resolves the UI locale for the current settings against an optional OS/environment tag.
+    pub fn ui_locale(&self, system_tag: Option<&str>) -> UiLocale {
+        self.workbench.ui_locale(system_tag)
+    }
+
+    /// Returns the currently active UI locale synced across all controllers.
+    pub const fn active_ui_locale(&self) -> UiLocale {
+        self.active_locale
+    }
+
+    /// Stores the platform/environment locale tag and synchronizes the resolved [`UiLocale`]
+    /// across every sub-controller.
+    pub fn set_system_locale_tag(&mut self, system_tag: Option<String>) -> UiLocale {
+        self.system_locale_tag = system_tag;
+        let loc = self.ui_locale(self.system_locale_tag.as_deref());
+        self.sync_resolved_locale(loc);
+        loc
+    }
+
+    /// Updates persisted `settings.locale`, re-resolves the active [`UiLocale`], and propagates
+    /// it to every sub-controller.
+    pub fn set_locale(
+        &mut self,
+        locale: AppLocale,
+    ) -> Option<crate::workbench::WorkbenchDomainChanges> {
+        let changes = self.workbench.set_locale(locale)?;
+        let loc = self.ui_locale(self.system_locale_tag.as_deref());
+        self.sync_resolved_locale(loc);
+        Some(changes)
+    }
+
+    fn sync_resolved_locale(&mut self, locale: UiLocale) {
+        self.active_locale = locale;
+        self.playback.set_locale(locale);
+        self.catalog.set_locale(locale);
+        self.plugins.set_locale(locale);
+        self.updater.set_locale(locale);
+        self.workbench.set_resolved_locale(locale);
+    }
+
+    pub fn set_updater_controller(&mut self, mut updater: UpdaterController) {
+        updater.set_locale(self.active_locale);
         self.updater = updater;
     }
 
@@ -277,6 +323,7 @@ impl<S: SessionPort> AppModel<S> {
             plugins,
             workbench,
             updater,
+            ..
         } = self;
         coordinator.run_once(
             disable_sleep_preventer,

@@ -114,6 +114,14 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
             Format::Int,
         ),
         (prop::AUDIO_DEVICES, "audio-device-list", Format::Str),
+        (prop::SECONDARY_SUB, "secondary-sid", Format::Str),
+        (
+            prop::SECONDARY_SUB_VISIBLE,
+            "secondary-sub-visibility",
+            Format::Flag,
+        ),
+        (prop::AUDIO_DELAY, "audio-delay", Format::Double),
+        (prop::SUB_POS, "sub-pos", Format::Int),
     ] {
         mpv.observe_property(id, name, format)?;
     }
@@ -176,6 +184,21 @@ impl Session {
         self.set_sub_lang(settings.sub_lang);
         self.set_sub_scale(settings.sub_scale);
         self.set_on_eof_loop(settings.on_eof);
+        let _ = self.execute(Command::SetSubPos(settings.sub_pos));
+        let _ = self.execute(Command::SetSubStyle {
+            font: settings.sub_font.clone(),
+            border_size: settings.sub_border_size,
+            shadow_offset: settings.sub_shadow_offset,
+            back_opacity: settings.sub_back_opacity,
+            ass_override: settings.sub_ass_override,
+        });
+        let _ = self.execute(Command::SetDeinterlace(settings.deinterlace));
+        let _ = self.execute(Command::SetAudioChannels(settings.audio_channels));
+        let _ = self.execute(Command::SetAudioEqPreset(settings.audio_eq_preset));
+        let _ = self.execute(Command::SetVolumeBoost(settings.volume_boost));
+        let _ = self.execute(Command::SetAudioPitchCorrection(
+            settings.audio_pitch_correction,
+        ));
         let dev = settings.audio_device.trim();
         if !dev.is_empty() && !dev.chars().any(char::is_control) {
             Self::log_mpv_err(
@@ -231,6 +254,14 @@ impl Session {
         Self::log_mpv_err(
             "reset sub-delay",
             self.mpv.set_property_f64_async("sub-delay", 0.),
+        );
+        Self::log_mpv_err(
+            "reset secondary-sid",
+            self.mpv.command_async(&["set", "secondary-sid", "no"]),
+        );
+        Self::log_mpv_err(
+            "reset audio-delay",
+            self.mpv.set_property_f64_async("audio-delay", 0.),
         );
         Self::log_mpv_err(
             "reset hwdec",
@@ -451,12 +482,13 @@ impl Session {
         }
         let private_identity = self.machine.private_identity();
         let (ab_start, ab_end) = (self.machine.state.ab_start, self.machine.state.ab_end);
-        let (hflip, vflip, extra_rotate, aspect, sub_delay, paused, eof_paused, pos) = (
+        let (hflip, vflip, extra_rotate, aspect, sub_delay, audio_delay, paused, eof_paused, pos) = (
             self.machine.state.hflip,
             self.machine.state.vflip,
             self.visual.extra_rotate,
             self.machine.state.aspect,
             self.machine.state.sub_delay,
+            self.machine.state.audio_delay,
             self.machine.state.paused,
             self.machine.source.eof_paused(),
             self.machine.state.time_pos,
@@ -552,6 +584,9 @@ impl Session {
         }
         if sub_delay.abs() > 0.001 {
             let _ = self.execute(Command::SetSubDelay(sub_delay));
+        }
+        if audio_delay.abs() > 0.001 {
+            let _ = self.execute(Command::SetAudioDelay(audio_delay));
         }
         if matches!(self.kind(), Some(Kind::Video | Kind::Audio)) {
             if let (Some(start), Some(end)) = (ab_start, ab_end)

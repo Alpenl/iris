@@ -1,11 +1,139 @@
-//! Three seconds of quiet 400 Hz PCM supplied by an isolated StreamStore.
-pub const SIZE: usize = 44 + 8000 * 3 * 2;
+//! Three seconds of deterministic synthesized PCM supplied by an isolated
+//! `StreamStore`, paired with a v0.0.9 declarative sidebar demonstrating
+//! continuous `Widget::Slider` controls, `Widget::ListItem` optional remote
+//! thumbnails, SDK builders, and deterministic `MockHost` unit tests.
+use iris_plugin_sdk::{
+    api::{
+        RemoteResource, SourceEntryKind,
+        v2::{ErrorCode, HostCommand, HostEvent, Id, stream::StreamContext},
+    },
+    client::Host,
+    serde_json::Value,
+    source::{PageBuilder, SourceEntryBuilder, StreamBuilder},
+    ui::{SectionBuilder, SidebarBuilder},
+    window::WindowMap,
+};
+
+pub const SAMPLE_RATE: u32 = 8_000;
+pub const DURATION_SECS: usize = 3;
+pub const SIZE: usize = 44 + (SAMPLE_RATE as usize) * DURATION_SECS * 2;
 pub const ENTRY_NAME: &str = "测试音频（3 秒）";
 
+const MIN_FREQ_HZ: u16 = 110;
+const MAX_FREQ_HZ: u16 = 1_760;
+const MIN_GAIN_PCT: u8 = 10;
+const MAX_GAIN_PCT: u8 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToneProfile {
+    pub freq_hz: u16,
+    pub gain_pct: u8,
+}
+
+impl Default for ToneProfile {
+    fn default() -> Self {
+        Self {
+            freq_hz: 400,
+            gain_pct: 50,
+        }
+    }
+}
+
+impl ToneProfile {
+    pub fn clamped(freq_hz: u16, gain_pct: u8) -> Self {
+        Self {
+            freq_hz: freq_hz.clamp(MIN_FREQ_HZ, MAX_FREQ_HZ),
+            gain_pct: gain_pct.clamp(MIN_GAIN_PCT, MAX_GAIN_PCT),
+        }
+    }
+
+    pub fn amplitude(self) -> i16 {
+        i16::from(self.gain_pct.clamp(MIN_GAIN_PCT, MAX_GAIN_PCT)) * 20
+    }
+
+    pub fn encode_context(self) -> Vec<u8> {
+        format!("pcm-v2:{}:{}", self.freq_hz, self.gain_pct).into_bytes()
+    }
+
+    pub fn decode_context(bytes: &[u8]) -> Self {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Self::default();
+        };
+        let Some(rest) = text.trim().strip_prefix("pcm-v2:") else {
+            return Self::default();
+        };
+        let Some((freq, gain)) = rest.split_once(':') else {
+            return Self::default();
+        };
+        let (Ok(freq_hz), Ok(gain_pct)) = (freq.parse::<u16>(), gain.parse::<u8>()) else {
+            return Self::default();
+        };
+        Self::clamped(freq_hz, gain_pct)
+    }
+}
+
+struct TonePreset {
+    entry_id: &'static str,
+    action_id: &'static str,
+    title: &'static str,
+    profile: ToneProfile,
+    /// Optional demo `RemoteResource` thumbnail URL illustrating the v0.0.9
+    /// `Widget::ListItem` thumbnail field. Because this example intentionally
+    /// requests zero network permissions (`net_http` is omitted), the host
+    /// renders the framed thumbnail placeholder cleanly without making any
+    /// outbound HTTP request.
+    demo_thumbnail_url: Option<&'static str>,
+}
+
+const TONE_PRESETS: &[TonePreset] = &[
+    TonePreset {
+        entry_id: "tone",
+        action_id: "preset_tone",
+        title: ENTRY_NAME,
+        profile: ToneProfile {
+            freq_hz: 400,
+            gain_pct: 50,
+        },
+        demo_thumbnail_url: Some("https://example.invalid/iris-examples/tone-400hz.png"),
+    },
+    TonePreset {
+        entry_id: "tone-a4",
+        action_id: "preset_a4",
+        title: "标准音 A4（440 Hz · 3 秒）",
+        profile: ToneProfile {
+            freq_hz: 440,
+            gain_pct: 60,
+        },
+        demo_thumbnail_url: Some("https://example.invalid/iris-examples/tone-440hz.png"),
+    },
+    TonePreset {
+        entry_id: "tone-low",
+        action_id: "preset_low",
+        title: "低频检测（220 Hz · 3 秒）",
+        profile: ToneProfile {
+            freq_hz: 220,
+            gain_pct: 70,
+        },
+        demo_thumbnail_url: None,
+    },
+];
+
+fn find_preset_by_entry(entry_id: &str) -> Option<&'static TonePreset> {
+    TONE_PRESETS.iter().find(|p| p.entry_id == entry_id)
+}
+
+fn find_preset_by_action(action_id: &str) -> Option<&'static TonePreset> {
+    TONE_PRESETS.iter().find(|p| p.action_id == action_id)
+}
+
 pub fn matches_query(query: Option<&str>) -> bool {
+    matches_entry_query(ENTRY_NAME, query)
+}
+
+fn matches_entry_query(name: &str, query: Option<&str>) -> bool {
     query
         .map(str::trim)
-        .is_none_or(|q| q.is_empty() || ENTRY_NAME.contains(q))
+        .is_none_or(|q| q.is_empty() || name.contains(q))
 }
 
 pub fn resolve_error(
@@ -13,7 +141,7 @@ pub fn resolve_error(
     entry_id: &str,
     variant: Option<&str>,
 ) -> Option<&'static str> {
-    if source_id != "audio" || entry_id != "tone" {
+    if source_id != "audio" || find_preset_by_entry(entry_id).is_none() {
         Some("未找到请求的虚拟音频条目")
     } else if variant.is_some() {
         Some("虚拟音频不支持清晰度或线路切换")
@@ -30,8 +158,8 @@ fn wav_header() -> [u8; 44] {
     header[16..20].copy_from_slice(&16u32.to_le_bytes());
     header[20..22].copy_from_slice(&1u16.to_le_bytes());
     header[22..24].copy_from_slice(&1u16.to_le_bytes());
-    header[24..28].copy_from_slice(&8000u32.to_le_bytes());
-    header[28..32].copy_from_slice(&16000u32.to_le_bytes());
+    header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
     header[32..34].copy_from_slice(&2u16.to_le_bytes());
     header[34..36].copy_from_slice(&16u16.to_le_bytes());
     header[36..40].copy_from_slice(b"data");
@@ -39,7 +167,7 @@ fn wav_header() -> [u8; 44] {
     header
 }
 
-pub fn read(offset: usize, len: usize) -> Option<Vec<u8>> {
+pub fn read_profile(profile: ToneProfile, offset: usize, len: usize) -> Option<Vec<u8>> {
     if offset > SIZE || len == 0 || len > iris_plugin_sdk::api::v2::CHUNK_LIMIT {
         return None;
     }
@@ -49,62 +177,133 @@ pub fn read(offset: usize, len: usize) -> Option<Vec<u8>> {
         let header = wav_header();
         out.extend_from_slice(&header[offset..end.min(44)]);
     }
+    let half_period = (SAMPLE_RATE as usize / (2 * usize::from(profile.freq_hz.max(1)))).max(1);
+    let period = half_period * 2;
+    let amp = profile.amplitude();
     for i in offset.max(44)..end {
         let n = (i - 44) / 2;
-        let value = if n % 20 < 10 { 1000i16 } else { -1000 };
+        let value = if n % period < half_period { amp } else { -amp };
         out.push(value.to_le_bytes()[(i - 44) % 2]);
     }
     Some(out)
 }
+
+pub fn read(offset: usize, len: usize) -> Option<Vec<u8>> {
+    read_profile(ToneProfile::default(), offset, len)
+}
+
 pub fn read_at(offset: u64, len: u32) -> Option<Vec<u8>> {
     let start = usize::try_from(offset).ok()?;
     read(start, len as usize)
 }
 
-#[cfg(target_arch = "wasm32")]
-mod wasm {
-    use iris_plugin_sdk::{
-        api::v2::{ErrorCode, HostCommand, HostEvent},
-        guest,
-        serde_json::{self, Value, json},
-    };
-    fn handle(event: HostEvent<Value>) -> Result<Vec<HostCommand>, ErrorCode> {
+struct WindowState {
+    profile: ToneProfile,
+    active_entry: &'static str,
+    show_thumbnails: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            profile: ToneProfile::default(),
+            active_entry: "tone",
+            show_thumbnails: true,
+        }
+    }
+}
+
+impl WindowState {
+    fn build_sidebar(&self) -> HostCommand {
+        let params_sec = SectionBuilder::new("波形参数（连续滑块）")
+            .stat("当前频率", format!("{} Hz", self.profile.freq_hz), true)
+            .stat("输出增益", format!("{}%", self.profile.gain_pct), false)
+            .slider(
+                "freq_hz",
+                "合成频率",
+                f64::from(self.profile.freq_hz),
+                f64::from(MIN_FREQ_HZ),
+                f64::from(MAX_FREQ_HZ),
+                10.0,
+                Some("Hz".into()),
+                "set_freq",
+            )
+            .slider(
+                "gain_pct",
+                "输出音量",
+                f64::from(self.profile.gain_pct),
+                f64::from(MIN_GAIN_PCT),
+                f64::from(MAX_GAIN_PCT),
+                5.0,
+                Some("%".into()),
+                "set_gain",
+            )
+            .toggle(
+                "show_thumbs",
+                "展示列表项可选缩略图占位",
+                self.show_thumbnails,
+                Some("toggle_thumbs".into()),
+            );
+
+        let mut presets_sec = SectionBuilder::new("预设音色（ListItem）");
+        for preset in TONE_PRESETS {
+            let thumbnail = self
+                .show_thumbnails
+                .then_some(preset.demo_thumbnail_url)
+                .flatten()
+                .map(|url| RemoteResource {
+                    url: url.into(),
+                    headers: Vec::new(),
+                    origin_grant: None,
+                });
+            let active = self.active_entry == preset.entry_id && self.profile == preset.profile;
+            presets_sec = presets_sec.list_item_with_thumbnail(
+                preset.entry_id,
+                preset.title,
+                Some(format!(
+                    "{} Hz · 增益 {}% · 3s PCM",
+                    preset.profile.freq_hz, preset.profile.gain_pct
+                )),
+                Some(format!("{} Hz", preset.profile.freq_hz)),
+                active,
+                preset.action_id,
+                thumbnail,
+            );
+        }
+
+        SidebarBuilder::new("虚拟音频合成器")
+            .section(params_sec)
+            .section(presets_sec)
+            .into_command()
+    }
+}
+
+#[derive(Default)]
+pub struct VirtualAudio {
+    windows: WindowMap<WindowState>,
+    stream_profile: ToneProfile,
+}
+
+impl VirtualAudio {
+    pub fn event(
+        &mut self,
+        event: HostEvent<Value>,
+        host: &mut impl Host,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
-            HostEvent::Window { body, .. } => handle(*body),
-            HostEvent::SourceBrowse {
-                request_id,
-                source_id,
-                folder_id,
-                query,
-                ..
-            } => {
-                let entries = if super::matches_query(query.as_deref()) {
-                    json!([{"id":"tone","name":super::ENTRY_NAME,"kind":"audio","size":super::SIZE.to_string(),"duration":3.0}])
-                } else {
-                    json!([])
-                };
-                Ok(vec![serde_json::from_value(json!({"command":"provide_source_page","request_id":request_id,"page":{"source_id":source_id,"folder_id":folder_id,"parent_id":null,"title":"虚拟 PCM 音频","entries":entries,"next_page":null}})).map_err(|_|ErrorCode::Internal)?])
+            HostEvent::WindowClosed { window } => {
+                self.windows.remove(window);
+                Ok(Vec::new())
             }
-            HostEvent::SourceResolve {
-                request_id,
-                source_id,
-                entry_id,
-                variant,
-                ..
-            } => {
-                if let Some(message) =
-                    super::resolve_error(&source_id, &entry_id, variant.as_deref())
-                {
-                    return Ok(vec![HostCommand::SourceError {
-                        request_id,
-                        message: message.into(),
-                    }]);
-                }
-                let context = guest::Blob::new(b"pcm-v1")?.transfer();
-                Ok(vec![serde_json::from_value(json!({"command":"resolve_stream","request_id":request_id,"media":{"stream":{"source_id":"audio","entry_id":"tone","title":"虚拟 PCM 音频","kind":"audio","source":{"mode":"random_access","resource_id":"tone","size":super::SIZE.to_string(),"context":{"version":"1","blob":context}}}}})).map_err(|_|ErrorCode::Internal)?])
+            HostEvent::Shutdown => {
+                self.windows.clear();
+                self.stream_profile = ToneProfile::default();
+                Ok(Vec::new())
             }
+            HostEvent::Init { .. } => Ok(Vec::new()),
             HostEvent::StreamInit { context_blob, .. } => {
-                drop(guest::Blob::from_completion(context_blob)?);
+                let bytes = host.take_blob(context_blob)?;
+                self.stream_profile = ToneProfile::decode_context(&bytes);
                 Ok(Vec::new())
             }
             HostEvent::StreamRead {
@@ -114,31 +313,254 @@ mod wasm {
                 len,
                 ..
             } => {
-                if resource_id != "tone" {
-                    guest::fail_stream(request_id, ErrorCode::Denied)?;
+                if find_preset_by_entry(&resource_id).is_none() {
+                    host.fail_stream(request_id, ErrorCode::Denied)?;
                     return Ok(Vec::new());
                 }
                 let Ok(start) = usize::try_from(offset.0) else {
-                    guest::fail_stream(request_id, ErrorCode::RangeInvalid)?;
+                    host.fail_stream(request_id, ErrorCode::RangeInvalid)?;
                     return Ok(Vec::new());
                 };
-                match super::read(start, len as usize) {
+                match read_profile(self.stream_profile, start, len as usize) {
                     Some(bytes) => {
-                        let eof = start + bytes.len() == super::SIZE;
-                        guest::Blob::new(&bytes)?.reply(request_id, eof)?;
+                        let eof = start + bytes.len() == SIZE;
+                        host.reply_stream(request_id, &bytes, eof)?;
                     }
-                    None => guest::fail_stream(request_id, ErrorCode::RangeInvalid)?,
+                    None => host.fail_stream(request_id, ErrorCode::RangeInvalid)?,
                 }
                 Ok(Vec::new())
             }
+            HostEvent::Window {
+                window,
+                generation,
+                body,
+            } => self
+                .windows
+                .route(
+                    window,
+                    generation,
+                    |_, _, _| {},
+                    |state| handle_window(state, *body, host),
+                )
+                .unwrap_or_else(|| Ok(Vec::new())),
             _ => Ok(Vec::new()),
         }
     }
-    iris_plugin_sdk::export_typed_plugin!(handle);
 }
+
+fn handle_window(
+    state: &mut WindowState,
+    event: HostEvent<Value>,
+    host: &mut impl Host,
+) -> Result<Vec<HostCommand>, ErrorCode> {
+    match event {
+        HostEvent::WindowOpened { .. } => Ok(vec![state.build_sidebar()]),
+        HostEvent::Action { id, value, .. } => handle_sidebar_action(state, &id, value.as_deref()),
+        HostEvent::SourceBrowse {
+            request_id,
+            source_id,
+            folder_id,
+            query,
+            ..
+        } => {
+            let mut page = PageBuilder::new(source_id, "虚拟 PCM 音频").folder_id(folder_id);
+            for preset in TONE_PRESETS {
+                if matches_entry_query(preset.title, query.as_deref()) {
+                    let effective = if preset.entry_id == "tone" {
+                        state.profile
+                    } else {
+                        preset.profile
+                    };
+                    page.try_push(
+                        SourceEntryBuilder::media(
+                            preset.entry_id,
+                            preset.title,
+                            SourceEntryKind::Audio,
+                        )
+                        .size(SIZE as u64)
+                        .duration(DURATION_SECS as f64)
+                        .subtitle(format!(
+                            "{} Hz · 增益 {}%",
+                            effective.freq_hz, effective.gain_pct
+                        ))
+                        .build(),
+                    )?;
+                }
+            }
+            Ok(vec![page.into_command(request_id)])
+        }
+        HostEvent::SourceResolve {
+            request_id,
+            source_id,
+            entry_id,
+            variant,
+            ..
+        } => {
+            if let Some(message) = resolve_error(&source_id, &entry_id, variant.as_deref()) {
+                return Ok(vec![HostCommand::SourceError {
+                    request_id,
+                    message: message.into(),
+                }]);
+            }
+            let preset = find_preset_by_entry(&entry_id).expect("validated by resolve_error");
+            let profile = if entry_id == "tone" {
+                state.profile
+            } else {
+                preset.profile
+            };
+            let context = host.scoped_blob(&profile.encode_context())?.transfer();
+            Ok(vec![
+                StreamBuilder::random_access(
+                    entry_id.clone(),
+                    Some(SIZE as u64),
+                    StreamContext {
+                        version: Id(1),
+                        blob: context,
+                        origin_grants: Vec::new(),
+                        transports: Vec::new(),
+                        expires_unix_ms: None,
+                    },
+                )
+                .source_entry("audio", entry_id)
+                .title(preset.title)
+                .kind(SourceEntryKind::Audio)
+                .into_command(request_id),
+            ])
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn handle_sidebar_action(
+    state: &mut WindowState,
+    action_id: &str,
+    value: Option<&str>,
+) -> Result<Vec<HostCommand>, ErrorCode> {
+    match action_id {
+        "set_freq" => {
+            let Some(parsed) = value.and_then(|v| v.trim().parse::<f64>().ok()) else {
+                return Ok(Vec::new());
+            };
+            if !parsed.is_finite() {
+                return Ok(Vec::new());
+            }
+            let freq_hz = parsed
+                .round()
+                .clamp(f64::from(MIN_FREQ_HZ), f64::from(MAX_FREQ_HZ))
+                as u16;
+            state.profile = ToneProfile::clamped(freq_hz, state.profile.gain_pct);
+            state.active_entry = "tone";
+            Ok(vec![
+                state.build_sidebar(),
+                HostCommand::RefreshSource {
+                    source_id: "audio".into(),
+                },
+            ])
+        }
+        "set_gain" => {
+            let Some(parsed) = value.and_then(|v| v.trim().parse::<f64>().ok()) else {
+                return Ok(Vec::new());
+            };
+            if !parsed.is_finite() {
+                return Ok(Vec::new());
+            }
+            let gain_pct = parsed
+                .round()
+                .clamp(f64::from(MIN_GAIN_PCT), f64::from(MAX_GAIN_PCT))
+                as u8;
+            state.profile = ToneProfile::clamped(state.profile.freq_hz, gain_pct);
+            state.active_entry = "tone";
+            Ok(vec![
+                state.build_sidebar(),
+                HostCommand::RefreshSource {
+                    source_id: "audio".into(),
+                },
+            ])
+        }
+        "toggle_thumbs" => {
+            state.show_thumbnails = match value.map(str::trim) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => !state.show_thumbnails,
+            };
+            Ok(vec![state.build_sidebar()])
+        }
+        other => {
+            let Some(preset) = find_preset_by_action(other) else {
+                return Ok(Vec::new());
+            };
+            state.profile = preset.profile;
+            state.active_entry = preset.entry_id;
+            Ok(vec![
+                state.build_sidebar(),
+                HostCommand::RefreshSource {
+                    source_id: "audio".into(),
+                },
+            ])
+        }
+    }
+}
+
+iris_plugin_sdk::export_typed_plugin!(VirtualAudio, |app, event| {
+    app.event(event, &mut iris_plugin_sdk::client::WasmHost)
+});
+
 #[cfg(test)]
 mod tests {
-    use super::{SIZE, matches_query, read, resolve_error};
+    use super::{
+        SIZE, ToneProfile, VirtualAudio, matches_query, read, read_at, read_profile, resolve_error,
+    };
+    use iris_plugin_sdk::{
+        api::{
+            Widget,
+            v2::{
+                Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role, WireU64,
+                stream::StreamSource, task::Task,
+            },
+        },
+        client::Host,
+        testing::{MockHost, init_event, scoped_event as scoped},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Default)]
+    struct StreamTestHost {
+        inner: MockHost,
+        replied: Vec<(Id, Vec<u8>, bool)>,
+        failed: Vec<(Id, ErrorCode)>,
+    }
+
+    impl Host for StreamTestHost {
+        fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+            self.inner.submit(task)
+        }
+        fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+            self.inner.blob(bytes)
+        }
+        fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+            self.inner.take_blob(id)
+        }
+        fn close(&mut self, id: Id) {
+            self.inner.close(id);
+        }
+        fn reply_stream(
+            &mut self,
+            request: Id,
+            bytes: &[u8],
+            eof: bool,
+        ) -> Result<usize, ErrorCode> {
+            self.replied.push((request, bytes.to_vec(), eof));
+            Ok(bytes.len())
+        }
+        fn fail_stream(&mut self, request: Id, error: ErrorCode) -> Result<(), ErrorCode> {
+            self.failed.push((request, error));
+            Ok(())
+        }
+    }
+
+    fn manifest_grants() -> BTreeSet<Capability> {
+        BTreeSet::from([Capability::MediaSource, Capability::UiSidebar])
+    }
 
     #[test]
     fn unaligned_and_eof_reads_match_whole_pcm_file() {
@@ -156,13 +578,20 @@ mod tests {
         assert!(read(0, 0).is_none());
         assert!(read(SIZE + 1, 1).is_none());
         assert!(read(0, iris_plugin_sdk::api::v2::CHUNK_LIMIT + 1).is_none());
-        assert_eq!(super::read_at(0, 4).as_deref(), Some(&b"RIFF"[..]));
-        assert!(super::read_at(u64::from(u32::MAX) + 1, 16).is_none());
-        assert!(super::read_at(u64::MAX, 16).is_none());
+        assert_eq!(read_at(0, 4).as_deref(), Some(&b"RIFF"[..]));
+        assert!(read_at(u64::from(u32::MAX) + 1, 16).is_none());
+        assert!(read_at(u64::MAX, 16).is_none());
+
+        // Custom tone profile preserves WAV framing and alters waveform amplitude/period.
+        let custom = ToneProfile::clamped(880, 90);
+        let custom_wav = read_profile(custom, 0, SIZE).unwrap();
+        assert_eq!(custom_wav.len(), SIZE);
+        assert_eq!(&custom_wav[..44], &full[..44]);
+        assert_ne!(&custom_wav[44..84], &full[44..84]);
     }
 
     #[test]
-    fn query_matching_and_resolve_validation_cover_full_entry_title_and_errors() {
+    fn query_matching_and_resolve_validation_cover_presets_and_errors() {
         assert!(matches_query(None));
         assert!(matches_query(Some("  ")));
         assert!(matches_query(Some("测试音频")));
@@ -170,8 +599,223 @@ mod tests {
         assert!(!matches_query(Some("不存在")));
 
         assert_eq!(resolve_error("audio", "tone", None), None);
+        assert_eq!(resolve_error("audio", "tone-a4", None), None);
+        assert_eq!(resolve_error("audio", "tone-low", None), None);
         assert!(resolve_error("audio", "unknown", None).is_some());
         assert!(resolve_error("other", "tone", None).is_some());
         assert!(resolve_error("audio", "tone", Some("1080p")).is_some());
+    }
+
+    #[test]
+    fn sidebar_sliders_list_item_thumbnails_and_stream_context_work_with_mock_host() {
+        let mut plugin = VirtualAudio::default();
+        let mut host = MockHost::default();
+        let gen0 = Generation::default();
+        let grants = manifest_grants();
+
+        assert!(
+            plugin
+                .event(init_event(Role::Control), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+
+        let opened = plugin
+            .event(
+                scoped(1, gen0, HostEvent::WindowOpened { snapshot: None }),
+                &mut host,
+            )
+            .unwrap();
+        assert!(opened.iter().all(|c| c.authorized(&grants)));
+        let panel = match opened.as_slice() {
+            [HostCommand::SetSidebar { panel: Some(panel) }] => panel,
+            other => panic!("expected SetSidebar on WindowOpened, got {other:?}"),
+        };
+        assert_eq!(panel.sections.len(), 2);
+        assert!(panel.sections[0].widgets.iter().any(|w| matches!(
+            w,
+            Widget::Slider { id, value, min, max, step, .. }
+                if id == "freq_hz" && *value == 400.0 && *min == 110.0 && *max == 1760.0 && *step == 10.0
+        )));
+        // Section 2 mixes `Some(RemoteResource)` and `None` optional thumbnails.
+        let thumb_flags: Vec<bool> = panel.sections[1]
+            .widgets
+            .iter()
+            .filter_map(|w| match w {
+                Widget::ListItem { thumbnail, .. } => Some(thumbnail.is_some()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thumb_flags, vec![true, true, false]);
+
+        // Continuous slider updates frequency and triggers RefreshSource.
+        let slid = plugin
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::Action {
+                        id: "set_freq".into(),
+                        value: Some("660".into()),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(slid.iter().all(|c| c.authorized(&grants)));
+        assert!(slid.iter().any(|c| matches!(
+            c,
+            HostCommand::RefreshSource { source_id } if source_id == "audio"
+        )));
+
+        // Toggle off demo thumbnails so all ListItems emit `thumbnail: None`.
+        let toggled = plugin
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::Action {
+                        id: "toggle_thumbs".into(),
+                        value: Some("false".into()),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let panel = match toggled.as_slice() {
+            [HostCommand::SetSidebar { panel: Some(panel) }] => panel,
+            other => panic!("expected SetSidebar on toggle_thumbs, got {other:?}"),
+        };
+        assert!(panel.sections[1].widgets.iter().all(|w| !matches!(
+            w,
+            Widget::ListItem {
+                thumbnail: Some(_),
+                ..
+            }
+        )));
+
+        // SourceBrowse returns all 3 entries and reflects updated 660 Hz frequency on `tone`.
+        let browsed = plugin
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::SourceBrowse {
+                        request_id: Id(10),
+                        source_id: "audio".into(),
+                        folder_id: None,
+                        page: None,
+                        query: None,
+                        filters: BTreeMap::new(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        match browsed.as_slice() {
+            [HostCommand::ProvideSourcePage { page, .. }] => {
+                assert_eq!(page.entries.len(), 3);
+                assert!(
+                    page.entries[0]
+                        .subtitle
+                        .as_deref()
+                        .is_some_and(|s| s.contains("660 Hz"))
+                );
+            }
+            other => panic!("expected ProvideSourcePage, got {other:?}"),
+        }
+
+        // SourceResolve transfers the updated ToneProfile via ScopedBlob into StreamContext.
+        let resolved = plugin
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::SourceResolve {
+                        request_id: Id(11),
+                        source_id: "audio".into(),
+                        folder_id: None,
+                        entry_id: "tone".into(),
+                        variant: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let context_blob = match resolved.as_slice() {
+            [HostCommand::ResolveStream { media, .. }] => match &media.stream.source {
+                StreamSource::RandomAccess {
+                    resource_id,
+                    size,
+                    context,
+                } => {
+                    assert_eq!(resource_id, "tone");
+                    assert_eq!(*size, Some(WireU64(SIZE as u64)));
+                    context.blob
+                }
+                other => panic!("expected RandomAccess stream, got {other:?}"),
+            },
+            other => panic!("expected ResolveStream, got {other:?}"),
+        };
+        let blob_bytes = host
+            .blobs
+            .get(&context_blob)
+            .expect("transferred context blob");
+        assert_eq!(
+            ToneProfile::decode_context(blob_bytes),
+            ToneProfile::clamped(660, 50)
+        );
+
+        // Isolated StreamStore instance consumes context_blob on StreamInit and replies on StreamRead.
+        let mut stream_plugin = VirtualAudio::default();
+        let mut stream_host = StreamTestHost::default();
+        stream_host.inner.insert_blob(Id(99), blob_bytes.clone());
+        stream_plugin
+            .event(
+                HostEvent::StreamInit {
+                    session: Id(1),
+                    generation: gen0,
+                    context_blob: Id(99),
+                },
+                &mut stream_host,
+            )
+            .unwrap();
+        stream_plugin
+            .event(
+                HostEvent::StreamRead {
+                    request_id: Id(20),
+                    generation: gen0,
+                    resource_id: "tone".into(),
+                    offset: WireU64(0),
+                    len: SIZE as u32,
+                },
+                &mut stream_host,
+            )
+            .unwrap();
+        assert_eq!(stream_host.replied.len(), 1);
+        assert_eq!(stream_host.replied[0].0, Id(20));
+        assert_eq!(stream_host.replied[0].1.len(), SIZE);
+        assert!(stream_host.replied[0].2, "expected EOF on full read");
+        assert_eq!(
+            stream_host.replied[0].1,
+            read_profile(ToneProfile::clamped(660, 50), 0, SIZE).unwrap()
+        );
+
+        // Unknown resource_id fails cleanly with ErrorCode::Denied.
+        stream_plugin
+            .event(
+                HostEvent::StreamRead {
+                    request_id: Id(21),
+                    generation: gen0,
+                    resource_id: "bogus".into(),
+                    offset: WireU64(0),
+                    len: 16,
+                },
+                &mut stream_host,
+            )
+            .unwrap();
+        assert_eq!(stream_host.failed, vec![(Id(21), ErrorCode::Denied)]);
     }
 }

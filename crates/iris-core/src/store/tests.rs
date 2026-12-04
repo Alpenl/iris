@@ -538,3 +538,68 @@ fn tsv_stores_preserve_future_trailing_columns_and_still_scrub_invalid_rows() {
         format!("{key_b}\t\tmeta_b\n{key_a}\t{title_a}\tmeta_a\t99\n")
     );
 }
+
+#[test]
+fn remove_recent_persists_deletion_and_allows_repromotion() {
+    let dir = TestDir::new("store-remove-recent");
+    let first = MediaUri::parse("https://example.test/one.mp4");
+    let second = MediaUri::parse("https://example.test/two.mp4");
+    let mut store = Store::load_from_dir(dir.path());
+    store.push_recent_with_title(&first, Some("One"));
+    store.push_recent_with_title(&second, Some("Two"));
+    assert_eq!(store.recent(), &[second.clone(), first.clone()]);
+
+    assert!(store.remove_recent(&first));
+    assert!(!store.remove_recent(&first));
+    assert_eq!(store.recent(), std::slice::from_ref(&second));
+
+    let mut reloaded = Store::load_from_dir(dir.path());
+    assert_eq!(reloaded.recent(), std::slice::from_ref(&second));
+    assert_eq!(reloaded.recent_title(&first), None);
+
+    reloaded.push_recent_with_title(&first, Some("One Again"));
+    let reopened = Store::load_from_dir(dir.path());
+    assert_eq!(reopened.recent(), &[first.clone(), second]);
+    assert_eq!(reopened.recent_title(&first), Some("One Again"));
+}
+
+#[test]
+fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network_paths() {
+    let dir = TestDir::new("store-prune-missing");
+    let live_file = dir.join("live.mp4");
+    std::fs::write(&live_file, b"ok").unwrap();
+    let gone_file = dir.join("deleted.mp4");
+    let unc_share = MediaUri::Local(std::path::PathBuf::from(r"\\nas-offline\media\movie.mkv"));
+    let remote_http = MediaUri::parse("https://example.test/stream.mp4");
+
+    let live_uri = MediaUri::from(live_file.as_path());
+    let gone_uri = MediaUri::from(gone_file.as_path());
+
+    let mut store = Store::load_from_dir(dir.path());
+    store.push_recent(&live_uri);
+    store.push_recent(&gone_uri);
+    store.push_recent(&unc_share);
+    store.push_recent(&remote_http);
+    assert!(store.toggle_favorite(&gone_uri));
+    assert!(store.remember(&gone_uri, 30.0, 120.0, false));
+    assert!(store.remember(&live_uri, 25.0, 120.0, false));
+    assert!(store.remember(&unc_share, 40.0, 120.0, false));
+    store.save();
+
+    let pruned = store.prune_missing_local_records();
+    assert_eq!(pruned, 1);
+    assert!(!store.records().contains_key(&gone_uri.to_uri_string()));
+    assert!(!store.recent().contains(&gone_uri));
+    assert!(store.recent().contains(&live_uri));
+    assert!(store.recent().contains(&unc_share));
+    assert!(store.recent().contains(&remote_http));
+    assert_eq!(store.resume(&live_uri), 25.0);
+    assert_eq!(store.resume(&unc_share), 40.0);
+
+    let reloaded = Store::load_from_dir(dir.path());
+    assert!(!reloaded.records().contains_key(&gone_uri.to_uri_string()));
+    assert!(!reloaded.recent().contains(&gone_uri));
+    assert!(reloaded.recent().contains(&live_uri));
+    assert!(reloaded.recent().contains(&unc_share));
+    assert!(reloaded.recent().contains(&remote_http));
+}

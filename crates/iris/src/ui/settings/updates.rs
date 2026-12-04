@@ -1,5 +1,5 @@
-//! "软件版本与自动更新" section of the appearance tab: one status row driven by
-//! [`UpdaterState`] plus the auto-update policy selector.
+//! Software version & auto-update section of the appearance tab: one status row
+//! driven by [`UpdaterState`] plus the auto-update policy selector.
 
 use std::time::Instant;
 
@@ -7,35 +7,32 @@ use gpui::{
     AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, px,
 };
 use iris_app::UpdaterState;
+use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{ButtonSize, ButtonVariant, button, section_label, vstack};
+use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
-use crate::platform::REVEAL_IN_FILE_MANAGER_LABEL;
+use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
 pub(super) fn render_update_section(
     model: &Entity<WindowShell>,
     auto_update_mode: AutoUpdateMode,
     state: &UpdaterState,
+    loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
     let cur_ver = env!("CARGO_PKG_VERSION");
-    let title = format!("客户端版本 · v{cur_ver}");
+    let title = s_str::client_version_title(loc, cur_ver);
     let (desc, action_btn): (String, AnyElement) = match state {
         UpdaterState::Idle => (
-            match auto_update_mode {
-                AutoUpdateMode::AutoDownload => {
-                    "启动后自动检查 GitHub Releases 正式版，并在后台静默下载与 SHA-256 校验".into()
-                }
-                AutoUpdateMode::NotifyOnly => "启动后自动检查新版本并提示，需手动确认后下载".into(),
-                AutoUpdateMode::Off => "已关闭自动检查，可随时点击右侧按钮手动检查更新".into(),
-            },
+            s_str::update_idle_desc(loc, auto_update_mode).into(),
             button(
                 "upd-check-btn",
-                "检查更新",
+                s_str::update_check_btn(loc),
                 ButtonVariant::Secondary,
                 ButtonSize::Md,
                 t,
@@ -46,10 +43,10 @@ pub(super) fn render_update_section(
             .into_any_element(),
         ),
         UpdaterState::Checking { .. } => (
-            "正在连接更新源检查最新稳定版本…".into(),
+            s_str::update_checking_desc(loc).into(),
             button(
                 "upd-checking-btn",
-                "检查中…",
+                s_str::update_checking_btn(loc),
                 ButtonVariant::Secondary,
                 ButtonSize::Md,
                 t,
@@ -57,10 +54,10 @@ pub(super) fn render_update_section(
             .into_any_element(),
         ),
         UpdaterState::UpToDate { .. } => (
-            format!("当前已是最新正式版本（v{cur_ver}）"),
+            s_str::update_up_to_date_desc(loc, cur_ver),
             button(
                 "upd-recheck-btn",
-                "重新检查",
+                s_str::update_recheck_btn(loc),
                 ButtonVariant::Secondary,
                 ButtonSize::Md,
                 t,
@@ -77,13 +74,10 @@ pub(super) fn render_update_section(
         } => {
             if *can_replace_in_place && info.asset.is_some() {
                 (
-                    format!(
-                        "发现新版本 v{}，点击右侧按钮后台下载并校验更新包",
-                        info.version
-                    ),
+                    s_str::update_available_download_desc(loc, &info.version),
                     button(
                         "upd-download-btn",
-                        "下载并准备更新",
+                        s_str::update_download_btn(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,
@@ -95,14 +89,15 @@ pub(super) fn render_update_section(
                 )
             } else {
                 let url = info.html_url.clone();
-                let why = fallback_reason
-                    .as_deref()
-                    .unwrap_or("请前往发布页面下载对应安装包");
                 (
-                    format!("发现新版本 v{}（{why}）", info.version),
+                    s_str::update_available_fallback_desc(
+                        loc,
+                        &info.version,
+                        fallback_reason.as_deref(),
+                    ),
                     button(
                         "upd-open-rel-btn",
-                        "前往发布页",
+                        s_str::update_open_release_btn(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,
@@ -116,30 +111,17 @@ pub(super) fn render_update_section(
             info,
             downloaded_bytes,
             total_bytes,
-        } => {
-            let dl_mib = *downloaded_bytes as f64 / (1024.0 * 1024.0);
-            let progress = if let Some(tot) = total_bytes.filter(|&tot| tot > 0) {
-                let tot_mib = tot as f64 / (1024.0 * 1024.0);
-                let pct = (downloaded_bytes.saturating_mul(100) / tot).min(100);
-                format!(
-                    "正在后台下载 v{}（{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%），不打断当前播放…",
-                    info.version
-                )
-            } else {
-                format!("正在后台下载 v{}（已接收 {dl_mib:.1} MiB）…", info.version)
-            };
-            (
-                progress,
-                button(
-                    "upd-downloading-btn",
-                    "下载中…",
-                    ButtonVariant::Secondary,
-                    ButtonSize::Md,
-                    t,
-                )
-                .into_any_element(),
+        } => (
+            s_str::update_downloading_desc(loc, &info.version, *downloaded_bytes, *total_bytes),
+            button(
+                "upd-downloading-btn",
+                s_str::update_downloading_btn(loc),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                t,
             )
-        }
+            .into_any_element(),
+        ),
         UpdaterState::ReadyToRestart {
             info,
             can_replace_in_place,
@@ -148,13 +130,10 @@ pub(super) fn render_update_section(
         } => {
             if *can_replace_in_place {
                 (
-                    format!(
-                        "新版本 v{} 已通过 SHA-256 校验并解压就绪，重启即可自动完成替换",
-                        info.version
-                    ),
+                    s_str::update_ready_restart_desc(loc, &info.version),
                     button(
                         "upd-restart-btn",
-                        "立即重启更新",
+                        s_str::update_restart_btn(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,
@@ -165,14 +144,15 @@ pub(super) fn render_update_section(
                     .into_any_element(),
                 )
             } else {
-                let why = fallback_reason
-                    .as_deref()
-                    .unwrap_or("当前目录只读，请定位已校验更新包手动替换");
                 (
-                    format!("新版本 v{} 已校验完成（{why}）", info.version),
+                    s_str::update_ready_fallback_desc(
+                        loc,
+                        &info.version,
+                        fallback_reason.as_deref(),
+                    ),
                     button(
                         "upd-reveal-staged-btn",
-                        REVEAL_IN_FILE_MANAGER_LABEL,
+                        reveal_in_file_manager_label(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,
@@ -194,11 +174,7 @@ pub(super) fn render_update_section(
                 message.clone(),
                 button(
                     "upd-retry-btn",
-                    if has_retry {
-                        "重试下载"
-                    } else {
-                        "重试检查"
-                    },
+                    s_str::update_retry_btn(loc, has_retry),
                     ButtonVariant::Secondary,
                     ButtonSize::Md,
                     t,
@@ -219,18 +195,14 @@ pub(super) fn render_update_section(
         .pb(px(12.))
         .border_b_1()
         .border_color(t.line)
-        .child(section_label("软件版本与自动更新", t))
+        .child(section_label(s_str::update_section_label(loc), t))
         .child(setting_row(title, desc, action_btn, t))
         .child(setting_row(
-            "自动检查与更新策略",
-            "后台静默校验更新包并支持原地覆盖替换（macOS 自动清理隔离属性免输 xattr）",
+            s_str::auto_update_policy_title(loc),
+            s_str::auto_update_policy_hint(loc),
             segmented(
                 "set-auto-update",
-                &[
-                    ("自动下载", AutoUpdateMode::AutoDownload),
-                    ("仅提醒", AutoUpdateMode::NotifyOnly),
-                    ("关闭", AutoUpdateMode::Off),
-                ],
+                &s_str::auto_update_options(loc),
                 auto_update_mode,
                 t,
                 model,

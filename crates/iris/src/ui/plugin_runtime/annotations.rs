@@ -1,14 +1,52 @@
-use super::super::{WindowShell, views::model_listener};
+use super::super::{WindowShell, state::BuiltinDialog, views::model_listener};
 use crate::{
     theme::ThemeTokens,
     ui::kit::{form::chip_button, hstack, vstack},
 };
 use gpui::{
-    App, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px,
+    App, ClipboardItem, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px,
 };
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, ColorLabel, TimeMarker};
+use iris_core::player::Chapter;
+use iris_core::store::{
+    AnnotationEdit as StoreAnnotationEdit, ColorLabel, TimeMarker, format_markers_ffmetadata,
+    format_markers_markdown,
+};
+
+pub(in crate::ui) const COLOR_LABELS: &[Option<ColorLabel>] = &[
+    None,
+    Some(ColorLabel::Red),
+    Some(ColorLabel::Orange),
+    Some(ColorLabel::Yellow),
+    Some(ColorLabel::Green),
+    Some(ColorLabel::Blue),
+    Some(ColorLabel::Purple),
+    Some(ColorLabel::Gray),
+];
+
+pub(in crate::ui) const fn color_label_opt_name(
+    locale: UiLocale,
+    color: Option<ColorLabel>,
+) -> &'static str {
+    match color {
+        None => locale.pick("无", "None"),
+        Some(c) => color_label_name(locale, c),
+    }
+}
+
+const fn color_label_name(locale: UiLocale, color: ColorLabel) -> &'static str {
+    match color {
+        ColorLabel::Red => locale.pick("红", "Red"),
+        ColorLabel::Orange => locale.pick("橙", "Orange"),
+        ColorLabel::Yellow => locale.pick("黄", "Yellow"),
+        ColorLabel::Green => locale.pick("绿", "Green"),
+        ColorLabel::Blue => locale.pick("蓝", "Blue"),
+        ColorLabel::Purple => locale.pick("紫", "Purple"),
+        ColorLabel::Gray => locale.pick("灰", "Gray"),
+    }
+}
 
 impl WindowShell {
     pub(super) fn annotation_uri(&self) -> Option<MediaUri> {
@@ -22,7 +60,11 @@ impl WindowShell {
         self.native_annotation(None, cx);
     }
 
-    fn native_annotation(&mut self, edit: Option<StoreAnnotationEdit>, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn native_annotation(
+        &mut self,
+        edit: Option<StoreAnnotationEdit>,
+        cx: &mut Context<Self>,
+    ) {
         let saving = edit.is_some();
         let (target, uri, edit, cancel, host_job) = match self.app.begin_host_annotation(edit) {
             Ok(Some(args)) => args,
@@ -47,6 +89,71 @@ impl WindowShell {
         })
         .detach();
     }
+
+    fn current_markers_and_chapters(&self) -> (String, Vec<TimeMarker>, Vec<Chapter>) {
+        let view = self.playback_view();
+        let chapters = view.state().chapters.clone();
+        let uri = self.annotation_uri();
+        let title = view
+            .current_title()
+            .map(str::to_owned)
+            .or_else(|| uri.as_ref().map(MediaUri::display_name))
+            .unwrap_or_default();
+        let markers = uri
+            .as_ref()
+            .and_then(|u| self.catalog().store().annotations(u))
+            .map(|ann| ann.markers.values().cloned().collect())
+            .unwrap_or_default();
+        (title, markers, chapters)
+    }
+
+    pub(in crate::ui) fn copy_markers_markdown(&mut self, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
+        let (title, markers, chapters) = self.current_markers_and_chapters();
+        if markers.is_empty() && chapters.is_empty() {
+            self.show_toast(
+                loc.pick(
+                    "当前媒体暂无可导出的标记或章节",
+                    "No markers or chapters to export",
+                ),
+                cx,
+            );
+            return;
+        }
+        let md = format_markers_markdown(&title, &markers, &chapters);
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        self.show_toast(
+            loc.pick(
+                "已复制 Markdown 时间标记到剪贴板",
+                "Copied Markdown markers to clipboard",
+            ),
+            cx,
+        );
+    }
+
+    pub(in crate::ui) fn copy_markers_ffmetadata(&mut self, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
+        let (_, markers, chapters) = self.current_markers_and_chapters();
+        if markers.is_empty() && chapters.is_empty() {
+            self.show_toast(
+                loc.pick(
+                    "当前媒体暂无可导出的标记或章节",
+                    "No markers or chapters to export",
+                ),
+                cx,
+            );
+            return;
+        }
+        let meta = format_markers_ffmetadata(&markers, &chapters);
+        cx.write_to_clipboard(ClipboardItem::new_string(meta));
+        self.show_toast(
+            loc.pick(
+                "已复制 FFmetadata 章节元数据到剪贴板",
+                "Copied FFmetadata chapters to clipboard",
+            ),
+            cx,
+        );
+    }
 }
 
 pub(in crate::ui) fn render_personal_annotations(
@@ -55,17 +162,19 @@ pub(in crate::ui) fn render_personal_annotations(
     cx: &App,
 ) -> Option<gpui::AnyElement> {
     let m = model.read(cx);
+    let loc = m.ui_locale();
     let uri = m.annotation_uri()?;
     let empty = iris_core::store::Annotations::default();
     let value = m.catalog().store().annotations(&uri).unwrap_or(&empty);
     let current_rating = value.rating;
     let current_color = value.color;
     let marker_count = value.markers.len();
+    let has_chapters = !m.playback_view().state().chapters.is_empty();
     let ratings = (0u8..=5).map(|rating| {
         chip_button(
             ("rating", rating as usize),
             if rating == 0 {
-                "清除".into()
+                loc.pick("清除", "Clear").into()
             } else {
                 format!("{rating}★")
             },
@@ -76,19 +185,8 @@ pub(in crate::ui) fn render_personal_annotations(
             this.native_annotation(Some(StoreAnnotationEdit::Rating { rating }), cx);
         }))
     });
-    let colors = [
-        (None, "无"),
-        (Some(ColorLabel::Red), "红"),
-        (Some(ColorLabel::Orange), "橙"),
-        (Some(ColorLabel::Yellow), "黄"),
-        (Some(ColorLabel::Green), "绿"),
-        (Some(ColorLabel::Blue), "蓝"),
-        (Some(ColorLabel::Purple), "紫"),
-        (Some(ColorLabel::Gray), "灰"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, (color, name))| {
+    let colors = COLOR_LABELS.iter().copied().enumerate().map(|(i, color)| {
+        let name = color_label_opt_name(loc, color);
         chip_button(("color-label", i), name, current_color == color, t).on_click(model_listener(
             model,
             move |this, _, _, cx| {
@@ -98,45 +196,73 @@ pub(in crate::ui) fn render_personal_annotations(
     });
     let pages = marker_count.div_ceil(8).max(1);
     let page = m.plugin_ui.marker_page.min(pages - 1);
-    let markers: Vec<_> = value
-        .markers
-        .values()
-        .skip(page * 8)
-        .take(8)
-        .cloned()
-        .collect();
+    let mut all_markers: Vec<TimeMarker> = value.markers.values().cloned().collect();
+    all_markers.sort_by(|a, b| a.position_ms.cmp(&b.position_ms).then(a.id.cmp(&b.id)));
+    let markers: Vec<_> = all_markers.into_iter().skip(page * 8).take(8).collect();
     let marker_rows = markers.into_iter().enumerate().map(|(i, marker)| {
         let time = marker.position_ms as f64 / 1000.;
-        let id = marker.id;
+        let edit_id = marker.id.clone();
+        let edit_pos = marker.position_ms;
+        let edit_label = marker.label.clone();
+        let edit_color = marker.color;
+        let remove_id = marker.id;
+        let seek_text = if let Some(color) = marker.color {
+            format!(
+                "{} · [{}] {}",
+                iris_core::player::format_time(time),
+                color_label_name(loc, color),
+                marker.label
+            )
+        } else {
+            format!(
+                "{} · {}",
+                iris_core::player::format_time(time),
+                marker.label
+            )
+        };
         hstack(4.)
             .child(
-                chip_button(
-                    ("marker-seek", i),
-                    format!(
-                        "{} · {}",
-                        iris_core::player::format_time(time),
-                        marker.label
-                    ),
-                    false,
-                    t,
-                )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    let out = this.app.playback_mut().seek_absolute(time);
-                    this.apply_playback_action(out, cx);
-                })),
-            )
-            .child(
-                chip_button(("marker-remove", i), "移除", false, t).on_click(model_listener(
+                chip_button(("marker-seek", i), seek_text, false, t).on_click(model_listener(
                     model,
                     move |this, _, _, cx| {
-                        this.native_annotation(
-                            Some(StoreAnnotationEdit::RemoveMarker { id: id.clone() }),
-                            cx,
-                        );
+                        let out = this.app.playback_mut().seek_absolute(time);
+                        this.apply_playback_action(out, cx);
                     },
                 )),
             )
+            .child(
+                chip_button(("marker-edit", i), loc.pick("编辑", "Edit"), false, t).on_click(
+                    model_listener(model, move |this, _, w, cx| {
+                        this.open_builtin_dialog(
+                            BuiltinDialog::EditTimeMarker {
+                                id: edit_id.clone(),
+                                position_ms: edit_pos,
+                                label: edit_label.clone(),
+                                color: edit_color,
+                            },
+                            w,
+                            cx,
+                        );
+                    }),
+                ),
+            )
+            .child(
+                chip_button(("marker-remove", i), loc.pick("移除", "Remove"), false, t).on_click(
+                    model_listener(model, move |this, _, _, cx| {
+                        this.native_annotation(
+                            Some(StoreAnnotationEdit::RemoveMarker {
+                                id: remove_id.clone(),
+                            }),
+                            cx,
+                        );
+                    }),
+                ),
+            )
     });
+    let header_text = match loc {
+        UiLocale::ZhHans => format!("个人标记 · {marker_count} 个时间标记"),
+        UiLocale::En => format!("Annotations · {marker_count} marker(s)"),
+    };
     Some(
         vstack(6.)
             .p(px(10.))
@@ -146,41 +272,84 @@ pub(in crate::ui) fn render_personal_annotations(
                 div()
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
-                    .child(format!("个人标记 · {marker_count} 个时间标记")),
+                    .child(header_text),
             )
             .child(div().flex().flex_wrap().gap(px(3.)).children(ratings))
             .child(div().flex().flex_wrap().gap(px(3.)).children(colors))
             .child(
-                chip_button("add-time-marker", "标记当前时间", false, t).on_click(model_listener(
-                    model,
-                    |this, _, _, cx| {
-                        let position =
-                            (this.playback_view().state().time_pos.max(0.) * 1000.) as u64;
-                        this.native_annotation(
-                            Some(StoreAnnotationEdit::UpsertMarker {
-                                marker: TimeMarker {
-                                    id: format!("mark-{position}"),
-                                    position_ms: position,
-                                    label: iris_core::player::format_time(position as f64 / 1000.),
-                                    color: None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(
+                        chip_button(
+                            "add-time-marker",
+                            loc.pick("标记当前时间", "Add Marker Here"),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            |this, _, _, cx| {
+                                let position =
+                                    (this.playback_view().state().time_pos.max(0.) * 1000.) as u64;
+                                this.native_annotation(
+                                    Some(StoreAnnotationEdit::UpsertMarker {
+                                        marker: TimeMarker {
+                                            id: format!("mark-{position}"),
+                                            position_ms: position,
+                                            label: iris_core::player::format_time(
+                                                position as f64 / 1000.,
+                                            ),
+                                            color: None,
+                                        },
+                                    }),
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .when(marker_count > 0 || has_chapters, |d| {
+                        d.child(
+                            chip_button(
+                                "copy-markers-md",
+                                loc.pick("复制 Markdown", "Copy Markdown"),
+                                false,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, _, cx| {
+                                    this.copy_markers_markdown(cx);
                                 },
-                            }),
-                            cx,
-                        );
-                    },
-                )),
+                            )),
+                        )
+                        .child(
+                            chip_button(
+                                "copy-markers-ffmeta",
+                                loc.pick("复制 FFmetadata", "Copy FFmetadata"),
+                                false,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, _, cx| {
+                                    this.copy_markers_ffmetadata(cx);
+                                },
+                            )),
+                        )
+                    }),
             )
             .children(marker_rows)
             .when(pages > 1, |d| {
                 d.child(
                     hstack(4.)
                         .child(
-                            chip_button("marker-prev-page", "上一页", false, t).on_click(
-                                model_listener(model, move |this, _, _, cx| {
+                            chip_button("marker-prev-page", loc.pick("上一页", "Prev"), false, t)
+                                .on_click(model_listener(model, move |this, _, _, cx| {
                                     this.plugin_ui.marker_page = page.saturating_sub(1);
                                     this.notify_ui(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
                             div()
@@ -188,12 +357,11 @@ pub(in crate::ui) fn render_personal_annotations(
                                 .child(format!("{} / {pages}", page + 1)),
                         )
                         .child(
-                            chip_button("marker-next-page", "下一页", false, t).on_click(
-                                model_listener(model, move |this, _, _, cx| {
+                            chip_button("marker-next-page", loc.pick("下一页", "Next"), false, t)
+                                .on_click(model_listener(model, move |this, _, _, cx| {
                                     this.plugin_ui.marker_page = (page + 1).min(pages - 1);
                                     this.notify_ui(cx);
-                                }),
-                            ),
+                                })),
                         ),
                 )
             })

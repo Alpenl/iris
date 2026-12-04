@@ -20,13 +20,19 @@ use std::process::ExitCode;
 
 use futures::StreamExt;
 use gpui::{
-    App, AppContext as _, Application, Bounds, Menu, MenuItem, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, px, size,
 };
 use iris_app::StartupWorkbench;
+use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
 use iris_core::{logging, media_uri::MediaUri, player::Session};
 
-const HELP: &str = "Iris 照片 / 视频播放器\n用法：iris [--] [本地文件或文件夹…]\n  --version  显示版本\n  --help     显示本说明\n  --check-plugin-runtime  校验内嵌 Wasm 运行时";
+fn cli_help(locale: UiLocale) -> &'static str {
+    locale.pick(
+        "Iris 照片 / 视频播放器\n用法：iris [--] [本地文件或文件夹…]\n  --version  显示版本\n  --help     显示本说明\n  --check-plugin-runtime  校验内嵌 Wasm 运行时",
+        "Iris Photo / Video Player\nUsage: iris [--] [local files or folders...]\n  --version               Show version\n  --help                  Show this help message\n  --check-plugin-runtime  Verify embedded Wasm runtime",
+    )
+}
 
 enum Invocation {
     Open(Vec<PathBuf>),
@@ -35,7 +41,10 @@ enum Invocation {
     CheckPluginRuntime,
 }
 
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
+fn parse_args(
+    args: impl IntoIterator<Item = OsString>,
+    locale: UiLocale,
+) -> Result<Invocation, String> {
     let mut args = args.into_iter().peekable();
     if args
         .peek()
@@ -43,7 +52,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
     {
         args.next();
         return if args.next().is_some() {
-            Err("--check-plugin-runtime 必须单独使用".into())
+            Err(locale
+                .pick(
+                    "--check-plugin-runtime 必须单独使用",
+                    "--check-plugin-runtime must be used by itself",
+                )
+                .into())
         } else {
             Ok(Invocation::CheckPluginRuntime)
         };
@@ -51,7 +65,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
     if let Some("--help" | "--version") = args.peek().and_then(|arg| arg.to_str()) {
         let help = args.next().unwrap() == "--help";
         return if args.peek().is_some() {
-            Err("--help 和 --version 必须单独使用".into())
+            Err(locale
+                .pick(
+                    "--help 和 --version 必须单独使用",
+                    "--help and --version must be used by themselves",
+                )
+                .into())
         } else if help {
             Ok(Invocation::Help)
         } else {
@@ -70,7 +89,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
             continue;
         }
         if !literal && arg.as_encoded_bytes().starts_with(b"-") {
-            return Err(format!("未知选项 {:?}，用 --help 查看用法", arg));
+            return Err(match locale {
+                UiLocale::ZhHans => format!("未知选项 {arg:?}，用 --help 查看用法"),
+                UiLocale::En => format!("Unknown option {arg:?}; run with --help for usage"),
+            });
         }
         let file_url = arg.to_str().filter(|value| {
             !literal
@@ -80,7 +102,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
         });
         let path = if let Some(value) = file_url {
-            MediaUri::local_file_uri_path(value).ok_or("无效的本地文件 URL")?
+            MediaUri::local_file_uri_path(value)
+                .ok_or_else(|| locale.pick("无效的本地文件 URL", "Invalid local file URL"))?
         } else {
             PathBuf::from(arg)
         };
@@ -104,9 +127,10 @@ fn print_cli_line(line: std::fmt::Arguments<'_>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let initial = match parse_args(std::env::args_os().skip(1)) {
+    let cli_locale = resolve_locale(AppLocale::System, platform::system_locale_tag().as_deref());
+    let initial = match parse_args(std::env::args_os().skip(1), cli_locale) {
         Ok(Invocation::Open(paths)) => paths,
-        Ok(Invocation::Help) => return print_cli_line(format_args!("{HELP}")),
+        Ok(Invocation::Help) => return print_cli_line(format_args!("{}", cli_help(cli_locale))),
         Ok(Invocation::Version) => {
             return print_cli_line(format_args!("Iris {}", env!("CARGO_PKG_VERSION")));
         }
@@ -115,7 +139,11 @@ fn main() -> ExitCode {
                 Ok(receipt) => print_cli_line(format_args!("{receipt}")),
                 Err(error) => {
                     attach_parent_console(true);
-                    let _ = writeln!(io::stderr(), "Iris: 内嵌插件运行时校验失败: {error:?}");
+                    let prefix = cli_locale.pick(
+                        "内嵌插件运行时校验失败",
+                        "Embedded plugin runtime check failed",
+                    );
+                    let _ = writeln!(io::stderr(), "Iris: {prefix}: {error:?}");
                     ExitCode::FAILURE
                 }
             };
@@ -136,11 +164,15 @@ fn main() -> ExitCode {
         if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
             let error = std::io::Error::last_os_error();
             attach_parent_console(true);
-            let _ = writeln!(io::stderr(), "Iris: 初始化 DLL 搜索路径失败: {error}");
+            let prefix = cli_locale.pick(
+                "初始化 DLL 搜索路径失败",
+                "Failed to initialize DLL search path",
+            );
+            let _ = writeln!(io::stderr(), "Iris: {prefix}: {error}");
             return ExitCode::FAILURE;
         }
     }
-    run(initial)
+    run(initial, cli_locale)
 }
 
 #[cfg(target_os = "windows")]
@@ -166,7 +198,7 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
-fn run(initial: Vec<PathBuf>) -> ExitCode {
+fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
     #[cfg(target_os = "windows")]
@@ -182,7 +214,11 @@ fn run(initial: Vec<PathBuf>) -> ExitCode {
             instance::Claim::Forwarded => return ExitCode::SUCCESS,
             instance::Claim::Rejected => {
                 attach_parent_console(true);
-                let _ = writeln!(io::stderr(), "Iris: 无法将打开请求交给正在运行的实例");
+                let msg = _cli_locale.pick(
+                    "无法将打开请求交给正在运行的实例",
+                    "Failed to forward open request to running instance",
+                );
+                let _ = writeln!(io::stderr(), "Iris: {msg}");
                 return ExitCode::FAILURE;
             }
         }
@@ -215,8 +251,13 @@ fn run(initial: Vec<PathBuf>) -> ExitCode {
             log::error!("fonts: {e:#}");
         }
         let startup = StartupWorkbench::load();
+        let ui_locale = resolve_locale(
+            startup.settings().locale,
+            platform::system_locale_tag().as_deref(),
+        );
+        cx.set_global(theme::ActiveLocale(ui_locale));
         ui::rebind_keys(cx, startup.keymap());
-        cx.set_menus(app_menus());
+        cx.set_menus(ui::app_menus(ui_locale));
         cx.on_action(|_: &ui::Quit, cx| cx.quit());
 
         let session = match Session::new() {
@@ -234,6 +275,11 @@ fn run(initial: Vec<PathBuf>) -> ExitCode {
             &startup.settings().theme_id,
             None,
             startup.settings().ui_font_scale,
+        ));
+        cx.set_global(theme::ThemeFonts::resolve(
+            &startup.settings().ui_font,
+            &startup.settings().mono_font,
+            None,
         ));
 
         let (win_w, win_h) = startup.initial_window_size();
@@ -303,75 +349,21 @@ fn run(initial: Vec<PathBuf>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn app_menus() -> Vec<Menu> {
-    use ui::strings::{actions::action_title, chrome};
-    vec![
-        Menu {
-            name: "Iris".into(),
-            items: vec![
-                MenuItem::action(action_title("open_settings"), ui::OpenSettings),
-                MenuItem::action(action_title("cycle_preset"), ui::CyclePreset),
-                MenuItem::action(chrome::RESET_APPEARANCE_LABEL, ui::ResetAppearance),
-                MenuItem::separator(),
-                MenuItem::action(action_title("quit"), ui::Quit),
-            ],
-        },
-        Menu {
-            name: "文件".into(),
-            items: vec![
-                MenuItem::action(action_title("open_file"), ui::OpenFile),
-                MenuItem::action(chrome::OPEN_STREAM_LABEL, ui::OpenStreamUrl),
-                MenuItem::separator(),
-                MenuItem::action(action_title("toggle_search"), ui::ToggleSearch),
-                MenuItem::action(action_title("refresh_directory"), ui::RefreshDirectory),
-                MenuItem::separator(),
-                MenuItem::action(action_title("take_screenshot"), ui::TakeScreenshot),
-            ],
-        },
-        Menu {
-            name: "播放".into(),
-            items: vec![
-                MenuItem::action(action_title("toggle_pause"), ui::TogglePause),
-                MenuItem::action(action_title("toggle_mute"), ui::ToggleMute),
-                MenuItem::action(action_title("toggle_loop"), ui::ToggleLoop),
-                MenuItem::separator(),
-                MenuItem::action(action_title("prev_chapter"), ui::PrevChapter),
-                MenuItem::action(action_title("next_chapter"), ui::NextChapter),
-                MenuItem::separator(),
-                MenuItem::action(action_title("open_prev"), ui::OpenPreviousMedia),
-                MenuItem::action(action_title("open_next"), ui::OpenNextMedia),
-            ],
-        },
-        Menu {
-            name: "视图".into(),
-            items: vec![
-                MenuItem::action(action_title("open_palette"), ui::OpenCommandPalette),
-                MenuItem::action(action_title("cycle_preset"), ui::CyclePreset),
-                MenuItem::action(chrome::RESET_APPEARANCE_LABEL, ui::ResetAppearance),
-                MenuItem::separator(),
-                MenuItem::action(action_title("toggle_directory"), ui::ToggleDirectory),
-                MenuItem::action(chrome::MEDIA_INFO_LABEL, ui::ToggleInfo),
-                MenuItem::action(action_title("toggle_always_on_top"), ui::ToggleAlwaysOnTop),
-                MenuItem::action(action_title("cycle_aspect"), ui::CycleAspect),
-                MenuItem::separator(),
-                MenuItem::action(action_title("toggle_fullscreen"), ui::ToggleFullscreen),
-            ],
-        },
-    ]
-}
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
     use gpui::MenuItem;
+    use iris_core::locale::UiLocale;
     use iris_core::media_uri::MediaUri;
 
-    use super::{Invocation, app_menus, parse_args, ui};
+    use super::{Invocation, parse_args, ui};
 
     #[test]
     fn cli_validates_all_options_and_preserves_literal_paths() {
-        let parse = |args: &[&str]| parse_args(args.iter().copied().map(OsString::from));
+        let parse =
+            |args: &[&str]| parse_args(args.iter().copied().map(OsString::from), UiLocale::ZhHans);
         assert!(matches!(parse(&["--help"]), Ok(Invocation::Help)));
         assert!(matches!(
             parse(&["--check-plugin-runtime"]),
@@ -398,28 +390,30 @@ mod tests {
 
     #[test]
     fn app_menus_match_canonical_action_titles() {
-        let labels: Vec<String> = app_menus()
-            .into_iter()
-            .flat_map(|menu| menu.items)
-            .filter_map(|item| match item {
-                MenuItem::Action { name, .. } => Some(name.to_string()),
-                _ => None,
-            })
-            .collect();
-        for expected in [
-            ui::strings::actions::action_title("open_file"),
-            ui::strings::actions::action_title("open_settings"),
-            ui::strings::actions::action_title("cycle_preset"),
-            ui::strings::actions::action_title("toggle_loop"),
-            ui::strings::actions::action_title("toggle_fullscreen"),
-            ui::strings::chrome::OPEN_STREAM_LABEL,
-            ui::strings::chrome::MEDIA_INFO_LABEL,
-            ui::strings::chrome::RESET_APPEARANCE_LABEL,
-        ] {
-            assert!(
-                labels.iter().any(|l| l == expected),
-                "missing canonical menu label {expected:?}"
-            );
+        for locale in [UiLocale::ZhHans, UiLocale::En] {
+            let labels: Vec<String> = ui::app_menus(locale)
+                .into_iter()
+                .flat_map(|menu| menu.items)
+                .filter_map(|item| match item {
+                    MenuItem::Action { name, .. } => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect();
+            for expected in [
+                ui::strings::actions::action_title(locale, "open_file"),
+                ui::strings::actions::action_title(locale, "open_settings"),
+                ui::strings::actions::action_title(locale, "cycle_preset"),
+                ui::strings::actions::action_title(locale, "toggle_loop"),
+                ui::strings::actions::action_title(locale, "toggle_fullscreen"),
+                ui::strings::chrome::open_stream_label(locale),
+                ui::strings::chrome::media_info_label(locale),
+                ui::strings::chrome::reset_appearance_label(locale),
+            ] {
+                assert!(
+                    labels.iter().any(|l| l == expected),
+                    "missing canonical menu label {expected:?} for {locale:?}"
+                );
+            }
         }
     }
 }

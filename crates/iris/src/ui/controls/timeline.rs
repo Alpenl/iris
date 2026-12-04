@@ -4,15 +4,18 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px,
-    relative,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder,
+    px, relative,
 };
+use iris_core::library::Kind;
 use iris_core::player::format_time;
+use iris_core::store::{AnnotationEdit, TimeMarker};
 
 use super::super::WindowShell;
+use super::super::actions::{AddTimeMarker, NextTimeMarker, PrevTimeMarker};
 use super::super::views::model_listener;
-use crate::theme::{FONT_MONO, FONT_UI, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Height of the timeline's hit area, which straddles the bar's top edge.
 const SEAM_HIT: f32 = 14.;
@@ -42,26 +45,290 @@ fn timeline_ratios(
     (pct, buf_pct)
 }
 
+fn nearest_time_marker_label<'a>(
+    markers: impl Iterator<Item = &'a TimeMarker>,
+    hover_t: f64,
+    duration: f64,
+    width_px: f32,
+    locale: iris_core::locale::UiLocale,
+) -> Option<String> {
+    if !hover_t.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.
+        || !width_px.is_finite()
+        || width_px <= 0.
+    {
+        return None;
+    }
+    let tol = ((8.0 / width_px as f64) * duration).max(0.5);
+    markers
+        .filter_map(|m| {
+            let pos = m.position_ms as f64 / 1000.;
+            if pos > duration {
+                return None;
+            }
+            let dist = (pos - hover_t).abs();
+            (dist <= tol).then_some((dist, m))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| {
+            let trimmed = m.label.trim();
+            if trimmed.is_empty() {
+                locale.pick("标记", "Marker").to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+}
+
+fn pick_adjacent_marker(
+    markers: &[(f64, String)],
+    cur_pos: f64,
+    next: bool,
+) -> Option<(f64, String)> {
+    if next {
+        markers.iter().find(|(t, _)| *t > cur_pos + 0.5).cloned()
+    } else {
+        markers.iter().rfind(|(t, _)| *t < cur_pos - 0.8).cloned()
+    }
+}
+
+impl WindowShell {
+    pub(in crate::ui) fn add_time_marker(
+        &mut self,
+        _: &AddTimeMarker,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        let (kind, loaded, is_live, can_share, has_uri, time_pos) = {
+            let view = self.playback_view();
+            let st = view.state();
+            (
+                view.kind(),
+                st.loaded,
+                st.is_live,
+                view.may_share_current_identity(),
+                view.current_media_uri().is_some(),
+                st.time_pos,
+            )
+        };
+        let loc = self.ui_locale();
+        if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded || is_live {
+            self.show_toast(
+                loc.pick(
+                    "当前媒体不支持添加时间标记",
+                    "Time markers are unavailable for this media",
+                ),
+                cx,
+            );
+            return;
+        }
+        if !can_share || !has_uri {
+            self.show_toast(
+                loc.pick(
+                    "此链接仅用于本次播放，无法保存标记",
+                    "This session-only link cannot save markers",
+                ),
+                cx,
+            );
+            return;
+        }
+        let secs = time_pos.max(0.);
+        let position_ms = (secs * 1000.).round() as u64;
+        let label = format_time(secs);
+        let edit = AnnotationEdit::UpsertMarker {
+            marker: TimeMarker {
+                id: format!("mark-{position_ms}"),
+                position_ms,
+                label: label.clone(),
+                color: None,
+            },
+        };
+        let (target, uri, edit, cancel, host_job) = match self.app.begin_host_annotation(Some(edit))
+        {
+            Ok(Some(args)) => args,
+            Ok(None) => return,
+            Err(outcome) => {
+                self.apply_plugin_outcome(outcome, None, cx);
+                return;
+            }
+        };
+        let job = cx
+            .background_executor()
+            .spawn(async move { host_job.run(&target, &uri, edit.as_ref(), &cancel) });
+        cx.spawn(async move |this, cx| {
+            let (result, _lease) = job.await;
+            let ok = result.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                let (refresh, outcome) = this.app.finish_host_annotation(true, result);
+                this.apply_plugin_outcome(outcome, None, cx);
+                if ok {
+                    let prefix = this.ui_locale().pick("已添加标记", "Marker Added");
+                    this.show_osd(format!("{prefix} · {label}"), cx);
+                }
+                if refresh {
+                    this.refresh_annotations(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn prev_time_marker(
+        &mut self,
+        _: &PrevTimeMarker,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_time_marker(false, cx);
+    }
+
+    pub(in crate::ui) fn next_time_marker(
+        &mut self,
+        _: &NextTimeMarker,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_time_marker(true, cx);
+    }
+
+    fn step_time_marker(&mut self, next: bool, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
+        let (uri, cur_pos) = {
+            let view = self.playback_view();
+            let st = view.state();
+            if !matches!(view.kind(), Some(Kind::Video | Kind::Audio)) || !st.loaded || st.is_live {
+                return;
+            }
+            let uri = view
+                .may_share_current_identity()
+                .then(|| view.current_media_uri())
+                .flatten();
+            (uri, st.time_pos)
+        };
+        let mut markers: Vec<(f64, String)> = uri
+            .and_then(|u| self.catalog().store().annotations(&u))
+            .into_iter()
+            .flat_map(|a| a.markers.values())
+            .map(|m| (m.position_ms as f64 / 1000., m.label.clone()))
+            .collect();
+        let loc = self.ui_locale();
+        if markers.is_empty() {
+            self.show_osd(
+                loc.pick("当前媒体没有时间标记", "No time markers for this media"),
+                cx,
+            );
+            return;
+        }
+        markers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((target, label)) = pick_adjacent_marker(&markers, cur_pos, next) else {
+            self.show_osd(
+                if next {
+                    loc.pick("已是最后一个时间标记", "Already at last marker")
+                } else {
+                    loc.pick("已是第一个时间标记", "Already at first marker")
+                },
+                cx,
+            );
+            return;
+        };
+        let out = self.app.playback_mut().seek_absolute(target);
+        let ok = out.error.is_none();
+        self.apply_playback_action(out, cx);
+        if ok {
+            let ts = format_time(target);
+            let trimmed = label.trim();
+            let prefix = loc.pick("标记", "Marker");
+            let osd = if trimmed.is_empty() || trimmed == ts {
+                format!("{prefix} · {ts}")
+            } else {
+                format!("{prefix} · {ts} · {trimmed}")
+            };
+            self.show_osd(osd, cx);
+        }
+    }
+}
+
 pub(super) fn render_timeline(
     model: &Entity<WindowShell>,
+    seam_bottom: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
+    render_timeline_impl(
+        model,
+        TimelineRenderMode::Seam {
+            bottom: seam_bottom,
+        },
+        t,
+        cx,
+    )
+}
+
+pub(super) fn render_timeline_inline(
+    model: &Entity<WindowShell>,
+    pill: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    render_timeline_impl(model, TimelineRenderMode::Inline { pill }, t, cx)
+}
+
+#[derive(Clone, Copy)]
+enum TimelineRenderMode {
+    Seam { bottom: bool },
+    Inline { pill: bool },
+}
+
+fn render_timeline_impl(
+    model: &Entity<WindowShell>,
+    mode: TimelineRenderMode,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
     let m = model.read(cx);
     let session = m.playback_view();
     let state = session.state();
     let slot = m.chrome.probes.progress_bounds.clone();
+    let is_inline = matches!(mode, TimelineRenderMode::Inline { .. });
+    let is_pill = matches!(mode, TimelineRenderMode::Inline { pill: true });
+    let seam_bottom = matches!(mode, TimelineRenderMode::Seam { bottom: true });
+    let track_top = if is_inline { 8. } else { SEAM_ABOVE };
+    let hit_h = if is_inline { 20. } else { SEAM_HIT };
 
     if state.is_live {
         let mut live_tint = t.accent;
         live_tint.a = 0.45;
-        return div()
-            .id("timeline-live")
-            .absolute()
-            .top(px(-SEAM_ABOVE))
-            .left_0()
-            .right_0()
-            .h(px(SEAM_HIT))
+        let base = if is_inline {
+            div()
+                .id("timeline-live")
+                .relative()
+                .flex_1()
+                .min_w(px(64.))
+                .h(px(hit_h))
+        } else if seam_bottom {
+            div()
+                .id("timeline-live")
+                .absolute()
+                .bottom(px(-SEAM_ABOVE))
+                .left_0()
+                .right_0()
+                .h(px(hit_h))
+        } else {
+            div()
+                .id("timeline-live")
+                .absolute()
+                .top(px(-SEAM_ABOVE))
+                .left_0()
+                .right_0()
+                .h(px(hit_h))
+        };
+        return base
             .child(
                 canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
                     .absolute()
@@ -70,28 +337,31 @@ pub(super) fn render_timeline(
             .child(
                 div()
                     .absolute()
-                    .top(px(SEAM_ABOVE))
+                    .top(px(track_top))
                     .left_0()
                     .right_0()
-                    .h(px(2.))
+                    .h(px(if is_pill { 4. } else { 2. }))
+                    .when(is_pill, |d| d.rounded(px(99.)))
                     .bg(t.line),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(SEAM_ABOVE))
+                    .top(px(track_top))
                     .left_0()
                     .right_0()
-                    .h(px(2.))
+                    .h(px(if is_pill { 4. } else { 2. }))
+                    .when(is_pill, |d| d.rounded(px(99.)))
                     .bg(live_tint),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(SEAM_ABOVE))
+                    .top(px(track_top))
                     .right_0()
                     .w(px(8.))
-                    .h(px(2.))
+                    .h(px(if is_pill { 4. } else { 2. }))
+                    .when(is_pill, |d| d.rounded(px(99.)))
                     .bg(t.accent),
             )
             .into_any_element();
@@ -106,7 +376,13 @@ pub(super) fn render_timeline(
         duration,
     );
     let active = m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking;
-    let track = if active { 4. } else { 2. };
+    let track = if is_pill {
+        if active { 6. } else { 4. }
+    } else if active {
+        4.
+    } else {
+        2.
+    };
 
     let ab_marks: Vec<AnyElement> = [state.ab_start, state.ab_end]
         .into_iter()
@@ -115,11 +391,11 @@ pub(super) fn render_timeline(
         .map(|time| {
             div()
                 .absolute()
-                .top(px(SEAM_ABOVE - 3.))
+                .top(px(track_top - 3.))
                 .left(relative((time / duration) as f32))
                 .w(px(3.))
                 .h(px(track + 6.))
-                .bg(t.text)
+                .bg(t.timeline_ab)
                 .into_any_element()
         })
         .collect();
@@ -132,7 +408,7 @@ pub(super) fn render_timeline(
                 let ratio = (c.time / duration).clamp(0., 1.) as f32;
                 div()
                     .absolute()
-                    .top(px(SEAM_ABOVE - 1.))
+                    .top(px(track_top - 1.))
                     .left(relative(ratio))
                     .w(px(1.))
                     .h(px(track + 2.))
@@ -144,23 +420,24 @@ pub(super) fn render_timeline(
         Vec::new()
     };
 
-    let annotation_marks: Vec<AnyElement> = session
+    let annotations = session
         .current_media_uri()
         .filter(|_| session.may_share_current_identity() && valid_dur)
-        .and_then(|uri| m.catalog().store().annotations(&uri))
+        .and_then(|uri| m.catalog().store().annotations(&uri));
+    let annotation_marks: Vec<AnyElement> = annotations
         .into_iter()
         .flat_map(|a| a.markers.values())
         .filter(|marker| marker.position_ms as f64 / 1000. <= duration)
         .map(|marker| {
             div()
                 .absolute()
-                .top(px(SEAM_ABOVE - 2.))
+                .top(px(track_top - 2.))
                 .left(relative(
                     (marker.position_ms as f64 / 1000. / duration) as f32,
                 ))
                 .w(px(2.))
                 .h(px(track + 4.))
-                .bg(t.accent)
+                .bg(t.timeline_marker)
                 .into_any_element()
         })
         .collect();
@@ -174,63 +451,117 @@ pub(super) fn render_timeline(
             }
             let x = f32::from(p.x - b.origin.x).clamp(0., width);
             let hover_t = x as f64 / width as f64 * duration;
+            let loc = m.ui_locale();
             let chapter_title = session
                 .chapter_index_at(hover_t)
-                .map(|(ix, c)| super::super::strings::chrome::chapter_title(ix, &c.title));
-            let max_box: f32 = if chapter_title.is_some() { 220. } else { 84. };
+                .map(|(ix, c)| super::super::strings::chrome::chapter_title(loc, ix, &c.title));
+            let marker_label = annotations.and_then(|a| {
+                nearest_time_marker_label(a.markers.values(), hover_t, duration, width, loc)
+            });
+            let max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
+                (true, true) => 280.,
+                (true, false) | (false, true) => 220.,
+                (false, false) => 84.,
+            };
             let box_w = max_box.min((width - 8.).max(64.));
             let left = (x - box_w / 2.).clamp(0., (width - box_w).max(0.));
-            Some(
-                div()
-                    .absolute()
-                    .left(px(left))
-                    .bottom(px(SEAM_HIT + 4.))
-                    .w(px(box_w))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .min_h(t.control_h_sm)
-                            .max_w(px(box_w))
-                            .px(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(t.radius_md)
-                            .bg(t.panel)
-                            .border_1()
-                            .border_color(t.line_strong)
-                            .font_family(FONT_MONO)
-                            .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(div().flex_none().child(format_time(hover_t)))
-                            .when_some(chapter_title, |d, ch| {
-                                d.child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .font_family(FONT_UI)
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim)
-                                        .truncate()
-                                        .child(ch),
-                                )
-                            }),
-                    ),
-            )
+            let fonts = ThemeFonts::of(cx);
+            let bubble = div()
+                .absolute()
+                .left(px(left))
+                .w(px(box_w))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .min_h(t.control_h_sm)
+                        .max_w(px(box_w))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(t.radius_md)
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .font_family(fonts.mono)
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(div().flex_none().child(format_time(hover_t)))
+                        .when_some(marker_label, |d, lbl| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .size(px(5.))
+                                            .flex_none()
+                                            .rounded(px(99.))
+                                            .bg(t.timeline_marker),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .font_family(fonts.ui.clone())
+                                            .text_size(t.text_xs)
+                                            .text_color(t.timeline_marker)
+                                            .truncate()
+                                            .child(lbl),
+                                    ),
+                            )
+                        })
+                        .when_some(chapter_title, |d, ch| {
+                            d.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .font_family(fonts.ui)
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_dim)
+                                    .truncate()
+                                    .child(ch),
+                            )
+                        }),
+                );
+            Some(if seam_bottom {
+                bubble.top(px(hit_h + 4.))
+            } else {
+                bubble.bottom(px(hit_h + 4.))
+            })
         })
         .flatten();
 
     let plugin_ranges =
         super::super::plugin_runtime::timeline::plugin_timeline_ranges(model, duration, t, cx);
 
-    div()
-        .id("timeline")
-        .absolute()
-        .top(px(-SEAM_ABOVE))
-        .left_0()
-        .right_0()
-        .h(px(SEAM_HIT))
-        .cursor_pointer()
+    let root = if is_inline {
+        div()
+            .id("timeline")
+            .relative()
+            .flex_1()
+            .min_w(px(64.))
+            .h(px(hit_h))
+    } else if seam_bottom {
+        div()
+            .id("timeline")
+            .absolute()
+            .bottom(px(-SEAM_ABOVE))
+            .left_0()
+            .right_0()
+            .h(px(hit_h))
+    } else {
+        div()
+            .id("timeline")
+            .absolute()
+            .top(px(-SEAM_ABOVE))
+            .left_0()
+            .right_0()
+            .h(px(hit_h))
+    };
+
+    root.cursor_pointer()
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
             this.chrome.scrub.timeline_hover = *hovered;
             this.notify_ui(cx);
@@ -260,53 +591,68 @@ pub(super) fn render_timeline(
         .child(
             div()
                 .absolute()
-                .top(px(SEAM_ABOVE))
+                .top(px(track_top))
                 .left_0()
                 .right_0()
                 .h(px(track))
-                .bg(t.line),
+                .when(is_pill, |d| d.rounded(px(99.)))
+                .bg(t.timeline_track),
         )
         .when(buf_pct > 0., |d| {
             d.child(
                 div()
                     .absolute()
-                    .top(px(SEAM_ABOVE))
+                    .top(px(track_top))
                     .left_0()
                     .w(relative(buf_pct))
                     .h(px(track))
-                    .bg(t.line_strong),
+                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .bg(t.timeline_buffer),
             )
         })
         .child(
             div()
                 .absolute()
-                .top(px(SEAM_ABOVE))
+                .top(px(track_top))
                 .left_0()
                 .w(relative(pct))
                 .h(px(track))
-                .bg(t.accent),
+                .when(is_pill, |d| d.rounded(px(99.)))
+                .bg(t.timeline_fill),
         )
         .children(chapter_marks)
         .children(plugin_ranges)
         .children(annotation_marks)
         .children(ab_marks)
-        .child(
+        .child(if is_pill {
+            let sz = if active { 12. } else { 10. };
             div()
                 .absolute()
-                .top(px(SEAM_ABOVE - 3.))
+                .top(px(track_top + track * 0.5 - sz * 0.5))
+                .left(relative(pct))
+                .ml(px(-sz * 0.5))
+                .size(px(sz))
+                .rounded(px(99.))
+                .bg(t.timeline_fill)
+        } else {
+            div()
+                .absolute()
+                .top(px(track_top - 3.))
                 .left(relative(pct))
                 .ml(px(-1.))
                 .w(px(2.))
                 .h(px(track + 6.))
-                .bg(t.accent),
-        )
+                .bg(t.timeline_fill)
+        })
         .children(label)
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::timeline_ratios;
+    use iris_core::store::TimeMarker;
+
+    use super::{nearest_time_marker_label, pick_adjacent_marker, timeline_ratios};
 
     #[test]
     fn timeline_ratios_guard_non_finite_inputs_before_clamping() {
@@ -316,5 +662,58 @@ mod tests {
         assert_eq!(timeline_ratios(None, 10., 5., f64::INFINITY), (0., 0.));
         assert_eq!(timeline_ratios(None, 10., 5., f64::NAN), (0., 0.));
         assert_eq!(timeline_ratios(Some(1.5), 10., 5., 100.), (1., 0.15));
+    }
+
+    #[test]
+    fn nearest_time_marker_and_adjacent_stepping_handle_tolerances() {
+        let markers = [
+            TimeMarker {
+                id: "m1".into(),
+                position_ms: 10_000,
+                label: "开场重点".into(),
+                color: None,
+            },
+            TimeMarker {
+                id: "m2".into(),
+                position_ms: 45_000,
+                label: "  ".into(),
+                color: None,
+            },
+        ];
+        use iris_core::locale::UiLocale;
+        assert_eq!(
+            nearest_time_marker_label(markers.iter(), 10.4, 100., 800., UiLocale::ZhHans)
+                .as_deref(),
+            Some("开场重点")
+        );
+        assert_eq!(
+            nearest_time_marker_label(markers.iter(), 45.2, 100., 800., UiLocale::ZhHans)
+                .as_deref(),
+            Some("标记")
+        );
+        assert_eq!(
+            nearest_time_marker_label(markers.iter(), 45.2, 100., 800., UiLocale::En).as_deref(),
+            Some("Marker")
+        );
+        assert_eq!(
+            nearest_time_marker_label(markers.iter(), 25.0, 100., 800., UiLocale::ZhHans),
+            None
+        );
+
+        let sorted = [(10.0, "A".into()), (30.0, "B".into()), (60.0, "C".into())];
+        assert_eq!(
+            pick_adjacent_marker(&sorted, 5.0, true),
+            Some((10.0, "A".into()))
+        );
+        assert_eq!(
+            pick_adjacent_marker(&sorted, 10.2, true),
+            Some((30.0, "B".into()))
+        );
+        assert_eq!(pick_adjacent_marker(&sorted, 60.0, true), None);
+        assert_eq!(
+            pick_adjacent_marker(&sorted, 30.2, false),
+            Some((10.0, "A".into()))
+        );
+        assert_eq!(pick_adjacent_marker(&sorted, 10.2, false), None);
     }
 }

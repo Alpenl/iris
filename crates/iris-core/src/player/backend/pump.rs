@@ -112,6 +112,10 @@ pub(super) mod prop {
     pub const AB_START: u64 = 23;
     pub const AB_END: u64 = 24;
     pub const AUDIO_DEVICES: u64 = 25;
+    pub const SECONDARY_SUB: u64 = 26;
+    pub const SECONDARY_SUB_VISIBLE: u64 = 27;
+    pub const AUDIO_DELAY: u64 = 28;
+    pub const SUB_POS: u64 = 29;
 }
 
 pub(in crate::player) struct EventPump {
@@ -333,6 +337,8 @@ pub(in crate::player) fn spawn_event_pump(
                             | prop::MUTE
                             | prop::SPEED
                             | prop::SUB_VISIBLE
+                            | prop::SECONDARY_SUB_VISIBLE
+                            | prop::SUB_POS
                             | prop::AUDIO_DEVICES
                     ) =>
                 {
@@ -410,6 +416,11 @@ impl SessionEvent {
                 (prop::AUDIO_DEVICES, Value::None) => {
                     Self::AudioDevices(audio_devices_or_auto(Vec::new()))
                 }
+                (prop::SECONDARY_SUB, Value::Str(v)) => Self::SecondarySubtitleTrack(v),
+                (prop::SECONDARY_SUB, Value::None) => Self::SecondarySubtitleTrack(String::new()),
+                (prop::SECONDARY_SUB_VISIBLE, Value::Flag(v)) => Self::SecondarySubtitles(v),
+                (prop::AUDIO_DELAY, Value::Double(v)) => Self::AudioDelay(v),
+                (prop::SUB_POS, Value::Int(v)) => Self::SubPos(v),
                 _ => return None,
             },
             Event::FileLoaded => Self::Loaded,

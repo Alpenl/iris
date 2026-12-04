@@ -130,18 +130,22 @@ impl Control {
         let actor = module
             .as_ref()
             .map(|module| {
-                Actor::spawn(Spawn {
-                    engine: setup.resources.engine.clone(),
-                    module: module.clone(),
-                    role: Role::Control,
-                    owner: installed.installation_id.clone(),
-                    grants: installed.grants.clone(),
-                    ledger: setup.resources.ledger.clone(),
-                    io: setup.resources.io.clone(),
-                    executor: services.clone(),
-                    generation: Generation::default(),
-                    wake: setup.wake.clone(),
-                })
+                Actor::spawn_with_diagnostics(
+                    Spawn {
+                        engine: setup.resources.engine.clone(),
+                        module: module.clone(),
+                        role: Role::Control,
+                        owner: installed.installation_id.clone(),
+                        grants: installed.grants.clone(),
+                        ledger: setup.resources.ledger.clone(),
+                        io: setup.resources.io.clone(),
+                        executor: services.clone(),
+                        generation: Generation::default(),
+                        wake: setup.wake.clone(),
+                    },
+                    installed.plugin_id.clone(),
+                    setup.resources.diagnostics.clone(),
+                )
             })
             .transpose()?;
         if let Some(actor) = &actor {
@@ -171,6 +175,10 @@ impl Control {
         } else {
             Vec::new()
         };
+        setup.resources.diagnostics.record_lifecycle(
+            &installed.plugin_id,
+            &format!("插件已加载 v{}", manifest.version),
+        );
         Ok(Self {
             control_id: Id(next_id()?),
             installed,

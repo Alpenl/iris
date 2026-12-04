@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpui::{Context, Window};
 use iris_api::SourceManageAction;
 use iris_app::{
-    BookmarkAction, DirectStreamTarget, MediaOpenCommit, StepAction, parse_direct_stream_input,
+    BookmarkAction, DirectStreamTarget, MediaOpenCommit, StepAction, parse_direct_stream_input_for,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, CatalogItemKind};
@@ -71,7 +71,8 @@ impl WindowShell {
         match self.app.pin_current_location() {
             Ok(bm) => {
                 self.notify_ui(cx);
-                self.show_toast(format!("已固定书签 · {}", bm.name), cx);
+                let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
+                self.show_toast(format!("{prefix} · {}", bm.name), cx);
             }
             Err(msg) => self.show_toast(msg, cx),
         }
@@ -86,7 +87,8 @@ impl WindowShell {
     ) {
         self.app.pin_bookmark(name.clone(), uri, folder_id);
         self.notify_ui(cx);
-        self.show_toast(format!("已固定书签 · {name}"), cx);
+        let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
+        self.show_toast(format!("{prefix} · {name}"), cx);
     }
 
     pub(super) fn open_bookmark(&mut self, bm: &PinnedBookmark, cx: &mut Context<Self>) {
@@ -236,11 +238,18 @@ impl WindowShell {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        match parse_direct_stream_input(raw_url, title) {
+        let loc = self.ui_locale();
+        match parse_direct_stream_input_for(loc, raw_url, title) {
             DirectStreamTarget::Empty => {}
             DirectStreamTarget::LocalPath(path) => self.open_path(&path, cx),
             DirectStreamTarget::InvalidScheme => {
-                self.show_toast("仅支持合法的 http:// 或 https:// 媒体地址", cx);
+                self.show_toast(
+                    loc.pick(
+                        "仅支持合法的 http:// 或 https:// 媒体地址",
+                        "Only valid http:// or https:// media URLs are supported",
+                    ),
+                    cx,
+                );
             }
             DirectStreamTarget::Remote(req) => {
                 let out = self.app.prepare_direct_remote_entry();
@@ -316,12 +325,17 @@ impl WindowShell {
             }
             StepAction::EndOfQueue => {
                 if !wrap {
-                    self.show_toast("已播完播放队列", cx);
+                    let loc = self.ui_locale();
+                    self.show_toast(loc.pick("已播完播放队列", "Reached end of play queue"), cx);
                 }
             }
             StepAction::EndOfList => {
                 if !wrap {
-                    self.show_toast("已播完当前列表", cx);
+                    let loc = self.ui_locale();
+                    self.show_toast(
+                        loc.pick("已播完当前列表", "Reached end of current list"),
+                        cx,
+                    );
                 }
             }
             StepAction::Noop => {}

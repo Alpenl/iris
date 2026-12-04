@@ -448,6 +448,10 @@ impl Keymap {
         km
     }
 
+    pub fn is_write_blocked(&self) -> bool {
+        self.write_blocked
+    }
+
     pub fn save(&self) {
         if self.write_blocked {
             log::warn!("refusing to overwrite unreadable or corrupt keymap.json");
@@ -512,6 +516,110 @@ impl Keymap {
             self.overrides.insert(target.to_string(), clean);
         }
         self.save();
+    }
+
+    pub fn unbind(&mut self, target_id: &str) {
+        self.set_binding(target_id, String::new());
+    }
+
+    /// Binds `keystroke` to `target_id`, automatically unbinding any conflicting non-reserved
+    /// bindings in overlapping scopes. Returns `false` if `keystroke` is invalid or reserved.
+    pub fn force_set_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
+        let target = target_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let Some(spec) = canonical_binding(&keystroke) else {
+            return false;
+        };
+        if reserved_shortcut(&spec).is_some() {
+            return false;
+        }
+        let mut guard = 0usize;
+        while let Some(conflict) = self.find_conflict(context, &spec, target) {
+            guard += 1;
+            if guard > 64 {
+                return false;
+            }
+            match conflict {
+                ConflictTarget::Reserved(_) => return false,
+                ConflictTarget::Action(other_id) => {
+                    self.overrides.insert(other_id.to_string(), String::new());
+                }
+                ConflictTarget::Preset(pid) => {
+                    self.overrides.remove(&format!("preset:{pid}"));
+                }
+                ConflictTarget::Plugin(pref) => {
+                    self.overrides.remove(&format!("plugin:{pref}"));
+                }
+                ConflictTarget::Other(other) => {
+                    self.overrides.remove(&other);
+                }
+            }
+        }
+        self.set_binding(target, spec);
+        true
+    }
+
+    pub fn export_json(&self) -> std::io::Result<String> {
+        let payload = PersistedKeymap {
+            scheme: self.scheme,
+            overrides: self.overrides.clone(),
+        };
+        serde_json::to_string_pretty(&payload)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Validates a serialized keymap JSON payload using bounded JSON decoding (`<= 256 KiB`,
+    /// duplicate-key and nesting checks) without mutating any state.
+    pub fn validate_import_json(
+        raw: &str,
+    ) -> Result<(KeymapScheme, BTreeMap<String, String>), String> {
+        const MAX_JSON_BYTES: usize = 256 * 1024;
+        if raw.len() > MAX_JSON_BYTES {
+            return Err("快捷键 JSON 体积过大".into());
+        }
+        let parsed: PersistedKeymap = crate::bounded_json::decode(raw.as_bytes(), MAX_JSON_BYTES)
+            .map_err(|e| format!("JSON 格式无效: {e}"))?;
+        let mut next = BTreeMap::new();
+        for (k, v) in parsed.overrides {
+            let k = k.trim();
+            if k.is_empty() || k.chars().any(char::is_control) {
+                continue;
+            }
+            let v = v.trim();
+            if v.is_empty() {
+                if find_action(k).is_some() {
+                    next.insert(k.to_string(), String::new());
+                }
+            } else if let Some(spec) = canonical_binding(v)
+                && reserved_shortcut(&spec).is_none()
+            {
+                next.insert(k.to_string(), spec);
+            }
+        }
+        Ok((parsed.scheme, next))
+    }
+
+    /// Applies pre-validated scheme and overrides, persisting to `keymap.json` unless write-blocked.
+    pub fn apply_validated(
+        &mut self,
+        scheme: KeymapScheme,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<usize, String> {
+        if self.write_blocked {
+            return Err("keymap.json is write-blocked".into());
+        }
+        let count = overrides.len();
+        self.scheme = scheme;
+        self.overrides = overrides;
+        self.save();
+        Ok(count)
+    }
+
+    pub fn import_json(&mut self, raw: &str) -> Result<usize, String> {
+        let (scheme, overrides) = Self::validate_import_json(raw)?;
+        self.apply_validated(scheme, overrides)
     }
 
     pub fn reset_binding(&mut self, target_id: &str) {
@@ -622,7 +730,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 54);
+        assert_eq!(ACTIONS.len(), 63);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -756,6 +864,31 @@ mod tests {
                 assert_eq!(action.gpui_contexts(key), &["Viewport && media == video"]);
             }
         }
+        for id in ["fit_image", "zoom_in", "zoom_out"] {
+            let action = find_action(id).unwrap();
+            for &scheme in KeymapScheme::ALL {
+                let key = action.key_for_scheme(scheme);
+                assert_eq!(
+                    action.gpui_contexts(key),
+                    &["Viewport && media == video", "Viewport && media == image"]
+                );
+            }
+        }
+        for id in [
+            "audio_delay_back",
+            "audio_delay_forward",
+            "audio_delay_reset",
+            "load_subtitle",
+        ] {
+            let action = find_action(id).unwrap();
+            for &scheme in KeymapScheme::ALL {
+                let key = action.key_for_scheme(scheme);
+                assert_eq!(
+                    action.gpui_contexts(key),
+                    &["Viewport && media == video", "Viewport && media == audio"]
+                );
+            }
+        }
     }
 
     #[test]
@@ -771,10 +904,15 @@ mod tests {
         let file = dir.join("keymap.json");
 
         let mut km = Keymap::load_from(&file);
-        // Photo left/right navigation participates in conflict detection against image actions.
+        // Photo left/right navigation participates in conflict detection against image-only actions.
+        assert_eq!(
+            km.find_conflict("Viewport && media == image", "left", "toggle_filmstrip"),
+            Some(ConflictTarget::Action("photo_prev"))
+        );
+        // `zoom_in` spans both video and image scopes, so `left` conflicts with video `seek_back`.
         assert_eq!(
             km.find_conflict("Viewport && media == image", "left", "zoom_in"),
-            Some(ConflictTarget::Action("photo_prev"))
+            Some(ConflictTarget::Action("seek_back"))
         );
         // Video `left` does not conflict with photo `left` (disjoint media scopes).
         assert!(
@@ -836,9 +974,40 @@ mod tests {
         std::fs::write(&file, corrupt).unwrap();
 
         let mut km = Keymap::load_from(&file);
+        assert!(km.is_write_blocked());
         assert_eq!(km.scheme, KeymapScheme::IrisDefault);
         km.set_scheme(KeymapScheme::MpvClassic);
         km.set_binding("toggle_favorite", "shift-f".into());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn unbind_force_override_and_json_import_export_roundtrip() {
+        let dir = TestDir::new("keymap-ops");
+        let file = dir.join("keymap.json");
+        let mut km = Keymap::load_from(&file);
+        assert!(!km.is_write_blocked());
+
+        km.unbind("toggle_loop");
+        assert_eq!(km.effective_key("toggle_loop"), "");
+
+        // Force-binding `m` (currently `toggle_mute`) to `toggle_loop` unbinds `toggle_mute`.
+        assert!(km.force_set_binding("toggle_loop", "Viewport && media == video", "m".into()));
+        assert_eq!(km.effective_key("toggle_loop"), "m");
+        assert_eq!(km.effective_key("toggle_mute"), "");
+
+        // Cannot force-override reserved shortcuts.
+        assert!(!km.force_set_binding("toggle_loop", "Workspace", "escape".into()));
+
+        km.set_scheme(KeymapScheme::Iina);
+        let exported = km.export_json().expect("export json");
+
+        let file2 = dir.join("keymap2.json");
+        let mut km2 = Keymap::load_from(&file2);
+        let count = km2.import_json(&exported).expect("import json");
+        assert_eq!(count, 2);
+        assert_eq!(km2.scheme, KeymapScheme::Iina);
+        assert_eq!(km2.effective_key("toggle_loop"), "m");
+        assert_eq!(km2.effective_key("toggle_mute"), "");
     }
 }
