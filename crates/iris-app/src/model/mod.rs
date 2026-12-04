@@ -27,7 +27,7 @@ use crate::playback::{
 };
 use crate::plugins::{PluginContext, PluginController};
 use crate::updater::{UpdateApplyAction, UpdaterController, UpdaterTransition};
-use crate::workbench::{StartupWorkbench, WorkbenchController};
+use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchController};
 
 pub use catalog_ops::MediaOpenCommit;
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -249,10 +249,10 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Phase 1b of two-phase native window shutdown: flushes `Store` playback progress
-    /// synchronously and commits `volume`, `speed`, and `window_size` to `settings.conf`.
+    /// synchronously and commits `volume`, `speed`, and window geometry/mode to `settings.conf`.
     pub fn persist_shutdown_state(
         &mut self,
-        window_size_to_save: Option<(f32, f32)>,
+        window_state_to_save: Option<WindowStateSnapshot>,
         now: Instant,
     ) {
         let progress = self.playback.session().progress();
@@ -267,18 +267,18 @@ impl<S: SessionPort> AppModel<S> {
             (st.volume, st.speed)
         };
         self.workbench
-            .persist_shutdown_baseline(volume, speed, window_size_to_save);
+            .persist_shutdown_baseline(volume, speed, window_state_to_save);
     }
 
     /// Convenience wrapper running both Phase-1 pre-surface-drop steps (`shutdown_plugins` +
     /// `persist_shutdown_state`) before `VideoSurface` is dropped.
     pub fn shutdown_before_surface_drop(
         &mut self,
-        window_size_to_save: Option<(f32, f32)>,
+        window_state_to_save: Option<WindowStateSnapshot>,
         now: Instant,
     ) {
         self.shutdown_plugins();
-        self.persist_shutdown_state(window_size_to_save, now);
+        self.persist_shutdown_state(window_state_to_save, now);
     }
 
     /// Phase 2 of two-phase native window shutdown (MUST run AFTER `VideoSurface` is dropped):
@@ -292,7 +292,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn shutdown_with_coordinator(
         &mut self,
         coordinator: &mut WindowShutdownCoordinator,
-        window_size_to_save: Option<(f32, f32)>,
+        window_state_to_save: Option<WindowStateSnapshot>,
         now: Instant,
         disable_sleep_preventer: impl FnOnce(),
         release_media_keys: impl FnOnce(),
@@ -322,7 +322,7 @@ impl<S: SessionPort> AppModel<S> {
                     now,
                 );
                 let st = playback.session().state();
-                workbench.persist_shutdown_baseline(st.volume, st.speed, window_size_to_save);
+                workbench.persist_shutdown_baseline(st.volume, st.speed, window_state_to_save);
             },
             drop_video_surface_first,
             || playback.shutdown(),

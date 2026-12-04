@@ -58,8 +58,9 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use iris_app::{
-    AppModel, CatalogController, MediaKeyInput, MediaKeyOutcome, PlaybackController, PlaybackView,
-    PluginController, StartupWorkbench, WindowShutdownCoordinator,
+    AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome,
+    PlaybackController, PlaybackView, PluginController, StartupWorkbench,
+    WindowShutdownCoordinator, WindowStateSnapshot,
 };
 use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
@@ -110,6 +111,12 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let now = Instant::now();
+        let initial_window = startup.initial_window_state();
+        let has_saved_size = startup.settings().remember_window_size
+            && startup.settings().window_width.is_some()
+            && startup.settings().window_height.is_some();
+        let opening_fullscreen = initial_window.mode == InitialWindowMode::Fullscreen;
+        let opening_maximized = initial_window.mode == InitialWindowMode::Maximized;
         let (mut app, mut rx, mut plugin_wake_rx) =
             AppModel::open_window(session, plugin_host, startup, now)
                 .expect("open window app model");
@@ -163,16 +170,38 @@ impl WindowShell {
             .detach();
         }
         platform::hide_traffic_lights(window);
-        if app.settings().always_on_top {
+        if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
             platform::set_always_on_top(window, true);
+        }
+        if opening_fullscreen || opening_maximized {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update_in(cx, |this, window, _| {
+                    let was_pending_fs = this.chrome.pending_initial_fullscreen;
+                    this.chrome.pending_initial_fullscreen = false;
+                    this.chrome.pending_initial_maximized = false;
+                    if was_pending_fs
+                        && platform::IS_MACOS
+                        && !window.is_fullscreen()
+                        && this.settings().always_on_top
+                    {
+                        platform::set_always_on_top(window, true);
+                    }
+                    this.snapshot_window_state(window);
+                });
+            })
+            .detach();
         }
         let focus = cx.focus_handle();
         let text_inputs = TextInputHub::new(cx);
         focus.focus(window);
 
         let weak_for_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak_for_close.update(cx, |this, _| this.shutdown());
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_for_close.update(cx, |this, _| {
+                this.snapshot_window_state(window);
+                this.shutdown();
+            });
             true
         });
 
@@ -269,6 +298,9 @@ impl WindowShell {
             .detach();
             monitor
         });
+        if window.is_fullscreen() {
+            platform::sync_fullscreen_shell(window, true, app.settings().always_on_top);
+        }
 
         let media_keys = MediaKeyBridge::attach(window).map(|(bridge, mut mk_rx)| {
             cx.spawn(async move |this, cx| {
@@ -349,7 +381,7 @@ impl WindowShell {
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
-            chrome: WindowChromeState::new(now, initial_scale),
+            chrome: WindowChromeState::new(now, initial_scale, initial_window, has_saved_size),
             plugin_ui: plugin_runtime::PluginUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
@@ -478,12 +510,8 @@ impl WindowShell {
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
-        let sz = window.viewport_size();
-        let (w, h) = (f32::from(sz.width), f32::from(sz.height));
-        self.chrome.last_viewport_height = h as f64;
-        if !self.chrome.fullscreen && !window.is_maximized() && w >= 480. && h >= 300. {
-            self.chrome.last_window_size = Some((w, h));
-        }
+        self.chrome.last_viewport_height = f32::from(window.viewport_size().height) as f64;
+        self.snapshot_window_state(window);
         let scale = window.scale_factor() as f64;
         self.chrome.last_scale = scale;
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
@@ -493,6 +521,13 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
     }
 
+    /// Captures final window geometry/mode, runs graceful shutdown, and closes the window.
+    pub(super) fn close_window(&mut self, window: &mut Window) {
+        self.snapshot_window_state(window);
+        self.shutdown();
+        window.remove_window();
+    }
+
     /// Single explicit window shutdown coordinator used by window close, frameless close buttons,
     /// `on_app_quit`, and `Drop` fallback. Destroys `VideoSurface` strictly BEFORE `Session::shutdown()`.
     pub(super) fn shutdown(&mut self) {
@@ -500,18 +535,24 @@ impl WindowShell {
             return;
         }
         self.catalog_ui.store_flush.take();
-        let window_size_to_save = self
+        let normal_size = self
             .chrome
             .pending_window_size
             .is_none()
             .then_some(self.chrome.last_window_size)
             .flatten();
+        let window_state_to_save = Some(WindowStateSnapshot {
+            normal_origin: self.chrome.last_window_origin,
+            normal_size,
+            maximized: self.chrome.last_window_maximized,
+            fullscreen: self.chrome.last_window_fullscreen,
+        });
         let sleep_preventer = &mut self.sleep_preventer;
         let media_keys = &mut self.media_keys;
         let viewport = &self.viewport;
         let _ = self.app.shutdown_with_coordinator(
             &mut self.shutdown,
-            window_size_to_save,
+            window_state_to_save,
             Instant::now(),
             || sleep_preventer.set_active(false),
             || {

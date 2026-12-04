@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
+use iris_app::{InitialWindowMode, InitialWindowState};
 use iris_core::settings::{ResolvedChromeStyle, Side};
 
 pub(super) use self::pointer::render_top_pill;
@@ -130,7 +131,12 @@ pub(super) struct WindowChromeState {
     pub(super) titlebar_hover: bool,
     pub(super) show_remaining: bool,
     pub(super) resizing_dir: Option<(f32, f32)>,
+    pub(super) last_window_origin: Option<(f32, f32)>,
     pub(super) last_window_size: Option<(f32, f32)>,
+    pub(super) last_window_maximized: bool,
+    pub(super) last_window_fullscreen: bool,
+    pub(super) pending_initial_fullscreen: bool,
+    pub(super) pending_initial_maximized: bool,
     pub(super) pending_window_size: Option<(f32, f32)>,
     pub(super) last_viewport_height: f64,
     pub(super) last_activity: Instant,
@@ -152,7 +158,14 @@ pub(super) struct WindowChromeState {
 }
 
 impl WindowChromeState {
-    pub(super) fn new(now: Instant, initial_scale: f64) -> Self {
+    pub(super) fn new(
+        now: Instant,
+        initial_scale: f64,
+        initial_window: InitialWindowState,
+        has_saved_size: bool,
+    ) -> Self {
+        let opening_fullscreen = initial_window.mode == InitialWindowMode::Fullscreen;
+        let opening_maximized = initial_window.mode == InitialWindowMode::Maximized;
         Self {
             probes: LayoutProbes::default(),
             scrub: ScrubState::default(),
@@ -161,8 +174,13 @@ impl WindowChromeState {
             titlebar_hover: false,
             show_remaining: false,
             resizing_dir: None,
+            last_window_origin: initial_window.origin,
+            last_window_size: has_saved_size.then_some(initial_window.size),
+            last_window_maximized: opening_maximized,
+            last_window_fullscreen: opening_fullscreen,
+            pending_initial_fullscreen: opening_fullscreen,
+            pending_initial_maximized: opening_maximized,
             pending_window_size: None,
-            last_window_size: None,
             last_viewport_height: 0.,
             last_activity: now,
             hide_armed: false,
@@ -214,6 +232,64 @@ impl WindowShell {
         !self.auto_hide_chrome_active() || self.chrome.chrome_visible
     }
 
+    pub(super) fn snapshot_window_state(&mut self, window: &Window) {
+        let wb = window.window_bounds();
+        let fs = window.is_fullscreen();
+        let max = !fs
+            && (platform::is_window_maximized(window)
+                || matches!(wb, gpui::WindowBounds::Maximized(_)));
+        if fs {
+            self.chrome.pending_initial_fullscreen = false;
+        }
+        if max {
+            self.chrome.pending_initial_maximized = false;
+        }
+        let b = wb.get_bounds();
+        let (x, y) = (f32::from(b.origin.x), f32::from(b.origin.y));
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        let valid_size = w.is_finite() && h.is_finite() && w >= 480. && h >= 300.;
+        let valid_origin = x.is_finite() && y.is_finite();
+        if !platform::IS_MACOS {
+            if !self.chrome.pending_initial_fullscreen
+                && !self.chrome.pending_initial_maximized
+                && valid_size
+            {
+                self.chrome.last_window_size = Some((w, h));
+                if valid_origin {
+                    self.chrome.last_window_origin = Some((x, y));
+                }
+            }
+        } else if !fs
+            && !max
+            && !self.chrome.pending_initial_fullscreen
+            && !self.chrome.pending_initial_maximized
+        {
+            if valid_size {
+                self.chrome.last_window_size = Some((w, h));
+                if valid_origin {
+                    self.chrome.last_window_origin = Some((x, y));
+                }
+            }
+        } else if let gpui::WindowBounds::Fullscreen(restore) = wb
+            && self.chrome.last_window_size.is_none()
+        {
+            let (rx, ry) = (f32::from(restore.origin.x), f32::from(restore.origin.y));
+            let (rw, rh) = (
+                f32::from(restore.size.width),
+                f32::from(restore.size.height),
+            );
+            if rw.is_finite() && rh.is_finite() && rw >= 480. && rh >= 300. {
+                self.chrome.last_window_size = Some((rw, rh));
+                if rx.is_finite() && ry.is_finite() {
+                    self.chrome.last_window_origin = Some((rx, ry));
+                }
+            }
+        }
+        self.chrome.last_window_fullscreen = fs || self.chrome.pending_initial_fullscreen;
+        self.chrome.last_window_maximized =
+            !self.chrome.last_window_fullscreen && (max || self.chrome.pending_initial_maximized);
+    }
+
     pub(super) fn sync_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fs = window.is_fullscreen();
         if fs == self.chrome.fullscreen {
@@ -236,10 +312,10 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         self.chrome.chrome_visible = true;
+        platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
         if fs {
             self.bump_activity(cx);
         } else {
-            platform::hide_traffic_lights(window);
             if let Some((w, h)) = self.chrome.pending_window_size.take() {
                 window.resize(gpui::size(px(w), px(h)));
             }

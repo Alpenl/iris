@@ -41,7 +41,7 @@ use crate::plugins::{
     find_plugin_playlist_index, remote_search_query, resolve_playlist_current,
     should_record_progress, should_suppress_playback_error_toast,
 };
-use crate::workbench::StartupWorkbench;
+use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
 struct TempAppDir {
     path: PathBuf,
@@ -413,7 +413,12 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
                                app: &mut AppModel<MockAppSession>| {
         app.shutdown_with_coordinator(
             coord,
-            Some((1520.0, 940.0)),
+            Some(WindowStateSnapshot {
+                normal_origin: Some((-1600.0, 90.0)),
+                normal_size: Some((1520.0, 940.0)),
+                maximized: true,
+                fullscreen: false,
+            }),
             now,
             || trace.borrow_mut().push("sleep_preventer_off"),
             || trace.borrow_mut().push("media_keys_drop"),
@@ -453,6 +458,53 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(disk_settings.speed, Some(1.25));
     assert_eq!(disk_settings.window_width, Some(1520.0));
     assert_eq!(disk_settings.window_height, Some(940.0));
+    assert_eq!(disk_settings.window_x, Some(-1600.0));
+    assert_eq!(disk_settings.window_y, Some(90.0));
+    assert!(disk_settings.window_maximized);
+    assert!(!disk_settings.window_fullscreen);
+}
+
+#[test]
+fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
+    let dir = TempAppDir::new("window-mode-shutdown");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::clone(&trace));
+    let now = Instant::now();
+
+    // Fullscreen takes precedence over maximized on shutdown persistence.
+    app.persist_shutdown_state(
+        Some(WindowStateSnapshot {
+            normal_origin: Some((180.0, 110.0)),
+            normal_size: Some((1400.0, 820.0)),
+            maximized: true,
+            fullscreen: true,
+        }),
+        now,
+    );
+    let saved = Settings::load_from(&settings_file);
+    assert_eq!(saved.window_x, Some(180.0));
+    assert_eq!(saved.window_y, Some(110.0));
+    assert_eq!(saved.window_width, Some(1400.0));
+    assert_eq!(saved.window_height, Some(820.0));
+    assert!(saved.window_fullscreen);
+    assert!(!saved.window_maximized);
+
+    // Turning off `remember_window_size` prevents later shutdowns from mutating window geometry.
+    assert!(app.workbench_mut().set_remember_window_size(false).changed);
+    app.shutdown_before_surface_drop(
+        Some(WindowStateSnapshot {
+            normal_origin: Some((0.0, 0.0)),
+            normal_size: Some((900.0, 600.0)),
+            maximized: false,
+            fullscreen: false,
+        }),
+        now,
+    );
+    let after_disabled = Settings::load_from(&settings_file);
+    assert!(!after_disabled.remember_window_size);
+    assert_eq!(after_disabled.window_width, Some(1400.0));
+    assert_eq!(after_disabled.window_x, Some(180.0));
+    assert!(after_disabled.window_fullscreen);
 }
 
 fn sample_plugin_modal() -> PluginModal {

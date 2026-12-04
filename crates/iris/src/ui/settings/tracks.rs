@@ -66,6 +66,7 @@ fn apply_sub_font_field(this: &mut WindowShell, cx: &mut Context<WindowShell>) {
 fn sub_style_section(
     model: &Entity<WindowShell>,
     s: &Settings,
+    window: &Window,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -84,12 +85,20 @@ fn sub_style_section(
     let (ass_t, ass_h) = s_media::sub_ass_override_copy(loc);
 
     vstack(10.)
+        .w_full()
         .pt(px(8.))
         .border_t_1()
         .border_color(t.line)
         .child(
             hbetween(8.)
-                .child(section_label(s_media::sub_style_section_label(loc), t))
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
+                .child(
+                    section_label(s_media::sub_style_section_label(loc), t)
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
                 .when(has_custom_style, |d| {
                     d.child(
                         chip_button(
@@ -114,15 +123,19 @@ fn sub_style_section(
         )
         .child(
             vstack(6.)
+                .w_full()
                 .pb(px(12.))
                 .border_b_1()
                 .border_color(t.line)
                 .child(
                     hbetween(8.)
+                        .w_full()
+                        .flex_wrap()
+                        .gap_y(px(6.))
                         .child(
                             vstack(2.)
                                 .flex_1()
-                                .min_w(px(0.))
+                                .min_w(px(160.))
                                 .child(div().text_size(t.text_md).text_color(t.text).child(font_t))
                                 .child(
                                     div()
@@ -133,6 +146,9 @@ fn sub_style_section(
                         )
                         .child(
                             hstack(6.)
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .flex_wrap()
                                 .child(
                                     chip_button("apply-sub-font", s_str::apply_label(loc), true, t)
                                         .on_click(model_listener(model, |this, _, _, cx| {
@@ -184,7 +200,7 @@ fn sub_style_section(
                         leading_icon: None,
                         borderless: false,
                     },
-                    None,
+                    Some(window),
                     cx,
                 )),
         )
@@ -265,6 +281,7 @@ fn audio_processing_section(
     let (ch_t, ch_h) = s_media::audio_channels_copy(loc);
     let (eq_t, eq_h) = s_media::audio_eq_copy(loc);
     vstack(10.)
+        .w_full()
         .pt(px(8.))
         .border_t_1()
         .border_color(t.line)
@@ -308,6 +325,7 @@ fn audio_processing_section(
 
 pub(super) fn settings_tracks(
     model: &Entity<WindowShell>,
+    window: &Window,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
@@ -338,6 +356,7 @@ pub(super) fn settings_tracks(
     let (dev_t, dev_h) = s_media::audio_device_copy(loc);
 
     vstack(14.)
+        .w_full()
         .child(setting_row(
             slang_t,
             slang_h,
@@ -386,7 +405,7 @@ pub(super) fn settings_tracks(
             ),
             t,
         ))
-        .child(sub_style_section(model, s, loc, t, cx))
+        .child(sub_style_section(model, s, window, loc, t, cx))
         .child(audio_processing_section(model, s, loc, t))
         .child(setting_row(
             boost_t,
@@ -412,6 +431,7 @@ pub(super) fn settings_tracks(
         ))
         .child(
             vstack(8.)
+                .w_full()
                 .child(
                     vstack(2.)
                         .child(div().text_size(t.text_md).text_color(t.text).child(dev_t))
@@ -423,55 +443,69 @@ pub(super) fn settings_tracks(
                         ),
                 )
                 .child(
-                    vstack(4.).children(devices.into_iter().enumerate().map(|(di, dev)| {
-                        let active = dev.name == cur_dev;
-                        let dev_name = dev.name.clone();
-                        let desc_toast =
-                            super::super::strings::chrome::audio_device_label(loc, &dev, false);
-                        let label_txt =
-                            super::super::strings::chrome::audio_device_label(loc, &dev, true);
-                        hbetween(10.)
-                            .id(("audio-dev-row", di))
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(t.radius_md)
-                            .cursor_pointer()
-                            .bg(if active { t.selected } else { t.window_bg })
-                            .border_1()
-                            .border_color(if active { t.accent } else { t.line })
-                            .hover(|st| st.bg(t.hover))
-                            .on_click(model_listener(model, move |this, _, _, cx| {
-                                let (playback_out, wb) =
-                                    this.app.set_audio_device(dev_name.clone());
-                                this.apply_playback_action(playback_out, cx);
-                                this.apply_workbench_changes(wb, None, cx);
-                                let cur = this.ui_locale();
-                                this.show_toast(s_media::audio_device_toast(cur, &desc_toast), cx);
-                            }))
-                            .child(
-                                vstack(1.)
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(
-                                        div()
-                                            .text_size(t.text_md)
-                                            .text_color(if active { t.text } else { t.text_muted })
-                                            .truncate()
-                                            .child(label_txt),
-                                    )
-                                    .when(dev.name != "auto", |d| {
-                                        d.child(
+                    vstack(4.)
+                        .w_full()
+                        .children(devices.into_iter().enumerate().map(|(di, dev)| {
+                            let active = dev.name == cur_dev;
+                            let dev_name = dev.name.clone();
+                            let desc_toast =
+                                super::super::strings::chrome::audio_device_label(loc, &dev, false);
+                            let label_txt =
+                                super::super::strings::chrome::audio_device_label(loc, &dev, true);
+                            hbetween(10.)
+                                .id(("audio-dev-row", di))
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(t.radius_md)
+                                .cursor_pointer()
+                                .bg(if active { t.selected } else { t.window_bg })
+                                .border_1()
+                                .border_color(if active { t.accent } else { t.line })
+                                .hover(|st| st.bg(t.hover))
+                                .on_click(model_listener(model, move |this, _, _, cx| {
+                                    let (playback_out, wb) =
+                                        this.app.set_audio_device(dev_name.clone());
+                                    this.apply_playback_action(playback_out, cx);
+                                    this.apply_workbench_changes(wb, None, cx);
+                                    let cur = this.ui_locale();
+                                    this.show_toast(
+                                        s_media::audio_device_toast(cur, &desc_toast),
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    vstack(1.)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(
                                             div()
-                                                .font_family(mono_font.clone())
-                                                .text_size(t.text_xs)
-                                                .text_color(t.text_faint)
-                                                .truncate()
-                                                .child(dev.name),
+                                                .min_w(px(0.))
+                                                .text_size(t.text_md)
+                                                .text_color(if active {
+                                                    t.text
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .line_clamp(1)
+                                                .text_ellipsis()
+                                                .child(label_txt),
                                         )
-                                    }),
-                            )
-                            .when(active, |d| d.child(icon(Icon::Check, 13., t.accent)))
-                    })),
+                                        .when(dev.name != "auto", |d| {
+                                            d.child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(t.text_xs)
+                                                    .text_color(t.text_faint)
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .child(dev.name),
+                                            )
+                                        }),
+                                )
+                                .when(active, |d| d.child(icon(Icon::Check, 13., t.accent)))
+                        })),
                 ),
         )
 }

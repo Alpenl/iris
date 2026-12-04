@@ -405,7 +405,8 @@ impl WindowShell {
         window: &mut Window,
         _: &mut Context<Self>,
     ) {
-        window.toggle_fullscreen();
+        self.chrome.pending_initial_fullscreen = false;
+        platform::toggle_fullscreen(window, self.settings().always_on_top);
     }
 
     pub(super) fn exit_fullscreen(
@@ -464,7 +465,10 @@ impl WindowShell {
                 self.bump_activity(cx);
                 self.notify_ui(cx);
             }
-            EscapeStep::ExitFullscreen => window.toggle_fullscreen(),
+            EscapeStep::ExitFullscreen => {
+                self.chrome.pending_initial_fullscreen = false;
+                platform::toggle_fullscreen(window, self.settings().always_on_top);
+            }
             EscapeStep::Noop => {}
         }
     }

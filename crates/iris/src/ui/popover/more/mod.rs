@@ -245,6 +245,7 @@ fn render_chapter_section(
         .collect();
 
     vstack(0.)
+        .w_full()
         .border_t_1()
         .border_color(t.line)
         .child(
@@ -259,6 +260,7 @@ fn render_chapter_section(
         .child(
             vstack(0.)
                 .id("chapter-list")
+                .w_full()
                 .max_h(px(120.))
                 .overflow_y_scroll()
                 .pb(px(4.))
@@ -324,6 +326,7 @@ pub(super) fn render_more_popover(
         menu_row(id, None, lbl, m.key_hint(hint), on, t, cx)
     };
     let actions = vstack(0.)
+        .w_full()
         .p(px(4.))
         .when(!has_ov_rot, |d| {
             d.child(
@@ -424,6 +427,7 @@ pub(super) fn render_more_popover(
     let deinterlace_opts = deinterlace_options(loc);
     let aspect_sec = is_video.then(|| {
         vstack(6.)
+            .w_full()
             .px(px(10.))
             .py(px(8.))
             .border_b_1()
@@ -449,9 +453,15 @@ pub(super) fn render_more_popover(
             ))
             .child(
                 hbetween(6.)
+                    .w_full()
+                    .flex_wrap()
                     .pt(px(2.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(72.))
+                            .line_clamp(1)
+                            .text_ellipsis()
                             .text_size(t.text_xs)
                             .text_color(t.text_dim)
                             .child(loc.pick("去隔行", "Deinterlace")),
@@ -474,18 +484,28 @@ pub(super) fn render_more_popover(
     let slideshow_opts = slideshow_options(loc);
     let slideshow_sec = is_photo.then(|| {
         vstack(6.)
+            .w_full()
             .px(px(10.))
             .py(px(8.))
             .border_b_1()
             .border_color(t.line)
             .child(
                 hbetween(6.)
+                    .w_full()
                     .child(
                         hstack(6.)
+                            .flex_1()
+                            .min_w(px(0.))
                             .text_size(t.text_xs)
                             .text_color(t.text_dim)
                             .child(icon(Icon::Photo, 12., t.text_faint))
-                            .child(loc.pick("照片幻灯片", "Photo Slideshow")),
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .line_clamp(1)
+                                    .text_ellipsis()
+                                    .child(loc.pick("照片幻灯片", "Photo Slideshow")),
+                            ),
                     )
                     .when(ss_active, |d| {
                         d.child(badge_pill(loc.pick("运行中", "Active"), true, t, cx))
@@ -535,6 +555,7 @@ pub(super) fn render_more_popover(
         .child(
             vstack(0.)
                 .id("more-scroll")
+                .w_full()
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()

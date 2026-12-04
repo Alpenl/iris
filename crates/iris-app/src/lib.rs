@@ -54,6 +54,7 @@ pub use plugins::{
 };
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{
-    BackupImportOutcome, ShortcutRecordOutcome, StartupWorkbench, WorkbenchController,
-    WorkbenchDomainChanges, apply_appearance_reset_defaults, initial_window_size,
+    BackupImportOutcome, InitialWindowMode, InitialWindowState, ShortcutRecordOutcome,
+    StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
+    apply_appearance_reset_defaults, initial_window_size, initial_window_state,
 };

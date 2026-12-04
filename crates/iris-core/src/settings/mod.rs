@@ -12,7 +12,7 @@ use crate::library::{SortBy, SortOrder};
 pub use crate::locale::AppLocale;
 
 use parse::{
-    WINDOW_HEIGHT, WINDOW_WIDTH, join_id_list, list_id, parse_bool, parse_finite,
+    WINDOW_HEIGHT, WINDOW_POS, WINDOW_WIDTH, join_id_list, list_id, parse_bool, parse_finite,
     preserved_unknown_entries, sanitize_line_value, validate_conf_text,
 };
 use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
@@ -40,10 +40,14 @@ pub struct Settings {
     pub directory_width: f32,
     /// Whether the directory starts expanded in windowed mode.
     pub directory_open: bool,
-    /// Remember and restore the windowed dimensions across launches.
+    /// Remember and restore the windowed dimensions, position, and mode across launches.
     pub remember_window_size: bool,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub window_maximized: bool,
+    pub window_fullscreen: bool,
     pub volume: Option<f64>,
     pub speed: Option<f64>,
     /// Restore the last playback speed on launch (otherwise start at 1.0x).
@@ -143,6 +147,10 @@ impl Default for Settings {
             remember_window_size: true,
             window_width: None,
             window_height: None,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
+            window_fullscreen: false,
             volume: None,
             speed: None,
             remember_speed: true,
@@ -445,6 +453,14 @@ const FIELDS: &[Field] = &[
     field!(window_height:
         load = |s, v| s.window_height = parse_finite(v).filter(|h| WINDOW_HEIGHT.contains(h)),
         save = |s| saved_window_size(s).map(|(_, h)| format!("{h:.0}"))),
+    field!(window_x:
+        load = |s, v| s.window_x = parse_finite(v).filter(|x| WINDOW_POS.contains(x)),
+        save = |s| saved_window_pos(s).map(|(x, _)| format!("{x:.0}"))),
+    field!(window_y:
+        load = |s, v| s.window_y = parse_finite(v).filter(|y| WINDOW_POS.contains(y)),
+        save = |s| saved_window_pos(s).map(|(_, y)| format!("{y:.0}"))),
+    field!(window_maximized: bool),
+    field!(window_fullscreen: bool),
     field!(volume:
         load = |s, v| s.volume = parse_finite(v).filter(|v| (0. ..=BOOST_MAX_VOLUME).contains(v)),
         save = |s| s.volume.filter(|v| v.is_finite()).map(|v| format!("{:.0}", v.clamp(0., BOOST_MAX_VOLUME)))),
@@ -593,6 +609,17 @@ fn saved_window_size(s: &Settings) -> Option<(f32, f32)> {
     })
 }
 
+/// The window origin is written only as a finite pair, clamped to the accepted range.
+fn saved_window_pos(s: &Settings) -> Option<(f32, f32)> {
+    let (x, y) = (s.window_x?, s.window_y?);
+    (x.is_finite() && y.is_finite()).then(|| {
+        (
+            x.clamp(*WINDOW_POS.start(), *WINDOW_POS.end()),
+            y.clamp(*WINDOW_POS.start(), *WINDOW_POS.end()),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -619,6 +646,10 @@ mod tests {
             remember_window_size: false,
             window_width: Some(1600.),
             window_height: Some(980.),
+            window_x: Some(-1200.),
+            window_y: Some(140.),
+            window_maximized: true,
+            window_fullscreen: false,
             volume: Some(135.),
             speed: Some(1.5),
             remember_speed: false,
@@ -787,7 +818,8 @@ mod tests {
         assert_eq!(
             text,
             "directory_side = left\ndirectory_width = 288\ndirectory_open = false\n\
-             remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\nvolume = 55\n\
+             remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\n\
+             window_maximized = false\nwindow_fullscreen = false\nvolume = 55\n\
              speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
              sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
@@ -1022,5 +1054,84 @@ mod tests {
             assert_eq!(VideoEqProfile::from_eq_values(b, c, s, g), Some(profile));
         }
         assert_eq!(VideoEqProfile::from_eq_values(13, -7, 4, 1), None);
+    }
+
+    #[test]
+    fn window_position_and_mode_roundtrip_clamp_and_omit_incomplete_pairs() {
+        let dir = crate::test_util::TestDir::new("settings-window-pos");
+        let file = dir.join("settings.conf");
+
+        // Negative multi-monitor coordinates and fullscreen/maximized flags roundtrip cleanly.
+        let multi = Settings {
+            window_width: Some(1440.),
+            window_height: Some(900.),
+            window_x: Some(-1920.),
+            window_y: Some(-120.),
+            window_maximized: false,
+            window_fullscreen: true,
+            ..Settings::default()
+        };
+        multi.save_to(&file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("window_x = -1920\n"));
+        assert!(saved.contains("window_y = -120\n"));
+        assert!(saved.contains("window_maximized = false\n"));
+        assert!(saved.contains("window_fullscreen = true\n"));
+        assert_eq!(Settings::load_from(&file), multi);
+
+        // Out-of-range coordinates clamp on save.
+        let extreme = Settings {
+            window_x: Some(-99_999.),
+            window_y: Some(50_000.),
+            ..Settings::default()
+        };
+        extreme.save_to(&file).unwrap();
+        let loaded_extreme = Settings::load_from(&file);
+        assert_eq!(loaded_extreme.window_x, Some(-16384.));
+        assert_eq!(loaded_extreme.window_y, Some(16384.));
+
+        // Single-coordinate or non-finite pairs are omitted on save.
+        for incomplete in [
+            Settings {
+                window_x: Some(100.),
+                window_y: None,
+                ..Settings::default()
+            },
+            Settings {
+                window_x: None,
+                window_y: Some(200.),
+                ..Settings::default()
+            },
+            Settings {
+                window_x: Some(f32::NAN),
+                window_y: Some(100.),
+                ..Settings::default()
+            },
+            Settings {
+                window_x: Some(100.),
+                window_y: Some(f32::INFINITY),
+                ..Settings::default()
+            },
+        ] {
+            incomplete.save_to(&file).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("window_x ="));
+            assert!(!text.contains("window_y ="));
+            let loaded = Settings::load_from(&file);
+            assert_eq!(loaded.window_x, None);
+            assert_eq!(loaded.window_y, None);
+        }
+
+        // Out-of-range or non-finite values on disk are rejected to None on load.
+        std::fs::write(
+            &file,
+            "window_x = -20000\nwindow_y = NaN\nwindow_maximized = true\nwindow_fullscreen = false\n",
+        )
+        .unwrap();
+        let bad = Settings::load_from(&file);
+        assert_eq!(bad.window_x, None);
+        assert_eq!(bad.window_y, None);
+        assert!(bad.window_maximized);
+        assert!(!bad.window_fullscreen);
     }
 }

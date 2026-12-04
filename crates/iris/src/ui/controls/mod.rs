@@ -250,6 +250,7 @@ pub(super) fn render_volume(
     div()
         .id("volume")
         .group("volume")
+        .flex_none()
         .h(t.control_h_md)
         .flex()
         .items_center()
@@ -336,10 +337,13 @@ pub(super) fn render_volume(
                     })),
             )
             .when(!compact, |d| {
+                let readout_min_w = (f32::from(t.text_sm) * 2.5 + 4.).ceil().max(32.);
                 d.child(
                     div()
-                        .w(px(26.))
-                        .pl(px(2.))
+                        .flex_none()
+                        .min_w(px(readout_min_w))
+                        .pl(px(3.))
+                        .whitespace_nowrap()
                         .font_family(mono_font)
                         .text_size(t.text_sm)
                         .text_color(if muted {

@@ -116,6 +116,7 @@ pub(super) fn text_button(
         .px(px(6.))
         .font_family(ThemeFonts::of(cx).mono)
         .text_size(t.text_sm)
+        .whitespace_nowrap()
         .child(label.into())
 }
 
@@ -152,6 +153,7 @@ pub(in crate::ui) fn button(
         .rounded(radius)
         .cursor_pointer()
         .text_size(text_sz)
+        .whitespace_nowrap()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     let styled = match variant {
         ButtonVariant::Primary => base
@@ -214,6 +216,7 @@ pub(in crate::ui) fn panel_header(
 ) -> Div {
     let mono_font = ThemeFonts::of(cx).mono;
     div()
+        .w_full()
         .min_h(px((f32::from(t.control_h_md) + 10.).max(34.)))
         .flex_none()
         .px(px(SPACE_MD))
@@ -227,17 +230,20 @@ pub(in crate::ui) fn panel_header(
         .border_color(t.line)
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_SM))
-                .min_w(px(0.))
                 .child(div().size(px(6.)).flex_none().bg(t.accent))
                 .child(
                     div()
+                        .min_w(px(0.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(t.text_lg)
                         .text_color(t.text)
-                        .truncate()
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .child(title.into()),
                 )
                 .when_some(hint.filter(|h| !h.is_empty()), |d, hint| {
@@ -247,6 +253,7 @@ pub(in crate::ui) fn panel_header(
                             .font_family(mono_font)
                             .text_size(t.text_sm)
                             .text_color(t.text_faint)
+                            .whitespace_nowrap()
                             .child(hint),
                     )
                 }),
@@ -257,6 +264,7 @@ pub(in crate::ui) fn panel_header(
 /// Standard Direction C bordered card surface (`t.card_bg` + 1px `t.line`).
 pub(in crate::ui) fn surface_card(gap: f32, t: ThemeTokens) -> Div {
     vstack(gap)
+        .w_full()
         .p(px(10.))
         .rounded(t.radius_md)
         .bg(t.card_bg)
@@ -313,7 +321,13 @@ pub(in crate::ui) fn tab_strip_item(
             d.text_color(t.text_dim)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(div().min_w(px(0.)).truncate().child(label.into()))
+        .child(
+            div()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(label.into()),
+        )
         .when_some(badge, |d, b| d.child(badge_pill(b, active, t, cx)))
 }
 
@@ -335,6 +349,7 @@ pub(super) fn badge_pill(
         .font_family(ThemeFonts::of(cx).mono)
         .text_size(t.text_xs)
         .text_color(if accent { t.accent } else { t.text_dim })
+        .whitespace_nowrap()
         .child(label.into())
 }
 

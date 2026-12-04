@@ -67,6 +67,7 @@ pub(super) fn popover_header(
 ) -> impl IntoElement {
     let mono_font = ThemeFonts::of(cx).mono;
     div()
+        .w_full()
         .min_h(px((f32::from(t.control_h_sm) + 6.).max(28.)))
         .flex_none()
         .px(px(10.))
@@ -74,10 +75,15 @@ pub(super) fn popover_header(
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(8.))
         .border_b_1()
         .border_color(t.line)
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_sm)
                 .text_color(t.text_dim)
                 .child(title),
@@ -85,6 +91,8 @@ pub(super) fn popover_header(
         .when_some(hint, |d, hint| {
             d.child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
@@ -194,6 +202,7 @@ pub(super) fn render_popover(
         .when_some(kb_bar, |d, (ix, total, label)| {
             d.child(
                 div()
+                    .w_full()
                     .flex_none()
                     .px(px(10.))
                     .py(px(5.))
@@ -208,7 +217,8 @@ pub(super) fn render_popover(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .truncate()
+                            .line_clamp(1)
+                            .text_ellipsis()
                             .text_size(t.text_sm)
                             .text_color(t.text)
                             .child(format!("▸ {label}")),
@@ -216,6 +226,7 @@ pub(super) fn render_popover(
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .font_family(mono_font)
                             .text_size(t.text_xs)
                             .text_color(t.accent)
@@ -610,6 +621,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
         .child(
             div()
                 .id("speed-list")
+                .w_full()
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -676,6 +688,7 @@ fn render_variants_popover(
         .child(
             div()
                 .id("variants-list")
+                .w_full()
                 .flex_1()
                 .min_h(px(0.))
                 .max_h(px(240.))
@@ -761,6 +774,7 @@ fn render_plugin_overflow_popover(
         .child(
             div()
                 .id("plugin-overflow-list")
+                .w_full()
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()

@@ -115,10 +115,14 @@ pub(super) fn render_overflow_section(
                 };
                 rows.push(
                     hbetween(8.)
+                        .w_full()
+                        .flex_wrap()
                         .px(px(6.))
                         .py(px(3.))
                         .child(
                             hstack(6.)
+                                .flex_1()
+                                .min_w(px(64.))
                                 .text_size(t.text_sm)
                                 .text_color(t.text_muted)
                                 .child(icon(
@@ -130,7 +134,13 @@ pub(super) fn render_overflow_section(
                                     13.,
                                     if muted { t.accent } else { t.text_dim },
                                 ))
-                                .child(loc.pick("音量", "Volume")),
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .child(loc.pick("音量", "Volume")),
+                                ),
                         )
                         .child(stepper_for(
                             "ov-vol",
@@ -308,6 +318,7 @@ pub(super) fn render_overflow_section(
 
     Some(
         vstack(2.)
+            .w_full()
             .p(px(4.))
             .border_b_1()
             .border_color(t.line)
@@ -335,16 +346,27 @@ pub(super) fn render_eq_section(
     cx: &App,
 ) -> AnyElement {
     let header = hbetween(6.)
+        .w_full()
         .child(
             hstack(6.)
+                .flex_1()
+                .min_w(px(0.))
                 .text_size(t.text_xs)
                 .text_color(t.text_dim)
                 .child(icon(Icon::Sliders, 12., t.text_faint))
-                .child(loc.pick("画面均衡器", "Video Equalizer")),
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(loc.pick("画面均衡器", "Video Equalizer")),
+                ),
         )
         .child(
             div()
                 .id("eq-reset-all")
+                .flex_none()
+                .whitespace_nowrap()
                 .text_size(t.text_xs)
                 .text_color(if eq_dirty { t.accent } else { t.text_faint })
                 .cursor_pointer()
@@ -386,9 +408,15 @@ pub(super) fn render_eq_section(
                 format!("{val:+}")
             };
             hbetween(8.)
+                .w_full()
+                .flex_wrap()
                 .min_h(t.control_h_sm)
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(72.))
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .text_size(t.text_sm)
                         .text_color(if val != 0 { t.text } else { t.text_muted })
                         .child(ch.label_for(loc)),
@@ -418,6 +446,7 @@ pub(super) fn render_eq_section(
         .collect();
 
     vstack(5.)
+        .w_full()
         .px(px(10.))
         .py(px(8.))
         .border_b_1()

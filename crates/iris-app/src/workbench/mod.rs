@@ -90,22 +90,71 @@ impl WorkbenchDomainChanges {
     }
 }
 
+/// Snapshot of the host window's normal geometry and presentation mode captured for shutdown persistence.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowStateSnapshot {
+    pub normal_origin: Option<(f32, f32)>,
+    pub normal_size: Option<(f32, f32)>,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+/// Startup presentation mode for the initial host window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialWindowMode {
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// Resolved startup geometry and presentation mode derived from persisted [`Settings`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InitialWindowState {
+    pub origin: Option<(f32, f32)>,
+    pub size: (f32, f32),
+    pub mode: InitialWindowMode,
+}
+
+/// Resolves the initial window origin, logical size, and presentation mode from restored `settings`.
+pub fn initial_window_state(settings: &Settings) -> InitialWindowState {
+    if !settings.remember_window_size {
+        return InitialWindowState {
+            origin: None,
+            size: DEFAULT_WINDOW_SIZE,
+            mode: InitialWindowMode::Windowed,
+        };
+    }
+    let size = (
+        settings
+            .window_width
+            .filter(|w| w.is_finite())
+            .unwrap_or(DEFAULT_WINDOW_SIZE.0)
+            .clamp(480., 7680.),
+        settings
+            .window_height
+            .filter(|h| h.is_finite())
+            .unwrap_or(DEFAULT_WINDOW_SIZE.1)
+            .clamp(300., 4320.),
+    );
+    let origin = match (settings.window_x, settings.window_y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+            Some((x.clamp(-16384., 16384.), y.clamp(-16384., 16384.)))
+        }
+        _ => None,
+    };
+    let mode = if settings.window_fullscreen {
+        InitialWindowMode::Fullscreen
+    } else if settings.window_maximized {
+        InitialWindowMode::Maximized
+    } else {
+        InitialWindowMode::Windowed
+    };
+    InitialWindowState { origin, size, mode }
+}
+
 /// Computes the initial window logical `(width, height)` from restored startup `settings`.
 pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
-    if settings.remember_window_size {
-        (
-            settings
-                .window_width
-                .unwrap_or(DEFAULT_WINDOW_SIZE.0)
-                .clamp(480., 7680.),
-            settings
-                .window_height
-                .unwrap_or(DEFAULT_WINDOW_SIZE.1)
-                .clamp(300., 4320.),
-        )
-    } else {
-        DEFAULT_WINDOW_SIZE
-    }
+    initial_window_state(settings).size
 }
 
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
@@ -143,6 +192,10 @@ impl StartupWorkbench {
 
     pub fn keymap(&self) -> &Keymap {
         self.workbench.keymap()
+    }
+
+    pub fn initial_window_state(&self) -> InitialWindowState {
+        initial_window_state(self.workbench.settings())
     }
 
     pub fn initial_window_size(&self) -> (f32, f32) {
@@ -246,23 +299,39 @@ impl WorkbenchController {
         blocked
     }
 
-    /// Persists user-edited `volume`, `speed`, and optional windowed `(width, height)` into
+    /// Persists user-edited `volume`, `speed`, and optional window geometry/mode into
     /// `settings.conf` during graceful window shutdown.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
         speed: f64,
-        window_size_to_save: Option<(f32, f32)>,
+        window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         self.settings.volume = Some(volume.clamp(0., self.settings.max_volume()));
         if self.settings.remember_speed {
             self.settings.speed = Some(speed.clamp(MIN_SPEED, MAX_SPEED));
         }
         if self.settings.remember_window_size
-            && let Some((w, h)) = window_size_to_save
+            && let Some(snap) = window_state_to_save
         {
-            self.settings.window_width = Some(w);
-            self.settings.window_height = Some(h);
+            if let Some((w, h)) = snap.normal_size
+                && w.is_finite()
+                && h.is_finite()
+                && w >= 480.
+                && h >= 300.
+            {
+                self.settings.window_width = Some(w);
+                self.settings.window_height = Some(h);
+            }
+            if let Some((x, y)) = snap.normal_origin
+                && x.is_finite()
+                && y.is_finite()
+            {
+                self.settings.window_x = Some(x);
+                self.settings.window_y = Some(y);
+            }
+            self.settings.window_fullscreen = snap.fullscreen;
+            self.settings.window_maximized = !snap.fullscreen && snap.maximized;
         }
         self.save_settings();
     }

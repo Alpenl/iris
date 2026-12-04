@@ -16,7 +16,7 @@ use iris_plugin_host::{PluginInfo, PluginStatus, plugins_dir};
 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, toggle};
-use super::super::kit::{badge_pill, bordered_button, hbetween, hstack, surface_card, vstack};
+use super::super::kit::{badge_pill, bordered_button, hbetween, surface_card, vstack};
 use super::super::state::{BuiltinDialog, SettingsTab};
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
@@ -62,16 +62,16 @@ pub(super) fn settings_plugins(
         .collect();
 
     vstack(12.)
+        .w_full()
         .child(
-            hbetween(8.)
-                .flex_wrap()
+            vstack(8.)
+                .w_full()
                 .pb(px(10.))
                 .border_b_1()
                 .border_color(t.line)
                 .child(
                     vstack(2.)
-                        .flex_1()
-                        .min_w(px(160.))
+                        .w_full()
                         .child(
                             div()
                                 .text_size(t.text_md)
@@ -80,17 +80,23 @@ pub(super) fn settings_plugins(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.))
                                 .font_family(mono_font)
                                 .text_size(t.text_xs)
                                 .text_color(t.text_faint)
-                                .truncate()
+                                .line_clamp(1)
+                                .text_ellipsis()
                                 .child(dir_text),
                         ),
                 )
                 .child(
-                    hstack(6.)
+                    div()
+                        .w_full()
+                        .flex()
                         .flex_wrap()
-                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
                         .child(
                             bordered_button(
                                 "install-gh-plugin",
@@ -279,6 +285,7 @@ fn render_plugin_card(
         PluginThemeStatus::Granted { enabled: false, .. } => None,
         PluginThemeStatus::PermissionDenied => Some(
             div()
+                .flex_none()
                 .px(px(6.))
                 .py(px(1.))
                 .rounded(t.radius_sm)
@@ -287,6 +294,7 @@ fn render_plugin_card(
                 .border_color(t.danger)
                 .text_size(t.text_xs)
                 .text_color(t.danger)
+                .whitespace_nowrap()
                 .child(s_ws::plugin_theme_denied_badge(loc))
                 .into_any_element(),
         ),
@@ -296,8 +304,13 @@ fn render_plugin_card(
         .id(("plugin-card", i))
         .child(
             hbetween(10.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(180.))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -314,6 +327,7 @@ fn render_plugin_card(
                                 .font_family(mono_font)
                                 .text_size(t.text_xs)
                                 .text_color(t.text_faint)
+                                .whitespace_nowrap()
                                 .child(format!("v{version}")),
                         )
                         .child(badge_pill(source_tag, false, t, cx))
@@ -336,7 +350,13 @@ fn render_plugin_card(
                         ),
                 )
                 .child(
-                    hstack(6.)
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
                         .when_some(theme_indicator, |d, el| d.child(el))
                         .when(has_sources && enabled, |d| {
                             d.child(

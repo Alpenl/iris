@@ -716,6 +716,7 @@ pub(super) fn render_command_palette(
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .w_full()
                         .flex_none()
                         .min_h(px((f32::from(t.control_h_md) + 12.).max(40.)))
                         .px(px(6.))
@@ -725,28 +726,31 @@ pub(super) fn render_command_palette(
                         .bg(t.window_bg)
                         .border_b_1()
                         .border_color(t.line)
-                        .child(render_text_field(
-                            model,
-                            TextFieldSpec {
-                                id: "palette-search".into(),
-                                kind: TextFieldKind::Palette,
-                                placeholder: loc
-                                    .pick(
-                                        "输入命令、主题、数据源或插件动作…",
-                                        "Type a command, theme, source, or plugin action…",
-                                    )
-                                    .into(),
-                                height: px((f32::from(t.control_h_md) + 6.).max(34.)),
-                                leading_icon: Some(Icon::Command),
-                                borderless: true,
-                            },
-                            Some(window),
-                            cx,
-                        )),
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(render_text_field(
+                                model,
+                                TextFieldSpec {
+                                    id: "palette-search".into(),
+                                    kind: TextFieldKind::Palette,
+                                    placeholder: loc
+                                        .pick(
+                                            "输入命令、主题、数据源或插件动作…",
+                                            "Type a command, theme, source, or plugin action…",
+                                        )
+                                        .into(),
+                                    height: px((f32::from(t.control_h_md) + 6.).max(34.)),
+                                    leading_icon: Some(Icon::Command),
+                                    borderless: true,
+                                },
+                                Some(window),
+                                cx,
+                            )),
+                        ),
                 )
                 .child(
                     div()
                         .id("palette-list")
+                        .w_full()
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_y_scroll()
@@ -768,6 +772,7 @@ pub(super) fn render_command_palette(
                             let target = entry.target;
                             div()
                                 .id(("pal-row", ix))
+                                .w_full()
                                 .px(px(10.))
                                 .py(px(7.))
                                 .flex()
@@ -790,7 +795,9 @@ pub(super) fn render_command_palette(
                                         .gap(px(2.))
                                         .child(
                                             div()
-                                                .truncate()
+                                                .min_w(px(0.))
+                                                .line_clamp(1)
+                                                .text_ellipsis()
                                                 .text_size(t.text_md)
                                                 .text_color(t.text)
                                                 .child(entry.title),
@@ -798,7 +805,9 @@ pub(super) fn render_command_palette(
                                         .when_some(entry.subtitle, |d, sub| {
                                             d.child(
                                                 div()
-                                                    .truncate()
+                                                    .min_w(px(0.))
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
                                                     .text_size(t.text_xs)
                                                     .text_color(t.text_dim)
                                                     .child(sub),
@@ -815,6 +824,7 @@ pub(super) fn render_command_palette(
                                         .when_some(entry.shortcut, |d, key| {
                                             d.child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .font_family(mono_font.clone())
                                                     .text_size(t.text_xs)
                                                     .text_color(t.text_dim)

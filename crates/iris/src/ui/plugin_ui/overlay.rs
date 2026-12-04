@@ -399,6 +399,7 @@ fn button_node(
             .gap(px(6.))
             .rounded(t.radius_md)
             .cursor_pointer()
+            .whitespace_nowrap()
             .bg(if hi { t.selected } else { t.overlay })
             .border_1()
             .border_color(if hi { t.accent } else { t.line_strong })

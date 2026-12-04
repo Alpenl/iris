@@ -16,13 +16,13 @@ use iris_core::player::format_time;
 
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
-    MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon,
+    MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{bordered_button, icon, tab_strip, tab_strip_item};
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
-use super::super::state::ScrollbarTarget;
+use super::super::state::{AutoLoadMoreKey, ScrollbarTarget};
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
@@ -31,6 +31,8 @@ use crate::theme::ThemeTokens;
 struct DirRowCtx<'a> {
     cur_uri: Option<&'a MediaUri>,
     focused_ix: Option<usize>,
+    plugin_loading: bool,
+    plugin_has_error: bool,
     loc: UiLocale,
     t: ThemeTokens,
 }
@@ -59,20 +61,25 @@ fn source_banner(
     let badge = format!("{} · {}", ps.plugin_name, ps.source_name);
     let auth_hint = ps.auth_hint.clone();
     let title_row = div()
+        .w_full()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(6.))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .min_w(px(0.))
                 .child(icon(Icon::Globe, 12., t.accent))
                 .child(
                     div()
-                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .text_size(t.text_sm)
                         .text_color(t.text)
                         .child(badge),
@@ -81,6 +88,8 @@ fn source_banner(
         .child(
             div()
                 .id("back-to-local")
+                .flex_none()
+                .whitespace_nowrap()
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(t.radius_sm)
@@ -94,6 +103,7 @@ fn source_banner(
                 })),
         );
     let auth_row = div()
+        .w_full()
         .flex()
         .items_center()
         .justify_between()
@@ -101,6 +111,7 @@ fn source_banner(
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.))
                 .text_size(t.text_sm)
                 .text_color(t.text_dim)
                 .child(
@@ -118,6 +129,7 @@ fn source_banner(
             )
         });
     div()
+        .w_full()
         .flex_none()
         .px(px(10.))
         .py(px(6.))
@@ -153,6 +165,7 @@ fn search_bar(
     cx: &App,
 ) -> Div {
     div()
+        .w_full()
         .flex_none()
         .p(px(6.))
         .border_b_1()
@@ -372,26 +385,78 @@ fn render_dir_row(
             source_id,
             folder_id,
             next_page,
-        } => folder_row(
-            ("dir-more", ix),
-            false,
-            ctx.loc.pick("加载更多…", "Load More…"),
-            None,
-            kb_focused,
-            ctx.t,
-            cx,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.browse_plugin_source(
-                &plugin_id,
-                &source_id,
-                folder_id.clone(),
-                Some(next_page.clone()),
-                None,
-                cx,
-            );
-        }))
-        .into_any_element(),
+        } => {
+            let t = ctx.t;
+            let loading = ctx.plugin_loading;
+            let has_error = ctx.plugin_has_error;
+            let label = if loading {
+                ctx.loc.pick("正在加载更多…", "Loading more…")
+            } else if has_error {
+                ctx.loc
+                    .pick("加载失败，点击重试", "Load failed — click to retry")
+            } else {
+                ctx.loc.pick("加载更多…", "Load more…")
+            };
+            let text_col = if has_error {
+                t.danger
+            } else if loading || kb_focused {
+                t.text
+            } else {
+                t.text_dim
+            };
+            let hover_text_col = if has_error { t.danger } else { t.text };
+            let row = div()
+                .id(("dir-more", ix))
+                .relative()
+                .h(t.row_h)
+                .w_full()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .rounded(t.radius_sm)
+                .text_color(text_col)
+                .when(loading, |d| d.cursor_default())
+                .when(!loading, |d| {
+                    d.cursor_pointer()
+                        .when(!kb_focused, |d| {
+                            d.hover(move |s| s.bg(t.hover).text_color(hover_text_col))
+                        })
+                        .active(|s| s.bg(t.selected))
+                })
+                .child(icon(
+                    Icon::Refresh,
+                    13.,
+                    if loading { t.accent } else { t.text_dim },
+                ))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_size(t.text_sm)
+                        .child(label),
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if matches!(
+                        this.catalog().active_source(),
+                        ActiveSource::Plugin(ps) if ps.loading
+                    ) {
+                        return;
+                    }
+                    this.catalog_ui.auto_load_more_key = None;
+                    this.browse_plugin_source(
+                        &plugin_id,
+                        &source_id,
+                        folder_id.clone(),
+                        Some(next_page.clone()),
+                        None,
+                        cx,
+                    );
+                }));
+            with_kb_focus_ring(row, kb_focused, t).into_any_element()
+        }
         DirRow::Item(item) if item.is_folder() => {
             folder_item_row(model, ix, item, kb_focused, ctx.t, cx)
         }
@@ -458,14 +523,22 @@ pub(super) fn render_sidebar_files(
             let m = model.read(cx);
             let t = ThemeTokens::of(cx);
             let cur_uri = m.playback_view().current_media_uri();
+            let total_rows = m.catalog().rows().len();
+            let range_end = range.end;
             let focused_ix = if m.text_inputs.search_open {
-                ListCursor::clamp(m.catalog_ui.dir_focus_index, m.catalog().rows().len())
+                ListCursor::clamp(m.catalog_ui.dir_focus_index, total_rows)
             } else {
                 None
+            };
+            let (plugin_loading, plugin_has_error) = match m.catalog().active_source() {
+                ActiveSource::Plugin(ps) => (ps.loading, ps.error.is_some()),
+                ActiveSource::Local => (false, false),
             };
             let row_ctx = DirRowCtx {
                 cur_uri: cur_uri.as_ref(),
                 focused_ix,
+                plugin_loading,
+                plugin_has_error,
                 loc: m.ui_locale(),
                 t,
             };
@@ -486,6 +559,37 @@ pub(super) fn render_sidebar_files(
                     });
                 });
             }
+
+            if range_end >= total_rows.saturating_sub(4)
+                && !m.catalog().items().is_empty()
+                && let Some(DirRow::LoadMore {
+                    plugin_id,
+                    source_id,
+                    folder_id,
+                    next_page,
+                }) = m.catalog().rows().last().cloned()
+                && let ActiveSource::Plugin(ps) = m.catalog().active_source()
+                && !ps.loading
+                && ps.error.is_none()
+            {
+                let key = AutoLoadMoreKey {
+                    dir_generation: m.catalog().dir_generation(),
+                    plugin_id: plugin_id.clone(),
+                    source_id: source_id.clone(),
+                    folder_id: folder_id.clone(),
+                    next_page: next_page.clone(),
+                };
+                if m.catalog_ui.auto_load_more_key.as_ref() != Some(&key) {
+                    let weak = win.model.downgrade();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.auto_load_more_plugin_source(
+                                plugin_id, source_id, folder_id, next_page, cx,
+                            );
+                        });
+                    });
+                }
+            }
             elements
         }),
     )
@@ -498,6 +602,7 @@ pub(super) fn render_sidebar_files(
         loc.pick("暂无匹配的目录条目", "No matching items")
     };
     div()
+        .w_full()
         .flex_1()
         .min_h(px(0.))
         .flex()
@@ -508,6 +613,7 @@ pub(super) fn render_sidebar_files(
         .child(
             div()
                 .relative()
+                .w_full()
                 .flex_1()
                 .min_h(px(0.))
                 .when(row_count == 0, |d| d.child(empty_list_hint(empty_hint, t)))

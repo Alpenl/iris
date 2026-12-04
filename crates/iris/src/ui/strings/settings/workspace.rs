@@ -398,11 +398,21 @@ pub(in crate::ui) const fn dismiss_btn(loc: UiLocale) -> &'static str {
     loc.pick("知道了", "Dismiss")
 }
 
-pub(in crate::ui) const fn shortcut_filter_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "搜索动作名称、英文 ID、拼音首字母或按键（如 sub / loop / ⌘P）…",
-        "Filter by action name, ID, or key (e.g. sub / loop / ⌘P)…",
-    )
+pub(in crate::ui) const fn shortcut_filter_placeholder(
+    loc: UiLocale,
+    is_macos: bool,
+) -> &'static str {
+    if is_macos {
+        loc.pick(
+            "搜索动作名称、英文 ID、拼音首字母或按键（如 sub / loop / ⌘P）…",
+            "Filter by action name, ID, or key (e.g. sub / loop / ⌘P)…",
+        )
+    } else {
+        loc.pick(
+            "搜索动作名称、英文 ID、拼音首字母或按键（如 sub / loop / Ctrl+P）…",
+            "Filter by action name, ID, or key (e.g. sub / loop / Ctrl+P)…",
+        )
+    }
 }
 
 pub(in crate::ui) const fn shortcut_no_matches(loc: UiLocale) -> &'static str {

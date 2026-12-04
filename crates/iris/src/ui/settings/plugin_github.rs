@@ -36,7 +36,7 @@ pub(super) fn render_plugin_github_row(
     let pid_check = plugin_id.to_owned();
     let pid_review = plugin_id.to_owned();
 
-    let mut right_actions = hstack(5.).flex_none();
+    let mut right_actions = hstack(5.).flex_shrink_0().max_w_full().flex_wrap();
 
     match card_state {
         Some(PluginGithubCardState::PendingPermissionReview { version, .. }) => {
@@ -103,22 +103,27 @@ pub(super) fn render_plugin_github_row(
         );
     }
 
-    let mut left = hstack(6.).min_w(px(0.)).child(
+    let mut left = hstack(6.).flex_1().min_w(px(140.)).flex_wrap().child(
         chip_button(("pl-gh-repo", card_ix), spec_label, false, t)
             .on_click(move |_, _, cx| cx.open_url(&repo_url)),
     );
     if let Some(tag) = release_tag {
         left = left.child(
             div()
+                .min_w(px(0.))
                 .font_family(ThemeFonts::of(cx).mono)
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .child(s_ws::plugin_gh_tag_label(loc, is_pinned, &tag)),
         );
     }
 
     hbetween(8.)
+        .w_full()
+        .flex_wrap()
+        .gap_y(px(6.))
         .px(px(8.))
         .py(px(5.))
         .rounded(t.radius_sm)

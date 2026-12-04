@@ -139,10 +139,17 @@ impl WorkbenchController {
         Some(WorkbenchDomainChanges::layout())
     }
 
-    pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
-        self.settings.remember_window_size = !self.settings.remember_window_size;
+    pub fn set_remember_window_size(&mut self, remember: bool) -> WorkbenchDomainChanges {
+        if self.settings.remember_window_size == remember {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.remember_window_size = remember;
         self.save_settings();
         WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
+        self.set_remember_window_size(!self.settings.remember_window_size)
     }
 
     pub(crate) fn set_auto_update_mode(

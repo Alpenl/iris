@@ -84,7 +84,14 @@ pub(in crate::ui) fn select_row(
             d.text_color(t.text_muted)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(div().flex_1().min_w(px(0.)).truncate().child(label.into()))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(label.into()),
+        )
         .child(
             div()
                 .flex_none()
@@ -94,6 +101,7 @@ pub(in crate::ui) fn select_row(
                 .when_some(trailing_meta.filter(|s| !s.is_empty()), |d, meta| {
                     d.child(
                         div()
+                            .whitespace_nowrap()
                             .font_family(mono_font)
                             .text_size(t.text_xs)
                             .text_color(t.text_faint)
@@ -142,14 +150,19 @@ pub(in crate::ui) fn folder_row(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_md)
                 .child(title.into()),
         )
         .when_some(subtitle.filter(|s| !s.is_empty()), |d, sub| {
             d.child(
                 div()
-                    .flex_none()
+                    .flex_shrink()
+                    .max_w(px(110.))
+                    .min_w(px(0.))
+                    .line_clamp(1)
+                    .text_ellipsis()
                     .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
@@ -231,6 +244,7 @@ pub(in crate::ui) fn media_row(
         })
         .child(match spec.thumbnail {
             Some(image) => gpui::img(image)
+                .flex_none()
                 .w(px(24.))
                 .h(px(24.))
                 .object_fit(gpui::ObjectFit::Contain)
@@ -241,7 +255,8 @@ pub(in crate::ui) fn media_row(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_md)
                 .child(spec.title),
         )
@@ -251,7 +266,11 @@ pub(in crate::ui) fn media_row(
             |d, meta| {
                 d.child(
                     div()
-                        .flex_none()
+                        .flex_shrink()
+                        .max_w(px(110.))
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .font_family(mono_font)
                         .text_size(t.text_xs)
                         .text_color(t.text_faint)

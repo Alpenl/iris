@@ -132,10 +132,16 @@ pub(super) fn render_file_associations_section(
                 });
 
             vstack(8.)
+                .w_full()
                 .child(
                     hbetween(8.)
+                        .w_full()
+                        .flex_wrap()
+                        .gap_y(px(4.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(140.))
                                 .text_size(t.text_md)
                                 .text_color(t.text)
                                 .child(s_str::file_assoc_win_row_title(loc)),
@@ -151,11 +157,13 @@ pub(super) fn render_file_associations_section(
                 .when_some(other_path, |d, p| {
                     d.child(
                         div()
+                            .w_full()
                             .min_w(px(0.))
                             .font_family(mono_font)
                             .text_size(t.text_xs)
                             .text_color(t.text_faint)
-                            .truncate()
+                            .line_clamp(1)
+                            .text_ellipsis()
                             .child(p),
                     )
                 })
@@ -163,10 +171,16 @@ pub(super) fn render_file_associations_section(
                 .into_any_element()
         }
         FileAssociationSupport::MacOs => vstack(8.)
+            .w_full()
             .child(
                 hbetween(8.)
+                    .w_full()
+                    .flex_wrap()
+                    .gap_y(px(4.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(140.))
                             .text_size(t.text_md)
                             .text_color(t.text)
                             .child(s_str::file_assoc_macos_row_title(loc)),
@@ -191,6 +205,7 @@ pub(super) fn render_file_associations_section(
     };
 
     vstack(10.)
+        .w_full()
         .pb(px(12.))
         .border_b_1()
         .border_color(t.line)

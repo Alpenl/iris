@@ -69,7 +69,8 @@ pub(super) fn render_audio_card(
         .justify_center()
         .child(
             div()
-                .w(px(360.))
+                .w(px(400.))
+                .max_w(gpui::relative(0.88))
                 .p(px(20.))
                 .rounded(t.radius_lg)
                 .bg(t.panel)
@@ -93,8 +94,10 @@ pub(super) fn render_audio_card(
                 )
                 .child(
                     div()
-                        .max_w(px(320.))
-                        .truncate()
+                        .max_w_full()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .text_size(t.text_lg)
                         .text_color(t.text)
                         .child(name),
@@ -173,6 +176,7 @@ pub(super) fn render_empty_state(
     div()
         .absolute()
         .size_full()
+        .px(px(24.))
         .bg(t.window_bg)
         .flex()
         .flex_col()
@@ -183,6 +187,7 @@ pub(super) fn render_empty_state(
             div()
                 .text_size(t.text_lg)
                 .text_color(t.text_dim)
+                .text_center()
                 .child(loc.pick(
                     "拖入本地媒体 / 文件夹，或连接网络流与远程数据源",
                     "Drop local media or folders, or connect a network stream or remote source",
@@ -246,8 +251,8 @@ pub(super) fn render_empty_state(
             d.child(
                 div()
                     .mt(px(4.))
-                    .w(px(380.))
-                    .max_w(gpui::relative(0.92))
+                    .w(px(560.))
+                    .max_w(gpui::relative(0.88))
                     .rounded(t.radius_lg)
                     .overflow_hidden()
                     .bg(t.panel)
@@ -258,11 +263,12 @@ pub(super) fn render_empty_state(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .min_h(t.row_h)
-                            .px(px(10.))
+                            .min_h(px((f32::from(t.row_h) + 4.).max(32.)))
+                            .px(px(12.))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.))
                             .border_b_1()
                             .border_color(t.line)
                             .child(
@@ -332,11 +338,11 @@ pub(super) fn render_empty_state(
                             };
                             div()
                                 .id(("recent-item", i))
-                                .h(t.row_h)
-                                .px(px(10.))
+                                .h(px((f32::from(t.row_h) + 4.).max(32.)))
+                                .px(px(12.))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(10.))
                                 .cursor_pointer()
                                 .text_size(t.text_md)
                                 .text_color(t.text_muted)
@@ -346,7 +352,14 @@ pub(super) fn render_empty_state(
                                     13.,
                                     if remote { t.accent } else { t.text_faint },
                                 ))
-                                .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .child(label),
+                                )
                                 .when_some(badge, |r, b| r.child(badge_pill(b, false, t, cx)))
                                 .on_click(model_listener(model, move |this, _, _, cx| {
                                     this.open_media_uri(&uri, stored_title.clone(), cx);

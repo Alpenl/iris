@@ -46,11 +46,15 @@ fn render_quota_tile(
         .border_color(t.line)
         .child(
             hbetween(6.)
+                .w_full()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_size(t.text_xs)
                         .text_color(t.text_dim)
-                        .truncate()
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .child(s_ws::quota_item_label(loc, item.name)),
                 )
                 .child(
@@ -58,6 +62,7 @@ fn render_quota_tile(
                         .flex_none()
                         .font_family(mono_font)
                         .text_size(t.text_xs)
+                        .whitespace_nowrap()
                         .text_color(if ratio >= 0.85 {
                             t.danger
                         } else {
@@ -95,6 +100,7 @@ fn render_log_row(
         None => format!("#{} [{}]", entry.seq, src_label),
     };
     hstack(6.)
+        .w_full()
         .items_start()
         .px(px(6.))
         .py(px(3.))
@@ -107,6 +113,7 @@ fn render_log_row(
                 .text_size(t.text_xs)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(lvl_col)
+                .whitespace_nowrap()
                 .child(lvl_tag),
         )
         .child(
@@ -115,6 +122,7 @@ fn render_log_row(
                 .font_family(mono_font.clone())
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
+                .whitespace_nowrap()
                 .child(prefix),
         )
         .child(
@@ -155,9 +163,13 @@ pub(super) fn render_plugin_diagnostics_panel(
     });
 
     let header = hbetween(8.)
+        .w_full()
         .flex_wrap()
+        .gap_y(px(6.))
         .child(
             hstack(6.)
+                .flex_1()
+                .min_w(px(140.))
                 .flex_wrap()
                 .child(
                     div()
@@ -173,7 +185,9 @@ pub(super) fn render_plugin_diagnostics_panel(
         )
         .child(
             hstack(5.)
-                .flex_none()
+                .flex_shrink_0()
+                .max_w_full()
+                .flex_wrap()
                 .child(
                     chip_button(
                         ("pl-diag-refresh", card_ix),
@@ -220,6 +234,7 @@ pub(super) fn render_plugin_diagnostics_panel(
             s_ws::diagnostic_source_label(loc, err.source),
         );
         vstack(3.)
+            .w_full()
             .px(px(8.))
             .py(px(6.))
             .rounded(t.radius_sm)
@@ -258,6 +273,7 @@ pub(super) fn render_plugin_diagnostics_panel(
     let dropped_logs = snap.dropped_logs;
 
     vstack(8.)
+        .w_full()
         .p(px(8.))
         .rounded(t.radius_sm)
         .bg(t.window_bg)
@@ -268,26 +284,43 @@ pub(super) fn render_plugin_diagnostics_panel(
         .when(!quota_tiles.is_empty(), |d| {
             d.child(
                 vstack(4.)
+                    .w_full()
                     .child(
                         div()
                             .text_size(t.text_xs)
                             .text_color(t.text_faint)
                             .child(s_ws::diag_quotas_heading(loc)),
                     )
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(quota_tiles)),
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children(quota_tiles),
+                    ),
             )
         })
         .child(
             vstack(4.)
+                .w_full()
                 .child(
                     hbetween(6.)
-                        .child(div().text_size(t.text_xs).text_color(t.text_faint).child(
-                            s_ws::diag_recent_logs_heading(
-                                loc,
-                                log_count,
-                                MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
-                            ),
-                        ))
+                        .w_full()
+                        .flex_wrap()
+                        .gap_y(px(4.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(t.text_xs)
+                                .text_color(t.text_faint)
+                                .child(s_ws::diag_recent_logs_heading(
+                                    loc,
+                                    log_count,
+                                    MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
+                                )),
+                        )
                         .when(dropped_logs > 0, |row| {
                             row.child(badge_pill(
                                 s_ws::diag_dropped_badge(loc, dropped_logs),
@@ -299,6 +332,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                 )
                 .child(if log_rows.is_empty() {
                     div()
+                        .w_full()
                         .px(px(8.))
                         .py(px(8.))
                         .rounded(t.radius_sm)
@@ -310,6 +344,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                 } else {
                     div()
                         .id(("pl-diag-log-scroll", card_ix))
+                        .w_full()
                         .max_h(px(180.))
                         .overflow_y_scroll()
                         .flex()

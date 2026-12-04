@@ -105,9 +105,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        title_zh: "窗口置顶与记住窗口尺寸",
-        title_en: "Always on Top & Remember Window Size",
-        keywords: "置顶 窗口 尺寸 pin window size always on top",
+        title_zh: "窗口置顶与启动窗口状态",
+        title_en: "Always on Top & Startup Window State",
+        keywords: "置顶 启动 窗口 尺寸 位置 居中 全屏 最大化 pin startup window size position centered fullscreen maximized always on top",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -411,14 +411,21 @@ pub(in crate::ui) const fn show_sidebar_hint(loc: UiLocale) -> &'static str {
     )
 }
 
-pub(in crate::ui) const fn remember_win_size_copy(loc: UiLocale) -> (&'static str, &'static str) {
+pub(in crate::ui) const fn window_startup_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
-        loc.pick("记住窗口尺寸", "Remember Window Size"),
+        loc.pick("启动窗口状态", "Startup Window State"),
         loc.pick(
-            "退出时保存当前窗口宽高，下次启动自动恢复",
-            "Save window width and height on quit and restore on next launch",
+            "重新打开时继承上次关闭的尺寸、位置、最大化与全屏状态，或以统一默认尺寸居中打开",
+            "Restore last window size, position, maximized, and fullscreen state on launch, or always open centered at the default size",
         ),
     )
+}
+
+pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static str, bool); 2] {
+    [
+        (loc.pick("继承上次状态", "Restore Last"), true),
+        (loc.pick("默认尺寸居中", "Default Centered"), false),
+    ]
 }
 
 pub(in crate::ui) const fn osd_anchor_title(loc: UiLocale) -> &'static str {
@@ -582,7 +589,8 @@ mod tests {
     use super::{
         LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, auto_update_options, chrome_style_pref_options,
         locale_switched_toast, media, osd_anchor_options, resolved_chrome_style_label,
-        side_options, tab_label, update_idle_desc, workspace,
+        side_options, tab_label, update_idle_desc, window_startup_copy, window_startup_options,
+        workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
 
@@ -652,6 +660,11 @@ mod tests {
             .chain(side_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(osd_anchor_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
+                window_startup_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
+            .chain(
                 media::mouse_action_options(UiLocale::En)
                     .into_iter()
                     .map(|(l, _)| l),
@@ -668,6 +681,18 @@ mod tests {
             )
         {
             assert!(!lbl.is_empty() && !has_cjk(lbl), "CJK in EN option: {lbl}");
+        }
+        let (startup_t, startup_h) = window_startup_copy(UiLocale::En);
+        assert!(!startup_t.is_empty() && !has_cjk(startup_t));
+        assert!(!startup_h.is_empty() && !has_cjk(startup_h));
+        for is_macos in [true, false] {
+            let ph = workspace::shortcut_filter_placeholder(UiLocale::En, is_macos);
+            assert!(!ph.is_empty() && !has_cjk(ph));
+            if is_macos {
+                assert!(ph.contains("⌘P"));
+            } else {
+                assert!(ph.contains("Ctrl+P") && !ph.contains('⌘'));
+            }
         }
         for src in [
             DiagnosticSource::GuestLog,

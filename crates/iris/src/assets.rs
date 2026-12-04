@@ -132,6 +132,7 @@ icons! {
     Close => "close",
     Minimize => "minimize",
     Maximize => "maximize",
+    Restore => "restore",
     Check => "check",
     Pin => "pin",
     Search => "search",

@@ -209,25 +209,41 @@ pub(super) fn render_info_overlay(
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .child(div().p(px(10.)).flex().flex_col().gap(px(6.)).children(
-                    rows.into_iter().map(|(k, v)| {
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .justify_between()
-                            .gap(px(12.))
-                            .text_size(t.text_sm)
-                            .child(div().flex_none().text_color(t.text_dim).child(k))
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .font_family(mono_font.clone())
-                                    .text_color(t.text)
-                                    .child(v),
-                            )
-                    }),
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(rows.into_iter().map(|(k, v)| {
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_baseline()
+                                .justify_between()
+                                .gap(px(12.))
+                                .text_size(t.text_sm)
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_color(t.text_dim)
+                                        .child(k),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_right()
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .font_family(mono_font.clone())
+                                        .text_color(t.text)
+                                        .child(v),
+                                )
+                        })),
+                )
                 .when_some(
                     super::plugin_runtime::annotations::render_personal_annotations(model, t, cx),
                     |view, annotations| view.child(annotations),

@@ -9,6 +9,7 @@ use super::types::MAX_SUB_FONT_LEN;
 
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
+pub(super) const WINDOW_POS: std::ops::RangeInclusive<f32> = -16384. ..=16384.;
 
 const RETIRED_KEYS: &[&str] = &[
     "proxy_mode",

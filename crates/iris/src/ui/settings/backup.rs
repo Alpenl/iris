@@ -156,10 +156,13 @@ pub(super) fn render_backup_section(
         .p(px(12.))
         .child(
             hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(
                     vstack(2.)
                         .flex_1()
-                        .min_w(px(0.))
+                        .min_w(px(160.))
                         .child(
                             div()
                                 .text_size(t.text_md)
@@ -193,6 +196,7 @@ pub(super) fn render_backup_section(
         )
         .child(
             hstack(6.)
+                .w_full()
                 .flex_wrap()
                 .child(
                     chip_button("backup-export-file", s_bk::export_file_btn(loc), true, t)

@@ -53,6 +53,7 @@ pub(super) fn render_capability_audit_card(
             .map(|bucket| {
                 let count = bucket.entries.len();
                 let header = hstack(6.)
+                    .flex_none()
                     .child(
                         div()
                             .text_size(t.text_xs)
@@ -85,6 +86,9 @@ pub(super) fn render_capability_audit_card(
                         .collect()
                 };
                 hbetween(8.)
+                    .w_full()
+                    .flex_wrap()
+                    .gap_y(px(4.))
                     .px(px(8.))
                     .py(px(5.))
                     .rounded(t.radius_sm)
@@ -92,7 +96,16 @@ pub(super) fn render_capability_audit_card(
                     .border_1()
                     .border_color(t.line)
                     .child(header)
-                    .child(div().flex().flex_wrap().gap(px(4.)).children(items))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(4.))
+                            .children(items),
+                    )
                     .into_any_element()
             })
             .collect()
@@ -104,10 +117,13 @@ pub(super) fn render_capability_audit_card(
         .p(px(10.))
         .child(
             hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(
                     vstack(2.)
                         .flex_1()
-                        .min_w(px(0.))
+                        .min_w(px(160.))
                         .child(
                             div()
                                 .text_size(t.text_md)
@@ -141,7 +157,7 @@ pub(super) fn render_capability_audit_card(
         .when(!expanded && !summary_pills.is_empty(), |d| {
             d.child(div().flex().flex_wrap().gap(px(4.)).children(summary_pills))
         })
-        .when(expanded, |d| d.child(vstack(4.).children(rows)))
+        .when(expanded, |d| d.child(vstack(4.).w_full().children(rows)))
         .into_any_element()
 }
 
@@ -180,12 +196,16 @@ pub(super) fn render_plugin_directory_card(
     };
 
     let header = hbetween(8.)
+        .w_full()
+        .flex_wrap()
+        .gap_y(px(6.))
         .child(
             vstack(2.)
                 .flex_1()
-                .min_w(px(0.))
+                .min_w(px(160.))
                 .child(
                     hstack(6.)
+                        .flex_wrap()
                         .child(
                             div()
                                 .text_size(t.text_md)
@@ -210,7 +230,9 @@ pub(super) fn render_plugin_directory_card(
         )
         .child(
             hstack(6.)
-                .flex_none()
+                .flex_shrink_0()
+                .max_w_full()
+                .flex_wrap()
                 .child(
                     chip_button(
                         "refresh-plugin-directory",
@@ -255,6 +277,7 @@ pub(super) fn render_plugin_directory_card(
     }
 
     let filter_row = hstack(6.)
+        .w_full()
         .flex_wrap()
         .child(
             chip_button(
@@ -384,6 +407,7 @@ pub(super) fn render_plugin_directory_card(
             };
 
             vstack(6.)
+                .w_full()
                 .px(px(10.))
                 .py(px(8.))
                 .rounded(t.radius_md)
@@ -392,11 +416,14 @@ pub(super) fn render_plugin_directory_card(
                 .border_color(t.line)
                 .child(
                     hbetween(8.)
+                        .w_full()
+                        .flex_wrap()
+                        .gap_y(px(6.))
                         .child(
                             hstack(6.)
                                 .flex_wrap()
                                 .flex_1()
-                                .min_w(px(0.))
+                                .min_w(px(160.))
                                 .child(
                                     div()
                                         .text_size(t.text_md)
@@ -429,10 +456,13 @@ pub(super) fn render_plugin_directory_card(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .font_family(mono_font.clone())
                         .text_size(t.text_xs)
                         .text_color(t.text_faint)
-                        .truncate()
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .child(entry.github_spec),
                 )
                 .when(!perm_pills.is_empty(), |d| {
@@ -440,7 +470,7 @@ pub(super) fn render_plugin_directory_card(
                 })
                 .into_any_element()
         });
-        card = card.child(vstack(6.).children(entry_cards));
+        card = card.child(vstack(6.).w_full().children(entry_cards));
     }
 
     card.into_any_element()

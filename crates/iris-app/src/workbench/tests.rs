@@ -11,8 +11,9 @@ use iris_core::settings::{
 };
 
 use super::{
-    ShortcutRecordOutcome, StartupWorkbench, WorkbenchController, WorkbenchDomainChanges,
-    initial_window_size,
+    InitialWindowMode, InitialWindowState, ShortcutRecordOutcome, StartupWorkbench,
+    WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges, initial_window_size,
+    initial_window_state,
 };
 
 struct TempWorkbenchDir {
@@ -145,6 +146,176 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
         ..Settings::default()
     };
     assert_eq!(initial_window_size(&not_remembered), DEFAULT_WINDOW_SIZE);
+}
+
+#[test]
+fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_centered() {
+    let dir = TempWorkbenchDir::new("window-state");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    // 1. `initial_window_state` resolves Windowed, Maximized, Fullscreen (with Fullscreen priority),
+    //    clamps origin/size, drops incomplete/non-finite origins, and resets when disabled.
+    let fullscreen_wins = Settings {
+        remember_window_size: true,
+        window_width: Some(1600.0),
+        window_height: Some(900.0),
+        window_x: Some(-1920.0),
+        window_y: Some(120.0),
+        window_maximized: true,
+        window_fullscreen: true,
+        ..Settings::default()
+    };
+    assert_eq!(
+        initial_window_state(&fullscreen_wins),
+        InitialWindowState {
+            origin: Some((-1920.0, 120.0)),
+            size: (1600.0, 900.0),
+            mode: InitialWindowMode::Fullscreen,
+        }
+    );
+
+    let maximized = Settings {
+        remember_window_size: true,
+        window_width: Some(1440.0),
+        window_height: Some(860.0),
+        window_x: Some(20000.0),
+        window_y: Some(-20000.0),
+        window_maximized: true,
+        window_fullscreen: false,
+        ..Settings::default()
+    };
+    assert_eq!(
+        initial_window_state(&maximized),
+        InitialWindowState {
+            origin: Some((16384.0, -16384.0)),
+            size: (1440.0, 860.0),
+            mode: InitialWindowMode::Maximized,
+        }
+    );
+
+    let incomplete_origin = Settings {
+        remember_window_size: true,
+        window_width: Some(f32::NAN),
+        window_height: Some(900.0),
+        window_x: Some(100.0),
+        window_y: None,
+        ..Settings::default()
+    };
+    assert_eq!(
+        initial_window_state(&incomplete_origin),
+        InitialWindowState {
+            origin: None,
+            size: (DEFAULT_WINDOW_SIZE.0, 900.0),
+            mode: InitialWindowMode::Windowed,
+        }
+    );
+
+    let default_centered = Settings {
+        remember_window_size: false,
+        window_width: Some(1600.0),
+        window_height: Some(900.0),
+        window_x: Some(240.0),
+        window_y: Some(120.0),
+        window_maximized: true,
+        window_fullscreen: true,
+        ..Settings::default()
+    };
+    assert_eq!(
+        initial_window_state(&default_centered),
+        InitialWindowState {
+            origin: None,
+            size: DEFAULT_WINDOW_SIZE,
+            mode: InitialWindowMode::Windowed,
+        }
+    );
+
+    // 2. `StartupWorkbench::initial_window_state`, `set_remember_window_size`, and
+    //    `persist_shutdown_baseline` roundtrip through `settings.conf`.
+    let startup = StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone());
+    assert_eq!(
+        startup.initial_window_state(),
+        InitialWindowState {
+            origin: None,
+            size: DEFAULT_WINDOW_SIZE,
+            mode: InitialWindowMode::Windowed,
+        }
+    );
+    let mut wb = startup.workbench;
+
+    // Idempotent no-op returns empty changes.
+    assert_eq!(
+        wb.set_remember_window_size(true),
+        WorkbenchDomainChanges::empty()
+    );
+
+    // Persist normal position/size + maximized mode.
+    wb.persist_shutdown_baseline(
+        80.0,
+        1.0,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((-1400.0, 80.0)),
+            normal_size: Some((1500.0, 880.0)),
+            maximized: true,
+            fullscreen: false,
+        }),
+    );
+    let reloaded = StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone());
+    assert_eq!(
+        reloaded.initial_window_state(),
+        InitialWindowState {
+            origin: Some((-1400.0, 80.0)),
+            size: (1500.0, 880.0),
+            mode: InitialWindowMode::Maximized,
+        }
+    );
+
+    // Persist fullscreen with both flags set -> `window_maximized` is cleared, invalid tiny size is ignored.
+    wb.persist_shutdown_baseline(
+        80.0,
+        1.0,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((120.0, 60.0)),
+            normal_size: Some((200.0, 150.0)),
+            maximized: true,
+            fullscreen: true,
+        }),
+    );
+    let disk_fs = Settings::load_from(&settings_file);
+    assert_eq!(disk_fs.window_width, Some(1500.0));
+    assert_eq!(disk_fs.window_height, Some(880.0));
+    assert_eq!(disk_fs.window_x, Some(120.0));
+    assert_eq!(disk_fs.window_y, Some(60.0));
+    assert!(disk_fs.window_fullscreen);
+    assert!(!disk_fs.window_maximized);
+
+    // Disabling `remember_window_size` leaves stored window geometry untouched on shutdown and
+    // causes next launch to start centered in windowed mode.
+    let disabled_changes = wb.set_remember_window_size(false);
+    assert!(disabled_changes.changed);
+    wb.persist_shutdown_baseline(
+        75.0,
+        1.0,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((500.0, 500.0)),
+            normal_size: Some((1920.0, 1080.0)),
+            maximized: true,
+            fullscreen: false,
+        }),
+    );
+    let disk_disabled = Settings::load_from(&settings_file);
+    assert!(!disk_disabled.remember_window_size);
+    assert_eq!(disk_disabled.window_width, Some(1500.0));
+    assert_eq!(disk_disabled.window_x, Some(120.0));
+    assert!(disk_disabled.window_fullscreen);
+    assert_eq!(
+        initial_window_state(&disk_disabled),
+        InitialWindowState {
+            origin: None,
+            size: DEFAULT_WINDOW_SIZE,
+            mode: InitialWindowMode::Windowed,
+        }
+    );
 }
 
 #[test]

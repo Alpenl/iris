@@ -463,6 +463,48 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             variants: Vec::new(),
             thumbnail: None,
         }],
+        next_page: Some("token_p3".into()),
+        filters: Vec::new(),
+        authenticated: true,
+        auth_hint: None,
+    });
+    let page_three = page_json_with_req_echo(&SourcePage {
+        source_id: "drive".into(),
+        folder_id: None,
+        parent_id: None,
+        title: "Cloud Root".into(),
+        entries: vec![SourceEntry {
+            id: "vid3".into(),
+            name: "Part Three.mp4".into(),
+            kind: SourceEntryKind::Video,
+            size: None,
+            modified_secs: None,
+            duration: Some(620.0),
+            subtitle: None,
+            variants: Vec::new(),
+            thumbnail: None,
+        }],
+        next_page: Some("token_p4".into()),
+        filters: Vec::new(),
+        authenticated: true,
+        auth_hint: None,
+    });
+    let page_four = page_json_with_req_echo(&SourcePage {
+        source_id: "drive".into(),
+        folder_id: None,
+        parent_id: None,
+        title: "Cloud Root".into(),
+        entries: vec![SourceEntry {
+            id: "vid4".into(),
+            name: "Part Four.mp4".into(),
+            kind: SourceEntryKind::Video,
+            size: None,
+            modified_secs: None,
+            duration: Some(640.0),
+            subtitle: None,
+            variants: Vec::new(),
+            thumbnail: None,
+        }],
         next_page: None,
         filters: Vec::new(),
         authenticated: true,
@@ -521,6 +563,8 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             (b"\"eva 4k\"", &search_page),
             (b"\"movie\"}", &filtered_page),
             (b":\"sub1\",", &sub_page),
+            (b"token_p4", &page_four),
+            (b"token_p3", &page_three),
             (b"token_p2", &page_two),
             (b"ce_brows", &page_one),
         ],
@@ -560,27 +604,39 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         Some(DirRow::LoadMore { next_page, .. }) if next_page == "token_p2"
     ));
 
-    // Paginate (`page = Some("token_p2")`): appends `Part Two.mp4` and clears `LoadMore`.
+    // Paginate across 3 consecutive next_page requests (`token_p2` -> `token_p3` -> `token_p4` -> None).
     let gen_before_page2 = rig.catalog.dir_generation();
-    let (started_p2, _) = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        Some("token_p2".into()),
-        None,
-        Instant::now(),
-    );
-    assert!(started_p2);
-    assert_eq!(rig.catalog.dir_generation(), gen_before_page2);
-    wait_until("page 2 appended", || {
-        let _ = rig.poll(Instant::now());
-        rig.catalog.items().len() == 3
-    });
-    assert!(!matches!(
-        rig.catalog.rows().last(),
-        Some(DirRow::LoadMore { .. })
-    ));
+    for (token, expected_items, expected_next) in [
+        ("token_p2", 3, Some("token_p3")),
+        ("token_p3", 4, Some("token_p4")),
+        ("token_p4", 5, None),
+    ] {
+        let (started_next, _) = rig.catalog.browse_plugin_source(
+            &mut rig.plugins,
+            "demo.cloud",
+            "drive",
+            None,
+            Some(token.into()),
+            None,
+            Instant::now(),
+        );
+        assert!(started_next, "pagination token {token} should start");
+        assert_eq!(rig.catalog.dir_generation(), gen_before_page2);
+        wait_until("paginated page appended", || {
+            let _ = rig.poll(Instant::now());
+            rig.catalog.items().len() == expected_items
+        });
+        match expected_next {
+            Some(next) => assert!(matches!(
+                rig.catalog.rows().last(),
+                Some(DirRow::LoadMore { next_page, .. }) if next_page == next
+            )),
+            None => assert!(!matches!(
+                rig.catalog.rows().last(),
+                Some(DirRow::LoadMore { .. })
+            )),
+        }
+    }
 
     // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with `parent_plugin`.
     let _ = rig.catalog.browse_plugin_source(

@@ -115,6 +115,9 @@ fn render_write_blocked_banner(
     let cfg_dir = settings_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let safe = ThemeTokens::default();
     hbetween(10.)
+        .w_full()
+        .flex_wrap()
+        .gap_y(px(6.))
         .px(px(12.))
         .py(px(9.))
         .rounded(t.radius_md)
@@ -124,7 +127,7 @@ fn render_write_blocked_banner(
         .child(
             vstack(2.)
                 .flex_1()
-                .min_w(px(0.))
+                .min_w(px(160.))
                 .child(
                     div()
                         .text_size(t.text_sm)
@@ -166,10 +169,16 @@ fn render_global_search_results(
     let focused_ix = ListCursor::clamp(focused_index, matches.len());
 
     vstack(8.)
+        .w_full()
         .child(
             hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_size(t.text_md)
                         .text_color(t.text)
                         .child(s_str::search_results_heading(loc, matches.len())),
@@ -216,7 +225,17 @@ fn render_global_search_results(
                         }))
                         .child(
                             hbetween(8.)
-                                .child(div().text_size(t.text_md).text_color(t.text).child(title))
+                                .w_full()
+                                .flex_wrap()
+                                .gap_y(px(4.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(t.text_md)
+                                        .text_color(t.text)
+                                        .child(title),
+                                )
                                 .child(hstack(4.).child(badge_pill(tab_label, kb_focused, t, cx))),
                         )
                 }),
@@ -372,7 +391,7 @@ pub(in crate::ui) fn render_settings(
                 appearance::settings_appearance(model, window, t, cx).into_any_element()
             }
             SettingsTab::Playback => playback::settings_playback(model, t, cx).into_any_element(),
-            SettingsTab::Tracks => tracks::settings_tracks(model, t, cx).into_any_element(),
+            SettingsTab::Tracks => tracks::settings_tracks(model, window, t, cx).into_any_element(),
             SettingsTab::Shortcuts => {
                 shortcuts::settings_shortcuts(model, window, t, cx).into_any_element()
             }
@@ -382,30 +401,34 @@ pub(in crate::ui) fn render_settings(
         }
     };
 
-    let nav_search = div().px(px(8.)).pb(px(6.)).child(render_text_field(
-        model,
-        TextFieldSpec {
-            id: "settings-global-search".into(),
-            kind: TextFieldKind::Form {
-                key: "settings:global-search".into(),
-                seed: None,
-                secret: false,
-                on_enter: Some(Rc::new(|this, w, cx| {
-                    if !this.activate_settings_search_hit(w, cx) {
-                        this.text_inputs.active_form_key = None;
-                        this.focus.focus(w);
-                        this.notify_ui(cx);
-                    }
-                })),
+    let nav_search = div()
+        .w_full()
+        .px(px(8.))
+        .pb(px(6.))
+        .child(render_text_field(
+            model,
+            TextFieldSpec {
+                id: "settings-global-search".into(),
+                kind: TextFieldKind::Form {
+                    key: "settings:global-search".into(),
+                    seed: None,
+                    secret: false,
+                    on_enter: Some(Rc::new(|this, w, cx| {
+                        if !this.activate_settings_search_hit(w, cx) {
+                            this.text_inputs.active_form_key = None;
+                            this.focus.focus(w);
+                            this.notify_ui(cx);
+                        }
+                    })),
+                },
+                placeholder: s_str::search_placeholder(loc).into(),
+                height: px(28.),
+                leading_icon: Some(Icon::Search),
+                borderless: false,
             },
-            placeholder: s_str::search_placeholder(loc).into(),
-            height: px(28.),
-            leading_icon: Some(Icon::Search),
-            borderless: false,
-        },
-        Some(window),
-        cx,
-    ));
+            Some(window),
+            cx,
+        ));
 
     let nav_rail = div()
         .id("settings-nav-rail")

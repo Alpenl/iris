@@ -87,7 +87,8 @@ pub(in crate::ui) fn render_top_pill(
             .child(
                 div()
                     .min_w(px(0.))
-                    .truncate()
+                    .line_clamp(1)
+                    .text_ellipsis()
                     .font_family(mono_font.clone())
                     .text_size(t.text_md)
                     .text_color(t.text)
@@ -97,6 +98,7 @@ pub(in crate::ui) fn render_top_pill(
                 d.child(
                     div()
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_size(t.text_xs)
                         .text_color(t.text_dim)
                         .child(loc.pick("点击复制", "Click to copy")),
@@ -162,6 +164,7 @@ pub(in crate::ui) fn render_top_pill(
             .child(div().flex_none().size(px(6.)).bg(t.accent))
             .child(
                 div()
+                    .whitespace_nowrap()
                     .font_family(mono_font)
                     .text_size(t.text_sm)
                     .text_color(t.text_muted)

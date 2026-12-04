@@ -461,9 +461,9 @@ fn render_timeline_impl(
             let max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
                 (true, true) => 280.,
                 (true, false) | (false, true) => 220.,
-                (false, false) => 84.,
+                (false, false) => 104.,
             };
-            let box_w = max_box.min((width - 8.).max(64.));
+            let box_w = max_box.min((width - 8.).max(72.));
             let left = (x - box_w / 2.).clamp(0., (width - box_w).max(0.));
             let fonts = ThemeFonts::of(cx);
             let bubble = div()
@@ -487,7 +487,12 @@ fn render_timeline_impl(
                         .font_family(fonts.mono)
                         .text_size(t.text_sm)
                         .text_color(t.text)
-                        .child(div().flex_none().child(format_time(hover_t)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .child(format_time(hover_t)),
+                        )
                         .when_some(marker_label, |d, lbl| {
                             d.child(
                                 div()
@@ -505,10 +510,11 @@ fn render_timeline_impl(
                                     .child(
                                         div()
                                             .min_w(px(0.))
+                                            .line_clamp(1)
+                                            .text_ellipsis()
                                             .font_family(fonts.ui.clone())
                                             .text_size(t.text_xs)
                                             .text_color(t.timeline_marker)
-                                            .truncate()
                                             .child(lbl),
                                     ),
                             )
@@ -517,10 +523,11 @@ fn render_timeline_impl(
                             d.child(
                                 div()
                                     .min_w(px(0.))
+                                    .line_clamp(1)
+                                    .text_ellipsis()
                                     .font_family(fonts.ui)
                                     .text_size(t.text_xs)
                                     .text_color(t.text_dim)
-                                    .truncate()
                                     .child(ch),
                             )
                         }),

@@ -101,6 +101,7 @@ pub(super) fn render_sub_popover(
                         t.window_bg
                     })
                     .cursor_pointer()
+                    .whitespace_nowrap()
                     .text_size(t.text_xs)
                     .text_color(if is_secondary { t.accent } else { t.text_dim })
                     .hover(|s| s.bg(t.hover).text_color(t.text))
@@ -163,6 +164,8 @@ pub(super) fn render_sub_popover(
                 .border_color(t.line)
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(t.text_sm)
                         .text_color(t.text_dim)
                         .child(loc.pick("时间偏移", "Delay")),
@@ -203,6 +206,8 @@ pub(super) fn render_sub_popover(
                 .border_color(t.line)
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(t.text_sm)
                         .text_color(t.text_dim)
                         .child(loc.pick("垂直位置", "Position")),
@@ -406,6 +411,8 @@ pub(super) fn render_audio_popover(
                 .border_color(t.line)
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(t.text_sm)
                         .text_color(t.text_dim)
                         .child(loc.pick("音画同步", "A/V Sync")),
@@ -476,10 +483,10 @@ pub(super) fn render_audio_popover(
                         .gap(px(8.))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
+                                .flex_col()
+                                .gap(px(5.))
                                 .child(
                                     div()
                                         .text_size(t.text_xs)

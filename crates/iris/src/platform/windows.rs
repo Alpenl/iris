@@ -21,7 +21,10 @@ use windows::Media::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::{
-        Gdi::ScreenToClient,
+        Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            ScreenToClient,
+        },
         Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
             IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
@@ -41,6 +44,7 @@ use windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON},
+        Shell::{ITaskbarList2, TaskbarList},
         WindowsAndMessaging::*,
     },
 };
@@ -172,6 +176,8 @@ struct GestureInfo {
 unsafe extern "system" {
     fn GetGestureInfo(hgestureinfo: isize, pgestureinfo: *mut GestureInfo) -> i32;
     fn CloseGestureInfoHandle(hgestureinfo: isize) -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn GetSystemMetricsForDpi(nindex: i32, dpi: u32) -> i32;
 }
 
 struct WinPinchState {
@@ -179,6 +185,8 @@ struct WinPinchState {
     tx: UnboundedSender<PinchEvent>,
     scale_factor: f64,
     last_distance: Option<f64>,
+    is_fullscreen: bool,
+    restore_maximized: bool,
 }
 
 static WIN_PINCH_STATES: LazyLock<Mutex<HashMap<isize, WinPinchState>>> =
@@ -197,6 +205,47 @@ unsafe extern "system" fn pinch_wndproc(
             .unwrap_or_else(PoisonError::into_inner);
         guard.get(&key).and_then(|s| s.prev_wndproc)
     };
+    if msg == WM_GETMINMAXINFO {
+        let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            let is_fullscreen = WIN_PINCH_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|s| s.is_fullscreen);
+            if is_fullscreen || lparam.0 == 0 {
+                return;
+            }
+            if (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as i32) == 0 {
+                return;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_invalid() {
+                return;
+            }
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                return;
+            }
+            let dpi = match GetDpiForWindow(hwnd) {
+                0 => 96,
+                d => d,
+            };
+            let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME.0, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER.0, dpi);
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let rc_work = mi.rcWork;
+            let rc_mon = mi.rcMonitor;
+            mmi.ptMaxPosition.x = (rc_work.left - rc_mon.left) - frame;
+            mmi.ptMaxPosition.y = (rc_work.top - rc_mon.top) - frame;
+            mmi.ptMaxSize.x = (rc_work.right - rc_work.left) + frame * 2;
+            mmi.ptMaxSize.y = (rc_work.bottom - rc_work.top) + frame * 2;
+        }));
+        return res;
+    }
     if msg == WM_GESTURE {
         let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
             let mut info = GestureInfo {
@@ -281,8 +330,13 @@ impl PinchMonitor {
                     tx,
                     scale_factor,
                     last_distance: None,
+                    is_fullscreen: window.is_fullscreen(),
+                    restore_maximized: false,
                 },
             );
+        if !window.is_fullscreen() && unsafe { IsZoomed(hwnd).as_bool() } {
+            fit_maximized_to_work_area(hwnd);
+        }
         Some((
             Self {
                 hwnd,
@@ -624,7 +678,72 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
     }
 }
 
+fn fit_maximized_to_work_area(hwnd: HWND) {
+    unsafe {
+        if (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as i32) == 0 {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return;
+        }
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => 96,
+            d => d,
+        };
+        let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME.0, dpi)
+            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER.0, dpi);
+        let rc_work = mi.rcWork;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rc_work.left - frame,
+            rc_work.top - frame,
+            (rc_work.right - rc_work.left) + frame * 2,
+            (rc_work.bottom - rc_work.top) + frame * 2,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+fn mark_taskbar_fullscreen(hwnd: HWND, fullscreen: bool) {
+    unsafe {
+        let Ok(taskbar): WinResult<ITaskbarList2> =
+            CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        let _ = taskbar.HrInit();
+        let _ = taskbar.MarkFullscreenWindow(hwnd, fullscreen);
+    }
+}
+
+pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
+    !window.is_fullscreen() && hwnd(window).is_some_and(|h| unsafe { IsZoomed(h).as_bool() })
+}
+
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
+    if window.is_fullscreen() {
+        if let Some(h) = hwnd(window) {
+            let key = h.0 as isize;
+            if let Some(st) = WIN_PINCH_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                st.restore_maximized = false;
+            }
+        }
+        window.toggle_fullscreen();
+        return;
+    }
     if let Some(hwnd) = hwnd(window) {
         unsafe {
             let cmd = if IsZoomed(hwnd).as_bool() || window.is_maximized() {
@@ -633,6 +752,89 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
                 SW_MAXIMIZE
             };
             let _ = ShowWindowAsync(hwnd, cmd);
+        }
+    }
+}
+
+pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
+    if !window.is_fullscreen()
+        && let Some(hwnd) = hwnd(window)
+        && unsafe { IsZoomed(hwnd).as_bool() }
+    {
+        let key = hwnd.0 as isize;
+        if let Some(st) = WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&key)
+        {
+            st.restore_maximized = true;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+    window.toggle_fullscreen();
+}
+
+pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
+    let Some(hwnd) = hwnd(window) else { return };
+    let key = hwnd.0 as isize;
+    let restore_maximized = {
+        let mut guard = WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(st) = guard.get_mut(&key) {
+            st.is_fullscreen = fullscreen;
+            if fullscreen {
+                false
+            } else {
+                std::mem::take(&mut st.restore_maximized)
+            }
+        } else {
+            false
+        }
+    };
+    if fullscreen {
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            if (style & WS_MAXIMIZE.0 as i32) != 0 {
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE.0 as i32));
+            }
+        }
+        mark_taskbar_fullscreen(hwnd, true);
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !monitor.is_invalid() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    let mon = mi.rcMonitor;
+                    let after = if always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_TOP
+                    };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(after),
+                        mon.left,
+                        mon.top,
+                        mon.right - mon.left,
+                        mon.bottom - mon.top,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        }
+    } else {
+        mark_taskbar_fullscreen(hwnd, false);
+        set_always_on_top(window, always_on_top);
+        if restore_maximized {
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+            }
         }
     }
 }

@@ -197,6 +197,8 @@ pub(super) fn build_av_tokens(
                 .child(icon_on_ghost(Icon::Audio, audio_col, t))
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .font_family(ThemeFonts::of(cx).mono)
                         .text_size(t.text_sm)
                         .child(audio),
@@ -283,6 +285,8 @@ pub(super) fn build_photo_tokens(
     );
     toks.push(DockToken::Item(
         hstack(if vis.compact { 4. } else { 6. })
+            .flex_none()
+            .whitespace_nowrap()
             .px(px(if vis.compact { 4. } else { 6. }))
             .font_family(ThemeFonts::of(cx).mono)
             .text_size(t.text_md)
@@ -337,15 +341,20 @@ pub(super) fn build_photo_tokens(
             }))
     };
     let mono_font = ThemeFonts::of(cx).mono;
+    let zoom_pct_min_w = (f32::from(t.text_md) * 3.8 + 4.).ceil().max(48.);
     toks.push(DockToken::Item(
         hstack(if vis.compact { 1. } else { 2. })
+            .flex_none()
             .child(zoom_out_btn)
             .when(vis.show_photo_zoom_pct, |d| {
                 d.child(
                     div()
-                        .w(px(48.))
+                        .flex_none()
+                        .min_w(px(zoom_pct_min_w))
+                        .px(px(2.))
                         .flex()
                         .justify_center()
+                        .whitespace_nowrap()
                         .font_family(mono_font)
                         .text_size(t.text_md)
                         .text_color(t.text_dim)

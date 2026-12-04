@@ -268,6 +268,7 @@ pub(super) fn render_floating_timeline_row(
             .child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.accent)
@@ -298,6 +299,7 @@ pub(super) fn render_floating_timeline_row(
         .child(
             div()
                 .flex_none()
+                .whitespace_nowrap()
                 .font_family(mono_font.clone())
                 .text_size(t.text_xs)
                 .text_color(t.text)
@@ -308,6 +310,7 @@ pub(super) fn render_floating_timeline_row(
             div()
                 .id("float-time-right")
                 .flex_none()
+                .whitespace_nowrap()
                 .px(px(2.))
                 .rounded(t.radius_sm)
                 .cursor_pointer()
@@ -359,6 +362,8 @@ pub(super) fn render_time_readout(
     if state.is_live {
         return div()
             .id("time-live")
+            .flex_none()
+            .whitespace_nowrap()
             .px(px(6.))
             .font_family(mono_font)
             .text_size(t.text_sm)
@@ -390,6 +395,7 @@ pub(super) fn render_time_readout(
         .hover(|s| s.bg(t.hover))
         .font_family(mono_font)
         .text_size(t.text_sm)
+        .whitespace_nowrap()
         .tooltip(tip(
             loc.pick("点击切换剩余 / 总时长", "Toggle Remaining / Total"),
             None,
@@ -398,10 +404,28 @@ pub(super) fn render_time_readout(
             this.chrome.show_remaining = !this.chrome.show_remaining;
             this.notify_ui(cx);
         }))
-        .child(div().text_color(t.text).child(elapsed))
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_color(t.text)
+                .child(elapsed),
+        )
         .when(show_total, |d| {
-            d.child(div().text_color(t.text_faint).child("/"))
-                .child(div().text_color(t.text_dim).child(total))
+            d.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(t.text_faint)
+                    .child("/"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(t.text_dim)
+                    .child(total),
+            )
         })
         .into_any_element()
 }
@@ -501,7 +525,7 @@ pub(super) fn render_fullscreen_button(
         tip(loc.pick("退出全屏", "Exit Fullscreen"), Some("Esc".into()))
     } else {
         tip(
-            loc.pick("全屏", "Fullscreen"),
+            loc.pick("全屏播放", "Fullscreen Playback"),
             m.key_hint("toggle_fullscreen"),
         )
     })

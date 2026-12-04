@@ -362,24 +362,21 @@ impl DialogCx<'_> {
             ("50%", "50%"),
             ("75%", "75%"),
         ];
-        let quick_row =
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(quick.into_iter().enumerate().map(|(ix, (label, spec))| {
-                    let active = cur_val.trim() == spec;
-                    chip_button(("jump-preset", ix), label, active, t).on_click(model_listener(
-                        self.model,
-                        move |this, _, w, cx| {
-                            this.set_form_value("jump_time", spec);
-                            this.overlays.dialog_error = None;
-                            this.text_inputs.active_form_key = Some("jump_time".into());
-                            this.text_inputs.form_focus.focus(w);
-                            this.notify_ui(cx);
-                        },
-                    ))
-                }));
+        let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
+            quick.into_iter().enumerate().map(|(ix, (label, spec))| {
+                let active = cur_val.trim() == spec;
+                chip_button(("jump-preset", ix), label, active, t).on_click(model_listener(
+                    self.model,
+                    move |this, _, w, cx| {
+                        this.set_form_value("jump_time", spec);
+                        this.overlays.dialog_error = None;
+                        this.text_inputs.active_form_key = Some("jump_time".into());
+                        this.text_inputs.form_focus.focus(w);
+                        this.notify_ui(cx);
+                    },
+                ))
+            }),
+        );
         let dur_text = if duration.is_finite() && duration > 0. {
             format_time(duration)
         } else {
@@ -391,6 +388,7 @@ impl DialogCx<'_> {
             UiLocale::En => format!("Current {pos_text} / Total {dur_text}"),
         };
         let content = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -425,7 +423,7 @@ impl DialogCx<'_> {
             "marker_label",
             loc.pick("输入标记备注说明", "Enter marker note"),
         );
-        let color_row = div().flex().flex_wrap().gap(px(4.)).children(
+        let color_row = div().w_full().flex().flex_wrap().gap(px(4.)).children(
             COLOR_LABELS.iter().copied().enumerate().map(|(ix, opt)| {
                 let id = id.clone();
                 let name = color_label_opt_name(loc, opt);
@@ -449,6 +447,7 @@ impl DialogCx<'_> {
             UiLocale::En => format!("Timestamp {ts}"),
         };
         let content = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -479,6 +478,7 @@ impl DialogCx<'_> {
             ),
         );
         let content = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -520,24 +520,22 @@ impl DialogCx<'_> {
                 "Alpenl/iris-plugin-baidupan",
             ),
         ];
-        let quick_row =
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(presets.into_iter().enumerate().map(|(ix, (label, spec))| {
-                    let active = cur_val.trim().eq_ignore_ascii_case(spec);
-                    chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
-                        model_listener(self.model, move |this, _, w, cx| {
-                            this.set_form_value("github_plugin_spec", spec);
-                            this.overlays.dialog_error = None;
-                            this.text_inputs.active_form_key = Some("github_plugin_spec".into());
-                            this.text_inputs.form_focus.focus(w);
-                            this.notify_ui(cx);
-                        }),
-                    )
-                }));
+        let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
+            presets.into_iter().enumerate().map(|(ix, (label, spec))| {
+                let active = cur_val.trim().eq_ignore_ascii_case(spec);
+                chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
+                    model_listener(self.model, move |this, _, w, cx| {
+                        this.set_form_value("github_plugin_spec", spec);
+                        this.overlays.dialog_error = None;
+                        this.text_inputs.active_form_key = Some("github_plugin_spec".into());
+                        this.text_inputs.form_focus.focus(w);
+                        this.notify_ui(cx);
+                    }),
+                )
+            }),
+        );
         let content = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -597,6 +595,7 @@ impl DialogCx<'_> {
             UiLocale::En => format!("Remove plugin \"{plugin_name}\"?"),
         };
         let content = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))

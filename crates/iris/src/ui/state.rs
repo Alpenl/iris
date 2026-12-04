@@ -77,6 +77,18 @@ pub(super) enum EscapeStep {
     Noop,
 }
 
+/// Identifies a remote-source pagination request already auto-triggered for a
+/// specific catalog view generation, preventing duplicate per-frame requests
+/// and infinite retry loops while resetting automatically on new views/filters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct AutoLoadMoreKey {
+    pub(in crate::ui) dir_generation: u64,
+    pub(in crate::ui) plugin_id: String,
+    pub(in crate::ui) source_id: String,
+    pub(in crate::ui) folder_id: Option<String>,
+    pub(in crate::ui) next_page: String,
+}
+
 /// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
 /// `gpui::Task`s) paired with [`iris_app::CatalogController`].
 #[derive(Default)]
@@ -84,6 +96,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
+    pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
     pub(in crate::ui) queue_scroll: UniformListScrollHandle,
     pub(in crate::ui) recent_history_collapsed: bool,
     pub(in crate::ui) slideshow: iris_app::SlideshowState,

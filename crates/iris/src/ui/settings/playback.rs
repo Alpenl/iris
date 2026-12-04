@@ -59,6 +59,7 @@ pub(super) fn settings_playback(
     let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
 
     vstack(14.)
+        .w_full()
         .child(setting_row(
             eof_t,
             eof_h,
@@ -106,12 +107,20 @@ pub(super) fn settings_playback(
         ))
         .child(
             vstack(10.)
+                .w_full()
                 .pt(px(8.))
                 .border_t_1()
                 .border_color(t.line)
                 .child(
                     hbetween(8.)
-                        .child(section_label(s_media::mouse_gestures_section(loc), t))
+                        .w_full()
+                        .flex_wrap()
+                        .gap_y(px(6.))
+                        .child(
+                            section_label(s_media::mouse_gestures_section(loc), t)
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
                         .child(
                             chip_button(
                                 "toggle-mouse-gestures",
@@ -326,6 +335,7 @@ pub(super) fn settings_playback(
             s_media::screenshot_dir_title(loc),
             shot_dir_desc,
             hstack(6.)
+                .flex_wrap()
                 .child(
                     chip_button(
                         "set-shot-dir-pick",
@@ -352,6 +362,7 @@ pub(super) fn settings_playback(
         ))
         .child(
             vstack(10.)
+                .w_full()
                 .pt(px(8.))
                 .border_t_1()
                 .border_color(t.line)

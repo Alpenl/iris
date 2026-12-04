@@ -112,6 +112,7 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
 
     let error_banner = spec.error.filter(|msg| !msg.trim().is_empty()).map(|msg| {
         div()
+            .w_full()
             .flex_none()
             .px(px(14.))
             .py(px(8.))
@@ -148,6 +149,7 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
             )
         };
         div()
+            .w_full()
             .min_h(px(44.))
             .py(px(8.))
             .flex_none()
@@ -172,6 +174,7 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
     let body_wrap = if spec.raw_body {
         div()
             .id((spec.id_prefix, 3usize))
+            .w_full()
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -179,10 +182,13 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
     } else {
         div()
             .id((spec.id_prefix, 3usize))
+            .w_full()
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .p(px(14.))
+            .flex()
+            .flex_col()
             .child(spec.body)
     };
 
@@ -261,10 +267,11 @@ pub(in crate::ui) fn menu_row(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .min_w(px(0.))
                 .when_some(glyph, |d, g| {
                     d.child(icon(
                         g,
@@ -272,7 +279,13 @@ pub(in crate::ui) fn menu_row(
                         if active_accent { t.accent } else { t.text_dim },
                     ))
                 })
-                .child(div().truncate().child(label.into())),
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(label.into()),
+                ),
         )
         .when_some(shortcut.filter(|s| !s.is_empty()), |d, key| {
             d.child(
@@ -281,6 +294,7 @@ pub(in crate::ui) fn menu_row(
                     .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_dim)
+                    .whitespace_nowrap()
                     .child(key),
             )
         })

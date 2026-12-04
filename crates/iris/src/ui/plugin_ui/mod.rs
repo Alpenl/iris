@@ -82,6 +82,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
                     .font_family(mono_font.clone())
                     .text_size(t.text_xs)
                     .text_color(if badge.accent { t.text } else { t.text_muted })
+                    .whitespace_nowrap()
                     .when(action.is_some(), |d| {
                         d.cursor_pointer().hover(|s| s.bg(t.hover))
                     })
@@ -110,6 +111,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
                         .font_family(mono_font.clone())
                         .text_size(t.text_xs)
                         .text_color(t.text_dim)
+                        .whitespace_nowrap()
                         .tooltip(tip(tip_str, None))
                         .child(format!("+{overflow_count}")),
                 )
@@ -160,6 +162,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
                         "plugin-section:{}:{pid}:{si}",
                         pid.len()
                     )))
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -181,12 +184,14 @@ pub(in crate::ui) fn render_plugin_sidebar(
                     "plugin-panel:{}:{pid}",
                     pid.len()
                 )))
+                .w_full()
                 .p(px(0.))
                 .rounded(t.radius_lg)
                 .overflow_hidden()
                 .child(panel_header(panel_data.title, None, None, t, cx))
                 .child(
                     div()
+                        .w_full()
                         .p(px(10.))
                         .flex()
                         .flex_col()
@@ -208,6 +213,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
 
     div()
         .id("plugin-sidebar-scroll")
+        .w_full()
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
@@ -328,6 +334,7 @@ pub(in crate::ui) fn render_plugin_modal(
             pid.len(),
             modal.id
         )))
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(12.))

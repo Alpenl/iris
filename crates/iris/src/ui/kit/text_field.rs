@@ -426,6 +426,7 @@ pub(in crate::ui) fn render_text_field(
         .relative()
         .h(field_h)
         .w_full()
+        .min_w(px(0.))
         .px(px(9.))
         .flex()
         .items_center()

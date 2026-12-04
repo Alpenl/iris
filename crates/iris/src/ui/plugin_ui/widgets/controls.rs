@@ -232,9 +232,10 @@ impl WidgetCx<'_> {
         } else {
             t.text_dim
         };
-        let lbl = trunc_txt(label, t.text_sm, lbl_col).flex_1().min_w(px(0.));
+        let lbl = trunc_txt(label, t.text_sm, lbl_col).flex_1();
         vstack(4.)
-            .child(hbetween(8.).child(lbl).child(controls))
+            .w_full()
+            .child(hbetween(8.).w_full().child(lbl).child(controls))
             .child(track)
             .into_any_element()
     }
@@ -258,6 +259,7 @@ impl WidgetCx<'_> {
         let key = format!("modal:{}:{modal_id}:{id}", self.pid);
         let spec = TextFieldSpec::form(key, Some(value), placeholder, secret, Some(on_submit));
         vstack(5.)
+            .w_full()
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
                 d.child(txt(l, t.text_sm, t.text_muted))
             })
@@ -314,10 +316,11 @@ impl WidgetCx<'_> {
             self.cx,
         ));
         vstack(4.)
+            .w_full()
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
                 d.child(txt(l, t.text_xs, t.text_dim))
             })
-            .child(hstack(4.).child(field).child(btn))
+            .child(hstack(4.).w_full().child(field).child(btn))
             .into_any_element()
     }
 
@@ -345,7 +348,7 @@ impl WidgetCx<'_> {
             t.text_muted
         };
         let lbl_size = if is_modal { t.text_md } else { t.text_sm };
-        let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1().min_w(px(0.));
+        let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1();
         let pid_owned = self.pid.to_string();
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
         row_box(row_id, self.rest_bg, border, t)
@@ -393,6 +396,7 @@ impl WidgetCx<'_> {
             (t.text_xs, t.text_dim)
         };
         vstack(4.)
+            .w_full()
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
                 d.child(txt(l, lbl_size, lbl_col))
             })
@@ -530,6 +534,7 @@ impl WidgetCx<'_> {
             );
         }));
         surface_card(6., t)
+            .w_full()
             .when(!label.is_empty(), |d| {
                 d.child(txt(label, t.text_sm, t.text_muted))
             })

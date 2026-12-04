@@ -29,6 +29,7 @@ pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> i
     let t = ThemeTokens::of(cx);
     div()
         .id("sidebar-sources-scroll")
+        .w_full()
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
@@ -51,14 +52,17 @@ fn counted_section(
     cx: &App,
 ) -> Div {
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(6.))
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(section_label(title, t))
                 .child(badge_pill(count.to_string(), false, t, cx)),
         )
@@ -75,14 +79,18 @@ fn counted_section(
 
 fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
     div()
+        .flex_1()
+        .min_w(px(0.))
         .flex()
         .items_center()
         .gap(px(6.))
-        .min_w(px(0.))
         .child(icon(glyph, 13., t.accent))
         .child(
             div()
-                .truncate()
+                .flex_1()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_md)
                 .text_color(t.text)
                 .child(title),
@@ -171,13 +179,16 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     let count = recents.len();
 
     let header = div()
+        .w_full()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(6.))
         .child(
             div()
                 .id("src-recent-toggle")
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -207,6 +218,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     .child(
                         div()
                             .id("src-recent-prune")
+                            .whitespace_nowrap()
                             .px(px(4.))
                             .text_size(t.text_xs)
                             .text_color(if confirm_prune {
@@ -250,6 +262,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     .child(
                         div()
                             .id("src-recent-clear")
+                            .whitespace_nowrap()
                             .px(px(4.))
                             .text_size(t.text_xs)
                             .text_color(if confirm_clear {
@@ -280,7 +293,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
             )
         });
 
-    let mut sec = div().flex().flex_col().gap(px(6.)).child(header);
+    let mut sec = div().w_full().flex().flex_col().gap(px(6.)).child(header);
     if collapsed {
         return sec;
     }
@@ -336,6 +349,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
             let title_menu = label.clone();
             div()
                 .id(("src-recent-row", i))
+                .w_full()
                 .min_h(t.row_h)
                 .px(px(8.))
                 .py(px(2.))
@@ -371,7 +385,8 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .truncate()
+                                .line_clamp(1)
+                                .text_ellipsis()
                                 .text_size(t.text_md)
                                 .text_color(if is_current { t.text } else { t.text_muted })
                                 .child(label),
@@ -386,6 +401,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         .when_some(pct_label, |d, pct| {
                             d.child(
                                 div()
+                                    .whitespace_nowrap()
                                     .font_family(mono_font.clone())
                                     .text_size(t.text_xs)
                                     .text_color(t.text_faint)
@@ -524,6 +540,7 @@ fn bookmark_card(
     let title = bm.name.clone();
     div()
         .id(("bm-card", i))
+        .w_full()
         .min_h(t.row_h)
         .px(px(8.))
         .py(px(2.))
@@ -587,6 +604,7 @@ fn source_card(
     let glyph = super::super::plugin_runtime::source_icon_for_name(desc.icon.as_deref());
     let mono_font = ThemeFonts::of(cx).mono;
     let header = div()
+        .w_full()
         .flex()
         .items_center()
         .justify_between()
@@ -595,15 +613,18 @@ fn source_card(
         .child(badge_pill(pname, false, t, cx));
     surface_card(6., t)
         .id(("src-inst", i))
+        .w_full()
         .p(px(9.))
         .child(header)
         .when_some(desc.subtitle.clone().filter(|s| !s.is_empty()), |d, sub| {
             d.child(
                 div()
+                    .min_w(px(0.))
+                    .line_clamp(1)
+                    .text_ellipsis()
                     .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
-                    .truncate()
                     .child(sub),
             )
         })

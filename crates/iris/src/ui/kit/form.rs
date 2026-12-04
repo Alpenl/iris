@@ -20,6 +20,7 @@ pub(in crate::ui) fn setting_row(
 ) -> Div {
     let desc = desc.into();
     div()
+        .w_full()
         .flex()
         .flex_wrap()
         .items_center()
@@ -77,6 +78,7 @@ pub(in crate::ui) fn chip_button(
         .border_color(if active { t.accent } else { t.line_strong })
         .text_size(t.text_sm)
         .text_color(if active { t.text } else { t.text_muted })
+        .whitespace_nowrap()
         .hover(|s| s.bg(t.hover).text_color(t.text))
         .active(|s| s.bg(t.selected))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -138,6 +140,7 @@ pub(in crate::ui) fn checkbox(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .w_full()
         .flex()
         .items_center()
         .gap(px(8.))
@@ -147,6 +150,8 @@ pub(in crate::ui) fn checkbox(
         .child(check_indicator(checked, 15., t))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .text_size(t.text_md)
                 .text_color(if checked { t.text } else { t.text_muted })
                 .child(label.into()),
@@ -163,6 +168,7 @@ pub(in crate::ui) fn segmented<V: 'static, T: Copy + PartialEq + 'static>(
 ) -> Div {
     let weak = entity.downgrade();
     div()
+        .max_w_full()
         .flex()
         .flex_wrap()
         .items_center()
@@ -176,12 +182,15 @@ pub(in crate::ui) fn segmented<V: 'static, T: Copy + PartialEq + 'static>(
             let weak = weak.clone();
             div()
                 .id((id, i))
+                .flex_1()
                 .h(t.control_h_sm)
                 .px(px(10.))
                 .flex()
                 .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .text_size(t.text_sm)
+                .whitespace_nowrap()
                 .when(i > 0, |d| d.border_l_1().border_color(t.line))
                 .when(active, |d| d.bg(t.selected).text_color(t.text))
                 .when(!active, |d| {
@@ -214,6 +223,7 @@ pub(in crate::ui) fn stepper_box(
         div()
             .id(btn_id)
             .size(t.control_h_sm)
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
@@ -236,13 +246,15 @@ pub(in crate::ui) fn stepper_box(
         .child(step_btn(dec_id.into(), Icon::Minus, true).on_click(on_dec))
         .child(
             div()
-                .min_w(px(52.))
+                .min_w(px(56.))
                 .px(px(7.))
                 .flex()
+                .items_center()
                 .justify_center()
                 .font_family(mono_font)
                 .text_size(t.text_sm)
                 .text_color(t.text)
+                .whitespace_nowrap()
                 .child(display.into()),
         )
         .child(step_btn(inc_id.into(), Icon::Plus, false).on_click(on_inc))
@@ -270,12 +282,14 @@ pub(in crate::ui) fn stepper_for(
                     .id((id, 99usize))
                     .h(t.control_h_sm)
                     .px(px(8.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .rounded(t.radius_sm)
                     .cursor_pointer()
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
+                    .whitespace_nowrap()
                     .hover(|s| s.bg(t.hover).text_color(t.text))
                     .child(loc.pick("重置", "Reset"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

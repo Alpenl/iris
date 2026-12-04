@@ -37,6 +37,7 @@ fn render_theme_card(
     let swatch = div()
         .w(px(18.))
         .h(px(12.))
+        .flex_none()
         .border_1()
         .border_color(t.line_strong)
         .bg(rgb(bg_hex))
@@ -71,11 +72,16 @@ fn render_theme_card(
         }))
         .child(
             hbetween(6.)
+                .w_full()
                 .child(
-                    hstack(6.).child(swatch).child(
+                    hstack(6.).flex_1().min_w(px(0.)).child(swatch).child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .text_size(t.text_md)
                             .text_color(t.text)
+                            .line_clamp(1)
+                            .text_ellipsis()
                             .child(th.display_name(loc)),
                     ),
                 )
@@ -83,9 +89,12 @@ fn render_theme_card(
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.))
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .child(th.display_description(loc)),
         )
         .into_any_element()
@@ -103,6 +112,8 @@ fn workbench_listener<E: 'static>(
 
 fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> Div {
     vstack(2.)
+        .flex_1()
+        .min_w(px(180.))
         .child(div().text_size(t.text_md).text_color(t.text).child(title))
         .child(
             div()
@@ -113,7 +124,11 @@ fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> D
 }
 
 fn bordered_section(t: ThemeTokens) -> Div {
-    vstack(8.).pb(px(12.)).border_b_1().border_color(t.line)
+    vstack(8.)
+        .w_full()
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(t.line)
 }
 
 fn is_active_theme(theme_id: &str, th: &BuiltinThemeInfo) -> bool {
@@ -147,9 +162,12 @@ fn theme_section(
                 model,
             )
         });
-        div().flex().gap(px(6.)).children(cards)
+        div().w_full().flex().gap(px(6.)).children(cards)
     });
     let actions = hstack(6.)
+        .flex_shrink_0()
+        .max_w_full()
+        .flex_wrap()
         .when(has_plugin_theme, |d| {
             d.child(badge_pill(
                 s_str::plugin_theme_override_badge(loc),
@@ -173,6 +191,9 @@ fn theme_section(
     bordered_section(t)
         .child(
             hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(section_heading(
                     s_str::theme_section_title(loc),
                     s_str::theme_section_hint(loc),
@@ -180,7 +201,7 @@ fn theme_section(
                 ))
                 .child(actions),
         )
-        .child(vstack(6.).children(theme_rows))
+        .child(vstack(6.).w_full().children(theme_rows))
         .when(!plugin_themes.is_empty(), |d| {
             let chips = plugin_themes.into_iter().enumerate().map(|(pi, opt)| {
                 let active =
@@ -201,6 +222,7 @@ fn theme_section(
             });
             d.child(
                 vstack(4.)
+                    .w_full()
                     .pt(px(4.))
                     .child(
                         div()
@@ -281,7 +303,7 @@ fn appearance_rows(
 ) -> Vec<AnyElement> {
     let ui_scale = s.ui_font_scale;
     let dir_w = s.directory_width;
-    let (win_t, win_h) = s_str::remember_win_size_copy(loc);
+    let (win_t, win_h) = s_str::window_startup_copy(loc);
 
     vec![
         setting_row(
@@ -393,13 +415,16 @@ fn appearance_rows(
         setting_row(
             win_t,
             win_h,
-            toggle(
-                "set-win-size",
+            segmented(
+                "set-win-startup",
+                &s_str::window_startup_options(loc),
                 s.remember_window_size,
                 t,
-                workbench_listener(model, |this| {
-                    this.app.workbench_mut().toggle_remember_window_size()
-                }),
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_remember_window_size(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
             ),
             t,
         ),
@@ -436,6 +461,9 @@ fn custom_fonts_section(
     bordered_section(t)
         .child(
             hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(section_heading(
                     s_str::custom_fonts_title(loc),
                     s_str::custom_fonts_hint(loc),
@@ -443,6 +471,9 @@ fn custom_fonts_section(
                 ))
                 .child(
                     hstack(6.)
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .flex_wrap()
                         .child(
                             chip_button("apply-fonts-btn", s_str::apply_fonts_btn(loc), true, t)
                                 .on_click(model_listener(model, |this, _, _, cx| {
@@ -473,10 +504,12 @@ fn custom_fonts_section(
         )
         .child(
             hstack(8.)
+                .w_full()
+                .flex_wrap()
                 .child(
                     vstack(4.)
                         .flex_1()
-                        .min_w(px(0.))
+                        .min_w(px(180.))
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -505,7 +538,7 @@ fn custom_fonts_section(
                 .child(
                     vstack(4.)
                         .flex_1()
-                        .min_w(px(0.))
+                        .min_w(px(180.))
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -550,6 +583,7 @@ pub(super) fn settings_appearance(
     let suggested_style = m.app.theme_preferred_chrome_style();
 
     vstack(14.)
+        .w_full()
         .child(theme_section(
             model,
             &s.theme_id,

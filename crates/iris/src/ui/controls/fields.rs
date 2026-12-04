@@ -81,7 +81,9 @@ pub(super) fn render_plugin_toolbar_slot(
         };
         let lbl = div()
             .max_w(px(88.))
-            .truncate()
+            .min_w(px(0.))
+            .line_clamp(1)
+            .text_ellipsis()
             .text_size(t.text_sm)
             .text_color(col)
             .child(btn.label);
@@ -104,6 +106,7 @@ pub(super) fn render_plugin_toolbar_slot(
             t,
             cx,
         )
+        .whitespace_nowrap()
         .rounded(t.radius_md)
         .border_1()
         .border_color(if pop_open { t.accent } else { t.line_strong })
@@ -151,6 +154,7 @@ pub(super) fn render_variant_selector(
     let var_pop = m.overlays.popover == Some(PopoverKind::Variants);
     let slot = m.chrome.probes.anchor_variants.clone();
     let btn = text_button(("variants", usize::from(var_pop)), label, t, cx)
+        .whitespace_nowrap()
         .rounded(t.radius_md)
         .border_1()
         .border_color(if var_pop { t.accent } else { t.line_strong })
@@ -238,6 +242,7 @@ pub(super) fn speed_button(
         t,
         cx,
     )
+    .whitespace_nowrap()
     .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
     .when((speed - 1.).abs() > 0.001, |d| d.text_color(t.text))
     .tooltip(m.act_tip(tip_txt, "speed_up"))

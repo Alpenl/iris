@@ -20,10 +20,10 @@ use std::process::ExitCode;
 
 use futures::StreamExt;
 use gpui::{
-    App, AppContext as _, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Application, Bounds, Pixels, Size, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
 };
-use iris_app::StartupWorkbench;
+use iris_app::{InitialWindowMode, InitialWindowState, StartupWorkbench};
 use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
 use iris_core::{logging, media_uri::MediaUri, player::Session};
 
@@ -198,6 +198,75 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
+fn centered_on_display(
+    desired_size: Size<Pixels>,
+    display: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    if let Some(d) = display {
+        let w = desired_size
+            .width
+            .min((d.size.width - px(24.)).max(px(480.)));
+        let h = desired_size
+            .height
+            .min((d.size.height - px(48.)).max(px(300.)));
+        Bounds::centered_at(d.center(), size(w, h))
+    } else {
+        Bounds::new(point(px(0.), px(0.)), desired_size)
+    }
+}
+
+fn display_matches_candidate(d: Bounds<Pixels>, candidate: Bounds<Pixels>) -> bool {
+    if d.contains(&candidate.center()) {
+        return true;
+    }
+    let overlap_x = candidate.right().min(d.right()) - candidate.left().max(d.left());
+    let top_min = d.origin.y - px(8.);
+    let top_max = d.origin.y + d.size.height - px(60.);
+    overlap_x >= px(120.) && candidate.top() >= top_min && candidate.top() <= top_max
+}
+
+fn resolve_window_bounds(
+    initial: InitialWindowState,
+    displays: &[Bounds<Pixels>],
+    primary: Option<Bounds<Pixels>>,
+) -> WindowBounds {
+    let desired = size(px(initial.size.0), px(initial.size.1));
+    let fallback_display = primary.or_else(|| displays.first().copied());
+    let bounds = if let Some((x, y)) = initial.origin {
+        let candidate = Bounds::new(point(px(x), px(y)), desired);
+        let center = candidate.center();
+        let matched = displays
+            .iter()
+            .copied()
+            .find(|d| d.contains(&center))
+            .or_else(|| {
+                displays
+                    .iter()
+                    .copied()
+                    .find(|&d| display_matches_candidate(d, candidate))
+            })
+            .or_else(|| primary.filter(|&d| display_matches_candidate(d, candidate)));
+        if let Some(d) = matched {
+            let w = desired.width.clamp(px(480.), d.size.width.max(px(480.)));
+            let h = desired.height.clamp(px(300.), d.size.height.max(px(300.)));
+            let min_y = d.origin.y;
+            let max_y = (d.origin.y + d.size.height - px(60.)).max(min_y);
+            let clamped_y = candidate.origin.y.clamp(min_y, max_y);
+            Bounds::new(point(candidate.origin.x, clamped_y), size(w, h))
+        } else {
+            centered_on_display(desired, fallback_display)
+        }
+    } else {
+        centered_on_display(desired, fallback_display)
+    };
+
+    match initial.mode {
+        InitialWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
+        InitialWindowMode::Maximized => WindowBounds::Maximized(bounds),
+        InitialWindowMode::Windowed => WindowBounds::Windowed(bounds),
+    }
+}
+
 fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
@@ -282,14 +351,13 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             None,
         ));
 
-        let (win_w, win_h) = startup.initial_window_size();
+        let displays: Vec<Bounds<Pixels>> = cx.displays().into_iter().map(|d| d.bounds()).collect();
+        let primary = cx.primary_display().map(|d| d.bounds());
+        let window_bounds =
+            resolve_window_bounds(startup.initial_window_state(), &displays, primary);
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(win_w), px(win_h)),
-                cx,
-            ))),
+            window_bounds: Some(window_bounds),
             titlebar: Some(TitlebarOptions {
                 title: Some("Iris".into()),
                 appears_transparent: true,
@@ -354,11 +422,12 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use gpui::MenuItem;
+    use gpui::{Bounds, MenuItem, WindowBounds, point, px, size};
+    use iris_app::{InitialWindowMode, InitialWindowState};
     use iris_core::locale::UiLocale;
     use iris_core::media_uri::MediaUri;
 
-    use super::{Invocation, parse_args, ui};
+    use super::{Invocation, parse_args, resolve_window_bounds, ui};
 
     #[test]
     fn cli_validates_all_options_and_preserves_literal_paths() {
@@ -414,5 +483,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_window_bounds_handles_centering_clamping_multimonitor_and_modes() {
+        let primary = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let left_monitor = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
+        let small_laptop = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+
+        // 1. Default centered on 1920x1080 primary display.
+        let centered = resolve_window_bounds(
+            InitialWindowState {
+                origin: None,
+                size: (1280., 800.),
+                mode: InitialWindowMode::Windowed,
+            },
+            &[primary],
+            Some(primary),
+        );
+        assert_eq!(
+            centered,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(320.), px(140.)),
+                size(px(1280.), px(800.))
+            ))
+        );
+
+        // 2. Small 1280x720 display clamps default 1280x800 size with safe margins.
+        let clamped_small = resolve_window_bounds(
+            InitialWindowState {
+                origin: None,
+                size: (1280., 800.),
+                mode: InitialWindowMode::Windowed,
+            },
+            &[small_laptop],
+            Some(small_laptop),
+        );
+        assert_eq!(
+            clamped_small,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(12.), px(24.)),
+                size(px(1256.), px(672.))
+            ))
+        );
+
+        // 3. Multi-monitor restore onto negative-x secondary monitor.
+        let restored_left = resolve_window_bounds(
+            InitialWindowState {
+                origin: Some((-1700., 120.)),
+                size: (1400., 860.),
+                mode: InitialWindowMode::Windowed,
+            },
+            &[primary, left_monitor],
+            Some(primary),
+        );
+        assert_eq!(
+            restored_left,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(-1700.), px(120.)),
+                size(px(1400.), px(860.))
+            ))
+        );
+
+        // 4. Disconnected external monitor falls back to centered on primary.
+        let disconnected = resolve_window_bounds(
+            InitialWindowState {
+                origin: Some((-1700., 120.)),
+                size: (1400., 860.),
+                mode: InitialWindowMode::Windowed,
+            },
+            &[primary],
+            Some(primary),
+        );
+        assert_eq!(
+            disconnected,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(260.), px(110.)),
+                size(px(1400.), px(860.))
+            ))
+        );
+
+        // 5. Maximized and Fullscreen preserve restore bounds inside matching WindowBounds variant,
+        //    and clamp slightly-above-top origin so titlebar stays reachable.
+        let maximized = resolve_window_bounds(
+            InitialWindowState {
+                origin: Some((100., -6.)),
+                size: (1500., 900.),
+                mode: InitialWindowMode::Maximized,
+            },
+            &[primary],
+            Some(primary),
+        );
+        assert_eq!(
+            maximized,
+            WindowBounds::Maximized(Bounds::new(
+                point(px(100.), px(0.)),
+                size(px(1500.), px(900.))
+            ))
+        );
+
+        let fullscreen = resolve_window_bounds(
+            InitialWindowState {
+                origin: Some((200., 80.)),
+                size: (1400., 820.),
+                mode: InitialWindowMode::Fullscreen,
+            },
+            &[primary],
+            Some(primary),
+        );
+        assert_eq!(
+            fullscreen,
+            WindowBounds::Fullscreen(Bounds::new(
+                point(px(200.), px(80.)),
+                size(px(1400.), px(820.))
+            ))
+        );
     }
 }

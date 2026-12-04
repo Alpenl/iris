@@ -133,7 +133,7 @@ fn recording_label(m: &WindowShell, rec: &str) -> String {
 
 /// Section title with the underline shared by every shortcut group.
 fn rows_section(label: impl Into<SharedString>, t: ThemeTokens) -> Div {
-    div().flex().flex_col().gap(px(4.)).child(
+    div().w_full().flex().flex_col().gap(px(4.)).child(
         section_label(label, t)
             .pb(px(4.))
             .border_b_1()
@@ -144,6 +144,7 @@ fn rows_section(label: impl Into<SharedString>, t: ThemeTokens) -> Div {
 /// Inline notice strip used for the recording and conflict banners.
 fn banner(border: Rgba, bg: Rgba, t: ThemeTokens) -> Div {
     div()
+        .w_full()
         .px(px(10.))
         .py(px(7.))
         .rounded(t.radius_md)
@@ -151,9 +152,11 @@ fn banner(border: Rgba, bg: Rgba, t: ThemeTokens) -> Div {
         .border_1()
         .border_color(border)
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.))
+        .gap_y(px(6.))
 }
 
 fn scheme_header(
@@ -173,14 +176,13 @@ fn scheme_header(
         },
         if confirm_reset_all {
             ButtonVariant::Danger
-        } else if has_any_overrides {
-            ButtonVariant::Secondary
         } else {
-            ButtonVariant::Ghost
+            ButtonVariant::Secondary
         },
         ButtonSize::Sm,
         t,
     )
+    .when(!has_any_overrides && !confirm_reset_all, |d| d.opacity(0.6))
     .on_click(model_listener(model, |this, _, w, cx| {
         if !this.confirm_destructive("reset-all-shortcuts", cx) {
             return;
@@ -195,13 +197,17 @@ fn scheme_header(
     }));
 
     let title_row = div()
+        .w_full()
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.))
+        .gap_y(px(6.))
         .child(
             div()
+                .flex_1()
+                .min_w(px(180.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -217,7 +223,9 @@ fn scheme_header(
         )
         .child(
             hstack(6.)
-                .flex_none()
+                .flex_shrink_0()
+                .max_w_full()
+                .flex_wrap()
                 .child(
                     chip_button("export-keymap-json", s_str::export_json_btn(loc), false, t)
                         .on_click(model_listener(model, |this, _, _, cx| {
@@ -280,6 +288,7 @@ fn scheme_header(
         },
     );
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -300,13 +309,17 @@ fn recording_banner(
     banner(t.accent, t.selected, t)
         .child(
             div()
+                .flex_1()
+                .min_w(px(160.))
                 .text_size(t.text_sm)
                 .text_color(t.text)
                 .child(s_ws::recording_banner_text(loc, &rec_label)),
         )
         .child(
             hstack(6.)
-                .flex_none()
+                .flex_shrink_0()
+                .max_w_full()
+                .flex_wrap()
                 .child(
                     chip_button("unbind-rec-banner", s_ws::unbind_btn(loc), false, t).on_click(
                         model_listener(model, move |this, _, w, cx| {
@@ -349,14 +362,16 @@ fn conflict_banner(
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.))
+                .min_w(px(160.))
                 .text_size(t.text_sm)
                 .text_color(t.danger)
                 .child(conflict.message),
         )
         .child(
             hstack(6.)
-                .flex_none()
+                .flex_shrink_0()
+                .max_w_full()
+                .flex_wrap()
                 .when(!is_reserved, |d| {
                     d.child(
                         chip_button(
@@ -552,6 +567,7 @@ pub(super) fn settings_shortcuts(
     let no_matches = category_sections.is_empty() && plugin_rows.is_empty();
 
     let filter_bar = hstack(6.)
+        .w_full()
         .child(div().flex_1().min_w(px(0.)).child(render_text_field(
             model,
             TextFieldSpec {
@@ -562,7 +578,7 @@ pub(super) fn settings_shortcuts(
                     secret: false,
                     on_enter: None,
                 },
-                placeholder: s_ws::shortcut_filter_placeholder(loc).into(),
+                placeholder: s_ws::shortcut_filter_placeholder(loc, IS_MACOS).into(),
                 height: px(28.),
                 leading_icon: Some(Icon::Search),
                 borderless: false,
@@ -582,6 +598,7 @@ pub(super) fn settings_shortcuts(
         });
 
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(14.))
@@ -668,32 +685,39 @@ fn render_shortcut_recorder_row(
     let reset_btn_id = SharedString::from(format!("sc-rst:{target_id}"));
 
     div()
+        .w_full()
         .min_h(t.row_h)
         .py(px(2.))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.))
+        .gap_y(px(4.))
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.))
+                .min_w(px(140.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .child(
                     div()
+                        .min_w(px(0.))
                         .text_size(t.text_md)
                         .text_color(if is_recording { t.text } else { t.text_muted })
-                        .truncate()
+                        .line_clamp(1)
+                        .text_ellipsis()
                         .child(title),
                 )
                 .when_some(scope_tag, |d, tag| d.child(badge_pill(tag, false, t, cx))),
         )
         .child(
             div()
-                .flex_none()
+                .flex_shrink_0()
+                .max_w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .when(has_binding, |d| {
@@ -739,6 +763,7 @@ fn render_shortcut_recorder_row(
                         .justify_center()
                         .rounded(t.radius_sm)
                         .cursor_pointer()
+                        .whitespace_nowrap()
                         .font_family(if is_recording || !has_binding {
                             fonts.ui
                         } else {

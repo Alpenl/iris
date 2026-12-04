@@ -146,8 +146,11 @@ pub(super) fn render_context_menu(
         .map(|(ix, entry)| match entry {
             ContextEntry::Divider => menu_divider(t).into_any_element(),
             ContextEntry::Header(name) => div()
+                .min_w(px(0.))
                 .px(px(8.))
                 .py(px(3.))
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .child(name)

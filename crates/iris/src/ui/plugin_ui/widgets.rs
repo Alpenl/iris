@@ -104,11 +104,15 @@ fn txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
 }
 
 fn trunc_txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
-    txt(s, size, col).truncate()
+    txt(s, size, col)
+        .min_w(px(0.))
+        .line_clamp(1)
+        .text_ellipsis()
 }
 
 fn row_box(id: impl Into<ElementId>, bg: Rgba, border: Rgba, t: ThemeTokens) -> Stateful<Div> {
     hbetween(8.)
+        .w_full()
         .id(id)
         .rounded(t.radius_md)
         .cursor_pointer()
@@ -282,9 +286,8 @@ fn render_pixel_grid_widget(
         }));
         let url_txt = trunc_txt(data, t.text_xs, t.text_dim)
             .flex_1()
-            .min_w(px(0.))
             .font_family(mono_font);
-        hbetween(8.).child(url_txt).child(btn)
+        hbetween(8.).w_full().child(url_txt).child(btn)
     });
 
     let grid = parsed.map(|qr| {
@@ -347,6 +350,7 @@ fn render_pixel_grid_widget(
     });
 
     surface_card(8., t)
+        .w_full()
         .when(!label.is_empty(), |d| {
             d.child(txt(label, t.text_sm, t.text_muted))
         })
@@ -441,9 +445,12 @@ pub(super) fn render_plugin_widget(
             value,
             accent,
         } => hbetween(8.)
-            .child(txt(label, t.text_sm, t.text_dim))
+            .w_full()
+            .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
             .child(
                 txt(value, t.text_sm, if accent { t.accent } else { t.text })
+                    .flex_none()
+                    .whitespace_nowrap()
                     .font_family(fonts.mono),
             )
             .into_any_element(),
@@ -455,6 +462,7 @@ pub(super) fn render_plugin_widget(
                 0.
             };
             vstack(4.)
+                .w_full()
                 .when(!label.is_empty(), |d| {
                     d.child(txt(label, t.text_xs, t.text_dim))
                 })
@@ -644,6 +652,7 @@ pub(super) fn render_plugin_widget(
     };
     div()
         .id(widget_element_id("plugin-widget", &ctx.scope, None))
+        .w_full()
         .child(content)
         .into_any_element()
 }

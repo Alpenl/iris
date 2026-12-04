@@ -170,7 +170,9 @@ impl WindowShell {
             PointerCommand::TogglePlayback => {
                 self.dispatch_action_id("toggle_pause", window, cx);
             }
-            PointerCommand::ToggleFullscreen => window.toggle_fullscreen(),
+            PointerCommand::ToggleFullscreen => {
+                self.dispatch_action_id("toggle_fullscreen", window, cx);
+            }
             PointerCommand::ToggleMute => {
                 self.dispatch_action_id("toggle_mute", window, cx);
             }
@@ -440,7 +442,8 @@ fn fullscreen_name_chip(
         .child(
             div()
                 .min_w(px(0.))
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_md)
                 .child(name),
         )
@@ -448,6 +451,7 @@ fn fullscreen_name_chip(
             d.child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .font_family(mono_font)
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)

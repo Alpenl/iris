@@ -81,7 +81,7 @@ pub(in crate::ui) fn render_host_consent(
     // Authorization uses native colors, unaffected by a plugin's selected theme.
     let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_font_scale);
     let line = |text: String| div().text_size(t.text_md).text_color(t.text).child(text);
-    let mut body = div().flex().flex_col().gap(px(10.));
+    let mut body = div().w_full().flex().flex_col().gap(px(10.));
     let title;
     if let Some(origin) = m.plugins().origin_summary() {
         title = loc.pick("Iris · 确认网络服务", "Iris · Confirm Network Service");

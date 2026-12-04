@@ -599,8 +599,32 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
     }
 }
 
+pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
+    !window.is_fullscreen() && window.is_maximized()
+}
+
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+        return;
+    }
     window.zoom_window();
+}
+
+pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
+    if !window.is_fullscreen() && always_on_top {
+        set_always_on_top(window, false);
+    }
+    window.toggle_fullscreen();
+}
+
+pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
+    if !fullscreen {
+        hide_traffic_lights(window);
+        if always_on_top {
+            set_always_on_top(window, true);
+        }
+    }
 }
 
 pub(crate) fn titlebar_double_click(window: &gpui::Window) {

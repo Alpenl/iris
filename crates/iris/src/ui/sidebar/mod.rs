@@ -47,6 +47,7 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
     let hint_open = m.key_hint("open_file");
 
     div()
+        .w_full()
         .min_h(px(f32::from(t.control_h_sm) + 6.))
         .flex_none()
         .pl(px(10.))
@@ -60,8 +61,10 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
         .border_color(t.line)
         .child(
             div()
+                .flex_1()
                 .min_w(px(0.))
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_sm)
                 .text_color(t.text_muted)
                 .child(title),
@@ -122,6 +125,7 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
 
 fn plugins_action_bar(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens) -> Div {
     div()
+        .w_full()
         .min_h(px(f32::from(t.control_h_sm) + 6.))
         .flex_none()
         .pl(px(10.))
@@ -135,8 +139,10 @@ fn plugins_action_bar(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens
         .border_color(t.line)
         .child(
             div()
+                .flex_1()
                 .min_w(px(0.))
-                .truncate()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_size(t.text_sm)
                 .text_color(t.text_muted)
                 .child(loc.pick("插件面板", "Plugin Panels")),

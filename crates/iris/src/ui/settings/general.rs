@@ -65,35 +65,47 @@ fn reveal_path_row(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    hbetween(10.)
+    let mono = ThemeFonts::of(cx).mono;
+    vstack(4.)
+        .w_full()
         .child(
-            vstack(2.)
-                .flex_1()
-                .min_w(px(0.))
-                .child(div().text_size(t.text_md).child(title))
+            hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(6.))
                 .child(
                     div()
-                        .font_family(ThemeFonts::of(cx).mono)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .truncate()
-                        .child(display_path),
-                ),
+                        .flex_1()
+                        .min_w(px(140.))
+                        .text_size(t.text_md)
+                        .text_color(t.text)
+                        .child(title),
+                )
+                .when_some(target, |d, p| {
+                    d.child(
+                        bordered_button(btn_id, reveal_in_file_manager_label(loc), false, t)
+                            .on_click(move |_, _, cx| {
+                                if p.exists() {
+                                    cx.reveal_path(&p);
+                                } else if let Some(parent) = p.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                    cx.reveal_path(parent);
+                                }
+                            }),
+                    )
+                }),
         )
-        .when_some(target, |d, p| {
-            d.child(
-                bordered_button(btn_id, reveal_in_file_manager_label(loc), false, t).on_click(
-                    move |_, _, cx| {
-                        if p.exists() {
-                            cx.reveal_path(&p);
-                        } else if let Some(parent) = p.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                            cx.reveal_path(parent);
-                        }
-                    },
-                ),
-            )
-        })
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .font_family(mono)
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(display_path),
+        )
         .into_any_element()
 }
 
@@ -171,6 +183,7 @@ fn data_section(
     }));
 
     vstack(10.)
+        .w_full()
         .child(section_label(s_str::data_section_label(loc), t))
         .child(reveal_path_row(
             "reveal-cfg",
@@ -208,6 +221,7 @@ pub(super) fn settings_general(
     let loc = m.ui_locale();
     let s = m.settings();
     vstack(14.)
+        .w_full()
         .child(language_section(model, s.locale, loc, t))
         .child(render_update_section(
             model,
