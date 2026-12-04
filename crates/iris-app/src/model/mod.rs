@@ -13,10 +13,10 @@ mod workbench_ops;
 use std::time::Instant;
 
 use futures::channel::mpsc::UnboundedReceiver;
+use iris_core::catalog::SidebarMode;
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
-use iris_core::preset::{PresetManager, SidebarMode};
 use iris_core::settings::Settings;
 use iris_plugin_host::PluginHost;
 use iris_updater::{UpdaterEvent, UpdaterState};
@@ -32,16 +32,14 @@ use crate::workbench::{StartupWorkbench, WorkbenchController};
 pub use catalog_ops::MediaOpenCommit;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
-pub use workbench_ops::{
-    PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome, ResetAppearanceOutcome,
-};
+pub use workbench_ops::{ResetAppearanceOutcome, ThemeSelectError};
 
 /// Unified headless application model for a single player window.
 ///
 /// All internal sub-controllers are non-`pub` (`pub(crate)`), preventing presentation
 /// layers (`crates/iris`) from directly reading or mutating internal fields or bypassing
-/// cross-domain invariants (`PresetRuntime::record_user_edit`, load fencing,
-/// and two-phase native shutdown ordering).
+/// cross-domain invariants (Fail-Closed settings persistence, `UiTheme` capability checks,
+/// load fencing, and two-phase native shutdown ordering).
 pub struct AppModel<S = Session> {
     pub(crate) playback: PlaybackOrchestrator<S>,
     pub(crate) catalog: CatalogController,
@@ -65,25 +63,16 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let StartupWorkbench {
-            workbench,
-            deferred_plugin_commands,
-        } = startup;
+        let StartupWorkbench { workbench } = startup;
         let (plugins, plugin_wake_rx) = PluginController::open_window(
             plugin_host,
             &workbench.settings.disabled_plugins,
             &workbench.settings.theme_id,
-            deferred_plugin_commands,
+            Vec::new(),
             now,
         );
-        let initial_sidebar_mode = workbench
-            .presets
-            .get(&workbench.settings.active_preset)
-            .and_then(|p| p.layout.as_ref())
-            .and_then(|l| l.sidebar_mode)
-            .unwrap_or(SidebarMode::Files);
         let catalog = CatalogController::load(
-            initial_sidebar_mode,
+            SidebarMode::Files,
             workbench.settings.sort_by,
             workbench.settings.sort_order,
             now,
@@ -228,14 +217,6 @@ impl<S> AppModel<S> {
         self.workbench.settings()
     }
 
-    pub fn presets(&self) -> &PresetManager {
-        self.workbench.presets()
-    }
-
-    pub fn is_preset_modified(&self) -> bool {
-        self.workbench.is_preset_modified()
-    }
-
     pub fn keymap(&self) -> &Keymap {
         self.workbench.keymap()
     }
@@ -254,7 +235,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(vol) = settings.volume {
             let _ = session.execute(Command::SetVolume(vol));
         }
-        if (settings.remember_speed || settings.active_preset != "default")
+        if settings.remember_speed
             && let Some(speed) = settings.speed
         {
             let _ = session.execute(Command::SetSpeed(speed));

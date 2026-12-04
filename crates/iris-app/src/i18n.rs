@@ -3,9 +3,9 @@
 //! Leaf module: depends only on `iris-core`, `iris-api`, and `std` (zero GPUI deps, zero cycles).
 
 use iris_api::v2::ErrorCode;
+use iris_core::catalog::SidebarMode;
 pub use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{AspectMode, PlayerActionError, Track};
-use iris_core::preset::SidebarMode;
 use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
 
 /// Fallback display title when a plugin item has no title.
@@ -49,6 +49,23 @@ pub const fn error_code_label(locale: UiLocale, code: ErrorCode) -> &'static str
             "Request outside active playback window",
         ),
         ErrorCode::Internal => locale.pick("插件内部错误", "Internal plugin error"),
+    }
+}
+
+/// Human-readable localized error message when selecting a UI theme is rejected.
+pub fn theme_select_error_label(locale: UiLocale, code: ErrorCode) -> String {
+    match code {
+        ErrorCode::Denied => locale
+            .pick(
+                "无法应用插件主题：该插件未获得界面主题权限",
+                "Cannot apply plugin theme: plugin lacks UI theme permission",
+            )
+            .to_owned(),
+        other => format!(
+            "{} · {}",
+            locale.pick("无法切换主题", "Failed to switch theme"),
+            error_code_label(locale, other),
+        ),
     }
 }
 
@@ -199,15 +216,16 @@ pub const fn audio_kind_label(locale: UiLocale) -> &'static str {
 #[cfg(test)]
 mod tests {
     use iris_api::v2::ErrorCode;
+    use iris_core::catalog::SidebarMode;
     use iris_core::locale::UiLocale;
     use iris_core::player::{AspectMode, PlayerActionError, Track, TrackKind};
-    use iris_core::preset::SidebarMode;
     use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
 
     use super::{
         aspect_label, audio_channels_label, audio_eq_preset_label, audio_kind_label,
         default_plugin_media_title, deinterlace_label, error_code_label, hwdec_badge,
-        player_action_error_label, sidebar_mode_heading, track_label, video_eq_profile_label,
+        player_action_error_label, sidebar_mode_heading, theme_select_error_label, track_label,
+        video_eq_profile_label,
     };
 
     #[test]
@@ -467,6 +485,18 @@ mod tests {
         assert!(!contains_cjk(default_plugin_media_title(UiLocale::En)));
         assert!(!contains_cjk(audio_kind_label(UiLocale::En)));
         assert!(!contains_cjk(&hwdec_badge(UiLocale::En, "no")));
+        assert!(!contains_cjk(&theme_select_error_label(
+            UiLocale::En,
+            ErrorCode::Denied
+        )));
+        assert_ne!(
+            theme_select_error_label(UiLocale::ZhHans, ErrorCode::Denied),
+            theme_select_error_label(UiLocale::En, ErrorCode::Denied)
+        );
+        assert!(!contains_cjk(&theme_select_error_label(
+            UiLocale::En,
+            ErrorCode::InvalidArgument
+        )));
     }
 
     #[test]

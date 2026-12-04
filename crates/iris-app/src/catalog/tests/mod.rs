@@ -11,10 +11,9 @@ use iris_api::v2::{
 };
 use iris_api::{CommandSpec, SelectOption, SourceEntryKind, StreamVariant};
 use iris_core::bookmarks::LocationStore;
-use iris_core::catalog::{LocalDirectory, MediaFilter};
+use iris_core::catalog::{LocalDirectory, MediaFilter, SidebarMode};
 use iris_core::library::{self, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
-use iris_core::preset::SidebarMode;
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_core::vault::CredentialVault;

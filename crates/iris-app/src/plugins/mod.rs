@@ -25,8 +25,8 @@ use iris_api::v2::{
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor, SourceEntry, SourceFilter},
 };
 use iris_api::{
-    ChromeLayoutSpec, CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec,
-    StatusBadge, ToolbarButton, UiThemeSpec,
+    CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec, StatusBadge,
+    ToolbarButton, UiThemeSpec,
 };
 use iris_core::locale::UiLocale;
 use iris_core::store::Store;
@@ -37,7 +37,8 @@ use iris_plugin_host::{
 pub use consent::REVIEW_EXPIRY;
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
-    capability_audit_groups, filtered_registry_entries,
+    PluginThemeOption, PluginThemeStatus, api_to_resolved_chrome_style, capability_audit_groups,
+    filtered_registry_entries, plugin_theme_options, plugin_theme_status_for,
 };
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
 pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
@@ -197,17 +198,38 @@ impl PluginController {
         self.window.active_modal()
     }
 
-    pub fn active_ui_overrides(&self) -> (Option<UiThemeSpec>, Option<ChromeLayoutSpec>) {
-        self.window.active_ui_overrides()
+    pub fn active_theme(&self) -> Option<UiThemeSpec> {
+        self.window.active_theme()
     }
 
-    pub fn select_theme(
-        &mut self,
-        theme_id: &str,
-    ) -> (Option<UiThemeSpec>, Option<ChromeLayoutSpec>) {
+    pub fn select_theme(&mut self, theme_id: &str) -> Result<Option<UiThemeSpec>, ErrorCode> {
         let desired = theme_id.strip_prefix("plugin:").map(str::to_owned);
-        let _ = self.window.select_theme(desired);
-        self.window.active_ui_overrides()
+        self.window.select_theme(desired)?;
+        Ok(self.window.active_theme())
+    }
+
+    pub fn selectable_plugin_themes(&self) -> Vec<PluginThemeOption> {
+        plugin_theme_options(self.window.list())
+    }
+
+    pub fn plugin_theme_status(&self, plugin_id: &str, active_theme_id: &str) -> PluginThemeStatus {
+        self.window
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .map_or(PluginThemeStatus::None, |info| {
+                plugin_theme_status_for(info, active_theme_id)
+            })
+    }
+
+    pub(crate) fn active_theme_display_name(&self, active_theme_id: &str) -> Option<String> {
+        let active_spec = self.window.active_theme()?;
+        let pid = active_theme_id.strip_prefix("plugin:")?;
+        Some(directory::plugin_theme_display_name(
+            self.window.list(),
+            pid,
+            Some(&active_spec),
+        ))
     }
 
     pub fn modal(&self) -> &PluginModalState {

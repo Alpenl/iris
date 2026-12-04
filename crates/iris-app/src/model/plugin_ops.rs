@@ -31,6 +31,9 @@ impl<S: SessionPort> AppModel<S> {
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
         }
+        if self.reconcile_sidebar_mode() {
+            out.dirty_slots.sidebar = true;
+        }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
         }
@@ -374,6 +377,7 @@ impl<S: SessionPort> AppModel<S> {
         }
         let wb = self.workbench.on_plugin_uninstalled(id);
         if wb.theme_changed {
+            let _ = self.plugins.select_theme("graphite");
             out.domain.theme_changed = true;
         }
         self.reconcile_plugin_outcome(&mut out);

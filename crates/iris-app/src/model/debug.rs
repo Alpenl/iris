@@ -7,15 +7,13 @@ use std::path::PathBuf;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_api::v2::{ErrorCode, Id};
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_core::catalog::MediaFilter;
+use iris_core::catalog::{MediaFilter, SidebarMode};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::keymap::KeymapScheme;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::player::{AspectMode, Session};
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_core::preset::SidebarMode;
-#[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_core::settings::Side;
+use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle, Side};
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use super::AppModel;
@@ -58,20 +56,22 @@ pub struct DebugStateSnapshot<'a> {
     pub favorite: bool,
 }
 
-/// Read-only headless diagnostic snapshot for `[iris/control] ui ...`.
+/// Read-only headless diagnostic snapshot for `[iris/control] ui` and `ui_json`.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugUiSnapshot<'a> {
-    pub active_preset: &'a str,
     pub seek_step: f64,
     pub always_on_top: bool,
     pub photo_filmstrip: bool,
+    pub directory_open: bool,
     pub sidebar_mode: SidebarMode,
+    pub sidebar_tabs: Vec<SidebarMode>,
     pub rows_len: usize,
     pub queue_len: usize,
     pub keymap_scheme: KeymapScheme,
     pub theme_id: &'a str,
-    pub hide_titlebar: bool,
+    pub chrome_style_pref: ChromeStylePreference,
+    pub effective_chrome_style: ResolvedChromeStyle,
     pub modal_open: bool,
     pub sources_len: usize,
 }
@@ -113,20 +113,22 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    /// Captures the headless domain fields formatted by `[iris/control] ui`.
+    /// Captures the headless domain fields formatted by `[iris/control] ui` and `ui_json`.
     pub fn debug_ui_snapshot(&self) -> DebugUiSnapshot<'_> {
         let s = &self.workbench.settings;
         DebugUiSnapshot {
-            active_preset: &s.active_preset,
             seek_step: s.seek_step,
             always_on_top: s.always_on_top,
             photo_filmstrip: s.photo_filmstrip,
+            directory_open: s.directory_open,
             sidebar_mode: self.catalog.sidebar_mode(),
+            sidebar_tabs: self.effective_sidebar_tabs(),
             rows_len: self.catalog.rows().len(),
             queue_len: self.catalog.queue().len(),
             keymap_scheme: self.workbench.keymap.scheme,
             theme_id: &s.theme_id,
-            hide_titlebar: self.effective_hide_titlebar(),
+            chrome_style_pref: s.chrome_style,
+            effective_chrome_style: self.effective_chrome_style(),
             modal_open: self.plugins.active_modal().is_some(),
             sources_len: self.plugins.media_sources().len(),
         }

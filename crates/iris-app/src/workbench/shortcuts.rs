@@ -14,7 +14,7 @@ pub enum ShortcutRecordOutcome {
     Cancelled,
     /// Reserved emergency shortcut (`reset_appearance`) pressed; pass through to action system.
     PassThroughReserved(&'static str),
-    /// Chord conflicts with an existing reserved/action/preset/plugin shortcut in overlapping scope.
+    /// Chord conflicts with an existing reserved/action/plugin shortcut in overlapping scope.
     Conflict {
         display: String,
         canonical: String,

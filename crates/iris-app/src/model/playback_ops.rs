@@ -20,9 +20,7 @@ use crate::workbench::WorkbenchDomainChanges;
 impl<S> AppModel<S> {
     pub fn set_screenshot_format(&mut self, format: ScreenshotFormat) -> WorkbenchDomainChanges {
         self.workbench.settings.screenshot_format = format;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         WorkbenchDomainChanges::changed()
     }
 
@@ -35,9 +33,7 @@ impl<S> AppModel<S> {
             clean.push(ch);
         }
         self.workbench.settings.screenshot_dir = clean;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         WorkbenchDomainChanges::changed()
     }
 }
@@ -51,18 +47,14 @@ impl<S: SessionPort> AppModel<S> {
             .saturating_add(delta)
             .clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.workbench.settings.sub_pos = pos;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_sub_pos(pos);
         (out, WorkbenchDomainChanges::changed())
     }
 
     pub fn reset_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.sub_pos = DEFAULT_SUB_POS;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
         (out, WorkbenchDomainChanges::changed())
     }
@@ -70,9 +62,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn toggle_volume_boost(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let enabled = !self.workbench.settings.volume_boost;
         self.workbench.settings.volume_boost = enabled;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_volume_boost(enabled);
         (out, WorkbenchDomainChanges::changed())
     }
@@ -82,9 +72,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let enabled = !self.workbench.settings.audio_pitch_correction;
         self.workbench.settings.audio_pitch_correction = enabled;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_audio_pitch_correction(enabled);
         (out, WorkbenchDomainChanges::changed())
     }
@@ -94,9 +82,7 @@ impl<S: SessionPort> AppModel<S> {
         mode: DeinterlaceMode,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.deinterlace = mode;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_deinterlace(mode);
         (out, WorkbenchDomainChanges::changed())
     }
@@ -106,9 +92,7 @@ impl<S: SessionPort> AppModel<S> {
         mode: AudioChannelsMode,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.audio_channels = mode;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_audio_channels(mode);
         (out, WorkbenchDomainChanges::changed())
     }
@@ -118,9 +102,7 @@ impl<S: SessionPort> AppModel<S> {
         preset: AudioEqPreset,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.audio_eq_preset = preset;
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.set_audio_eq_preset(preset);
         (out, WorkbenchDomainChanges::changed())
     }
@@ -129,9 +111,7 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         osd: Option<String>,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench
-            .preset_rt
-            .record_user_edit(&self.workbench.settings);
+        self.workbench.save_settings();
         let out = self.playback.apply_sub_style(&self.workbench.settings, osd);
         (out, WorkbenchDomainChanges::changed())
     }
