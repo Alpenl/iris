@@ -6,6 +6,22 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.12] — 2026-12-04
+
+### Changed
+- **Calm Chrome, `Theme × ChromeStyle` Overhaul & Plugin UI Hardening (#127)**:
+  - Replaced the bespoke presets and declarative shell slot layout engine with the orthogonal `Theme × ChromeStyle` (`Standard` / `Floating` / `DualRow` / `Minimal`) architecture and rebuilt calm host chrome.
+  - Simplified theme/chrome plugin schema, hardened plugin UI runtime boundaries, fixed theme/overlay bugs, and added `devtools` `ui_json` inspection plus real-window `scripts/plugin-ui-harness.py` verification.
+- **Decoupled Prebuilt LGPL `media-sdk` & Faster CI (#123, #125)**:
+  - Decoupled LGPL FFmpeg + libmpv `media-sdk` builds into reusable versioned prebuilt GitHub Pre-releases (`media-sdk-v1`) verified by SHA-256 and recipe hash.
+  - Accelerated GitHub Actions `Checks` and `Release policy` workflows via `[profile.dev]` Wasmtime JIT optimization, shared `wasm-fixtures` artifact builds, and workspace test binary reuse.
+
+### Fixed
+- **Windows In-App Updater Swap Helper (#126)**:
+  - Dropped conflicting `DETACHED_PROCESS` flag when spawning the Windows swap helper and cached the installer handle cleanly during updates.
+
+---
+
 ## [v0.0.11] — 2026-12-04
 
 ### Added
