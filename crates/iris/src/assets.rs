@@ -66,6 +66,7 @@ macro_rules! icons {
         }
 
         impl Icon {
+            #[cfg(test)]
             pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),*];
 
             pub(crate) fn name(self) -> &'static str {

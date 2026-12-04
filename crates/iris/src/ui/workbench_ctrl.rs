@@ -36,7 +36,7 @@ impl WindowShell {
     pub(in crate::ui) fn apply_workbench_changes(
         &mut self,
         changes: WorkbenchDomainChanges,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if changes.keymap_changed {
@@ -48,7 +48,7 @@ impl WindowShell {
             cx.set_menus(app_menus(loc));
         }
         if let Some(pinned) = changes.always_on_top_changed
-            && let Some(w) = window.as_deref_mut()
+            && let Some(w) = window
         {
             platform::set_always_on_top(w, pinned);
         }
