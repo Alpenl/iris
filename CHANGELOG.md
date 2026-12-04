@@ -6,6 +6,25 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.13] — 2026-12-04
+
+### Added
+- **Startup Window State Option & Full Window Geometry Persistence**:
+  - Added startup window mode setting (`记住上次窗口大小与状态` / `居中默认尺寸`) persisting position, size, maximized, and fullscreen state across restarts with multi-monitor clamping and disconnected-display fallback.
+- **Platform-Native Titlebar Layouts & Version Badge**:
+  - Added `v{version}` badge beside the top-left `IRIS` title and split macOS (top-left traffic lights + circular always-on-top pin) vs Windows 11 (top-right flush 4-button cluster: Pin, Minimize, Maximize/Restore, Close) titlebar controls with dedicated `restore.svg` icon.
+- **Automatic Scroll Pagination for Plugin Sources**:
+  - Remote plugin sources in the Files sidebar now automatically fetch the next page when scrolling near the bottom, with anti-loop guards, loading/error states, and manual click-to-retry fallback.
+
+### Fixed
+- **Windows Fullscreen, Maximize & Taskbar Overlap**:
+  - Handled `WM_GETMINMAXINFO` and initial maximized work-area fitting so maximized windows strictly respect the Windows taskbar, and wired `ITaskbarList2::MarkFullscreenWindow` with clean Maximized↔Fullscreen state restoration.
+  - Temporarily clears `always_on_top` on macOS fullscreen transitions and restores it on exit; routed double-click viewport fullscreen through the unified `"toggle_fullscreen"` path.
+- **Global UI Layout, Clipping & Volume Readout Polish**:
+  - Fixed `100` volume percentage wrapping onto two lines, widened the empty-state "最近打开" (`560px`) and audio cards (`400px`), fixed collapsed 20px modal/settings text fields, aligned clipped buttons/segmented controls/steppers across Settings, and replaced all `.truncate()` labels across the UI with `.min_w(px(0.)).line_clamp(1).text_ellipsis()` so buttons and text never overlap.
+
+---
+
 ## [v0.0.12] — 2026-12-04
 
 ### Changed

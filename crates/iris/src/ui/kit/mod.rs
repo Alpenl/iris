@@ -24,7 +24,6 @@ const GHOST: &str = "ghost";
 pub(in crate::ui) enum ButtonVariant {
     Primary,
     Secondary,
-    Ghost,
     Danger,
 }
 
@@ -120,7 +119,7 @@ pub(super) fn text_button(
         .child(label.into())
 }
 
-/// Unified action button with 4 semantic variants and 3 scale-aware sizes.
+/// Unified action button with 3 semantic variants and 3 scale-aware sizes.
 pub(in crate::ui) fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -167,10 +166,6 @@ pub(in crate::ui) fn button(
             .border_1()
             .bg(t.panel)
             .border_color(t.line_strong)
-            .text_color(t.text_muted)
-            .hover(|s| s.bg(t.hover).text_color(t.text))
-            .active(|s| s.bg(t.selected)),
-        ButtonVariant::Ghost => base
             .text_color(t.text_muted)
             .hover(|s| s.bg(t.hover).text_color(t.text))
             .active(|s| s.bg(t.selected)),
