@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pinned CI fixture setup and real Rust/C/official/example Wasm execution."""
+import argparse
 import hashlib
 import http.client
 import json
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ZIG_VERSION = "0.14.1"
 # Official https://ziglang.org/download/index.json, version 0.14.1.
 ZIG = {
+    "x86_64-linux": ("tar.xz", "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"),
     "x86_64-windows": ("zip", "554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c"),
     "x86_64-macos": ("tar.xz", "b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43"),
     "aarch64-macos": ("tar.xz", "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa"),
@@ -215,19 +217,201 @@ def verify_runtime_receipt(receipt: dict):
         raise RuntimeError(f"Plugin runtime smoke test failed: {receipt!r}")
 
 
-def main():
-    target = ("aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64") + ("-windows" if os.name == "nt" else "-macos")
-    directory = ROOT / "target/v2-ci"
-    zig = ensure_zig(directory, target)
-    for script, args in [
-        ("build-official-plugins.py", ["--verify-embedded"]),
-        ("build-example-plugins.py", []),
-        ("test-plugin-v2.py", ["--zig", str(zig)]),
-        ("test-plugin-v2-official.py", ["--no-build"]),
-        ("test-plugin-v2-examples.py", ["--no-build", "--release"]),
+REQUIRED_WORKSPACE_TEST_BINS = (
+    "lib",
+    "plugin_v2_contracts",
+    "plugin_v2_read_memory",
+    "plugin_v2_official",
+    "plugin_v2_examples",
+)
+
+
+def host_zig_target() -> str:
+    arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+    if os.name == "nt":
+        return f"{arch}-windows"
+    if sys.platform.startswith("linux"):
+        return f"{arch}-linux"
+    return f"{arch}-macos"
+
+
+def build_contract_guests(zig: Path, target: Path) -> tuple[Path, Path]:
+    fixtures = ROOT / "crates/iris-plugin-sdk/tests/fixtures"
+    target.mkdir(parents=True, exist_ok=True)
+    wasm_env = os.environ.copy()
+    wasm_env.pop("RUSTFLAGS", None)
+    wasm_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    subprocess.run(
+        [
+            "cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
+            "--manifest-path", str(fixtures / "rust/Cargo.toml"),
+            "--target-dir", str(target / "rust"),
+        ],
+        cwd=ROOT,
+        env=wasm_env,
+        check=True,
+    )
+    c_guest = target / "contract-c.wasm"
+    subprocess.run(
+        [
+            str(zig), "cc", "-target", "wasm32-freestanding", "-O2", "-nostdlib",
+            "-Wl,--no-entry", "-Wl,--export-memory", "-Wl,-z,stack-size=65536",
+            str(fixtures / "contract.c"), "-o", str(c_guest),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    rust_guest = target / "rust/wasm32-unknown-unknown/release/iris_v2_contract_guest.wasm"
+    return c_guest, rust_guest
+
+
+def build_fixtures_bundle(output_dir: Path):
+    """Build architecture-independent Wasm example and contract fixtures once (e.g. on Linux CI)."""
+    zig = ensure_zig(ROOT / "target/v2-ci", host_zig_target())
+    subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/build-example-plugins.py")],
+        cwd=ROOT,
+        check=True,
+    )
+    c_guest, rust_guest = build_contract_guests(zig, ROOT / "target/v2-contracts")
+    examples_out = output_dir / "examples"
+    contracts_out = output_dir / "contracts"
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    examples_out.mkdir(parents=True, exist_ok=True)
+    contracts_out.mkdir(parents=True, exist_ok=True)
+    built_examples = sorted((ROOT / "target/plugin-v2/examples").glob("*.irisplugin"))
+    if not built_examples:
+        raise RuntimeError("No built example packages found in target/plugin-v2/examples")
+    for pkg in built_examples:
+        shutil.copy2(pkg, examples_out / pkg.name)
+    shutil.copy2(c_guest, contracts_out / "contract-c.wasm")
+    shutil.copy2(rust_guest, contracts_out / "iris_v2_contract_guest.wasm")
+
+
+def parse_workspace_test_executables(json_lines: str) -> dict[str, Path]:
+    """Extract compiled `iris-plugin-host` test executable paths from Cargo `--message-format=json`."""
+    found: dict[str, Path] = {}
+    for line in json_lines.splitlines():
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        executable = msg.get("executable")
+        if not executable:
+            continue
+        manifest = str(msg.get("manifest_path", "")).replace("\\", "/")
+        if not manifest.endswith("/crates/iris-plugin-host/Cargo.toml"):
+            continue
+        target = msg.get("target") or {}
+        kinds = set(target.get("kind") or ())
+        name = str(target.get("name", ""))
+        profile = msg.get("profile") or {}
+        if "lib" in kinds and profile.get("test") is True:
+            found["lib"] = Path(executable)
+        elif "test" in kinds and name in REQUIRED_WORKSPACE_TEST_BINS:
+            found[name] = Path(executable)
+    missing = [name for name in REQUIRED_WORKSPACE_TEST_BINS if name not in found]
+    if missing:
+        raise RuntimeError(f"Missing compiled iris-plugin-host test executables: {', '.join(missing)}")
+    return found
+
+
+def resolve_workspace_test_executables(env: dict[str, str]) -> dict[str, Path]:
+    result = subprocess.run(
+        ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return parse_workspace_test_executables(result.stdout)
+
+
+def run_workspace_v2_tests(
+    base_env: dict[str, str],
+    c_guest: Path,
+    rust_guest: Path,
+    examples_dir: Path,
+):
+    bins = resolve_workspace_test_executables(base_env)
+    guides = ROOT / "target/plugin-v2/official/iris.guides.irisplugin"
+    webdav = ROOT / "target/plugin-v2/official/iris.webdav.irisplugin"
+    if not guides.is_file() or not webdav.is_file():
+        raise SystemExit("Official packages missing in target/plugin-v2/official")
+
+    host_dir = ROOT / "crates/iris-plugin-host"
+    common_env = dict(base_env, CARGO_MANIFEST_DIR=str(host_dir))
+    contract_env = dict(common_env, IRIS_V2_C_GUEST=str(c_guest), IRIS_V2_RUST_GUEST=str(rust_guest))
+    official_env = dict(common_env, IRIS_V2_GUIDES_PACKAGE=str(guides), IRIS_V2_WEBDAV_PACKAGE=str(webdav))
+    examples_env = dict(common_env, IRIS_V2_EXAMPLES=str(examples_dir))
+
+    for exe, args, run_env in [
+        (bins["lib"], ["tests::guest_contracts::", "--ignored", "--nocapture"], contract_env),
+        (bins["plugin_v2_contracts"], ["--include-ignored", "--test-threads=1", "--nocapture"], contract_env),
+        (bins["plugin_v2_read_memory"], ["--include-ignored", "--test-threads=1", "--nocapture"], contract_env),
+        (bins["plugin_v2_official"], ["--ignored", "--test-threads=1", "--nocapture"], official_env),
+        (bins["plugin_v2_examples"], ["--ignored", "--nocapture"], examples_env),
     ]:
-        subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *args], cwd=ROOT, check=True)
+        subprocess.run([str(exe), *args], cwd=host_dir, env=run_env, check=True)
+
+
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--build-fixtures-only",
+        type=Path,
+        default=None,
+        help="Build platform-independent Wasm example and contract fixtures into this directory and exit",
+    )
+    args = parser.parse_args(argv)
+    if args.build_fixtures_only is not None:
+        build_fixtures_bundle(args.build_fixtures_only)
+        return
+
+    directory = ROOT / "target/v2-ci"
+    directory.mkdir(parents=True, exist_ok=True)
+    prebuilt_raw = os.environ.get("IRIS_V2_PREBUILT_FIXTURES", "").strip()
+    reuse_workspace_tests = os.environ.get("IRIS_V2_REUSE_WORKSPACE_TESTS", "").strip() == "1"
     env = configure_mpv_env(os.environ.copy())
+
+    subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/build-official-plugins.py"), "--verify-embedded"],
+        cwd=ROOT,
+        check=True,
+    )
+
+    if prebuilt_raw:
+        prebuilt = Path(prebuilt_raw)
+        examples_dir = prebuilt / "examples"
+        c_guest = prebuilt / "contracts/contract-c.wasm"
+        rust_guest = prebuilt / "contracts/iris_v2_contract_guest.wasm"
+        if not examples_dir.is_dir() or not any(examples_dir.glob("*.irisplugin")):
+            raise SystemExit(f"Prebuilt example fixtures missing in {examples_dir}")
+        if not c_guest.is_file() or not rust_guest.is_file():
+            raise SystemExit(f"Prebuilt contract Wasm fixtures missing in {prebuilt / 'contracts'}")
+        run_workspace_v2_tests(env, c_guest, rust_guest, examples_dir)
+    elif reuse_workspace_tests:
+        zig = ensure_zig(directory, host_zig_target())
+        subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/build-example-plugins.py")],
+            cwd=ROOT,
+            check=True,
+        )
+        c_guest, rust_guest = build_contract_guests(zig, ROOT / "target/v2-contracts")
+        run_workspace_v2_tests(env, c_guest, rust_guest, ROOT / "target/plugin-v2/examples")
+    else:
+        zig = ensure_zig(directory, host_zig_target())
+        for script, script_args in [
+            ("build-example-plugins.py", []),
+            ("test-plugin-v2.py", ["--zig", str(zig)]),
+            ("test-plugin-v2-official.py", ["--no-build"]),
+            ("test-plugin-v2-examples.py", ["--no-build", "--release"]),
+        ]:
+            subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *script_args], cwd=ROOT, check=True)
+
     subprocess.run(["cargo", "build", "--locked", "-p", "iris"], cwd=ROOT, env=env, check=True)
     executable = cargo_target_dir(env) / "debug" / ("iris.exe" if os.name == "nt" else "iris")
     result = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=180)

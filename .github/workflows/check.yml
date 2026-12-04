@@ -79,7 +79,7 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          python-version: '3.12.9'
+          python-version: '3.12'
       - name: Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte
         if: needs.changes.outputs.docs_only != 'true'
         shell: bash
@@ -95,8 +95,70 @@ jobs:
             ${{ runner.temp }}/official-plugins/*.irisplugin
           if-no-files-found: error
           retention-days: 3
+  wasm-fixtures:
+    needs: changes
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Skip Wasm fixture build for docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "Docs-only pull request; skipping Wasm fixture build."
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Cache pinned Zig toolchain for plugin v2 fixtures
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: target/v2-ci
+          key: iris-zig-v2-ci-0.14.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/run-plugin-v2-ci.py') }}
+      - name: Install Rust toolchain
+        if: needs.changes.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustup target add wasm32-unknown-unknown
+      - name: Cache Wasm fixture Cargo dependencies
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/wasm32-unknown-unknown/release/deps
+            target/wasm32-unknown-unknown/release/build
+            target/wasm32-unknown-unknown/release/.fingerprint
+            target/v2-contracts/rust/release/deps
+            target/v2-contracts/rust/release/build
+            target/v2-contracts/rust/release/.fingerprint
+            target/v2-contracts/rust/wasm32-unknown-unknown/release/deps
+            target/v2-contracts/rust/wasm32-unknown-unknown/release/build
+            target/v2-contracts/rust/wasm32-unknown-unknown/release/.fingerprint
+          key: iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/iris-api/Cargo.toml', 'crates/iris-plugin-sdk/Cargo.toml', 'examples/plugins/*/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock') }}
+          restore-keys: |
+            iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Build platform-independent Wasm example and contract fixtures once
+        if: needs.changes.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/run-plugin-v2-ci.py --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v2-wasm-fixtures
+          path: ${{ runner.temp }}/wasm-fixtures
+          if-no-files-found: error
+          retention-days: 1
   macos:
-    needs: [changes, official-plugins]
+    needs: [changes, official-plugins, wasm-fixtures]
     strategy:
       fail-fast: false
       matrix:
@@ -113,18 +175,17 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          python-version: '3.12.9'
+          python-version: '3.12'
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: verified-official-plugins
           path: ${{ runner.temp }}/verified-official-plugins
-      - name: Cache pinned Zig toolchain for plugin v2 CI
-        if: needs.changes.outputs.docs_only != 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: target/v2-ci
-          key: iris-zig-v2-ci-0.14.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/run-plugin-v2-ci.py') }}
+          name: v2-wasm-fixtures
+          path: ${{ runner.temp }}/v2-wasm-fixtures
       - name: Install Rust toolchain
         if: needs.changes.outputs.docs_only != 'true'
         shell: bash
@@ -141,7 +202,6 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
             target/debug/deps
             target/debug/build
@@ -152,16 +212,16 @@ jobs:
             target/wasm32-unknown-unknown/release/deps
             target/wasm32-unknown-unknown/release/build
             target/wasm32-unknown-unknown/release/.fingerprint
-            target/v2-contracts/rust/release/deps
-            target/v2-contracts/rust/release/build
-            target/v2-contracts/rust/release/.fingerprint
-            target/v2-contracts/rust/wasm32-unknown-unknown/release/deps
-            target/v2-contracts/rust/wasm32-unknown-unknown/release/build
-            target/v2-contracts/rust/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock') }}
+          key: iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}
           restore-keys: |
-            iris-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       # Homebrew's libmpv is a GPL build; it only runs the tests and is never shipped.
+      - name: Cache Homebrew bottles for test libmpv
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: iris-brew-mpv-v1-${{ runner.os }}-${{ runner.arch }}
       - name: Install test libmpv via Homebrew
         if: needs.changes.outputs.docs_only != 'true'
         env:
@@ -179,6 +239,8 @@ jobs:
         run: python3 -B scripts/run-plugin-v2-ci.py
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
+          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
+          IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
       - if: needs.changes.outputs.docs_only != 'true'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true'
@@ -216,8 +278,6 @@ jobs:
               Path("target/debug"),
               Path("target/release"),
               Path("target/wasm32-unknown-unknown/release"),
-              Path("target/v2-contracts/rust/release"),
-              Path("target/v2-contracts/rust/wasm32-unknown-unknown/release"),
           )
           for root in roots:
               for sub in ("deps", "build", ".fingerprint"):
@@ -238,7 +298,7 @@ jobs:
       runner: ubuntu-24.04
       test_runtime_only: true
   windows:
-    needs: [changes, official-plugins, windows-media]
+    needs: [changes, official-plugins, wasm-fixtures, windows-media]
     runs-on: windows-2025
     steps:
       - name: Skip build and test for docs-only PR
@@ -251,18 +311,17 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          python-version: '3.12.9'
+          python-version: '3.12'
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: verified-official-plugins
           path: ${{ runner.temp }}/verified-official-plugins
-      - name: Cache pinned Zig toolchain for plugin v2 CI
-        if: needs.changes.outputs.docs_only != 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: target/v2-ci
-          key: iris-zig-v2-ci-0.14.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/run-plugin-v2-ci.py') }}
+          name: v2-wasm-fixtures
+          path: ${{ runner.temp }}/v2-wasm-fixtures
       - if: needs.changes.outputs.docs_only != 'true'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
         with:
@@ -283,7 +342,6 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
             target/debug/deps
             target/debug/build
@@ -294,15 +352,9 @@ jobs:
             target/wasm32-unknown-unknown/release/deps
             target/wasm32-unknown-unknown/release/build
             target/wasm32-unknown-unknown/release/.fingerprint
-            target/v2-contracts/rust/release/deps
-            target/v2-contracts/rust/release/build
-            target/v2-contracts/rust/release/.fingerprint
-            target/v2-contracts/rust/wasm32-unknown-unknown/release/deps
-            target/v2-contracts/rust/wasm32-unknown-unknown/release/build
-            target/v2-contracts/rust/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock') }}
+          key: iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}
           restore-keys: |
-            iris-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -324,6 +376,8 @@ jobs:
         run: python -B scripts/run-plugin-v2-ci.py
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
+          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
+          IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
       - if: needs.changes.outputs.docs_only != 'true'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true'
@@ -361,8 +415,6 @@ jobs:
               Path("target/debug"),
               Path("target/release"),
               Path("target/wasm32-unknown-unknown/release"),
-              Path("target/v2-contracts/rust/release"),
-              Path("target/v2-contracts/rust/wasm32-unknown-unknown/release"),
           )
           for root in roots:
               for sub in ("deps", "build", ".fingerprint"):
@@ -383,11 +435,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Cache cargo-deny binary
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Check Rust security advisories
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          cargo install cargo-deny --version 0.22.0 --locked
+          if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version)" != "cargo-deny 0.22.0" ]]; then
+            cargo install cargo-deny --version 0.22.0 --locked
+          fi
           cargo deny --locked check advisories

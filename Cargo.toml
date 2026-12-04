@@ -50,7 +50,36 @@ disallowed_types = "deny"
 [profile.dev]
 debug = 0
 
+# Optimize Wasmtime's Pulley interpreter and Cranelift bytecode compiler in dev/test builds
+# so Wasm plugin loading and integration tests do not spend minutes in unoptimized codegen.
 [profile.dev.package.pulley-interpreter]
+opt-level = 2
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+
+[profile.dev.package.cranelift-entity]
+opt-level = 2
+
+[profile.dev.package.cranelift-bforest]
+opt-level = 2
+
+[profile.dev.package.cranelift-bitset]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+
+[profile.dev.package.wasmparser]
+opt-level = 2
+
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
+
+[profile.dev.package.wasmtime-internal-cranelift]
 opt-level = 2
 
 [profile.release]
