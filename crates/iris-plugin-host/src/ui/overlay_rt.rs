@@ -388,7 +388,7 @@ mod tests {
         };
         assert_eq!(
             crate::validation::remote(&bad_scheme),
-            Err(ErrorCode::InvalidArgument)
+            Err(ErrorCode::Denied)
         );
         let bad_header = RemoteResource {
             url: "https://cdn.example.com/a.jpg".into(),
