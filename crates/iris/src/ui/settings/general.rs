@@ -1,0 +1,240 @@
+//! General settings tab: UI language, auto-updates, file associations,
+//! 3-section portable config backup & restore, and data/history cleanup.
+
+use std::path::PathBuf;
+
+use gpui::{
+    AnyElement, App, Div, Entity, IntoElement, ParentElement, Stateful, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px,
+};
+use iris_core::locale::{AppLocale, UiLocale};
+use iris_core::logging;
+use iris_core::settings::path as settings_path;
+
+use super::super::WindowShell;
+use super::super::kit::form::{segmented, setting_row};
+use super::super::kit::{
+    ButtonSize, ButtonVariant, bordered_button, button, hbetween, section_label, vstack,
+};
+use super::super::strings::settings as s_str;
+use super::super::views::model_listener;
+use super::backup::render_backup_section;
+use super::file_associations::render_file_associations_section;
+use super::updates::render_update_section;
+use crate::platform::reveal_in_file_manager_label;
+use crate::theme::{ThemeFonts, ThemeTokens};
+
+fn language_section(
+    model: &Entity<WindowShell>,
+    locale_pref: AppLocale,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    setting_row(
+        s_str::LANGUAGE_ROW_TITLE,
+        s_str::language_row_desc(loc),
+        segmented(
+            "set-locale",
+            &[
+                (s_str::locale_system_label(loc), AppLocale::System),
+                (UiLocale::ZhHans.native_name(), AppLocale::ZhHans),
+                (UiLocale::En.native_name(), AppLocale::En),
+            ],
+            locale_pref,
+            t,
+            model,
+            |this, val, w, cx| {
+                if let Some(wb) = this.app.set_locale(val) {
+                    this.apply_workbench_changes(wb, Some(w), cx);
+                    let active = this.ui_locale();
+                    this.show_toast(s_str::locale_switched_toast(active, val), cx);
+                }
+            },
+        ),
+        t,
+    )
+    .into_any_element()
+}
+
+fn reveal_path_row(
+    btn_id: &'static str,
+    title: &'static str,
+    display_path: String,
+    target: Option<PathBuf>,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    hbetween(10.)
+        .child(
+            vstack(2.)
+                .flex_1()
+                .min_w(px(0.))
+                .child(div().text_size(t.text_md).child(title))
+                .child(
+                    div()
+                        .font_family(ThemeFonts::of(cx).mono)
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .truncate()
+                        .child(display_path),
+                ),
+        )
+        .when_some(target, |d, p| {
+            d.child(
+                bordered_button(btn_id, reveal_in_file_manager_label(loc), false, t).on_click(
+                    move |_, _, cx| {
+                        if p.exists() {
+                            cx.reveal_path(&p);
+                        } else if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                            cx.reveal_path(parent);
+                        }
+                    },
+                ),
+            )
+        })
+        .into_any_element()
+}
+
+/// Two-click destructive button: the first click arms it, the second confirms.
+fn confirm_button(
+    id: &'static str,
+    label: &'static str,
+    confirming: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let (text, variant) = if confirming {
+        (s_str::confirm_again(loc), ButtonVariant::Danger)
+    } else {
+        (label, ButtonVariant::Secondary)
+    };
+    button(id, text, variant, ButtonSize::Md, t)
+}
+
+fn data_section(
+    model: &Entity<WindowShell>,
+    confirm_recent: bool,
+    confirm_progress: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let cfg_path = settings_path();
+    let cfg_text = cfg_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| s_str::unknown_value(loc).into());
+    let log_files = [
+        (
+            "reveal-log",
+            s_str::runtime_log_title(loc),
+            logging::log_path(),
+        ),
+        (
+            "reveal-events-log",
+            s_str::events_log_title(loc),
+            logging::events_log_path(),
+        ),
+    ];
+
+    let clear_recent = confirm_button(
+        "clear-recent-btn",
+        s_str::clear_recent_btn(loc),
+        confirm_recent,
+        loc,
+        t,
+    )
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if this.confirm_destructive("clear-recent", cx) {
+            this.app.clear_recent();
+            this.notify_ui(cx);
+            let cur = this.ui_locale();
+            this.show_toast(s_str::cleared_recent_toast(cur), cx);
+        }
+    }));
+    let clear_progress = confirm_button(
+        "clear-progress",
+        s_str::clear_progress_btn(loc),
+        confirm_progress,
+        loc,
+        t,
+    )
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if this.confirm_destructive("clear-progress", cx) {
+            let n = this.app.clear_progress();
+            let cur = this.ui_locale();
+            this.notify_ui(cx);
+            this.show_toast(s_str::cleared_progress_toast(cur, n), cx);
+        }
+    }));
+
+    vstack(10.)
+        .child(section_label(s_str::data_section_label(loc), t))
+        .child(reveal_path_row(
+            "reveal-cfg",
+            s_str::config_dir_title(loc),
+            cfg_text,
+            cfg_path,
+            loc,
+            t,
+            cx,
+        ))
+        .children(log_files.into_iter().filter_map(|(id, title, path)| {
+            path.map(|p| reveal_path_row(id, title, p.display().to_string(), Some(p), loc, t, cx))
+        }))
+        .child(setting_row(
+            s_str::recent_history_title(loc),
+            s_str::recent_history_hint(loc),
+            clear_recent,
+            t,
+        ))
+        .child(setting_row(
+            s_str::progress_history_title(loc),
+            s_str::progress_history_hint(loc),
+            clear_progress,
+            t,
+        ))
+        .into_any_element()
+}
+
+pub(super) fn settings_general(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let s = m.settings();
+    vstack(14.)
+        .child(language_section(model, s.locale, loc, t))
+        .child(render_update_section(
+            model,
+            s.auto_update,
+            m.app.updater_state(),
+            loc,
+            t,
+        ))
+        .child(render_file_associations_section(
+            model,
+            m.overlays.file_association_status.as_ref(),
+            loc,
+            t,
+            cx,
+        ))
+        .child(render_backup_section(
+            model,
+            m.form_value("settings:backup-bookmarks") == "1",
+            loc,
+            t,
+        ))
+        .child(data_section(
+            model,
+            m.is_confirming("clear-recent"),
+            m.is_confirming("clear-progress"),
+            loc,
+            t,
+            cx,
+        ))
+}

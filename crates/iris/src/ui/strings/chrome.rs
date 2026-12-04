@@ -4,8 +4,18 @@ use iris_api::v2::Capability;
 pub(in crate::ui) use iris_app::{
     aspect_label_for as aspect_label, track_label_for as track_label,
 };
+use iris_core::catalog::SidebarMode;
 use iris_core::locale::UiLocale;
 use iris_core::player::AudioDevice;
+
+pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMode) -> &'static str {
+    match mode {
+        SidebarMode::Files => locale.pick("文件", "Files"),
+        SidebarMode::Sources => locale.pick("数据源", "Sources"),
+        SidebarMode::Queue => locale.pick("队列", "Queue"),
+        SidebarMode::Plugins => locale.pick("插件", "Plugins"),
+    }
+}
 
 pub(crate) const fn open_stream_label(locale: UiLocale) -> &'static str {
     locale.pick("打开网络流…", "Open Network Stream…")
@@ -74,7 +84,7 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
         Capability::UiOverlay => locale.pick("画面叠加", "Video Overlay"),
         Capability::UiToolbar => locale.pick("工具栏", "Toolbar"),
         Capability::UiModal => locale.pick("插件表单", "Plugin Modals"),
-        Capability::UiTheme => locale.pick("主题与布局", "Theme & Layout"),
+        Capability::UiTheme => locale.pick("主题与样式", "Theme & Style"),
         Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
         Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
         Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),

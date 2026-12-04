@@ -1,5 +1,6 @@
-//! Host built-in modal dialogs (`OpenUrl`, `SavePreset`, and `ConfirmUninstallPlugin`)
-//! built on `kit::modal` and `kit::text_field`, plus Tab field cycling across modals.
+//! Host built-in modal dialogs (`OpenUrl`, `JumpToTime`, `EditTimeMarker`,
+//! `InstallGithubPlugin`, and `ConfirmUninstallPlugin`) built on `kit::modal` and `kit::text_field`,
+//! plus Tab field cycling across plugin modals.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,6 @@ use gpui::{
 use iris_api::Widget;
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
-use iris_core::preset::PresetCaptureScope;
 use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
 
 use super::WindowShell;
@@ -23,7 +23,7 @@ use super::kit::text_field::{
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
 use super::state::BuiltinDialog;
 use super::views::model_listener;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 impl WindowShell {
     pub(super) fn is_confirming(&self, key: &str) -> bool {
@@ -117,13 +117,6 @@ impl WindowShell {
                 self.text_inputs.form_focus.focus(window);
                 self.overlays.open_dialog_over_settings(dialog);
             }
-            BuiltinDialog::SavePreset { .. } => {
-                self.set_form_value("preset_name", "");
-                self.set_form_value("preset_desc", "");
-                self.text_inputs.active_form_key = Some("preset_name".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog(dialog);
-            }
             BuiltinDialog::ConfirmUninstallPlugin { .. } => {
                 self.overlays.open_dialog_over_settings(dialog);
                 self.text_inputs.active_form_key = None;
@@ -148,8 +141,6 @@ impl WindowShell {
                     _ => None,
                 })
                 .collect()
-        } else if matches!(self.overlays.dialog, Some(BuiltinDialog::SavePreset { .. })) {
-            vec!["preset_name".into(), "preset_desc".into()]
         } else {
             Vec::new()
         };
@@ -303,16 +294,6 @@ impl WindowShell {
                     }
                 }
             }
-            BuiltinDialog::SavePreset { scope } => {
-                let name = self.form_value("preset_name").to_string();
-                let desc = self.form_value("preset_desc").to_string();
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.text_inputs.active_form_key = None;
-                self.focus.focus(w);
-                self.notify_ui(cx);
-                self.save_current_as_preset(name, desc, scope, w, cx);
-            }
             BuiltinDialog::ConfirmUninstallPlugin {
                 plugin_id,
                 keep_data,
@@ -413,7 +394,7 @@ impl DialogCx<'_> {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(note(summary, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
+            .child(note(summary, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono))
             .child(inp)
             .child(quick_row)
             .child(note(
@@ -471,7 +452,7 @@ impl DialogCx<'_> {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(note(ts_line, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
+            .child(note(ts_line, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono))
             .child(inp)
             .child(note(
                 loc.pick("颜色标签", "Color Tag"),
@@ -591,98 +572,6 @@ impl DialogCx<'_> {
         )
     }
 
-    fn save_preset(&self, scope: PresetCaptureScope) -> DialogParts {
-        let (loc, t) = (self.loc, self.t);
-        let name_inp = self.input(
-            "dlg-preset-name",
-            "preset_name",
-            loc.pick("例如：夜间审片工作区", "e.g. Night Review Workspace"),
-        );
-        let desc_inp = self.input(
-            "dlg-preset-desc",
-            "preset_desc",
-            loc.pick("可选简短说明", "Optional short description"),
-        );
-        let labeled = |label: &'static str, field: AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(note(label, t.text_sm, t.text_muted))
-                .child(field)
-        };
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(labeled(loc.pick("预设名称", "Preset Name"), name_inp))
-            .child(labeled(loc.pick("备注说明", "Description"), desc_inp))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .pt(px(4.))
-                    .child(note(
-                        loc.pick("包含配置范围", "Capture Scope"),
-                        t.text_sm,
-                        t.text_dim,
-                    ))
-                    .child(self.scope_checkbox(
-                        "sp-layout",
-                        scope,
-                        scope.layout,
-                        loc.pick("界面布局与主题外观", "Layout & theme appearance"),
-                        |s| s.layout = !s.layout,
-                    ))
-                    .child(self.scope_checkbox(
-                        "sp-playback",
-                        scope,
-                        scope.playback,
-                        loc.pick(
-                            "播放倍速、画面比例与播完动作",
-                            "Playback speed, aspect ratio & EOF",
-                        ),
-                        |s| s.playback = !s.playback,
-                    ))
-                    .child(self.scope_checkbox(
-                        "sp-plugins",
-                        scope,
-                        scope.plugins,
-                        loc.pick("当前插件启停组合", "Active plugin set"),
-                        |s| s.plugins = !s.plugins,
-                    )),
-            )
-            .into_any_element();
-        (
-            loc.pick("保存当前状态为工作区预设", "Save Workspace Preset"),
-            loc.pick("保存预设", "Save Preset"),
-            content,
-        )
-    }
-
-    fn scope_checkbox(
-        &self,
-        id: &'static str,
-        scope: PresetCaptureScope,
-        checked: bool,
-        label: &'static str,
-        toggle: fn(&mut PresetCaptureScope),
-    ) -> impl IntoElement {
-        checkbox(
-            id,
-            checked,
-            label,
-            self.t,
-            model_listener(self.model, move |this, _, _, cx| {
-                let mut next = scope;
-                toggle(&mut next);
-                this.overlays.dialog = Some(BuiltinDialog::SavePreset { scope: next });
-                this.notify_ui(cx);
-            }),
-        )
-    }
-
     fn confirm_uninstall(
         &self,
         plugin_id: String,
@@ -712,7 +601,9 @@ impl DialogCx<'_> {
             .flex_col()
             .gap(px(8.))
             .child(note(prompt, t.text_md, t.text))
-            .child(note(plugin_id, t.text_sm, t.text_muted).font_family(crate::theme::FONT_MONO))
+            .child(
+                note(plugin_id, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono),
+            )
             .child(checkbox(
                 "uninstall-keep-data",
                 keep_data,
@@ -795,7 +686,6 @@ pub(super) fn render_builtin_dialog(
         BuiltinDialog::InstallGithubPlugin => {
             dcx.install_github_plugin(m.form_value("github_plugin_spec"))
         }
-        BuiltinDialog::SavePreset { scope } => dcx.save_preset(scope),
         BuiltinDialog::ConfirmUninstallPlugin {
             plugin_id,
             plugin_name,
@@ -818,5 +708,6 @@ pub(super) fn render_builtin_dialog(
         )
         .with_error(dialog_error),
         t,
+        cx,
     ))
 }

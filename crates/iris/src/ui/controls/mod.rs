@@ -1,9 +1,8 @@
-//! Declarative responsive control bar (`render_dock`): supports single/dual rows,
-//! top/bottom docked or floating placement, optional floating pill max width,
-//! seam/embedded/pill timelines, and volume bar.
+//! Calm host playback dock (`render_dock`): hidden on empty state, typed media transport
+//! bound cleanly to [`ResolvedChromeStyle`] (`Standard`, `DualRow`, `Floating`), plus volume bar.
 
+mod dock;
 mod fields;
-mod layout_render;
 mod timeline;
 
 use std::cell::Cell;
@@ -14,19 +13,24 @@ use gpui::{
     ParentElement, Pixels, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas,
     div, prelude::FluentBuilder, px,
 };
-use iris_api::{BarPlacement, HostControlId, LayoutItem, TimelineStyle};
 use iris_core::library::Kind;
+use iris_core::settings::ResolvedChromeStyle;
 
-pub(in crate::ui) use layout_render::{BarRenderCtx, render_bar_items};
+pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility};
+#[cfg(test)]
+pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
+pub(in crate::ui) use fields::{MAX_VISIBLE_TOOLBAR_BUTTONS, visible_toolbar_count};
 
 use super::WindowShell;
 use super::actions::ToggleMute;
 use super::kit::{icon_button, separator, tip};
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
-fn anchor_wrap(
+pub(in crate::ui) const FLOATING_DOCK_MAX_W: f32 = 680.;
+
+pub(super) fn anchor_wrap(
     slot: Rc<Cell<Option<Bounds<Pixels>>>>,
     child: impl IntoElement,
 ) -> impl IntoElement {
@@ -37,26 +41,12 @@ fn anchor_wrap(
     )
 }
 
-fn dock_sep(compact: bool, t: ThemeTokens) -> Div {
+pub(super) fn dock_sep(compact: bool, t: ThemeTokens) -> Div {
     if compact {
         div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(t.line)
     } else {
         separator(t)
     }
-}
-
-fn bar_has_inline_timeline(rows: &[Vec<LayoutItem>]) -> bool {
-    fn walk(items: &[LayoutItem]) -> bool {
-        items.iter().any(|item| match item {
-            LayoutItem::Control {
-                id: HostControlId::Timeline,
-                ..
-            } => true,
-            LayoutItem::Group { items, .. } => walk(items),
-            _ => false,
-        })
-    }
-    rows.iter().any(|row| walk(row))
 }
 
 impl WindowShell {
@@ -68,18 +58,75 @@ impl WindowShell {
         tip(label, self.key_hint(action_id))
     }
 
-    fn dock_available_width(&self, window: &Window) -> f32 {
+    /// Dock is completely hidden when no media is loaded (empty state).
+    pub(in crate::ui) fn dock_is_visible(&self) -> bool {
+        self.playback_view().kind().is_some()
+    }
+
+    /// Floating dock overlay is active during fullscreen or `Floating` chrome style (when media exists).
+    pub(in crate::ui) fn floating_dock_active(&self) -> bool {
+        self.dock_is_visible()
+            && (self.chrome.fullscreen
+                || self.app.effective_chrome_style() == ResolvedChromeStyle::Floating)
+    }
+
+    /// Frameless hover-reveal titlebar is ONLY active in windowed `Floating` style while sidebar is
+    /// collapsed and media is playing — when `dir_open == true`, the titlebar docks in normal flow
+    /// so it never occludes sidebar tabs.
+    pub(in crate::ui) fn frameless_titlebar_active(&self) -> bool {
+        !self.chrome.fullscreen
+            && self.app.effective_chrome_style() == ResolvedChromeStyle::Floating
+            && !self.settings().directory_open
+            && self.dock_is_visible()
+    }
+
+    pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
+        let Some(kind) = self.playback_view().kind() else {
+            return 0.;
+        };
+        let base = f32::from(t.dock_h);
+        let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
+        match self.app.effective_chrome_style() {
+            ResolvedChromeStyle::Standard => base,
+            ResolvedChromeStyle::DualRow => {
+                if has_timeline {
+                    base + 24.
+                } else {
+                    base
+                }
+            }
+            ResolvedChromeStyle::Floating => {
+                if has_timeline {
+                    base + 28.
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
+    pub(in crate::ui) fn dock_available_width(&self, window: &Window) -> f32 {
         let total = f32::from(window.viewport_size().width);
         let base = if !self.chrome.fullscreen && self.settings().directory_open {
             (total - self.settings().directory_width).max(0.)
         } else {
             total
         };
-        if let Some(max_w) = self.effective_active_dock().floating_max_width {
-            base.min(max_w)
+        if self.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
+            base.min(FLOATING_DOCK_MAX_W)
         } else {
             base
         }
+    }
+
+    pub(in crate::ui) fn current_dock_visibility(&self, window: &Window) -> Option<DockVisibility> {
+        let kind = self.playback_view().kind()?;
+        let avail_w = self.dock_available_width(window);
+        Some(DockVisibility::for_width(
+            avail_w,
+            kind,
+            self.app.effective_chrome_style(),
+        ))
     }
 }
 
@@ -91,66 +138,56 @@ pub(in crate::ui) fn render_dock(
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let bar = m.effective_active_dock();
-    let kind = m.playback_view().kind();
-    let compact = m.effective_compact_controls();
+    let kind = m.playback_view().kind().unwrap_or(Kind::Video);
+    let style = m.app.effective_chrome_style();
     let avail_w = m.dock_available_width(window);
-    let bar_ctx = BarRenderCtx {
-        avail_w,
-        compact,
-        modal_open: m.has_active_modal(),
-        timeline_style: bar.timeline_style,
-    };
-    let is_top = matches!(
-        bar.placement,
-        BarPlacement::TopDocked | BarPlacement::TopFloating
-    );
-    let has_inline_timeline = bar_has_inline_timeline(&bar.rows);
-    let show_seam_timeline = matches!(kind, Some(Kind::Video | Kind::Audio))
-        && bar.timeline_style == TimelineStyle::Seam
-        && !has_inline_timeline;
+    let vis = DockVisibility::for_width(avail_w, kind, style);
+    let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
+    let show_seam_timeline = has_timeline && style == ResolvedChromeStyle::Standard;
     let total_h = m.effective_dock_height(t);
-    let pad_x = if compact { 5. } else { 8. };
-    let gap_x = if compact { 2. } else { 4. };
+    let pad_x = if vis.compact { 6. } else { 8. };
+    let gap_x = if vis.compact { 2. } else { 4. };
+    let capsule = floating && style == ResolvedChromeStyle::Floating;
+    let dock_slot = m.chrome.probes.dock_bounds.clone();
 
-    let rendered_rows: Vec<_> = bar
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(row_ix, items)| {
-            let children = render_bar_items(
-                model,
-                items,
-                bar_ctx,
-                t,
-                Some(window),
-                cx,
-                &format!("dk-{row_ix}"),
-            );
-            let timeline_only = items.len() == 1
-                && matches!(
-                    items[0],
-                    LayoutItem::Control {
-                        id: HostControlId::Timeline,
-                        ..
-                    }
-                );
+    let controls_children = dock::render_dock_controls_row(model, kind, style, vis, window, cx);
+    let controls_row = div()
+        .id("dock-row-controls")
+        .w_full()
+        .flex_1()
+        .min_h(t.control_h_md)
+        .px(px(pad_x))
+        .flex()
+        .items_center()
+        .gap(px(gap_x))
+        .children(controls_children);
+
+    let top_timeline_row = if !has_timeline {
+        None
+    } else if style == ResolvedChromeStyle::DualRow {
+        Some(
             div()
-                .id(("dock-row", row_ix))
+                .id("dock-row-timeline")
                 .w_full()
-                .when(timeline_only, |d| d.h(px(22.)).px(px(pad_x + 2.)))
-                .when(!timeline_only, |d| {
-                    d.flex_1().min_h(t.control_h_md).px(px(pad_x))
-                })
+                .h(px(22.))
+                .px(px(pad_x + 2.))
                 .flex()
                 .items_center()
-                .gap(px(gap_x))
-                .children(children)
-        })
-        .collect();
+                .child(timeline::render_timeline_inline(model, false, t, cx))
+                .into_any_element(),
+        )
+    } else if style == ResolvedChromeStyle::Floating {
+        Some(dock::render_floating_timeline_row(model, t, cx))
+    } else {
+        None
+    };
 
-    let timeline = show_seam_timeline.then(|| timeline::render_timeline(model, is_top, t, cx));
-    let capsule = floating && bar.floating_max_width.is_some();
+    let seam_timeline = show_seam_timeline.then(|| timeline::render_timeline(model, false, t, cx));
+    let floating_bg = if t.dock_bg.a < 0.99 {
+        t.dock_bg
+    } else {
+        t.overlay
+    };
 
     div()
         .relative()
@@ -162,22 +199,27 @@ pub(in crate::ui) fn render_dock(
         .justify_center()
         .when(capsule, |d| {
             d.rounded(t.radius_lg)
-                .bg(t.overlay)
+                .bg(floating_bg)
                 .border_1()
                 .border_color(t.line_strong)
         })
+        .when(floating && !capsule, |d| {
+            d.bg(floating_bg)
+                .when(!show_seam_timeline, |d| d.border_t_1().border_color(t.line))
+        })
         .when(!floating, |d| {
-            d.bg(t.dock_bg).when(!show_seam_timeline, |d| {
-                if is_top {
-                    d.border_b_1().border_color(t.line)
-                } else {
-                    d.border_t_1().border_color(t.line)
-                }
-            })
+            d.bg(t.dock_bg)
+                .when(!show_seam_timeline, |d| d.border_t_1().border_color(t.line))
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .children(rendered_rows)
-        .children(timeline)
+        .child(
+            canvas(move |b, _, _| dock_slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .children(top_timeline_row)
+        .child(controls_row)
+        .children(seam_timeline)
 }
 
 pub(super) fn render_volume(
@@ -202,6 +244,7 @@ pub(super) fn render_volume(
     let vol_slot = m.chrome.probes.vol_bounds.clone();
     let mute_hint = m.key_hint("toggle_mute");
     let vol_hint = m.key_hint("volume_up");
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
         .id("volume")
         .group("volume")
@@ -295,7 +338,7 @@ pub(super) fn render_volume(
                     div()
                         .w(px(26.))
                         .pl(px(2.))
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font)
                         .text_size(t.text_sm)
                         .text_color(if muted {
                             t.text_faint

@@ -19,7 +19,7 @@ use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
-use crate::theme::{FONT_MONO, FONT_UI, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocale) -> &'static str {
     let ctxs = entry.gpui_contexts(entry.default_key);
@@ -69,8 +69,7 @@ impl WindowShell {
                 target,
             } => {
                 let loc = self.ui_locale();
-                let other =
-                    super::super::strings::actions::describe_conflict(loc, &target, self.presets());
+                let other = super::super::strings::actions::describe_conflict(loc, &target);
                 let warn = s_ws::shortcut_conflict_msg(loc, &display, &other);
                 self.overlays.shortcut_conflict = Some(ShortcutConflictInfo {
                     message: warn.clone(),
@@ -116,11 +115,6 @@ fn recording_label(m: &WindowShell, rec: &str) -> String {
     let loc = m.ui_locale();
     if keymap::find_action(rec).is_some() {
         super::super::strings::actions::action_title(loc, rec).to_string()
-    } else if let Some(pid) = rec.strip_prefix("preset:") {
-        s_ws::switch_to_preset_title(
-            loc,
-            super::super::strings::presets::preset_name_by_id(loc, m.presets(), pid),
-        )
     } else if let Some(rest) = rec.strip_prefix("plugin:") {
         m.plugins()
             .commands()
@@ -408,14 +402,6 @@ fn conflict_banner(
                                         super::super::strings::actions::action_title(cur, id)
                                             .to_string()
                                     }
-                                    ConflictTarget::Preset(pid) => {
-                                        super::super::strings::presets::preset_name_by_id(
-                                            cur,
-                                            this.presets(),
-                                            pid,
-                                        )
-                                        .to_string()
-                                    }
                                     ConflictTarget::Plugin(pref) => pref.clone(),
                                     ConflictTarget::Other(other) => other.clone(),
                                     ConflictTarget::Reserved(_) => String::new(),
@@ -490,30 +476,6 @@ pub(super) fn settings_shortcuts(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let preset_rows: Vec<(String, String)> = m
-        .presets()
-        .list()
-        .iter()
-        .map(|p| {
-            (
-                format!("preset:{}", p.id),
-                s_ws::switch_to_preset_title(
-                    loc,
-                    super::super::strings::presets::preset_name(loc, p),
-                ),
-            )
-        })
-        .filter(|(id, title)| {
-            matches_shortcut_filter(
-                &filter_tokens,
-                id,
-                title,
-                s_ws::PRESET_SHORTCUT_KEYWORDS,
-                &m.keymap().effective_key(id),
-            )
-        })
-        .collect();
-
     let plugin_rows: Vec<(String, String)> = m
         .plugins()
         .commands()
@@ -547,6 +509,7 @@ pub(super) fn settings_shortcuts(
                 "Workspace".into(),
                 rec_str,
                 t,
+                cx,
             )
         }
     };
@@ -580,13 +543,13 @@ pub(super) fn settings_shortcuts(
                         entry.context.to_string(),
                         rec_str,
                         t,
+                        cx,
                     )
                 })),
             )
         })
         .collect();
-    let no_matches =
-        category_sections.is_empty() && preset_rows.is_empty() && plugin_rows.is_empty();
+    let no_matches = category_sections.is_empty() && plugin_rows.is_empty();
 
     let filter_bar = hstack(6.)
         .child(div().flex_1().min_w(px(0.)).child(render_text_field(
@@ -653,17 +616,6 @@ pub(super) fn settings_shortcuts(
             )
         })
         .children(category_sections)
-        .when(!preset_rows.is_empty(), |d| {
-            d.child(
-                rows_section(s_ws::preset_shortcuts_section(loc), t)
-                    .pt(px(4.))
-                    .children(
-                        preset_rows
-                            .into_iter()
-                            .map(custom_row(s_ws::preset_badge(loc))),
-                    ),
-            )
-        })
         .when(!plugin_rows.is_empty(), |d| {
             d.child(
                 rows_section(s_ws::plugin_shortcuts_section(loc), t)
@@ -687,8 +639,10 @@ fn render_shortcut_recorder_row(
     context_pred: String,
     active_recording: Option<&str>,
     t: ThemeTokens,
+    cx: &App,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
+    let fonts = ThemeFonts::of(cx);
     let is_recording = active_recording == Some(target_id.as_str());
     let is_overridden = m.keymap().is_overridden(&target_id);
     let effective = m.keymap().effective_key(&target_id);
@@ -734,7 +688,7 @@ fn render_shortcut_recorder_row(
                         .truncate()
                         .child(title),
                 )
-                .when_some(scope_tag, |d, tag| d.child(badge_pill(tag, false, t))),
+                .when_some(scope_tag, |d, tag| d.child(badge_pill(tag, false, t, cx))),
         )
         .child(
             div()
@@ -786,9 +740,9 @@ fn render_shortcut_recorder_row(
                         .rounded(t.radius_sm)
                         .cursor_pointer()
                         .font_family(if is_recording || !has_binding {
-                            FONT_UI
+                            fonts.ui
                         } else {
-                            FONT_MONO
+                            fonts.mono
                         })
                         .text_size(t.text_sm)
                         .bg(if is_recording {

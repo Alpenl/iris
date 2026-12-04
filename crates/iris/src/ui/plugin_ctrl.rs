@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 use iris_api::v2::Id;
 use iris_app::{PluginBatchOutcome, PluginSideEffect};
-use iris_core::preset::SidebarMode;
+use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
 use super::actions::{TakeScreenshot, ToggleFullscreen};
@@ -136,12 +136,6 @@ impl WindowShell {
                 PluginSideEffect::ToggleFullscreen => {
                     if let Some(w) = window.as_deref_mut() {
                         self.toggle_fullscreen(&ToggleFullscreen, w, cx);
-                        dirty = true;
-                    }
-                }
-                PluginSideEffect::ActivatePreset { id } => {
-                    if let Some(w) = window.as_deref_mut() {
-                        self.activate_preset(&id, w, cx);
                         dirty = true;
                     }
                 }

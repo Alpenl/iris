@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, RenderImage, SharedString};
 use iris_app::{ThumbnailCache, ViewTimerSlot, run_view_timer};
-use iris_core::preset::SidebarMode;
+use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
 use crate::assets::Icon;

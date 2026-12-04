@@ -18,7 +18,7 @@ use super::super::kit::text_field::FormEnterCallback;
 use super::super::kit::{hbetween, hstack, icon, surface_card, vstack};
 use super::super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, FONT_UI, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 mod controls;
 
@@ -265,6 +265,7 @@ fn render_pixel_grid_widget(
     (label, rows, copy_text, caption): (String, Vec<String>, Option<String>, Option<String>),
     loc: UiLocale,
     t: ThemeTokens,
+    mono_font: SharedString,
 ) -> AnyElement {
     let parsed = QrMatrix::from_lines(&rows);
     let copy_row = copy_text.filter(|s| !s.trim().is_empty()).map(|data| {
@@ -283,7 +284,7 @@ fn render_pixel_grid_widget(
         let url_txt = trunc_txt(data, t.text_xs, t.text_dim)
             .flex_1()
             .min_w(px(0.))
-            .font_family(FONT_MONO);
+            .font_family(mono_font);
         hbetween(8.).child(url_txt).child(btn)
     });
 
@@ -406,6 +407,7 @@ pub(super) fn render_plugin_widget(
 ) -> AnyElement {
     let is_modal = matches!(surface, WidgetSurface::Modal { .. });
     let loc = model.read(cx).ui_locale();
+    let fonts = ThemeFonts::of(cx);
     let ctx = WidgetCx {
         model,
         pid,
@@ -424,7 +426,7 @@ pub(super) fn render_plugin_widget(
     let content = match widget {
         Widget::Label { text, muted, mono } => {
             txt(text, t.text_sm, if muted { t.text_dim } else { t.text })
-                .font_family(if mono { FONT_MONO } else { FONT_UI })
+                .font_family(if mono { fonts.mono } else { fonts.ui })
                 .when(is_modal, |d| {
                     d.p(px(8.))
                         .rounded(t.radius_md)
@@ -443,7 +445,7 @@ pub(super) fn render_plugin_widget(
             .child(txt(label, t.text_sm, t.text_dim))
             .child(
                 txt(value, t.text_sm, if accent { t.accent } else { t.text })
-                    .font_family(FONT_MONO),
+                    .font_family(fonts.mono),
             )
             .into_any_element(),
 
@@ -625,6 +627,7 @@ pub(super) fn render_plugin_widget(
                 (label, rows, copy_text, caption),
                 loc,
                 t,
+                fonts.mono,
             )
         }
 

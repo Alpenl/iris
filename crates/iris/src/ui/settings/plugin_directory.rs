@@ -20,7 +20,7 @@ use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 const DIR_SEARCH_KEY: &str = "settings:plugin-dir-search";
 
@@ -29,6 +29,7 @@ pub(super) fn render_capability_audit_card(
     m: &WindowShell,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let groups = m.plugins().capability_audit_summary();
     let expanded = m.plugins().plugin_directory().audit_expanded;
@@ -40,6 +41,7 @@ pub(super) fn render_capability_audit_card(
                 s_ws::audit_group_badge(loc, g.group, g.entries.len()),
                 false,
                 t,
+                cx,
             )
             .into_any_element()
         })
@@ -58,7 +60,7 @@ pub(super) fn render_capability_audit_card(
                             .text_color(t.text)
                             .child(s_ws::audit_group_label(loc, bucket.group)),
                     )
-                    .child(badge_pill(count.to_string(), count > 0, t));
+                    .child(badge_pill(count.to_string(), count > 0, t, cx));
                 let items: Vec<AnyElement> = if bucket.entries.is_empty() {
                     vec![
                         div()
@@ -77,7 +79,7 @@ pub(super) fn render_capability_audit_card(
                                 &entry.plugin_name,
                                 entry.enabled,
                             );
-                            badge_pill(label, entry.enabled && !entry.official, t)
+                            badge_pill(label, entry.enabled && !entry.official, t, cx)
                                 .into_any_element()
                         })
                         .collect()
@@ -195,6 +197,7 @@ pub(super) fn render_plugin_directory_card(
                                 s_ws::plugin_dir_updated_label(loc, &date),
                                 false,
                                 t,
+                                cx,
                             ))
                         }),
                 )
@@ -341,6 +344,7 @@ pub(super) fn render_plugin_directory_card(
     } else {
         let host_ver = env!("CARGO_PKG_VERSION");
         let prefer_en = loc == UiLocale::En;
+        let mono_font = ThemeFonts::of(cx).mono;
         let entry_cards = entries.into_iter().enumerate().map(|(ix, entry)| {
             let installed = installed_ids.contains(&entry.id);
             let compatible = entry.is_compatible_with_host(host_ver);
@@ -351,14 +355,15 @@ pub(super) fn render_plugin_directory_card(
             let perm_pills: Vec<AnyElement> = entry
                 .permissions_hint
                 .iter()
-                .map(|cap| badge_pill(capability_label(loc, *cap), false, t).into_any_element())
+                .map(|cap| badge_pill(capability_label(loc, *cap), false, t, cx).into_any_element())
                 .collect();
 
             let action_el: AnyElement = if installed {
-                badge_pill(s_ws::plugin_dir_installed_badge(loc), true, t).into_any_element()
+                badge_pill(s_ws::plugin_dir_installed_badge(loc), true, t, cx).into_any_element()
             } else if !compatible {
                 let req = min_ver.as_deref().unwrap_or("?");
-                badge_pill(s_ws::plugin_dir_requires_version(loc, req), false, t).into_any_element()
+                badge_pill(s_ws::plugin_dir_requires_version(loc, req), false, t, cx)
+                    .into_any_element()
             } else {
                 chip_button(
                     ("plugin-dir-install", ix),
@@ -403,6 +408,7 @@ pub(super) fn render_plugin_directory_card(
                                     s_ws::plugin_dir_kind_label(loc, entry.kind),
                                     false,
                                     t,
+                                    cx,
                                 ))
                                 .when_some(entry.author, |d, author| {
                                     d.child(
@@ -423,7 +429,7 @@ pub(super) fn render_plugin_directory_card(
                 )
                 .child(
                     div()
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font.clone())
                         .text_size(t.text_xs)
                         .text_color(t.text_faint)
                         .truncate()

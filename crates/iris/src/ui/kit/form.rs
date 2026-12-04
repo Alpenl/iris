@@ -10,7 +10,7 @@ use iris_core::locale::UiLocale;
 
 use super::icon;
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(in crate::ui) fn setting_row(
     title: impl Into<SharedString>,
@@ -198,15 +198,18 @@ pub(in crate::ui) fn segmented<V: 'static, T: Copy + PartialEq + 'static>(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn stepper_box(
     dec_id: impl Into<ElementId>,
     inc_id: impl Into<ElementId>,
     display: impl Into<SharedString>,
     bg: Rgba,
     t: ThemeTokens,
+    cx: &App,
     on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let mono_font = ThemeFonts::of(cx).mono;
     let step_btn = |btn_id: ElementId, glyph: Icon, right_border: bool| {
         div()
             .id(btn_id)
@@ -237,7 +240,7 @@ pub(in crate::ui) fn stepper_box(
                 .px(px(7.))
                 .flex()
                 .justify_center()
-                .font_family(FONT_MONO)
+                .font_family(mono_font)
                 .text_size(t.text_sm)
                 .text_color(t.text)
                 .child(display.into()),
@@ -252,6 +255,7 @@ pub(in crate::ui) fn stepper_for(
     can_reset: bool,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
     on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_reset: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -284,6 +288,7 @@ pub(in crate::ui) fn stepper_for(
             display,
             t.window_bg,
             t,
+            cx,
             on_dec,
             on_inc,
         ))

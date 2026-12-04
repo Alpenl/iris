@@ -10,7 +10,7 @@ use iris_core::library::Kind;
 
 use super::{badge_pill, icon};
 use crate::assets::Icon;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 const ROW_GROUP: &str = "media-list-row";
 const SCROLLBAR_GROUP: &str = "iris-vscroll";
@@ -46,6 +46,7 @@ pub(in crate::ui) fn kind_glyph(kind: Kind) -> Icon {
 }
 
 /// Single-line selectable list row with unified right-side `t.accent` checkmark.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn select_row(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -54,7 +55,9 @@ pub(in crate::ui) fn select_row(
     kb_focused: bool,
     mono: bool,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
         .id(id)
         .relative()
@@ -68,7 +71,7 @@ pub(in crate::ui) fn select_row(
         .gap(px(8.))
         .cursor_pointer()
         .text_size(t.text_md)
-        .when(mono, |d| d.font_family(FONT_MONO))
+        .when(mono, |d| d.font_family(mono_font.clone()))
         .when(kb_focused, |d| {
             d.bg(if active { t.selected } else { t.hover })
                 .text_color(t.text)
@@ -91,7 +94,7 @@ pub(in crate::ui) fn select_row(
                 .when_some(trailing_meta.filter(|s| !s.is_empty()), |d, meta| {
                     d.child(
                         div()
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font)
                             .text_size(t.text_xs)
                             .text_color(t.text_faint)
                             .child(meta),
@@ -109,8 +112,10 @@ pub(in crate::ui) fn folder_row(
     subtitle: Option<SharedString>,
     kb_focused: bool,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
     let glyph = if is_up { Icon::ArrowUp } else { Icon::Folder };
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
         .id(id)
         .relative()
@@ -145,7 +150,7 @@ pub(in crate::ui) fn folder_row(
             d.child(
                 div()
                     .flex_none()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
                     .child(sub),
@@ -170,7 +175,9 @@ pub(in crate::ui) fn media_row(
     id: impl Into<ElementId>,
     spec: MediaRowSpec,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
+    let mono_font = ThemeFonts::of(cx).mono;
     let glyph = if spec.is_current {
         Icon::Play
     } else {
@@ -238,14 +245,14 @@ pub(in crate::ui) fn media_row(
                 .text_size(t.text_md)
                 .child(spec.title),
         )
-        .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t)))
+        .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t, cx)))
         .when_some(
             spec.meta.filter(|m| !m.is_empty() && !spec.is_live),
             |d, meta| {
                 d.child(
                     div()
                         .flex_none()
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font)
                         .text_size(t.text_xs)
                         .text_color(t.text_faint)
                         .child(meta),

@@ -1,7 +1,7 @@
 //! Floating menus anchored directly to their trigger buttons (`t.radius_lg`),
-//! plus playback speed and stream quality variant popovers.
+//! plus playback speed, stream quality variant, and plugin toolbar overflow popovers.
 
-mod more_and_presets;
+mod more;
 mod tracks;
 
 use gpui::{
@@ -10,31 +10,39 @@ use gpui::{
 };
 use iris_core::library::Kind;
 use iris_core::player::{SPEED_STEPS, TrackKind};
-use iris_core::preset::PresetCaptureScope;
 
 use super::WindowShell;
 use super::actions::{
     AddTimeMarker, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip, ToggleInfo, ToggleSlideshow,
     ToggleVFlip,
 };
-use super::kit::list_row::select_row;
+use super::controls::MAX_VISIBLE_TOOLBAR_BUTTONS;
+use super::kit::list_row::{select_row, with_kb_focus_ring};
+use super::kit::modal::menu_row;
 use super::nav::ListCursor;
-use super::state::{BuiltinDialog, PopoverKind, SettingsTab};
+use super::state::PopoverKind;
 use super::views::model_listener;
-use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
+use crate::assets::Icon;
+use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 enum PopoverAction {
     ToggleSubtitles,
     SelectSubtitle(i64),
     LoadExternalSubtitle,
     SelectAudioTrack(i64),
-    SelectAudioDevice { name: String, osd_label: String },
+    SelectAudioDevice {
+        name: String,
+        osd_label: String,
+    },
     SetSpeed(f64),
-    SelectVariant { id: String, label: String },
-    ActivatePreset(String),
-    SaveNewPreset,
-    UpdateCurrentPreset(String),
-    ManagePresets,
+    SelectVariant {
+        id: String,
+        label: String,
+    },
+    PluginToolbar {
+        plugin_id: String,
+        action_id: String,
+    },
     ToggleSlideshow,
     RotateCw,
     ToggleHFlip,
@@ -55,7 +63,9 @@ pub(super) fn popover_header(
     title: &'static str,
     hint: Option<SharedString>,
     t: ThemeTokens,
+    cx: &App,
 ) -> impl IntoElement {
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
         .min_h(px((f32::from(t.control_h_sm) + 6.).max(28.)))
         .flex_none()
@@ -75,7 +85,7 @@ pub(super) fn popover_header(
         .when_some(hint, |d, hint| {
             d.child(
                 div()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font)
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
                     .child(hint),
@@ -92,16 +102,18 @@ pub(super) fn render_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
+    let mono_font = ThemeFonts::of(cx).mono;
 
     let base_pop_w: f32 = match kind {
         PopoverKind::Speed => 172.,
         PopoverKind::Variants => 204.,
+        PopoverKind::PluginOverflow => 236.,
         PopoverKind::More => 276.,
         PopoverKind::Subtitles | PopoverKind::Audio => 284.,
-        PopoverKind::Presets => 304.,
     };
     let base_max_h: f32 = match kind {
-        PopoverKind::More | PopoverKind::Audio | PopoverKind::Presets => 440.,
+        PopoverKind::More | PopoverKind::Audio => 440.,
+        PopoverKind::PluginOverflow => 320.,
         _ => 360.,
     };
 
@@ -110,12 +122,8 @@ pub(super) fn render_popover(
     let vh = f32::from(win_sz.height);
     let pop_w = base_pop_w.min((vw - 16.).max(140.));
 
-    let anchor = if kind == PopoverKind::Presets && fullscreen {
-        None
-    } else {
-        m.popover_anchor(kind)
-    };
-    let is_top_anchored = anchor.map_or(kind == PopoverKind::Presets, |ab| {
+    let anchor = m.popover_anchor(kind);
+    let is_top_anchored = anchor.is_some_and(|ab| {
         let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
         center_y < vh * 0.5
     });
@@ -138,7 +146,7 @@ pub(super) fn render_popover(
         (top, base_max_h.min((vh - top - 8.).max(96.)))
     } else {
         let bottom = anchor.map_or_else(
-            || f32::from(t.dock_h) + 8.,
+            || m.effective_dock_height(t).max(f32::from(t.dock_h)) + 8.,
             |ab| (vh - f32::from(ab.origin.y) + 6.).max(8.),
         );
         (bottom, base_max_h.min((vh - bottom - 8.).max(96.)))
@@ -148,15 +156,17 @@ pub(super) fn render_popover(
         PopoverKind::Subtitles => tracks::render_sub_popover(model, t, cx).into_any_element(),
         PopoverKind::Audio => tracks::render_audio_popover(model, t, cx).into_any_element(),
         PopoverKind::Speed => render_speed_popover(model, t, cx).into_any_element(),
-        PopoverKind::More => more_and_presets::render_more_popover(model, t, cx).into_any_element(),
-        PopoverKind::Presets => {
-            more_and_presets::render_presets_popover(model, t, cx).into_any_element()
-        }
+        PopoverKind::More => more::render_more_popover(model, t, window, cx).into_any_element(),
         PopoverKind::Variants => render_variants_popover(model, t, cx).into_any_element(),
+        PopoverKind::PluginOverflow => {
+            render_plugin_overflow_popover(model, t, cx).into_any_element()
+        }
     };
 
-    let kb_bar = if matches!(kind, PopoverKind::Speed | PopoverKind::Variants)
-        || m.overlays.popover_index.is_none()
+    let kb_bar = if matches!(
+        kind,
+        PopoverKind::Speed | PopoverKind::Variants | PopoverKind::PluginOverflow
+    ) || m.overlays.popover_index.is_none()
     {
         None
     } else {
@@ -206,7 +216,7 @@ pub(super) fn render_popover(
                     .child(
                         div()
                             .flex_none()
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font)
                             .text_size(t.text_xs)
                             .text_color(t.accent)
                             .child(format!("{}/{total} · Enter", ix + 1)),
@@ -326,45 +336,21 @@ impl WindowShell {
                     }
                 }
             }
-            PopoverKind::Presets => {
-                let active_id = if self.settings().active_preset.trim().is_empty() {
-                    "default".to_string()
-                } else {
-                    self.settings().active_preset.clone()
-                };
-                let active_is_custom = self.presets().get(&active_id).is_some_and(|p| !p.builtin);
-                for p in self.presets().list() {
+            PopoverKind::PluginOverflow => {
+                for (pid, btn) in self
+                    .plugins()
+                    .toolbar_buttons()
+                    .into_iter()
+                    .skip(MAX_VISIBLE_TOOLBAR_BUTTONS)
+                {
                     out.push(PopoverEntry {
-                        label: super::strings::presets::preset_name(loc, p)
-                            .to_string()
-                            .into(),
-                        action: PopoverAction::ActivatePreset(p.id.clone()),
+                        label: btn.label.clone().into(),
+                        action: PopoverAction::PluginToolbar {
+                            plugin_id: pid.to_string(),
+                            action_id: btn.action_id.clone(),
+                        },
                     });
                 }
-                out.push(PopoverEntry {
-                    label: loc
-                        .pick(
-                            "+ 将当前状态保存为新预设…",
-                            "+ Save Current State as New Preset…",
-                        )
-                        .into(),
-                    action: PopoverAction::SaveNewPreset,
-                });
-                if active_is_custom {
-                    out.push(PopoverEntry {
-                        label: loc
-                            .pick(
-                                "↻ 将当前变更更新到此预设",
-                                "↻ Update This Preset from Current",
-                            )
-                            .into(),
-                        action: PopoverAction::UpdateCurrentPreset(active_id),
-                    });
-                }
-                out.push(PopoverEntry {
-                    label: loc.pick("管理全部预设…", "Manage All Presets…").into(),
-                    action: PopoverAction::ManagePresets,
-                });
             }
             PopoverKind::More => {
                 let session = self.playback_view();
@@ -492,23 +478,13 @@ impl WindowShell {
                 self.show_osd(format!("{} · {label}", loc.pick("清晰度", "Quality")), cx);
                 self.notify_ui(cx);
             }
-            PopoverAction::ActivatePreset(id) => {
-                self.overlays.popover_index = None;
-                self.activate_preset(&id, window, cx);
-            }
-            PopoverAction::SaveNewPreset => {
-                let scope = PresetCaptureScope::default();
-                self.open_builtin_dialog(BuiltinDialog::SavePreset { scope }, window, cx);
-            }
-            PopoverAction::UpdateCurrentPreset(id) => {
+            PopoverAction::PluginToolbar {
+                plugin_id,
+                action_id,
+            } => {
                 self.overlays.popover = None;
                 self.overlays.popover_index = None;
-                let scope = PresetCaptureScope::default();
-                self.update_preset_from_current(&id, scope, window, cx);
-            }
-            PopoverAction::ManagePresets => {
-                self.overlays.open_settings(Some(SettingsTab::Presets));
-                self.notify_ui(cx);
+                self.invoke_plugin_action(&plugin_id, &action_id, window, cx);
             }
             PopoverAction::ToggleSlideshow => {
                 self.overlays.popover = None;
@@ -608,6 +584,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
             kb_focus,
             true,
             t,
+            cx,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             let out = this.app.playback_mut().set_speed(speed);
@@ -628,6 +605,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
             loc.pick("播放速度", "Playback Speed"),
             speed_hint,
             t,
+            cx,
         ))
         .child(
             div()
@@ -672,6 +650,7 @@ fn render_variants_popover(
             kb_focus,
             true,
             t,
+            cx,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             let loc = this.ui_locale();
@@ -692,6 +671,7 @@ fn render_variants_popover(
             loc.pick("清晰度与线路", "Quality & Stream"),
             None,
             t,
+            cx,
         ))
         .child(
             div()
@@ -715,6 +695,87 @@ fn render_variants_popover(
                                 "当前流没有可切换的清晰度档位",
                                 "No switchable quality variants for this stream",
                             )),
+                    )
+                }),
+        )
+}
+
+fn render_plugin_overflow_popover(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let focused_ix = m.overlays.popover_index;
+    let items: Vec<(String, iris_api::ToolbarButton)> = m
+        .plugins()
+        .toolbar_buttons()
+        .into_iter()
+        .skip(MAX_VISIBLE_TOOLBAR_BUTTONS)
+        .map(|(pid, b)| (pid.to_string(), b.clone()))
+        .collect();
+    let empty = items.is_empty();
+
+    let rows = items.into_iter().enumerate().map(|(ix, (pid, btn))| {
+        let kb_focused = focused_ix == Some(ix);
+        let glyph = btn
+            .icon
+            .as_deref()
+            .and_then(Icon::from_name)
+            .or(Some(Icon::Puzzle));
+        let stable_id = SharedString::from(format!("plugin-tb-ov:{pid}:{}", btn.id));
+        let act = btn.action_id;
+        with_kb_focus_ring(
+            menu_row(
+                stable_id,
+                glyph,
+                btn.label,
+                None,
+                btn.active || btn.accent,
+                t,
+                cx,
+            ),
+            kb_focused,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.overlays.popover = None;
+            this.overlays.popover_index = None;
+            this.invoke_plugin_action(&pid, &act, w, cx);
+        }))
+    });
+
+    div()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(popover_header(
+            loc.pick("更多插件工具栏", "More Plugin Actions"),
+            None,
+            t,
+            cx,
+        ))
+        .child(
+            div()
+                .id("plugin-overflow-list")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .children(rows)
+                .when(empty, |d| {
+                    d.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(8.))
+                            .text_size(t.text_sm)
+                            .text_color(t.text_faint)
+                            .child(loc.pick("没有更多插件按钮", "No overflow plugin buttons")),
                     )
                 }),
         )

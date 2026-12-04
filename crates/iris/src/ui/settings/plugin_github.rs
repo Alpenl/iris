@@ -2,7 +2,8 @@
 //! and escalated-permission review button for plugin cards in Settings -> Plugins.
 
 use gpui::{
-    AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    px,
 };
 use iris_app::PluginGithubCardState;
 use iris_core::locale::UiLocale;
@@ -13,8 +14,9 @@ use super::super::kit::form::chip_button;
 use super::super::kit::{badge_pill, hbetween, hstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_plugin_github_row(
     model: &Entity<WindowShell>,
     card_ix: usize,
@@ -23,6 +25,7 @@ pub(super) fn render_plugin_github_row(
     card_state: Option<PluginGithubCardState>,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let repo_url = gh.repo_html_url();
     let spec_label = gh.spec_label();
@@ -54,6 +57,7 @@ pub(super) fn render_plugin_github_row(
                 s_ws::plugin_gh_pending_idle_badge(loc, &version),
                 true,
                 t,
+                cx,
             ));
         }
         None => {
@@ -106,7 +110,7 @@ pub(super) fn render_plugin_github_row(
     if let Some(tag) = release_tag {
         left = left.child(
             div()
-                .font_family(FONT_MONO)
+                .font_family(ThemeFonts::of(cx).mono)
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .truncate()

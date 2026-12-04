@@ -4,7 +4,7 @@
 //! `#[cfg]` branches in the UI layer.
 
 use gpui::{
-    AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    AnyElement, App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px,
 };
 use iris_core::library::media_extensions;
@@ -17,14 +17,16 @@ use super::super::kit::{
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::platform::{self, FileAssociationStatus, FileAssociationSupport};
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(super) fn render_file_associations_section(
     model: &Entity<WindowShell>,
     status: Option<&FileAssociationStatus>,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
+    let mono_font = ThemeFonts::of(cx).mono;
     let ext_count = media_extensions().count();
     let body: AnyElement = match platform::file_association_support() {
         FileAssociationSupport::Windows => {
@@ -138,7 +140,7 @@ pub(super) fn render_file_associations_section(
                                 .text_color(t.text)
                                 .child(s_str::file_assoc_win_row_title(loc)),
                         )
-                        .child(badge_pill(badge_text, badge_accent, t)),
+                        .child(badge_pill(badge_text, badge_accent, t, cx)),
                 )
                 .child(
                     div()
@@ -150,7 +152,7 @@ pub(super) fn render_file_associations_section(
                     d.child(
                         div()
                             .min_w(px(0.))
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font)
                             .text_size(t.text_xs)
                             .text_color(t.text_faint)
                             .truncate()
@@ -169,7 +171,7 @@ pub(super) fn render_file_associations_section(
                             .text_color(t.text)
                             .child(s_str::file_assoc_macos_row_title(loc)),
                     )
-                    .child(badge_pill(s_str::file_assoc_macos_badge(loc), false, t)),
+                    .child(badge_pill(s_str::file_assoc_macos_badge(loc), false, t, cx)),
             )
             .child(
                 div()

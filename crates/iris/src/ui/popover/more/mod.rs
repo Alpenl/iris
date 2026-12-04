@@ -1,18 +1,19 @@
-//! "More" visual tools popover (aspect ratio via `kit::form::segmented`,
-//! 4-channel video EQ via `kit::form::stepper`, transform/screenshot rows via
-//! `kit::modal::menu_row`, and chapter list) plus titlebar workspace presets.
+//! "More" visual tools popover: dynamic narrow-window Overflow Controls section (synced
+//! with `DockVisibility::for_width`), aspect ratio & deinterlace, 4-channel video EQ,
+//! photo slideshow, transform/screenshot rows, and chapter list.
+
+mod sections;
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_app::playback::{deinterlace_label_for, video_eq_profile_label_for};
+use iris_app::playback::deinterlace_label_for;
 use iris_app::{
     EqChannel, PlaybackActionOutcome, SlideshowContext, SlideshowInterval, SlideshowTick, UiLocale,
 };
 use iris_core::library::Kind;
 use iris_core::player::{AspectMode, Chapter, format_time};
-use iris_core::preset::PresetCaptureScope;
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
 use super::super::WindowShell;
@@ -20,17 +21,16 @@ use super::super::actions::{
     AddTimeMarker, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip, ToggleInfo, ToggleSlideshow,
     ToggleVFlip,
 };
-use super::super::kit::form::{chip_button, segmented, stepper_for};
+use super::super::controls::DockOverflowControl;
+use super::super::kit::form::segmented;
 use super::super::kit::list_row::select_row;
 use super::super::kit::modal::menu_row;
-use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, icon, vstack,
-};
-use super::super::state::{BuiltinDialog, SettingsTab};
+use super::super::kit::{badge_pill, hbetween, hstack, icon, vstack};
 use super::super::views::model_listener;
 use super::popover_header;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
+use sections::{render_eq_section, render_overflow_section};
 
 const EQ_ROW_IDS: [&str; 4] = ["eq-bri", "eq-con", "eq-sat", "eq-gam"];
 
@@ -210,113 +210,13 @@ impl WindowShell {
     }
 }
 
-fn render_eq_section(
-    model: &Entity<WindowShell>,
-    eq_rows: [(&'static str, EqChannel, i64); 4],
-    eq_dirty: bool,
-    active_profile: Option<VideoEqProfile>,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> AnyElement {
-    let header = hbetween(6.)
-        .child(
-            hstack(6.)
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(icon(Icon::Sliders, 12., t.text_faint))
-                .child(loc.pick("画面均衡器", "Video Equalizer")),
-        )
-        .child(
-            div()
-                .id("eq-reset-all")
-                .text_size(t.text_xs)
-                .text_color(if eq_dirty { t.accent } else { t.text_faint })
-                .cursor_pointer()
-                .hover(|s| s.text_color(t.text))
-                .child(loc.pick("重置均衡", "Reset EQ"))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().reset_video_eq();
-                    this.apply_video_eq(out, cx);
-                })),
-        );
-
-    let profile_chips = div().flex().flex_wrap().gap(px(4.)).children(
-        VideoEqProfile::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, profile)| {
-                let active = active_profile == Some(profile);
-                chip_button(
-                    ("eq-profile", i),
-                    video_eq_profile_label_for(loc, profile),
-                    active,
-                    t,
-                )
-                .px(px(6.))
-                .text_size(t.text_xs)
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    let out = this.app.playback_mut().apply_video_eq_profile(profile);
-                    this.apply_video_eq(out, cx);
-                }))
-            }),
-    );
-
-    let channels: Vec<AnyElement> = eq_rows
-        .into_iter()
-        .map(|(id, ch, val)| {
-            let disp = if val == 0 {
-                "0".into()
-            } else {
-                format!("{val:+}")
-            };
-            hbetween(8.)
-                .min_h(t.control_h_sm)
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(if val != 0 { t.text } else { t.text_muted })
-                        .child(ch.label_for(loc)),
-                )
-                .child(stepper_for(
-                    id,
-                    disp,
-                    val != 0,
-                    loc,
-                    t,
-                    model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().step_video_eq(ch, -5);
-                        this.apply_video_eq(out, cx);
-                    }),
-                    model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().step_video_eq(ch, 5);
-                        this.apply_video_eq(out, cx);
-                    }),
-                    model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().set_video_eq(ch, 0);
-                        this.apply_video_eq(out, cx);
-                    }),
-                ))
-                .into_any_element()
-        })
-        .collect();
-
-    vstack(5.)
-        .px(px(10.))
-        .py(px(8.))
-        .border_b_1()
-        .border_color(t.line)
-        .child(header)
-        .child(profile_chips)
-        .children(channels)
-        .into_any_element()
-}
-
 fn render_chapter_section(
     model: &Entity<WindowShell>,
     chapters: Vec<Chapter>,
     current_ch: i64,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let rows: Vec<AnyElement> = chapters
         .into_iter()
@@ -331,6 +231,7 @@ fn render_chapter_section(
                 false,
                 false,
                 t,
+                cx,
             )
             .text_size(t.text_sm)
             .on_click(model_listener(model, move |this, _, _, cx| {
@@ -369,6 +270,7 @@ fn render_chapter_section(
 pub(super) fn render_more_popover(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
@@ -378,10 +280,11 @@ pub(super) fn render_more_popover(
     let aspect = state.aspect;
     let (hflip, vflip) = session.display_flips();
     let (chapters, current_ch) = (state.chapters.clone(), state.current_chapter);
-    let is_video = session.kind() == Some(Kind::Video);
-    let is_photo = session.kind() == Some(Kind::Photo);
-    let is_visual = matches!(session.kind(), Some(Kind::Video | Kind::Photo));
-    let can_jump_time = matches!(session.kind(), Some(Kind::Video | Kind::Audio))
+    let kind = session.kind();
+    let is_video = kind == Some(Kind::Video);
+    let is_photo = kind == Some(Kind::Photo);
+    let is_visual = matches!(kind, Some(Kind::Video | Kind::Photo));
+    let can_jump_time = matches!(kind, Some(Kind::Video | Kind::Audio))
         && state.loaded
         && !state.is_live
         && state.duration.is_finite()
@@ -402,37 +305,52 @@ pub(super) fn render_more_popover(
     let deinterlace = m.settings().deinterlace;
     let info_open = m.overlays.info_open;
 
-    let eq_sec =
-        is_visual.then(|| render_eq_section(model, eq_rows, eq_dirty, active_eq_profile, loc, t));
-    let ch_sec =
-        (!chapters.is_empty()).then(|| render_chapter_section(model, chapters, current_ch, loc, t));
+    let overflow = kind
+        .and_then(|k| {
+            m.current_dock_visibility(window)
+                .map(|vis| vis.overflow_controls(k))
+        })
+        .unwrap_or_default();
+    let has_ov_rot = overflow.contains(&DockOverflowControl::PhotoRotateCw);
+    let has_ov_hflip = overflow.contains(&DockOverflowControl::PhotoFlipH);
+    let has_ov_info = overflow.contains(&DockOverflowControl::MediaInfo);
+
+    let overflow_sec = render_overflow_section(model, &overflow, t, cx);
+    let eq_sec = is_visual
+        .then(|| render_eq_section(model, eq_rows, eq_dirty, active_eq_profile, loc, t, cx));
+    let ch_sec = (!chapters.is_empty())
+        .then(|| render_chapter_section(model, chapters, current_ch, loc, t, cx));
     let act = |id: &'static str, lbl: &'static str, hint: &str, on: bool| {
-        menu_row(id, None, lbl, m.key_hint(hint), on, t)
+        menu_row(id, None, lbl, m.key_hint(hint), on, t, cx)
     };
     let actions = vstack(0.)
         .p(px(4.))
-        .child(
-            act(
-                "more-rot",
-                super::super::strings::actions::action_title(loc, "rotate_cw"),
-                "rotate_cw",
-                false,
+        .when(!has_ov_rot, |d| {
+            d.child(
+                act(
+                    "more-rot",
+                    super::super::strings::actions::action_title(loc, "rotate_cw"),
+                    "rotate_cw",
+                    false,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.rotate_cw(&RotateCw, w, cx);
+                })),
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.rotate_cw(&RotateCw, w, cx);
-            })),
-        )
-        .child(
-            act(
-                "more-hflip",
-                super::super::strings::actions::action_title(loc, "toggle_hflip"),
-                "toggle_hflip",
-                hflip,
+        })
+        .when(!has_ov_hflip, |d| {
+            d.child(
+                act(
+                    "more-hflip",
+                    super::super::strings::actions::action_title(loc, "toggle_hflip"),
+                    "toggle_hflip",
+                    hflip,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_hflip(&ToggleHFlip, w, cx);
+                })),
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_hflip(&ToggleHFlip, w, cx);
-            })),
-        )
+        })
         .child(
             act(
                 "more-vflip",
@@ -486,19 +404,21 @@ pub(super) fn render_more_popover(
                 })),
             )
         })
-        .child(
-            act(
-                "more-info",
-                super::super::strings::chrome::media_info_label(loc),
-                "toggle_info",
-                info_open,
+        .when(!has_ov_info, |d| {
+            d.child(
+                act(
+                    "more-info",
+                    super::super::strings::chrome::media_info_label(loc),
+                    "toggle_info",
+                    info_open,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.overlays.popover = None;
+                    this.toggle_info(&ToggleInfo, w, cx);
+                    this.notify_ui(cx);
+                })),
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.popover = None;
-                this.toggle_info(&ToggleInfo, w, cx);
-                this.notify_ui(cx);
-            })),
-        );
+        });
 
     let aspect_opts = aspect_options(loc);
     let deinterlace_opts = deinterlace_options(loc);
@@ -568,7 +488,7 @@ pub(super) fn render_more_popover(
                             .child(loc.pick("照片幻灯片", "Photo Slideshow")),
                     )
                     .when(ss_active, |d| {
-                        d.child(badge_pill(loc.pick("运行中", "Active"), true, t))
+                        d.child(badge_pill(loc.pick("运行中", "Active"), true, t, cx))
                     }),
             )
             .child(
@@ -583,6 +503,7 @@ pub(super) fn render_more_popover(
                     m.key_hint("toggle_slideshow"),
                     ss_active,
                     t,
+                    cx,
                 )
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.overlays.popover = None;
@@ -609,6 +530,7 @@ pub(super) fn render_more_popover(
             loc.pick("画面与工具", "Video & Tools"),
             None,
             t,
+            cx,
         ))
         .child(
             vstack(0.)
@@ -616,180 +538,11 @@ pub(super) fn render_more_popover(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .children(overflow_sec)
                 .children(aspect_sec)
                 .children(slideshow_sec)
                 .children(eq_sec)
                 .child(actions)
                 .children(ch_sec),
-        )
-}
-
-pub(super) fn render_presets_popover(
-    model: &Entity<WindowShell>,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let active_id = if m.settings().active_preset.trim().is_empty() {
-        "default".to_string()
-    } else {
-        m.settings().active_preset.clone()
-    };
-    let active_is_custom = m.presets().get(&active_id).is_some_and(|p| !p.builtin);
-    let presets: Vec<_> = m.presets().list().to_vec();
-    let cycle_hint = m
-        .key_hint("cycle_preset")
-        .map(|k| SharedString::from(format!("{k} {}", loc.pick("循环切换", "Cycle"))));
-    let update_id = active_id.clone();
-
-    let rows: Vec<AnyElement> = presets
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let active = p.id == active_id;
-            let name = super::super::strings::presets::preset_name(loc, &p).to_string();
-            let desc = super::super::strings::presets::preset_description(loc, &p).to_string();
-            let (pid, builtin) = (p.id, p.builtin);
-            let title_col = if active { t.text } else { t.text_muted };
-            div()
-                .id(("preset-row", i))
-                .px(px(10.))
-                .py(px(6.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(t.selected))
-                .when(!active, |d| d.hover(|s| s.bg(t.hover)))
-                .child(
-                    vstack(2.)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            hstack(6.)
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .text_size(t.text_md)
-                                        .text_color(title_col)
-                                        .child(name),
-                                )
-                                .child(badge_pill(
-                                    if builtin {
-                                        loc.pick("内置", "Built-in")
-                                    } else {
-                                        loc.pick("自定义", "Custom")
-                                    },
-                                    !builtin,
-                                    t,
-                                )),
-                        )
-                        .when(!desc.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .truncate()
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_dim)
-                                    .child(desc),
-                            )
-                        }),
-                )
-                .when(active, |d| d.child(icon(Icon::Check, 12., t.accent)))
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.activate_preset(&pid, w, cx);
-                }))
-                .into_any_element()
-        })
-        .collect();
-
-    // The variant owns the hover style: gpui debug builds abort when `.hover`
-    // is set twice on one element (#83).
-    let fbtn = |id: &'static str, label: &'static str, accent: bool| {
-        let variant = if accent {
-            ButtonVariant::GhostAccent
-        } else {
-            ButtonVariant::Ghost
-        };
-        button(id, label, variant, ButtonSize::Sm, t)
-            .w_full()
-            .justify_start()
-            .px(px(10.))
-            .rounded(px(0.))
-    };
-
-    vstack(0.)
-        .w_full()
-        .flex_1()
-        .min_h(px(0.))
-        .child(popover_header(
-            loc.pick("工作区预设", "Workspace Presets"),
-            cycle_hint,
-            t,
-        ))
-        .child(
-            vstack(0.)
-                .id("presets-list")
-                .flex_1()
-                .min_h(px(0.))
-                .max_h(px(280.))
-                .overflow_y_scroll()
-                .py(px(4.))
-                .children(rows),
-        )
-        .child(
-            vstack(0.)
-                .flex_none()
-                .border_t_1()
-                .border_color(t.line)
-                .py(px(4.))
-                .child(
-                    fbtn(
-                        "preset-save-new",
-                        loc.pick(
-                            "+ 将当前状态保存为新预设…",
-                            "+ Save Current State as New Preset…",
-                        ),
-                        true,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        let scope = PresetCaptureScope::default();
-                        this.open_builtin_dialog(BuiltinDialog::SavePreset { scope }, w, cx);
-                    })),
-                )
-                .when(active_is_custom, |d| {
-                    d.child(
-                        fbtn(
-                            "preset-update-cur",
-                            loc.pick(
-                                "↻ 将当前变更更新到此预设",
-                                "↻ Update This Preset from Current",
-                            ),
-                            false,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
-                                this.overlays.popover = None;
-                                let scope = PresetCaptureScope::default();
-                                this.update_preset_from_current(&update_id, scope, w, cx);
-                            },
-                        )),
-                    )
-                })
-                .child(
-                    fbtn(
-                        "preset-manage-all",
-                        loc.pick("管理全部预设…", "Manage All Presets…"),
-                        false,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.overlays.open_settings(Some(SettingsTab::Presets));
-                        this.notify_ui(cx);
-                    })),
-                ),
         )
 }

@@ -18,8 +18,10 @@ use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::{panel_header, surface_card, tip};
 use super::views::model_listener;
-use crate::theme::{FONT_MONO, ThemeTokens};
+use crate::theme::{ThemeFonts, ThemeTokens};
 use widgets::{WidgetSurface, render_plugin_widget};
+
+pub(in crate::ui) const MAX_VISIBLE_STATUS_BADGES: usize = 2;
 
 pub(in crate::ui) fn render_plugin_status_slot(
     model: &Entity<WindowShell>,
@@ -37,47 +39,82 @@ pub(in crate::ui) fn render_plugin_status_slot(
         return None;
     }
     let t = ThemeTokens::of(cx);
-    Some(div().flex().items_center().gap(px(4.)).pr(px(4.)).children(
-        badges.into_iter().enumerate().map(|(i, (pid, badge))| {
-            let action = badge.action_id.clone();
-            let label = badge.text.clone();
-            let tip_str = badge
-                .tooltip
-                .clone()
-                .unwrap_or_else(|| format!("{} · {pid}", loc.pick("插件状态", "Plugin Status")));
-            let status_id = SharedString::from(format!("plugin-status:{}:{pid}:{i}", pid.len()));
-            div()
-                .id(status_id)
-                .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
-                .px(px(7.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded(t.radius_md)
-                .bg(t.panel)
-                .border_1()
-                .border_color(if badge.accent {
-                    t.accent
-                } else {
-                    t.line_strong
-                })
-                .font_family(FONT_MONO)
-                .text_size(t.text_xs)
-                .text_color(if badge.accent { t.text } else { t.text_muted })
-                .when(action.is_some(), |d| {
-                    d.cursor_pointer().hover(|s| s.bg(t.hover))
-                })
-                .tooltip(tip(tip_str, None))
-                .when_some(action, |d, act| {
-                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.invoke_plugin_action(&pid, &act, w, cx);
-                        }))
-                })
-                .when(badge.accent, |d| d.child(div().size(px(5.)).bg(t.accent)))
-                .child(label)
-        }),
-    ))
+    let mono_font = ThemeFonts::of(cx).mono;
+    let total = badges.len();
+    let overflow_count = total.saturating_sub(MAX_VISIBLE_STATUS_BADGES);
+    let overflow_tip = (overflow_count > 0).then(|| {
+        badges
+            .iter()
+            .skip(MAX_VISIBLE_STATUS_BADGES)
+            .map(|(pid, b)| format!("{} ({pid})", b.text))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let visible = badges.into_iter().take(MAX_VISIBLE_STATUS_BADGES);
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pr(px(4.))
+            .children(visible.map(|(pid, badge)| {
+                let action = badge.action_id.clone();
+                let label = badge.text.clone();
+                let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
+                    format!("{} · {pid}", loc.pick("插件状态", "Plugin Status"))
+                });
+                let status_id = SharedString::from(format!("plugin-st:{pid}:{}", badge.id));
+                div()
+                    .id(status_id)
+                    .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(t.radius_md)
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(if badge.accent {
+                        t.accent
+                    } else {
+                        t.line_strong
+                    })
+                    .font_family(mono_font.clone())
+                    .text_size(t.text_xs)
+                    .text_color(if badge.accent { t.text } else { t.text_muted })
+                    .when(action.is_some(), |d| {
+                        d.cursor_pointer().hover(|s| s.bg(t.hover))
+                    })
+                    .tooltip(tip(tip_str, None))
+                    .when_some(action, |d, act| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(model_listener(model, move |this, _, w, cx| {
+                                this.invoke_plugin_action(&pid, &act, w, cx);
+                            }))
+                    })
+                    .when(badge.accent, |d| d.child(div().size(px(5.)).bg(t.accent)))
+                    .child(label)
+            }))
+            .when_some(overflow_tip, |d, tip_str| {
+                d.child(
+                    div()
+                        .id("plugin-st-overflow")
+                        .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(t.radius_md)
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .font_family(mono_font.clone())
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .tooltip(tip(tip_str, None))
+                        .child(format!("+{overflow_count}")),
+                )
+            }),
+    )
 }
 
 pub(in crate::ui) fn render_plugin_sidebar(
@@ -147,7 +184,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
                 .p(px(0.))
                 .rounded(t.radius_lg)
                 .overflow_hidden()
-                .child(panel_header(panel_data.title, None, None, t))
+                .child(panel_header(panel_data.title, None, None, t, cx))
                 .child(
                     div()
                         .p(px(10.))
@@ -316,5 +353,6 @@ pub(in crate::ui) fn render_plugin_modal(
         .with_error(modal_error)
         .with_submit_disabled(is_submitting),
         t,
+        cx,
     ))
 }

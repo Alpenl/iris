@@ -20,7 +20,7 @@ use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
     MediaRowSpec, interactive_scrollbar, media_row, row_action_icon,
 };
-use super::super::kit::{bordered_button, tip};
+use super::super::kit::{ButtonSize, ButtonVariant, bordered_button, button, tip};
 use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
@@ -334,6 +334,7 @@ pub(super) fn render_sidebar_queue(
     let item_count = m.catalog().queue().len();
     let has_catalog = m.catalog().items().iter().any(|item| !item.is_folder());
     let queue_write_blocked = m.catalog().is_queue_write_blocked();
+    let confirm_clear_queue = m.is_confirming("clear-queue");
     let (order_label, _, order_active) = queue_order_meta(loc, m.catalog().queue().order());
     let queue_scroll = m.catalog_ui.queue_scroll.clone();
     let dragging_scroll = m
@@ -430,6 +431,11 @@ pub(super) fn render_sidebar_queue(
                     })),
                 )
                 .when(item_count > 0, |d| {
+                    let (clr_lbl, clr_var) = if confirm_clear_queue {
+                        (loc.pick("确认清空", "Confirm Clear"), ButtonVariant::Danger)
+                    } else {
+                        (loc.pick("清空队列", "Clear"), ButtonVariant::Secondary)
+                    };
                     d.child(
                         bordered_button(
                             "q-export-m3u",
@@ -447,6 +453,21 @@ pub(super) fn render_sidebar_queue(
                         .on_click(model_listener(model, |this, _, w, cx| {
                             this.prompt_export_playlist(w, cx);
                         })),
+                    )
+                    .child(
+                        button("sb-q-clear", clr_lbl, clr_var, ButtonSize::Sm, t)
+                            .tooltip(tip(loc.pick("清空播放队列", "Clear Play Queue"), None))
+                            .on_click(model_listener(model, |this, _, _, cx| {
+                                if this.confirm_destructive("clear-queue", cx) {
+                                    let loc = this.ui_locale();
+                                    this.app.clear_queue();
+                                    this.notify_ui(cx);
+                                    this.show_toast(
+                                        loc.pick("已清空播放队列", "Play queue cleared"),
+                                        cx,
+                                    );
+                                }
+                            })),
                     )
                 }),
         )
@@ -571,6 +592,7 @@ pub(super) fn render_sidebar_queue(
                                         trailing: Some(trailing.into_any_element()),
                                     },
                                     t,
+                                    cx,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Right,

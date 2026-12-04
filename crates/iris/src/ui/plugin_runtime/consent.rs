@@ -298,6 +298,7 @@ pub(in crate::ui) fn render_host_consent(
         )
         .with_submit_disabled(busy),
         t,
+        cx,
     ))
 }
 

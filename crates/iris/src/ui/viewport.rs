@@ -6,21 +6,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, KeyContext,
+    App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, KeyContext,
     MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point,
     ScrollWheelEvent, Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
-use iris_api::{BarPlacement, BarSpec, TimelineStyle};
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
-use iris_core::settings::Side;
+use iris_core::settings::{ResolvedChromeStyle, Side};
 
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::platform;
-use crate::theme::{FLOAT_GAP, FONT_MONO, ThemeTokens};
+use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::video::VideoSurface;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -336,7 +335,10 @@ impl WindowShell {
             }
             return;
         }
-        if !self.chrome.fullscreen && self.effective_hide_titlebar() && !ctx.zoomed && !ctx.overlay
+        if !self.chrome.fullscreen
+            && self.frameless_titlebar_active()
+            && !ctx.zoomed
+            && !ctx.overlay
         {
             self.active_mut().pending_win_drag_origin = Some(ev.position);
         }
@@ -414,7 +416,14 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
 }
 
 /// Fullscreen file-name chip, pinned to the side opposite the directory panel.
-fn fullscreen_name_chip(name: String, info: Option<String>, dir_side: Side, t: ThemeTokens) -> Div {
+fn fullscreen_name_chip(
+    name: String,
+    info: Option<String>,
+    dir_side: Side,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    let mono_font = ThemeFonts::of(cx).mono;
     let chip = div()
         .absolute()
         .top(px(FLOAT_GAP))
@@ -439,7 +448,7 @@ fn fullscreen_name_chip(name: String, info: Option<String>, dir_side: Side, t: T
             d.child(
                 div()
                     .flex_none()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font)
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
                     .child(info),
@@ -452,65 +461,36 @@ fn fullscreen_name_chip(name: String, info: Option<String>, dir_side: Side, t: T
     }
 }
 
-/// Floating dock bar overlaid on the media (supports top/bottom placement and centered capsule).
-fn floating_dock_bar(
-    slot: Rc<Cell<Option<Bounds<Pixels>>>>,
-    kind: Option<Kind>,
-    bar: &BarSpec,
-    dock_h: f32,
-    dock: impl IntoElement,
-    t: ThemeTokens,
-) -> Div {
-    let is_top = matches!(
-        bar.placement,
-        BarPlacement::TopFloating | BarPlacement::TopDocked
-    );
-    let seam = matches!(kind, Some(Kind::Video | Kind::Audio))
-        && bar.timeline_style == TimelineStyle::Seam;
-    let max_w = bar.floating_max_width;
-    if let Some(cap_w) = max_w {
-        let outer = div()
+/// Floating dock bar overlaid on the media (centered pill in `Floating` style; full-width
+/// bottom bar in fullscreen `Standard`/`DualRow`).
+fn floating_dock_bar(style: ResolvedChromeStyle, dock_h: f32, dock: impl IntoElement) -> Div {
+    if style == ResolvedChromeStyle::Floating {
+        return div()
             .absolute()
             .left(px(12.))
             .right(px(12.))
+            .bottom(px(8.))
             .flex()
             .justify_center()
-            .when(is_top, |d| d.top(px(12.)))
-            .when(!is_top, |d| d.bottom(px(14.)));
-        return outer.child(
-            div()
-                .relative()
-                .w_full()
-                .max_w(px(cap_w))
-                .h(px(dock_h))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(
-                    canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
-                )
-                .child(dock),
-        );
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(super::controls::FLOATING_DOCK_MAX_W))
+                    .h(px(dock_h))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(dock),
+            );
     }
     div()
         .absolute()
-        .when(is_top, |d| d.top_0())
-        .when(!is_top, |d| d.bottom_0())
+        .bottom_0()
         .left_0()
         .right_0()
         .h(px(dock_h))
-        .bg(t.overlay)
-        .border_color(t.line)
-        .when(!seam && !is_top, |d| d.border_t_1())
-        .when(!seam && is_top, |d| d.border_b_1())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(
-            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                .absolute()
-                .size_full(),
-        )
         .child(dock)
 }
 
@@ -552,13 +532,8 @@ pub(in crate::ui) fn render_viewport(
     let fullscreen = m.chrome.fullscreen;
     let chrome_visible = m.chrome.chrome_visible;
     let chrome_shown = m.chrome_shown();
-    let active_dock = m.effective_active_dock();
-    let floating_dock = active_dock.visible
-        && (fullscreen
-            || matches!(
-                active_dock.placement,
-                BarPlacement::BottomFloating | BarPlacement::TopFloating
-            ));
+    let style = m.app.effective_chrome_style();
+    let floating_dock = m.floating_dock_active();
     let dock_h = m.effective_dock_height(t);
     let has_media = session.current().is_some() || session.current_uri().is_some();
     let has_visual_surface =
@@ -569,7 +544,7 @@ pub(in crate::ui) fn render_viewport(
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
     let show_filmstrip = kind == Some(Kind::Photo)
         && m.settings().photo_filmstrip
-        && (!fullscreen || chrome_visible)
+        && (!m.auto_hide_chrome_active() || chrome_visible)
         && session
             .current()
             .is_some_and(|cur| m.catalog().photo_paths().iter().any(|p| p == cur));
@@ -596,9 +571,8 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
-    let dock_bounds_slot = m.chrome.probes.dock_bounds.clone();
     let audio_card =
-        (kind == Some(Kind::Audio)).then(|| super::viewport_cards::render_audio_card(m, t));
+        (kind == Some(Kind::Audio)).then(|| super::viewport_cards::render_audio_card(m, t, cx));
 
     div()
         .id("video")
@@ -653,7 +627,7 @@ pub(in crate::ui) fn render_viewport(
             model, window, cx,
         ))
         .when_some(fs_chip_data, |d, (name, info)| {
-            d.child(fullscreen_name_chip(name, info, dir_side, t))
+            d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })
         .when(info_open && has_media, |d| {
             d.child(super::info::render_info_overlay(
@@ -670,12 +644,9 @@ pub(in crate::ui) fn render_viewport(
         })
         .when(floating_dock && chrome_visible, |d| {
             d.child(floating_dock_bar(
-                dock_bounds_slot,
-                kind,
-                &active_dock,
+                style,
                 dock_h,
                 super::controls::render_dock(model, true, window, cx),
-                t,
             ))
         })
 }

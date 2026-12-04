@@ -1,19 +1,17 @@
 //! Command Palette (`⌘P` / `Ctrl+P` / `⌘⇧P`): aggregates core commands,
-//! `ResetAppearance`, workspace presets, themes, dynamic `source_providers()` &
-//! `media_sources()`, pinned bookmarks, and plugin commands using `kit::text_field`.
+//! `ResetAppearance`, themes, dynamic `source_providers()` &
+//! `media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
 
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_api::v2::Capability;
 use iris_app::UpdaterState;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::keymap;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
-use iris_core::preset::PresetCaptureScope;
 
 use super::WindowShell;
 use super::kit::badge_pill;
@@ -22,15 +20,15 @@ use super::state::{BuiltinDialog, SettingsTab};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
-use crate::theme::{BUILTIN_THEMES, FONT_MONO, ThemeTokens};
+use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens};
+
+const EMPTY_QUERY_RECENT_CAP: usize = 3;
 
 #[derive(Clone, Debug)]
 enum PaletteTarget {
     Action(String),
     Host(&'static str),
     ResetAppearance,
-    Preset(String),
-    SavePreset,
     Theme(String),
     OpenUrl,
     BrowsePluginSource {
@@ -142,8 +140,7 @@ impl WindowShell {
                 env!("CARGO_PKG_VERSION")
             ),
         };
-        let sb_cur =
-            super::strings::presets::sidebar_mode_label(loc, self.catalog().sidebar_mode());
+        let sb_cur = super::strings::chrome::sidebar_mode_label(loc, self.catalog().sidebar_mode());
         let sb_sub = match loc {
             UiLocale::ZhHans => format!("当前侧栏视图：{sb_cur}"),
             UiLocale::En => format!("Current sidebar view: {sb_cur}"),
@@ -207,19 +204,6 @@ impl WindowShell {
             )
             .sub(sb_sub)
             .kw("sidebar mode files sources queue plugins cl"),
-            PaletteEntry::new(
-                loc.pick(
-                    "预设：将当前状态保存为新预设…",
-                    "Preset: Save Current State…",
-                ),
-                loc.pick("预设", "Preset"),
-                PaletteTarget::SavePreset,
-            )
-            .sub(loc.pick(
-                "保存当前窗口布局、主题、播放策略与插件组合",
-                "Save current layout, theme, playback policy, and plugins",
-            ))
-            .kw("save preset bc yushe"),
             PaletteEntry::new(
                 loc.pick(
                     "书签：固定当前目录到常驻书签",
@@ -310,9 +294,9 @@ impl WindowShell {
         entries
     }
 
-    /// Entries derived from live state: plugin sources, presets, themes, bookmarks
-    /// and plugin commands, appended after the built-ins.
-    fn dynamic_palette_entries(&self, entries: &mut Vec<PaletteEntry>) {
+    /// Entries derived from live state: chapters, markers, plugin sources, themes,
+    /// bookmarks, recent media, and plugin commands, appended after the built-ins.
+    fn dynamic_palette_entries(&self, entries: &mut Vec<PaletteEntry>, has_query: bool) {
         let loc = self.ui_locale();
         let active_tag = loc.pick(" [当前]", " [Active]");
         let pb = self.playback_view();
@@ -390,29 +374,6 @@ impl WindowShell {
             );
         }
 
-        for preset in self.presets().list() {
-            let cur = if self.settings().active_preset == preset.id {
-                active_tag
-            } else {
-                ""
-            };
-            let pname = super::strings::presets::preset_name(loc, preset);
-            let desc = super::strings::presets::preset_description(loc, preset);
-            let title = match loc {
-                UiLocale::ZhHans => format!("预设：切换到 {pname}{cur}"),
-                UiLocale::En => format!("Preset: Switch to {pname}{cur}"),
-            };
-            let mut entry = PaletteEntry::new(
-                title,
-                loc.pick("预设", "Preset"),
-                PaletteTarget::Preset(preset.id.clone()),
-            )
-            .keys(self.live_key(&format!("preset:{}", preset.id)))
-            .kw(format!("preset {} ys yushe", preset.id));
-            entry.subtitle = (!desc.is_empty()).then(|| desc.to_string());
-            entries.push(entry);
-        }
-
         for th in BUILTIN_THEMES {
             let cur = if self.settings().theme_id.eq_ignore_ascii_case(th.id) {
                 active_tag
@@ -435,47 +396,28 @@ impl WindowShell {
             );
         }
 
-        for info in self.plugins().list() {
-            if !info.enabled {
-                continue;
-            }
-            let manifest = info
-                .binding
-                .as_ref()
-                .map(|b| b.manifest.as_ref())
-                .or(info.manifest.as_deref());
-            let grants_theme = info
-                .installed
-                .as_ref()
-                .or_else(|| info.binding.as_ref().map(|b| &b.installed))
-                .is_some_and(|ins| ins.grants.contains(&Capability::UiTheme));
-            if !(manifest.is_some_and(|m| m.theme.is_some() || m.chrome.is_some()) || grants_theme)
-            {
-                continue;
-            }
-            let target_id = format!("plugin:{}", info.id);
-            let cur = if self.settings().theme_id.eq_ignore_ascii_case(&target_id) {
+        for opt in self.app.selectable_plugin_themes() {
+            let cur = if self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id) {
                 active_tag
             } else {
                 ""
             };
-            let name = manifest.map_or_else(|| info.id.clone(), |m| m.name.clone());
             let title = match loc {
-                UiLocale::ZhHans => format!("插件主题：切换到 {name}{cur}"),
-                UiLocale::En => format!("Plugin Theme: Switch to {name}{cur}"),
+                UiLocale::ZhHans => format!("插件主题：切换到 {}{cur}", opt.display_name),
+                UiLocale::En => format!("Plugin Theme: Switch to {}{cur}", opt.display_name),
             };
             let sub = match loc {
-                UiLocale::ZhHans => format!("由插件 {} 提供的界面外观", info.id),
-                UiLocale::En => format!("Appearance provided by plugin {}", info.id),
+                UiLocale::ZhHans => format!("由插件 {} 提供的界面外观", opt.plugin_id),
+                UiLocale::En => format!("Appearance provided by plugin {}", opt.plugin_id),
             };
             entries.push(
                 PaletteEntry::new(
                     title,
                     loc.pick("主题", "Theme"),
-                    PaletteTarget::Theme(target_id),
+                    PaletteTarget::Theme(opt.theme_id),
                 )
                 .sub(sub)
-                .kw(format!("plugin theme {} zt zhuti", info.id)),
+                .kw(format!("plugin theme {} zt zhuti", opt.plugin_id)),
             );
         }
 
@@ -514,7 +456,12 @@ impl WindowShell {
         }
 
         let store = self.catalog().store();
-        for uri in store.recent() {
+        let recent_limit = if has_query {
+            usize::MAX
+        } else {
+            EMPTY_QUERY_RECENT_CAP
+        };
+        for uri in store.recent().iter().take(recent_limit) {
             let sub = match uri {
                 MediaUri::Local(p) => p.display().to_string(),
                 other => other.to_uri_string(),
@@ -601,8 +548,6 @@ impl WindowShell {
             );
         }
 
-        self.dynamic_palette_entries(&mut entries);
-
         let tokens: Vec<String> = self
             .text_inputs
             .palette_input
@@ -611,6 +556,8 @@ impl WindowShell {
             .map(str::to_lowercase)
             .filter(|s| !s.is_empty())
             .collect();
+        self.dynamic_palette_entries(&mut entries, !tokens.is_empty());
+
         if !tokens.is_empty() {
             entries.retain(|e| palette_matches_query(e, &tokens));
         }
@@ -681,17 +628,8 @@ impl WindowShell {
                 _ => {}
             },
             PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),
-            PaletteTarget::Preset(id) => self.activate_preset(&id, window, cx),
-            PaletteTarget::SavePreset => self.open_builtin_dialog(
-                BuiltinDialog::SavePreset {
-                    scope: PresetCaptureScope::default(),
-                },
-                window,
-                cx,
-            ),
             PaletteTarget::Theme(id) => {
-                let wb = self.app.workbench_mut().set_theme_id(&id);
-                self.apply_workbench_changes(wb, Some(window), cx);
+                self.select_theme_id(&id, Some(window), cx);
             }
             PaletteTarget::OpenUrl => {
                 self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
@@ -731,6 +669,7 @@ pub(super) fn render_command_palette(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
+    let mono_font = ThemeFonts::of(cx).mono;
     let entries = m.palette_entries();
     let active_ix = palette_selected_index(m.overlays.palette_index, entries.len());
     let scroll_handle = m.overlays.palette_scroll.clone();
@@ -793,8 +732,8 @@ pub(super) fn render_command_palette(
                                 kind: TextFieldKind::Palette,
                                 placeholder: loc
                                     .pick(
-                                        "输入命令、工作区预设、数据源或插件动作…",
-                                        "Type a command, preset, source, or plugin action…",
+                                        "输入命令、主题、数据源或插件动作…",
+                                        "Type a command, theme, source, or plugin action…",
                                     )
                                     .into(),
                                 height: px((f32::from(t.control_h_md) + 6.).max(34.)),
@@ -872,11 +811,11 @@ pub(super) fn render_command_palette(
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
-                                        .child(badge_pill(entry.badge, selected, t))
+                                        .child(badge_pill(entry.badge, selected, t, cx))
                                         .when_some(entry.shortcut, |d, key| {
                                             d.child(
                                                 div()
-                                                    .font_family(FONT_MONO)
+                                                    .font_family(mono_font.clone())
                                                     .text_size(t.text_xs)
                                                     .text_color(t.text_dim)
                                                     .child(key),
