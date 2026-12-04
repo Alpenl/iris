@@ -634,7 +634,7 @@ impl ThemeTokens {
     }
 
     /// Exports the resolved palette, metrics, and fonts into a valid declarative [`UiThemeSpec`].
-    pub(crate) fn to_theme_spec(&self, fonts: &ThemeFonts) -> UiThemeSpec {
+    pub(crate) fn to_theme_spec(self, fonts: &ThemeFonts) -> UiThemeSpec {
         let scale = self.ui_scale.max(0.5);
         let is_light = relative_luminance(self.window_bg) > 0.5;
         UiThemeSpec {
