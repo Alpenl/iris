@@ -1,6 +1,6 @@
 use super::{finite, identifier, single_line, text};
 use iris_api::v2::ErrorCode;
-use iris_api::{BarSpec, LayoutItem, OverlayNode, ShellLayoutSpec, UiThemeSpec, Widget};
+use iris_api::{OverlayNode, UiThemeSpec, Widget};
 use std::collections::BTreeSet;
 
 const MAX_THEME_ICONS: usize = 64;
@@ -114,6 +114,7 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
         &value.text_dim,
         &value.text_faint,
         &value.accent,
+        &value.danger,
         &value.overlay,
         &value.scrim,
         &value.titlebar_bg,
@@ -144,104 +145,12 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
     {
         finite(metric.into(), 0., 512.)?;
     }
-    if let Some(bw) = value.border_width {
-        finite(bw.into(), 0., 3.)?;
-    }
     if value.icons.len() > MAX_THEME_ICONS {
         return Err(ErrorCode::QuotaExceeded);
     }
     for (icon_name, svg) in &value.icons {
         identifier(icon_name)?;
         validate_safe_svg(svg)?;
-    }
-    Ok(())
-}
-
-fn validate_layout_items(
-    items: &[LayoutItem],
-    depth: usize,
-    total: &mut usize,
-) -> Result<(), ErrorCode> {
-    if depth > 4 {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    if items.len() > 48 {
-        return Err(ErrorCode::QuotaExceeded);
-    }
-    for item in items {
-        *total += 1;
-        if *total > 128 {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        match item {
-            LayoutItem::ActionButton {
-                action,
-                alt_action,
-                icon,
-                label,
-                ..
-            } => {
-                identifier(action)?;
-                if let Some(alt) = alt_action {
-                    identifier(alt)?;
-                }
-                if let Some(ic) = icon {
-                    identifier(ic)?;
-                }
-                if let Some(lbl) = label {
-                    text(lbl, 64)?;
-                }
-            }
-            LayoutItem::Group { items, .. } => {
-                validate_layout_items(items, depth + 1, total)?;
-            }
-            LayoutItem::Control { .. }
-            | LayoutItem::Spacer
-            | LayoutItem::Separator
-            | LayoutItem::PluginStatusSlot
-            | LayoutItem::PluginToolbarSlot => {}
-        }
-    }
-    Ok(())
-}
-
-fn validate_bar_spec(bar: &BarSpec, total: &mut usize) -> Result<(), ErrorCode> {
-    if bar.rows.len() > 2 {
-        return Err(ErrorCode::QuotaExceeded);
-    }
-    if let Some(max_w) = bar.floating_max_width {
-        finite(max_w.into(), 320., 2400.)?;
-    }
-    for row in &bar.rows {
-        validate_layout_items(row, 0, total)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn shell_layout(layout: &ShellLayoutSpec) -> Result<(), ErrorCode> {
-    let mut total = 0usize;
-    for bar in [
-        &layout.titlebar,
-        &layout.dock_video,
-        &layout.dock_audio,
-        &layout.dock_photo,
-        &layout.dock_fullscreen,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        validate_bar_spec(bar, &mut total)?;
-    }
-    if let Some(tabs) = &layout.sidebar_tabs {
-        if tabs.len() > 4 {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        let mut seen = BTreeSet::new();
-        for tab in tabs {
-            if !seen.insert(*tab) {
-                return Err(ErrorCode::InvalidArgument);
-            }
-        }
     }
     Ok(())
 }

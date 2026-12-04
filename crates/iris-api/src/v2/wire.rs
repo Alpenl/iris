@@ -5,8 +5,8 @@ use super::{
     stream::{ManifestFormat, StreamContext},
 };
 use crate::{
-    ChromeLayoutSpec, OverlayNode, PluginModal, SidebarPanel, SourceManageAction, StatusBadge,
-    ToolbarButton, UiThemeSpec,
+    OverlayNode, PluginModal, SidebarPanel, SourceManageAction, StatusBadge, ToolbarButton,
+    UiThemeSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,9 +207,6 @@ pub enum HostCommand {
     CycleAspect,
     TakeScreenshot,
     ToggleFullscreen,
-    ActivatePreset {
-        id: String,
-    },
     ShowToast {
         message: String,
     },
@@ -235,7 +232,6 @@ pub enum HostCommand {
     },
     SetTheme {
         theme: Option<Box<UiThemeSpec>>,
-        chrome: Option<ChromeLayoutSpec>,
     },
     SetSources {
         #[serde(default)]
@@ -376,8 +372,7 @@ impl HostCommand {
             | Self::SetSubtitleDelay { .. }
             | Self::CycleAspect
             | Self::TakeScreenshot
-            | Self::ToggleFullscreen
-            | Self::ActivatePreset { .. } => grants.contains(&Capability::ControlPlayback),
+            | Self::ToggleFullscreen => grants.contains(&Capability::ControlPlayback),
             Self::ShowToast { .. } => grants.contains(&Capability::Notifications),
             Self::SetSidebar { .. } => grants.contains(&Capability::UiSidebar),
             Self::SetStatus { .. } => grants.contains(&Capability::UiStatus),
@@ -452,7 +447,6 @@ impl HostCommand {
             | Self::CycleAspect
             | Self::TakeScreenshot
             | Self::ToggleFullscreen
-            | Self::ActivatePreset { .. }
             | Self::ShowToast { .. }
             | Self::SetSidebar { .. }
             | Self::SetStatus { .. }
@@ -524,9 +518,6 @@ mod tests {
             HostCommand::CycleAspect,
             HostCommand::TakeScreenshot,
             HostCommand::ToggleFullscreen,
-            HostCommand::ActivatePreset {
-                id: "review".into(),
-            },
         ] {
             assert!(cmd.authorized(&playback_grant), "{cmd:?} should authorize");
             assert!(!cmd.authorized(&denied_grant), "{cmd:?} should deny");

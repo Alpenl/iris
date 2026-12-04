@@ -121,8 +121,10 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     entry = manifest.get("entry")
     if entry is not None and entry != "plugin.wasm":
         raise ValueError(f"manifest 'entry' must be null or 'plugin.wasm', got {entry!r}")
-    if entry is None and not (manifest.get("theme") or manifest.get("chrome")):
-        raise ValueError("declarative manifest (entry: null) must define 'theme' or 'chrome'")
+    if entry is None and not manifest.get("theme"):
+        raise ValueError("declarative manifest (entry: null) must define 'theme'")
+    if "chrome" in manifest:
+        raise ValueError("manifest 'chrome' field has been retired; use theme.preferred_chrome_style")
     permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")
@@ -681,16 +683,14 @@ def cmd_init(args: argparse.Namespace) -> Path:
                 "window_bg": "#15171C",
                 "panel": "#1E222B",
                 "accent": "#5AA9FF",
+                "danger": "#F87171",
                 "text": "#EEF2F8",
                 "dock_bg": "#1B1F27EB",
                 "timeline_fill": "#5AA9FF",
                 "timeline_ab": "#EEF2F8",
                 "corner_radius": 10.0,
                 "density": "comfortable",
-            },
-            "chrome": {
-                "floating_dock": True,
-                "compact_controls": False,
+                "preferred_chrome_style": "floating",
             },
         }
         validate_manifest(manifest)

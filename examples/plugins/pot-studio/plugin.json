@@ -5,7 +5,7 @@
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式高密度桌面双行工具栏 Theme v2、核心动作快捷按钮与锐利几何安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "description": "纯声明式高密度暗色视觉主题、双行工作台风格建议与锐利几何安全静态 SVG 图标包示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -24,6 +24,7 @@
     "text_dim": "#B0BAC5",
     "text_faint": "#A0ABB7",
     "accent": "#34D399",
+    "danger": "#F87171",
     "overlay": "#14171AF0",
     "scrim": "#000000A6",
     "titlebar_bg": "#14171A",
@@ -39,8 +40,8 @@
     "dock_height": 56.0,
     "row_height": 24.0,
     "corner_radius": 2.0,
-    "border_width": 1.0,
     "density": "compact",
+    "preferred_chrome_style": "dual_row",
     "icons": {
       "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><polygon points=\"6 4 20 12 6 20 6 4\"/></svg>",
       "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><rect x=\"5\" y=\"4\" width=\"5\" height=\"16\"/><rect x=\"14\" y=\"4\" width=\"5\" height=\"16\"/></svg>",
@@ -56,112 +57,6 @@
       "subtitles": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"square\" stroke-linejoin=\"miter\"><rect x=\"2.5\" y=\"4.5\" width=\"19\" height=\"15\"/><rect x=\"6\" y=\"11\" width=\"6\" height=\"2\" fill=\"currentColor\"/><rect x=\"14\" y=\"11\" width=\"4\" height=\"2\" fill=\"currentColor\"/><rect x=\"6\" y=\"15\" width=\"12\" height=\"2\" fill=\"currentColor\"/></svg>",
       "audio": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><rect x=\"3\" y=\"10\" width=\"3\" height=\"6\"/><rect x=\"8\" y=\"6\" width=\"3\" height=\"12\"/><rect x=\"13\" y=\"3\" width=\"3\" height=\"18\"/><rect x=\"18\" y=\"8\" width=\"3\" height=\"8\"/></svg>",
       "bookmark": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"square\" stroke-linejoin=\"miter\"><polygon points=\"6 3 18 3 18 21 12 16 6 21 6 3\"/></svg>"
-    }
-  },
-  "chrome": {
-    "hide_titlebar": false,
-    "floating_dock": false,
-    "show_titlebar_meta": true,
-    "compact_controls": true,
-    "layout": {
-      "titlebar": {
-        "visible": true,
-        "placement": "top_docked",
-        "timeline_style": "seam",
-        "rows": [
-          [
-            { "kind": "control", "id": "brand" },
-            { "kind": "separator" },
-            { "kind": "control", "id": "breadcrumb" },
-            { "kind": "spacer" },
-            { "kind": "control", "id": "media_meta", "priority": 1 },
-            { "kind": "control", "id": "update_badge" },
-            { "kind": "control", "id": "preset_switcher", "priority": 1 },
-            { "kind": "control", "id": "command_palette", "priority": 1 },
-            { "kind": "control", "id": "always_on_top" },
-            { "kind": "control", "id": "settings" }
-          ]
-        ]
-      },
-      "dock_video": {
-        "visible": true,
-        "placement": "bottom_docked",
-        "timeline_style": "embedded",
-        "rows": [
-          [
-            { "kind": "control", "id": "timeline" }
-          ],
-          [
-            { "kind": "control", "id": "sidebar_toggle" },
-            { "kind": "separator" },
-            { "kind": "control", "id": "prev_media" },
-            { "kind": "control", "id": "play_pause" },
-            { "kind": "control", "id": "next_media" },
-            { "kind": "separator" },
-            { "kind": "control", "id": "frame_back", "priority": 2 },
-            { "kind": "control", "id": "frame_forward", "priority": 2 },
-            { "kind": "control", "id": "time_readout" },
-            { "kind": "control", "id": "ab_loop", "priority": 1 },
-            {
-              "kind": "action_button",
-              "action": "jump_to_time",
-              "alt_action": "add_time_marker",
-              "icon": "bookmark",
-              "priority": 2
-            },
-            { "kind": "spacer" },
-            { "kind": "plugin_status_slot" },
-            { "kind": "plugin_toolbar_slot" },
-            { "kind": "control", "id": "stream_variant", "priority": 1 },
-            { "kind": "control", "id": "screenshot", "priority": 2 },
-            { "kind": "control", "id": "loop_toggle", "priority": 2 },
-            { "kind": "control", "id": "aspect_cycle", "priority": 2 },
-            { "kind": "control", "id": "subtitles", "priority": 1 },
-            { "kind": "control", "id": "audio_track", "priority": 1 },
-            { "kind": "control", "id": "speed", "priority": 1 },
-            { "kind": "control", "id": "more_menu" },
-            { "kind": "separator" },
-            { "kind": "control", "id": "volume", "priority": 1 },
-            { "kind": "control", "id": "media_info", "priority": 2 },
-            { "kind": "control", "id": "favorite", "priority": 2 },
-            { "kind": "control", "id": "fullscreen" }
-          ]
-        ]
-      },
-      "dock_audio": {
-        "visible": true,
-        "placement": "bottom_docked",
-        "timeline_style": "embedded",
-        "rows": [
-          [
-            { "kind": "control", "id": "timeline" }
-          ],
-          [
-            { "kind": "control", "id": "sidebar_toggle" },
-            { "kind": "separator" },
-            { "kind": "control", "id": "prev_media" },
-            { "kind": "control", "id": "play_pause" },
-            { "kind": "control", "id": "next_media" },
-            { "kind": "control", "id": "time_readout" },
-            { "kind": "control", "id": "ab_loop", "priority": 1 },
-            { "kind": "spacer" },
-            { "kind": "plugin_status_slot" },
-            { "kind": "control", "id": "loop_toggle", "priority": 1 },
-            { "kind": "control", "id": "audio_track", "priority": 1 },
-            { "kind": "control", "id": "speed", "priority": 1 },
-            { "kind": "control", "id": "volume" },
-            { "kind": "control", "id": "media_info", "priority": 2 },
-            { "kind": "control", "id": "fullscreen" }
-          ]
-        ]
-      },
-      "sidebar_tabs": [
-        "files",
-        "queue",
-        "sources",
-        "plugins"
-      ],
-      "osd_anchor": "top_left"
     }
   }
 }

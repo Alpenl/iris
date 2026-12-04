@@ -1,8 +1,7 @@
 use crate::actor::Update;
 use crate::hub::Binding;
 use iris_api::{
-    ChromeLayoutSpec, OverlayNode, PluginModal, SidebarPanel, StatusBadge, ToolbarButton,
-    UiThemeSpec,
+    OverlayNode, PluginModal, SidebarPanel, StatusBadge, ToolbarButton, UiThemeSpec,
     v2::{Capability, HostCommand},
 };
 use std::sync::Arc;
@@ -64,6 +63,11 @@ impl Slot {
         &self.update.commands[self.index]
     }
 }
+enum ThemeSlotState {
+    Manifest,
+    Runtime(Slot),
+    Cleared,
+}
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
     sidebar: Option<Slot>,
@@ -71,7 +75,7 @@ pub(super) struct Slots {
     toolbar: Option<Slot>,
     overlay: Option<Slot>,
     modal: Option<Slot>,
-    theme: Option<Slot>,
+    theme: ThemeSlotState,
     last_theme_update: Option<Instant>,
     pub modal_order: u64,
 }
@@ -84,7 +88,7 @@ impl Slots {
             toolbar: None,
             overlay: None,
             modal: None,
-            theme: None,
+            theme: ThemeSlotState::Manifest,
             last_theme_update: None,
             modal_order: 0,
         }
@@ -123,18 +127,13 @@ impl Slots {
         if !self.binding.installed.grants.contains(&Capability::UiTheme) {
             return None;
         }
-        match self.theme.as_ref().map(Slot::command) {
-            Some(HostCommand::SetTheme { theme, .. }) => theme.as_deref(),
-            _ => self.binding.manifest.theme.as_ref(),
-        }
-    }
-    pub(crate) fn chrome(&self) -> Option<&ChromeLayoutSpec> {
-        if !self.binding.installed.grants.contains(&Capability::UiTheme) {
-            return None;
-        }
-        match self.theme.as_ref().map(Slot::command) {
-            Some(HostCommand::SetTheme { chrome, .. }) => chrome.as_ref(),
-            _ => self.binding.manifest.chrome.as_ref(),
+        match &self.theme {
+            ThemeSlotState::Manifest => self.binding.manifest.theme.as_ref(),
+            ThemeSlotState::Runtime(slot) => match slot.command() {
+                HostCommand::SetTheme { theme } => theme.as_deref(),
+                _ => None,
+            },
+            ThemeSlotState::Cleared => None,
         }
     }
     pub(crate) fn dismiss_modal(&mut self) {
@@ -145,6 +144,7 @@ impl Slots {
         update: &Arc<Update>,
         index: usize,
         order: u64,
+        is_selected_theme: bool,
         dirty: &mut DirtySlots,
     ) -> bool {
         let slot = || Slot {
@@ -192,8 +192,8 @@ impl Slots {
                     self.modal = None;
                 }
             }
-            HostCommand::SetTheme { theme, chrome } => {
-                let changed = self.theme() != theme.as_deref() || self.chrome() != chrome.as_ref();
+            HostCommand::SetTheme { theme } => {
+                let changed = self.theme() != theme.as_deref();
                 if changed {
                     let now = Instant::now();
                     if self
@@ -207,9 +207,15 @@ impl Slots {
                         return true;
                     }
                     self.last_theme_update = Some(now);
-                    dirty.theme = true;
+                    if is_selected_theme {
+                        dirty.theme = true;
+                    }
                 }
-                self.theme = (theme.is_some() || chrome.is_some()).then(slot);
+                self.theme = if theme.is_some() {
+                    ThemeSlotState::Runtime(slot())
+                } else {
+                    ThemeSlotState::Cleared
+                };
             }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.
@@ -231,7 +237,6 @@ impl Slots {
             | HostCommand::CycleAspect
             | HostCommand::TakeScreenshot
             | HostCommand::ToggleFullscreen
-            | HostCommand::ActivatePreset { .. }
             | HostCommand::ShowToast { .. }
             | HostCommand::SetSources { .. }
             | HostCommand::RefreshSource { .. }

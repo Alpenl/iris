@@ -5,7 +5,7 @@
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式浅色 Theme v2、极简顶部/悬浮底栏布局与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "description": "纯声明式浅色视觉主题、标准停靠风格建议与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -24,6 +24,7 @@
     "text_dim": "#454F5E",
     "text_faint": "#556070",
     "accent": "#B43B0A",
+    "danger": "#DC2626",
     "overlay": "#FFFFFFF2",
     "scrim": "#0F172A66",
     "titlebar_bg": "#F7F8FA",
@@ -39,8 +40,8 @@
     "dock_height": 44.0,
     "row_height": 28.0,
     "corner_radius": 8.0,
-    "border_width": 1.0,
     "density": "standard",
+    "preferred_chrome_style": "standard",
     "icons": {
       "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"7 5 19 12 7 19 7 5\"/></svg>",
       "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"8.5\" y1=\"5\" x2=\"8.5\" y2=\"19\"/><line x1=\"15.5\" y1=\"5\" x2=\"15.5\" y2=\"19\"/></svg>",
@@ -56,78 +57,6 @@
       "camera": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 8h3l1.5-2.5h7L17 8h3a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 8z\"/><circle cx=\"12\" cy=\"13.5\" r=\"3.5\"/></svg>",
       "star": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"12 3.5 14.6 8.8 20.5 9.6 16.2 13.8 17.2 19.6 12 16.8 6.8 19.6 7.8 13.8 3.5 9.6 9.4 8.8 12 3.5\"/></svg>",
       "star-fill": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><polygon points=\"12 3.5 14.6 8.8 20.5 9.6 16.2 13.8 17.2 19.6 12 16.8 6.8 19.6 7.8 13.8 3.5 9.6 9.4 8.8 12 3.5\"/></svg>"
-    }
-  },
-  "chrome": {
-    "hide_titlebar": false,
-    "floating_dock": true,
-    "show_titlebar_meta": false,
-    "compact_controls": false,
-    "layout": {
-      "titlebar": {
-        "visible": true,
-        "placement": "top_docked",
-        "timeline_style": "seam",
-        "rows": [
-          [
-            { "kind": "control", "id": "brand" },
-            { "kind": "separator" },
-            { "kind": "control", "id": "breadcrumb" },
-            { "kind": "spacer" },
-            { "kind": "control", "id": "preset_switcher", "priority": 1 },
-            { "kind": "control", "id": "always_on_top" },
-            { "kind": "control", "id": "settings" }
-          ]
-        ]
-      },
-      "dock_video": {
-        "visible": true,
-        "placement": "bottom_floating",
-        "floating_max_width": 600.0,
-        "timeline_style": "seam",
-        "rows": [
-          [
-            { "kind": "control", "id": "sidebar_toggle" },
-            { "kind": "control", "id": "prev_media", "priority": 1 },
-            { "kind": "control", "id": "play_pause" },
-            { "kind": "control", "id": "next_media", "priority": 1 },
-            { "kind": "control", "id": "time_readout" },
-            { "kind": "spacer" },
-            { "kind": "plugin_status_slot" },
-            { "kind": "control", "id": "volume", "style": "compact", "priority": 1 },
-            { "kind": "control", "id": "subtitles", "priority": 2 },
-            { "kind": "control", "id": "more_menu" },
-            { "kind": "control", "id": "fullscreen" }
-          ]
-        ]
-      },
-      "dock_photo": {
-        "visible": true,
-        "placement": "bottom_floating",
-        "floating_max_width": 580.0,
-        "timeline_style": "seam",
-        "rows": [
-          [
-            { "kind": "control", "id": "sidebar_toggle" },
-            { "kind": "control", "id": "prev_media" },
-            { "kind": "control", "id": "next_media" },
-            { "kind": "control", "id": "photo_counter" },
-            { "kind": "spacer" },
-            { "kind": "control", "id": "photo_filmstrip", "priority": 1 },
-            { "kind": "control", "id": "photo_rotate_cw", "priority": 1 },
-            { "kind": "control", "id": "photo_fit" },
-            { "kind": "control", "id": "favorite", "priority": 2 },
-            { "kind": "control", "id": "fullscreen" }
-          ]
-        ]
-      },
-      "sidebar_tabs": [
-        "files",
-        "sources",
-        "queue",
-        "plugins"
-      ],
-      "osd_anchor": "top_center"
     }
   }
 }

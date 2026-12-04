@@ -528,15 +528,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-,",
     ),
     act(
-        "cycle_preset",
-        C_WIN,
-        CTX_WS,
-        "alt-w",
-        "alt-w",
-        "alt-w",
-        "alt-w",
-    ),
-    act(
         "quit",
         C_WIN,
         CTX_WS,

@@ -5,7 +5,7 @@
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式冰蓝暗色 Theme v2、IINA 风格隐藏标题栏悬浮双行胶囊布局与圆润安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "description": "纯声明式冰蓝暗色视觉主题、悬浮沉浸风格建议与圆润安全静态 SVG 图标包示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -24,10 +24,11 @@
     "text_dim": "#A9C1DB",
     "text_faint": "#9BB5D2",
     "accent": "#67D5FA",
+    "danger": "#F87171",
     "overlay": "#101824EB",
     "scrim": "#060A10A6",
     "titlebar_bg": "#0F1620",
-    "dock_bg": "#131C28",
+    "dock_bg": "#131C28E6",
     "sidebar_bg": "#101722",
     "card_bg": "#16202E",
     "timeline_track": "#2B3B52",
@@ -39,8 +40,8 @@
     "dock_height": 52.0,
     "row_height": 30.0,
     "corner_radius": 14.0,
-    "border_width": 1.0,
     "density": "comfortable",
+    "preferred_chrome_style": "floating",
     "icons": {
       "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M8.2 5.4c-1-.6-2.2.1-2.2 1.3v10.6c0 1.2 1.2 1.9 2.2 1.3l9.2-5.3c1-.6 1-2 0-2.6L8.2 5.4z\"/></svg>",
       "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><rect x=\"6\" y=\"5\" width=\"4.5\" height=\"14\" rx=\"2.2\"/><rect x=\"13.5\" y=\"5\" width=\"4.5\" height=\"14\" rx=\"2.2\"/></svg>",
@@ -56,116 +57,6 @@
       "more": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><circle cx=\"6\" cy=\"12\" r=\"2\"/><circle cx=\"12\" cy=\"12\" r=\"2\"/><circle cx=\"18\" cy=\"12\" r=\"2\"/></svg>",
       "panel-left": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"4\"/><line x1=\"9.5\" y1=\"4\" x2=\"9.5\" y2=\"20\"/></svg>",
       "info": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><line x1=\"12\" y1=\"11\" x2=\"12\" y2=\"16\"/><circle cx=\"12\" cy=\"8\" r=\"0.75\" fill=\"currentColor\"/></svg>"
-    }
-  },
-  "chrome": {
-    "hide_titlebar": true,
-    "floating_dock": true,
-    "show_titlebar_meta": false,
-    "compact_controls": false,
-    "layout": {
-      "titlebar": {
-        "visible": false,
-        "placement": "top_floating",
-        "floating_max_width": 640.0,
-        "timeline_style": "pill",
-        "rows": [
-          [
-            { "kind": "control", "id": "breadcrumb" },
-            { "kind": "spacer" },
-            { "kind": "control", "id": "preset_switcher", "priority": 1 },
-            { "kind": "control", "id": "always_on_top" },
-            { "kind": "control", "id": "settings" }
-          ]
-        ]
-      },
-      "dock_video": {
-        "visible": true,
-        "placement": "bottom_floating",
-        "floating_max_width": 680.0,
-        "timeline_style": "pill",
-        "rows": [
-          [
-            {
-              "kind": "group",
-              "pill": true,
-              "items": [
-                { "kind": "control", "id": "prev_media" },
-                { "kind": "control", "id": "play_pause" },
-                { "kind": "control", "id": "next_media" }
-              ]
-            },
-            { "kind": "control", "id": "seek_back", "priority": 2 },
-            { "kind": "control", "id": "seek_forward", "priority": 2 },
-            { "kind": "spacer" },
-            { "kind": "plugin_status_slot" },
-            { "kind": "plugin_toolbar_slot" },
-            { "kind": "control", "id": "volume", "priority": 1 },
-            { "kind": "control", "id": "subtitles", "priority": 2 },
-            { "kind": "control", "id": "audio_track", "priority": 2 },
-            { "kind": "control", "id": "speed", "priority": 1 },
-            { "kind": "control", "id": "more_menu" },
-            { "kind": "control", "id": "fullscreen" }
-          ],
-          [
-            { "kind": "control", "id": "time_readout" },
-            { "kind": "control", "id": "timeline" },
-            { "kind": "control", "id": "ab_loop", "priority": 1 }
-          ]
-        ]
-      },
-      "dock_audio": {
-        "visible": true,
-        "placement": "bottom_floating",
-        "floating_max_width": 620.0,
-        "timeline_style": "pill",
-        "rows": [
-          [
-            { "kind": "control", "id": "prev_media" },
-            { "kind": "control", "id": "play_pause" },
-            { "kind": "control", "id": "next_media" },
-            { "kind": "spacer" },
-            { "kind": "control", "id": "loop_toggle", "priority": 1 },
-            { "kind": "control", "id": "speed", "priority": 1 },
-            { "kind": "control", "id": "volume" },
-            { "kind": "control", "id": "fullscreen" }
-          ],
-          [
-            { "kind": "control", "id": "time_readout" },
-            { "kind": "control", "id": "timeline" }
-          ]
-        ]
-      },
-      "dock_fullscreen": {
-        "visible": true,
-        "placement": "bottom_floating",
-        "floating_max_width": 720.0,
-        "timeline_style": "pill",
-        "rows": [
-          [
-            { "kind": "control", "id": "prev_media" },
-            { "kind": "control", "id": "play_pause" },
-            { "kind": "control", "id": "next_media" },
-            { "kind": "spacer" },
-            { "kind": "plugin_status_slot" },
-            { "kind": "control", "id": "volume", "priority": 1 },
-            { "kind": "control", "id": "subtitles", "priority": 1 },
-            { "kind": "control", "id": "speed", "priority": 1 },
-            { "kind": "control", "id": "fullscreen" }
-          ],
-          [
-            { "kind": "control", "id": "time_readout" },
-            { "kind": "control", "id": "timeline" }
-          ]
-        ]
-      },
-      "sidebar_tabs": [
-        "files",
-        "queue",
-        "sources",
-        "plugins"
-      ],
-      "osd_anchor": "top_center"
     }
   }
 }

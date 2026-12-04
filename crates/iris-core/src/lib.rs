@@ -1,6 +1,6 @@
 //! Headless media core: viewport sessions, semantic commands and state,
 //! coordinate geometry, input policy, folder scanning, photo metadata,
-//! unified media URIs, credential vault, catalog & play queue, workspace presets,
+//! unified media URIs, credential vault, catalog & play queue,
 //! keymaps, settings, and URI-keyed records. No GPUI or native windowing types.
 
 pub use iris_base::{bounded_json, fs_util, semver};
@@ -20,7 +20,6 @@ pub mod photo;
 pub mod player;
 pub mod playlist;
 pub mod plugin_ids;
-pub mod preset;
 pub mod settings;
 pub mod store;
 pub mod vault;

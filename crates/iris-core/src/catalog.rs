@@ -10,6 +10,17 @@ use serde::{Deserialize, Serialize};
 use crate::library::{Entry, FolderEntry, Kind, SortBy, SortOrder, natural_cmp};
 use crate::media_uri::MediaUri;
 
+/// Active sidebar navigation tab (`Files`, `Sources`, `Queue`, or `Plugins`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMode {
+    #[default]
+    Files,
+    Sources,
+    Queue,
+    Plugins,
+}
+
 /// Playable quality/variant descriptor independent of plugin transport schemas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogVariant {

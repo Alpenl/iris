@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# Headless core: sessions, commands, state, geometry, metadata, VFS, presets, keymaps, and records.
+# Headless core: sessions, commands, state, geometry, metadata, VFS, keymaps, and records.
 # No GPUI and no native windowing API may be added here.
 
 [features]

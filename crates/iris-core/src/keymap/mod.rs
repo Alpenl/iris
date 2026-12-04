@@ -1,5 +1,5 @@
 //! Customizable keyboard shortcut schemes, `!TextInput` typing safety firewall,
-//! conflict detection, and per-action/preset/plugin key bindings (`keymap.json`).
+//! conflict detection, and per-action/plugin key bindings (`keymap.json`).
 
 mod catalog;
 
@@ -25,7 +25,6 @@ pub const RESERVED_SHORTCUTS: [(&str, &str); 4] = [
 pub enum ConflictTarget {
     Reserved(&'static str),
     Action(&'static str),
-    Preset(String),
     Plugin(String),
     Other(String),
 }
@@ -383,8 +382,8 @@ struct PersistedKeymap {
     overrides: BTreeMap<String, String>,
 }
 
-/// Manages active shortcut scheme and user key overrides for core actions,
-/// workspace presets (`"preset:<id>"`), and plugin commands (`"plugin:<plugin_id>:<cmd_id>"`).
+/// Manages active shortcut scheme and user key overrides for core actions
+/// and plugin commands (`"plugin:<plugin_id>:<cmd_id>"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keymap {
     pub scheme: KeymapScheme,
@@ -546,9 +545,6 @@ impl Keymap {
                 ConflictTarget::Action(other_id) => {
                     self.overrides.insert(other_id.to_string(), String::new());
                 }
-                ConflictTarget::Preset(pid) => {
-                    self.overrides.remove(&format!("preset:{pid}"));
-                }
                 ConflictTarget::Plugin(pref) => {
                     self.overrides.remove(&format!("plugin:{pref}"));
                 }
@@ -635,16 +631,6 @@ impl Keymap {
         }
     }
 
-    pub fn preset_bindings(&self) -> Vec<(&str, &str)> {
-        self.overrides
-            .iter()
-            .filter_map(|(k, v)| {
-                let id = k.strip_prefix("preset:")?;
-                (!id.is_empty() && !v.is_empty()).then_some((id, v.as_str()))
-            })
-            .collect()
-    }
-
     pub fn plugin_bindings(&self) -> Vec<(&str, &str, &str)> {
         self.overrides
             .iter()
@@ -705,9 +691,6 @@ impl Keymap {
                 continue;
             }
             if canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle) {
-                if let Some(preset_id) = id.strip_prefix("preset:") {
-                    return Some(ConflictTarget::Preset(preset_id.to_string()));
-                }
                 if let Some(plugin_ref) = id.strip_prefix("plugin:") {
                     return Some(ConflictTarget::Plugin(plugin_ref.to_string()));
                 }
@@ -730,7 +713,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 63);
+        assert_eq!(ACTIONS.len(), 62);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -822,14 +805,14 @@ mod tests {
                 .insert("take_screenshot".into(), "secondary-?".into());
             let query = format!("{primary}-shift-/");
             assert_eq!(
-                km.find_conflict_for_os("Workspace", &query, "preset:review", is_macos),
+                km.find_conflict_for_os("Workspace", &query, "plugin:iris.guides:thirds", is_macos),
                 Some(ConflictTarget::Action("take_screenshot")),
             );
             assert!(
                 km.find_conflict_for_os(
                     "Workspace",
                     &format!("{primary}-/"),
-                    "preset:review",
+                    "plugin:iris.guides:thirds",
                     is_macos,
                 )
                 .is_none()
@@ -920,10 +903,8 @@ mod tests {
                 .is_none()
         );
 
-        km.set_binding("preset:cinema", "alt-1".into());
         km.set_binding("plugin:iris.guides:thirds", "shift-g".into());
         let reloaded = Keymap::load_from(&file);
-        assert_eq!(reloaded.preset_bindings(), vec![("cinema", "alt-1")]);
         assert_eq!(
             reloaded.plugin_bindings(),
             vec![("iris.guides", "thirds", "shift-g")]
@@ -938,8 +919,8 @@ mod tests {
                     "zoom_in": "control--",
                     "photo_next": "ArrowRight",
                     "toggle_info": "escape",
-                    "preset:bad": "ctrl--a",
-                    "preset:empty": "",
+                    "plugin:bad:cmd": "ctrl--a",
+                    "plugin:empty:cmd": "",
                     "toggle_favorite": ""
                 }
             }"#,
@@ -955,8 +936,8 @@ mod tests {
             Some("right")
         );
         assert!(!sanitized.overrides.contains_key("toggle_info"));
-        assert!(!sanitized.overrides.contains_key("preset:bad"));
-        assert!(!sanitized.overrides.contains_key("preset:empty"));
+        assert!(!sanitized.overrides.contains_key("plugin:bad:cmd"));
+        assert!(!sanitized.overrides.contains_key("plugin:empty:cmd"));
         assert_eq!(
             sanitized
                 .overrides
