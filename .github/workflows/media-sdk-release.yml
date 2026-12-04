@@ -1,0 +1,189 @@
+name: Build and publish prebuilt LGPL media SDK
+on:
+  push:
+    tags:
+      - 'media-sdk-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Prebuilt media SDK release tag (must match media-sdk-v*)
+        required: true
+        default: 'media-sdk-v1'
+      publish_release:
+        description: Publish built archives to a non-latest GitHub Release
+        type: boolean
+        default: true
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+concurrency:
+  group: media-sdk-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Validate media SDK tag and source recipe
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/media-sdk-v* ]]; then
+            SDK_TAG="$GITHUB_REF_NAME"
+            PUBLISH="true"
+          else
+            SDK_TAG="$INPUT_TAG"
+            PUBLISH="${INPUT_PUBLISH:-false}"
+          fi
+          if [[ ! "$SDK_TAG" =~ ^media-sdk-v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid prebuilt media SDK tag: $SDK_TAG (must match ^media-sdk-v[0-9A-Za-z._-]+$)" >&2
+            exit 1
+          fi
+          python3 -B - <<'PY'
+          import json, pathlib, runpy
+          root = pathlib.Path("scripts/release")
+          recipe = runpy.run_path(str(root / "build-media.py"))
+          recipe["validate_lock"](json.loads((root / "sources.lock.json").read_text(encoding="utf-8")))
+          PY
+          python3 -B scripts/release/fetch-media-sdk.py validate
+          SHA="$(git rev-parse HEAD)"
+          {
+            echo "tag=$SDK_TAG"
+            echo "publish=$PUBLISH"
+            echo "sha=$SHA"
+          } >> "$GITHUB_OUTPUT"
+  media:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64
+            runner: ubuntu-24.04
+          - target: macos-arm64
+            runner: macos-15
+          - target: macos-x86_64
+            runner: macos-15-intel
+    uses: ./.github/workflows/media-sdk.yml
+    with:
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      force_source_build: true
+  publish:
+    needs: [resolve, media]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SDK_TAG: ${{ needs.resolve.outputs.tag }}
+      PUBLISH_RELEASE: ${{ needs.resolve.outputs.publish }}
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: media-sdk-*
+          path: ${{ runner.temp }}/sdk-downloads
+          merge-multiple: false
+      - name: Stage prebuilt SDK archives and generate lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/media-sdk-release"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          for target in macos-arm64 macos-x86_64 windows-x86_64; do
+            src="$RUNNER_TEMP/sdk-downloads/media-sdk-${target}/media-sdk.tar.gz"
+            if [[ ! -f "$src" ]]; then
+              echo "Missing built media SDK archive: $src" >&2
+              exit 1
+            fi
+            cp -f "$src" "$STAGE/media-sdk-${target}.tar.gz"
+          done
+          python3 -B scripts/release/fetch-media-sdk.py write-lock \
+            --release-tag "$SDK_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --assets-dir "$STAGE" \
+            --output "$STAGE/media-sdk-prebuilt.lock.json"
+          python3 -B scripts/release/fetch-media-sdk.py validate \
+            --lock "$STAGE/media-sdk-prebuilt.lock.json"
+          (
+            cd "$STAGE"
+            sha256sum \
+              media-sdk-macos-arm64.tar.gz \
+              media-sdk-macos-x86_64.tar.gz \
+              media-sdk-windows-x86_64.tar.gz \
+              media-sdk-prebuilt.lock.json > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## Prebuilt LGPL Media SDK (${SDK_TAG})"
+            echo ""
+            echo "Independent prebuilt \`media-sdk\` archives compiled from source-locked recipes in \`scripts/release/sources.lock.json\` and \`scripts/release/build-media.py\` at commit \`${SOURCE_SHA}\`."
+            echo ""
+            echo "### Assets"
+            echo "- \`media-sdk-macos-arm64.tar.gz\`"
+            echo "- \`media-sdk-macos-x86_64.tar.gz\`"
+            echo "- \`media-sdk-windows-x86_64.tar.gz\`"
+            echo "- \`media-sdk-prebuilt.lock.json\` (pin manifest to commit into \`scripts/release/media-sdk-prebuilt.lock.json\`)"
+            echo "- \`SHA256SUMS.txt\`"
+            echo ""
+            echo "> [!NOTE]"
+            echo "> This is an internal build-cache release marked as pre-release (\`--latest=false\`). It does not affect \`Iris\` application releases or in-app auto-updates. Every archive retains full LGPL-2.1+ \`compliance/corresponding-source.tar.gz\`, \`compliance/sources.lock.json\`, and \`compliance/build-manifest.json\` verified by \`scripts/release/package.py\`."
+          } > "$NOTES"
+          {
+            echo "## Generated \`scripts/release/media-sdk-prebuilt.lock.json\` (${SDK_TAG})"
+            echo ""
+            echo '```json'
+            cat "$STAGE/media-sdk-prebuilt.lock.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: media-sdk-prebuilt-lock-${{ needs.resolve.outputs.tag }}
+          path: |
+            ${{ runner.temp }}/media-sdk-release/media-sdk-prebuilt.lock.json
+            ${{ runner.temp }}/media-sdk-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish non-latest GitHub Release
+        if: needs.resolve.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/media-sdk-release"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          if gh release view "$SDK_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$SDK_TAG" "$STAGE"/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$SDK_TAG" --prerelease --latest=false --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$SDK_TAG" "$STAGE"/* \
+              --target "$SOURCE_SHA" \
+              --prerelease \
+              --latest=false \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Iris Media SDK ${SDK_TAG}" \
+              --notes-file "$NOTES"
+          fi
