@@ -1,5 +1,5 @@
 //! GitHub provenance badge, release link, auto-update toggle, pin release control,
-//! and escalated-permission review button for plugin cards in Settings -> Plugins.
+//! and escalated-permission review button on a plugin's detail page in Settings -> Plugins.
 
 use gpui::{
     AnyElement, App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
@@ -16,10 +16,8 @@ use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_plugin_github_row(
     model: &Entity<WindowShell>,
-    card_ix: usize,
     plugin_id: &str,
     gh: &GithubSourceRecord,
     card_state: Option<PluginGithubCardState>,
@@ -42,7 +40,7 @@ pub(super) fn render_plugin_github_row(
         Some(PluginGithubCardState::PendingPermissionReview { version, .. }) => {
             right_actions = right_actions.child(
                 chip_button(
-                    ("pl-gh-review", card_ix),
+                    "pl-gh-review",
                     s_ws::plugin_gh_review_btn(loc, &version),
                     true,
                     t,
@@ -63,15 +61,10 @@ pub(super) fn render_plugin_github_row(
         None => {
             if !is_pinned {
                 right_actions = right_actions.child(
-                    chip_button(
-                        ("pl-gh-chk", card_ix),
-                        s_ws::check_updates_btn(loc, false),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.trigger_github_plugin_update_check(Some(&pid_check), cx);
-                    })),
+                    chip_button("pl-gh-chk", s_ws::check_updates_btn(loc, false), false, t)
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            this.trigger_github_plugin_update_check(Some(&pid_check), cx);
+                        })),
                 );
             }
         }
@@ -79,20 +72,16 @@ pub(super) fn render_plugin_github_row(
 
     if is_pinned {
         right_actions = right_actions.child(
-            chip_button(
-                ("pl-gh-unpin", card_ix),
-                s_ws::plugin_gh_unpin_btn(loc),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.set_plugin_github_policy(&pid_policy, true, true, cx);
-            })),
+            chip_button("pl-gh-unpin", s_ws::plugin_gh_unpin_btn(loc), false, t).on_click(
+                model_listener(model, move |this, _, _, cx| {
+                    this.set_plugin_github_policy(&pid_policy, true, true, cx);
+                }),
+            ),
         );
     } else {
         right_actions = right_actions.child(
             chip_button(
-                ("pl-gh-auto", card_ix),
+                "pl-gh-auto",
                 s_ws::plugin_gh_auto_update_btn(loc, auto_update),
                 auto_update,
                 t,
@@ -104,7 +93,7 @@ pub(super) fn render_plugin_github_row(
     }
 
     let mut left = hstack(6.).flex_1().min_w(px(140.)).flex_wrap().child(
-        chip_button(("pl-gh-repo", card_ix), spec_label, false, t)
+        chip_button("pl-gh-repo", spec_label, false, t)
             .on_click(move |_, _, cx| cx.open_url(&repo_url)),
     );
     if let Some(tag) = release_tag {

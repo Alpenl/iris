@@ -39,6 +39,15 @@ pub(crate) enum SettingsTab {
     Plugins,
 }
 
+/// Sub-page of Settings -> Plugins; `OverlayState::plugin_detail` drills into one
+/// installed plugin from `Installed`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PluginsView {
+    Installed,
+    Discover,
+    Permissions,
+}
+
 /// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
@@ -125,6 +134,8 @@ pub(super) struct OverlayState {
     pub(super) settings_tab: SettingsTab,
     pub(super) settings_search_index: Option<usize>,
     pub(super) settings_tab_kb_focused: bool,
+    pub(super) plugins_view: PluginsView,
+    pub(super) plugin_detail: Option<String>,
     pub(super) info_open: bool,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
@@ -149,6 +160,8 @@ impl Default for OverlayState {
             settings_tab: SettingsTab::General,
             settings_search_index: None,
             settings_tab_kb_focused: false,
+            plugins_view: PluginsView::Installed,
+            plugin_detail: None,
             info_open: false,
             popover: None,
             popover_index: None,

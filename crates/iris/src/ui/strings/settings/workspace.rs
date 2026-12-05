@@ -1,18 +1,65 @@
 //! Centralized bilingual (`zh-Hans` / `en`) copy for Settings -> Plugins
-//! (cards, GitHub updates, diagnostics, directory, audit) and Shortcuts.
+//! (installed list, plugin detail, GitHub updates, diagnostics, directory, audit) and Shortcuts.
 
 use iris_app::{AuditCapabilityGroup, DiagnosticSource, RegistryKind};
 use iris_core::locale::UiLocale;
+
+use crate::ui::state::PluginsView;
 
 /// Bilingual filter tokens for plugin shortcut rows.
 pub(in crate::ui) const PLUGIN_SHORTCUT_KEYWORDS: &str = "plugin 插件";
 
 // ── Plugins tab ───────────────────────────────────────────────────────────────
 
-pub(in crate::ui) const fn plugins_header_title(loc: UiLocale) -> &'static str {
+pub(in crate::ui) const fn plugins_view_label(loc: UiLocale, view: PluginsView) -> &'static str {
+    match view {
+        PluginsView::Installed => loc.pick("已安装", "Installed"),
+        PluginsView::Discover => loc.pick("发现", "Discover"),
+        PluginsView::Permissions => loc.pick("权限", "Permissions"),
+    }
+}
+
+pub(in crate::ui) fn plugins_summary(
+    loc: UiLocale,
+    total: usize,
+    enabled: usize,
+    failed: usize,
+) -> String {
+    match (loc, failed) {
+        (UiLocale::ZhHans, 0) => format!("{total} 个插件 · {enabled} 个已启用"),
+        (UiLocale::ZhHans, _) => format!("{total} 个插件 · {enabled} 个已启用 · {failed} 个异常"),
+        (UiLocale::En, 0) => format!("{total} plugin(s) · {enabled} enabled"),
+        (UiLocale::En, _) => format!("{total} plugin(s) · {enabled} enabled · {failed} failing"),
+    }
+}
+
+pub(in crate::ui) const fn plugins_empty_title(loc: UiLocale) -> &'static str {
+    loc.pick("还没有安装插件", "No plugins installed yet")
+}
+
+pub(in crate::ui) const fn plugins_empty_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "控制面、虚拟数据源与界面主题插件",
-        "Control-Plane, Virtual Source & UI Theme Plugins",
+        "在「发现」中浏览社区主题与数据源插件，或从 GitHub 仓库安装。",
+        "Browse community themes and source plugins in Discover, or install from a GitHub repository.",
+    )
+}
+
+pub(in crate::ui) const fn browse_directory_btn(loc: UiLocale) -> &'static str {
+    loc.pick("浏览社区目录 →", "Browse Directory →")
+}
+
+pub(in crate::ui) const fn plugins_dir_label(loc: UiLocale) -> &'static str {
+    loc.pick("插件目录", "Plugins Folder")
+}
+
+pub(in crate::ui) const fn manual_install_title(loc: UiLocale) -> &'static str {
+    loc.pick("手动安装", "Manual Install")
+}
+
+pub(in crate::ui) const fn manual_install_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "从 GitHub 仓库或本地 .irisplugin 安装包安装，安装前都会弹出权限审核。",
+        "Install from a GitHub repository or a local .irisplugin package; every install opens a permission review first.",
     )
 }
 
@@ -20,12 +67,12 @@ pub(in crate::ui) const fn install_github_btn(loc: UiLocale, installing: bool) -
     if installing {
         loc.pick("正在拉取…", "Fetching…")
     } else {
-        loc.pick("+ GitHub 安装…", "+ Install from GitHub…")
+        loc.pick("GitHub 仓库…", "GitHub Repository…")
     }
 }
 
 pub(in crate::ui) const fn install_local_pkg_btn(loc: UiLocale) -> &'static str {
-    loc.pick("本地安装包", "Install Package")
+    loc.pick("本地安装包…", "Local Package…")
 }
 
 pub(in crate::ui) const fn check_updates_btn(loc: UiLocale, checking: bool) -> &'static str {
@@ -40,21 +87,33 @@ pub(in crate::ui) const fn rescan_plugins_btn(loc: UiLocale) -> &'static str {
     loc.pick("重新扫描", "Rescan")
 }
 
-pub(in crate::ui) const fn open_plugins_dir_btn(loc: UiLocale) -> &'static str {
-    loc.pick("打开插件目录", "Open Plugins Folder")
-}
-
-pub(in crate::ui) const fn plugin_source_tag(
+/// Runtime flavour shown in the plugin detail header.
+pub(in crate::ui) const fn plugin_runtime_tag(
     loc: UiLocale,
-    is_official: bool,
     declarative_theme: bool,
 ) -> &'static str {
-    if is_official {
-        loc.pick("官方 Wasm", "Official Wasm")
-    } else if declarative_theme {
+    if declarative_theme {
         loc.pick("声明式主题", "Declarative Theme")
     } else {
         loc.pick("Wasm 沙箱", "Wasm Sandbox")
+    }
+}
+
+/// Where an installed plugin came from (precedence: official, dev folder, GitHub, local).
+pub(in crate::ui) const fn plugin_origin_label(
+    loc: UiLocale,
+    is_official: bool,
+    is_dev: bool,
+    is_github: bool,
+) -> &'static str {
+    if is_official {
+        loc.pick("官方", "Official")
+    } else if is_dev {
+        loc.pick("开发目录", "Dev Folder")
+    } else if is_github {
+        "GitHub"
+    } else {
+        loc.pick("本地安装", "Local")
     }
 }
 
@@ -85,39 +144,134 @@ pub(in crate::ui) fn plugin_status_failed(loc: UiLocale, detail: &str) -> String
     }
 }
 
-pub(in crate::ui) const fn plugin_theme_badge(loc: UiLocale) -> &'static str {
-    loc.pick("主题皮肤", "Theme")
+pub(in crate::ui) const fn plugin_failed_badge(loc: UiLocale) -> &'static str {
+    loc.pick("异常", "Error")
+}
+
+pub(in crate::ui) const fn plugin_update_badge(loc: UiLocale) -> &'static str {
+    loc.pick("有更新", "Update")
 }
 
 pub(in crate::ui) const fn plugin_theme_active_badge(loc: UiLocale) -> &'static str {
     loc.pick("当前主题", "Active Theme")
 }
 
-pub(in crate::ui) const fn plugin_theme_denied_badge(loc: UiLocale) -> &'static str {
-    loc.pick("未授主题权限", "Theme Permission Denied")
+pub(in crate::ui) const fn plugin_back_btn(loc: UiLocale) -> &'static str {
+    loc.pick("← 已安装插件", "← Installed Plugins")
+}
+
+pub(in crate::ui) fn plugin_author_label(loc: UiLocale, author: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("作者 {author}"),
+        UiLocale::En => format!("by {author}"),
+    }
+}
+
+pub(in crate::ui) const fn plugin_view_diag_btn(loc: UiLocale) -> &'static str {
+    loc.pick("查看诊断", "View Diagnostics")
+}
+
+pub(in crate::ui) const fn plugin_contrib_title(loc: UiLocale) -> &'static str {
+    loc.pick("提供的功能", "Contributions")
+}
+
+pub(in crate::ui) const fn plugin_contrib_theme_title(loc: UiLocale) -> &'static str {
+    loc.pick("界面主题", "UI Theme")
+}
+
+pub(in crate::ui) const fn plugin_theme_active_desc(loc: UiLocale) -> &'static str {
+    loc.pick("正在使用此插件提供的主题", "This plugin's theme is in use")
+}
+
+pub(in crate::ui) const fn plugin_theme_available_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "已授权，可在「外观」中切换使用",
+        "Granted — switch to it in Appearance",
+    )
+}
+
+pub(in crate::ui) const fn plugin_theme_disabled_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "启用插件后可在「外观」中使用",
+        "Enable the plugin to use its theme",
+    )
+}
+
+pub(in crate::ui) const fn plugin_theme_denied_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "安装时未授予主题权限，主题不会生效",
+        "Theme permission was not granted, so the theme stays off",
+    )
 }
 
 pub(in crate::ui) const fn plugin_open_appearance_btn(loc: UiLocale) -> &'static str {
     loc.pick("前往外观切换 →", "Appearance →")
 }
 
+pub(in crate::ui) const fn plugin_contrib_sources_title(loc: UiLocale) -> &'static str {
+    loc.pick("媒体数据源", "Media Sources")
+}
+
+pub(in crate::ui) fn plugin_sources_desc(loc: UiLocale, count: usize) -> String {
+    match (loc, count) {
+        (UiLocale::ZhHans, 0) => "可在侧栏「数据源」中添加并浏览".to_owned(),
+        (UiLocale::ZhHans, n) => format!("已添加 {n} 个数据源，可在侧栏「数据源」中浏览"),
+        (UiLocale::En, 0) => "Add and browse sources from the Sources sidebar".to_owned(),
+        (UiLocale::En, n) => format!("{n} source(s) added; browse them in the Sources sidebar"),
+    }
+}
+
 pub(in crate::ui) const fn plugin_open_sources_btn(loc: UiLocale) -> &'static str {
     loc.pick("数据源侧栏管理 →", "Sources Sidebar →")
 }
 
-pub(in crate::ui) const fn plugin_diag_btn(loc: UiLocale, open: bool) -> &'static str {
-    if open {
-        loc.pick("收起诊断", "Hide Diagnostics")
-    } else {
-        loc.pick("诊断", "Diagnostics")
+pub(in crate::ui) const fn plugin_contrib_commands_title(loc: UiLocale) -> &'static str {
+    loc.pick("命令", "Commands")
+}
+
+pub(in crate::ui) fn plugin_commands_desc(loc: UiLocale, count: usize) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("提供 {count} 个命令，可在「快捷键」中绑定按键"),
+        UiLocale::En => format!("{count} command(s); bind keys to them in Shortcuts"),
     }
 }
 
-pub(in crate::ui) fn plugin_sources_count_badge(loc: UiLocale, count: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("数据源 {count}"),
-        UiLocale::En => format!("{count} Source(s)"),
-    }
+pub(in crate::ui) const fn plugin_open_shortcuts_btn(loc: UiLocale) -> &'static str {
+    loc.pick("前往快捷键 →", "Shortcuts →")
+}
+
+pub(in crate::ui) const fn plugin_perms_title(loc: UiLocale) -> &'static str {
+    loc.pick("已授予权限", "Granted Permissions")
+}
+
+pub(in crate::ui) const fn plugin_no_perms(loc: UiLocale) -> &'static str {
+    loc.pick("未授予任何权限", "No permissions granted")
+}
+
+pub(in crate::ui) const fn plugin_updates_title(loc: UiLocale) -> &'static str {
+    loc.pick("来源与更新", "Source & Updates")
+}
+
+pub(in crate::ui) const fn plugin_remove_title(loc: UiLocale) -> &'static str {
+    loc.pick("删除插件", "Remove Plugin")
+}
+
+pub(in crate::ui) const fn plugin_remove_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "从 Iris 中移除此插件；确认时可选择保留登录凭据与偏好设置。",
+        "Removes the plugin from Iris; you can keep its credentials and preferences when confirming.",
+    )
+}
+
+pub(in crate::ui) const fn plugin_remove_btn(loc: UiLocale) -> &'static str {
+    loc.pick("删除…", "Remove…")
+}
+
+pub(in crate::ui) const fn plugin_official_note(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "官方插件随 Iris 内置，可以停用，但不能删除。",
+        "Official plugins ship with Iris; they can be disabled but not removed.",
+    )
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -437,14 +591,10 @@ pub(in crate::ui) const fn unbound_label(loc: UiLocale) -> &'static str {
 
 // ── Plugin capability audit & community directory ─────────────────────────────
 
-pub(in crate::ui) const fn capability_audit_title(loc: UiLocale) -> &'static str {
-    loc.pick("权限审计总览", "Capability Audit Summary")
-}
-
 pub(in crate::ui) const fn capability_audit_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "按高敏感能力分组汇总当前已安装插件的已授予权限",
-        "Installed plugins grouped by granted high-signal capabilities",
+        "按高敏感能力分组汇总已安装插件获得的权限，点击插件可查看详情。",
+        "Installed plugins grouped by granted high-signal capabilities. Click a plugin to open its details.",
     )
 }
 
@@ -465,14 +615,6 @@ pub(in crate::ui) const fn audit_none_label(loc: UiLocale) -> &'static str {
     loc.pick("无", "None")
 }
 
-pub(in crate::ui) fn audit_group_badge(
-    loc: UiLocale,
-    group: AuditCapabilityGroup,
-    count: usize,
-) -> String {
-    format!("{} {count}", audit_group_label(loc, group))
-}
-
 pub(in crate::ui) const fn expand_btn(loc: UiLocale) -> &'static str {
     loc.pick("展开", "Expand")
 }
@@ -482,7 +624,7 @@ pub(in crate::ui) const fn collapse_btn(loc: UiLocale) -> &'static str {
 }
 
 pub(in crate::ui) const fn plugin_directory_title(loc: UiLocale) -> &'static str {
-    loc.pick("社区插件与主题目录", "Community Plugin & Theme Directory")
+    loc.pick("社区目录", "Community Directory")
 }
 
 pub(in crate::ui) const fn plugin_directory_hint(loc: UiLocale) -> &'static str {
@@ -490,10 +632,6 @@ pub(in crate::ui) const fn plugin_directory_hint(loc: UiLocale) -> &'static str 
         "只读 GitHub CDN 索引；安装始终经过 SHA-256 校验与宿主原生权限审核弹窗",
         "Read-only GitHub CDN index; installs always go through SHA-256 verification and native permission review",
     )
-}
-
-pub(in crate::ui) const fn plugin_dir_browse_btn(loc: UiLocale) -> &'static str {
-    loc.pick("浏览目录", "Browse")
 }
 
 pub(in crate::ui) const fn plugin_dir_refresh_btn(loc: UiLocale, loading: bool) -> &'static str {
@@ -544,8 +682,9 @@ pub(in crate::ui) const fn plugin_dir_no_matches_hint(loc: UiLocale) -> &'static
     loc.pick("没有匹配的目录条目", "No matching directory entries")
 }
 
-pub(in crate::ui) const fn plugin_dir_installed_badge(loc: UiLocale) -> &'static str {
-    loc.pick("已安装", "Installed")
+/// Installed directory entries link to the plugin's detail page.
+pub(in crate::ui) const fn plugin_dir_installed_btn(loc: UiLocale) -> &'static str {
+    loc.pick("已安装 ›", "Installed ›")
 }
 
 pub(in crate::ui) const fn plugin_dir_install_btn(loc: UiLocale) -> &'static str {

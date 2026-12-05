@@ -347,6 +347,9 @@ impl WindowShell {
             return;
         }
         self.text_inputs.clear_plugin_sidebar_fields(id);
+        if self.overlays.plugin_detail.as_deref() == Some(id) {
+            self.overlays.plugin_detail = None;
+        }
         self.apply_plugin_outcome(out, None, cx);
         self.apply_workbench_changes(wb, None, cx);
         self.notify_ui(cx);

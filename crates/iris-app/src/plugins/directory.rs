@@ -177,8 +177,6 @@ pub struct PluginDirectoryState {
     pub loading: bool,
     pub last_error: Option<String>,
     pub category_filter: Option<RegistryKind>,
-    pub directory_expanded: bool,
-    pub audit_expanded: bool,
 }
 
 /// Filters `registry.entries` by optional category and case-insensitive whitespace tokens
@@ -319,14 +317,6 @@ pub fn capability_audit_groups(plugins: &[PluginInfo]) -> Vec<CapabilityAuditGro
 impl PluginController {
     pub fn plugin_directory(&self) -> &PluginDirectoryState {
         &self.directory
-    }
-
-    pub fn set_plugin_directory_expanded(&mut self, expanded: bool) {
-        self.directory.directory_expanded = expanded;
-    }
-
-    pub fn set_plugin_audit_expanded(&mut self, expanded: bool) {
-        self.directory.audit_expanded = expanded;
     }
 
     pub fn set_plugin_directory_category(&mut self, category: Option<RegistryKind>) {

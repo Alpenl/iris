@@ -274,14 +274,6 @@ impl<S: SessionPort> AppModel<S> {
         self.plugins.refresh_plugin_directory()
     }
 
-    pub fn set_plugin_directory_expanded(&mut self, expanded: bool) {
-        self.plugins.set_plugin_directory_expanded(expanded);
-    }
-
-    pub fn set_plugin_audit_expanded(&mut self, expanded: bool) {
-        self.plugins.set_plugin_audit_expanded(expanded);
-    }
-
     pub fn set_plugin_directory_category(&mut self, category: Option<RegistryKind>) {
         self.plugins.set_plugin_directory_category(category);
     }
