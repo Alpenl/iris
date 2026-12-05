@@ -563,6 +563,12 @@ fn bookmark_card(
         }))
 }
 
+struct PluginSourceGroup {
+    plugin_id: String,
+    plugin_name: String,
+    entries: Vec<(usize, SourceDescriptor)>,
+}
+
 /// Connected `MediaSource` instances grouped by owning plugin into compact clickable rows.
 fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
@@ -573,14 +579,18 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
     };
 
     // Preserve first-seen plugin order while grouping multiple sources from the same plugin.
-    let mut groups: Vec<(String, String, Vec<(usize, SourceDescriptor)>)> = Vec::new();
+    let mut groups: Vec<PluginSourceGroup> = Vec::new();
     let mut total_sources = 0usize;
     for (i, (pid, pname, desc)) in m.plugins().media_sources().into_iter().enumerate() {
         total_sources += 1;
-        if let Some(group) = groups.iter_mut().find(|(gpid, _, _)| gpid == pid) {
-            group.2.push((i, desc.clone()));
+        if let Some(group) = groups.iter_mut().find(|g| g.plugin_id == pid) {
+            group.entries.push((i, desc.clone()));
         } else {
-            groups.push((pid.to_string(), pname.to_string(), vec![(i, desc.clone())]));
+            groups.push(PluginSourceGroup {
+                plugin_id: pid.to_string(),
+                plugin_name: pname.to_string(),
+                entries: vec![(i, desc.clone())],
+            });
         }
     }
 
@@ -594,7 +604,12 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
         t,
         cx,
     )
-    .children(groups.into_iter().map(|(pid, pname, entries)| {
+    .children(groups.into_iter().map(|group| {
+        let PluginSourceGroup {
+            plugin_id: pid,
+            plugin_name: pname,
+            entries,
+        } = group;
         let count = entries.len();
         let rows = entries.into_iter().map(|(i, desc)| {
             let is_active = active_plugin_source
