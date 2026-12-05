@@ -22,6 +22,8 @@ All notable changes to Iris are documented in this file.
   - Temporarily clears `always_on_top` on macOS fullscreen transitions and restores it on exit; routed double-click viewport fullscreen through the unified `"toggle_fullscreen"` path.
 - **Global UI Layout, Clipping & Volume Readout Polish**:
   - Fixed `100` volume percentage wrapping onto two lines, widened the empty-state "最近打开" (`560px`) and audio cards (`400px`), fixed collapsed 20px modal/settings text fields, aligned clipped buttons/segmented controls/steppers across Settings, and replaced all `.truncate()` labels across the UI with `.min_w(px(0.)).line_clamp(1).text_ellipsis()` so buttons and text never overlap.
+- **Wasmtime Security Patch (`51.0.1`)**:
+  - Upgraded `wasmtime` from `51.0.0` to `51.0.1` addressing the 2026-12-04 Wasmtime RustSec security advisories.
 
 ---
 
