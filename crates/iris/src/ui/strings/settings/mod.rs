@@ -155,7 +155,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         tab: SettingsTab::Plugins,
         title_zh: "插件管理、诊断日志、配额与主题皮肤",
         title_en: "Plugins, Diagnostics, Quotas & Theme Packs",
-        keywords: "插件 诊断 日志 配额 错误 github 安装 扫描 数据源 权限 plugin wasm log quota",
+        keywords: "插件 已安装 详情 诊断 日志 配额 错误 github 安装 扫描 数据源 权限 删除 plugin installed wasm log quota",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Plugins,
@@ -185,10 +185,6 @@ pub(in crate::ui) const fn cancel_label(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn clear_label(loc: UiLocale) -> &'static str {
     loc.pick("清除", "Clear")
-}
-
-pub(in crate::ui) const fn delete_label(loc: UiLocale) -> &'static str {
-    loc.pick("删除", "Delete")
 }
 
 pub(in crate::ui) const fn unknown_value(loc: UiLocale) -> &'static str {

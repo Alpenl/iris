@@ -1,26 +1,60 @@
-//! Plugins management settings tab: install (GitHub/package/dev), rescan, reveal
-//! folder, capability audit, community directory, diagnostics, enable/disable,
-//! and read-only theme/source status badges linking to Appearance / Sources.
+//! Settings -> Plugins: an `Installed` list whose rows open a per-plugin detail page
+//! (status, contributions, updates, permissions, diagnostics, removal), `Discover`
+//! (manual install + community directory) and `Permissions` (capability audit).
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use gpui::PathPromptOptions;
 use gpui::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
-use iris_api::v2::Capability;
-use iris_app::PluginThemeStatus;
+use iris_api::v2::{Capability, Manifest};
+use iris_app::{PluginThemeStatus, RegistryKind};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::UiLocale;
-use iris_plugin_host::{PluginInfo, PluginStatus, plugins_dir};
+use iris_plugin_host::{GithubSourceRecord, Installed, PluginInfo, PluginStatus, plugins_dir};
 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, toggle};
-use super::super::kit::{badge_pill, bordered_button, hbetween, surface_card, vstack};
-use super::super::state::{BuiltinDialog, SettingsTab};
-use super::super::strings::settings::{self as s_str, workspace as s_ws};
+use super::super::kit::{
+    ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, icon, section_label,
+    surface_card, tab_strip_item, vstack,
+};
+use super::super::state::{BuiltinDialog, PluginsView, SettingsTab};
+use super::super::strings::chrome::capability_label;
+use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
+use crate::assets::Icon;
+use crate::platform::reveal_in_file_manager_label;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+const VIEWS: [PluginsView; 3] = [
+    PluginsView::Installed,
+    PluginsView::Discover,
+    PluginsView::Permissions,
+];
+
+impl WindowShell {
+    /// Switches the Plugins sub-page and leaves any open detail page. The first visit to
+    /// `Discover` fetches the community directory, as the old "Browse" button did.
+    pub(super) fn show_plugins_view(&mut self, view: PluginsView, cx: &mut Context<Self>) {
+        self.overlays.plugins_view = view;
+        self.overlays.plugin_detail = None;
+        let dir = self.plugins().plugin_directory();
+        if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
+            let _ = self.app.refresh_plugin_directory();
+        }
+        self.notify_ui(cx);
+    }
+
+    /// Opens the detail page of an installed plugin from any Plugins sub-page.
+    pub(super) fn open_plugin_detail(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        self.overlays.plugins_view = PluginsView::Installed;
+        self.overlays.plugin_detail = Some(plugin_id.to_owned());
+        self.notify_ui(cx);
+    }
+}
 
 pub(super) fn settings_plugins(
     model: &Entity<WindowShell>,
@@ -30,436 +64,1076 @@ pub(super) fn settings_plugins(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
+    let view = m.overlays.plugins_view;
     let list = m.plugins().list();
-    let active_sources: Vec<String> = m
-        .plugins()
-        .media_sources()
-        .into_iter()
-        .map(|(pid, _, _)| pid.to_string())
-        .collect();
-    let dir = plugins_dir();
-    let dir_text = dir
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| s_str::unknown_value(loc).into());
-    let gh_installing = m.plugins().is_github_installing().is_some();
-    let gh_checking = m.plugins().is_checking_github_updates();
-    let has_github_plugins = list.iter().any(|info| {
-        info.installed
-            .as_ref()
-            .or_else(|| info.binding.as_ref().map(|b| &b.installed))
-            .is_some_and(|ins| ins.github.is_some())
-    });
+    let detail = m
+        .overlays
+        .plugin_detail
+        .as_deref()
+        .and_then(|id| list.iter().find(|info| info.id == id));
 
-    let cards: Vec<AnyElement> = list
-        .iter()
-        .enumerate()
-        .map(|(i, info)| {
-            let source_count = active_sources.iter().filter(|p| *p == &info.id).count();
-            render_plugin_card(model, m, i, info.clone(), source_count, t, cx)
-        })
-        .collect();
+    let page = match (view, detail) {
+        (PluginsView::Installed, Some(info)) => render_plugin_detail(model, m, info, t, cx),
+        (PluginsView::Installed, None) => render_installed(model, m, t, cx),
+        (PluginsView::Discover, _) => render_discover(model, m, window, t, cx),
+        (PluginsView::Permissions, _) => {
+            super::plugin_directory::render_capability_audit(model, m, loc, t, cx)
+        }
+    };
 
-    vstack(12.)
+    vstack(14.)
         .w_full()
-        .child(
-            vstack(8.)
-                .w_full()
-                .pb(px(10.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    vstack(2.)
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(s_ws::plugins_header_title(loc)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.))
-                                .font_family(mono_font)
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .child(dir_text),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            bordered_button(
-                                "install-gh-plugin",
-                                s_ws::install_github_btn(loc, gh_installing),
-                                true,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                |this, _, w, cx| {
-                                    this.open_builtin_dialog(
-                                        BuiltinDialog::InstallGithubPlugin,
-                                        w,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            bordered_button(
-                                "install-plugin",
-                                s_ws::install_local_pkg_btn(loc),
-                                false,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                |this, _, _, cx| {
-                                    this.choose_plugin_package(cx);
-                                },
-                            )),
-                        )
-                        .when_some(dev_open_dir_button(model, loc, t), |d, btn| d.child(btn))
-                        .when(has_github_plugins, |d| {
-                            d.child(
-                                bordered_button(
-                                    "check-gh-plugins",
-                                    s_ws::check_updates_btn(loc, gh_checking),
-                                    false,
-                                    t,
-                                )
-                                .on_click(model_listener(
-                                    model,
-                                    |this, _, _, cx| {
-                                        this.trigger_github_plugin_update_check(None, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            bordered_button(
-                                "reload-plugins",
-                                s_ws::rescan_plugins_btn(loc),
-                                false,
-                                t,
-                            )
-                            .on_click(model_listener(model, |this, _, _, cx| {
-                                this.reload_plugins(cx)
-                            })),
-                        )
-                        .when_some(dir, |d, p| {
-                            d.child(
-                                bordered_button(
-                                    "open-plugins-dir",
-                                    s_ws::open_plugins_dir_btn(loc),
-                                    false,
-                                    t,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let _ = std::fs::create_dir_all(&p);
-                                    cx.reveal_path(&p);
-                                }),
-                            )
-                        }),
-                ),
-        )
-        .child(super::plugin_directory::render_capability_audit_card(
-            model, m, loc, t, cx,
-        ))
-        .child(super::plugin_directory::render_plugin_directory_card(
-            model, m, window, loc, t, cx,
-        ))
-        .children(cards)
+        .child(render_view_tabs(model, view, list.len(), loc, t, cx))
+        .child(page)
 }
 
-fn render_plugin_card(
+fn render_view_tabs(
+    model: &Entity<WindowShell>,
+    current: PluginsView,
+    installed: usize,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    hstack(2.)
+        .w_full()
+        .p(px(2.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(t.line)
+        .bg(t.window_bg)
+        .children(VIEWS.into_iter().map(|view| {
+            let badge =
+                (view == PluginsView::Installed).then(|| SharedString::from(installed.to_string()));
+            tab_strip_item(
+                ("plugins-view", view as usize),
+                s_ws::plugins_view_label(loc, view),
+                badge,
+                view == current,
+                t,
+                cx,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.show_plugins_view(view, cx);
+            }))
+        }))
+}
+
+/// Facts about one installed plugin shared by its list row and its detail page.
+struct PluginFacts<'a> {
+    info: &'a PluginInfo,
+    manifest: Option<&'a Manifest>,
+    installed: Option<&'a Installed>,
+    name: String,
+    official: bool,
+    dev: bool,
+    theme: PluginThemeStatus,
+    source_count: usize,
+    status_text: String,
+    failed: bool,
+}
+
+impl<'a> PluginFacts<'a> {
+    fn new(m: &WindowShell, info: &'a PluginInfo) -> Self {
+        let loc = m.ui_locale();
+        let manifest = info
+            .binding
+            .as_ref()
+            .map(|b| b.manifest.as_ref())
+            .or(info.manifest.as_deref());
+        let installed = info
+            .installed
+            .as_ref()
+            .or_else(|| info.binding.as_ref().map(|b| &b.installed));
+        let (status_text, failed) = match &info.status {
+            PluginStatus::Dormant => (s_ws::plugin_status_dormant(loc).to_owned(), false),
+            PluginStatus::Loading => (s_ws::plugin_status_loading(loc).to_owned(), false),
+            PluginStatus::Ready => (s_ws::plugin_status_ready(loc).to_owned(), false),
+            PluginStatus::Stopping => (s_ws::plugin_status_stopping(loc).to_owned(), false),
+            PluginStatus::Disabled => (s_ws::plugin_status_disabled(loc).to_owned(), false),
+            PluginStatus::Failed(error) => (
+                s_ws::plugin_status_failed(loc, iris_app::error_code_label_for(loc, *error)),
+                true,
+            ),
+        };
+        Self {
+            info,
+            manifest,
+            installed,
+            name: manifest.map_or_else(|| info.id.clone(), |mf| mf.name.clone()),
+            official: info.id.to_ascii_lowercase().starts_with("iris."),
+            dev: is_dev_plugin(m, &info.id),
+            theme: m.app.plugin_theme_status(&info.id),
+            source_count: m
+                .plugins()
+                .media_sources()
+                .into_iter()
+                .filter(|(pid, _, _)| *pid == info.id)
+                .count(),
+            status_text,
+            failed,
+        }
+    }
+
+    fn version(&self) -> &str {
+        self.manifest.map_or("", |mf| mf.version.as_str())
+    }
+
+    fn has_theme(&self) -> bool {
+        self.theme != PluginThemeStatus::None
+    }
+
+    fn provides_sources(&self) -> bool {
+        self.source_count > 0 || self.manifest.is_some_and(|mf| mf.source_provider.is_some())
+    }
+
+    fn github(&self) -> Option<&'a GithubSourceRecord> {
+        self.installed.and_then(|ins| ins.github.as_deref())
+    }
+
+    fn removable(&self) -> bool {
+        !self.official && !matches!(self.info.status, PluginStatus::Stopping)
+    }
+
+    fn kind_icon(&self) -> Icon {
+        if self.has_theme() {
+            Icon::Layers
+        } else if self.provides_sources() {
+            Icon::Globe
+        } else {
+            Icon::Puzzle
+        }
+    }
+
+    fn kind_label(&self, loc: UiLocale) -> String {
+        let theme = s_ws::plugin_dir_kind_label(loc, RegistryKind::Theme);
+        let source = s_ws::plugin_dir_kind_label(loc, RegistryKind::Source);
+        match (self.has_theme(), self.provides_sources()) {
+            (true, true) => format!("{theme} · {source}"),
+            (true, false) => theme.to_owned(),
+            (false, true) => source.to_owned(),
+            (false, false) => s_ws::plugin_dir_kind_label(loc, RegistryKind::Tool).to_owned(),
+        }
+    }
+
+    fn origin_label(&self, loc: UiLocale) -> &'static str {
+        s_ws::plugin_origin_label(loc, self.official, self.dev, self.github().is_some())
+    }
+}
+
+// ── Installed list ────────────────────────────────────────────────────────────
+
+fn render_installed(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let facts: Vec<PluginFacts<'_>> = m
+        .plugins()
+        .list()
+        .iter()
+        .map(|info| PluginFacts::new(m, info))
+        .collect();
+    let enabled = facts.iter().filter(|f| f.info.enabled).count();
+    let failed = facts.iter().filter(|f| f.failed).count();
+    let has_github = facts.iter().any(|f| f.github().is_some());
+    let checking = m.plugins().is_checking_github_updates();
+
+    let toolbar = hbetween(8.)
+        .w_full()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(s_ws::plugins_summary(loc, facts.len(), enabled, failed)),
+        )
+        .child(
+            hstack(6.)
+                .flex_none()
+                .when(has_github, |d| {
+                    d.child(
+                        chip_button(
+                            "plugins-check-updates",
+                            s_ws::check_updates_btn(loc, checking),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            |this, _, _, cx| {
+                                this.trigger_github_plugin_update_check(None, cx);
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    chip_button("plugins-rescan", s_ws::rescan_plugins_btn(loc), false, t)
+                        .on_click(model_listener(model, |this, _, _, cx| {
+                            this.reload_plugins(cx)
+                        })),
+                ),
+        );
+
+    let body = if facts.is_empty() {
+        render_installed_empty(model, loc, t)
+    } else {
+        vstack(2.)
+            .w_full()
+            .p(px(3.))
+            .rounded(t.radius_md)
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.line)
+            .children(
+                facts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| render_plugin_row(model, m, i, f, t, cx)),
+            )
+            .into_any_element()
+    };
+
+    vstack(10.)
+        .w_full()
+        .child(toolbar)
+        .child(body)
+        .when_some(render_plugins_dir_row(loc, t, cx), |d, row| d.child(row))
+        .into_any_element()
+}
+
+fn render_installed_empty(
+    model: &Entity<WindowShell>,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    surface_card(8., t)
+        .items_center()
+        .py(px(22.))
+        .child(
+            div()
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(s_ws::plugins_empty_title(loc)),
+        )
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .text_center()
+                .child(s_ws::plugins_empty_hint(loc)),
+        )
+        .child(
+            button(
+                "plugins-empty-browse",
+                s_ws::browse_directory_btn(loc),
+                ButtonVariant::Primary,
+                ButtonSize::Sm,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.show_plugins_view(PluginsView::Discover, cx);
+            })),
+        )
+        .into_any_element()
+}
+
+fn render_plugin_row(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     i: usize,
-    info: PluginInfo,
-    source_count: usize,
+    f: &PluginFacts<'_>,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
-    let pid = info.id.clone();
-    let pid_toggle = pid.clone();
-    let pid_diag = pid.clone();
-    let is_official = pid.to_ascii_lowercase().starts_with("iris.");
-    let enabled = info.enabled;
-    let diag_open = m.is_plugin_diagnostics_open(&pid);
-    let manifest = info
-        .binding
-        .as_ref()
-        .map(|b| b.manifest.as_ref())
-        .or(info.manifest.as_deref());
-    let installed_rec = info
-        .installed
-        .as_ref()
-        .or_else(|| info.binding.as_ref().map(|b| &b.installed));
-    let github_row = installed_rec
-        .and_then(|ins| ins.github.as_deref())
-        .map(|gh| {
+    let enabled = f.info.enabled;
+    let pid_open = f.info.id.clone();
+    let pid_toggle = f.info.id.clone();
+    let has_update = m.plugins().github_card_state(&f.info.id).is_some();
+
+    // One attention badge at most; the detail page carries the full story.
+    let badge: Option<AnyElement> = if f.failed {
+        Some(danger_pill(s_ws::plugin_failed_badge(loc), t, cx).into_any_element())
+    } else if has_update {
+        Some(badge_pill(s_ws::plugin_update_badge(loc), true, t, cx).into_any_element())
+    } else if matches!(f.theme, PluginThemeStatus::Granted { active: true, .. }) {
+        Some(badge_pill(s_ws::plugin_theme_active_badge(loc), true, t, cx).into_any_element())
+    } else {
+        None
+    };
+    let status = if f.failed {
+        s_ws::plugin_failed_badge(loc).to_owned()
+    } else {
+        f.status_text.clone()
+    };
+
+    div()
+        .id(("plugin-row", i))
+        .w_full()
+        .px(px(8.))
+        .py(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.open_plugin_detail(&pid_open, cx);
+        }))
+        .child(kind_tile(f.kind_icon(), 30., enabled, f.failed, t))
+        .child(
+            vstack(2.)
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    hstack(6.)
+                        .w_full()
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .text_size(t.text_md)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if enabled { t.text } else { t.text_muted })
+                                .child(f.name.clone()),
+                        )
+                        .when(!f.version().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono_font)
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_faint)
+                                    .child(format!("v{}", f.version())),
+                            )
+                        }),
+                )
+                .child(
+                    hstack(0.)
+                        .w_full()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(div().flex_none().child(format!(
+                            "{} · {} · ",
+                            f.kind_label(loc),
+                            f.origin_label(loc)
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .when(f.failed, |d| d.text_color(t.danger))
+                                .child(status),
+                        ),
+                ),
+        )
+        .when_some(badge, |d, el| d.child(el))
+        .child(toggle(
+            ("plugin-row-toggle", i),
+            enabled,
+            t,
+            model_listener(model, move |this, _, _, cx| {
+                this.toggle_plugin_enabled(&pid_toggle, !enabled, cx);
+            }),
+        ))
+        .child(
+            div()
+                .flex_none()
+                .text_size(t.text_lg)
+                .text_color(t.text_faint)
+                .child("›"),
+        )
+        .into_any_element()
+}
+
+fn render_plugins_dir_row(loc: UiLocale, t: ThemeTokens, cx: &App) -> Option<AnyElement> {
+    let dir = plugins_dir()?;
+    let shown = dir.display().to_string();
+    Some(
+        hstack(6.)
+            .w_full()
+            .px(px(2.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child(s_ws::plugins_dir_label(loc)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .font_family(ThemeFonts::of(cx).mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child(shown),
+            )
+            .child(
+                chip_button(
+                    "plugins-reveal-dir",
+                    reveal_in_file_manager_label(loc),
+                    false,
+                    t,
+                )
+                .flex_none()
+                .on_click(move |_, _, cx| {
+                    let _ = std::fs::create_dir_all(&dir);
+                    cx.reveal_path(&dir);
+                }),
+            )
+            .into_any_element(),
+    )
+}
+
+// ── Plugin detail ─────────────────────────────────────────────────────────────
+
+fn render_plugin_detail(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    info: &PluginInfo,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let f = PluginFacts::new(m, info);
+    let pid = info.id.as_str();
+    let diag_open = m.is_plugin_diagnostics_open(pid);
+
+    let back = div()
+        .id("plugin-detail-back")
+        .flex_none()
+        .h(t.control_h_sm)
+        .px(px(6.))
+        .ml(px(-6.))
+        .flex()
+        .items_center()
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .text_size(t.text_sm)
+        .text_color(t.text_dim)
+        .hover(|s| s.bg(t.hover).text_color(t.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, |this, _, _, cx| {
+            this.show_plugins_view(PluginsView::Installed, cx);
+        }))
+        .child(s_ws::plugin_back_btn(loc));
+
+    let updates = f.github().map(|gh| {
+        detail_section(
+            s_ws::plugin_updates_title(loc),
             super::plugin_github::render_plugin_github_row(
                 model,
-                i,
-                &pid,
+                pid,
                 gh,
-                m.plugins().github_card_state(&pid),
+                m.plugins().github_card_state(pid),
                 loc,
                 t,
                 cx,
-            )
-        });
-    let theme_status = m.app.plugin_theme_status(&pid);
-    let has_theme_spec = theme_status != PluginThemeStatus::None;
-    let has_sources = manifest.is_some_and(|m| m.source_provider.is_some()) || source_count > 0;
-    let source_tag = s_ws::plugin_source_tag(
-        loc,
-        is_official,
-        manifest.is_some_and(|m| m.entry.is_none()),
-    );
-    let (status_text, status_error) = match &info.status {
-        PluginStatus::Dormant => (s_ws::plugin_status_dormant(loc).to_owned(), false),
-        PluginStatus::Loading => (s_ws::plugin_status_loading(loc).to_owned(), false),
-        PluginStatus::Ready => (s_ws::plugin_status_ready(loc).to_owned(), false),
-        PluginStatus::Stopping => (s_ws::plugin_status_stopping(loc).to_owned(), false),
-        PluginStatus::Disabled => (s_ws::plugin_status_disabled(loc).to_owned(), false),
-        PluginStatus::Failed(error) => (
-            s_ws::plugin_status_failed(loc, iris_app::error_code_label_for(loc, *error)),
-            true,
-        ),
-    };
-    let status_for_diag = status_text.clone();
-    let name = manifest.map_or_else(|| pid.clone(), |m| m.name.clone());
-    let name_for_del = name.clone();
-    let version = manifest.map_or_else(String::new, |m| m.version.clone());
-    let description = manifest.map_or_else(String::new, |m| m.description.clone());
-    let perm_pills = installed_rec
-        .into_iter()
-        .flat_map(|ins| ins.grants.iter().copied())
-        .map(|perm| {
-            let hi = matches!(
-                perm,
-                Capability::UiTheme | Capability::MediaSource | Capability::Secrets
-            );
-            badge_pill(
-                super::super::strings::chrome::capability_label(loc, perm),
-                hi,
-                t,
-                cx,
-            )
-        });
+            ),
+            t,
+        )
+    });
 
-    let theme_indicator: Option<AnyElement> = match theme_status {
-        PluginThemeStatus::None => None,
-        PluginThemeStatus::Granted { active: true, .. } => {
-            Some(badge_pill(s_ws::plugin_theme_active_badge(loc), true, t, cx).into_any_element())
-        }
-        PluginThemeStatus::Granted {
-            enabled: true,
-            active: false,
-        } => Some(
-            chip_button(
-                ("plugin-open-appearance", i),
-                s_ws::plugin_open_appearance_btn(loc),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.switch_settings_tab(SettingsTab::Appearance, false, cx);
-            }))
-            .into_any_element(),
-        ),
-        PluginThemeStatus::Granted { enabled: false, .. } => None,
-        PluginThemeStatus::PermissionDenied => Some(
-            div()
-                .flex_none()
-                .px(px(6.))
-                .py(px(1.))
-                .rounded(t.radius_sm)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.danger)
-                .text_size(t.text_xs)
-                .text_color(t.danger)
-                .whitespace_nowrap()
-                .child(s_ws::plugin_theme_denied_badge(loc))
-                .into_any_element(),
-        ),
+    vstack(14.)
+        .w_full()
+        .child(div().flex().child(back))
+        .child(render_detail_header(model, m, &f, t, cx))
+        .when(f.failed, |d| {
+            d.child(render_failure_banner(model, &f, diag_open, loc, t))
+        })
+        .when_some(render_contributions(model, &f, loc, t, cx), |d, el| {
+            d.child(el)
+        })
+        .when_some(updates, |d, el| d.child(el))
+        .child(render_permissions(&f, loc, t, cx))
+        .child(render_diagnostics_section(
+            model, m, pid, diag_open, loc, t, cx,
+        ))
+        .child(render_removal(model, &f, loc, t))
+        .into_any_element()
+}
+
+fn render_detail_header(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    f: &PluginFacts<'_>,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let mono_font = ThemeFonts::of(cx).mono;
+    let enabled = f.info.enabled;
+    let pid_toggle = f.info.id.clone();
+    // One truncating line: GPUI only ellipsizes reliably for a `flex_1` child of a
+    // full-width row, so the id and author share a single text run.
+    let id_line = match f
+        .manifest
+        .map(|mf| mf.author.trim())
+        .filter(|a| !a.is_empty())
+    {
+        Some(author) => format!("{} · {}", f.info.id, s_ws::plugin_author_label(loc, author)),
+        None => f.info.id.clone(),
+    };
+    let description = f
+        .manifest
+        .map(|mf| mf.description.trim())
+        .filter(|d| !d.is_empty());
+    let runtime = s_ws::plugin_runtime_tag(loc, f.manifest.is_some_and(|mf| mf.entry.is_none()));
+    let (marker, status, status_color) = if f.failed {
+        (
+            t.danger,
+            s_ws::plugin_failed_badge(loc).to_owned(),
+            t.danger,
+        )
+    } else if matches!(f.info.status, PluginStatus::Ready) {
+        (t.accent, f.status_text.clone(), t.text_dim)
+    } else {
+        (t.text_faint, f.status_text.clone(), t.text_dim)
+    };
+    let dev_reload = if f.removable() {
+        dev_reload_chip(model, m, &f.info.id, t)
+    } else {
+        None
     };
 
-    surface_card(6., t)
-        .id(("plugin-card", i))
+    surface_card(10., t)
+        .p(px(12.))
         .child(
-            hbetween(10.)
+            hstack(12.)
                 .w_full()
-                .flex_wrap()
-                .gap_y(px(6.))
+                .items_start()
+                .child(kind_tile(f.kind_icon(), 40., enabled, f.failed, t))
                 .child(
-                    div()
+                    vstack(3.)
                         .flex_1()
-                        .min_w(px(180.))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
+                        .min_w(px(0.))
                         .child(
-                            div()
-                                .text_size(t.text_md)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text)
-                                .child(name),
+                            hstack(8.)
+                                .w_full()
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .text_size(t.text_lg)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(f.name.clone()),
+                                )
+                                .when(!f.version().is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(mono_font.clone())
+                                            .text_size(t.text_xs)
+                                            .text_color(t.text_faint)
+                                            .child(format!("v{}", f.version())),
+                                    )
+                                }),
+                        )
+                        .child(
+                            hstack(0.).w_full().child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .line_clamp(1)
+                                    .text_ellipsis()
+                                    .font_family(mono_font)
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_faint)
+                                    .child(id_line),
+                            ),
                         )
                         .child(
                             div()
-                                .font_family(mono_font)
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .whitespace_nowrap()
-                                .child(format!("v{version}")),
-                        )
-                        .child(badge_pill(source_tag, false, t, cx))
-                        .when(has_theme_spec, |d| {
-                            d.child(badge_pill(s_ws::plugin_theme_badge(loc), true, t, cx))
-                        })
-                        .when(source_count > 0, |d| {
-                            d.child(badge_pill(
-                                s_ws::plugin_sources_count_badge(loc, source_count),
-                                false,
-                                t,
-                                cx,
-                            ))
-                        })
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .text_color(if status_error { t.danger } else { t.text_faint })
-                                .child(status_text),
+                                .pt(px(3.))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    hstack(5.)
+                                        .flex_none()
+                                        .pr(px(2.))
+                                        .child(div().size(px(6.)).flex_none().bg(marker))
+                                        .child(
+                                            div()
+                                                .text_size(t.text_xs)
+                                                .text_color(status_color)
+                                                .child(status),
+                                        ),
+                                )
+                                .child(badge_pill(f.kind_label(loc), false, t, cx))
+                                .child(badge_pill(f.origin_label(loc), false, t, cx))
+                                .child(badge_pill(runtime, false, t, cx)),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .when_some(theme_indicator, |d, el| d.child(el))
-                        .when(has_sources && enabled, |d| {
-                            d.child(
-                                chip_button(
-                                    ("plugin-open-sources", i),
-                                    s_ws::plugin_open_sources_btn(loc),
-                                    false,
-                                    t,
-                                )
-                                .on_click(model_listener(
-                                    model,
-                                    |this, _, w, cx| {
-                                        this.overlays.settings_open = false;
-                                        this.set_sidebar_mode(SidebarMode::Sources, cx);
-                                        this.focus.focus(w);
-                                        this.notify_ui(cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .when_some(
-                            if !is_official && !matches!(info.status, PluginStatus::Stopping) {
-                                dev_reload_chip(model, m, i, &pid, t)
-                            } else {
-                                None
-                            },
-                            |d, btn| d.child(btn),
-                        )
-                        .child(
-                            chip_button(
-                                ("plugin-diag", i),
-                                s_ws::plugin_diag_btn(loc, diag_open),
-                                diag_open || status_error,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                move |this, _, _, cx| {
-                                    this.toggle_plugin_diagnostics(&pid_diag, cx);
-                                },
-                            )),
-                        )
-                        .when(
-                            !is_official && !matches!(info.status, PluginStatus::Stopping),
-                            |d| {
-                                let pid_del = pid.clone();
-                                d.child(
-                                    chip_button(
-                                        ("plugin-del", i),
-                                        s_str::delete_label(loc),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(model_listener(
-                                        model,
-                                        move |this, _, w, cx| {
-                                            this.open_builtin_dialog(
-                                                BuiltinDialog::ConfirmUninstallPlugin {
-                                                    plugin_id: pid_del.clone(),
-                                                    plugin_name: name_for_del.clone(),
-                                                    keep_data: true,
-                                                },
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            },
-                        )
-                        .child(toggle(
-                            ("plugin-toggle", i),
-                            enabled,
-                            t,
-                            model_listener(model, move |this, _, _, cx| {
-                                this.toggle_plugin_enabled(&pid_toggle, !enabled, cx);
-                            }),
-                        )),
-                ),
+                .child(toggle(
+                    "plugin-detail-toggle",
+                    enabled,
+                    t,
+                    model_listener(model, move |this, _, _, cx| {
+                        this.toggle_plugin_enabled(&pid_toggle, !enabled, cx);
+                    }),
+                )),
         )
-        .when(!description.is_empty(), |d| {
+        .when_some(description, |d, desc| {
             d.child(
                 div()
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
-                    .child(description),
+                    .child(desc.to_owned()),
             )
         })
-        .when_some(github_row, |d, row| d.child(row))
-        .child(div().flex().flex_wrap().gap(px(4.)).children(perm_pills))
-        .when(diag_open, |d| {
-            d.child(super::plugin_diagnostics::render_plugin_diagnostics_panel(
-                model,
-                m,
-                i,
-                &pid,
-                &status_for_diag,
-                status_error,
+        .when_some(dev_reload, |d, chip| d.child(hstack(6.).child(chip)))
+        .into_any_element()
+}
+
+fn render_failure_banner(
+    model: &Entity<WindowShell>,
+    f: &PluginFacts<'_>,
+    diag_open: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let pid = f.info.id.clone();
+    hbetween(10.)
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(t.radius_md)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.danger)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(t.text_sm)
+                .text_color(t.danger)
+                .child(f.status_text.clone()),
+        )
+        .when(!diag_open, |d| {
+            d.child(
+                chip_button(
+                    "plugin-detail-view-diag",
+                    s_ws::plugin_view_diag_btn(loc),
+                    false,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.toggle_plugin_diagnostics(&pid, cx);
+                })),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_contributions(
+    model: &Entity<WindowShell>,
+    f: &PluginFacts<'_>,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    let enabled = f.info.enabled;
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    let theme_row = match f.theme {
+        PluginThemeStatus::None => None,
+        PluginThemeStatus::Granted { active: true, .. } => Some((
+            s_ws::plugin_theme_active_desc(loc),
+            Some(badge_pill(s_ws::plugin_theme_active_badge(loc), true, t, cx).into_any_element()),
+        )),
+        PluginThemeStatus::Granted { enabled: true, .. } => Some((
+            s_ws::plugin_theme_available_desc(loc),
+            Some(
+                chip_button(
+                    "plugin-detail-appearance",
+                    s_ws::plugin_open_appearance_btn(loc),
+                    false,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.switch_settings_tab(SettingsTab::Appearance, false, cx);
+                }))
+                .into_any_element(),
+            ),
+        )),
+        PluginThemeStatus::Granted { enabled: false, .. } => {
+            Some((s_ws::plugin_theme_disabled_desc(loc), None))
+        }
+        PluginThemeStatus::PermissionDenied => Some((s_ws::plugin_theme_denied_desc(loc), None)),
+    };
+    if let Some((desc, action)) = theme_row {
+        rows.push(contribution_row(
+            s_ws::plugin_contrib_theme_title(loc),
+            desc,
+            action,
+            rows.is_empty(),
+            t,
+        ));
+    }
+
+    if f.provides_sources() {
+        let action = enabled.then(|| {
+            chip_button(
+                "plugin-detail-sources",
+                s_ws::plugin_open_sources_btn(loc),
+                false,
                 t,
-                cx,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.overlays.settings_open = false;
+                this.set_sidebar_mode(SidebarMode::Sources, cx);
+                this.focus.focus(w);
+                this.notify_ui(cx);
+            }))
+            .into_any_element()
+        });
+        rows.push(contribution_row(
+            s_ws::plugin_contrib_sources_title(loc),
+            s_ws::plugin_sources_desc(loc, f.source_count),
+            action,
+            rows.is_empty(),
+            t,
+        ));
+    }
+
+    let commands = f.manifest.map_or(0, |mf| mf.commands.len());
+    if commands > 0 {
+        let action = enabled.then(|| {
+            chip_button(
+                "plugin-detail-shortcuts",
+                s_ws::plugin_open_shortcuts_btn(loc),
+                false,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.switch_settings_tab(SettingsTab::Shortcuts, false, cx);
+            }))
+            .into_any_element()
+        });
+        rows.push(contribution_row(
+            s_ws::plugin_contrib_commands_title(loc),
+            s_ws::plugin_commands_desc(loc, commands),
+            action,
+            rows.is_empty(),
+            t,
+        ));
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+    Some(detail_section(
+        s_ws::plugin_contrib_title(loc),
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(t.radius_md)
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.line)
+            .children(rows),
+        t,
+    ))
+}
+
+fn contribution_row(
+    title: &'static str,
+    desc: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    first: bool,
+    t: ThemeTokens,
+) -> AnyElement {
+    hbetween(10.)
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .when(!first, |d| d.border_t_1().border_color(t.line))
+        .child(
+            vstack(2.)
+                .flex_1()
+                .min_w(px(0.))
+                .child(div().text_size(t.text_sm).text_color(t.text).child(title))
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(desc.into()),
+                ),
+        )
+        .when_some(action, |d, el| d.child(el))
+        .into_any_element()
+}
+
+fn render_permissions(f: &PluginFacts<'_>, loc: UiLocale, t: ThemeTokens, cx: &App) -> AnyElement {
+    let grants: Vec<Capability> = f
+        .installed
+        .into_iter()
+        .flat_map(|ins| ins.grants.iter().copied())
+        .collect();
+    let body = if grants.is_empty() {
+        div()
+            .text_size(t.text_sm)
+            .text_color(t.text_faint)
+            .child(s_ws::plugin_no_perms(loc))
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(grants.into_iter().map(|cap| {
+                let sensitive = matches!(
+                    cap,
+                    Capability::UiTheme | Capability::MediaSource | Capability::Secrets
+                );
+                badge_pill(capability_label(loc, cap), sensitive, t, cx)
+            }))
+            .into_any_element()
+    };
+    detail_section(s_ws::plugin_perms_title(loc), body, t)
+}
+
+fn render_diagnostics_section(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    pid: &str,
+    open: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let pid_toggle = pid.to_owned();
+    vstack(6.)
+        .w_full()
+        .child(
+            hbetween(8.)
+                .w_full()
+                .child(section_label(s_ws::diag_title(loc), t))
+                .child(
+                    chip_button(
+                        "plugin-detail-diag-toggle",
+                        if open {
+                            s_ws::collapse_btn(loc)
+                        } else {
+                            s_ws::expand_btn(loc)
+                        },
+                        open,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.toggle_plugin_diagnostics(&pid_toggle, cx);
+                    })),
+                ),
+        )
+        .when(open, |d| {
+            d.child(super::plugin_diagnostics::render_plugin_diagnostics_panel(
+                model, m, pid, t, cx,
             ))
         })
         .into_any_element()
+}
+
+fn render_removal(
+    model: &Entity<WindowShell>,
+    f: &PluginFacts<'_>,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    if f.official {
+        return div()
+            .text_size(t.text_xs)
+            .text_color(t.text_faint)
+            .child(s_ws::plugin_official_note(loc))
+            .into_any_element();
+    }
+    let pid = f.info.id.clone();
+    let name = f.name.clone();
+    hbetween(10.)
+        .w_full()
+        .px(px(10.))
+        .py(px(9.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            vstack(2.)
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(s_ws::plugin_remove_title(loc)),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(s_ws::plugin_remove_hint(loc)),
+                ),
+        )
+        .when(f.removable(), |d| {
+            d.child(
+                button(
+                    "plugin-detail-remove",
+                    s_ws::plugin_remove_btn(loc),
+                    ButtonVariant::Danger,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.open_builtin_dialog(
+                        BuiltinDialog::ConfirmUninstallPlugin {
+                            plugin_id: pid.clone(),
+                            plugin_name: name.clone(),
+                            keep_data: true,
+                        },
+                        w,
+                        cx,
+                    );
+                })),
+            )
+        })
+        .into_any_element()
+}
+
+// ── Discover ──────────────────────────────────────────────────────────────────
+
+fn render_discover(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    window: &Window,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let installing = m.plugins().is_github_installing().is_some();
+    let manual = surface_card(8., t)
+        .child(
+            vstack(2.)
+                .child(
+                    div()
+                        .text_size(t.text_md)
+                        .text_color(t.text)
+                        .child(s_ws::manual_install_title(loc)),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(s_ws::manual_install_hint(loc)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    button(
+                        "install-gh-plugin",
+                        s_ws::install_github_btn(loc, installing),
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, w, cx);
+                    })),
+                )
+                .child(
+                    button(
+                        "install-plugin",
+                        s_ws::install_local_pkg_btn(loc),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        this.choose_plugin_package(cx);
+                    })),
+                )
+                .when_some(dev_open_dir_button(model, loc, t), |d, btn| d.child(btn)),
+        );
+
+    vstack(16.)
+        .w_full()
+        .child(manual)
+        .child(super::plugin_directory::render_plugin_directory(
+            model, m, window, loc, t, cx,
+        ))
+        .into_any_element()
+}
+
+// ── Shared pieces ─────────────────────────────────────────────────────────────
+
+fn detail_section(title: &'static str, body: impl IntoElement, t: ThemeTokens) -> AnyElement {
+    vstack(6.)
+        .w_full()
+        .child(section_label(title, t))
+        .child(body)
+        .into_any_element()
+}
+
+/// Square glyph tile marking a plugin's kind: accent while enabled, danger when failed.
+fn kind_tile(glyph: Icon, size: f32, enabled: bool, failed: bool, t: ThemeTokens) -> Div {
+    let color = if failed {
+        t.danger
+    } else if enabled {
+        t.accent
+    } else {
+        t.text_faint
+    };
+    div()
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .bg(t.panel)
+        .border_1()
+        .border_color(if failed { t.danger } else { t.line })
+        .child(icon(glyph, (size * 0.5).round(), color))
+}
+
+fn danger_pill(label: &'static str, t: ThemeTokens, cx: &App) -> Div {
+    badge_pill(label, false, t, cx)
+        .border_color(t.danger)
+        .text_color(t.danger)
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn is_dev_plugin(m: &WindowShell, pid: &str) -> bool {
+    m.app.debug_dev_source_path(pid).is_some()
+}
+
+#[cfg(not(any(debug_assertions, feature = "devtools")))]
+fn is_dev_plugin(_m: &WindowShell, _pid: &str) -> bool {
+    false
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -469,10 +1143,11 @@ fn dev_open_dir_button(
     t: ThemeTokens,
 ) -> Option<AnyElement> {
     Some(
-        bordered_button(
+        button(
             "open-dev-plugin-dir",
             s_ws::dev_plugin_dir_btn(loc),
-            false,
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
             t,
         )
         .on_click(model_listener(model, |this, _, _, cx| {
@@ -515,17 +1190,15 @@ fn dev_open_dir_button(
 fn dev_reload_chip(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    i: usize,
     pid: &str,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
     m.app.debug_dev_source_path(pid)?;
     let pid_dev = pid.to_owned();
-    let loc = m.ui_locale();
     Some(
         chip_button(
-            ("plugin-dev-reload", i),
-            s_ws::dev_plugin_reload_btn(loc),
+            "plugin-dev-reload",
+            s_ws::dev_plugin_reload_btn(m.ui_locale()),
             true,
             t,
         )
@@ -541,7 +1214,6 @@ fn dev_reload_chip(
 fn dev_reload_chip(
     _model: &Entity<WindowShell>,
     _m: &WindowShell,
-    _i: usize,
     _pid: &str,
     _t: ThemeTokens,
 ) -> Option<AnyElement> {

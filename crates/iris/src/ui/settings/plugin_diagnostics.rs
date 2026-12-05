@@ -1,4 +1,4 @@
-//! Expandable per-plugin diagnostics drawer inside Settings -> Plugins:
+//! Diagnostics panel on a plugin's detail page in Settings -> Plugins:
 //! last error detail, live `Ledger` quota usage bars, redacted recent log feed,
 //! rate-limit drop counter, copy-report clipboard export, and clear action.
 
@@ -141,14 +141,10 @@ fn render_log_row(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_plugin_diagnostics_panel(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    card_ix: usize,
     plugin_id: &str,
-    status_text: &str,
-    status_error: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
@@ -169,16 +165,7 @@ pub(super) fn render_plugin_diagnostics_panel(
         .child(
             hstack(6.)
                 .flex_1()
-                .min_w(px(140.))
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(s_ws::diag_title(loc)),
-                )
-                .child(badge_pill(status_text.to_owned(), status_error, t, cx))
+                .min_w(px(0.))
                 .when_some(inst_short, |d, inst| {
                     d.child(badge_pill(inst, false, t, cx))
                 }),
@@ -189,41 +176,29 @@ pub(super) fn render_plugin_diagnostics_panel(
                 .max_w_full()
                 .flex_wrap()
                 .child(
-                    chip_button(
-                        ("pl-diag-refresh", card_ix),
-                        s_ws::diag_refresh_btn(loc),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.notify_ui(cx);
-                    })),
+                    chip_button("pl-diag-refresh", s_ws::diag_refresh_btn(loc), false, t).on_click(
+                        model_listener(model, |this, _, _, cx| {
+                            this.notify_ui(cx);
+                        }),
+                    ),
                 )
                 .child(
-                    chip_button(
-                        ("pl-diag-copy", card_ix),
-                        s_ws::diag_copy_btn(loc),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        let report = this.app.format_plugin_diagnostics(&pid_copy);
-                        cx.write_to_clipboard(ClipboardItem::new_string(report));
-                        let cur = this.ui_locale();
-                        this.show_toast(s_ws::diag_copied_toast(cur), cx);
-                    })),
+                    chip_button("pl-diag-copy", s_ws::diag_copy_btn(loc), false, t).on_click(
+                        model_listener(model, move |this, _, _, cx| {
+                            let report = this.app.format_plugin_diagnostics(&pid_copy);
+                            cx.write_to_clipboard(ClipboardItem::new_string(report));
+                            let cur = this.ui_locale();
+                            this.show_toast(s_ws::diag_copied_toast(cur), cx);
+                        }),
+                    ),
                 )
                 .child(
-                    chip_button(
-                        ("pl-diag-clear", card_ix),
-                        s_ws::diag_clear_btn(loc),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.app.clear_plugin_diagnostics(&pid_clear);
-                        this.notify_ui(cx);
-                    })),
+                    chip_button("pl-diag-clear", s_ws::diag_clear_btn(loc), false, t).on_click(
+                        model_listener(model, move |this, _, _, cx| {
+                            this.app.clear_plugin_diagnostics(&pid_clear);
+                            this.notify_ui(cx);
+                        }),
+                    ),
                 ),
         );
 
@@ -343,7 +318,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                         .into_any_element()
                 } else {
                     div()
-                        .id(("pl-diag-log-scroll", card_ix))
+                        .id("pl-diag-log-scroll")
                         .w_full()
                         .max_h(px(180.))
                         .overflow_y_scroll()
