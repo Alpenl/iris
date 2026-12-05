@@ -169,11 +169,18 @@ pub(in crate::ui) const fn auto_update_policy_title(loc: UiLocale) -> &'static s
     loc.pick("自动检查与更新策略", "Auto-Update Policy")
 }
 
-pub(in crate::ui) const fn auto_update_policy_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "后台静默校验更新包并支持原地覆盖替换（macOS 自动清理隔离属性免输 xattr）",
-        "Verifies updates in the background and applies them in place (clears macOS quarantine automatically)",
-    )
+pub(in crate::ui) const fn auto_update_policy_hint(loc: UiLocale, is_macos: bool) -> &'static str {
+    if is_macos {
+        loc.pick(
+            "后台静默校验更新包并支持原地覆盖替换（自动清理 macOS 隔离属性免输 xattr）",
+            "Verifies updates in the background and applies them in place (clears macOS quarantine automatically)",
+        )
+    } else {
+        loc.pick(
+            "后台静默校验更新包并支持自动安装或便携目录原地替换",
+            "Verifies updates in the background and applies them in place automatically",
+        )
+    }
 }
 
 pub(in crate::ui) const fn auto_update_options(

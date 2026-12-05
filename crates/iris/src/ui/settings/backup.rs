@@ -1,4 +1,4 @@
-//! Portable configuration backup & restore card in Settings -> General.
+//! Portable configuration backup & restore card in Settings -> General -> Data & Backup.
 //!
 //! Exports and restores `settings.conf`, `keymap.json`, and optional `locations.json`
 //! bookmarks via JSON files or clipboard while strictly excluding credentials,
@@ -17,8 +17,8 @@ use iris_core::fs_util;
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
-use super::super::kit::form::chip_button;
-use super::super::kit::{hbetween, hstack, surface_card, vstack};
+use super::super::kit::form::{checkbox, chip_button};
+use super::super::kit::{hstack, surface_card, vstack};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use crate::theme::ThemeTokens;
@@ -64,6 +64,9 @@ impl WindowShell {
             Ok((outcome, plugin_out)) => {
                 self.overlays.recording_shortcut = None;
                 self.overlays.shortcut_conflict = None;
+                self.text_inputs.form_fields.remove("settings:ui-font");
+                self.text_inputs.form_fields.remove("settings:mono-font");
+                self.text_inputs.form_fields.remove("settings:sub-font");
                 self.apply_workbench_changes(outcome.workbench, Some(window), cx);
                 self.apply_plugin_outcome(plugin_out, Some(window), cx);
                 let loc = self.ui_locale();
@@ -155,45 +158,36 @@ pub(super) fn render_backup_section(
     surface_card(10., t)
         .p(px(12.))
         .child(
-            hbetween(8.)
+            vstack(2.)
                 .w_full()
-                .flex_wrap()
-                .gap_y(px(6.))
                 .child(
-                    vstack(2.)
-                        .flex_1()
-                        .min_w(px(160.))
-                        .child(
-                            div()
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(s_bk::backup_section_title(loc)),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(s_bk::backup_section_hint(loc)),
-                        ),
+                    div()
+                        .text_size(t.text_md)
+                        .text_color(t.text)
+                        .child(s_bk::backup_section_title(loc)),
                 )
                 .child(
-                    chip_button(
-                        "backup-toggle-bookmarks",
-                        s_bk::include_bookmarks_label(loc),
-                        include_bookmarks,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        let next = if this.backup_include_bookmarks() {
-                            ""
-                        } else {
-                            "1"
-                        };
-                        this.set_form_value(BOOKMARKS_TOGGLE_KEY, next);
-                        this.notify_ui(cx);
-                    })),
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(s_bk::backup_section_hint(loc)),
                 ),
         )
+        .child(checkbox(
+            "backup-toggle-bookmarks",
+            include_bookmarks,
+            s_bk::include_bookmarks_label(loc),
+            t,
+            model_listener(model, |this, _, _, cx| {
+                let next = if this.backup_include_bookmarks() {
+                    ""
+                } else {
+                    "1"
+                };
+                this.set_form_value(BOOKMARKS_TOGGLE_KEY, next);
+                this.notify_ui(cx);
+            }),
+        ))
         .child(
             hstack(6.)
                 .w_full()

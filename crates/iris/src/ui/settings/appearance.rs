@@ -1,10 +1,14 @@
-//! Appearance settings tab: built-in & granted plugin themes, `ResetAppearance`,
-//! 4-choice `ChromeStylePreference` with theme suggestion hint, font scale/custom
-//! fonts, sidebar side/width/visibility, OSD anchor, auto-hide delay, and window pin.
+//! Appearance settings tab split into two sub-pages:
+//! `Theme & Fonts` (built-in & granted plugin themes, `ResetAppearance`, chrome style,
+//! UI font scale, and custom UI/monospace fonts) and `Layout & Overlays` (sidebar dock
+//! side/width, OSD position, and controls auto-hide delay).
+
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    rgb,
 };
 use iris_app::{PluginThemeOption, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
@@ -14,15 +18,57 @@ use iris_core::settings::{
 };
 
 use super::super::WindowShell;
-use super::super::actions::ToggleAlwaysOnTop;
-use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for, toggle};
-use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{badge_pill, hbetween, hstack, icon, vstack};
+use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for};
+use super::super::kit::text_field::{
+    FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
+};
+use super::super::kit::{badge_pill, hbetween, hstack, icon, tab_strip_item, vstack};
+use super::super::state::AppearanceView;
 use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{BUILTIN_THEMES, BuiltinThemeInfo, ThemeTokens, theme_preview_colors};
+
+const VIEWS: [AppearanceView; 2] = [AppearanceView::ThemeFonts, AppearanceView::LayoutOverlays];
+
+impl WindowShell {
+    pub(super) fn show_appearance_view(
+        &mut self,
+        view: AppearanceView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.appearance_view = view;
+        self.text_inputs.active_form_key = None;
+        self.focus.focus(window);
+        self.overlays.reset_settings_scroll();
+        self.notify_ui(cx);
+    }
+}
+
+fn render_view_tabs(
+    model: &Entity<WindowShell>,
+    current: AppearanceView,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
+        tab_strip_item(
+            ("appearance-view", view as usize),
+            s_str::appearance_view_label(loc, view),
+            None,
+            view == current,
+            t,
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.show_appearance_view(view, w, cx);
+        }))
+    }))
+}
 
 fn render_theme_card(
     card_ix: usize,
@@ -296,39 +342,75 @@ fn chrome_style_section(
         .into_any_element()
 }
 
-fn appearance_rows(
+fn apply_custom_font_fields(this: &mut WindowShell, cx: &mut Context<WindowShell>) {
+    let ui_raw = this
+        .text_inputs
+        .form_fields
+        .get("settings:ui-font")
+        .map_or_else(
+            || this.settings().ui_font.clone(),
+            |st| st.text().to_owned(),
+        );
+    let mono_raw = this
+        .text_inputs
+        .form_fields
+        .get("settings:mono-font")
+        .map_or_else(
+            || this.settings().mono_font.clone(),
+            |st| st.text().to_owned(),
+        );
+    let mut wb = this.app.workbench_mut().set_ui_font(&ui_raw);
+    wb.merge(this.app.workbench_mut().set_mono_font(&mono_raw));
+    let clean_ui = this.settings().ui_font.clone();
+    let clean_mono = this.settings().mono_font.clone();
+    this.set_form_value("settings:ui-font", clean_ui);
+    this.set_form_value("settings:mono-font", clean_mono);
+    this.apply_workbench_changes(wb, None, cx);
+    let cur = this.ui_locale();
+    this.show_toast(s_str::fonts_applied_toast(cur), cx);
+}
+
+fn ui_scale_row(
+    model: &Entity<WindowShell>,
+    ui_scale: f32,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    setting_row(
+        s_str::ui_scale_title(loc),
+        s_str::ui_scale_hint(loc),
+        stepper_for(
+            "set-ui-font-scale",
+            format!("{:.0}%", ui_scale * 100.),
+            (ui_scale - DEFAULT_UI_FONT_SCALE).abs() > 0.01,
+            loc,
+            t,
+            cx,
+            workbench_listener(model, |this| {
+                this.app.workbench_mut().step_ui_font_scale(-0.05)
+            }),
+            workbench_listener(model, |this| {
+                this.app.workbench_mut().step_ui_font_scale(0.05)
+            }),
+            workbench_listener(model, |this| this.app.workbench_mut().reset_ui_font_scale()),
+        ),
+        t,
+    )
+    .into_any_element()
+}
+
+fn render_layout_overlays_page(
     model: &Entity<WindowShell>,
     s: &Settings,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> Vec<AnyElement> {
-    let ui_scale = s.ui_font_scale;
+) -> AnyElement {
     let dir_w = s.directory_width;
-    let (win_t, win_h) = s_str::window_startup_copy(loc);
-
-    vec![
-        setting_row(
-            s_str::ui_scale_title(loc),
-            s_str::ui_scale_hint(loc),
-            stepper_for(
-                "set-ui-font-scale",
-                format!("{:.0}%", ui_scale * 100.),
-                (ui_scale - DEFAULT_UI_FONT_SCALE).abs() > 0.01,
-                loc,
-                t,
-                cx,
-                workbench_listener(model, |this| {
-                    this.app.workbench_mut().step_ui_font_scale(-0.05)
-                }),
-                workbench_listener(model, |this| {
-                    this.app.workbench_mut().step_ui_font_scale(0.05)
-                }),
-                workbench_listener(model, |this| this.app.workbench_mut().reset_ui_font_scale()),
-            ),
-            t,
-        ),
-        setting_row(
+    vstack(14.)
+        .w_full()
+        .child(setting_row(
             s_str::sidebar_side_title(loc),
             s_str::sidebar_side_hint(loc),
             segmented(
@@ -340,8 +422,8 @@ fn appearance_rows(
                 |this, val, _, cx| this.set_directory_side(val, cx),
             ),
             t,
-        ),
-        setting_row(
+        ))
+        .child(setting_row(
             s_str::sidebar_width_title(loc),
             s_str::sidebar_width_hint(loc),
             stepper_for(
@@ -362,27 +444,8 @@ fn appearance_rows(
                 }),
             ),
             t,
-        ),
-        setting_row(
-            s_str::show_sidebar_title(loc),
-            s_str::show_sidebar_hint(loc),
-            toggle(
-                "set-dir-open",
-                s.directory_open,
-                t,
-                model_listener(model, |this, _, w, cx| {
-                    let (dir_open, wb) = this.app.workbench_mut().toggle_docked_directory();
-                    this.sync_view_timer(cx);
-                    this.reconcile_input_focus(w, cx);
-                    if dir_open {
-                        this.scroll_directory_to_current();
-                    }
-                    this.apply_workbench_changes(wb, Some(w), cx);
-                }),
-            ),
-            t,
-        ),
-        setting_row(
+        ))
+        .child(setting_row(
             s_str::osd_anchor_title(loc),
             s_str::osd_anchor_hint(loc),
             segmented(
@@ -397,8 +460,8 @@ fn appearance_rows(
                 },
             ),
             t,
-        ),
-        setting_row(
+        ))
+        .child(setting_row(
             s_str::fullscreen_hide_title(loc),
             s_str::fullscreen_hide_hint(loc),
             segmented(
@@ -413,40 +476,8 @@ fn appearance_rows(
                 },
             ),
             t,
-        ),
-        setting_row(
-            win_t,
-            win_h,
-            segmented(
-                "set-win-startup",
-                &s_str::window_startup_options(loc),
-                s.remember_window_size,
-                t,
-                model,
-                |this, val, _, cx| {
-                    let wb = this.app.workbench_mut().set_remember_window_size(val);
-                    this.apply_workbench_changes(wb, None, cx);
-                },
-            ),
-            t,
-        ),
-        setting_row(
-            s_str::always_on_top_title(loc),
-            s_str::always_on_top_hint(loc),
-            toggle(
-                "set-top",
-                s.always_on_top,
-                t,
-                model_listener(model, |this, _, w, cx| {
-                    this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-                }),
-            ),
-            t,
-        ),
-    ]
-    .into_iter()
-    .map(IntoElement::into_any_element)
-    .collect()
+        ))
+        .into_any_element()
 }
 
 fn custom_fonts_section(
@@ -460,7 +491,14 @@ fn custom_fonts_section(
     let ui_seed = s.ui_font.clone();
     let mono_seed = s.mono_font.clone();
     let has_custom = !ui_seed.is_empty() || !mono_seed.is_empty();
-    bordered_section(t)
+    let enter_apply: FormEnterCallback = Rc::new(|this, w, cx| {
+        apply_custom_font_fields(this, cx);
+        this.text_inputs.active_form_key = None;
+        this.focus.focus(w);
+        this.notify_ui(cx);
+    });
+    vstack(8.)
+        .w_full()
         .child(
             hbetween(8.)
                 .w_full()
@@ -479,21 +517,15 @@ fn custom_fonts_section(
                         .child(
                             chip_button("apply-fonts-btn", s_str::apply_fonts_btn(loc), true, t)
                                 .on_click(model_listener(model, |this, _, _, cx| {
-                                    let ui_f = this.form_value("settings:ui-font").to_string();
-                                    let mono_f = this.form_value("settings:mono-font").to_string();
-                                    let mut wb = this.app.workbench_mut().set_ui_font(&ui_f);
-                                    wb.merge(this.app.workbench_mut().set_mono_font(&mono_f));
-                                    this.apply_workbench_changes(wb, None, cx);
-                                    let cur = this.ui_locale();
-                                    this.show_toast(s_str::fonts_applied_toast(cur), cx);
+                                    apply_custom_font_fields(this, cx);
                                 })),
                         )
                         .when(has_custom, |d| {
                             d.child(
                                 chip_button("reset-fonts-btn", s_str::reset_default(loc), false, t)
                                     .on_click(model_listener(model, |this, _, _, cx| {
-                                        this.set_form_value("settings:ui-font", "");
-                                        this.set_form_value("settings:mono-font", "");
+                                        this.text_inputs.form_fields.remove("settings:ui-font");
+                                        this.text_inputs.form_fields.remove("settings:mono-font");
                                         let mut wb = this.app.workbench_mut().set_ui_font("");
                                         wb.merge(this.app.workbench_mut().set_mono_font(""));
                                         this.apply_workbench_changes(wb, None, cx);
@@ -526,7 +558,7 @@ fn custom_fonts_section(
                                     key: "settings:ui-font".into(),
                                     seed: Some(ui_seed),
                                     secret: false,
-                                    on_enter: None,
+                                    on_enter: Some(enter_apply.clone()),
                                 },
                                 placeholder: s_str::ui_font_placeholder(loc).into(),
                                 height: px(28.),
@@ -555,7 +587,7 @@ fn custom_fonts_section(
                                     key: "settings:mono-font".into(),
                                     seed: Some(mono_seed),
                                     secret: false,
-                                    on_enter: None,
+                                    on_enter: Some(enter_apply),
                                 },
                                 placeholder: s_str::mono_font_placeholder(loc).into(),
                                 height: px(28.),
@@ -579,30 +611,41 @@ pub(super) fn settings_appearance(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let s = m.settings();
-    let has_plugin_theme = m.app.active_plugin_theme().is_some();
-    let plugin_themes = m.app.selectable_plugin_themes();
-    let active_theme_name = m.app.active_plugin_theme_name();
-    let suggested_style = m.app.theme_preferred_chrome_style();
+    let view = m.overlays.appearance_view;
+    let page = match view {
+        AppearanceView::ThemeFonts => {
+            let has_plugin_theme = m.app.active_plugin_theme().is_some();
+            let plugin_themes = m.app.selectable_plugin_themes();
+            let active_theme_name = m.app.active_plugin_theme_name();
+            let suggested_style = m.app.theme_preferred_chrome_style();
+            vstack(14.)
+                .w_full()
+                .child(theme_section(
+                    model,
+                    &s.theme_id,
+                    plugin_themes,
+                    has_plugin_theme,
+                    loc,
+                    t,
+                    cx,
+                ))
+                .child(chrome_style_section(
+                    model,
+                    s.chrome_style,
+                    active_theme_name,
+                    suggested_style,
+                    loc,
+                    t,
+                ))
+                .child(ui_scale_row(model, s.ui_font_scale, loc, t, cx))
+                .child(custom_fonts_section(model, s, window, loc, t, cx))
+                .into_any_element()
+        }
+        AppearanceView::LayoutOverlays => render_layout_overlays_page(model, s, loc, t, cx),
+    };
 
     vstack(14.)
         .w_full()
-        .child(theme_section(
-            model,
-            &s.theme_id,
-            plugin_themes,
-            has_plugin_theme,
-            loc,
-            t,
-            cx,
-        ))
-        .child(chrome_style_section(
-            model,
-            s.chrome_style,
-            active_theme_name,
-            suggested_style,
-            loc,
-            t,
-        ))
-        .children(appearance_rows(model, s, loc, t, cx))
-        .child(custom_fonts_section(model, s, window, loc, t, cx))
+        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(page)
 }

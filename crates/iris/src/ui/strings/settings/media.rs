@@ -26,6 +26,18 @@ pub(in crate::ui) const fn tracks_view_label(loc: UiLocale, view: TracksView) ->
     }
 }
 
+pub(in crate::ui) const fn video_playback_section(loc: UiLocale) -> &'static str {
+    loc.pick("播放行为", "Playback")
+}
+
+pub(in crate::ui) const fn video_decoding_section(loc: UiLocale) -> &'static str {
+    loc.pick("解码与画面", "Decoding")
+}
+
+pub(in crate::ui) const fn video_screenshots_section(loc: UiLocale) -> &'static str {
+    loc.pick("截图", "Screenshots")
+}
+
 pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 6] {
     [
         (
@@ -128,12 +140,19 @@ pub(in crate::ui) const fn screenshot_format_options() -> [(&'static str, Screen
     ]
 }
 
-pub(in crate::ui) fn screenshot_dir_desc(loc: UiLocale, dir: &str) -> String {
+pub(in crate::ui) fn screenshot_dir_desc(loc: UiLocale, dir: &str, is_macos: bool) -> String {
     if dir.is_empty() {
-        loc.pick(
-            "当前：系统默认目录（Pictures / Desktop）",
-            "Current: System default folder (Pictures / Desktop)",
-        )
+        if is_macos {
+            loc.pick(
+                "当前：系统默认目录（桌面 / Desktop）",
+                "Current: System default folder (Desktop)",
+            )
+        } else {
+            loc.pick(
+                "当前：系统默认目录（图片 / Pictures）",
+                "Current: System default folder (Pictures)",
+            )
+        }
         .to_owned()
     } else {
         match loc {
@@ -183,14 +202,27 @@ pub(in crate::ui) const fn video_wheel_copy(loc: UiLocale) -> (&'static str, &'s
     )
 }
 
-pub(in crate::ui) const fn ctrl_wheel_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("Ctrl / ⌘ + 滚轮", "Ctrl / ⌘ + Scroll"),
-        loc.pick(
-            "按住 Ctrl（Windows）或 ⌘（macOS）滚动滚轮时的响应",
-            "Action when scrolling while holding Ctrl (Windows) or ⌘ (macOS)",
-        ),
-    )
+pub(in crate::ui) const fn ctrl_wheel_copy(
+    loc: UiLocale,
+    is_macos: bool,
+) -> (&'static str, &'static str) {
+    if is_macos {
+        (
+            loc.pick("⌘ + 滚轮", "⌘ + Scroll"),
+            loc.pick(
+                "按住 ⌘（Command）滚动滚轮时的响应",
+                "Action when scrolling while holding ⌘ (Command)",
+            ),
+        )
+    } else {
+        (
+            loc.pick("Ctrl + 滚轮", "Ctrl + Scroll"),
+            loc.pick(
+                "按住 Ctrl 滚动滚轮时的响应",
+                "Action when scrolling while holding Ctrl",
+            ),
+        )
+    }
 }
 
 pub(in crate::ui) const fn shift_wheel_copy(loc: UiLocale) -> (&'static str, &'static str) {

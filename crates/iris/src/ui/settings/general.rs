@@ -1,11 +1,13 @@
-//! General settings tab: UI language, auto-updates, file associations,
-//! 3-section portable config backup & restore, and data/history cleanup.
+//! General settings tab split into two sub-pages:
+//! `Basic` (UI language, startup window state, auto-updates, file associations) and
+//! `Data & Backup` (portable config backup & restore, config/log paths, history cleanup).
 
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Div, Entity, IntoElement, ParentElement, Stateful, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::logging;
@@ -14,15 +16,61 @@ use iris_core::settings::path as settings_path;
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, bordered_button, button, hbetween, hstack, section_label, vstack,
+    ButtonSize, ButtonVariant, bordered_button, button, hbetween, hstack, section_label,
+    tab_strip_item, vstack,
 };
+use super::super::state::GeneralView;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use super::backup::render_backup_section;
 use super::file_associations::render_file_associations_section;
 use super::updates::render_update_section;
-use crate::platform::reveal_in_file_manager_label;
+use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+const VIEWS: [GeneralView; 2] = [GeneralView::Basic, GeneralView::DataBackup];
+
+impl WindowShell {
+    pub(super) fn show_general_view(
+        &mut self,
+        view: GeneralView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.general_view = view;
+        self.text_inputs.active_form_key = None;
+        self.focus.focus(window);
+        self.overlays.reset_settings_scroll();
+        if view == GeneralView::Basic {
+            self.overlays.file_association_status =
+                Some(crate::platform::file_association_status());
+        }
+        self.notify_ui(cx);
+    }
+}
+
+fn render_view_tabs(
+    model: &Entity<WindowShell>,
+    current: GeneralView,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
+        tab_strip_item(
+            ("general-view", view as usize),
+            s_str::general_view_label(loc, view),
+            None,
+            view == current,
+            t,
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.show_general_view(view, w, cx);
+        }))
+    }))
+}
 
 fn language_section(
     model: &Entity<WindowShell>,
@@ -32,7 +80,7 @@ fn language_section(
 ) -> AnyElement {
     setting_row(
         s_str::LANGUAGE_ROW_TITLE,
-        s_str::language_row_desc(loc),
+        s_str::language_row_desc(loc, IS_MACOS),
         segmented(
             "set-locale",
             &[
@@ -49,6 +97,32 @@ fn language_section(
                     let active = this.ui_locale();
                     this.show_toast(s_str::locale_switched_toast(active, val), cx);
                 }
+            },
+        ),
+        t,
+    )
+    .into_any_element()
+}
+
+fn startup_window_section(
+    model: &Entity<WindowShell>,
+    remember_window_size: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let (win_t, win_h) = s_str::window_startup_copy(loc);
+    setting_row(
+        win_t,
+        win_h,
+        segmented(
+            "set-win-startup",
+            &s_str::window_startup_options(loc),
+            remember_window_size,
+            t,
+            model,
+            |this, val, _, cx| {
+                let wb = this.app.workbench_mut().set_remember_window_size(val);
+                this.apply_workbench_changes(wb, None, cx);
             },
         ),
         t,
@@ -129,6 +203,7 @@ fn confirm_button(
 
 fn data_section(
     model: &Entity<WindowShell>,
+    confirm_prune: bool,
     confirm_recent: bool,
     confirm_progress: bool,
     loc: UiLocale,
@@ -153,6 +228,21 @@ fn data_section(
         ),
     ];
 
+    let prune_missing = confirm_button(
+        "prune-missing-btn",
+        s_str::prune_missing_btn(loc),
+        confirm_prune,
+        loc,
+        t,
+    )
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if this.confirm_destructive("prune-missing", cx) {
+            let pruned = this.app.prune_missing_local_records();
+            let cur = this.ui_locale();
+            this.notify_ui(cx);
+            this.show_toast(s_str::pruned_missing_toast(cur, pruned), cx);
+        }
+    }));
     let clear_recent = confirm_button(
         "clear-recent-btn",
         s_str::clear_recent_btn(loc),
@@ -184,33 +274,50 @@ fn data_section(
         }
     }));
 
-    vstack(10.)
+    vstack(14.)
         .w_full()
-        .child(section_label(s_str::data_section_label(loc), t))
-        .child(reveal_path_row(
-            "reveal-cfg",
-            s_str::config_dir_title(loc),
-            cfg_text,
-            cfg_path,
-            loc,
-            t,
-            cx,
-        ))
-        .children(log_files.into_iter().filter_map(|(id, title, path)| {
-            path.map(|p| reveal_path_row(id, title, p.display().to_string(), Some(p), loc, t, cx))
-        }))
-        .child(setting_row(
-            s_str::recent_history_title(loc),
-            s_str::recent_history_hint(loc),
-            clear_recent,
-            t,
-        ))
-        .child(setting_row(
-            s_str::progress_history_title(loc),
-            s_str::progress_history_hint(loc),
-            clear_progress,
-            t,
-        ))
+        .child(
+            vstack(10.)
+                .w_full()
+                .pb(px(12.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(section_label(s_str::config_paths_section_label(loc), t))
+                .child(reveal_path_row(
+                    "reveal-cfg",
+                    s_str::config_dir_title(loc),
+                    cfg_text,
+                    cfg_path,
+                    loc,
+                    t,
+                    cx,
+                ))
+                .children(log_files.into_iter().filter_map(|(id, title, path)| {
+                    path.map(|p| {
+                        reveal_path_row(id, title, p.display().to_string(), Some(p), loc, t, cx)
+                    })
+                })),
+        )
+        .child(
+            vstack(10.)
+                .w_full()
+                .child(section_label(s_str::history_cleanup_section_label(loc), t))
+                .child(setting_row(
+                    s_str::recent_history_title(loc),
+                    s_str::recent_history_hint(loc),
+                    hstack(6.)
+                        .flex_wrap()
+                        .child(prune_missing)
+                        .child(clear_recent),
+                    t,
+                ))
+                .child(setting_row(
+                    s_str::progress_history_title(loc),
+                    s_str::progress_history_hint(loc),
+                    clear_progress,
+                    t,
+                )),
+        )
         .into_any_element()
 }
 
@@ -222,35 +329,54 @@ pub(super) fn settings_general(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let s = m.settings();
+    let view = m.overlays.general_view;
+    let page = match view {
+        GeneralView::Basic => vstack(14.)
+            .w_full()
+            .child(language_section(model, s.locale, loc, t))
+            .child(startup_window_section(
+                model,
+                s.remember_window_size,
+                loc,
+                t,
+            ))
+            .child(render_update_section(
+                model,
+                s.auto_update,
+                m.app.updater_state(),
+                loc,
+                t,
+            ))
+            .child(render_file_associations_section(
+                model,
+                m.overlays.file_association_status.as_ref(),
+                loc,
+                t,
+                cx,
+            ))
+            .into_any_element(),
+        GeneralView::DataBackup => vstack(14.)
+            .w_full()
+            .child(render_backup_section(
+                model,
+                m.form_value("settings:backup-bookmarks") == "1",
+                loc,
+                t,
+            ))
+            .child(data_section(
+                model,
+                m.is_confirming("prune-missing"),
+                m.is_confirming("clear-recent"),
+                m.is_confirming("clear-progress"),
+                loc,
+                t,
+                cx,
+            ))
+            .into_any_element(),
+    };
+
     vstack(14.)
         .w_full()
-        .child(language_section(model, s.locale, loc, t))
-        .child(render_update_section(
-            model,
-            s.auto_update,
-            m.app.updater_state(),
-            loc,
-            t,
-        ))
-        .child(render_file_associations_section(
-            model,
-            m.overlays.file_association_status.as_ref(),
-            loc,
-            t,
-            cx,
-        ))
-        .child(render_backup_section(
-            model,
-            m.form_value("settings:backup-bookmarks") == "1",
-            loc,
-            t,
-        ))
-        .child(data_section(
-            model,
-            m.is_confirming("clear-recent"),
-            m.is_confirming("clear-progress"),
-            loc,
-            t,
-            cx,
-        ))
+        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(page)
 }

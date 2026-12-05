@@ -1,11 +1,9 @@
-//! Software version & auto-update section of the appearance tab: one status row
-//! driven by [`UpdaterState`] plus the auto-update policy selector.
+//! Software version & auto-update section of the General -> Basic settings sub-tab:
+//! one status row driven by [`UpdaterState`] plus the auto-update policy selector.
 
 use std::time::Instant;
 
-use gpui::{
-    AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, px,
-};
+use gpui::{AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
@@ -15,7 +13,7 @@ use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{ButtonSize, ButtonVariant, button, section_label, vstack};
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
-use crate::platform::reveal_in_file_manager_label;
+use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::ThemeTokens;
 
 pub(super) fn render_update_section(
@@ -192,14 +190,12 @@ pub(super) fn render_update_section(
     };
 
     vstack(10.)
-        .pb(px(12.))
-        .border_b_1()
-        .border_color(t.line)
+        .w_full()
         .child(section_label(s_str::update_section_label(loc), t))
         .child(setting_row(title, desc, action_btn, t))
         .child(setting_row(
             s_str::auto_update_policy_title(loc),
-            s_str::auto_update_policy_hint(loc),
+            s_str::auto_update_policy_hint(loc, IS_MACOS),
             segmented(
                 "set-auto-update",
                 &s_str::auto_update_options(loc),

@@ -103,6 +103,15 @@ impl WindowShell {
     pub(super) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_all();
         self.text_inputs.active_form_key = None;
+        self.text_inputs.form_fields.remove("settings:ui-font");
+        self.text_inputs.form_fields.remove("settings:mono-font");
+        self.text_inputs.form_fields.remove("settings:sub-font");
+        self.text_inputs
+            .form_fields
+            .remove("settings:global-search");
+        self.text_inputs
+            .form_fields
+            .remove("settings:shortcut-filter");
         self.focus.focus(window);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {

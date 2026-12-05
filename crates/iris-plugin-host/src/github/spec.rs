@@ -33,6 +33,15 @@ impl GithubPluginSpec {
             GithubPluginTarget::Tag(tag) => format!("github:{}/{}#{tag}", self.owner, self.repo),
         }
     }
+
+    /// Returns `true` when two specs address the same GitHub repository, release target,
+    /// and optional release asset (ignoring ASCII case on `owner`/`repo`).
+    pub fn matches_same_package(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner)
+            && self.repo.eq_ignore_ascii_case(&other.repo)
+            && self.target == other.target
+            && self.asset_hint == other.asset_hint
+    }
 }
 
 /// Persisted GitHub origin and auto-update policy stored in `installed/<plugin_id>.json`.

@@ -4,15 +4,15 @@
 
 ## 1. 安装、GitHub 分发与自动更新
 
-在「设置 → 插件」支持三种发现与安装入口（及开发版侧载）：
-- **只读社区插件与主题目录（`registry.json`）**：在「设置 → 插件」展开「社区插件与主题目录」可从可信 GitHub CDN 拉取并按分类/关键词浏览社区主题皮肤与插件（默认索引见 [examples/registry.json](../examples/registry.json)，完整 Schema 与安全约束见 [社区目录规范](PLUGIN_REGISTRY.md)）。目录仅作只读发现，点击「安装…」100% 路由至下述 GitHub 安装校验与权限审核流，不引入任何新信任边界；同页顶部同时提供按 5 类高敏感能力分组的「权限审计总览」卡片。
-- **从 GitHub 安装（npm 风格）**：点击「+ GitHub 安装…」或通过命令面板输入 `owner/repo`、`github:owner/repo`、`owner/repo#v0.0.2`（或 `@v0.0.2` 锁定版本）及完整 GitHub 仓库/Release 链接。宿主优先读取 GitHub Releases 的 `SHA256SUMS` / `latest.json`（回退 `api.github.com` 资产 `digest`），流式校验 `.irisplugin` 的 `SHA-256` 摘要与 Wasm 模块后打开宿主权限审核弹窗，不在批准前执行模块。
-- **从本地安装**：点击「本地文件…」选择 `.irisplugin` 包，经同样的快照校验与权限审核后安装。
-- **本地开发目录侧载与热重载（仅 debug / `--features devtools` 构建，普通发布版彻底剥离）**：在「设置 → 插件」点击「开发目录…」选择本地解压插件目录（或通过 `scripts/iris-plugin.py open` / `IRIS_CONTROL` 的 `plugin_dev_open` 触发），首次加载仍须经标准宿主权限审核与 Wasm 预编译；后续点击插件卡片「热重载」或运行 `scripts/iris-plugin.py reload`（`plugin_reload`）时，若权限与 `network` 声明未扩张则保留原 `installation_id`（凭据、Cookie 与插件状态不丢失）原地热替换生效，若新增能力或变更网络范围则自动升级回权限审核弹窗（`Review`）。
+在「设置 → 插件」中提供三个子页：**已安装（Installed）**、**发现（Discover）**与**权限（Permissions）**，覆盖插件浏览、安装（含开发版侧载）、详情管理与权限审计：
+- **只读社区插件与主题目录（`registry.json`）**：打开「设置 → 插件 → 发现」顶部即展示「社区目录」，自动从可信 GitHub CDN 拉取并按分类/关键词浏览社区主题皮肤与插件（默认索引见 [examples/registry.json](../examples/registry.json)，完整 Schema 与安全约束见 [社区目录规范](PLUGIN_REGISTRY.md)）。目录仅作只读发现，点击「安装…」100% 路由至下述 GitHub 安装校验与权限审核流，不引入任何新信任边界；同标签页下的「权限」子页提供按 5 类高敏感能力分组汇总的权限审计总览，点击插件条目可直接进入其详情页。
+- **从 GitHub 安装（npm 风格）**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「GitHub 仓库…」（或通过命令面板）输入 `owner/repo`、`github:owner/repo`、`owner/repo#v0.0.2`（或 `@v0.0.2` 锁定版本）及完整 GitHub 仓库/Release 链接。宿主优先读取 GitHub Releases 的 `SHA256SUMS` / `latest.json`（回退 `api.github.com` 资产 `digest`），流式校验 `.irisplugin` 的 `SHA-256` 摘要与 Wasm 模块后打开宿主权限审核弹窗，不在批准前执行模块。
+- **从本地安装**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「本地安装包…」选择 `.irisplugin` 包，经同样的快照校验与权限审核后安装。
+- **本地开发目录侧载与热重载（仅 debug / `--features devtools` 构建，普通发布版彻底剥离）**：在「设置 → 插件 → 发现」点击「开发目录…」选择本地解压插件目录（或通过 `scripts/iris-plugin.py open` / `IRIS_CONTROL` 的 `plugin_dev_open` 触发），首次加载仍须经标准宿主权限审核与 Wasm 预编译；后续在「已安装」中点击该插件进入详情页并点击「热重载」（或运行 `scripts/iris-plugin.py reload` / `plugin_reload`）时，若权限与 `network` 声明未扩张则保留原 `installation_id`（凭据、Cookie 与插件状态不丢失）原地热替换生效，若新增能力或变更网络范围则自动升级回权限审核弹窗（`Review`）。
 
-在「设置 → 插件」点击任一插件的「诊断」可展开**插件诊断抽屉**：宿主为每个插件维护 64 条有界环形日志缓冲（统一经 `iris_core::logging::redact_text` 脱敏、剥离控制/双向字符并按 512B 截断，限流丢弃计入 `dropped_logs`），集中记录 `HostCommand::Log`、`GuestError`、命令校验失败与 Wasm trap；抽屉同步展示实时 `Ledger` 各类配额占用，并支持刷新、清空与一键复制脱敏诊断报告。
+在「设置 → 插件 → 已安装」点击任一插件行进入**插件详情页**，可集中查看运行状态、提供的功能（主题/数据源/命令快捷入口）、GitHub 来源与更新策略、已授予权限、删除入口以及可展开的**运行诊断**抽屉：宿主为每个插件维护 64 条有界环形日志缓冲（统一经 `iris_core::logging::redact_text` 脱敏、剥离控制/双向字符并按 512B 截断，限流丢弃计入 `dropped_logs`），集中记录 `HostCommand::Log`、`GuestError`、命令校验失败与 Wasm trap；抽屉同步展示实时 `Ledger` 各类配额占用，并支持刷新、清空与一键复制脱敏诊断报告。
 
-从 GitHub 安装且未锁定 `#tag` 的插件默认开启后台自动更新（启动延迟与 12h 周期检查，也可在设置页全局或单插件点击「检查更新」、切换「自动更新：开/关」或「解除版本锁定」）：同源（同一 `owner/repo` + 同一 `plugin.id`）新版本通过 `SHA-256` 与 Wasm 编译校验且权限/静态网络声明未扩张时，自动保留原 `installation_id`（登录态 Cookie、系统凭据与插件配置完整继承）热重载生效；若插件当前正在播放媒体，自动暂存至播完或切集后无感切换；若新版本请求新增权限或变更网络范围，则挂起显示「审核新权限」，批准后再生效。更新失败保留已安装版本。禁用/卸载撤销该安装的窗口、流、网络和 UI 贡献，后台资源结束后释放配额。
+从 GitHub 安装且未锁定 `#tag` 的插件默认开启后台自动更新（启动延迟与 12h 周期检查，也可在「已安装」顶栏全局或插件详情页「来源与更新」中点击「检查更新」、切换「自动更新：开/关」或「解除版本锁定」）：同源（同一 `owner/repo` + 同一 `plugin.id`）新版本通过 `SHA-256` 与 Wasm 编译校验且权限/静态网络声明未扩张时，自动保留原 `installation_id`（登录态 Cookie、系统凭据与插件配置完整继承）热重载生效；若插件当前正在播放媒体，自动暂存至播完或切集后无感切换；若新版本请求新增权限或变更网络范围，则挂起显示「审核新权限」，批准后再生效。更新失败保留已安装版本。禁用/卸载撤销该安装的窗口、流、网络和 UI 贡献，后台资源结束后释放配额。
 
 社区插件仓库只需在 GitHub Releases 上传 `<id>-v<version>.irisplugin`（可选同时附 `<id>.irisplugin`）及标准 `SHA256SUMS` 校验文件，即可获得零 API 配额消耗的安装与自动更新支持。
 

@@ -28,8 +28,15 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 const VIEWS: [TracksView; 2] = [TracksView::Subtitles, TracksView::Audio];
 
 impl WindowShell {
-    pub(super) fn show_tracks_view(&mut self, view: TracksView, cx: &mut Context<Self>) {
+    pub(super) fn show_tracks_view(
+        &mut self,
+        view: TracksView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.tracks_view = view;
+        self.text_inputs.active_form_key = None;
+        self.focus.focus(window);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
@@ -52,8 +59,8 @@ fn render_view_tabs(
             cx,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.show_tracks_view(view, cx);
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.show_tracks_view(view, w, cx);
         }))
     }))
 }

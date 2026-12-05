@@ -11,7 +11,10 @@ pub(in crate::ui) use system::*;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{ChromeStylePreference, OsdAnchor, ResolvedChromeStyle, Side};
 
-use crate::ui::state::{PlaybackView, PluginsView, SettingsSubView, SettingsTab, TracksView};
+use crate::ui::state::{
+    AppearanceView, GeneralView, PlaybackView, PluginsView, SettingsSubView, SettingsTab,
+    TracksView,
+};
 
 /// Bilingual title so users can always locate the language switcher even in an unfamiliar language.
 pub(in crate::ui) const LANGUAGE_ROW_TITLE: &str = "语言 / Language";
@@ -35,6 +38,48 @@ pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'stati
     }
 }
 
+pub(in crate::ui) const fn general_view_label(loc: UiLocale, view: GeneralView) -> &'static str {
+    match view {
+        GeneralView::Basic => loc.pick("基础设置", "Basic"),
+        GeneralView::DataBackup => loc.pick("数据与备份", "Data & Backup"),
+    }
+}
+
+pub(in crate::ui) const fn appearance_view_label(
+    loc: UiLocale,
+    view: AppearanceView,
+) -> &'static str {
+    match view {
+        AppearanceView::ThemeFonts => loc.pick("主题与字体", "Theme & Fonts"),
+        AppearanceView::LayoutOverlays => loc.pick("布局与悬浮层", "Layout & Overlays"),
+    }
+}
+
+pub(in crate::ui) const fn sub_view_label(
+    loc: UiLocale,
+    sub_view: SettingsSubView,
+) -> &'static str {
+    match sub_view {
+        SettingsSubView::General(v) => general_view_label(loc, v),
+        SettingsSubView::Appearance(v) => appearance_view_label(loc, v),
+        SettingsSubView::Playback(v) => media::playback_view_label(loc, v),
+        SettingsSubView::Tracks(v) => media::tracks_view_label(loc, v),
+        SettingsSubView::Plugins(v) => workspace::plugins_view_label(loc, v),
+    }
+}
+
+pub(in crate::ui) fn search_target_badge(
+    loc: UiLocale,
+    tab: SettingsTab,
+    sub_view: Option<SettingsSubView>,
+) -> String {
+    let tab_lbl = tab_label(loc, tab);
+    match sub_view {
+        Some(sv) => format!("{tab_lbl} › {}", sub_view_label(loc, sv)),
+        None => tab_lbl.to_owned(),
+    }
+}
+
 pub(in crate::ui) struct SettingsSearchEntry {
     pub(in crate::ui) tab: SettingsTab,
     pub(in crate::ui) sub_view: Option<SettingsSubView>,
@@ -52,73 +97,73 @@ impl SettingsSearchEntry {
 pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::General,
-        sub_view: None,
-        title_zh: "语言 / Language（界面与原生菜单语言）",
-        title_en: "Language / 语言 (UI & Native Menus)",
+        sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
+        title_zh: "语言 / Language（界面显示语言）",
+        title_en: "Language / 语言 (Interface Language)",
         keywords: "语言 界面 中文 英文 跟随系统 language locale chinese english system i18n",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
+        title_zh: "启动窗口状态（继承上次状态 / 默认居中）",
+        title_en: "Startup Window State (Restore Last / Default Centered)",
+        keywords: "启动 窗口 尺寸 位置 居中 全屏 最大化 startup window size position centered fullscreen maximized remember",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
         title_zh: "自动更新与文件关联",
         title_en: "Auto-Update & File Associations",
         keywords: "更新 版本 文件关联 默认打开 update version association default app",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::General(GeneralView::DataBackup)),
         title_zh: "配置备份与还原（导入 / 导出）",
         title_en: "Config Backup & Restore (Import / Export)",
-        keywords: "备份 还原 导出 导入 迁移 backup restore export import bundle profile",
+        keywords: "备份 还原 导出 导入 迁移 书签 backup restore export import bundle profile bookmarks",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::General(GeneralView::DataBackup)),
         title_zh: "配置目录、日志与历史清理",
         title_en: "Config Folder, Logs & History Cleanup",
-        keywords: "配置 日志 清除 最近 进度 data log recent progress history",
+        keywords: "配置 日志 清除 清理 失效 最近 进度 data log recent progress history prune missing",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
         title_zh: "色彩与面板主题",
         title_en: "Color & Panel Themes",
         keywords: "主题 皮肤 深色 浅色 配色 theme graphite oled studio glacier daylight paper",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
         title_zh: "界面样式（跟随主题 / 标准停靠 / 悬浮沉浸 / 双行工作台）",
         title_en: "Chrome Style (Auto / Standard / Floating / Dual Row)",
         keywords: "样式 风格 标准 悬浮 双行 控制栏 标题栏 chrome style auto standard floating dual row dock",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
         title_zh: "界面字体缩放与自定义字体",
         title_en: "UI Font Scale & Custom Fonts",
-        keywords: "字号 缩放 字体 font scale mono ui",
+        keywords: "字号 缩放 字体 等宽 font scale mono ui",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        sub_view: None,
-        title_zh: "侧栏停靠位置、宽度与首启展开",
-        title_en: "Sidebar Dock Side, Width & Visibility",
-        keywords: "侧栏 目录 左侧 右侧 宽度 sidebar dock width",
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "侧栏停靠位置与面板宽度",
+        title_en: "Sidebar Dock Side & Width",
+        keywords: "侧栏 目录 左侧 右侧 宽度 sidebar dock side width",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
-        sub_view: None,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
         title_zh: "OSD 提示位置与自动隐藏延迟",
         title_en: "OSD Position & Auto-Hide Delay",
         keywords: "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay",
-    },
-    SettingsSearchEntry {
-        tab: SettingsTab::Appearance,
-        sub_view: None,
-        title_zh: "窗口置顶与启动窗口状态",
-        title_en: "Always on Top & Startup Window State",
-        keywords: "置顶 启动 窗口 尺寸 位置 居中 全屏 最大化 pin startup window size position centered fullscreen maximized always on top",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -139,7 +184,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
         title_zh: "硬件解码、去隔行、续播与截图",
         title_en: "Hardware Decoding, Deinterlace, Resume & Screenshots",
-        keywords: "硬解 软解 去隔行 进度 倍速 截图 hwdec deinterlace resume speed screenshot",
+        keywords: "硬解 软解 去隔行 进度 倍速 截图 格式 png jpeg jpg webp hwdec deinterlace resume speed screenshot format",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -158,9 +203,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,
         sub_view: Some(SettingsSubView::Tracks(TracksView::Audio)),
-        title_zh: "声道输出、音效均衡与音频输出设备",
-        title_en: "Audio Channels, EQ Presets & Output Device",
-        keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 增益 音调 audio device channels eq boost pitch",
+        title_zh: "声道输出、音效均衡、音量增益与音频输出设备",
+        title_en: "Audio Channels, EQ Presets, Volume Boost & Output Device",
+        keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 音量 增益 150 音调 audio device channels eq volume boost 150 pitch",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Shortcuts,
@@ -266,11 +311,18 @@ pub(in crate::ui) const fn search_empty_hint(loc: UiLocale) -> &'static str {
 
 // ── General & Appearance tabs ─────────────────────────────────────────────────
 
-pub(in crate::ui) const fn language_row_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "切换应用界面与原生菜单语言，实时生效无需重启",
-        "Switch interface and native menu language live without restarting",
-    )
+pub(in crate::ui) const fn language_row_desc(loc: UiLocale, is_macos: bool) -> &'static str {
+    if is_macos {
+        loc.pick(
+            "切换应用界面与原生菜单语言，实时生效无需重启",
+            "Switch interface and native menu language live without restarting",
+        )
+    } else {
+        loc.pick(
+            "切换应用界面语言，实时生效无需重启",
+            "Switch interface language live without restarting",
+        )
+    }
 }
 
 pub(in crate::ui) const fn locale_system_label(loc: UiLocale) -> &'static str {
@@ -423,17 +475,6 @@ pub(in crate::ui) const fn sidebar_width_hint(loc: UiLocale) -> &'static str {
     )
 }
 
-pub(in crate::ui) const fn show_sidebar_title(loc: UiLocale) -> &'static str {
-    loc.pick("显示停靠侧栏", "Show Docked Sidebar")
-}
-
-pub(in crate::ui) const fn show_sidebar_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "在窗口内停靠显示目录、数据源、队列与插件面板",
-        "Dock the files, sources, queue, and plugins panel inside the window",
-    )
-}
-
 pub(in crate::ui) const fn window_startup_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("启动窗口状态", "Startup Window State"),
@@ -485,17 +526,6 @@ pub(in crate::ui) const fn fullscreen_hide_hint(loc: UiLocale) -> &'static str {
     )
 }
 
-pub(in crate::ui) const fn always_on_top_title(loc: UiLocale) -> &'static str {
-    loc.pick("窗口置顶", "Always on Top")
-}
-
-pub(in crate::ui) const fn always_on_top_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "使播放器窗口悬浮在其他应用上方",
-        "Keep the player window above other applications",
-    )
-}
-
 pub(in crate::ui) const fn custom_fonts_title(loc: UiLocale) -> &'static str {
     loc.pick("界面与等宽字体", "UI & Monospace Fonts")
 }
@@ -535,8 +565,12 @@ pub(in crate::ui) const fn mono_font_placeholder(loc: UiLocale) -> &'static str 
     loc.pick("默认：IBM Plex Mono", "Default: IBM Plex Mono")
 }
 
-pub(in crate::ui) const fn data_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("应用数据与历史清理", "App Data & History Cleanup")
+pub(in crate::ui) const fn config_paths_section_label(loc: UiLocale) -> &'static str {
+    loc.pick("配置与日志路径", "Config & Log Paths")
+}
+
+pub(in crate::ui) const fn history_cleanup_section_label(loc: UiLocale) -> &'static str {
+    loc.pick("历史清理", "History Cleanup")
 }
 
 pub(in crate::ui) const fn config_dir_title(loc: UiLocale) -> &'static str {
@@ -560,9 +594,28 @@ pub(in crate::ui) const fn recent_history_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn recent_history_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "清除空窗口显示的最近打开文件与远程地址列表",
-        "Clear recent files and remote URLs shown on the welcome screen",
+        "管理欢迎页与侧栏「数据源 → 最近」中的历史记录，支持清理失效本地条目或全部清除",
+        "Manage recent items shown on the welcome screen and Sources sidebar; prune missing local files or clear all",
     )
+}
+
+pub(in crate::ui) const fn prune_missing_btn(loc: UiLocale) -> &'static str {
+    loc.pick("清理失效", "Prune Missing")
+}
+
+pub(in crate::ui) fn pruned_missing_toast(loc: UiLocale, count: usize) -> String {
+    if count == 0 {
+        loc.pick(
+            "未发现失效的本地媒体记录",
+            "No missing local media records found",
+        )
+        .to_owned()
+    } else {
+        match loc {
+            UiLocale::ZhHans => format!("已清理 {count} 条失效的本地媒体记录"),
+            UiLocale::En => format!("Pruned {count} missing local record(s)"),
+        }
+    }
 }
 
 pub(in crate::ui) const fn clear_recent_btn(loc: UiLocale) -> &'static str {
@@ -610,12 +663,16 @@ mod tests {
     use iris_core::settings::{AutoUpdateMode, ResolvedChromeStyle};
 
     use super::{
-        LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, auto_update_options, chrome_style_pref_options,
-        locale_switched_toast, media, osd_anchor_options, resolved_chrome_style_label,
-        side_options, tab_label, update_idle_desc, window_startup_copy, window_startup_options,
-        workspace,
+        AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
+        appearance_view_label, auto_update_options, auto_update_policy_hint,
+        chrome_style_pref_options, config_paths_section_label, general_view_label,
+        history_cleanup_section_label, language_row_desc, locale_switched_toast, media,
+        osd_anchor_options, prune_missing_btn, pruned_missing_toast, resolved_chrome_style_label,
+        search_target_badge, side_options, sub_view_label, tab_label, update_idle_desc,
+        window_startup_copy, window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
+    use crate::ui::state::SettingsTab;
 
     fn has_cjk(s: &str) -> bool {
         s.chars()
@@ -645,7 +702,57 @@ mod tests {
             assert!(!entry.title_zh.trim().is_empty());
             assert!(!entry.title_en.trim().is_empty());
             assert!(!entry.keywords.trim().is_empty());
+            assert!(
+                !entry.title_zh.contains("首启展开") && !entry.title_zh.contains("窗口置顶"),
+                "removed live toggle leaked into search index: {}",
+                entry.title_zh
+            );
+            assert!(
+                !entry.title_en.contains("Always on Top")
+                    && !entry.title_en.contains("Show Docked Sidebar"),
+                "removed live toggle leaked into EN search index: {}",
+                entry.title_en
+            );
+            let badge_en = search_target_badge(UiLocale::En, entry.tab, entry.sub_view);
+            assert!(!badge_en.is_empty() && !has_cjk(&badge_en));
+            if entry.sub_view.is_some() {
+                assert!(badge_en.contains(" › "));
+            }
         }
+        for view in [GeneralView::Basic, GeneralView::DataBackup] {
+            let zh = general_view_label(UiLocale::ZhHans, view);
+            let en = general_view_label(UiLocale::En, view);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
+            assert_eq!(
+                sub_view_label(UiLocale::En, SettingsSubView::General(view)),
+                en
+            );
+            assert!(
+                SETTINGS_SEARCH_INDEX
+                    .iter()
+                    .any(|e| e.sub_view == Some(SettingsSubView::General(view))),
+                "missing search target for {view:?}"
+            );
+        }
+        for view in [AppearanceView::ThemeFonts, AppearanceView::LayoutOverlays] {
+            let zh = appearance_view_label(UiLocale::ZhHans, view);
+            let en = appearance_view_label(UiLocale::En, view);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
+            assert_eq!(
+                sub_view_label(UiLocale::En, SettingsSubView::Appearance(view)),
+                en
+            );
+            assert!(
+                SETTINGS_SEARCH_INDEX
+                    .iter()
+                    .any(|e| e.sub_view == Some(SettingsSubView::Appearance(view))),
+                "missing search target for {view:?}"
+            );
+        }
+        assert_eq!(
+            search_target_badge(UiLocale::En, SettingsTab::Shortcuts, None),
+            tab_label(UiLocale::En, SettingsTab::Shortcuts)
+        );
         for view in [
             super::PlaybackView::Video,
             super::PlaybackView::Gestures,
@@ -749,11 +856,52 @@ mod tests {
         for is_macos in [true, false] {
             let ph = workspace::shortcut_filter_placeholder(UiLocale::En, is_macos);
             assert!(!ph.is_empty() && !has_cjk(ph));
+            let lang_en = language_row_desc(UiLocale::En, is_macos);
+            let lang_zh = language_row_desc(UiLocale::ZhHans, is_macos);
+            assert!(!lang_en.is_empty() && !has_cjk(lang_en) && !lang_zh.is_empty());
+            let upd_en = auto_update_policy_hint(UiLocale::En, is_macos);
+            let upd_zh = auto_update_policy_hint(UiLocale::ZhHans, is_macos);
+            assert!(!upd_en.is_empty() && !has_cjk(upd_en) && !upd_zh.is_empty());
+            let shot_en = media::screenshot_dir_desc(UiLocale::En, "", is_macos);
+            let shot_zh = media::screenshot_dir_desc(UiLocale::ZhHans, "", is_macos);
+            assert!(!shot_en.is_empty() && !has_cjk(&shot_en) && !shot_zh.is_empty());
+            let (wheel_t, wheel_h) = media::ctrl_wheel_copy(UiLocale::En, is_macos);
+            assert!(!wheel_t.is_empty() && !has_cjk(wheel_t));
+            assert!(!wheel_h.is_empty() && !has_cjk(wheel_h));
             if is_macos {
                 assert!(ph.contains("⌘P"));
+                assert!(lang_en.contains("native menu"));
+                assert!(upd_en.contains("macOS"));
+                assert!(shot_en.contains("Desktop") && !shot_en.contains("Pictures"));
+                assert!(wheel_t.contains('⌘') && !wheel_t.contains("Ctrl"));
             } else {
                 assert!(ph.contains("Ctrl+P") && !ph.contains('⌘'));
+                assert!(!lang_en.contains("native menu"));
+                assert!(!upd_en.contains("macOS") && !upd_zh.contains("xattr"));
+                assert!(shot_en.contains("Pictures") && !shot_en.contains("Desktop"));
+                assert!(wheel_t.contains("Ctrl") && !wheel_t.contains('⌘'));
             }
+        }
+        for en in [
+            media::video_playback_section(UiLocale::En),
+            media::video_decoding_section(UiLocale::En),
+            media::video_screenshots_section(UiLocale::En),
+            config_paths_section_label(UiLocale::En),
+            history_cleanup_section_label(UiLocale::En),
+            prune_missing_btn(UiLocale::En),
+            workspace::shortcut_filter_all(UiLocale::En),
+            workspace::plugin_dir_fetching_btn(UiLocale::En),
+        ] {
+            assert!(!en.is_empty() && !has_cjk(en), "CJK in EN label: {en}");
+        }
+        for s in [
+            pruned_missing_toast(UiLocale::En, 0),
+            pruned_missing_toast(UiLocale::En, 2),
+            workspace::shortcut_filter_modified(UiLocale::En, 0),
+            workspace::shortcut_filter_modified(UiLocale::En, 3),
+            workspace::plugin_gh_release_label("v1.0.0"),
+        ] {
+            assert!(!s.is_empty() && !has_cjk(&s), "CJK in EN string: {s}");
         }
         for src in [
             DiagnosticSource::GuestLog,

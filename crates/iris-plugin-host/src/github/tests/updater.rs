@@ -135,3 +135,88 @@ fn update_check_rejects_zip_accepted_by_decoder_but_not_preflight() {
         );
     });
 }
+
+#[test]
+fn github_spec_matches_same_package_distinguishes_asset_hints() {
+    use super::super::spec::parse_github_plugin_spec;
+
+    let a1 = parse_github_plugin_spec(
+        "https://github.com/Alpenl/iris/releases/download/example-plugins-v1/example.daylight-studio.irisplugin",
+    )
+    .unwrap();
+    let a2 = parse_github_plugin_spec(
+        "https://github.com/alpenl/IRIS/releases/download/example-plugins-v1/example.daylight-studio.irisplugin",
+    )
+    .unwrap();
+    let b = parse_github_plugin_spec(
+        "https://github.com/Alpenl/iris/releases/download/example-plugins-v1/example.nordic-glass.irisplugin",
+    )
+    .unwrap();
+
+    assert!(a1.matches_same_package(&a2));
+    assert!(!a1.matches_same_package(&b));
+}
+
+#[test]
+fn start_install_rejects_duplicate_in_flight_and_queued_specs() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        }
+    });
+
+    let handle = PluginUpdaterHandle::new(
+        PluginUpdaterConfig {
+            github_web_base: base.clone(),
+            github_api_base: base,
+            allow_loopback_http: true,
+            ..PluginUpdaterConfig::default()
+        },
+        None,
+    );
+
+    let spec_a = GithubPluginSpec {
+        owner: "Alpenl".into(),
+        repo: "iris".into(),
+        target: GithubPluginTarget::Tag("example-plugins-v1".into()),
+        asset_hint: Some("example.daylight-studio.irisplugin".into()),
+    };
+    let spec_a_case = GithubPluginSpec {
+        owner: "alpenl".into(),
+        repo: "IRIS".into(),
+        target: GithubPluginTarget::Tag("example-plugins-v1".into()),
+        asset_hint: Some("example.daylight-studio.irisplugin".into()),
+    };
+    let spec_b = GithubPluginSpec {
+        owner: "Alpenl".into(),
+        repo: "iris".into(),
+        target: GithubPluginTarget::Tag("example-plugins-v1".into()),
+        asset_hint: Some("example.nordic-glass.irisplugin".into()),
+    };
+
+    handle.start_install(spec_a.clone()).unwrap();
+    assert!(handle.is_install_in_flight(&spec_a));
+    // Wait until worker has popped spec_a into `active_install` and connected to server.
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker should start fetching spec_a");
+    assert!(handle.is_install_in_flight(&spec_a_case));
+    assert!(handle.start_install(spec_a_case).is_err());
+
+    // A distinct sibling asset on the same tag can still be queued once, but not duplicated.
+    assert!(!handle.is_install_in_flight(&spec_b));
+    handle.start_install(spec_b.clone()).unwrap();
+    assert!(handle.is_install_in_flight(&spec_b));
+    assert!(handle.start_install(spec_b).is_err());
+
+    handle.shutdown();
+    let _ = release_tx.send(());
+    server.join().unwrap();
+    assert!(!handle.is_install_in_flight(&spec_a));
+}

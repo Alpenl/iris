@@ -610,11 +610,11 @@ impl WindowShell {
                     self.set_sidebar_mode(next, cx);
                 }
                 "shortcuts" => {
-                    self.overlays.open_settings(Some(SettingsTab::Shortcuts));
+                    self.open_settings_tab(Some(SettingsTab::Shortcuts));
                     self.notify_ui(cx);
                 }
                 "plugins" => {
-                    self.overlays.open_settings(Some(SettingsTab::Plugins));
+                    self.open_settings_tab(Some(SettingsTab::Plugins));
                     self.notify_ui(cx);
                 }
                 "check_updates" => self.trigger_manual_update_check(cx),

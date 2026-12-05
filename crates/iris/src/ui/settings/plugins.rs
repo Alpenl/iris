@@ -21,7 +21,7 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, icon, section_label,
     surface_card, tab_strip_item, vstack,
 };
-use super::super::state::{BuiltinDialog, PluginsView, SettingsTab};
+use super::super::state::{AppearanceView, BuiltinDialog, PluginsView, SettingsTab};
 use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
@@ -38,9 +38,16 @@ const VIEWS: [PluginsView; 3] = [
 impl WindowShell {
     /// Switches the Plugins sub-page and leaves any open detail page. The first visit to
     /// `Discover` fetches the community directory, as the old "Browse" button did.
-    pub(super) fn show_plugins_view(&mut self, view: PluginsView, cx: &mut Context<Self>) {
+    pub(super) fn show_plugins_view(
+        &mut self,
+        view: PluginsView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.plugins_view = view;
         self.overlays.plugin_detail = None;
+        self.text_inputs.active_form_key = None;
+        self.focus.focus(window);
         self.overlays.reset_settings_scroll();
         let dir = self.plugins().plugin_directory();
         if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
@@ -50,9 +57,16 @@ impl WindowShell {
     }
 
     /// Opens the detail page of an installed plugin from any Plugins sub-page.
-    pub(super) fn open_plugin_detail(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_plugin_detail(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.plugins_view = PluginsView::Installed;
         self.overlays.plugin_detail = Some(plugin_id.to_owned());
+        self.text_inputs.active_form_key = None;
+        self.focus.focus(window);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
@@ -109,8 +123,8 @@ fn render_view_tabs(
             cx,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.show_plugins_view(view, cx);
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.show_plugins_view(view, w, cx);
         }))
     }))
 }
@@ -332,8 +346,8 @@ fn render_installed_empty(
                 ButtonSize::Sm,
                 t,
             )
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.show_plugins_view(PluginsView::Discover, cx);
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.show_plugins_view(PluginsView::Discover, w, cx);
             })),
         )
         .into_any_element()
@@ -382,8 +396,8 @@ fn render_plugin_row(
         .cursor_pointer()
         .hover(|s| s.bg(t.hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.open_plugin_detail(&pid_open, cx);
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.open_plugin_detail(&pid_open, w, cx);
         }))
         .child(kind_tile(f.kind_icon(), 30., enabled, f.failed, t))
         .child(
@@ -524,8 +538,8 @@ fn render_plugin_detail(
         .text_color(t.text_dim)
         .hover(|s| s.bg(t.hover).text_color(t.text))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.show_plugins_view(PluginsView::Installed, cx);
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.show_plugins_view(PluginsView::Installed, w, cx);
         }))
         .child(s_ws::plugin_back_btn(loc));
 
@@ -537,6 +551,7 @@ fn render_plugin_detail(
                 pid,
                 gh,
                 m.plugins().github_card_state(pid),
+                m.plugins().is_checking_github_updates(),
                 loc,
                 t,
                 cx,
@@ -765,8 +780,9 @@ fn render_contributions(
                     false,
                     t,
                 )
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.switch_settings_tab(SettingsTab::Appearance, false, cx);
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.overlays.appearance_view = AppearanceView::ThemeFonts;
+                    this.switch_settings_tab(SettingsTab::Appearance, false, Some(w), cx);
                 }))
                 .into_any_element(),
             ),
@@ -795,7 +811,7 @@ fn render_contributions(
                 t,
             )
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.overlays.settings_open = false;
+                this.close_settings_panel();
                 this.set_sidebar_mode(SidebarMode::Sources, cx);
                 this.focus.focus(w);
                 this.notify_ui(cx);
@@ -821,8 +837,8 @@ fn render_contributions(
                 false,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.switch_settings_tab(SettingsTab::Shortcuts, false, cx);
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.switch_settings_tab(SettingsTab::Shortcuts, false, Some(w), cx);
                 this.set_form_value("settings:shortcut-filter", plugin_filter.clone());
                 this.notify_ui(cx);
             }))
@@ -1058,9 +1074,12 @@ fn render_discover(
                         ButtonSize::Sm,
                         t,
                     )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, w, cx);
-                    })),
+                    .when(installing, |d| d.opacity(0.6).cursor_default())
+                    .when(!installing, |d| {
+                        d.on_click(model_listener(model, |this, _, w, cx| {
+                            this.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, w, cx);
+                        }))
+                    }),
                 )
                 .child(
                     button(
@@ -1079,10 +1098,10 @@ fn render_discover(
 
     vstack(16.)
         .w_full()
-        .child(manual)
         .child(super::plugin_directory::render_plugin_directory(
             model, m, window, loc, t, cx,
         ))
+        .child(manual)
         .into_any_element()
 }
 
