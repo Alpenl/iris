@@ -336,11 +336,13 @@ pub(in crate::ui) enum ThumbHit {
 }
 
 /// Interactive right-aligned virtual scrollbar: 10px hit zone, 3px->6px thumb expansion on
-/// hover/drag, track-click jump, and drag-start callback (zero host coupling).
+/// hover/drag, track-click jump, optional right inset (to avoid overlapping a left-docked
+/// sidebar's outer resize handle), and drag-start callback (zero host coupling).
 pub(in crate::ui) fn interactive_scrollbar(
     id: impl Into<ElementId>,
     handle: &UniformListScrollHandle,
     dragging: bool,
+    right_inset: f32,
     t: ThemeTokens,
     on_drag_start: impl Fn(f32, &mut Window, &mut App) + 'static,
 ) -> Option<Stateful<Div>> {
@@ -358,7 +360,7 @@ pub(in crate::ui) fn interactive_scrollbar(
         .absolute()
         .top_0()
         .bottom_0()
-        .right_0()
+        .right(px(right_inset.max(0.)))
         .w(px(10.))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {

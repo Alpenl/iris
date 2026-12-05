@@ -11,7 +11,7 @@ use iris_app::{
     parse_direct_stream_input_for,
 };
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{CatalogItem, CatalogItemKind};
+use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::photo;
@@ -33,7 +33,9 @@ impl WindowShell {
     }
 
     pub(super) fn browse_local_source(&mut self, cx: &mut Context<Self>) {
+        self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
+        self.reset_directory_scroll();
         let out = self.app.browse_local_source();
         self.plugin_ui.browse_timeout = None;
         if out
@@ -67,7 +69,9 @@ impl WindowShell {
         ) else {
             return;
         };
+        self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
+        self.reset_directory_scroll();
         self.apply_plugin_outcome(out, None, cx);
     }
 
@@ -178,6 +182,7 @@ impl WindowShell {
         query: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let is_new_view = page.is_none();
         let next_key = page.as_ref().map(|next_page| AutoLoadMoreKey {
             dir_generation: self.catalog().dir_generation(),
             plugin_id: plugin_id.to_owned(),
@@ -193,12 +198,16 @@ impl WindowShell {
             query,
             Instant::now(),
         );
+        if is_new_view {
+            self.catalog_ui.dir_focus_index = None;
+            self.reset_directory_scroll();
+        }
         self.catalog_ui.auto_load_more_key = next_key;
         self.apply_plugin_outcome(out, None, cx);
     }
 
     /// Triggers automatic next-page pagination once per `(dir_generation, plugin, source, folder, page)`
-    /// while the active plugin source is idle and error-free.
+    /// while the active plugin source is unfiltered, unsearched, idle, and error-free.
     pub(super) fn auto_load_more_plugin_source(
         &mut self,
         plugin_id: String,
@@ -207,6 +216,11 @@ impl WindowShell {
         next_page: String,
         cx: &mut Context<Self>,
     ) {
+        if self.catalog().filter() != MediaFilter::All
+            || !self.catalog().search_query().trim().is_empty()
+        {
+            return;
+        }
         let ActiveSource::Plugin(ps) = self.catalog().active_source() else {
             return;
         };

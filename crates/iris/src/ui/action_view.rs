@@ -311,7 +311,7 @@ impl WindowShell {
             self.text_inputs.search_focus.focus(window);
         } else {
             self.text_inputs.search_input.clear();
-            self.filter_directory_rows();
+            self.clear_directory_search(cx);
             self.focus.focus(window);
         }
         self.notify_ui(cx);
@@ -457,12 +457,12 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             EscapeStep::ClearSearchText => {
-                self.filter_directory_rows();
+                self.clear_directory_search(cx);
                 self.bump_activity(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::CloseSearch => {
-                self.filter_directory_rows();
+                self.clear_directory_search(cx);
                 self.focus.focus(window);
                 self.bump_activity(cx);
                 self.notify_ui(cx);

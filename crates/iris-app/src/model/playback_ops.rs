@@ -9,7 +9,7 @@ use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
     DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
-    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET,
+    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
     ScreenshotFormat, sanitize_sub_font,
 };
 
@@ -212,11 +212,23 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
+        let in_play_queue = !self.catalog.queue().is_empty()
+            && self
+                .playback
+                .session()
+                .current_media_uri()
+                .as_ref()
+                .is_some_and(|uri| self.catalog.queue().contains(uri));
+        let effective_on_eof = if in_play_queue {
+            OnEof::Next
+        } else {
+            self.workbench.settings.on_eof
+        };
         self.playback.process_session_updates(
             batch,
             media_load_pending,
             self.plugins.scoped_released(),
-            self.workbench.settings.on_eof,
+            effective_on_eof,
             now,
         )
     }

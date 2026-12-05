@@ -65,6 +65,9 @@ pub(in crate::ui) fn render_source_filters(
                                     this.text_inputs.search_open,
                                     Instant::now(),
                                 ) {
+                                    this.catalog_ui.dir_focus_index = None;
+                                    this.catalog_ui.auto_load_more_key = None;
+                                    this.reset_directory_scroll();
                                     this.apply_plugin_outcome(out, None, cx);
                                 }
                             },

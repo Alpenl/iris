@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, ClipboardItem, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderImage,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, RenderImage,
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, prelude::FluentBuilder,
     px, relative,
 };
@@ -15,7 +15,7 @@ use gpui::{
 use super::super::super::kit::form::{check_indicator, chip_button, stepper_box};
 use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
-use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, vstack};
+use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
 use super::super::super::views::model_listener;
 use super::{
     ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button, row_box,
@@ -128,13 +128,29 @@ impl WidgetCx<'_> {
             model_listener(self.model, move |this, _, w, cx| dec_cb(this, -st, w, cx)),
             model_listener(self.model, move |this, _, w, cx| step_cb(this, st, w, cx)),
         );
+        let is_dragging = self
+            .model
+            .read(self.cx)
+            .plugin_ui
+            .active_slider_drag
+            .as_deref()
+            == Some(self.scope.as_str());
         let track_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
         let probe_bounds = track_bounds.clone();
-        let move_bounds = track_bounds.clone();
         let last_emitted: Rc<Cell<f64>> = Rc::new(Cell::new(cur_val));
         let move_last = last_emitted.clone();
         let move_dispatch = dispatch_val.clone();
         let track_dispatch = dispatch_val;
+        let weak_move = self.model.downgrade();
+        let weak_up = self.model.downgrade();
+        let scope_down = self.scope.clone();
+        let scope_move = self.scope.clone();
+        let scope_up = self.scope.clone();
+        let (thumb_sz, thumb_top, thumb_ml) = if is_dragging {
+            (12., 2., -6.)
+        } else {
+            (10., 3., -5.)
+        };
         let track = div()
             .id(widget_element_id("pl-sldr-trk", &self.scope, None))
             .w_full()
@@ -146,6 +162,7 @@ impl WidgetCx<'_> {
             .on_mouse_down(
                 MouseButton::Left,
                 model_listener(self.model, move |this, ev: &MouseDownEvent, w, cx| {
+                    this.plugin_ui.active_slider_drag = Some(scope_down.clone());
                     if let Some(b) = track_bounds.get()
                         && let Some(snapped) = slider_value_at_x(
                             f32::from(ev.position.x),
@@ -159,39 +176,81 @@ impl WidgetCx<'_> {
                         last_emitted.set(snapped);
                         track_dispatch(this, snapped, w, cx);
                     }
+                    this.notify_ui(cx);
                     cx.stop_propagation();
                 }),
             )
-            .on_mouse_move(model_listener(
-                self.model,
-                move |this, ev: &MouseMoveEvent, w, cx| {
-                    if ev.pressed_button == Some(MouseButton::Left)
-                        && let Some(b) = move_bounds.get()
-                        && let Some(snapped) = slider_value_at_x(
-                            f32::from(ev.position.x),
-                            f32::from(b.origin.x),
-                            f32::from(b.size.width),
-                            lo,
-                            hi,
-                            st,
-                        )
-                        && (snapped - move_last.get()).abs() > 1e-9
-                    {
-                        move_last.set(snapped);
-                        move_dispatch(this, snapped, w, cx);
-                        cx.stop_propagation();
-                    }
-                },
-            ))
             .child(
                 div()
                     .relative()
                     .w_full()
                     .h(px(16.))
                     .child(
-                        canvas(move |b, _, _| probe_bounds.set(Some(b)), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
+                        canvas(
+                            move |b, _, _| probe_bounds.set(Some(b)),
+                            move |bounds, _, window, _| {
+                                // Capture mouse move/up across the whole window so dragging off the
+                                // 16px vertical track continues updating smoothly until release.
+                                window.on_mouse_event(
+                                    move |ev: &MouseMoveEvent, phase, window, cx| {
+                                        if !phase.capture() {
+                                            return;
+                                        }
+                                        let mut handled = false;
+                                        let _ = weak_move.update(cx, |this, cx| {
+                                            if this.plugin_ui.active_slider_drag.as_deref()
+                                                != Some(scope_move.as_str())
+                                            {
+                                                return;
+                                            }
+                                            if ev.pressed_button != Some(MouseButton::Left) {
+                                                this.plugin_ui.active_slider_drag = None;
+                                                this.notify_ui(cx);
+                                                return;
+                                            }
+                                            handled = true;
+                                            if let Some(snapped) = slider_value_at_x(
+                                                f32::from(ev.position.x),
+                                                f32::from(bounds.origin.x),
+                                                f32::from(bounds.size.width),
+                                                lo,
+                                                hi,
+                                                st,
+                                            ) && (snapped - move_last.get()).abs() > 1e-9
+                                            {
+                                                move_last.set(snapped);
+                                                move_dispatch(this, snapped, window, cx);
+                                            }
+                                        });
+                                        if handled {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(
+                                    move |ev: &MouseUpEvent, phase, _window, cx| {
+                                        if !phase.capture() || ev.button != MouseButton::Left {
+                                            return;
+                                        }
+                                        let mut handled = false;
+                                        let _ = weak_up.update(cx, |this, cx| {
+                                            if this.plugin_ui.active_slider_drag.as_deref()
+                                                == Some(scope_up.as_str())
+                                            {
+                                                this.plugin_ui.active_slider_drag = None;
+                                                handled = true;
+                                                this.notify_ui(cx);
+                                            }
+                                        });
+                                        if handled {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
                     )
                     .child(
                         div()
@@ -216,11 +275,11 @@ impl WidgetCx<'_> {
                     .child(
                         div()
                             .absolute()
-                            .top(px(3.))
+                            .top(px(thumb_top))
                             .left(relative(ratio))
-                            .ml(px(-5.))
-                            .w(px(10.))
-                            .h(px(10.))
+                            .ml(px(thumb_ml))
+                            .w(px(thumb_sz))
+                            .h(px(thumb_sz))
                             .rounded(px(99.))
                             .bg(t.accent)
                             .border_1()
@@ -437,9 +496,17 @@ impl WidgetCx<'_> {
         let text_col = vstack(1.)
             .flex_1()
             .min_w(px(0.))
-            .child(trunc_txt(title, t.text_sm, t_col))
+            .child(
+                hstack(0.)
+                    .w_full()
+                    .child(trunc_txt(title, t.text_sm, t_col).flex_1()),
+            )
             .when_some(subtitle.filter(|s| !s.is_empty()), |d, sub| {
-                d.child(trunc_txt(sub, t.text_xs, t.text_faint))
+                d.child(
+                    hstack(0.)
+                        .w_full()
+                        .child(trunc_txt(sub, t.text_xs, t.text_faint).flex_1()),
+                )
             });
         let (bg, border) = if active {
             (t.selected, t.accent)
@@ -489,6 +556,7 @@ impl WidgetCx<'_> {
         let open_url = url.clone();
         let open_host = host_label;
         let open_btn = can_open.then(|| {
+            let open_tip = open_lbl.clone();
             icon_pill_button(
                 widget_element_id("pl-lnk-open", &self.scope, None),
                 open_lbl,
@@ -498,6 +566,7 @@ impl WidgetCx<'_> {
                 t.panel,
                 t,
             )
+            .tooltip(tip(open_tip, None))
             .on_click(model_listener(self.model, move |this, _, _, cx| {
                 let loc = this.ui_locale();
                 if this.confirm_destructive(confirm_key.clone(), cx) {
@@ -538,8 +607,20 @@ impl WidgetCx<'_> {
             .when(!label.is_empty(), |d| {
                 d.child(txt(label, t.text_sm, t.text_muted))
             })
-            .child(trunc_txt(url, t.text_xs, t.text_dim).font_family(mono))
-            .child(hstack(6.).flex_wrap().children(open_btn).child(copy_btn))
+            .child(
+                hstack(0.).w_full().child(
+                    trunc_txt(url, t.text_xs, t.text_dim)
+                        .flex_1()
+                        .font_family(mono),
+                ),
+            )
+            .child(
+                hstack(6.)
+                    .w_full()
+                    .flex_wrap()
+                    .children(open_btn)
+                    .child(copy_btn),
+            )
             .into_any_element()
     }
 }
