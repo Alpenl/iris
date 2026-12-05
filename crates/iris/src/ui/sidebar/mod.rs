@@ -27,18 +27,34 @@ use crate::theme::ThemeTokens;
 fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let sort_by_label = match m.catalog().sort_by() {
-        SortBy::Name => loc.pick("名称", "Name"),
-        SortBy::Modified => loc.pick("修改时间", "Modified"),
-        SortBy::Size => loc.pick("文件大小", "Size"),
-    };
-    let sort_order_label = match m.catalog().sort_order() {
-        SortOrder::Asc => loc.pick("升序", "Asc"),
-        SortOrder::Desc => loc.pick("降序", "Desc"),
-    };
-    let sort_tip = match loc {
-        UiLocale::ZhHans => format!("排序：按{sort_by_label} · {sort_order_label}（点击切换）"),
-        UiLocale::En => format!("Sort: {sort_by_label} · {sort_order_label} (click to cycle)"),
+    let active_sort = m.catalog().active_sort();
+    let sort_active = active_sort.is_some() && !m.catalog().active_source().is_local();
+    let sort_tip = match active_sort {
+        Some((by, order)) => {
+            let sort_by_label = match by {
+                SortBy::Name => loc.pick("名称", "Name"),
+                SortBy::Modified => loc.pick("修改时间", "Modified"),
+                SortBy::Size => loc.pick("文件大小", "Size"),
+            };
+            let sort_order_label = match order {
+                SortOrder::Asc => loc.pick("升序", "Asc"),
+                SortOrder::Desc => loc.pick("降序", "Desc"),
+            };
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("排序：按{sort_by_label} · {sort_order_label}（点击切换）")
+                }
+                UiLocale::En => {
+                    format!("Sort: {sort_by_label} · {sort_order_label} (click to cycle)")
+                }
+            }
+        }
+        None => loc
+            .pick(
+                "排序：默认顺序（点击切换）",
+                "Sort: Source order (click to cycle)",
+            )
+            .to_string(),
     };
     let search_open = m.text_inputs.search_open;
     let title = m.catalog().sidebar_header_title();
@@ -86,7 +102,7 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
                         })),
                 )
                 .child(
-                    icon_button("sb-sort", Icon::Sort, false, t)
+                    icon_button("sb-sort", Icon::Sort, sort_active, t)
                         .tooltip(tip(sort_tip, None))
                         .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx))),
                 )

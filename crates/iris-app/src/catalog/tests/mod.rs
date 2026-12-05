@@ -261,43 +261,43 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     );
 
     // Cycle through all 6 workspace sort states; folders remain pinned first in every mode.
-    let (by1, ord1) = rig
+    let s1 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!((by1, ord1), (SortBy::Name, SortOrder::Desc));
+    assert_eq!(s1, Some((SortBy::Name, SortOrder::Desc)));
     assert_eq!(
         &item_names(&rig.catalog)[..3],
         &["SubB", "SubA", "z_pic.jpg"]
     );
 
-    let (by2, ord2) = rig
+    let s2 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!((by2, ord2), (SortBy::Modified, SortOrder::Desc));
+    assert_eq!(s2, Some((SortBy::Modified, SortOrder::Desc)));
     assert_eq!(item_names(&rig.catalog)[2], "b_clip.mp4");
 
-    let (by3, ord3) = rig
+    let s3 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!((by3, ord3), (SortBy::Modified, SortOrder::Asc));
+    assert_eq!(s3, Some((SortBy::Modified, SortOrder::Asc)));
     assert_eq!(item_names(&rig.catalog)[2], "a_song.mp3");
 
-    let (by4, ord4) = rig
+    let s4 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!((by4, ord4), (SortBy::Size, SortOrder::Desc));
+    assert_eq!(s4, Some((SortBy::Size, SortOrder::Desc)));
     assert_eq!(item_names(&rig.catalog)[2], "b_clip.mp4");
 
-    let (by5, ord5) = rig
+    let s5 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!((by5, ord5), (SortBy::Size, SortOrder::Asc));
+    assert_eq!(s5, Some((SortBy::Size, SortOrder::Asc)));
     assert_eq!(item_names(&rig.catalog)[2], "y_pic.webp");
 
-    let (by6, ord6) = rig
+    let s6 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!((by6, ord6), (SortBy::Name, SortOrder::Asc));
+    assert_eq!(s6, Some((SortBy::Name, SortOrder::Asc)));
 
     rig.catalog
         .set_filter(MediaFilter::Photo, Some(&current_pic_uri));
@@ -454,10 +454,10 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         title: "Cloud Root".into(),
         entries: vec![SourceEntry {
             id: "vid2".into(),
-            name: "Part Two.mp4".into(),
+            name: "Zebra Ep 2.mp4".into(),
             kind: SourceEntryKind::Video,
-            size: None,
-            modified_secs: None,
+            size: Some(WireU64(2_000)),
+            modified_secs: Some(WireU64(200)),
             duration: Some(600.0),
             subtitle: None,
             variants: Vec::new(),
@@ -475,10 +475,10 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         title: "Cloud Root".into(),
         entries: vec![SourceEntry {
             id: "vid3".into(),
-            name: "Part Three.mp4".into(),
+            name: "Middle Ep 3.mp4".into(),
             kind: SourceEntryKind::Video,
-            size: None,
-            modified_secs: None,
+            size: Some(WireU64(3_000)),
+            modified_secs: Some(WireU64(300)),
             duration: Some(620.0),
             subtitle: None,
             variants: Vec::new(),
@@ -496,10 +496,10 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         title: "Cloud Root".into(),
         entries: vec![SourceEntry {
             id: "vid4".into(),
-            name: "Part Four.mp4".into(),
+            name: "Alpha Ep 4.mp4".into(),
             kind: SourceEntryKind::Video,
-            size: None,
-            modified_secs: None,
+            size: Some(WireU64(1_000)),
+            modified_secs: Some(WireU64(400)),
             duration: Some(640.0),
             subtitle: None,
             variants: Vec::new(),
@@ -530,10 +530,10 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             },
             SourceEntry {
                 id: "vid1".into(),
-                name: "Part One.mp4".into(),
+                name: "🚀 Launch Video.mp4".into(),
                 kind: SourceEntryKind::Video,
-                size: None,
-                modified_secs: None,
+                size: Some(WireU64(4_000)),
+                modified_secs: Some(WireU64(100)),
                 duration: Some(300.0),
                 subtitle: None,
                 variants: vec![StreamVariant {
@@ -638,6 +638,72 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         }
     }
 
+    // Remote plugin sources default to native feed order (`active_sort() == None`) so
+    // paginated pages append strictly at the bottom even when page 1 has high-codepoint
+    // titles like emoji (`🚀`).
+    let item_names = |c: &CatalogController| -> Vec<String> {
+        c.items().iter().map(|i| i.name.clone()).collect()
+    };
+    let native_order = vec![
+        "Season 1".to_owned(),
+        "🚀 Launch Video.mp4".to_owned(),
+        "Zebra Ep 2.mp4".to_owned(),
+        "Middle Ep 3.mp4".to_owned(),
+        "Alpha Ep 4.mp4".to_owned(),
+    ];
+    assert_eq!(rig.catalog.active_sort(), None);
+    assert_eq!(item_names(&rig.catalog), native_order);
+
+    // Clicking sort on a plugin source cycles None -> 6 modes -> None without mutating
+    // the user's persisted local-folder `(sort_by, sort_order)`.
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Name, SortOrder::Asc))
+    );
+    assert_eq!(
+        item_names(&rig.catalog),
+        vec![
+            "Season 1",
+            "Alpha Ep 4.mp4",
+            "Middle Ep 3.mp4",
+            "Zebra Ep 2.mp4",
+            "🚀 Launch Video.mp4",
+        ]
+    );
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Name, SortOrder::Desc))
+    );
+    assert_eq!(
+        (rig.catalog.sort_by(), rig.catalog.sort_order()),
+        (SortBy::Name, SortOrder::Asc),
+        "plugin sort override must not overwrite local sort preference"
+    );
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Modified, SortOrder::Desc))
+    );
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Modified, SortOrder::Asc))
+    );
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Size, SortOrder::Desc))
+    );
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Size, SortOrder::Asc))
+    );
+    assert_eq!(rig.catalog.cycle_sort(&rig.plugins, None, None), None);
+    assert_eq!(item_names(&rig.catalog), native_order);
+
+    // Enable a plugin sort override, then navigate into a subfolder: new views reset to `None`.
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, None, None),
+        Some((SortBy::Name, SortOrder::Asc))
+    );
+
     // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with `parent_plugin`.
     let _ = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
@@ -648,6 +714,7 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         None,
         Instant::now(),
     );
+    assert_eq!(rig.catalog.active_sort(), None);
     wait_until("subfolder loaded", || {
         let _ = rig.poll(Instant::now());
         matches!(
@@ -713,6 +780,10 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         .catalog
         .browse_local_source(&mut rig.plugins, None, None);
     assert!(rig.catalog.active_source().is_local());
+    assert_eq!(
+        rig.catalog.active_sort(),
+        Some((SortBy::Name, SortOrder::Asc))
+    );
     assert!(rig.plugins.active_browse_view().is_none());
     assert_eq!(rig.catalog.items().len(), 1);
     assert_eq!(rig.catalog.items()[0].name, "local_ep.mkv");

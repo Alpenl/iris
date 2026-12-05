@@ -98,6 +98,7 @@ pub struct CatalogController {
     filter: MediaFilter,
     sort_by: SortBy,
     sort_order: SortOrder,
+    plugin_sort_override: Option<(SortBy, SortOrder)>,
     search_query: String,
     rows: Vec<DirRow>,
     items: Vec<CatalogItem>,
@@ -166,6 +167,7 @@ impl CatalogController {
             filter: MediaFilter::All,
             sort_by,
             sort_order,
+            plugin_sort_override: None,
             search_query: String::new(),
             rows: Vec::new(),
             items: Vec::new(),
@@ -241,6 +243,15 @@ impl CatalogController {
 
     pub fn sort_order(&self) -> SortOrder {
         self.sort_order
+    }
+
+    /// Returns the effective sort mode for the active catalog view, or `None` when a
+    /// remote plugin source is displaying entries in its native server/feed order.
+    pub fn active_sort(&self) -> Option<(SortBy, SortOrder)> {
+        match self.active_source {
+            ActiveSource::Local => Some((self.sort_by, self.sort_order)),
+            ActiveSource::Plugin(_) => self.plugin_sort_override,
+        }
     }
 
     pub fn search_query(&self) -> &str {
@@ -347,6 +358,7 @@ impl CatalogController {
         let was_plugin = !self.active_source.is_local();
         let out = op(&mut self.store, &mut self.active_source);
         if was_plugin && self.active_source.is_local() {
+            self.plugin_sort_override = None;
             self.bump_dir_generation();
         }
         self.reconcile_plugin_store_edits();

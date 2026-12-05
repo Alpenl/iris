@@ -166,14 +166,18 @@ impl<S: SessionPort> AppModel<S> {
             .can_step_media(&self.plugins, cur.as_ref(), delta)
     }
 
-    pub fn cycle_sort(&mut self) -> (SortBy, SortOrder, WorkbenchDomainChanges) {
+    pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
         let cur_uri = self.playback.session().current_media_uri();
         let cur_local = self.playback.session().current();
-        let (next_by, next_ord) =
-            self.catalog
-                .cycle_sort(&self.plugins, cur_uri.as_ref(), cur_local);
-        let changes = self.workbench.set_sort_preference(next_by, next_ord);
-        (next_by, next_ord, changes)
+        let is_local = self.catalog.active_source().is_local();
+        let next = self
+            .catalog
+            .cycle_sort(&self.plugins, cur_uri.as_ref(), cur_local);
+        let changes = match (is_local, next) {
+            (true, Some((by, ord))) => self.workbench.set_sort_preference(by, ord),
+            _ => WorkbenchDomainChanges::empty(),
+        };
+        (next, changes)
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter) {

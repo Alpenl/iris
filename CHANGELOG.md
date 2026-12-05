@@ -13,8 +13,8 @@ All notable changes to Iris are documented in this file.
   - Added startup window mode setting (`记住上次窗口大小与状态` / `居中默认尺寸`) persisting position, size, maximized, and fullscreen state across restarts with multi-monitor clamping and disconnected-display fallback.
 - **Platform-Native Titlebar Layouts & Version Badge**:
   - Added `v{version}` badge beside the top-left `IRIS` title and split macOS (top-left traffic lights + circular always-on-top pin) vs Windows 11 (top-right flush 4-button cluster: Pin, Minimize, Maximize/Restore, Close) titlebar controls with dedicated `restore.svg` icon.
-- **Automatic Scroll Pagination for Plugin Sources**:
-  - Remote plugin sources in the Files sidebar now automatically fetch the next page when scrolling near the bottom, with anti-loop guards, loading/error states, and manual click-to-retry fallback.
+- **Automatic Scroll Pagination & Native Feed Order for Plugin Sources**:
+  - Remote plugin sources in the Files sidebar now preserve their native server/feed order by default (preventing paginated items from jumping above high-codepoint titles, while keeping optional per-view sort cycling `默认顺序 → 6 modes → 默认顺序` without mutating local folder sort preferences), and automatically fetch the next page when scrolling near the bottom with anti-loop guards, loading/error states, and manual click-to-retry fallback.
 
 ### Fixed
 - **Windows Fullscreen, Maximize & Taskbar Overlap**:

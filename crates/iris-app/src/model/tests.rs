@@ -352,10 +352,10 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     app.set_on_eof(OnEof::Loop);
     let (audio_out, _) = app.set_audio_device("dac-usb".into());
     assert!(audio_out.error.is_none());
-    let (sort_by, sort_ord, _) = app.cycle_sort();
+    let (next_sort, _) = app.cycle_sort();
     assert_eq!(
-        (app.settings().sort_by, app.settings().sort_order),
-        (sort_by, sort_ord)
+        Some((app.settings().sort_by, app.settings().sort_order)),
+        next_sort
     );
     let (_, now_fav) = app.toggle_current_favorite().unwrap();
     assert!(now_fav);

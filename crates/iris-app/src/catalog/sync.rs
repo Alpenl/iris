@@ -104,6 +104,17 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
     }
 }
 
+fn next_sort_mode(by: SortBy, order: SortOrder) -> (SortBy, SortOrder) {
+    match (by, order) {
+        (SortBy::Name, SortOrder::Asc) => (SortBy::Name, SortOrder::Desc),
+        (SortBy::Name, SortOrder::Desc) => (SortBy::Modified, SortOrder::Desc),
+        (SortBy::Modified, SortOrder::Desc) => (SortBy::Modified, SortOrder::Asc),
+        (SortBy::Modified, SortOrder::Asc) => (SortBy::Size, SortOrder::Desc),
+        (SortBy::Size, SortOrder::Desc) => (SortBy::Size, SortOrder::Asc),
+        (SortBy::Size, SortOrder::Asc) => (SortBy::Name, SortOrder::Asc),
+    }
+}
+
 impl CatalogController {
     /// Convenience wrapper rebuilding rows from a [`SessionPort`] reference.
     pub fn rebuild_rows_for_player<S: SessionPort>(
@@ -132,16 +143,24 @@ impl CatalogController {
             self.favorite_scan_in_flight = None;
         }
 
-        let mut source_items: Vec<_> = match &self.active_source {
-            ActiveSource::Local => self.local_dir.to_catalog_items(),
-            ActiveSource::Plugin(view) => plugins
-                .source_entries(&view.source_id)
-                .map(|entry| {
-                    catalog_item_from_source_entry(&view.plugin_id, &view.source_id, entry)
-                })
-                .collect(),
+        let (mut source_items, sort_mode) = match &self.active_source {
+            ActiveSource::Local => (
+                self.local_dir.to_catalog_items(),
+                Some((self.sort_by, self.sort_order)),
+            ),
+            ActiveSource::Plugin(view) => (
+                plugins
+                    .source_entries(&view.source_id)
+                    .map(|entry| {
+                        catalog_item_from_source_entry(&view.plugin_id, &view.source_id, entry)
+                    })
+                    .collect(),
+                self.plugin_sort_override,
+            ),
         };
-        sort_catalog_items_with_order(&mut source_items, self.sort_by, self.sort_order);
+        if let Some((by, order)) = sort_mode {
+            sort_catalog_items_with_order(&mut source_items, by, order);
+        }
 
         let (mut videos, mut audio, mut photos) = (0, 0, 0);
         let mut current_index = 0;
@@ -272,29 +291,38 @@ impl CatalogController {
         self.rebuild_rows(plugins, current_uri, current_local);
     }
 
-    /// Cycles `(SortBy, SortOrder)` through the 6 canonical workspace sort modes and rebuilds rows.
+    /// Cycles the active sort mode and rebuilds rows.
+    ///
+    /// Local folders cycle through the 6 canonical `(SortBy, SortOrder)` modes and update
+    /// `(self.sort_by, self.sort_order)`. Remote plugin sources cycle `None` (native feed
+    /// order) through the 6 modes and back to `None` without mutating the local preference.
     pub fn cycle_sort(
         &mut self,
         plugins: &PluginController,
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
-    ) -> (SortBy, SortOrder) {
-        let (next_by, next_ord) = match (self.sort_by, self.sort_order) {
-            (SortBy::Name, SortOrder::Asc) => (SortBy::Name, SortOrder::Desc),
-            (SortBy::Name, SortOrder::Desc) => (SortBy::Modified, SortOrder::Desc),
-            (SortBy::Modified, SortOrder::Desc) => (SortBy::Modified, SortOrder::Asc),
-            (SortBy::Modified, SortOrder::Asc) => (SortBy::Size, SortOrder::Desc),
-            (SortBy::Size, SortOrder::Desc) => (SortBy::Size, SortOrder::Asc),
-            (SortBy::Size, SortOrder::Asc) => (SortBy::Name, SortOrder::Asc),
-        };
-        self.set_sort(next_by, next_ord, plugins, current_uri, current_local);
-        (next_by, next_ord)
+    ) -> Option<(SortBy, SortOrder)> {
+        if self.active_source.is_local() {
+            let (next_by, next_ord) = next_sort_mode(self.sort_by, self.sort_order);
+            self.set_sort(next_by, next_ord, plugins, current_uri, current_local);
+            Some((next_by, next_ord))
+        } else {
+            let next = match self.plugin_sort_override {
+                None => Some((SortBy::Name, SortOrder::Asc)),
+                Some((SortBy::Size, SortOrder::Asc)) => None,
+                Some((by, ord)) => Some(next_sort_mode(by, ord)),
+            };
+            self.plugin_sort_override = next;
+            self.rebuild_rows(plugins, current_uri, current_local);
+            next
+        }
     }
 
     /// Installs a newly opened [`LocalDirectory`] and bumps `dir_generation` to invalidate any
     /// in-flight folder refresh scan (caller may follow with [`Self::rebuild_rows`]).
     pub fn install_local_directory(&mut self, dir: LocalDirectory) {
         self.bump_dir_generation();
+        self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
         self.local_dir = dir;
     }

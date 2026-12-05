@@ -177,6 +177,7 @@ impl CatalogController {
     ) -> PluginBatchOutcome {
         self.bump_dir_generation();
         let out = plugins.close_browse(&mut self.active_source);
+        self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
         self.sidebar_mode = SidebarMode::Files;
         self.rebuild_rows(plugins, current_uri, current_local);
@@ -188,6 +189,7 @@ impl CatalogController {
     pub fn close_plugin_browse(&mut self, plugins: &mut PluginController) -> PluginBatchOutcome {
         self.bump_dir_generation();
         let out = plugins.close_browse(&mut self.active_source);
+        self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
         out
     }
@@ -218,6 +220,7 @@ impl CatalogController {
             now,
         );
         if started && is_new_view {
+            self.plugin_sort_override = None;
             self.sidebar_mode = SidebarMode::Files;
         }
         (started, out)
@@ -352,6 +355,7 @@ impl CatalogController {
         match &bm.uri {
             MediaUri::Local(path) => {
                 self.bump_dir_generation();
+                self.plugin_sort_override = None;
                 self.active_source = ActiveSource::Local;
                 self.sidebar_mode = SidebarMode::Files;
                 BookmarkAction::OpenLocal(path.clone())
