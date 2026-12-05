@@ -18,6 +18,7 @@ use super::super::WindowShell;
 use super::super::actions::OpenFile;
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::form::chip_button;
+use super::super::kit::list_row::row_action_icon;
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hbetween, hstack, icon,
     icon_button, section_label, surface_card, tip, vstack,
@@ -40,9 +41,9 @@ pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> i
         .flex_col()
         .gap(px(14.))
         .child(quick_open_section(model, t, cx))
-        .child(recent_history_section(model, t, cx))
-        .child(bookmarks_section(model, t, cx))
         .child(sources_section(model, t, cx))
+        .child(bookmarks_section(model, t, cx))
+        .child(recent_history_section(model, t, cx))
 }
 
 /// Section with a title, a count badge and a placeholder card when empty.
@@ -207,6 +208,9 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.catalog_ui.recent_history_collapsed =
                         !this.catalog_ui.recent_history_collapsed;
+                    if this.catalog_ui.recent_history_collapsed {
+                        this.catalog_ui.hovered_recent_row = None;
+                    }
                     this.notify_ui(cx);
                 })),
         )
@@ -240,6 +244,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                 if this.confirm_destructive("prune-missing", cx) {
                                     let loc = this.ui_locale();
                                     let pruned = this.app.prune_missing_local_records();
+                                    this.catalog_ui.hovered_recent_row = None;
                                     this.notify_ui(cx);
                                     let msg = if pruned == 0 {
                                         loc.pick(
@@ -284,9 +289,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                 if this.confirm_destructive("clear-recent", cx) {
                                     let loc = this.ui_locale();
                                     this.app.clear_recent();
+                                    this.catalog_ui.hovered_recent_row = None;
                                     this.notify_ui(cx);
                                     this.show_toast(
-                                        loc.pick("已清除最近打开记录", "Recent history cleared"),
+                                        loc.pick("已清空最近播放记录", "Recent history cleared"),
                                         cx,
                                     );
                                 }
@@ -306,18 +312,20 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 .text_size(t.text_sm)
                 .text_color(t.text_faint)
                 .child(loc.pick(
-                    "打开过的本地媒体、网络流与插件条目会显示在此处（最多 20 条）",
-                    "Recently opened local media, streams, and plugin items appear here (up to 20).",
+                    "最近播放的本地媒体、网络流与插件条目会显示在此处（最多 20 条）",
+                    "Recently played local media, streams, and plugin items appear here (up to 20).",
                 )),
         );
     }
 
     let mono_font = ThemeFonts::of(cx).mono;
+    let hovered_ix = m.catalog_ui.hovered_recent_row;
     let rows = recents
         .into_iter()
         .enumerate()
         .map(|(i, (uri, stored_title, label, progress))| {
             let is_current = cur_uri.as_ref() == Some(&uri);
+            let is_hovered = hovered_ix == Some(i);
             let (glyph, kind, badge, remote) = match &uri {
                 MediaUri::Local(p) => {
                     let k = library::kind_of(p);
@@ -349,24 +357,125 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
             let uri_remove = uri.clone();
             let has_progress = progress.is_some();
             let title_menu = label.clone();
+            let trailing =
+                if is_hovered {
+                    Some(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(has_progress, |d| {
+                                d.child(
+                                    row_action_icon(
+                                        ("src-recent-reset", i),
+                                        Icon::Refresh,
+                                        false,
+                                        true,
+                                        t,
+                                    )
+                                    .tooltip(tip(loc.pick("重置播放进度", "Reset Progress"), None))
+                                    .on_click(model_listener(model, move |this, _, _, cx| {
+                                        let loc = this.ui_locale();
+                                        this.app.reset_progress(&uri_reset);
+                                        cx.stop_propagation();
+                                        this.notify_ui(cx);
+                                        this.show_toast(
+                                            loc.pick("已重置该项播放进度", "Item progress reset"),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
+                            .child(
+                                row_action_icon(("src-recent-rm", i), Icon::Close, false, true, t)
+                                    .tooltip(tip(
+                                        loc.pick("从最近播放移除", "Remove from Recent"),
+                                        None,
+                                    ))
+                                    .on_click(model_listener(model, move |this, _, _, cx| {
+                                        let loc = this.ui_locale();
+                                        if this.app.remove_recent(&uri_remove) {
+                                            this.catalog_ui.hovered_recent_row = None;
+                                            this.notify_ui(cx);
+                                            this.show_toast(
+                                                loc.pick("已从最近播放移除", "Removed from recent"),
+                                                cx,
+                                            );
+                                        }
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                    )
+                } else if pct_label.is_some() || badge.is_some() {
+                    Some(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when_some(pct_label, |d, pct| {
+                                d.child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .font_family(mono_font.clone())
+                                        .text_size(t.text_xs)
+                                        .text_color(t.text_faint)
+                                        .child(pct),
+                                )
+                            })
+                            .when_some(badge, |d, b| {
+                                d.child(
+                                    div()
+                                        .max_w(px(56.))
+                                        .min_w(px(0.))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(t.radius_sm)
+                                        .border_1()
+                                        .border_color(t.line)
+                                        .bg(t.window_bg)
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .line_clamp(1)
+                                                .text_ellipsis()
+                                                .font_family(mono_font.clone())
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text_dim)
+                                                .child(b),
+                                        ),
+                                )
+                            }),
+                    )
+                } else {
+                    None
+                };
             div()
                 .id(("src-recent-row", i))
                 .w_full()
                 .min_h(t.row_h)
-                .px(px(8.))
-                .py(px(2.))
+                .px(px(7.))
+                .py(px(3.))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
-                .rounded(t.radius_md)
-                .bg(if is_current { t.selected } else { t.window_bg })
-                .border_1()
-                .border_color(if is_current { t.accent } else { t.line })
+                .rounded(t.radius_sm)
                 .cursor_pointer()
-                .when(!is_current, |d| {
-                    d.hover(|s| s.bg(t.hover).border_color(t.line_strong))
-                })
+                .when(is_current, |d| d.bg(t.selected))
+                .when(!is_current, |d| d.hover(|s| s.bg(t.hover)))
+                .on_hover(model_listener(model, move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.catalog_ui.hovered_recent_row = Some(i);
+                        this.notify_ui(cx);
+                    } else if this.catalog_ui.hovered_recent_row == Some(i) {
+                        this.catalog_ui.hovered_recent_row = None;
+                        this.notify_ui(cx);
+                    }
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -389,67 +498,12 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                 .min_w(px(0.))
                                 .line_clamp(1)
                                 .text_ellipsis()
-                                .text_size(t.text_md)
+                                .text_size(t.text_sm)
                                 .text_color(if is_current { t.text } else { t.text_muted })
                                 .child(label),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .when_some(pct_label, |d, pct| {
-                            d.child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .font_family(mono_font.clone())
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .child(pct),
-                            )
-                        })
-                        .when_some(badge, |d, b| d.child(badge_pill(b, false, t, cx)))
-                        .when(has_progress, |d| {
-                            d.child(
-                                icon_button(("src-recent-reset", i), Icon::Refresh, false, t)
-                                    .tooltip(tip(loc.pick("重置播放进度", "Reset Progress"), None))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(model_listener(model, move |this, _, _, cx| {
-                                        let loc = this.ui_locale();
-                                        this.app.reset_progress(&uri_reset);
-                                        this.notify_ui(cx);
-                                        this.show_toast(
-                                            loc.pick("已重置该项播放进度", "Item progress reset"),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .child(
-                            icon_button(("src-recent-rm", i), Icon::Close, false, t)
-                                .tooltip(tip(
-                                    loc.pick("从最近列表移除", "Remove from Recent"),
-                                    None,
-                                ))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    let loc = this.ui_locale();
-                                    if this.app.remove_recent(&uri_remove) {
-                                        this.notify_ui(cx);
-                                        this.show_toast(
-                                            loc.pick("已移除该最近记录", "Removed from recent"),
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        ),
-                )
+                .children(trailing)
                 .on_mouse_down(
                     MouseButton::Right,
                     model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
@@ -472,7 +526,16 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 }))
         });
 
-    sec = sec.child(div().flex().flex_col().gap(px(4.)).children(rows));
+    sec = sec.child(
+        vstack(2.)
+            .w_full()
+            .p(px(3.))
+            .rounded(t.radius_md)
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.line)
+            .children(rows),
+    );
     sec
 }
 

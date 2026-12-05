@@ -48,6 +48,7 @@ pub(in crate::ui) struct PluginUiState {
     pub(super) thumbnails: ThumbnailCache<Arc<RenderImage>>,
     pub(super) marker_page: usize,
     pub(in crate::ui) expanded_diagnostics: Option<String>,
+    pub(in crate::ui) active_slider_drag: Option<String>,
 }
 
 pub(super) fn desired_view_timers_for_ui(

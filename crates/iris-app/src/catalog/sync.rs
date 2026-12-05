@@ -194,6 +194,15 @@ impl CatalogController {
     /// active `filter` and `search_query`.
     pub fn filter_rows(&mut self, current_uri: Option<&MediaUri>) {
         let query = self.search_query.as_str();
+        let trimmed = query.trim();
+        let remote_search_matched = self.filter != MediaFilter::FavoritesOnly
+            && !trimmed.is_empty()
+            && matches!(
+                &self.active_source,
+                ActiveSource::Plugin(ps)
+                    if ps.remote_search_query.as_deref() == Some(trimmed)
+            );
+        let filter_query = if remote_search_matched { "" } else { query };
         let raw_items = if self.filter == MediaFilter::FavoritesOnly {
             &self.favorite_items
         } else {
@@ -201,8 +210,9 @@ impl CatalogController {
         };
 
         let store = &self.store;
-        let filtered =
-            filter_catalog_items(raw_items, query, self.filter, |u| store.is_favorite(u));
+        let filtered = filter_catalog_items(raw_items, filter_query, self.filter, |u| {
+            store.is_favorite(u)
+        });
         let mut rows = Vec::with_capacity(filtered.len() + 2);
         if query.trim().is_empty() && self.filter == MediaFilter::All {
             match &self.active_source {

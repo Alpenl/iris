@@ -19,7 +19,7 @@ use super::super::kit::list_row::{
     MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{bordered_button, icon, tab_strip, tab_strip_item};
+use super::super::kit::{bordered_button, icon, icon_button, tab_strip, tab_strip_item, tip};
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
 use super::super::state::{AutoLoadMoreKey, ScrollbarTarget};
@@ -52,6 +52,7 @@ fn source_banner(
     model: &Entity<WindowShell>,
     ps: &PluginSourceView,
     has_source_filters: bool,
+    has_rows: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -143,7 +144,7 @@ fn source_banner(
         .when(has_source_filters, |d| {
             d.child(render_source_filters(model, cx))
         })
-        .when(ps.loading, |d| {
+        .when(ps.loading && has_rows, |d| {
             d.child(
                 div()
                     .text_size(t.text_sm)
@@ -164,30 +165,61 @@ fn search_bar(
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
+    let m = model.read(cx);
+    let has_remote_query = matches!(
+        m.catalog().active_source(),
+        ActiveSource::Plugin(ps) if ps.remote_search_query.is_some()
+    );
+    let show_clear = !m.text_inputs.search_input.is_empty() || has_remote_query;
     div()
         .w_full()
         .flex_none()
         .p(px(6.))
         .border_b_1()
         .border_color(t.line)
-        .child(render_text_field(
-            model,
-            TextFieldSpec {
-                id: "sidebar-search-input".into(),
-                kind: TextFieldKind::Search,
-                placeholder: loc
-                    .pick(
-                        "筛选当前列表（远程源按 Enter 搜索）…",
-                        "Filter list (Enter to search remote)…",
-                    )
-                    .into(),
-                height: px(28.),
-                leading_icon: Some(Icon::Search),
-                borderless: false,
-            },
-            Some(window),
-            cx,
-        ))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(render_text_field(
+                model,
+                TextFieldSpec {
+                    id: "sidebar-search-input".into(),
+                    kind: TextFieldKind::Search,
+                    placeholder: loc
+                        .pick(
+                            "筛选当前列表（远程源按 Enter 搜索）…",
+                            "Filter list (Enter to search remote)…",
+                        )
+                        .into(),
+                    height: px(28.),
+                    leading_icon: Some(Icon::Search),
+                    borderless: false,
+                },
+                Some(window),
+                cx,
+            )),
+        )
+        .when(show_clear, |d| {
+            d.child(
+                icon_button("sb-search-clear", Icon::Close, false, t)
+                    .tooltip(tip(loc.pick("清空搜索", "Clear Search"), None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        this.text_inputs.search_input.clear();
+                        this.clear_directory_search(cx);
+                    })),
+            )
+        })
+}
+
+fn format_tab_count(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1..=999 => Some(count.to_string()),
+        1_000..=999_999 => Some(format!("{}k+", count / 1_000)),
+        _ => Some(format!("{}m+", count / 1_000_000)),
+    }
 }
 
 fn filter_tabs(
@@ -211,32 +243,45 @@ fn filter_tabs(
         ),
     ];
     tab_strip(t).children(tabs.into_iter().enumerate().map(|(i, (lbl, cnt, f))| {
-        tab_strip_item(
-            ("dir-ftab", i),
-            format!("{lbl} {cnt}"),
-            None,
-            f == filter,
-            t,
-            cx,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.catalog_ui.dir_focus_index = None;
-            this.app.set_filter(f);
-            this.scan_visible_favorites(cx);
-            this.notify_ui(cx);
-        }))
+        let label = match format_tab_count(cnt) {
+            Some(compact) => format!("{lbl} {compact}"),
+            None => lbl.to_string(),
+        };
+        tab_strip_item(("dir-ftab", i), label, None, f == filter, t, cx)
+            .tooltip(tip(format!("{lbl} ({cnt})"), None))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.catalog_ui.dir_focus_index = None;
+                this.app.set_filter(f);
+                this.reset_directory_scroll();
+                this.scan_visible_favorites(cx);
+                this.notify_ui(cx);
+            }))
     }))
 }
 
-fn empty_list_hint(text: &'static str, t: ThemeTokens) -> Div {
+fn empty_list_box(
+    message: &'static str,
+    is_error: bool,
+    cta: Option<AnyElement>,
+    t: ThemeTokens,
+) -> Div {
     div()
         .size_full()
+        .px(px(14.))
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
-        .text_size(t.text_md)
-        .text_color(t.text_faint)
-        .child(text)
+        .gap(px(10.))
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .text_size(t.text_md)
+                .text_color(if is_error { t.danger } else { t.text_faint })
+                .child(message),
+        )
+        .children(cta)
 }
 
 /// Right-click handler that opens the media context menu for one catalog row.
@@ -466,6 +511,7 @@ fn render_dir_row(
 
 pub(super) fn render_sidebar_files(
     model: &Entity<WindowShell>,
+    scrollbar_right_inset: f32,
     window: &Window,
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
@@ -491,7 +537,15 @@ pub(super) fn render_sidebar_files(
 
     let banner = match m.catalog().active_source() {
         ActiveSource::Local => None,
-        ActiveSource::Plugin(ps) => Some(source_banner(model, ps, has_source_filters, loc, t, cx)),
+        ActiveSource::Plugin(ps) => Some(source_banner(
+            model,
+            ps,
+            has_source_filters,
+            row_count > 0,
+            loc,
+            t,
+            cx,
+        )),
     };
     let search = m
         .text_inputs
@@ -508,6 +562,7 @@ pub(super) fn render_sidebar_files(
         "files-vscroll",
         &dir_scroll,
         dragging_scroll,
+        scrollbar_right_inset,
         t,
         move |grab_offset, _, cx| {
             let _ = weak_scroll.update(cx, |this, cx| {
@@ -560,7 +615,9 @@ pub(super) fn render_sidebar_files(
                 });
             }
 
-            if range_end >= total_rows.saturating_sub(4)
+            if m.catalog().filter() == MediaFilter::All
+                && m.catalog().search_query().trim().is_empty()
+                && range_end >= total_rows.saturating_sub(4)
                 && !m.catalog().items().is_empty()
                 && let Some(DirRow::LoadMore {
                     plugin_id,
@@ -596,11 +653,124 @@ pub(super) fn render_sidebar_files(
     .track_scroll(dir_scroll)
     .size_full();
 
-    let empty_hint = if favorites_loading {
-        loc.pick("正在加载收藏…", "Loading favorites…")
-    } else {
-        loc.pick("暂无匹配的目录条目", "No matching items")
-    };
+    let empty_view = (row_count == 0).then(|| {
+        let has_search = !m.catalog().search_query().trim().is_empty();
+        let make_reset_btn = |label: &'static str| {
+            bordered_button("dir-empty-reset", label, false, t)
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.app.set_filter(MediaFilter::All);
+                    this.text_inputs.search_input.clear();
+                    this.clear_directory_search(cx);
+                }))
+                .into_any_element()
+        };
+        if favorites_loading {
+            return empty_list_box(
+                loc.pick("正在加载收藏…", "Loading favorites…"),
+                false,
+                None,
+                t,
+            );
+        }
+        if filter == MediaFilter::FavoritesOnly {
+            return if has_search {
+                empty_list_box(
+                    loc.pick("暂无匹配的目录条目", "No matching items"),
+                    false,
+                    Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
+                    t,
+                )
+            } else {
+                empty_list_box(
+                    loc.pick("暂无收藏条目", "No favorite items"),
+                    false,
+                    Some(make_reset_btn(loc.pick("显示全部", "Show All"))),
+                    t,
+                )
+            };
+        }
+        match m.catalog().active_source() {
+            ActiveSource::Plugin(ps) => {
+                if ps.loading {
+                    empty_list_box(
+                        loc.pick("正在加载远程目录…", "Loading remote folder…"),
+                        false,
+                        None,
+                        t,
+                    )
+                } else if ps.error.is_some() {
+                    let retry_pid = ps.plugin_id.clone();
+                    let retry_sid = ps.source_id.clone();
+                    let retry_btn =
+                        bordered_button("dir-empty-retry", loc.pick("重试", "Retry"), false, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                this.refresh_plugin_source(&retry_pid, &retry_sid, cx);
+                            }))
+                            .into_any_element();
+                    empty_list_box(
+                        loc.pick("远程目录加载失败", "Failed to load remote folder"),
+                        true,
+                        Some(retry_btn),
+                        t,
+                    )
+                } else if filter != MediaFilter::All
+                    || has_search
+                    || ps.remote_search_query.is_some()
+                {
+                    empty_list_box(
+                        loc.pick("暂无匹配的目录条目", "No matching items"),
+                        false,
+                        Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
+                        t,
+                    )
+                } else {
+                    empty_list_box(
+                        loc.pick("此远程目录为空", "This remote folder is empty"),
+                        false,
+                        None,
+                        t,
+                    )
+                }
+            }
+            ActiveSource::Local => {
+                if m.catalog().local_dir().folder().is_none() {
+                    let open_btn = bordered_button(
+                        "dir-empty-open",
+                        loc.pick("打开文件夹…", "Open Folder…"),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        this.prompt_open_folder(cx);
+                    }))
+                    .into_any_element();
+                    empty_list_box(
+                        loc.pick("尚未打开本地文件夹", "No folder open"),
+                        false,
+                        Some(open_btn),
+                        t,
+                    )
+                } else if filter != MediaFilter::All || has_search {
+                    empty_list_box(
+                        loc.pick("暂无匹配的目录条目", "No matching items"),
+                        false,
+                        Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
+                        t,
+                    )
+                } else {
+                    empty_list_box(
+                        loc.pick(
+                            "当前文件夹没有可播放的媒体",
+                            "No playable media in this folder",
+                        ),
+                        false,
+                        None,
+                        t,
+                    )
+                }
+            }
+        }
+    });
     div()
         .w_full()
         .flex_1()
@@ -616,7 +786,23 @@ pub(super) fn render_sidebar_files(
                 .w_full()
                 .flex_1()
                 .min_h(px(0.))
-                .when(row_count == 0, |d| d.child(empty_list_hint(empty_hint, t)))
+                .children(empty_view)
                 .when(row_count > 0, |d| d.child(list).children(scrollbar)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tab_count;
+
+    #[test]
+    fn format_tab_count_omits_zero_and_compacts_large_counts() {
+        assert_eq!(format_tab_count(0), None);
+        assert_eq!(format_tab_count(1), Some("1".into()));
+        assert_eq!(format_tab_count(999), Some("999".into()));
+        assert_eq!(format_tab_count(1_000), Some("1k+".into()));
+        assert_eq!(format_tab_count(12_500), Some("12k+".into()));
+        assert_eq!(format_tab_count(1_000_000), Some("1m+".into()));
+        assert_eq!(format_tab_count(2_500_000), Some("2m+".into()));
+    }
 }

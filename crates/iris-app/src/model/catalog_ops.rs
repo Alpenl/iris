@@ -209,6 +209,15 @@ impl<S: SessionPort> AppModel<S> {
         Some((started, out))
     }
 
+    pub fn clear_directory_search(&mut self, now: Instant) -> Option<(bool, PluginBatchOutcome)> {
+        let cur_uri = self.playback.session().current_media_uri();
+        let (started, mut out) =
+            self.catalog
+                .clear_directory_search(&mut self.plugins, cur_uri.as_ref(), now)?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some((started, out))
+    }
+
     pub fn refresh_plugin_source(
         &mut self,
         plugin_id: &str,
