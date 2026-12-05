@@ -39,6 +39,21 @@ pub(crate) enum SettingsTab {
     Plugins,
 }
 
+/// Sub-page of Settings -> Playback.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PlaybackView {
+    Video,
+    Gestures,
+    Photo,
+}
+
+/// Sub-page of Settings -> Subtitles & Audio.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TracksView {
+    Subtitles,
+    Audio,
+}
+
 /// Sub-page of Settings -> Plugins; `OverlayState::plugin_detail` drills into one
 /// installed plugin from `Installed`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +61,14 @@ pub(crate) enum PluginsView {
     Installed,
     Discover,
     Permissions,
+}
+
+/// Optional sub-view target paired with a [`SettingsTab`] for direct settings-search navigation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsSubView {
+    Playback(PlaybackView),
+    Tracks(TracksView),
+    Plugins(PluginsView),
 }
 
 /// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`).
@@ -75,6 +98,7 @@ pub(super) enum EscapeStep {
     CloseBuiltinDialog,
     CloseContextMenu,
     ClosePalette,
+    LeavePluginDetail,
     CloseSettings,
     ClosePopover,
     CloseInfo,
@@ -134,6 +158,9 @@ pub(super) struct OverlayState {
     pub(super) settings_tab: SettingsTab,
     pub(super) settings_search_index: Option<usize>,
     pub(super) settings_tab_kb_focused: bool,
+    pub(super) settings_scroll: ScrollHandle,
+    pub(super) playback_view: PlaybackView,
+    pub(super) tracks_view: TracksView,
     pub(super) plugins_view: PluginsView,
     pub(super) plugin_detail: Option<String>,
     pub(super) info_open: bool,
@@ -160,6 +187,9 @@ impl Default for OverlayState {
             settings_tab: SettingsTab::General,
             settings_search_index: None,
             settings_tab_kb_focused: false,
+            settings_scroll: ScrollHandle::new(),
+            playback_view: PlaybackView::Video,
+            tracks_view: TracksView::Subtitles,
             plugins_view: PluginsView::Installed,
             plugin_detail: None,
             info_open: false,
@@ -227,6 +257,11 @@ impl OverlayState {
             self.pending_confirm = Some((key, now + ttl));
             false
         }
+    }
+
+    pub(super) fn reset_settings_scroll(&self) {
+        self.settings_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
     }
 
     pub(super) fn close_all(&mut self) {
@@ -353,7 +388,9 @@ impl OverlayState {
                 .clone()
                 .filter(|k| k.starts_with("settings:"))
             {
-                if (key == "settings:global-search" || key == "settings:shortcut-filter")
+                if (key == "settings:global-search"
+                    || key == "settings:shortcut-filter"
+                    || key == "settings:plugin-dir-search")
                     && let Some(st) = buffers.form_fields.get_mut(&key)
                     && !st.is_empty()
                 {
@@ -365,6 +402,12 @@ impl OverlayState {
                     buffers.active_form_key = None;
                 }
                 EscapeStep::BlurSidebarForm
+            } else if self.settings_tab == SettingsTab::Plugins
+                && self.plugins_view == PluginsView::Installed
+                && self.plugin_detail.take().is_some()
+            {
+                self.reset_settings_scroll();
+                EscapeStep::LeavePluginDetail
             } else {
                 self.settings_open = false;
                 self.settings_search_index = None;

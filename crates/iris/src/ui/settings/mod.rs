@@ -30,8 +30,8 @@ use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, hbetween, hstack, surface_card, vstack};
 use super::nav::ListCursor;
-use super::state::SettingsTab;
-use super::strings::settings as s_str;
+use super::state::{SettingsSubView, SettingsTab};
+use super::strings::settings::{self as s_str, SettingsSearchEntry};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
@@ -65,6 +65,17 @@ pub(in crate::ui) fn step_settings_tab(current: SettingsTab, delta: isize) -> Se
     SETTINGS_TABS[next]
 }
 
+/// Shared container frame for top-level sub-page tab strips inside Settings tabs.
+pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
+    hstack(2.)
+        .w_full()
+        .p(px(2.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(t.line)
+        .bg(t.window_bg)
+}
+
 pub(in crate::ui) fn matching_settings_entries(
     query: &str,
 ) -> Vec<(SettingsTab, &'static str, &'static str)> {
@@ -75,6 +86,16 @@ pub(in crate::ui) fn matching_settings_entries_for(
     loc: UiLocale,
     query: &str,
 ) -> Vec<(SettingsTab, &'static str, &'static str)> {
+    matching_settings_entries_with_target(loc, query)
+        .into_iter()
+        .map(|(entry, tab_label)| (entry.tab, entry.title(loc), tab_label))
+        .collect()
+}
+
+fn matching_settings_entries_with_target(
+    loc: UiLocale,
+    query: &str,
+) -> Vec<(&'static SettingsSearchEntry, &'static str)> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
@@ -96,13 +117,7 @@ pub(in crate::ui) fn matching_settings_entries_for(
             );
             tokens.iter().all(|tok| hay.contains(tok))
         })
-        .map(|entry| {
-            (
-                entry.tab,
-                entry.title(loc),
-                s_str::tab_label(loc, entry.tab),
-            )
-        })
+        .map(|entry| (entry, s_str::tab_label(loc, entry.tab)))
         .collect()
 }
 
@@ -165,7 +180,7 @@ fn render_global_search_results(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let matches = matching_settings_entries_for(loc, query);
+    let matches = matching_settings_entries_with_target(loc, query);
     let focused_ix = ListCursor::clamp(focused_index, matches.len());
 
     vstack(8.)
@@ -210,8 +225,11 @@ fn render_global_search_results(
             matches
                 .into_iter()
                 .enumerate()
-                .map(|(ix, (tab, title, tab_label))| {
+                .map(|(ix, (entry, tab_label))| {
                     let kb_focused = focused_ix == Some(ix);
+                    let tab = entry.tab;
+                    let sub_view = entry.sub_view;
+                    let title = entry.title(loc);
                     surface_card(4., t)
                         .id(("settings-search-hit", ix))
                         .cursor_pointer()
@@ -221,7 +239,7 @@ fn render_global_search_results(
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.jump_to_settings_search_tab(tab, false, w, cx);
+                            this.jump_to_settings_search_target(tab, sub_view, false, w, cx);
                         }))
                         .child(
                             hbetween(8.)
@@ -244,9 +262,10 @@ fn render_global_search_results(
 }
 
 impl WindowShell {
-    fn jump_to_settings_search_tab(
+    fn jump_to_settings_search_target(
         &mut self,
         tab: SettingsTab,
+        sub_view: Option<SettingsSubView>,
         kb_focused: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -254,12 +273,22 @@ impl WindowShell {
         self.overlays.settings_tab = tab;
         self.overlays.settings_search_index = None;
         self.overlays.settings_tab_kb_focused = kb_focused;
+        self.overlays.reset_settings_scroll();
         self.set_form_value("settings:global-search", "");
         self.text_inputs.active_form_key = None;
         self.focus.focus(window);
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
+        }
+        match sub_view {
+            Some(SettingsSubView::Playback(view)) => self.overlays.playback_view = view,
+            Some(SettingsSubView::Tracks(view)) => self.overlays.tracks_view = view,
+            Some(SettingsSubView::Plugins(view)) => {
+                self.show_plugins_view(view, cx);
+                return;
+            }
+            None => {}
         }
         self.notify_ui(cx);
     }
@@ -274,6 +303,7 @@ impl WindowShell {
         self.overlays.settings_search_index = None;
         self.overlays.settings_tab = tab;
         self.overlays.settings_tab_kb_focused = kb_focused;
+        self.overlays.reset_settings_scroll();
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
@@ -303,13 +333,13 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let query = self.form_value("settings:global-search").trim().to_string();
-        let matches = matching_settings_entries(&query);
+        let matches = matching_settings_entries_with_target(self.ui_locale(), &query);
         if matches.is_empty() {
             return false;
         }
         let ix = ListCursor::clamp(self.overlays.settings_search_index, matches.len()).unwrap_or(0);
-        let (tab, _, _) = matches[ix];
-        self.jump_to_settings_search_tab(tab, true, window, cx);
+        let (entry, _) = matches[ix];
+        self.jump_to_settings_search_target(entry.tab, entry.sub_view, true, window, cx);
         true
     }
 
@@ -489,6 +519,7 @@ pub(in crate::ui) fn render_settings(
         .child(
             div()
                 .id("settings-scroll")
+                .track_scroll(&m.overlays.settings_scroll)
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()

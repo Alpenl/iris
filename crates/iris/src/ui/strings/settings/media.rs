@@ -7,7 +7,24 @@ use iris_core::settings::{
     PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel, WheelAction,
 };
 
+use crate::ui::state::{PlaybackView, TracksView};
+
 // ── Playback tab ──────────────────────────────────────────────────────────────
+
+pub(in crate::ui) const fn playback_view_label(loc: UiLocale, view: PlaybackView) -> &'static str {
+    match view {
+        PlaybackView::Video => loc.pick("视频播放", "Video"),
+        PlaybackView::Gestures => loc.pick("鼠标与手势", "Mouse & Gestures"),
+        PlaybackView::Photo => loc.pick("照片浏览", "Photo View"),
+    }
+}
+
+pub(in crate::ui) const fn tracks_view_label(loc: UiLocale, view: TracksView) -> &'static str {
+    match view {
+        TracksView::Subtitles => loc.pick("字幕", "Subtitles"),
+        TracksView::Audio => loc.pick("音频", "Audio"),
+    }
+}
 
 pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 6] {
     [
@@ -154,10 +171,6 @@ pub(in crate::ui) const fn single_click_pause_copy(loc: UiLocale) -> (&'static s
             "Toggle playback on left-clicking the video canvas",
         ),
     )
-}
-
-pub(in crate::ui) const fn mouse_gestures_section(loc: UiLocale) -> &'static str {
-    loc.pick("鼠标与手势", "Mouse & Gestures")
 }
 
 pub(in crate::ui) const fn video_wheel_copy(loc: UiLocale) -> (&'static str, &'static str) {
@@ -522,10 +535,6 @@ pub(in crate::ui) fn audio_device_toast(loc: UiLocale, device: &str) -> String {
 }
 
 // ── Photo View tab ────────────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn photo_browsing_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("照片浏览", "Photo Browsing")
-}
 
 pub(in crate::ui) const fn photo_default_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (

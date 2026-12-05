@@ -436,7 +436,9 @@ impl WindowShell {
                 self.bump_activity(cx);
                 self.notify_ui(cx);
             }
-            EscapeStep::CloseContextMenu | EscapeStep::CloseInfo => {
+            EscapeStep::CloseContextMenu
+            | EscapeStep::CloseInfo
+            | EscapeStep::LeavePluginDetail => {
                 self.bump_activity(cx);
                 self.notify_ui(cx);
             }

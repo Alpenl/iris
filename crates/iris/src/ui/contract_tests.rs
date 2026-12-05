@@ -967,6 +967,7 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     );
 
     // Overlay cursor fields reset cleanly on menu/overlay transitions & Esc dismissal.
+    // Pressing Esc inside Settings -> Plugins detail leaves the detail page first before closing Settings.
     let mut ov = OverlayState {
         popover: Some(PopoverKind::Subtitles),
         popover_index: Some(2),
@@ -976,6 +977,8 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         }),
         context_menu_index: Some(3),
         settings_open: true,
+        settings_tab: SettingsTab::Plugins,
+        plugin_detail: Some("community.bilibili".into()),
         settings_search_index: Some(1),
         settings_tab_kb_focused: true,
         ..Default::default()
@@ -983,8 +986,15 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     let mut buf = TextInputBuffers::default();
     assert_eq!(
         ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::LeavePluginDetail
+    );
+    assert!(ov.settings_open);
+    assert_eq!(ov.plugin_detail, None);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
         EscapeStep::CloseSettings
     );
+    assert!(!ov.settings_open);
     assert_eq!(ov.settings_search_index, None);
     assert!(!ov.settings_tab_kb_focused);
     assert_eq!(

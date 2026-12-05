@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
@@ -18,11 +18,45 @@ use iris_core::settings::{
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for, toggle};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{hbetween, hstack, icon, section_label, vstack};
+use super::super::kit::{hbetween, hstack, icon, section_label, tab_strip_item, vstack};
+use super::super::state::TracksView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+const VIEWS: [TracksView; 2] = [TracksView::Subtitles, TracksView::Audio];
+
+impl WindowShell {
+    pub(super) fn show_tracks_view(&mut self, view: TracksView, cx: &mut Context<Self>) {
+        self.overlays.tracks_view = view;
+        self.overlays.reset_settings_scroll();
+        self.notify_ui(cx);
+    }
+}
+
+fn render_view_tabs(
+    model: &Entity<WindowShell>,
+    current: TracksView,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
+        tab_strip_item(
+            ("tracks-view", view as usize),
+            s_media::tracks_view_label(loc, view),
+            None,
+            view == current,
+            t,
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.show_tracks_view(view, cx);
+        }))
+    }))
+}
 
 fn wb_listener<E: 'static>(
     model: &Entity<WindowShell>,
@@ -282,9 +316,6 @@ fn audio_processing_section(
     let (eq_t, eq_h) = s_media::audio_eq_copy(loc);
     vstack(10.)
         .w_full()
-        .pt(px(8.))
-        .border_t_1()
-        .border_color(t.line)
         .child(section_label(s_media::audio_processing_section(loc), t))
         .child(setting_row(
             ch_t,
@@ -323,37 +354,17 @@ fn audio_processing_section(
         .into_any_element()
 }
 
-pub(super) fn settings_tracks(
+fn render_subtitles_page(
     model: &Entity<WindowShell>,
+    s: &Settings,
     window: &Window,
+    loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let s = m.settings();
-    let mono_font = ThemeFonts::of(cx).mono;
-    let mut devices = m.playback().audio_devices().to_vec();
-    if !devices.iter().any(|d| d.name == "auto") {
-        devices.insert(
-            0,
-            AudioDevice {
-                name: "auto".into(),
-                description: String::new(),
-            },
-        );
-    }
-    let cur_dev = if s.audio_device.trim().is_empty() {
-        "auto"
-    } else {
-        s.audio_device.as_str()
-    };
+) -> AnyElement {
     let (slang_t, slang_h) = s_media::sub_lang_copy(loc);
     let (scale_t, scale_h) = s_media::sub_scale_copy(loc);
     let (pos_t, pos_h) = s_media::sub_pos_copy(loc);
-    let (boost_t, boost_h) = s_media::volume_boost_copy(loc);
-    let (pitch_t, pitch_h) = s_media::pitch_correction_copy(loc);
-    let (dev_t, dev_h) = s_media::audio_device_copy(loc);
 
     vstack(14.)
         .w_full()
@@ -406,6 +417,39 @@ pub(super) fn settings_tracks(
             t,
         ))
         .child(sub_style_section(model, s, window, loc, t, cx))
+        .into_any_element()
+}
+
+fn render_audio_page(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    s: &Settings,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let mono_font = ThemeFonts::of(cx).mono;
+    let mut devices = m.playback().audio_devices().to_vec();
+    if !devices.iter().any(|d| d.name == "auto") {
+        devices.insert(
+            0,
+            AudioDevice {
+                name: "auto".into(),
+                description: String::new(),
+            },
+        );
+    }
+    let cur_dev = if s.audio_device.trim().is_empty() {
+        "auto"
+    } else {
+        s.audio_device.as_str()
+    };
+    let (boost_t, boost_h) = s_media::volume_boost_copy(loc);
+    let (pitch_t, pitch_h) = s_media::pitch_correction_copy(loc);
+    let (dev_t, dev_h) = s_media::audio_device_copy(loc);
+
+    vstack(14.)
+        .w_full()
         .child(audio_processing_section(model, s, loc, t))
         .child(setting_row(
             boost_t,
@@ -479,28 +523,34 @@ pub(super) fn settings_tracks(
                                         .flex_1()
                                         .min_w(px(0.))
                                         .child(
-                                            div()
-                                                .min_w(px(0.))
-                                                .text_size(t.text_md)
-                                                .text_color(if active {
-                                                    t.text
-                                                } else {
-                                                    t.text_muted
-                                                })
-                                                .line_clamp(1)
-                                                .text_ellipsis()
-                                                .child(label_txt),
+                                            hstack(0.).w_full().child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(t.text_md)
+                                                    .text_color(if active {
+                                                        t.text
+                                                    } else {
+                                                        t.text_muted
+                                                    })
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .child(label_txt),
+                                            ),
                                         )
                                         .when(dev.name != "auto", |d| {
                                             d.child(
-                                                div()
-                                                    .min_w(px(0.))
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(t.text_xs)
-                                                    .text_color(t.text_faint)
-                                                    .line_clamp(1)
-                                                    .text_ellipsis()
-                                                    .child(dev.name),
+                                                hstack(0.).w_full().child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .font_family(mono_font.clone())
+                                                        .text_size(t.text_xs)
+                                                        .text_color(t.text_faint)
+                                                        .line_clamp(1)
+                                                        .text_ellipsis()
+                                                        .child(dev.name),
+                                                ),
                                             )
                                         }),
                                 )
@@ -508,4 +558,26 @@ pub(super) fn settings_tracks(
                         })),
                 ),
         )
+        .into_any_element()
+}
+
+pub(super) fn settings_tracks(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let s = m.settings();
+    let view = m.overlays.tracks_view;
+    let page = match view {
+        TracksView::Subtitles => render_subtitles_page(model, s, window, loc, t, cx),
+        TracksView::Audio => render_audio_page(model, m, s, loc, t, cx),
+    };
+
+    vstack(14.)
+        .w_full()
+        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(page)
 }

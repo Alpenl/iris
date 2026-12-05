@@ -8,6 +8,7 @@ use gpui::{
 };
 use iris_api::SourceManageAction;
 use iris_api::v2::source::SourceDescriptor;
+use iris_app::ActiveSource;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
@@ -16,9 +17,10 @@ use iris_core::media_uri::MediaUri;
 use super::super::WindowShell;
 use super::super::actions::OpenFile;
 use super::super::context_menu::{ContextMenu, ContextTarget};
+use super::super::kit::form::chip_button;
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, icon, icon_button,
-    section_label, surface_card, tip,
+    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hbetween, hstack, icon,
+    icon_button, section_label, surface_card, tip, vstack,
 };
 use super::super::state::BuiltinDialog;
 use super::super::views::model_listener;
@@ -561,19 +563,30 @@ fn bookmark_card(
         }))
 }
 
-/// Connected `MediaSource` instances with browse / login / configure / remove.
+/// Connected `MediaSource` instances grouped by owning plugin into compact clickable rows.
 fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let sources: Vec<(String, String, SourceDescriptor)> = m
-        .plugins()
-        .media_sources()
-        .into_iter()
-        .map(|(pid, pname, desc)| (pid.to_string(), pname.to_string(), desc.clone()))
-        .collect();
+    let active_plugin_source: Option<(String, String)> = match m.catalog().active_source() {
+        ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
+        ActiveSource::Local => None,
+    };
+
+    // Preserve first-seen plugin order while grouping multiple sources from the same plugin.
+    let mut groups: Vec<(String, String, Vec<(usize, SourceDescriptor)>)> = Vec::new();
+    let mut total_sources = 0usize;
+    for (i, (pid, pname, desc)) in m.plugins().media_sources().into_iter().enumerate() {
+        total_sources += 1;
+        if let Some(group) = groups.iter_mut().find(|(gpid, _, _)| gpid == pid) {
+            group.2.push((i, desc.clone()));
+        } else {
+            groups.push((pid.to_string(), pname.to_string(), vec![(i, desc.clone())]));
+        }
+    }
+
     counted_section(
         loc.pick("已连接数据源", "Connected Sources"),
-        sources.len(),
+        total_sources,
         loc.pick(
             "尚未添加远程存储或云盘连接",
             "No remote storage or cloud sources added yet.",
@@ -581,130 +594,189 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
         t,
         cx,
     )
-    .children(
-        sources
-            .into_iter()
-            .enumerate()
-            .map(|(i, (pid, pname, desc))| {
-                let rm_confirming = m.is_confirming(&format!("rm-src:{pid}:{}", desc.id));
-                source_card(model, i, (pid, pname, desc), rm_confirming, loc, t, cx)
-            }),
-    )
+    .children(groups.into_iter().map(|(pid, pname, entries)| {
+        let count = entries.len();
+        let rows = entries.into_iter().map(|(i, desc)| {
+            let is_active = active_plugin_source
+                .as_ref()
+                .is_some_and(|(ap, asid)| ap == &pid && asid == &desc.id);
+            source_row(model, m, i, (&pid, desc), is_active, t, cx)
+        });
+        vstack(4.)
+            .w_full()
+            .child(
+                hbetween(6.)
+                    .w_full()
+                    .px(px(2.))
+                    .child(
+                        hstack(0.).flex_1().min_w(px(0.)).child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .text_size(t.text_xs)
+                                .text_color(t.text_dim)
+                                .child(pname),
+                        ),
+                    )
+                    .when(count > 1, |d| {
+                        d.child(badge_pill(count.to_string(), false, t, cx))
+                    }),
+            )
+            .child(
+                vstack(2.)
+                    .w_full()
+                    .p(px(3.))
+                    .rounded(t.radius_md)
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .children(rows),
+            )
+    }))
 }
 
-fn source_card(
+fn source_row(
     model: &Entity<WindowShell>,
+    m: &WindowShell,
     i: usize,
-    (pid, pname, desc): (String, String, SourceDescriptor),
-    rm_confirming: bool,
-    loc: UiLocale,
+    (pid, desc): (&str, SourceDescriptor),
+    is_active: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
+    let loc = m.ui_locale();
+    let rm_confirming = m.is_confirming(&format!("rm-src:{pid}:{}", desc.id));
     let glyph = super::super::plugin_runtime::source_icon_for_name(desc.icon.as_deref());
     let mono_font = ThemeFonts::of(cx).mono;
-    let header = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .child(icon_title_row(glyph, desc.name.clone(), t))
-        .child(badge_pill(pname, false, t, cx));
-    surface_card(6., t)
-        .id(("src-inst", i))
-        .w_full()
-        .p(px(9.))
-        .child(header)
-        .when_some(desc.subtitle.clone().filter(|s| !s.is_empty()), |d, sub| {
-            d.child(
-                div()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .font_family(mono_font)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(sub),
-            )
-        })
-        .child(source_actions(model, i, &pid, &desc, rm_confirming, loc, t))
-}
+    let pid_browse = pid.to_string();
+    let sid_browse = desc.id.clone();
+    let subtitle = desc.subtitle.clone().filter(|s| !s.is_empty());
 
-fn source_actions(
-    model: &Entity<WindowShell>,
-    i: usize,
-    pid: &str,
-    desc: &SourceDescriptor,
-    rm_confirming: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> Div {
-    let (pid_browse, sid_browse) = (pid.to_string(), desc.id.clone());
-    let (pid_cfg, sid_cfg) = (pid.to_string(), desc.id.clone());
-    let (pid_rm, sid_rm) = (pid.to_string(), desc.id.clone());
-    let rm_key = format!("rm-src:{pid}:{}", desc.id);
-    let pid_auth = pid.to_string();
     let auth_cmd = desc.auth_command_id.clone().filter(|_| desc.requires_auth);
-    let (rm_label, rm_variant) = if rm_confirming {
-        (
-            loc.pick("再次点击确认", "Click to Confirm"),
-            ButtonVariant::Danger,
-        )
-    } else {
-        (loc.pick("移除", "Remove"), ButtonVariant::Secondary)
-    };
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            bordered_button(("src-go", i), loc.pick("浏览", "Browse"), true, t).on_click(
-                model_listener(model, move |this, _, _, cx| {
-                    this.browse_plugin_source(&pid_browse, &sid_browse, None, None, None, cx);
+    let has_actions = auth_cmd.is_some() || desc.configurable || desc.removable;
+
+    let mut actions = hstack(2.).flex_none();
+    if let Some(cmd) = auth_cmd {
+        let pid_auth = pid.to_string();
+        actions = actions.child(
+            chip_button(("src-login", i), loc.pick("登录", "Sign In"), false, t).on_click(
+                model_listener(model, move |this, _, w, cx| {
+                    this.invoke_plugin_command(&pid_auth, &cmd, w, cx);
                 }),
             ),
+        );
+    }
+    if desc.configurable {
+        let pid_cfg = pid.to_string();
+        let sid_cfg = desc.id.clone();
+        actions = actions.child(
+            icon_button(("src-cfg", i), Icon::Settings, false, t)
+                .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.manage_plugin_source(
+                        &pid_cfg,
+                        &sid_cfg,
+                        SourceManageAction::Configure,
+                        w,
+                        cx,
+                    );
+                })),
+        );
+    }
+    if desc.removable {
+        let pid_rm = pid.to_string();
+        let sid_rm = desc.id.clone();
+        let rm_key = format!("rm-src:{pid}:{}", desc.id);
+        let on_remove = model_listener(model, move |this, _, w, cx| {
+            if this.confirm_destructive(rm_key.clone(), cx) {
+                this.manage_plugin_source(&pid_rm, &sid_rm, SourceManageAction::Remove, w, cx);
+            }
+        });
+        if rm_confirming {
+            actions = actions.child(
+                button(
+                    ("src-rm", i),
+                    loc.pick("确认移除", "Confirm"),
+                    ButtonVariant::Danger,
+                    ButtonSize::Xs,
+                    t,
+                )
+                .on_click(on_remove),
+            );
+        } else {
+            actions = actions.child(
+                icon_button(("src-rm", i), Icon::Close, false, t)
+                    .tooltip(tip(loc.pick("移除数据源", "Remove Source"), None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(on_remove),
+            );
+        }
+    }
+
+    div()
+        .id(("src-inst", i))
+        .w_full()
+        .px(px(7.))
+        .py(px(5.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .when(is_active, |d| d.bg(t.selected))
+        .when(!is_active, |d| d.hover(|s| s.bg(t.hover)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.browse_plugin_source(&pid_browse, &sid_browse, None, None, None, cx);
+        }))
+        .child(icon(
+            glyph,
+            13.,
+            if is_active { t.accent } else { t.text_dim },
+        ))
+        .child(
+            vstack(1.)
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    hstack(0.).w_full().child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .text_size(t.text_sm)
+                            .text_color(if is_active { t.text } else { t.text_muted })
+                            .child(desc.name),
+                    ),
+                )
+                .when_some(subtitle, |d, sub| {
+                    d.child(
+                        hstack(0.).w_full().child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .font_family(mono_font)
+                                .text_size(t.text_xs)
+                                .text_color(t.text_faint)
+                                .child(sub),
+                        ),
+                    )
+                }),
         )
-        .when_some(auth_cmd, |r, cmd| {
-            r.child(
-                bordered_button(("src-login", i), loc.pick("登录", "Sign In"), false, t).on_click(
-                    model_listener(model, move |this, _, w, cx| {
-                        this.invoke_plugin_command(&pid_auth, &cmd, w, cx);
-                    }),
-                ),
-            )
-        })
-        .when(desc.configurable, |r| {
-            r.child(
-                bordered_button(("src-cfg", i), loc.pick("配置", "Configure"), false, t).on_click(
-                    model_listener(model, move |this, _, w, cx| {
-                        this.manage_plugin_source(
-                            &pid_cfg,
-                            &sid_cfg,
-                            SourceManageAction::Configure,
-                            w,
-                            cx,
-                        );
-                    }),
-                ),
-            )
-        })
-        .when(desc.removable, |r| {
-            r.child(
-                button(("src-rm", i), rm_label, rm_variant, ButtonSize::Md, t).on_click(
-                    model_listener(model, move |this, _, w, cx| {
-                        if this.confirm_destructive(rm_key.clone(), cx) {
-                            this.manage_plugin_source(
-                                &pid_rm,
-                                &sid_rm,
-                                SourceManageAction::Remove,
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
-                ),
+        .when(has_actions, |d| d.child(actions))
+        .when(!has_actions, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_size(t.text_md)
+                    .text_color(t.text_faint)
+                    .child("›"),
             )
         })
 }

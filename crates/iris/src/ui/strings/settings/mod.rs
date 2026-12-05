@@ -11,7 +11,7 @@ pub(in crate::ui) use system::*;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{ChromeStylePreference, OsdAnchor, ResolvedChromeStyle, Side};
 
-use crate::ui::state::SettingsTab;
+use crate::ui::state::{PlaybackView, PluginsView, SettingsSubView, SettingsTab, TracksView};
 
 /// Bilingual title so users can always locate the language switcher even in an unfamiliar language.
 pub(in crate::ui) const LANGUAGE_ROW_TITLE: &str = "语言 / Language";
@@ -37,6 +37,7 @@ pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'stati
 
 pub(in crate::ui) struct SettingsSearchEntry {
     pub(in crate::ui) tab: SettingsTab,
+    pub(in crate::ui) sub_view: Option<SettingsSubView>,
     pub(in crate::ui) title_zh: &'static str,
     pub(in crate::ui) title_en: &'static str,
     pub(in crate::ui) keywords: &'static str,
@@ -51,117 +52,143 @@ impl SettingsSearchEntry {
 pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::General,
+        sub_view: None,
         title_zh: "语言 / Language（界面与原生菜单语言）",
         title_en: "Language / 语言 (UI & Native Menus)",
         keywords: "语言 界面 中文 英文 跟随系统 language locale chinese english system i18n",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
+        sub_view: None,
         title_zh: "自动更新与文件关联",
         title_en: "Auto-Update & File Associations",
         keywords: "更新 版本 文件关联 默认打开 update version association default app",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
+        sub_view: None,
         title_zh: "配置备份与还原（导入 / 导出）",
         title_en: "Config Backup & Restore (Import / Export)",
         keywords: "备份 还原 导出 导入 迁移 backup restore export import bundle profile",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
+        sub_view: None,
         title_zh: "配置目录、日志与历史清理",
         title_en: "Config Folder, Logs & History Cleanup",
         keywords: "配置 日志 清除 最近 进度 data log recent progress history",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        sub_view: None,
         title_zh: "色彩与面板主题",
         title_en: "Color & Panel Themes",
         keywords: "主题 皮肤 深色 浅色 配色 theme graphite oled studio glacier daylight paper",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        sub_view: None,
         title_zh: "界面样式（跟随主题 / 标准停靠 / 悬浮沉浸 / 双行工作台）",
         title_en: "Chrome Style (Auto / Standard / Floating / Dual Row)",
         keywords: "样式 风格 标准 悬浮 双行 控制栏 标题栏 chrome style auto standard floating dual row dock",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        sub_view: None,
         title_zh: "界面字体缩放与自定义字体",
         title_en: "UI Font Scale & Custom Fonts",
         keywords: "字号 缩放 字体 font scale mono ui",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        sub_view: None,
         title_zh: "侧栏停靠位置、宽度与首启展开",
         title_en: "Sidebar Dock Side, Width & Visibility",
         keywords: "侧栏 目录 左侧 右侧 宽度 sidebar dock width",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        sub_view: None,
         title_zh: "OSD 提示位置与自动隐藏延迟",
         title_en: "OSD Position & Auto-Hide Delay",
         keywords: "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
+        sub_view: None,
         title_zh: "窗口置顶与启动窗口状态",
         title_en: "Always on Top & Startup Window State",
         keywords: "置顶 启动 窗口 尺寸 位置 居中 全屏 最大化 pin startup window size position centered fullscreen maximized always on top",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
         title_zh: "播完后行为与方向键跳转步长",
         title_en: "End-of-File Behavior & Arrow Seek Step",
         keywords: "播完 结束 下一项 单曲循环 快进 快退 步长 eof loop next pause seek step",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Gestures)),
         title_zh: "鼠标点击、滚轮与手势行为",
         title_en: "Mouse Click, Wheel & Gesture Actions",
         keywords: "单击 双击 中键 侧键 滚轮 缩放 音量 mouse wheel click gesture",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
         title_zh: "硬件解码、去隔行、续播与截图",
         title_en: "Hardware Decoding, Deinterlace, Resume & Screenshots",
         keywords: "硬解 软解 去隔行 进度 倍速 截图 hwdec deinterlace resume speed screenshot",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Photo)),
         title_zh: "照片默认视图、双击与缩略图条",
         title_en: "Default Photo View, Double-Click & Filmstrip",
         keywords: "照片 看图 1:1 适应窗口 缩略图 photo filmstrip zoom fit actual",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,
+        sub_view: Some(SettingsSubView::Tracks(TracksView::Subtitles)),
         title_zh: "字幕语言、字号、位置与样式",
         title_en: "Subtitle Language, Scale, Position & Styling",
         keywords: "字幕 语言 简中 繁中 英文 字号 字体 描边 阴影 背景 ass subtitle slang style font",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,
+        sub_view: Some(SettingsSubView::Tracks(TracksView::Audio)),
         title_zh: "声道输出、音效均衡与音频输出设备",
         title_en: "Audio Channels, EQ Presets & Output Device",
         keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 增益 音调 audio device channels eq boost pitch",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Shortcuts,
+        sub_view: None,
         title_zh: "快捷键方案、录制、冲突与导入导出",
         title_en: "Keymap Schemes, Recording, Conflicts & JSON Import/Export",
         keywords: "快捷键 键位 录制 冲突 解绑 导出 导入 iina mpv potplayer keymap shortcut",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Plugins,
-        title_zh: "插件管理、诊断日志、配额与主题皮肤",
-        title_en: "Plugins, Diagnostics, Quotas & Theme Packs",
-        keywords: "插件 已安装 详情 诊断 日志 配额 错误 github 安装 扫描 数据源 权限 删除 plugin installed wasm log quota",
+        sub_view: Some(SettingsSubView::Plugins(PluginsView::Installed)),
+        title_zh: "已安装插件、详情、诊断日志与主题皮肤",
+        title_en: "Installed Plugins, Details, Diagnostics & Theme Packs",
+        keywords: "插件 已安装 详情 诊断 日志 配额 错误 扫描 数据源 删除 plugin installed wasm log quota",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Plugins,
-        title_zh: "社区插件与主题目录及权限审计",
-        title_en: "Community Plugin Directory & Capability Audit",
-        keywords: "目录 市场 发现 社区 审计 权限 directory registry discover community audit capability",
+        sub_view: Some(SettingsSubView::Plugins(PluginsView::Discover)),
+        title_zh: "发现社区插件与主题目录（GitHub / 本地安装）",
+        title_en: "Discover Community Plugins & Themes (GitHub / Local Install)",
+        keywords: "目录 市场 发现 社区 安装 github plugin directory registry discover community install",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Plugins,
+        sub_view: Some(SettingsSubView::Plugins(PluginsView::Permissions)),
+        title_zh: "插件权限审计总览",
+        title_en: "Plugin Capability Audit",
+        keywords: "审计 权限 能力 安全 audit capability permissions security",
     },
 ];
 
@@ -618,6 +645,44 @@ mod tests {
             assert!(!entry.title_zh.trim().is_empty());
             assert!(!entry.title_en.trim().is_empty());
             assert!(!entry.keywords.trim().is_empty());
+        }
+        for view in [
+            super::PlaybackView::Video,
+            super::PlaybackView::Gestures,
+            super::PlaybackView::Photo,
+        ] {
+            let zh = media::playback_view_label(UiLocale::ZhHans, view);
+            let en = media::playback_view_label(UiLocale::En, view);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
+            assert!(
+                SETTINGS_SEARCH_INDEX
+                    .iter()
+                    .any(|e| e.sub_view == Some(super::SettingsSubView::Playback(view))),
+                "missing search target for {view:?}"
+            );
+        }
+        for view in [super::TracksView::Subtitles, super::TracksView::Audio] {
+            let zh = media::tracks_view_label(UiLocale::ZhHans, view);
+            let en = media::tracks_view_label(UiLocale::En, view);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
+            assert!(
+                SETTINGS_SEARCH_INDEX
+                    .iter()
+                    .any(|e| e.sub_view == Some(super::SettingsSubView::Tracks(view))),
+                "missing search target for {view:?}"
+            );
+        }
+        for view in [
+            super::PluginsView::Installed,
+            super::PluginsView::Discover,
+            super::PluginsView::Permissions,
+        ] {
+            assert!(
+                SETTINGS_SEARCH_INDEX
+                    .iter()
+                    .any(|e| e.sub_view == Some(super::SettingsSubView::Plugins(view))),
+                "missing search target for {view:?}"
+            );
         }
     }
 

@@ -88,14 +88,16 @@ fn render_theme_card(
                 .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
         )
         .child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(th.display_description(loc)),
+            hstack(0.).w_full().child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .child(th.display_description(loc)),
+            ),
         )
         .into_any_element()
 }

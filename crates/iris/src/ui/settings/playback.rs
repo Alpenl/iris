@@ -1,21 +1,37 @@
-//! Playback & Photo View settings tab: EOF behavior, seek step, collapsible
-//! mouse/wheel gestures sub-group, decoding/screenshots, and merged photo controls.
+//! Playback & Photo View settings tab split into three sub-pages:
+//! `Video` (EOF, seek step, decoding, resume, screenshots), `Gestures`
+//! (click/wheel/side-button actions), and `Photo` (view defaults & filmstrip).
 
 use gpui::{
-    App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder,
 };
 use iris_app::WorkbenchDomainChanges;
+use iris_core::locale::UiLocale;
+use iris_core::settings::Settings;
 
 use super::super::WindowShell;
 use super::super::actions::ToggleFilmstrip;
 use super::super::kit::form::{chip_button, segmented, setting_row, toggle};
-use super::super::kit::{hbetween, hstack, section_label, vstack};
-use super::super::strings::settings::{self as s_str, media as s_media, workspace as s_ws};
+use super::super::kit::{hstack, tab_strip_item, vstack};
+use super::super::state::PlaybackView;
+use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use crate::theme::ThemeTokens;
 
-const GESTURES_EXPANDED_KEY: &str = "settings:mouse-gestures-open";
+const VIEWS: [PlaybackView; 3] = [
+    PlaybackView::Video,
+    PlaybackView::Gestures,
+    PlaybackView::Photo,
+];
+
+impl WindowShell {
+    pub(super) fn show_playback_view(&mut self, view: PlaybackView, cx: &mut Context<Self>) {
+        self.overlays.playback_view = view;
+        self.overlays.reset_settings_scroll();
+        self.notify_ui(cx);
+    }
+}
 
 fn wb_listener<E: 'static>(
     model: &Entity<WindowShell>,
@@ -27,36 +43,45 @@ fn wb_listener<E: 'static>(
     })
 }
 
-pub(super) fn settings_playback(
+fn render_view_tabs(
     model: &Entity<WindowShell>,
+    current: PlaybackView,
+    loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let s = m.settings();
-    let gestures_open = m.form_value(GESTURES_EXPANDED_KEY) == "1";
+) -> Div {
+    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
+        tab_strip_item(
+            ("playback-view", view as usize),
+            s_media::playback_view_label(loc, view),
+            None,
+            view == current,
+            t,
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.show_playback_view(view, cx);
+        }))
+    }))
+}
+
+fn render_video_page(
+    model: &Entity<WindowShell>,
+    s: &Settings,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
     let shot_dir_desc = s_media::screenshot_dir_desc(loc, &s.screenshot_dir);
     let has_custom_shot_dir = !s.screenshot_dir.is_empty();
-    let mouse_opts = s_media::mouse_action_options(loc);
     let (eof_t, eof_h) = s_media::on_eof_copy(loc);
     let (step_t, step_h) = s_media::seek_step_copy(loc);
-    let (click_t, click_h) = s_media::single_click_pause_copy(loc);
-    let (wheel_t, wheel_h) = s_media::video_wheel_copy(loc);
-    let (ctrl_t, ctrl_h) = s_media::ctrl_wheel_copy(loc);
-    let (shift_t, shift_h) = s_media::shift_wheel_copy(loc);
-    let (dbl_t, dbl_h) = s_media::video_dbl_copy(loc);
-    let (mid_t, mid_h) = s_media::middle_click_copy(loc);
-    let (side_t, side_h) = s_media::side_buttons_copy(loc);
     let (hw_t, hw_h) = s_media::hwdec_copy(loc);
     let (deint_t, deint_h) = s_media::deinterlace_copy(loc);
     let (res_t, res_h) = s_media::resume_playback_copy(loc);
     let (spd_t, spd_h) = s_media::remember_speed_copy(loc);
     let (subs_t, subs_h) = s_media::screenshot_subs_copy(loc);
     let (fmt_t, fmt_h) = s_media::screenshot_format_copy(loc);
-    let (photo_def_t, photo_def_h) = s_media::photo_default_copy(loc);
-    let (photo_dbl_t, photo_dbl_h) = s_media::photo_dbl_copy(loc);
-    let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
 
     vstack(14.)
         .w_full()
@@ -92,157 +117,6 @@ pub(super) fn settings_playback(
             ),
             t,
         ))
-        .child(setting_row(
-            click_t,
-            click_h,
-            toggle(
-                "set-click-pause",
-                s.single_click_pause,
-                t,
-                wb_listener(model, |this| {
-                    this.app.workbench_mut().toggle_single_click_pause()
-                }),
-            ),
-            t,
-        ))
-        .child(
-            vstack(10.)
-                .w_full()
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(t.line)
-                .child(
-                    hbetween(8.)
-                        .w_full()
-                        .flex_wrap()
-                        .gap_y(px(6.))
-                        .child(
-                            section_label(s_media::mouse_gestures_section(loc), t)
-                                .flex_1()
-                                .min_w(px(0.)),
-                        )
-                        .child(
-                            chip_button(
-                                "toggle-mouse-gestures",
-                                if gestures_open {
-                                    s_ws::collapse_btn(loc)
-                                } else {
-                                    s_ws::expand_btn(loc)
-                                },
-                                gestures_open,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                move |this, _, _, cx| {
-                                    this.set_form_value(
-                                        GESTURES_EXPANDED_KEY,
-                                        if gestures_open { "" } else { "1" },
-                                    );
-                                    this.notify_ui(cx);
-                                },
-                            )),
-                        ),
-                )
-                .when(gestures_open, |d| {
-                    d.child(setting_row(
-                        wheel_t,
-                        wheel_h,
-                        segmented(
-                            "set-wheel",
-                            &s_media::video_wheel_options(loc),
-                            s.video_wheel,
-                            t,
-                            model,
-                            |this, val, _, cx| {
-                                let wb = this.app.workbench_mut().set_video_wheel(val);
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        ),
-                        t,
-                    ))
-                    .child(setting_row(
-                        ctrl_t,
-                        ctrl_h,
-                        segmented(
-                            "set-ctrl-wheel",
-                            &s_media::ctrl_wheel_options(loc),
-                            s.ctrl_wheel,
-                            t,
-                            model,
-                            |this, val, _, cx| {
-                                let wb = this.app.workbench_mut().set_ctrl_wheel(val);
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        ),
-                        t,
-                    ))
-                    .child(setting_row(
-                        shift_t,
-                        shift_h,
-                        segmented(
-                            "set-shift-wheel",
-                            &s_media::shift_wheel_options(loc),
-                            s.shift_wheel,
-                            t,
-                            model,
-                            |this, val, _, cx| {
-                                let wb = this.app.workbench_mut().set_shift_wheel(val);
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        ),
-                        t,
-                    ))
-                    .child(setting_row(
-                        dbl_t,
-                        dbl_h,
-                        segmented(
-                            "set-vid-dbl",
-                            &mouse_opts,
-                            s.video_double_click,
-                            t,
-                            model,
-                            |this, val, _, cx| {
-                                let wb = this.app.workbench_mut().set_video_double_click(val);
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        ),
-                        t,
-                    ))
-                    .child(setting_row(
-                        mid_t,
-                        mid_h,
-                        segmented(
-                            "set-mid-click",
-                            &mouse_opts,
-                            s.middle_click,
-                            t,
-                            model,
-                            |this, val, _, cx| {
-                                let wb = this.app.workbench_mut().set_middle_click(val);
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        ),
-                        t,
-                    ))
-                    .child(setting_row(
-                        side_t,
-                        side_h,
-                        segmented(
-                            "set-side-btns",
-                            &s_media::side_buttons_options(loc),
-                            s.side_buttons,
-                            t,
-                            model,
-                            |this, val, _, cx| {
-                                let wb = this.app.workbench_mut().set_side_buttons(val);
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        ),
-                        t,
-                    ))
-                }),
-        )
         .child(setting_row(
             hw_t,
             hw_h,
@@ -360,57 +234,215 @@ pub(super) fn settings_playback(
                 }),
             t,
         ))
-        .child(
-            vstack(10.)
-                .w_full()
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(t.line)
-                .child(section_label(s_media::photo_browsing_section_title(loc), t))
-                .child(setting_row(
-                    photo_def_t,
-                    photo_def_h,
-                    segmented(
-                        "set-photo-default",
-                        &s_media::photo_default_options(loc),
-                        s.photo_default,
-                        t,
-                        model,
-                        |this, val, _, cx| {
-                            let wb = this.app.workbench_mut().set_photo_default(val);
-                            this.apply_workbench_changes(wb, None, cx);
-                        },
-                    ),
-                    t,
-                ))
-                .child(setting_row(
-                    photo_dbl_t,
-                    photo_dbl_h,
-                    segmented(
-                        "set-photo-dbl",
-                        &s_media::photo_dbl_options(loc),
-                        s.photo_double_click_actual,
-                        t,
-                        model,
-                        |this, val, _, cx| {
-                            let wb = this.app.workbench_mut().set_photo_double_click_actual(val);
-                            this.apply_workbench_changes(wb, None, cx);
-                        },
-                    ),
-                    t,
-                ))
-                .child(setting_row(
-                    strip_t,
-                    strip_h,
-                    toggle(
-                        "set-filmstrip",
-                        s.photo_filmstrip,
-                        t,
-                        model_listener(model, |this, _, w, cx| {
-                            this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
-                        }),
-                    ),
-                    t,
-                )),
-        )
+        .into_any_element()
+}
+
+fn render_gestures_page(
+    model: &Entity<WindowShell>,
+    s: &Settings,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let mouse_opts = s_media::mouse_action_options(loc);
+    let (click_t, click_h) = s_media::single_click_pause_copy(loc);
+    let (wheel_t, wheel_h) = s_media::video_wheel_copy(loc);
+    let (ctrl_t, ctrl_h) = s_media::ctrl_wheel_copy(loc);
+    let (shift_t, shift_h) = s_media::shift_wheel_copy(loc);
+    let (dbl_t, dbl_h) = s_media::video_dbl_copy(loc);
+    let (mid_t, mid_h) = s_media::middle_click_copy(loc);
+    let (side_t, side_h) = s_media::side_buttons_copy(loc);
+
+    vstack(14.)
+        .w_full()
+        .child(setting_row(
+            click_t,
+            click_h,
+            toggle(
+                "set-click-pause",
+                s.single_click_pause,
+                t,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_single_click_pause()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            wheel_t,
+            wheel_h,
+            segmented(
+                "set-wheel",
+                &s_media::video_wheel_options(loc),
+                s.video_wheel,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_video_wheel(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            ctrl_t,
+            ctrl_h,
+            segmented(
+                "set-ctrl-wheel",
+                &s_media::ctrl_wheel_options(loc),
+                s.ctrl_wheel,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_ctrl_wheel(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            shift_t,
+            shift_h,
+            segmented(
+                "set-shift-wheel",
+                &s_media::shift_wheel_options(loc),
+                s.shift_wheel,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_shift_wheel(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            dbl_t,
+            dbl_h,
+            segmented(
+                "set-vid-dbl",
+                &mouse_opts,
+                s.video_double_click,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_video_double_click(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            mid_t,
+            mid_h,
+            segmented(
+                "set-mid-click",
+                &mouse_opts,
+                s.middle_click,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_middle_click(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            side_t,
+            side_h,
+            segmented(
+                "set-side-btns",
+                &s_media::side_buttons_options(loc),
+                s.side_buttons,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_side_buttons(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .into_any_element()
+}
+
+fn render_photo_page(
+    model: &Entity<WindowShell>,
+    s: &Settings,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let (photo_def_t, photo_def_h) = s_media::photo_default_copy(loc);
+    let (photo_dbl_t, photo_dbl_h) = s_media::photo_dbl_copy(loc);
+    let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
+
+    vstack(14.)
+        .w_full()
+        .child(setting_row(
+            photo_def_t,
+            photo_def_h,
+            segmented(
+                "set-photo-default",
+                &s_media::photo_default_options(loc),
+                s.photo_default,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_photo_default(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            photo_dbl_t,
+            photo_dbl_h,
+            segmented(
+                "set-photo-dbl",
+                &s_media::photo_dbl_options(loc),
+                s.photo_double_click_actual,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_photo_double_click_actual(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            strip_t,
+            strip_h,
+            toggle(
+                "set-filmstrip",
+                s.photo_filmstrip,
+                t,
+                model_listener(model, |this, _, w, cx| {
+                    this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
+                }),
+            ),
+            t,
+        ))
+        .into_any_element()
+}
+
+pub(super) fn settings_playback(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let s = m.settings();
+    let view = m.overlays.playback_view;
+    let page = match view {
+        PlaybackView::Video => render_video_page(model, s, loc, t),
+        PlaybackView::Gestures => render_gestures_page(model, s, loc, t),
+        PlaybackView::Photo => render_photo_page(model, s, loc, t),
+    };
+
+    vstack(14.)
+        .w_full()
+        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(page)
 }

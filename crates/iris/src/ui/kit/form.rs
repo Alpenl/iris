@@ -96,6 +96,7 @@ pub(in crate::ui) fn toggle(
         .w(px(40.))
         .h(px(22.))
         .p(px(3.))
+        .flex_none()
         .flex()
         .items_center()
         .rounded(t.radius_md)

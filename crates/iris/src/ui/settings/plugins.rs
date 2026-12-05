@@ -41,6 +41,7 @@ impl WindowShell {
     pub(super) fn show_plugins_view(&mut self, view: PluginsView, cx: &mut Context<Self>) {
         self.overlays.plugins_view = view;
         self.overlays.plugin_detail = None;
+        self.overlays.reset_settings_scroll();
         let dir = self.plugins().plugin_directory();
         if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
             let _ = self.app.refresh_plugin_directory();
@@ -52,6 +53,7 @@ impl WindowShell {
     pub(super) fn open_plugin_detail(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         self.overlays.plugins_view = PluginsView::Installed;
         self.overlays.plugin_detail = Some(plugin_id.to_owned());
+        self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
 }
@@ -95,29 +97,22 @@ fn render_view_tabs(
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
-    hstack(2.)
-        .w_full()
-        .p(px(2.))
-        .rounded(t.radius_md)
-        .border_1()
-        .border_color(t.line)
-        .bg(t.window_bg)
-        .children(VIEWS.into_iter().map(|view| {
-            let badge =
-                (view == PluginsView::Installed).then(|| SharedString::from(installed.to_string()));
-            tab_strip_item(
-                ("plugins-view", view as usize),
-                s_ws::plugins_view_label(loc, view),
-                badge,
-                view == current,
-                t,
-                cx,
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.show_plugins_view(view, cx);
-            }))
+    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
+        let badge =
+            (view == PluginsView::Installed).then(|| SharedString::from(installed.to_string()));
+        tab_strip_item(
+            ("plugins-view", view as usize),
+            s_ws::plugins_view_label(loc, view),
+            badge,
+            view == current,
+            t,
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.show_plugins_view(view, cx);
         }))
+    }))
 }
 
 /// Facts about one installed plugin shared by its list row and its detail page.
@@ -818,6 +813,7 @@ fn render_contributions(
 
     let commands = f.manifest.map_or(0, |mf| mf.commands.len());
     if commands > 0 {
+        let plugin_filter = f.name.clone();
         let action = enabled.then(|| {
             chip_button(
                 "plugin-detail-shortcuts",
@@ -825,8 +821,10 @@ fn render_contributions(
                 false,
                 t,
             )
-            .on_click(model_listener(model, |this, _, _, cx| {
+            .on_click(model_listener(model, move |this, _, _, cx| {
                 this.switch_settings_tab(SettingsTab::Shortcuts, false, cx);
+                this.set_form_value("settings:shortcut-filter", plugin_filter.clone());
+                this.notify_ui(cx);
             }))
             .into_any_element()
         });
