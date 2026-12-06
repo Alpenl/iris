@@ -517,4 +517,61 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
             .unwrap_err()
             .contains("write-blocked")
     );
+
+    // 8. Keymap disk-write failure returns localized error and preserves prior bindings.
+    let io_fail_file = dir.join("io-fail-keymap.json");
+    let mut io_wb = WorkbenchController::new(Settings::default(), Keymap::load_from(&io_fail_file));
+    let _ = io_wb.set_keymap_scheme(KeymapScheme::Iina);
+    std::fs::remove_file(&io_fail_file).unwrap();
+    std::fs::create_dir_all(&io_fail_file).unwrap();
+    io_wb.set_resolved_locale(UiLocale::ZhHans);
+    assert!(
+        io_wb
+            .import_keymap_json(r#"{"scheme":"mpv_classic","overrides":{}}"#)
+            .unwrap_err()
+            .contains("保存快捷键配置失败")
+    );
+    io_wb.set_resolved_locale(UiLocale::En);
+    assert!(
+        io_wb
+            .import_keymap_json(r#"{"scheme":"mpv_classic","overrides":{}}"#)
+            .unwrap_err()
+            .contains("Failed to save keymap.json")
+    );
+    assert_eq!(io_wb.keymap().scheme, KeymapScheme::Iina);
+}
+
+#[test]
+fn set_ui_and_mono_font_truncate_utf8_bytes_to_128_and_roundtrip_cjk() {
+    let dir = TempWorkbenchDir::new("cjk-fonts");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let mut wb = StartupWorkbench::from_paths(settings_file.clone(), keymap_file).workbench;
+
+    // 50 CJK chars = 150 UTF-8 bytes (> 128 bytes, but <= 128 chars).
+    let long_ui = format!("  {}\n\t  ", "思源黑体".repeat(13)); // 52 CJK chars = 156 bytes
+    let long_mono = "更纱黑体等宽".repeat(10); // 60 CJK chars = 180 bytes
+    let _ = wb.set_ui_font(&long_ui);
+    let _ = wb.set_mono_font(&long_mono);
+
+    let ui_saved = wb.settings().ui_font.clone();
+    let mono_saved = wb.settings().mono_font.clone();
+    assert!(!ui_saved.is_empty() && ui_saved.len() <= 128);
+    assert!(!mono_saved.is_empty() && mono_saved.len() <= 128);
+    // 42 CJK chars * 3 bytes = 126 bytes <= 128 < 43 * 3 = 129 bytes.
+    assert_eq!(ui_saved.chars().count(), 42);
+    assert_eq!(ui_saved.len(), 126);
+    assert_eq!(mono_saved.chars().count(), 42);
+    assert_eq!(mono_saved.len(), 126);
+
+    // Must survive save/load round-trip through settings.conf instead of being dropped.
+    let reloaded = Settings::load_from(&settings_file);
+    assert_eq!(reloaded.ui_font, ui_saved);
+    assert_eq!(reloaded.mono_font, mono_saved);
+
+    // Trailing space exposed by byte-boundary truncation is trimmed so in-memory == reloaded.
+    let spaced = format!("{} 中", "A".repeat(125)); // 125 + 1 + 3 = 129 bytes -> trims trailing space
+    let _ = wb.set_ui_font(&spaced);
+    assert_eq!(wb.settings().ui_font, "A".repeat(125));
+    assert_eq!(Settings::load_from(&settings_file).ui_font, "A".repeat(125));
 }

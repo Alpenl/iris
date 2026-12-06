@@ -81,8 +81,8 @@ else
 fi
 "#;
 
-#[cfg(target_os = "windows")]
-const WINDOWS_SWAP_PS1: &str = r#"
+#[cfg(any(target_os = "windows", test))]
+pub(super) const WINDOWS_SWAP_PS1: &str = r#"
 $ErrorActionPreference = 'Stop'
 try {
   $targetPid = [int]$env:IRIS_UPD_PID
@@ -115,29 +115,51 @@ try {
       exit 3
     }
   } else {
-    $backupDir = Join-Path (Split-Path -Parent $env:IRIS_UPD_DST) ('.iris-backup-' + $PID)
+    function Copy-TreeLiteral([string]$src, [string]$dst) {
+      if (-not (Test-Path -LiteralPath $dst)) {
+        [System.IO.Directory]::CreateDirectory($dst) | Out-Null
+      }
+      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
+        $target = [System.IO.Path]::Combine($dst, $_.Name)
+        if ($_.PSIsContainer) {
+          Copy-TreeLiteral $_.FullName $target
+        } else {
+          if ([System.IO.File]::Exists($target)) {
+            [System.IO.File]::SetAttributes($target, [System.IO.FileAttributes]::Normal)
+          }
+          [System.IO.File]::Copy($_.FullName, $target, $true)
+        }
+      }
+    }
+    $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
+    if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
+    $backupDir = Join-Path $backupRoot ('.iris-backup-' + $PID)
     if (Test-Path -LiteralPath $backupDir) {
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
     $backedUp = $false
     try {
       if (Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-        Copy-Item -Path (Join-Path $env:IRIS_UPD_DST '*') -Destination $backupDir -Recurse -Force
+        Copy-TreeLiteral $env:IRIS_UPD_DST $backupDir
       }
       $backedUp = $true
       Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-      Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+      Copy-TreeLiteral $env:IRIS_UPD_SRC $env:IRIS_UPD_DST
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     } catch {
-      if ($backedUp -and (Test-Path -LiteralPath $backupDir)) {
-        try {
-          if (Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-            Copy-Item -Path (Join-Path $backupDir '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
-          }
+      if (Test-Path -LiteralPath $backupDir) {
+        if ($backedUp) {
+          try {
+            if (Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
+              Copy-TreeLiteral $backupDir $env:IRIS_UPD_DST
+            }
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+          } catch { }
+        } else {
           Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch { }
+        }
       }
       throw
     }
@@ -1061,4 +1083,33 @@ fn spawn_windows_swap_helper(
     _staged: &StagedUpdate,
 ) -> Result<()> {
     Err(RelaunchError::WindowsHelperOnlyOnWindows.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WINDOWS_SWAP_PS1;
+
+    #[test]
+    fn windows_portable_swap_script_uses_stage_parent_backup_and_literal_paths() {
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("Split-Path -Parent $env:IRIS_UPD_DST"),
+            "backup directory must not rely on install target's parent directory"
+        );
+        assert!(
+            WINDOWS_SWAP_PS1.contains("Split-Path -Parent $env:IRIS_UPD_STAGE"),
+            "backup directory must be placed under the writable staging parent"
+        );
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("Copy-Item"),
+            "portable swap script must use literal .NET file copy rather than Copy-Item (-Path/-Destination)"
+        );
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("New-Item -ItemType Directory -Path"),
+            "portable swap script must not pass wildcard-sensitive -Path to New-Item"
+        );
+        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.File]::Copy"));
+        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::CreateDirectory"));
+        assert!(WINDOWS_SWAP_PS1.contains("Get-ChildItem -LiteralPath"));
+        assert!(WINDOWS_SWAP_PS1.contains("Remove-Item -LiteralPath"));
+    }
 }

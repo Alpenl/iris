@@ -148,6 +148,10 @@ impl WorkbenchController {
                     "快捷键配置已写入保护（请先修复损坏的 keymap.json）",
                     "Keymap config is write-blocked (repair corrupt keymap.json first)",
                 ),
+                KeymapImportError::Io(_) => self.locale.pick(
+                    "保存快捷键配置失败（请检查磁盘权限或空间）",
+                    "Failed to save keymap.json (check disk permissions or space)",
+                ),
             }
             .to_owned()
         })?;

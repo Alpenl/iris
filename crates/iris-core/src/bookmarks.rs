@@ -158,13 +158,28 @@ impl LocationStore {
         self.write_blocked
     }
 
-    pub fn replace_bookmarks(&mut self, bookmarks: Vec<PinnedBookmark>) -> Result<usize, String> {
+    /// Replaces all pinned bookmarks, persisting to `locations.json` BEFORE mutating
+    /// in-memory state. Fails closed if the backing file is write-blocked or cannot be written.
+    pub fn replace_bookmarks(&mut self, bookmarks: Vec<PinnedBookmark>) -> std::io::Result<usize> {
         if self.write_blocked {
-            return Err("locations.json is write-blocked".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "locations.json is write-blocked",
+            ));
         }
-        let count = bookmarks.len();
-        self.bookmarks = bookmarks;
-        self.save();
+        let next = Self {
+            bookmarks,
+            backing_path: self.backing_path.clone(),
+            write_blocked: false,
+        };
+        if let Some(path) = next.backing_path.clone().or_else(Self::file_path)
+            && let Err(err) = next.save_to(&path)
+        {
+            log::error!("saving locations to {} failed: {err}", path.display());
+            return Err(err);
+        }
+        let count = next.bookmarks.len();
+        self.bookmarks = next.bookmarks;
         Ok(count)
     }
 
@@ -386,5 +401,47 @@ mod tests {
             folder_id: None,
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+        let err = store
+            .replace_bookmarks(vec![PinnedBookmark {
+                id: "bm-replace".into(),
+                name: "Blocked".into(),
+                uri: MediaUri::from(dir.join("other")),
+                folder_id: None,
+            }])
+            .expect_err("write-blocked store must reject replace_bookmarks");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(store.bookmarks.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn replace_bookmarks_disk_write_failure_returns_err_and_preserves_memory() {
+        let dir = crate::test_util::TestDir::new("loc-store-write-fail");
+        let file = dir.join("locations.json");
+        let mut store = LocationStore::load_from(&file);
+        let original = PinnedBookmark {
+            id: "bm-keep".into(),
+            name: "Keep Me".into(),
+            uri: MediaUri::from(dir.join("keep")),
+            folder_id: None,
+        };
+        store.add_bookmark(original.clone());
+        assert_eq!(store.bookmarks, vec![original.clone()]);
+
+        // Replace backing file with a directory so atomic_write fails with an I/O error.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+
+        let replacement = vec![PinnedBookmark {
+            id: "bm-new".into(),
+            name: "Should Not Commit".into(),
+            uri: MediaUri::from(dir.join("new")),
+            folder_id: None,
+        }];
+        let err = store
+            .replace_bookmarks(replacement)
+            .expect_err("unwritable locations.json target must fail closed");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(store.bookmarks, vec![original]);
     }
 }

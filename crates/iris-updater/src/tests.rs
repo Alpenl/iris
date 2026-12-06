@@ -835,8 +835,12 @@ struct WindowsSwapFixture {
 #[cfg(windows)]
 impl WindowsSwapFixture {
     fn new(inno: bool) -> Self {
+        Self::with_app_name(inno, "install with spaces")
+    }
+
+    fn with_app_name(inno: bool, app_name: &str) -> Self {
         let dir = TestDir::new("windows-swap");
-        let app = dir.join("install with spaces");
+        let app = dir.join(app_name);
         let stage = dir.join("updates/v1");
         std::fs::create_dir_all(&app).unwrap();
         std::fs::create_dir_all(&stage).unwrap();
@@ -1017,6 +1021,74 @@ fn windows_portable_failure_restores_backup_and_preserves_staging() {
     );
     assert!(fixture.staged.staging_dir.join("ready.json").is_file());
     fixture.assert_restarted(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_portable_swap_handles_brackets_and_nested_dirs_on_apply_and_rollback() {
+    let fixture = WindowsSwapFixture::with_app_name(false, "install [Media] dir");
+    std::fs::create_dir_all(fixture.app.join("Resources/Plugins")).unwrap();
+    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
+    std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
+    std::fs::write(fixture.app.join("Resources/Plugins/guide.wasm"), "old wasm").unwrap();
+    std::fs::create_dir_all(fixture.staged.payload_path.join("Resources/Plugins")).unwrap();
+    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
+    std::fs::write(fixture.staged.payload_path.join("new.dll"), "new dll").unwrap();
+    std::fs::write(
+        fixture
+            .staged
+            .payload_path
+            .join("Resources/Plugins/guide.wasm"),
+        "new wasm",
+    )
+    .unwrap();
+
+    let output = fixture.run("portable", 999_999_999);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
+        "new"
+    );
+    assert!(!fixture.app.join("old.dll").exists());
+    assert!(fixture.app.join("new.dll").is_file());
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("Resources/Plugins/guide.wasm")).unwrap(),
+        "new wasm"
+    );
+    assert!(!fixture.app.join("Resources/Resources").exists());
+    assert!(!fixture.staged.staging_dir.exists());
+    fixture.assert_restarted(true);
+
+    // Also verify rollback when install path contains brackets and staged payload is missing.
+    let rb = WindowsSwapFixture::with_app_name(false, "rollback [Media] dir");
+    std::fs::create_dir_all(rb.app.join("Resources/Plugins")).unwrap();
+    std::fs::write(rb.app.join("iris.exe"), "old").unwrap();
+    std::fs::write(rb.app.join("old.dll"), "old dll").unwrap();
+    std::fs::write(rb.app.join("Resources/Plugins/guide.wasm"), "old wasm").unwrap();
+    std::fs::remove_dir_all(&rb.staged.payload_path).unwrap();
+
+    let rb_out = rb.run("portable", 999_999_999);
+    let rb_stderr = String::from_utf8_lossy(&rb_out.stderr);
+    assert_eq!(rb_out.status.code(), Some(1), "{rb_stderr}");
+    assert_eq!(
+        std::fs::read_to_string(rb.app.join("iris.exe")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rb.app.join("old.dll")).unwrap(),
+        "old dll"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rb.app.join("Resources/Plugins/guide.wasm")).unwrap(),
+        "old wasm"
+    );
+    assert!(rb.staged.staging_dir.join("ready.json").is_file());
+    rb.assert_restarted(false);
 }
 
 #[cfg(windows)]
