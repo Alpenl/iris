@@ -45,8 +45,8 @@ pub use github::{
     parse_registry_json,
 };
 pub use hub::{
-    Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ReviewSummary,
-    SourceSnapshot,
+    Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ResolvedTimelineMeta,
+    ReviewSummary, SourceSnapshot,
 };
 pub use installation::{ArchivedIdentity, Installed};
 pub use network::consent::SavedOrigin;

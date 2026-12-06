@@ -577,11 +577,17 @@ impl PluginController {
                 ticket,
                 mut playback,
                 playlist,
-                start_position_secs,
-                chapters,
-                heat,
-                skip,
+                timeline,
             } => {
+                let (start_position_secs, chapters, heat, skip) = match timeline {
+                    Some(meta) => (
+                        meta.start_position_secs,
+                        meta.chapters,
+                        meta.heat,
+                        meta.skip,
+                    ),
+                    None => (None, Vec::new(), Vec::new(), Vec::new()),
+                };
                 if !binding.is_live()
                     || generation != self.window.generation()
                     || ticket.cancel.is_cancelled()

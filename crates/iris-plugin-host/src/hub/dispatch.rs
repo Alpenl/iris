@@ -662,16 +662,27 @@ impl Worker {
                 let notice = match result {
                     Ok(mut playback) => {
                         playback.notice_lease = Some(memory);
+                        let timeline = if media.start_position_secs.is_some()
+                            || !media.chapters.is_empty()
+                            || !media.heat.is_empty()
+                            || !media.skip.is_empty()
+                        {
+                            Some(Box::new(super::ResolvedTimelineMeta {
+                                start_position_secs: media.start_position_secs,
+                                chapters: media.chapters,
+                                heat: media.heat,
+                                skip: media.skip,
+                            }))
+                        } else {
+                            None
+                        };
                         Notice::Playback {
                             binding,
                             generation: update.generation,
                             ticket,
                             playback,
                             playlist: media.playlist,
-                            start_position_secs: media.start_position_secs,
-                            chapters: media.chapters,
-                            heat: media.heat,
-                            skip: media.skip,
+                            timeline,
                         }
                     }
                     Err(code) => Notice::Error {

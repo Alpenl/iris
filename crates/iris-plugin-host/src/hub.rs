@@ -112,6 +112,15 @@ pub struct Commands {
     /// be applied by the UI. The Arc retains all decoded-message reservations.
     pub(crate) indices: Vec<usize>,
 }
+/// Optional playback resume position and timeline annotations bundled with [`Notice::Playback`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedTimelineMeta {
+    pub start_position_secs: Option<f64>,
+    pub chapters: Vec<Chapter>,
+    pub heat: Vec<HeatRange>,
+    pub skip: Vec<SkipRange>,
+}
+
 pub enum Notice {
     Commands(Commands),
     Page {
@@ -126,10 +135,7 @@ pub enum Notice {
         ticket: Arc<RequestTicket>,
         playback: Playback,
         playlist: Vec<PlaylistEntry>,
-        start_position_secs: Option<f64>,
-        chapters: Vec<Chapter>,
-        heat: Vec<HeatRange>,
-        skip: Vec<SkipRange>,
+        timeline: Option<Box<ResolvedTimelineMeta>>,
     },
     Error {
         plugin: Option<String>,

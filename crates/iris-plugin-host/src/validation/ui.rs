@@ -371,7 +371,7 @@ fn validate_widgets_recursive<'a>(
                     finite(f64::from(*h), 8., 1024.)?;
                 }
                 if let Some(aspect) = aspect_ratio {
-                    finite(f64::from(*aspect), 0.1, 10.)?;
+                    numbers(&[*aspect], 0.1, 10.)?;
                 }
                 if let Some(radius) = radius {
                     finite(f64::from(*radius), 0., 64.)?;
@@ -408,9 +408,11 @@ fn validate_widgets_recursive<'a>(
     }
     Ok(())
 }
-fn numbers(values: &[f32], min: f64, max: f64) -> Result<(), ErrorCode> {
+fn numbers(values: &[f32], min: f32, max: f32) -> Result<(), ErrorCode> {
     for value in values {
-        finite((*value).into(), min, max)?;
+        if !value.is_finite() || !(min..=max).contains(value) {
+            return Err(ErrorCode::InvalidArgument);
+        }
     }
     Ok(())
 }

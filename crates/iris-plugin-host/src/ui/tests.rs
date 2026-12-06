@@ -654,17 +654,39 @@ fn attachment_preparation_enforces_format_owner_quota_and_holds_ledger_until_ext
         }),
         Err(ErrorCode::Unsupported)
     ));
-    let huge_blob = Arc::new(Blob::new(&ledger, &access.owner, vec![b'a'; (1 << 20) + 1]).unwrap());
+    assert!(matches!(
+        Blob::new(&ledger, &access.owner, vec![b'a'; (1 << 20) + 1]),
+        Err(ErrorCode::QuotaExceeded)
+    ));
     assert!(matches!(
         access.prepare_attachment(AttachmentSpec {
-            id: "huge-sub".into(),
-            label: "Huge".into(),
+            id: "missing-blob".into(),
+            label: "Missing".into(),
             lang: None,
             subtitle: Some(SubtitleFormat::WebVtt),
             resource: EnhancementResource::Blob { blob: Id(12) },
-            inline_blob: Some(huge_blob),
+            inline_blob: None,
         }),
-        Err(ErrorCode::QuotaExceeded)
+        Err(ErrorCode::StaleHandle)
+    ));
+    let foreign_blob = Arc::new(
+        Blob::new(
+            &ledger,
+            "other-plugin",
+            b"WEBVTT\n\n00:00.000 --> 00:01.000\nForeign\n".to_vec(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        access.prepare_attachment(AttachmentSpec {
+            id: "foreign-blob".into(),
+            label: "Foreign".into(),
+            lang: None,
+            subtitle: Some(SubtitleFormat::WebVtt),
+            resource: EnhancementResource::Blob { blob: Id(13) },
+            inline_blob: Some(foreign_blob),
+        }),
+        Err(ErrorCode::Denied)
     ));
     assert!(matches!(
         access.prepare_attachment(AttachmentSpec {
