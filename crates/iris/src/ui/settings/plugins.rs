@@ -621,28 +621,28 @@ fn render_detail_header(
     } else {
         None
     };
-    let settings_btn = (enabled && matches!(f.info.status, PluginStatus::Ready))
-        .then(|| {
-            f.manifest
-                .and_then(|mf| mf.settings_command_id.clone())
-                .map(|cmd_id| {
-                    let pid = f.info.id.clone();
-                    button(
-                        "plugin-detail-settings",
-                        loc.pick("插件设置", "Settings"),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.overlays.settings_open = false;
-                        this.invoke_plugin_command(&pid, &cmd_id, w, cx);
-                        this.notify_ui(cx);
-                    }))
-                    .into_any_element()
-                })
-        })
-        .flatten();
+    let settings_btn = if enabled && matches!(f.info.status, PluginStatus::Ready) {
+        f.manifest
+            .and_then(|mf| mf.settings_command_id.clone())
+            .map(|cmd_id| {
+                let pid = f.info.id.clone();
+                button(
+                    "plugin-detail-settings",
+                    loc.pick("插件设置", "Settings"),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.overlays.settings_open = false;
+                    this.invoke_plugin_command(&pid, &cmd_id, w, cx);
+                    this.notify_ui(cx);
+                }))
+                .into_any_element()
+            })
+    } else {
+        None
+    };
     let has_actions_row = settings_btn.is_some() || dev_reload.is_some();
 
     surface_card(10., t)

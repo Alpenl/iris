@@ -254,19 +254,27 @@ fn state_list_filters_by_prefix_truncates_at_wire_budget_and_survives_media_swit
     f.executor.window_changed(Id(1), Some(gen_next_ctx));
     assert!(matches!(work_ctx_switch(), Err(ErrorCode::Cancelled)));
 
-    // Wire-budget truncation when 512 long keys exceed MESSAGE_LIMIT - 2048.
+    // 512 max-length valid keys (64 bytes under `iris_api::is_valid_id`) list cleanly within
+    // MESSAGE_LIMIT, and a tight wire budget truncates deterministically with `truncated = true`.
     let big = Fixture::new(BTreeSet::new());
-    let pad = "k".repeat(120);
+    let pad = "k".repeat(60);
     for i in 0..512 {
         big.storage
             .write_state(&format!("{pad}.{i:03}"), Some("v"), &HttpCancel::default())
             .unwrap();
     }
     let listed = big.run(Task::StateList { prefix: None }).unwrap();
-    assert_eq!(listed["truncated"], true);
+    assert_eq!(listed["truncated"], false);
     let keys = listed["keys"].as_array().unwrap();
-    assert!(!keys.is_empty() && keys.len() < 512);
+    assert_eq!(keys.len(), 512);
     assert!(iris_core::bounded_json::encode(&listed, iris_api::v2::MESSAGE_LIMIT - 1024).is_ok());
+
+    let (bounded_keys, truncated) = big
+        .storage
+        .list_state_with_budget(None, 256, &HttpCancel::default())
+        .unwrap();
+    assert!(truncated);
+    assert!(!bounded_keys.is_empty() && bounded_keys.len() < 512);
 }
 
 #[test]

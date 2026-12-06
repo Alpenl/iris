@@ -345,7 +345,7 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             cancel_label: None,
             timer: Some(ViewTimer {
                 action_id: "poll".into(),
-                interval_ms: 500,
+                interval_ms: 249,
             }),
             widgets: vec![],
             width: None,

@@ -117,6 +117,14 @@ impl Storage {
         prefix: Option<&str>,
         cancel: &HttpCancel,
     ) -> Result<(Vec<String>, bool), ErrorCode> {
+        self.list_state_with_budget(prefix, STATE_LIST_WIRE_BUDGET, cancel)
+    }
+    pub(crate) fn list_state_with_budget(
+        &self,
+        prefix: Option<&str>,
+        budget: usize,
+        cancel: &HttpCancel,
+    ) -> Result<(Vec<String>, bool), ErrorCode> {
         let prefix = prefix.unwrap_or("");
         validate_prefix(prefix)?;
         let _memory = self
@@ -133,7 +141,7 @@ impl Storage {
                 continue;
             }
             let entry_cost = key.len() + 3;
-            if used.saturating_add(entry_cost) > STATE_LIST_WIRE_BUDGET {
+            if used.saturating_add(entry_cost) > budget {
                 truncated = true;
                 break;
             }
