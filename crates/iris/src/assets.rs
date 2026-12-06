@@ -339,17 +339,17 @@ mod tests {
         }
         let ver = super::set_theme_icon_overrides(Some(&map));
         assert_eq!(
-            super::custom_icon_path("custom_000").as_deref(),
-            Some(format!("theme-icons/{ver}/custom_000.svg").as_str())
+            super::custom_icon_path("custom_000"),
+            Some(format!("theme-icons/{ver}/custom_000.svg").into())
         );
         assert_eq!(
-            super::custom_icon_path("custom_127").as_deref(),
-            Some(format!("theme-icons/{ver}/custom_127.svg").as_str())
+            super::custom_icon_path("custom_127"),
+            Some(format!("theme-icons/{ver}/custom_127.svg").into())
         );
         assert_eq!(super::custom_icon_path("custom_128"), None);
         assert_eq!(
-            super::custom_icon_path("play").as_deref(),
-            Some("icons/play.svg")
+            super::custom_icon_path("play"),
+            Some("icons/play.svg".into())
         );
         assert_eq!(
             Assets

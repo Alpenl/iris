@@ -1001,17 +1001,14 @@ mod tests {
             variants: Vec::new(),
         };
         assert_eq!(
-            item_meta(&base(Some("1080p"), Some(125.0))).as_deref(),
-            Some("1080p · 02:05")
+            item_meta(&base(Some("1080p"), Some(125.0))),
+            Some("1080p · 02:05".into())
         );
         assert_eq!(
-            item_meta(&base(Some("Author"), None)).as_deref(),
-            Some("Author")
+            item_meta(&base(Some("Author"), None)),
+            Some("Author".into())
         );
-        assert_eq!(
-            item_meta(&base(None, Some(3661.0))).as_deref(),
-            Some("1:01:01")
-        );
+        assert_eq!(item_meta(&base(None, Some(3661.0))), Some("1:01:01".into()));
         assert_eq!(item_meta(&base(Some("  "), Some(0.0))), None);
     }
 }
