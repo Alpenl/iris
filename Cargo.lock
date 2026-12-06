@@ -2788,7 +2788,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iris"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "cocoa",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "iris-app"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "futures",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "iris-base"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "base64",
@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "iris-core"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "base64",
@@ -2882,32 +2882,32 @@ dependencies = [
 
 [[package]]
 name = "iris-example-virtual-audio"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "iris-plugin-sdk",
 ]
 
 [[package]]
 name = "iris-example-watch-stats"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "iris-plugin-sdk",
 ]
 
 [[package]]
 name = "iris-mpv"
-version = "0.0.13"
+version = "0.0.14"
 
 [[package]]
 name = "iris-plugin-guides"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "iris-plugin-sdk",
 ]
 
 [[package]]
 name = "iris-plugin-host"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "aes",
  "anyhow",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "iris-api",
  "serde",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-webdav"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "base64",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "iris-updater"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "base64",

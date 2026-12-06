@@ -6,6 +6,27 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.14] — 2026-12-06
+
+### Changed
+- **Settings → Plugins Redesign (#128)**:
+  - Split the single long plugins page into Installed / Discover / Permissions sub-pages; each installed plugin is a compact row that opens a detail page (contributions, GitHub source & updates, granted permissions, diagnostics, removal).
+- **Grouped Sources Sidebar & Playback/Tracks Sub-Tabs**:
+  - Compacted the Sources sidebar into grouped sections (`Quick Open → Connected Sources → Bookmarks → collapsed Recent (N)`) with hover-only row actions, and split the Playback and Tracks settings pages into sub-tabs.
+  - Merged the Queue header into a single action bar with hover-only row actions; Files filter tabs gained tooltips, hide `0` counts, and show distinct empty states (no folder / loading / error + Retry / no matches + Reset Filter).
+
+### Fixed
+- **Community Directory Installs**:
+  - Fixed installing plugins from the community directory and expanded `examples/registry.json` to 9 entries.
+- **Play Queue Auto-Advance on EOF (#131)**:
+  - Items inside a non-empty play queue now advance on end-of-file according to the queue order (`Sequential` / `RepeatAll` / `Shuffle`) even when the global end-of-file action is `Pause`; single-file loop and non-queue files keep their existing behavior.
+- **Remote Search & Pagination (#131)**:
+  - Server-side plugin search results are no longer re-filtered locally (multi-word queries kept their hits), clearing search re-browses the normal feed, and automatic load-more no longer loops while a filter or search is active; scroll position resets on folder, filter and search changes.
+- **Sidebar Scrollbar & Plugin Controls (#131)**:
+  - The left-docked sidebar's resize handle no longer overlaps and hijacks the list scrollbar; plugin sliders keep dragging after the pointer leaves the track; long plugin list items, link URLs and pill buttons now ellipsize instead of overflowing.
+
+---
+
 ## [v0.0.13] — 2026-12-04
 
 ### Added
