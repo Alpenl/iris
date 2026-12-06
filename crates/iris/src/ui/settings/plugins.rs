@@ -628,7 +628,7 @@ fn render_detail_header(
                 let pid = f.info.id.clone();
                 button(
                     "plugin-detail-settings",
-                    loc.pick("插件设置", "Settings"),
+                    s_ws::plugin_settings_btn(loc),
                     ButtonVariant::Secondary,
                     ButtonSize::Sm,
                     t,

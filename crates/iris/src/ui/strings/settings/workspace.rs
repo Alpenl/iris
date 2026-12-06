@@ -263,6 +263,10 @@ pub(in crate::ui) const fn plugin_remove_hint(loc: UiLocale) -> &'static str {
     )
 }
 
+pub(in crate::ui) const fn plugin_settings_btn(loc: UiLocale) -> &'static str {
+    loc.pick("插件设置", "Settings")
+}
+
 pub(in crate::ui) const fn plugin_remove_btn(loc: UiLocale) -> &'static str {
     loc.pick("删除…", "Remove…")
 }
