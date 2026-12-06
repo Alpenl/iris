@@ -262,11 +262,11 @@ impl WindowShell {
         if !self.app.take_plugin_modal_focus_pending() {
             return;
         }
-        let modal = self.app.plugins().active_modal();
-        if modal.is_some() {
+        if self.app.plugins().active_modal().is_some() {
             self.close_app_menu();
             self.overlays.close_all();
         }
+        let modal = self.app.plugins().active_modal();
         let focus_input = self.text_inputs.sync_plugin_modal(modal);
         let current_modal_input = modal.is_some()
             && self
