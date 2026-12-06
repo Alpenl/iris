@@ -427,9 +427,8 @@ fn fullscreen_name_chip(
 ) -> Div {
     let mono_font = ThemeFonts::of(cx).mono;
     let chip = div()
-        .absolute()
-        .top(px(FLOAT_GAP))
-        .max_w(px(520.))
+        .max_w_full()
+        .min_w(px(0.))
         .h(t.control_h_md)
         .px(px(10.))
         .flex()
@@ -441,6 +440,7 @@ fn fullscreen_name_chip(
         .border_color(t.line)
         .child(
             div()
+                .flex_1()
                 .min_w(px(0.))
                 .line_clamp(1)
                 .text_ellipsis()
@@ -458,10 +458,17 @@ fn fullscreen_name_chip(
                     .child(info),
             )
         });
+    let wrap = div().max_w(px(520.)).min_w(px(0.)).flex().child(chip);
+    let container = div()
+        .absolute()
+        .top(px(FLOAT_GAP))
+        .left(px(FLOAT_GAP))
+        .right(px(FLOAT_GAP))
+        .flex();
     if dir_side == Side::Left {
-        chip.right(px(FLOAT_GAP))
+        container.justify_end().child(wrap)
     } else {
-        chip.left(px(FLOAT_GAP))
+        container.justify_start().child(wrap)
     }
 }
 
@@ -546,12 +553,7 @@ pub(in crate::ui) fn render_viewport(
     let panning = vp.drag_origin.is_some();
     let show_empty =
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
-    let show_filmstrip = kind == Some(Kind::Photo)
-        && m.settings().photo_filmstrip
-        && (!m.auto_hide_chrome_active() || chrome_visible)
-        && session
-            .current()
-            .is_some_and(|cur| m.catalog().photo_paths().iter().any(|p| p == cur));
+    let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
     let dir_popup_open = m.overlays.dir_popup.is_open();
@@ -640,7 +642,7 @@ pub(in crate::ui) fn render_viewport(
         })
         .when(show_filmstrip, |d| {
             d.children(super::viewport_cards::render_photo_filmstrip(
-                model, fullscreen, t, cx,
+                model, fullscreen, window, t, cx,
             ))
         })
         .when(fullscreen && dir_popup_open, |d| {

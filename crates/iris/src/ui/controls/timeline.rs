@@ -540,8 +540,14 @@ fn render_timeline_impl(
         })
         .flatten();
 
-    let plugin_ranges =
-        super::super::plugin_runtime::timeline::plugin_timeline_ranges(model, duration, t, cx);
+    let plugin_ranges = super::super::plugin_runtime::timeline::plugin_timeline_ranges(
+        model,
+        duration,
+        track_top,
+        track_top + track,
+        t,
+        cx,
+    );
 
     let root = if is_inline {
         div()

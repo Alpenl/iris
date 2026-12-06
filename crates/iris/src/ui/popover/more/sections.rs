@@ -2,7 +2,7 @@
 //! "More" popover.
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::playback::video_eq_profile_label_for;
@@ -18,19 +18,37 @@ use crate::ui::actions::{
 };
 use crate::ui::controls::DockOverflowControl;
 use crate::ui::kit::form::{chip_button, stepper_for};
+use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::modal::menu_row;
 use crate::ui::kit::{hbetween, hstack, icon, vstack};
 use crate::ui::state::PopoverKind;
 use crate::ui::views::model_listener;
 
-pub(super) fn render_overflow_section(
+fn take_kb_focus(focused_ix: Option<usize>, entry_ix: &mut usize) -> bool {
+    let cur = *entry_ix;
+    *entry_ix += 1;
+    focused_ix == Some(cur)
+}
+
+fn wrap_row(row: impl IntoElement) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(4.))
+        .py(px(1.))
+        .child(row)
+        .into_any_element()
+}
+
+pub(super) fn render_overflow_rows(
     model: &Entity<WindowShell>,
     overflow: &[DockOverflowControl],
+    focused_ix: Option<usize>,
+    entry_ix: &mut usize,
     t: ThemeTokens,
     cx: &App,
-) -> Option<AnyElement> {
+) -> Vec<AnyElement> {
     if overflow.is_empty() {
-        return None;
+        return Vec::new();
     }
     let m = model.read(cx);
     let loc = m.ui_locale();
@@ -45,78 +63,118 @@ pub(super) fn render_overflow_section(
     for &ctrl in overflow {
         match ctrl {
             DockOverflowControl::Subtitles => {
-                rows.push(
-                    menu_row(
-                        "ov-subs",
-                        Some(Icon::Subtitles),
-                        loc.pick("字幕与时间偏移…", "Subtitles & Delay…"),
-                        m.key_hint("cycle_sub"),
-                        state.subs_visible,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-subs",
+                            Some(Icon::Subtitles),
+                            loc.pick("字幕与时间偏移…", "Subtitles & Delay…"),
+                            m.key_hint("cycle_sub"),
+                            state.subs_visible,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.overlays.popover = Some(PopoverKind::Subtitles);
                         this.overlays.popover_index = None;
+                        this.overlays.reset_menu_scroll();
                         this.notify_ui(cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::AudioTrack => {
-                rows.push(
-                    menu_row(
-                        "ov-audio",
-                        Some(Icon::Audio),
-                        loc.pick("音轨与输出设备…", "Audio Tracks & Output…"),
-                        m.key_hint("cycle_audio"),
-                        false,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-audio",
+                            Some(Icon::Audio),
+                            loc.pick("音轨与输出设备…", "Audio Tracks & Output…"),
+                            m.key_hint("cycle_audio"),
+                            false,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.overlays.popover = Some(PopoverKind::Audio);
                         this.overlays.popover_index = None;
+                        this.overlays.reset_menu_scroll();
                         this.notify_ui(cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::Speed => {
+                let kb = take_kb_focus(focused_ix, entry_ix);
                 let lbl = format!(
                     "{} ({:.2}×)…",
                     loc.pick("播放速度", "Playback Speed"),
                     state.speed
                 );
-                rows.push(
-                    menu_row(
-                        "ov-speed",
-                        Some(Icon::Sliders),
-                        lbl,
-                        m.key_hint("speed_up"),
-                        (state.speed - 1.0).abs() > 0.001,
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-speed",
+                            Some(Icon::Sliders),
+                            lbl,
+                            m.key_hint("speed_up"),
+                            (state.speed - 1.0).abs() > 0.001,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.overlays.popover = Some(PopoverKind::Speed);
                         this.overlays.popover_index = None;
+                        this.overlays.reset_menu_scroll();
                         this.notify_ui(cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
+            }
+            DockOverflowControl::StreamVariant => {
+                if let Some(var_label) = super::active_stream_variant_label(m) {
+                    let kb = take_kb_focus(focused_ix, entry_ix);
+                    let lbl = format!("{} ({var_label})…", loc.pick("清晰度", "Quality"));
+                    rows.push(wrap_row(
+                        with_kb_focus_ring(
+                            menu_row("ov-variants", Some(Icon::Layers), lbl, None, false, t, cx),
+                            kb,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            |this, _, _, cx| {
+                                this.overlays.popover = Some(PopoverKind::Variants);
+                                this.overlays.popover_index = None;
+                                this.overlays.reset_menu_scroll();
+                                this.notify_ui(cx);
+                            },
+                        )),
+                    ));
+                }
             }
             DockOverflowControl::Volume => {
+                let kb = take_kb_focus(focused_ix, entry_ix);
                 let muted = state.muted;
                 let disp = if muted {
                     loc.pick("静音", "Muted").to_string()
                 } else {
                     format!("{:.0}%", state.volume)
                 };
-                rows.push(
+                rows.push(wrap_row(with_kb_focus_ring(
                     hbetween(8.)
+                        .id("ov-vol-row")
                         .w_full()
                         .flex_wrap()
+                        .rounded(t.radius_sm)
                         .px(px(6.))
                         .py(px(3.))
                         .child(
@@ -136,6 +194,7 @@ pub(super) fn render_overflow_section(
                                 ))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w(px(0.))
                                         .line_clamp(1)
                                         .text_ellipsis()
@@ -158,182 +217,239 @@ pub(super) fn render_overflow_section(
                             model_listener(model, |this, _, w, cx| {
                                 this.toggle_mute(&ToggleMute, w, cx);
                             }),
-                        ))
-                        .into_any_element(),
-                );
+                        )),
+                    kb,
+                    t,
+                )));
             }
             DockOverflowControl::Loop => {
-                rows.push(
-                    menu_row(
-                        "ov-loop",
-                        Some(Icon::Repeat),
-                        if state.loop_file {
-                            loc.pick("关闭单曲循环", "Disable Loop")
-                        } else {
-                            loc.pick("单曲循环", "Loop")
-                        },
-                        m.key_hint("toggle_loop"),
-                        state.loop_file,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-loop",
+                            Some(Icon::Repeat),
+                            if state.loop_file {
+                                loc.pick("关闭单曲循环", "Disable Loop")
+                            } else {
+                                loc.pick("单曲循环", "Loop")
+                            },
+                            m.key_hint("toggle_loop"),
+                            state.loop_file,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.toggle_loop(&ToggleLoop, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::Favorite => {
-                rows.push(
-                    menu_row(
-                        "ov-fav",
-                        Some(if is_fav { Icon::StarFill } else { Icon::Star }),
-                        if is_fav {
-                            loc.pick("取消收藏", "Remove Favorite")
-                        } else {
-                            loc.pick("收藏", "Favorite")
-                        },
-                        m.key_hint("toggle_favorite"),
-                        is_fav,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-fav",
+                            Some(if is_fav { Icon::StarFill } else { Icon::Star }),
+                            if is_fav {
+                                loc.pick("取消收藏", "Remove Favorite")
+                            } else {
+                                loc.pick("收藏", "Favorite")
+                            },
+                            m.key_hint("toggle_favorite"),
+                            is_fav,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.toggle_favorite(&ToggleFavorite, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::MediaInfo => {
-                rows.push(
-                    menu_row(
-                        "ov-info",
-                        Some(Icon::Info),
-                        crate::ui::strings::chrome::media_info_label(loc),
-                        m.key_hint("toggle_info"),
-                        m.overlays.info_open,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-info",
+                            Some(Icon::Info),
+                            crate::ui::strings::chrome::media_info_label(loc),
+                            m.key_hint("toggle_info"),
+                            m.overlays.info_open,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.overlays.popover = None;
                         this.toggle_info(&ToggleInfo, w, cx);
                         this.notify_ui(cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
+            }
+            DockOverflowControl::PluginToolbar => {
+                let buttons: Vec<(String, iris_api::ToolbarButton)> = m
+                    .plugins()
+                    .toolbar_buttons()
+                    .into_iter()
+                    .map(|(pid, b)| (pid.to_string(), b.clone()))
+                    .collect();
+                for (pid, btn) in buttons {
+                    let kb = take_kb_focus(focused_ix, entry_ix);
+                    let glyph = btn
+                        .icon
+                        .as_deref()
+                        .and_then(Icon::from_name)
+                        .or(Some(Icon::Puzzle));
+                    let stable_id = SharedString::from(format!("ov-plugin-tb:{pid}:{}", btn.id));
+                    let act = btn.action_id;
+                    rows.push(wrap_row(
+                        with_kb_focus_ring(
+                            menu_row(
+                                stable_id,
+                                glyph,
+                                btn.label,
+                                None,
+                                btn.active || btn.accent,
+                                t,
+                                cx,
+                            ),
+                            kb,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                this.overlays.popover = None;
+                                this.overlays.popover_index = None;
+                                this.invoke_plugin_action(&pid, &act, w, cx);
+                            },
+                        )),
+                    ));
+                }
             }
             DockOverflowControl::PhotoFit => {
-                rows.push(
-                    menu_row(
-                        "ov-fit",
-                        Some(Icon::Fit),
-                        loc.pick("适应窗口", "Fit to Window"),
-                        m.key_hint("fit_image"),
-                        !m.active().image.zoomed(),
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-fit",
+                            Some(Icon::Fit),
+                            loc.pick("适应窗口", "Fit to Window"),
+                            m.key_hint("fit_image"),
+                            !m.active().image.zoomed(),
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.fit_image(&FitImage, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::PhotoActualSize => {
-                rows.push(
-                    menu_row(
-                        "ov-actual",
-                        None,
-                        loc.pick("原始大小 (1:1)", "Actual Size (1:1)"),
-                        m.key_hint("toggle_image_size"),
-                        false,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-actual",
+                            None,
+                            loc.pick("原始大小 (1:1)", "Actual Size (1:1)"),
+                            m.key_hint("toggle_image_size"),
+                            false,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.toggle_image_size(&ToggleImageSize, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::PhotoRotateCw => {
-                rows.push(
-                    menu_row(
-                        "ov-rot",
-                        Some(Icon::Rotate),
-                        crate::ui::strings::actions::action_title(loc, "rotate_cw"),
-                        m.key_hint("rotate_cw"),
-                        false,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-rot",
+                            Some(Icon::Rotate),
+                            crate::ui::strings::actions::action_title(loc, "rotate_cw"),
+                            m.key_hint("rotate_cw"),
+                            false,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.rotate_cw(&RotateCw, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::PhotoFlipH => {
-                rows.push(
-                    menu_row(
-                        "ov-hflip",
-                        Some(Icon::FlipH),
-                        crate::ui::strings::actions::action_title(loc, "toggle_hflip"),
-                        m.key_hint("toggle_hflip"),
-                        hflip,
+                let kb = take_kb_focus(focused_ix, entry_ix);
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-hflip",
+                            Some(Icon::FlipH),
+                            crate::ui::strings::actions::action_title(loc, "toggle_hflip"),
+                            m.key_hint("toggle_hflip"),
+                            hflip,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.toggle_hflip(&ToggleHFlip, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
             DockOverflowControl::PhotoFilmstrip => {
+                let kb = take_kb_focus(focused_ix, entry_ix);
                 let on = m.settings().photo_filmstrip;
-                rows.push(
-                    menu_row(
-                        "ov-filmstrip",
-                        Some(Icon::Filmstrip),
-                        if on {
-                            loc.pick("隐藏缩略图条", "Hide Filmstrip")
-                        } else {
-                            loc.pick("显示缩略图条", "Show Filmstrip")
-                        },
-                        m.key_hint("toggle_filmstrip"),
-                        on,
+                rows.push(wrap_row(
+                    with_kb_focus_ring(
+                        menu_row(
+                            "ov-filmstrip",
+                            Some(Icon::Filmstrip),
+                            if on {
+                                loc.pick("隐藏缩略图条", "Hide Filmstrip")
+                            } else {
+                                loc.pick("显示缩略图条", "Show Filmstrip")
+                            },
+                            m.key_hint("toggle_filmstrip"),
+                            on,
+                            t,
+                            cx,
+                        ),
+                        kb,
                         t,
-                        cx,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
                         this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
-                    }))
-                    .into_any_element(),
-                );
+                    })),
+                ));
             }
         }
     }
 
-    Some(
-        vstack(2.)
-            .w_full()
-            .p(px(4.))
-            .border_b_1()
-            .border_color(t.line)
-            .child(
-                div()
-                    .px(px(6.))
-                    .pt(px(2.))
-                    .pb(px(2.))
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("折叠控制项", "Overflow Controls")),
-            )
-            .children(rows)
-            .into_any_element(),
-    )
+    rows
 }
 
 pub(super) fn render_eq_section(
@@ -356,6 +472,7 @@ pub(super) fn render_eq_section(
                 .child(icon(Icon::Sliders, 12., t.text_faint))
                 .child(
                     div()
+                        .flex_1()
                         .min_w(px(0.))
                         .line_clamp(1)
                         .text_ellipsis()

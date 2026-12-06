@@ -110,12 +110,11 @@ pub(in crate::ui) fn toggle(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(
-            div()
-                .size(px(14.))
-                .rounded(t.radius_sm)
-                .bg(if on { t.text } else { t.text_dim }),
-        )
+        .child(div().size(px(14.)).rounded(t.radius_sm).bg(if on {
+            t.window_bg
+        } else {
+            t.text_dim
+        }))
 }
 
 pub(in crate::ui) fn check_indicator(checked: bool, size: f32, t: ThemeTokens) -> Div {
@@ -129,7 +128,9 @@ pub(in crate::ui) fn check_indicator(checked: bool, size: f32, t: ThemeTokens) -
         .border_1()
         .border_color(if checked { t.accent } else { t.line_strong })
         .bg(if checked { t.accent } else { t.window_bg })
-        .when(checked, |d| d.child(icon(Icon::Check, size - 4., t.text)))
+        .when(checked, |d| {
+            d.child(icon(Icon::Check, size - 4., t.window_bg))
+        })
 }
 
 pub(in crate::ui) fn checkbox(

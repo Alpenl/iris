@@ -14,8 +14,8 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
 use super::WindowShell;
-use super::kit::badge_pill;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
+use super::kit::{badge_pill, hstack};
 use super::state::{BuiltinDialog, SettingsTab};
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -799,23 +799,29 @@ pub(super) fn render_command_palette(
                                         .flex_col()
                                         .gap(px(2.))
                                         .child(
-                                            div()
-                                                .min_w(px(0.))
-                                                .line_clamp(1)
-                                                .text_ellipsis()
-                                                .text_size(t.text_md)
-                                                .text_color(t.text)
-                                                .child(entry.title),
-                                        )
-                                        .when_some(entry.subtitle, |d, sub| {
-                                            d.child(
+                                            hstack(0.).w_full().child(
                                                 div()
+                                                    .flex_1()
                                                     .min_w(px(0.))
                                                     .line_clamp(1)
                                                     .text_ellipsis()
-                                                    .text_size(t.text_xs)
-                                                    .text_color(t.text_dim)
-                                                    .child(sub),
+                                                    .text_size(t.text_md)
+                                                    .text_color(t.text)
+                                                    .child(entry.title),
+                                            ),
+                                        )
+                                        .when_some(entry.subtitle, |d, sub| {
+                                            d.child(
+                                                hstack(0.).w_full().child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .line_clamp(1)
+                                                        .text_ellipsis()
+                                                        .text_size(t.text_xs)
+                                                        .text_color(t.text_dim)
+                                                        .child(sub),
+                                                ),
                                             )
                                         }),
                                 )

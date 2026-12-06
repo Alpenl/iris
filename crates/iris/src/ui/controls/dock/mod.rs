@@ -27,10 +27,12 @@ pub(in crate::ui) enum DockOverflowControl {
     Subtitles,
     AudioTrack,
     Speed,
+    StreamVariant,
     Loop,
     Volume,
     Favorite,
     MediaInfo,
+    PluginToolbar,
     PhotoFit,
     PhotoActualSize,
     PhotoRotateCw,
@@ -43,6 +45,7 @@ pub(in crate::ui) enum DockOverflowControl {
 pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) compact: bool,
     pub(in crate::ui) show_time_total: bool,
+    pub(in crate::ui) show_dual_extras: bool,
     pub(in crate::ui) show_subtitles: bool,
     pub(in crate::ui) show_audio_track: bool,
     pub(in crate::ui) show_audio_lang: bool,
@@ -63,6 +66,28 @@ pub(in crate::ui) struct DockVisibility {
 }
 
 impl DockVisibility {
+    pub(in crate::ui) fn for_scaled_width(
+        avail_w: f32,
+        ui_scale: f32,
+        kind: Kind,
+        style: ResolvedChromeStyle,
+    ) -> Self {
+        let scale = if ui_scale.is_finite() {
+            ui_scale.clamp(
+                iris_core::settings::MIN_UI_FONT_SCALE,
+                iris_core::settings::MAX_UI_FONT_SCALE,
+            )
+        } else {
+            1.0
+        };
+        let norm_w = if avail_w.is_finite() {
+            avail_w.max(0.) / scale
+        } else {
+            0.
+        };
+        Self::for_width(norm_w, kind, style)
+    }
+
     pub(in crate::ui) fn for_width(avail_w: f32, kind: Kind, style: ResolvedChromeStyle) -> Self {
         let w = if avail_w.is_finite() {
             avail_w.max(0.)
@@ -70,22 +95,30 @@ impl DockVisibility {
             0.
         };
         let floating = style == ResolvedChromeStyle::Floating;
+        let dual_row = style == ResolvedChromeStyle::DualRow;
         let compact = w < 620. || floating;
         match kind {
             Kind::Video => Self {
                 compact,
                 show_time_total: w >= 540. || floating,
+                show_dual_extras: dual_row && w >= 780.,
                 show_subtitles: w >= 520.,
                 show_audio_track: w >= 560.,
-                show_audio_lang: w >= 860. && !floating,
+                show_audio_lang: w >= if dual_row { 920. } else { 860. } && !floating,
                 show_speed: w >= 600.,
                 show_loop: w >= 680.,
                 show_volume_bars: w >= 640.,
-                show_favorite: w >= 760.,
-                show_info: w >= 900.,
-                show_plugin_status: w >= 760.,
-                show_plugin_toolbar: w >= 520.,
-                show_stream_variant: w >= 540.,
+                show_favorite: w >= if dual_row { 840. } else { 760. },
+                show_info: w >= if dual_row { 960. } else { 900. },
+                show_plugin_status: if floating {
+                    w >= 660.
+                } else if dual_row {
+                    w >= 900.
+                } else {
+                    w >= 760.
+                },
+                show_plugin_toolbar: if floating { w >= 540. } else { w >= 620. },
+                show_stream_variant: w >= 560.,
                 show_photo_zoom_pct: false,
                 show_photo_fit: false,
                 show_photo_actual: false,
@@ -96,6 +129,7 @@ impl DockVisibility {
             Kind::Audio => Self {
                 compact,
                 show_time_total: w >= 520. || floating,
+                show_dual_extras: false,
                 show_subtitles: false,
                 show_audio_track: w >= 520.,
                 show_audio_lang: false,
@@ -104,8 +138,8 @@ impl DockVisibility {
                 show_volume_bars: w >= 600.,
                 show_favorite: w >= 700.,
                 show_info: w >= 840.,
-                show_plugin_status: w >= 720.,
-                show_plugin_toolbar: w >= 520.,
+                show_plugin_status: if floating { w >= 640. } else { w >= 720. },
+                show_plugin_toolbar: if floating { w >= 520. } else { w >= 580. },
                 show_stream_variant: w >= 540.,
                 show_photo_zoom_pct: false,
                 show_photo_fit: false,
@@ -117,6 +151,7 @@ impl DockVisibility {
             Kind::Photo => Self {
                 compact,
                 show_time_total: false,
+                show_dual_extras: false,
                 show_subtitles: false,
                 show_audio_track: false,
                 show_audio_lang: false,
@@ -125,8 +160,8 @@ impl DockVisibility {
                 show_volume_bars: false,
                 show_favorite: w >= 720.,
                 show_info: w >= 860.,
-                show_plugin_status: w >= 780.,
-                show_plugin_toolbar: w >= 520.,
+                show_plugin_status: if floating { w >= 660. } else { w >= 780. },
+                show_plugin_toolbar: if floating { w >= 520. } else { w >= 560. },
                 show_stream_variant: false,
                 show_photo_zoom_pct: w >= 540.,
                 show_photo_fit: w >= 560.,
@@ -159,18 +194,22 @@ impl DockVisibility {
                 (self.show_subtitles, DockOverflowControl::Subtitles),
                 (self.show_audio_track, DockOverflowControl::AudioTrack),
                 (self.show_speed, DockOverflowControl::Speed),
+                (self.show_stream_variant, DockOverflowControl::StreamVariant),
                 (self.show_volume_bars, DockOverflowControl::Volume),
                 (self.show_loop, DockOverflowControl::Loop),
                 (self.show_favorite, DockOverflowControl::Favorite),
                 (self.show_info, DockOverflowControl::MediaInfo),
+                (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
             ],
             Kind::Audio => &[
                 (self.show_audio_track, DockOverflowControl::AudioTrack),
                 (self.show_speed, DockOverflowControl::Speed),
+                (self.show_stream_variant, DockOverflowControl::StreamVariant),
                 (self.show_volume_bars, DockOverflowControl::Volume),
                 (self.show_loop, DockOverflowControl::Loop),
                 (self.show_favorite, DockOverflowControl::Favorite),
                 (self.show_info, DockOverflowControl::MediaInfo),
+                (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
             ],
             Kind::Photo => &[
                 (self.show_photo_fit, DockOverflowControl::PhotoFit),
@@ -183,6 +222,7 @@ impl DockVisibility {
                 ),
                 (self.show_favorite, DockOverflowControl::Favorite),
                 (self.show_info, DockOverflowControl::MediaInfo),
+                (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
             ],
         };
         pairs
@@ -391,19 +431,21 @@ pub(super) fn render_time_readout(
         .items_center()
         .gap(px(4.))
         .rounded(t.radius_sm)
-        .cursor_pointer()
-        .hover(|s| s.bg(t.hover))
         .font_family(mono_font)
         .text_size(t.text_sm)
         .whitespace_nowrap()
-        .tooltip(tip(
-            loc.pick("点击切换剩余 / 总时长", "Toggle Remaining / Total"),
-            None,
-        ))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.chrome.show_remaining = !this.chrome.show_remaining;
-            this.notify_ui(cx);
-        }))
+        .when(show_total, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(t.hover))
+                .tooltip(tip(
+                    loc.pick("点击切换剩余 / 总时长", "Toggle Remaining / Total"),
+                    None,
+                ))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.chrome.show_remaining = !this.chrome.show_remaining;
+                    this.notify_ui(cx);
+                }))
+        })
         .child(
             div()
                 .flex_none()
@@ -497,8 +539,8 @@ pub(super) fn render_more_button(
     };
     let btn = icon_button(("more", usize::from(more_pop)), Icon::More, more_pop, t)
         .tooltip(tip(more_tip, None))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::More, cx);
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_popover(PopoverKind::More, w, cx);
         }));
     anchor_wrap(slot, btn).into_any_element()
 }

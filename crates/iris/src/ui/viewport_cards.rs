@@ -3,17 +3,18 @@
 
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
+use iris_core::settings::ResolvedChromeStyle;
 
 use super::WindowShell;
-use super::actions::OpenFile;
-use super::kit::{badge_pill, icon};
+use super::actions::{OpenCommandPalette, OpenFile};
+use super::kit::{badge_pill, hstack, icon};
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -93,14 +94,17 @@ pub(super) fn render_audio_card(
                         .child(icon(Icon::Music, 22., t.accent)),
                 )
                 .child(
-                    div()
-                        .max_w_full()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .text_size(t.text_lg)
-                        .text_color(t.text)
-                        .child(name),
+                    hstack(0.).w_full().child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_center()
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .text_size(t.text_lg)
+                            .text_color(t.text)
+                            .child(name),
+                    ),
                 )
                 .child(
                     div()
@@ -132,6 +136,7 @@ pub(super) fn render_empty_state(
         .collect();
     let open_local_key = m.key_hint("open_file");
     let open_url_key = m.key_hint("open_url");
+    let palette_key = m.key_hint("open_palette");
     let confirm_recent = m.is_confirming("clear-recent");
     let mono_font = ThemeFonts::of(cx).mono;
 
@@ -142,6 +147,8 @@ pub(super) fn render_empty_state(
                    key: Option<SharedString>| {
         div()
             .id(id)
+            .flex_none()
+            .whitespace_nowrap()
             .h(t.control_h_md)
             .px(px(12.))
             .flex()
@@ -175,204 +182,308 @@ pub(super) fn render_empty_state(
 
     div()
         .absolute()
-        .size_full()
-        .px(px(24.))
+        .inset_0()
         .bg(t.window_bg)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(14.))
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .text_size(t.text_lg)
-                .text_color(t.text_dim)
-                .text_center()
-                .child(loc.pick(
-                    "拖入本地媒体 / 文件夹，或连接网络流与远程数据源",
-                    "Drop local media or folders, or connect a network stream or remote source",
-                )),
-        )
-        .child(
-            div()
+                .id("empty-state-scroll")
+                .size_full()
+                .overflow_y_scroll()
                 .flex()
-                .flex_wrap()
-                .justify_center()
-                .items_center()
-                .gap(px(8.))
+                .flex_col()
                 .child(
-                    cta_btn(
-                        "open-file",
-                        Icon::FolderOpen,
-                        false,
-                        super::strings::actions::action_title(loc, "open_file"),
-                        open_local_key,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.open_file(&OpenFile, w, cx);
-                    })),
-                )
-                .child(
-                    cta_btn(
-                        "open-remote-stream",
-                        Icon::Globe,
-                        true,
-                        super::strings::chrome::open_stream_label(loc),
-                        open_url_key,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-                    })),
-                ),
-        )
-        .child(
-            div()
-                .id("browse-sources-link")
-                .px(px(8.))
-                .py(px(2.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .cursor_pointer()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .hover(|s| s.text_color(t.text))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(Icon::Bookmark, 11., t.text_faint))
-                .child(loc.pick(
-                    "管理 WebDAV / 云盘 / 插件数据源 →",
-                    "Manage WebDAV / Cloud / Plugin Sources →",
-                ))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.set_sidebar_mode(SidebarMode::Sources, cx);
-                })),
-        )
-        .when(!recents.is_empty(), |d| {
-            d.child(
-                div()
-                    .mt(px(4.))
-                    .w(px(560.))
-                    .max_w(gpui::relative(0.88))
-                    .rounded(t.radius_lg)
-                    .overflow_hidden()
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.line)
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .min_h(px((f32::from(t.row_h) + 4.).max(32.)))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .border_b_1()
-                            .border_color(t.line)
-                            .child(
-                                div()
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text_dim)
-                                    .child(loc.pick("最近打开", "Recent")),
-                            )
-                            .child(
-                                div()
-                                    .id("clear-recent")
-                                    .text_size(t.text_xs)
-                                    .text_color(if confirm_recent {
-                                        t.danger
-                                    } else {
-                                        t.text_faint
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.text_color(if confirm_recent { t.danger } else { t.text })
-                                    })
-                                    .child(if confirm_recent {
-                                        loc.pick("再次点击确认清空", "Click again to clear")
-                                    } else {
-                                        loc.pick("清空", "Clear")
-                                    })
-                                    .on_click(model_listener(model, |this, _, _, cx| {
-                                        if this.confirm_destructive("clear-recent", cx) {
-                                            this.app.clear_recent();
-                                            this.notify_ui(cx);
-                                            let loc = this.ui_locale();
-                                            this.show_toast(
-                                                loc.pick(
-                                                    "已清除最近打开记录",
-                                                    "Cleared recent items",
-                                                ),
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            ),
-                    )
-                    .children(recents.into_iter().enumerate().map(
-                        |(i, (uri, stored_title, label))| {
-                            let (glyph, badge, remote) = match &uri {
-                                MediaUri::Local(p) => {
-                                    let g = match library::kind_of(p) {
-                                        Some(Kind::Video) => Icon::Video,
-                                        Some(Kind::Photo) => Icon::Photo,
-                                        Some(Kind::Audio) => Icon::Music,
-                                        None => Icon::Folder,
-                                    };
-                                    (g, None::<SharedString>, false)
-                                }
-                                MediaUri::Plugin {
-                                    plugin_id,
-                                    source_id,
-                                    ..
-                                } => (
-                                    m.plugin_source_icon(plugin_id, source_id),
-                                    Some(m.plugin_source_badge(plugin_id, source_id)),
-                                    true,
-                                ),
-                                MediaUri::HttpUrl(_) => {
-                                    (Icon::Link, Some(loc.pick("网络流", "Stream").into()), true)
-                                }
-                            };
+                    div()
+                        .w_full()
+                        .my_auto()
+                        .px(px(24.))
+                        .py(px(20.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(
                             div()
-                                .id(("recent-item", i))
-                                .h(px((f32::from(t.row_h) + 4.).max(32.)))
-                                .px(px(12.))
+                                .text_size(t.text_lg)
+                                .text_color(t.text_dim)
+                                .text_center()
+                                .child(loc.pick(
+                                    "拖入本地媒体 / 文件夹，或连接网络流与远程数据源",
+                                    "Drop local media or folders, or connect a network stream or remote source",
+                                )),
+                        )
+                        .child(
+                            div()
                                 .flex()
+                                .flex_wrap()
+                                .justify_center()
                                 .items_center()
-                                .gap(px(10.))
-                                .cursor_pointer()
-                                .text_size(t.text_md)
-                                .text_color(t.text_muted)
-                                .hover(|s| s.bg(t.hover).text_color(t.text))
-                                .child(icon(
-                                    glyph,
-                                    13.,
-                                    if remote { t.accent } else { t.text_faint },
-                                ))
+                                .gap(px(8.))
+                                .child(
+                                    cta_btn(
+                                        "open-file",
+                                        Icon::FolderOpen,
+                                        false,
+                                        super::strings::actions::action_title(loc, "open_file"),
+                                        open_local_key,
+                                    )
+                                    .on_click(model_listener(model, |this, _, w, cx| {
+                                        this.open_file(&OpenFile, w, cx);
+                                    })),
+                                )
+                                .child(
+                                    cta_btn(
+                                        "open-remote-stream",
+                                        Icon::Globe,
+                                        true,
+                                        super::strings::chrome::open_stream_label(loc),
+                                        open_url_key,
+                                    )
+                                    .on_click(model_listener(model, |this, _, w, cx| {
+                                        this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .items_center()
+                                .gap_x(px(14.))
+                                .gap_y(px(4.))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .line_clamp(1)
-                                        .text_ellipsis()
-                                        .child(label),
+                                        .id("browse-sources-link")
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(t.radius_sm)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .text_size(t.text_sm)
+                                        .text_color(t.text_faint)
+                                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(icon(Icon::Bookmark, 11., t.text_faint))
+                                        .child(loc.pick(
+                                            "管理 WebDAV / 云盘 / 插件数据源 →",
+                                            "Manage WebDAV / Cloud / Plugin Sources →",
+                                        ))
+                                        .on_click(model_listener(model, |this, _, _, cx| {
+                                            this.set_sidebar_mode(SidebarMode::Sources, cx);
+                                        })),
                                 )
-                                .when_some(badge, |r, b| r.child(badge_pill(b, false, t, cx)))
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    this.open_media_uri(&uri, stored_title.clone(), cx);
-                                }))
-                        },
-                    )),
-            )
-        })
+                                .child(
+                                    div()
+                                        .id("empty-open-palette")
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(t.radius_sm)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .text_size(t.text_sm)
+                                        .text_color(t.text_faint)
+                                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(icon(Icon::Command, 11., t.text_faint))
+                                        .child(super::strings::actions::action_title(
+                                            loc,
+                                            "open_palette",
+                                        ))
+                                        .when_some(palette_key, |d, k| {
+                                            d.child(
+                                                div()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(t.text_xs)
+                                                    .text_color(t.text_dim)
+                                                    .child(k),
+                                            )
+                                        })
+                                        .on_click(model_listener(model, |this, _, w, cx| {
+                                            this.open_command_palette(&OpenCommandPalette, w, cx);
+                                        })),
+                                ),
+                        )
+                        .when(!recents.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .mt(px(4.))
+                                    .w(px(560.))
+                                    .max_w(gpui::relative(0.88))
+                                    .rounded(t.radius_lg)
+                                    .overflow_hidden()
+                                    .bg(t.panel)
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .flex()
+                                    .flex_col()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .min_h(px((f32::from(t.row_h) + 4.).max(32.)))
+                                            .px(px(12.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .border_b_1()
+                                            .border_color(t.line)
+                                            .child(
+                                                div()
+                                                    .text_size(t.text_sm)
+                                                    .text_color(t.text_dim)
+                                                    .child(loc.pick("最近打开", "Recent")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("clear-recent")
+                                                    .px(px(6.))
+                                                    .py(px(3.))
+                                                    .rounded(t.radius_sm)
+                                                    .text_size(t.text_xs)
+                                                    .text_color(if confirm_recent {
+                                                        t.danger
+                                                    } else {
+                                                        t.text_faint
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(t.hover).text_color(
+                                                            if confirm_recent {
+                                                                t.danger
+                                                            } else {
+                                                                t.text
+                                                            },
+                                                        )
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .child(if confirm_recent {
+                                                        loc.pick(
+                                                            "再次点击确认清空",
+                                                            "Click again to clear",
+                                                        )
+                                                    } else {
+                                                        loc.pick("清空", "Clear")
+                                                    })
+                                                    .on_click(model_listener(
+                                                        model,
+                                                        |this, _, _, cx| {
+                                                            if this.confirm_destructive(
+                                                                "clear-recent",
+                                                                cx,
+                                                            ) {
+                                                                this.app.clear_recent();
+                                                                this.notify_ui(cx);
+                                                                let loc = this.ui_locale();
+                                                                this.show_toast(
+                                                                    loc.pick(
+                                                                        "已清除最近打开记录",
+                                                                        "Cleared recent items",
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .children(recents.into_iter().enumerate().map(
+                                        |(i, (uri, stored_title, label))| {
+                                            let (glyph, badge, remote) = match &uri {
+                                                MediaUri::Local(p) => {
+                                                    let g = match library::kind_of(p) {
+                                                        Some(Kind::Video) => Icon::Video,
+                                                        Some(Kind::Photo) => Icon::Photo,
+                                                        Some(Kind::Audio) => Icon::Music,
+                                                        None => Icon::Folder,
+                                                    };
+                                                    (g, None::<SharedString>, false)
+                                                }
+                                                MediaUri::Plugin {
+                                                    plugin_id,
+                                                    source_id,
+                                                    ..
+                                                } => (
+                                                    m.plugin_source_icon(plugin_id, source_id),
+                                                    Some(
+                                                        m.plugin_source_badge(plugin_id, source_id),
+                                                    ),
+                                                    true,
+                                                ),
+                                                MediaUri::HttpUrl(_) => (
+                                                    Icon::Link,
+                                                    Some(loc.pick("网络流", "Stream").into()),
+                                                    true,
+                                                ),
+                                            };
+                                            div()
+                                                .id(("recent-item", i))
+                                                .h(px((f32::from(t.row_h) + 4.).max(32.)))
+                                                .px(px(12.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .cursor_pointer()
+                                                .text_size(t.text_md)
+                                                .text_color(t.text_muted)
+                                                .hover(|s| s.bg(t.hover).text_color(t.text))
+                                                .child(icon(
+                                                    glyph,
+                                                    13.,
+                                                    if remote { t.accent } else { t.text_faint },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .line_clamp(1)
+                                                        .text_ellipsis()
+                                                        .child(label),
+                                                )
+                                                .when_some(badge, |r, b| {
+                                                    r.child(badge_pill(b, false, t, cx))
+                                                })
+                                                .on_click(model_listener(
+                                                    model,
+                                                    move |this, _, _, cx| {
+                                                        this.open_media_uri(
+                                                            &uri,
+                                                            stored_title.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                        },
+                                    )),
+                            )
+                        }),
+                ),
+        )
+}
+
+pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
+    if !avail_w.is_finite() {
+        return 3;
+    }
+    ((avail_w - 32.) / 60.).floor().clamp(3., 11.) as usize
 }
 
 pub(super) fn render_photo_filmstrip(
     model: &Entity<WindowShell>,
-    _fullscreen: bool,
+    fullscreen: bool,
+    window: &Window,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<impl IntoElement> {
@@ -383,17 +494,29 @@ pub(super) fn render_photo_filmstrip(
     }
     let current = m.playback_view().current();
     let cur_ix = m.catalog().filmstrip_index();
-    const WINDOW: usize = 11;
+    let vp_w = f32::from(window.viewport_size().width);
+    let sidebar_w = if !fullscreen && m.settings().directory_open {
+        m.settings().directory_width
+    } else {
+        0.
+    };
+    let window_len = photo_filmstrip_window_len((vp_w - sidebar_w).max(0.));
     let start = cur_ix
-        .saturating_sub(WINDOW / 2)
-        .min(photos.len().saturating_sub(WINDOW));
-    let slice = &photos[start..(start + WINDOW).min(photos.len())];
+        .saturating_sub(window_len / 2)
+        .min(photos.len().saturating_sub(window_len));
+    let slice = &photos[start..(start + window_len).min(photos.len())];
     let floating_dock = m.floating_dock_active();
     let bottom = if floating_dock && m.chrome.chrome_visible {
-        m.effective_dock_height(t) + 12.
+        let extra = if m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
+            16.
+        } else {
+            12.
+        };
+        m.effective_dock_height(t) + extra
     } else {
         10.
     };
+    let strip_slot = m.chrome.probes.filmstrip_bounds.clone();
     Some(
         div()
             .absolute()
@@ -405,6 +528,7 @@ pub(super) fn render_photo_filmstrip(
             .child(
                 div()
                     .id("photo-filmstrip")
+                    .relative()
                     .p(px(4.))
                     .flex()
                     .items_center()
@@ -415,6 +539,11 @@ pub(super) fn render_photo_filmstrip(
                     .border_color(t.line)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        canvas(move |b, _, _| strip_slot.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
                     .children(slice.iter().enumerate().map(|(offset, path)| {
                         let is_cur = Some(path.as_path()) == current;
                         let p_open = path.clone();

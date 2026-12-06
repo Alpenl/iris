@@ -8,11 +8,12 @@ use gpui::{
 use iris_app::UiLocale;
 use iris_app::playback::{audio_channels_label_for, audio_eq_preset_label_for};
 use iris_core::player::TrackKind;
-use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS};
+use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE};
 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, stepper_for};
-use super::super::kit::list_row::select_row;
+use super::super::kit::list_row::{select_row, with_kb_focus_ring};
+use super::super::kit::tip;
 use super::super::views::model_listener;
 use super::popover_header;
 use crate::theme::ThemeTokens;
@@ -46,14 +47,19 @@ pub(super) fn render_sub_popover(
     let visible = state.subs_visible;
     let delay = state.sub_delay;
     let sub_pos = state.sub_pos;
+    let sub_scale = m.settings().sub_scale;
     let secondary_id = state.secondary_sub.parse::<i64>().ok();
     let secondary_visible = state.secondary_subs_visible;
     let tracks = session.tracks_of(TrackKind::Sub);
-    let has_tracks = !tracks.is_empty();
+    let track_count = tracks.len();
+    let has_tracks = track_count > 0;
+    let focused_ix = m.overlays.popover_index;
+    let scroll_handle = m.overlays.menu_scroll.clone();
     let sub_hint = m.key_hint("cycle_sub");
 
-    let rows = tracks.into_iter().map(|tr| {
+    let rows = tracks.into_iter().enumerate().map(|(ix, tr)| {
         let active = visible && tr.selected;
+        let kb_focused = focused_ix == Some(ix + 1);
         let id = tr.id;
         let is_secondary = secondary_visible && secondary_id == Some(id);
         let label = super::super::strings::chrome::track_label(loc, tr);
@@ -70,7 +76,7 @@ pub(super) fn render_sub_popover(
                         label,
                         None,
                         active,
-                        false,
+                        kb_focused,
                         false,
                         t,
                         cx,
@@ -105,6 +111,17 @@ pub(super) fn render_sub_popover(
                     .text_size(t.text_xs)
                     .text_color(if is_secondary { t.accent } else { t.text_dim })
                     .hover(|s| s.bg(t.hover).text_color(t.text))
+                    .tooltip(tip(
+                        if is_secondary {
+                            loc.pick("取消双语副字幕显示", "Hide secondary subtitle track")
+                        } else {
+                            loc.pick(
+                                "设为双语副字幕（顶部同时显示）",
+                                "Show as secondary subtitle (dual subtitles)",
+                            )
+                        },
+                        None,
+                    ))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         let target = if is_secondary { None } else { Some(id) };
@@ -138,7 +155,7 @@ pub(super) fn render_sub_popover(
                 },
                 None,
                 !visible,
-                false,
+                focused_ix == Some(0),
                 false,
                 t,
                 cx,
@@ -158,8 +175,10 @@ pub(super) fn render_sub_popover(
                 .flex_none()
                 .px(px(10.))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .border_b_1()
                 .border_color(t.line)
                 .child(
@@ -200,8 +219,10 @@ pub(super) fn render_sub_popover(
                 .flex_none()
                 .px(px(10.))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .border_b_1()
                 .border_color(t.line)
                 .child(
@@ -241,11 +262,56 @@ pub(super) fn render_sub_popover(
         )
         .child(
             div()
+                .py(px(6.))
+                .flex_none()
+                .px(px(10.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(loc.pick("字幕缩放", "Scale")),
+                )
+                .child(stepper_for(
+                    "sub-scale",
+                    format!("{sub_scale:.2}×"),
+                    (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
+                    loc,
+                    t,
+                    cx,
+                    model_listener(model, |this, _, _, cx| {
+                        let wb = this.app.step_sub_scale(-0.1);
+                        this.apply_workbench_changes(wb, None, cx);
+                        this.notify_ui(cx);
+                    }),
+                    model_listener(model, |this, _, _, cx| {
+                        let wb = this.app.step_sub_scale(0.1);
+                        this.apply_workbench_changes(wb, None, cx);
+                        this.notify_ui(cx);
+                    }),
+                    model_listener(model, |this, _, _, cx| {
+                        let wb = this.app.reset_sub_scale();
+                        this.apply_workbench_changes(wb, None, cx);
+                        this.notify_ui(cx);
+                    }),
+                )),
+        )
+        .child(
+            div()
                 .id("sub-list")
                 .flex_1()
                 .min_h(px(0.))
                 .max_h(px(180.))
                 .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
                 .py(px(4.))
                 .flex()
                 .flex_col()
@@ -264,7 +330,7 @@ pub(super) fn render_sub_popover(
                     )
                 }),
         )
-        .child(
+        .child(with_kb_focus_ring(
             div()
                 .id("sub-load-external")
                 .flex_none()
@@ -284,7 +350,9 @@ pub(super) fn render_sub_popover(
                     this.prompt_load_subtitles(cx);
                 }))
                 .child(loc.pick("+ 加载外挂字幕…", "+ Load External Subtitle…")),
-        )
+            focused_ix == Some(track_count + 1),
+            t,
+        ))
 }
 
 pub(super) fn render_audio_popover(
@@ -299,11 +367,15 @@ pub(super) fn render_audio_popover(
     let audio_channels = m.settings().audio_channels;
     let audio_eq = m.settings().audio_eq_preset;
     let tracks = session.tracks_of(TrackKind::Audio);
-    let has_tracks = !tracks.is_empty();
+    let track_count = tracks.len();
+    let has_tracks = track_count > 0;
+    let focused_ix = m.overlays.popover_index;
+    let scroll_handle = m.overlays.menu_scroll.clone();
     let audio_hint = m.key_hint("cycle_audio");
 
-    let track_rows = tracks.into_iter().map(|tr| {
+    let track_rows = tracks.into_iter().enumerate().map(|(ix, tr)| {
         let active = tr.selected;
+        let kb_focused = focused_ix == Some(ix);
         let id = tr.id;
         let label = super::super::strings::chrome::track_label(loc, tr);
         select_row(
@@ -311,7 +383,7 @@ pub(super) fn render_audio_popover(
             label,
             None,
             active,
-            false,
+            kb_focused,
             false,
             t,
             cx,
@@ -357,6 +429,7 @@ pub(super) fn render_audio_popover(
         .enumerate()
         .map(|(i, dev)| {
             let active = dev.name == cur_dev;
+            let kb_focused = focused_ix == Some(track_count + i);
             let dev_name = dev.name.clone();
             let dev_label = super::super::strings::chrome::audio_device_label(loc, &dev, false);
             let osd_label = dev_label.clone();
@@ -365,7 +438,7 @@ pub(super) fn render_audio_popover(
                 dev_label,
                 None,
                 active,
-                false,
+                kb_focused,
                 false,
                 t,
                 cx,
@@ -405,8 +478,10 @@ pub(super) fn render_audio_popover(
                 .flex_none()
                 .px(px(10.))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .border_b_1()
                 .border_color(t.line)
                 .child(
@@ -447,33 +522,26 @@ pub(super) fn render_audio_popover(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
+                .py(px(4.))
                 .flex()
                 .flex_col()
+                .children(track_rows)
+                .when(!has_tracks, |d| {
+                    d.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .text_size(t.text_sm)
+                            .text_color(t.text_faint)
+                            .child(
+                                loc.pick("当前媒体没有音轨", "No audio tracks in current media"),
+                            ),
+                    )
+                })
                 .child(
                     div()
-                        .id("audio-list")
-                        .max_h(px(160.))
-                        .overflow_y_scroll()
-                        .py(px(4.))
-                        .flex()
-                        .flex_col()
-                        .children(track_rows)
-                        .when(!has_tracks, |d| {
-                            d.child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text_faint)
-                                    .child(loc.pick(
-                                        "当前媒体没有音轨",
-                                        "No audio tracks in current media",
-                                    )),
-                            )
-                        }),
-                )
-                .child(
-                    div()
+                        .mt(px(4.))
                         .border_t_1()
                         .border_color(t.line)
                         .px(px(10.))
@@ -530,28 +598,14 @@ pub(super) fn render_audio_popover(
                     div()
                         .border_t_1()
                         .border_color(t.line)
+                        .min_h(t.control_h_sm)
+                        .px(px(10.))
                         .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .min_h(t.control_h_sm)
-                                .px(px(10.))
-                                .flex()
-                                .items_center()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(loc.pick("音频输出设备", "Output Device")),
-                        )
-                        .child(
-                            div()
-                                .id("audio-dev-list")
-                                .max_h(px(196.))
-                                .overflow_y_scroll()
-                                .pb(px(4.))
-                                .flex()
-                                .flex_col()
-                                .children(device_rows),
-                        ),
-                ),
+                        .items_center()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(loc.pick("音频输出设备", "Output Device")),
+                )
+                .children(device_rows),
         )
 }

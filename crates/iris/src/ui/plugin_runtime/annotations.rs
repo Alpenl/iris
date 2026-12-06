@@ -1,11 +1,11 @@
 use super::super::{WindowShell, state::BuiltinDialog, views::model_listener};
 use crate::{
     theme::ThemeTokens,
-    ui::kit::{form::chip_button, hstack, vstack},
+    ui::kit::{form::chip_button, hstack, tip, vstack},
 };
 use gpui::{
-    App, ClipboardItem, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px,
+    App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -221,14 +221,42 @@ pub(in crate::ui) fn render_personal_annotations(
             )
         };
         hstack(4.)
+            .w_full()
+            .min_w(px(0.))
             .child(
-                chip_button(("marker-seek", i), seek_text, false, t).on_click(model_listener(
-                    model,
-                    move |this, _, _, cx| {
+                div()
+                    .id(("marker-seek", i))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(t.control_h_sm)
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                    .active(|s| s.bg(t.selected))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .tooltip(tip(seek_text.clone(), None))
+                    .child(
+                        hstack(0.).w_full().min_w(px(0.)).child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .child(seek_text),
+                        ),
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
                         let out = this.app.playback_mut().seek_absolute(time);
                         this.apply_playback_action(out, cx);
-                    },
-                )),
+                    })),
             )
             .child(
                 chip_button(("marker-edit", i), loc.pick("编辑", "Edit"), false, t).on_click(

@@ -12,12 +12,14 @@ use gpui::{
 use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
+use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, OpenFile, OpenSettings, RotateCw, TakeScreenshot,
-    ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause,
+    ClearAbLoop, CycleAbLoop, CycleAspect, OpenCommandPalette, OpenFile, OpenSettings, RotateCw,
+    TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleInfo, ToggleLoop, TogglePause,
 };
+use super::kit::hstack;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::nav::ListCursor;
@@ -56,6 +58,8 @@ enum ContextAction {
     ToggleInfo,
     OpenFile,
     OpenUrl,
+    OpenCommandPalette,
+    ToggleDirectory,
     ToggleAlwaysOnTop,
     RevealLocal(PathBuf),
     PluginCommand {
@@ -145,15 +149,20 @@ pub(super) fn render_context_menu(
         .enumerate()
         .map(|(ix, entry)| match entry {
             ContextEntry::Divider => menu_divider(t).into_any_element(),
-            ContextEntry::Header(name) => div()
-                .min_w(px(0.))
+            ContextEntry::Header(name) => hstack(0.)
+                .w_full()
                 .px(px(8.))
                 .py(px(3.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child(name)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(name),
+                )
                 .into_any_element(),
             ContextEntry::Item {
                 id,
@@ -215,6 +224,7 @@ pub(super) fn render_context_menu(
                 .w(px(menu_w))
                 .max_h(px(max_h))
                 .overflow_y_scroll()
+                .track_scroll(&m.overlays.menu_scroll)
                 .p(px(4.))
                 .flex()
                 .flex_col()
@@ -414,6 +424,32 @@ fn viewport_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
         ContextAction::OpenUrl,
     ));
     out.push(ContextEntry::item(
+        "cm-vp-palette",
+        Some(Icon::Command),
+        super::strings::actions::action_title(loc, "open_palette"),
+        m.key_hint("open_palette"),
+        false,
+        ContextAction::OpenCommandPalette,
+    ));
+    let sidebar_open = m.sidebar_is_visible();
+    let sidebar_icon = if m.settings().directory_side == Side::Left {
+        Icon::PanelLeft
+    } else {
+        Icon::PanelRight
+    };
+    out.push(ContextEntry::item(
+        "cm-vp-sidebar",
+        Some(sidebar_icon),
+        if sidebar_open {
+            loc.pick("收起侧栏", "Hide Sidebar")
+        } else {
+            loc.pick("展开侧栏", "Show Sidebar")
+        },
+        m.key_hint("toggle_directory"),
+        sidebar_open,
+        ContextAction::ToggleDirectory,
+    ));
+    out.push(ContextEntry::item(
         "cm-vp-pin",
         Some(Icon::Pin),
         if pinned {
@@ -577,8 +613,9 @@ impl WindowShell {
                     len,
                     |i| entries[i].is_selectable(),
                 );
-                if next.is_some() {
-                    self.overlays.context_menu_index = next;
+                if let Some(idx) = next {
+                    self.overlays.context_menu_index = Some(idx);
+                    self.overlays.menu_scroll.scroll_to_item(idx);
                     self.notify_ui(cx);
                     return true;
                 }
@@ -587,8 +624,9 @@ impl WindowShell {
             "home" | "end" => {
                 let next =
                     ListCursor::edge_selectable(key == "end", len, |i| entries[i].is_selectable());
-                if next.is_some() {
-                    self.overlays.context_menu_index = next;
+                if let Some(idx) = next {
+                    self.overlays.context_menu_index = Some(idx);
+                    self.overlays.menu_scroll.scroll_to_item(idx);
                     self.notify_ui(cx);
                     return true;
                 }
@@ -655,6 +693,12 @@ impl WindowShell {
             }
             ContextAction::OpenUrl => {
                 self.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+            }
+            ContextAction::OpenCommandPalette => {
+                self.open_command_palette(&OpenCommandPalette, w, cx);
+            }
+            ContextAction::ToggleDirectory => {
+                self.toggle_directory(&ToggleDirectory, w, cx);
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
