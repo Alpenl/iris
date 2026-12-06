@@ -5,7 +5,7 @@ mod more;
 mod tracks;
 
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::player::{SPEED_STEPS, TrackKind};
@@ -19,8 +19,11 @@ use super::actions::{
 };
 use super::controls::{DockOverflowControl, MAX_VISIBLE_TOOLBAR_BUTTONS};
 use super::kit::list_row::{select_row, with_kb_focus_ring};
-use super::kit::modal::menu_row;
+use super::kit::modal::menu_divider;
+use super::kit::tip;
 use super::nav::ListCursor;
+use super::plugin_ui::overlay::resolve_overlay_color;
+use super::plugin_ui::{plugin_icon_svg, visible_status_badge_limit, visible_toolbar_limit};
 use super::state::PopoverKind;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -142,7 +145,18 @@ pub(super) fn render_popover(
     let vh = f32::from(win_sz.height);
     let pop_w = base_pop_w.min((vw - 16.).max(140.));
 
-    let anchor = m.popover_anchor(kind);
+    let anchor = if kind == PopoverKind::PluginOverflow && m.plugin_ui.overflow_from_status {
+        m.plugin_ui
+            .status_overflow_anchor
+            .get()
+            .or_else(|| m.popover_anchor(kind))
+    } else {
+        m.popover_anchor(kind).or_else(|| {
+            (kind == PopoverKind::PluginOverflow)
+                .then(|| m.plugin_ui.status_overflow_anchor.get())
+                .flatten()
+        })
+    };
     let is_top_anchored = anchor.is_some_and(|ab| {
         let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
         center_y < vh * 0.5
@@ -186,7 +200,7 @@ pub(super) fn render_popover(
         PopoverKind::More => more::render_more_popover(model, t, window, cx).into_any_element(),
         PopoverKind::Variants => render_variants_popover(model, t, cx).into_any_element(),
         PopoverKind::PluginOverflow => {
-            render_plugin_overflow_popover(model, t, cx).into_any_element()
+            render_plugin_overflow_popover(model, t, window, cx).into_any_element()
         }
     };
 
@@ -382,21 +396,48 @@ impl WindowShell {
                 }
             }
             PopoverKind::PluginOverflow => {
-                for (i, (pid, btn)) in self
+                let norm_w = self.plugin_slot_norm_width(Some(window));
+                let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
+                let st_limit = visible_status_badge_limit(norm_w);
+                let overflow_tb: Vec<_> = self
                     .plugins()
                     .toolbar_buttons()
                     .into_iter()
-                    .skip(MAX_VISIBLE_TOOLBAR_BUTTONS)
-                    .enumerate()
-                {
+                    .skip(tb_limit)
+                    .collect();
+                let overflow_st: Vec<_> = self
+                    .plugins()
+                    .status_badges()
+                    .into_iter()
+                    .skip(st_limit)
+                    .collect();
+                let st_actionable: Vec<bool> = overflow_st
+                    .iter()
+                    .map(|(_, b)| b.action_id.is_some())
+                    .collect();
+                let (tb_indices, st_indices) =
+                    plugin_overflow_scroll_indices(overflow_tb.len(), &st_actionable);
+                for ((pid, btn), scroll_ix) in overflow_tb.into_iter().zip(tb_indices) {
                     out.push(PopoverEntry {
                         label: btn.label.clone().into(),
                         action: PopoverAction::PluginToolbar {
                             plugin_id: pid.to_string(),
                             action_id: btn.action_id.clone(),
                         },
-                        scroll_child: Some(i),
+                        scroll_child: Some(scroll_ix),
                     });
+                }
+                for ((pid, badge), scroll_ix) in overflow_st.into_iter().zip(st_indices) {
+                    if let (Some(act), Some(child_ix)) = (badge.action_id.as_ref(), scroll_ix) {
+                        out.push(PopoverEntry {
+                            label: badge.text.clone().into(),
+                            action: PopoverAction::PluginToolbar {
+                                plugin_id: pid.to_string(),
+                                action_id: act.clone(),
+                            },
+                            scroll_child: Some(child_ix),
+                        });
+                    }
                 }
             }
             PopoverKind::More => {
@@ -999,50 +1040,221 @@ fn render_variants_popover(
         )
 }
 
+fn plugin_overflow_scroll_indices(
+    toolbar_count: usize,
+    status_actionable: &[bool],
+) -> (Vec<usize>, Vec<Option<usize>>) {
+    let has_both = toolbar_count > 0 && !status_actionable.is_empty();
+    let mut child_ix = 0usize;
+    let mut tb_indices = Vec::with_capacity(toolbar_count);
+    if toolbar_count > 0 {
+        if has_both {
+            child_ix += 1;
+        }
+        for _ in 0..toolbar_count {
+            tb_indices.push(child_ix);
+            child_ix += 1;
+        }
+    }
+    if has_both {
+        child_ix += 1;
+    }
+    let mut st_indices = Vec::with_capacity(status_actionable.len());
+    if !status_actionable.is_empty() {
+        if has_both {
+            child_ix += 1;
+        }
+        for &actionable in status_actionable {
+            st_indices.push(actionable.then_some(child_ix));
+            child_ix += 1;
+        }
+    }
+    (tb_indices, st_indices)
+}
+
+fn plugin_overflow_section_header(title: &'static str, t: ThemeTokens) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(10.))
+        .pt(px(4.))
+        .pb(px(2.))
+        .text_size(t.text_xs)
+        .text_color(t.text_faint)
+        .child(title)
+        .into_any_element()
+}
+
 fn render_plugin_overflow_popover(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
-    let items: Vec<(String, iris_api::ToolbarButton)> = m
+    let norm_w = m.plugin_slot_norm_width(Some(window));
+    let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
+    let st_limit = visible_status_badge_limit(norm_w);
+    let toolbar_items: Vec<(String, iris_api::ToolbarButton)> = m
         .plugins()
         .toolbar_buttons()
         .into_iter()
-        .skip(MAX_VISIBLE_TOOLBAR_BUTTONS)
+        .skip(tb_limit)
         .map(|(pid, b)| (pid.to_string(), b.clone()))
         .collect();
-    let empty = items.is_empty();
+    let status_items: Vec<(String, iris_api::StatusBadge)> = m
+        .plugins()
+        .status_badges()
+        .into_iter()
+        .skip(st_limit)
+        .map(|(pid, b)| (pid.to_string(), b.clone()))
+        .collect();
+    let has_tb = !toolbar_items.is_empty();
+    let has_st = !status_items.is_empty();
+    let has_both = has_tb && has_st;
 
-    let rows = items.into_iter().enumerate().map(|(ix, (pid, btn))| {
-        let kb_focused = focused_ix == Some(ix);
-        let glyph = btn
-            .icon
-            .as_deref()
-            .and_then(Icon::from_name)
-            .or(Some(Icon::Puzzle));
-        let stable_id = SharedString::from(format!("plugin-tb-ov:{pid}:{}", btn.id));
-        let act = btn.action_id;
-        with_kb_focus_ring(
-            menu_row(
-                stable_id,
-                glyph,
-                btn.label,
-                None,
-                btn.active || btn.accent,
+    let header_title = match (has_tb, has_st) {
+        (true, true) => loc.pick("更多插件操作与状态", "More Plugin Actions & Status"),
+        (false, true) => loc.pick("插件状态", "Plugin Status"),
+        _ => loc.pick("更多插件操作", "More Plugin Actions"),
+    };
+
+    let mut children: Vec<AnyElement> = Vec::new();
+    let mut entry_ix = 0usize;
+
+    if has_tb {
+        if has_both {
+            children.push(plugin_overflow_section_header(
+                loc.pick("工具栏操作", "Toolbar Actions"),
                 t,
-                cx,
-            ),
-            kb_focused,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.dismiss_popover(cx);
-            this.invoke_plugin_action(&pid, &act, w, cx);
-        }))
-    });
+            ));
+        }
+        for (pid, btn) in toolbar_items {
+            let kb_focused = focused_ix == Some(entry_ix);
+            entry_ix += 1;
+            let active_accent = btn.active || btn.accent;
+            let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+            let text_col = custom_col.unwrap_or(if active_accent { t.accent } else { t.text });
+            let icon_col = custom_col.unwrap_or(if active_accent { t.accent } else { t.text_dim });
+            let icon_path = btn
+                .icon
+                .as_deref()
+                .and_then(crate::assets::custom_icon_path)
+                .unwrap_or_else(|| crate::assets::icon_path(Icon::Puzzle));
+            let stable_id = SharedString::from(format!("plugin-tb-ov:{pid}:{}", btn.id));
+            let act = btn.action_id;
+            let row = with_kb_focus_ring(
+                div()
+                    .id(stable_id)
+                    .h(t.row_h)
+                    .w_full()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .text_size(t.text_md)
+                    .text_color(text_col)
+                    .hover(|s| s.bg(t.hover))
+                    .active(|s| s.bg(t.selected))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(btn.tooltip.filter(|s| !s.is_empty()), |d, tip_str| {
+                        d.tooltip(tip(tip_str, None))
+                    })
+                    .child(plugin_icon_svg(icon_path, 14., icon_col))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .child(btn.label),
+                    ),
+                kb_focused,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.dismiss_popover(cx);
+                this.invoke_plugin_action(&pid, &act, w, cx);
+            }));
+            children.push(row.into_any_element());
+        }
+    }
+
+    if has_both {
+        children.push(menu_divider(t).into_any_element());
+    }
+
+    if has_st {
+        if has_both {
+            children.push(plugin_overflow_section_header(
+                loc.pick("插件状态", "Plugin Status"),
+                t,
+            ));
+        }
+        for (pid, badge) in status_items {
+            let custom_col = badge
+                .color
+                .as_ref()
+                .map(|c| resolve_overlay_color(c, 1.0, t));
+            let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
+            let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
+            let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
+                format!(
+                    "{} · {} ({pid})",
+                    loc.pick("插件状态", "Plugin Status"),
+                    badge.text
+                )
+            });
+            let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
+            let base = div()
+                .id(stable_id)
+                .h(t.row_h)
+                .w_full()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(t.radius_sm)
+                .font_family(mono_font.clone())
+                .text_size(t.text_sm)
+                .text_color(text_col)
+                .tooltip(tip(tip_str, None))
+                .child(div().flex_none().size(px(6.)).bg(dot_col))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(badge.text),
+                );
+            if let Some(act) = badge.action_id {
+                let kb_focused = focused_ix == Some(entry_ix);
+                entry_ix += 1;
+                let row = with_kb_focus_ring(
+                    base.cursor_pointer()
+                        .hover(|s| s.bg(t.hover))
+                        .active(|s| s.bg(t.selected))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    kb_focused,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.dismiss_popover(cx);
+                    this.invoke_plugin_action(&pid, &act, w, cx);
+                }));
+                children.push(row.into_any_element());
+            } else {
+                children.push(base.cursor_default().into_any_element());
+            }
+        }
+    }
+
+    let empty = children.is_empty();
 
     div()
         .w_full()
@@ -1050,12 +1262,7 @@ fn render_plugin_overflow_popover(
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .child(popover_header(
-            loc.pick("更多插件工具栏", "More Plugin Actions"),
-            None,
-            t,
-            cx,
-        ))
+        .child(popover_header(header_title, None, t, cx))
         .child(
             div()
                 .id("plugin-overflow-list")
@@ -1067,7 +1274,7 @@ fn render_plugin_overflow_popover(
                 .p(px(4.))
                 .flex()
                 .flex_col()
-                .children(rows)
+                .children(children)
                 .when(empty, |d| {
                     d.child(
                         div()
@@ -1075,8 +1282,35 @@ fn render_plugin_overflow_popover(
                             .py(px(8.))
                             .text_size(t.text_sm)
                             .text_color(t.text_faint)
-                            .child(loc.pick("没有更多插件按钮", "No overflow plugin buttons")),
+                            .child(loc.pick("没有更多插件项", "No overflow plugin items")),
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_overflow_scroll_indices;
+
+    #[test]
+    fn plugin_overflow_scroll_indices_align_with_direct_dom_children() {
+        // Toolbar only: direct children 0..3.
+        assert_eq!(
+            plugin_overflow_scroll_indices(3, &[]),
+            (vec![0, 1, 2], vec![])
+        );
+        // Statuses only (mixed clickable & read-only): children 0, 1, 2 -> actionable at 0 and 2.
+        assert_eq!(
+            plugin_overflow_scroll_indices(0, &[true, false, true]),
+            (vec![], vec![Some(0), None, Some(2)])
+        );
+        // Both toolbar (2) and statuses (3):
+        // 0: Toolbar header, 1..=2: toolbar rows, 3: divider, 4: Status header, 5..=7: status rows.
+        assert_eq!(
+            plugin_overflow_scroll_indices(2, &[false, true, true]),
+            (vec![1, 2], vec![None, Some(6), Some(7)])
+        );
+        // Empty.
+        assert_eq!(plugin_overflow_scroll_indices(0, &[]), (vec![], vec![]));
+    }
 }

@@ -18,6 +18,7 @@ struct Glyph {
     size: u16,
     bold: bool,
     color: Rgba,
+    bg: Option<Rgba>,
     scale: f32,
     shaped: ShapedLine,
     _lease: OverlayGlyphLease,
@@ -114,7 +115,7 @@ pub(in crate::ui) fn render_timed_overlay(
                     move |_, window, _| shape_frame(&frame, &cache, t, window),
                     move |bounds, shaped, window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            for (index, line, line_height) in shaped {
+                            for (index, line, line_height, has_bg) in shaped {
                                 let cue = &painting.cues[index];
                                 let left = if matches!(cue.cue.layout, CueLayout::Scroll) {
                                     bounds.size.width * (1. - cue.progress)
@@ -126,6 +127,9 @@ pub(in crate::ui) fn render_timed_overlay(
                                     bounds.origin.x + left,
                                     bounds.origin.y + bounds.size.height * cue.y,
                                 );
+                                if has_bg {
+                                    let _ = line.paint_background(point, line_height, window, cx);
+                                }
                                 let _ = line.paint(point, line_height, window, cx);
                             }
                         });
@@ -143,7 +147,7 @@ fn shape_frame(
     cache: &GlyphCache,
     t: ThemeTokens,
     window: &mut Window,
-) -> Vec<(usize, ShapedLine, gpui::Pixels)> {
+) -> Vec<(usize, ShapedLine, gpui::Pixels, bool)> {
     let mut values = cache.0.borrow_mut();
     let alive: std::collections::BTreeSet<_> = frame
         .cues
@@ -160,20 +164,26 @@ fn shape_frame(
             size,
             bold,
             color,
-            ..
+            opacity,
+            bg,
         } = &cue.cue.content
         else {
             continue;
         };
         let text = text.replace(['\r', '\n'], " ");
         let key = (cue.owner.clone(), cue.track.clone(), cue.cue.id.clone());
-        let color = resolve_overlay_color(color, 1., t);
+        let op = opacity
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| v.clamp(0.0, 1.0));
+        let color = resolve_overlay_color(color, op, t);
+        let bg_color = bg.as_ref().map(|c| resolve_overlay_color(c, op, t));
         let scale = window.scale_factor();
         if values.get(&key).is_none_or(|g| {
             g.text != text
                 || g.size != *size
                 || g.bold != *bold
                 || g.color != color
+                || g.bg != bg_color
                 || g.scale != scale
         }) {
             let Ok(lease) = frame.reserve_glyph(&cue.owner) else {
@@ -190,7 +200,7 @@ fn shape_frame(
                     len: text.len(),
                     font,
                     color: color.into(),
-                    background_color: None,
+                    background_color: bg_color.map(Into::into),
                     underline: None,
                     strikethrough: None,
                 }],
@@ -203,6 +213,7 @@ fn shape_frame(
                     size: *size,
                     bold: *bold,
                     color,
+                    bg: bg_color,
                     scale,
                     shaped: line,
                     _lease: lease,
@@ -210,7 +221,12 @@ fn shape_frame(
             );
         }
         if let Some(glyph) = values.get(&key) {
-            shaped.push((index, glyph.shaped.clone(), px(f32::from(*size) * 1.35)));
+            shaped.push((
+                index,
+                glyph.shaped.clone(),
+                px(f32::from(*size) * 1.35),
+                glyph.bg.is_some(),
+            ));
         }
     }
     shaped

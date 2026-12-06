@@ -8,18 +8,19 @@ use gpui::{
 
 use super::super::WindowShell;
 use super::super::actions::ToggleLoop;
-use super::super::kit::{
-    ghost, hstack, icon, icon_button, icon_button_disabled, icon_on_ghost, text_button, tip,
-};
+use super::super::kit::{ghost, hstack, icon, icon_button, icon_button_disabled, text_button, tip};
+use super::super::plugin_ui::overlay::resolve_overlay_color;
+use super::super::plugin_ui::{plugin_icon_svg, visible_toolbar_limit};
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
 use super::anchor_wrap;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-/// Maximum plugin toolbar buttons rendered inline on the dock before collapsing into `+N`.
+/// Minimum baseline plugin toolbar buttons rendered inline on narrow docks before `+N`.
 pub(in crate::ui) const MAX_VISIBLE_TOOLBAR_BUTTONS: usize = 4;
 
+#[cfg(any(test, debug_assertions, feature = "devtools"))]
 pub(in crate::ui) fn visible_toolbar_count(total: usize) -> usize {
     total.min(MAX_VISIBLE_TOOLBAR_BUTTONS)
 }
@@ -42,11 +43,12 @@ pub(super) fn render_plugin_toolbar_slot(
         return None;
     }
     let total = buttons.len();
-    let visible = visible_toolbar_count(total);
+    let visible = total.min(visible_toolbar_limit(m.plugin_slot_norm_width(None)));
     let overflow = total.saturating_sub(visible);
 
     let items = buttons.into_iter().take(visible).map(|(pid, btn)| {
         let hi = btn.active || btn.accent;
+        let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
         let tip_lbl = btn
             .tooltip
             .as_deref()
@@ -55,30 +57,39 @@ pub(super) fn render_plugin_toolbar_slot(
             .to_string();
         let stable_id = SharedString::from(format!("plugin-tb:{pid}:{}", btn.id));
         let act = btn.action_id;
-        let mapped = btn
+        let icon_path = btn
             .icon
             .as_deref()
-            .and_then(Icon::from_name)
-            .or_else(|| (btn.icon.is_some() && compact).then_some(Icon::Puzzle));
+            .and_then(crate::assets::custom_icon_path)
+            .or_else(|| {
+                (btn.icon.is_some() && compact).then(|| crate::assets::icon_path(Icon::Puzzle))
+            });
         let base = ghost(stable_id, hi, t)
             .rounded(t.radius_md)
-            .when(btn.accent, |d| d.border_1().border_color(t.accent))
+            .when(btn.accent, |d| {
+                d.border_1().border_color(custom_col.unwrap_or(t.accent))
+            })
             .tooltip(tip(tip_lbl, None))
             .on_click(model_listener(model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid, &act, w, cx);
             }));
-        if let Some(glyph) = mapped {
-            return base.child(if hi {
-                icon(glyph, 15., t.accent)
+        if let Some(path) = icon_path {
+            let svg_icon = if let Some(col) = custom_col {
+                plugin_icon_svg(path, if hi { 15. } else { 16. }, col)
+            } else if hi {
+                plugin_icon_svg(path, 15., t.accent)
             } else {
-                icon_on_ghost(glyph, t.text_dim, t)
-            });
+                plugin_icon_svg(path, 16., t.text_dim)
+                    .group_hover("ghost", move |s| s.text_color(t.text))
+            };
+            return base.child(svg_icon);
         }
-        let col = match (btn.accent, btn.active) {
+        let col = custom_col.unwrap_or(match (btn.accent, btn.active) {
             (true, _) => t.accent,
             (_, true) => t.text,
             _ => t.text_muted,
-        };
+        });
+        let glyph_col = custom_col.unwrap_or(if hi { t.accent } else { t.text_faint });
         let lbl = div()
             .max_w(px(88.))
             .min_w(px(0.))
@@ -89,11 +100,7 @@ pub(super) fn render_plugin_toolbar_slot(
             .child(btn.label);
         base.px(px(if compact { 5. } else { 7. }))
             .gap(px(4.))
-            .child(icon(
-                Icon::Puzzle,
-                12.,
-                if hi { t.accent } else { t.text_faint },
-            ))
+            .child(icon(Icon::Puzzle, 12., glyph_col))
             .child(lbl)
     });
 
@@ -116,7 +123,15 @@ pub(super) fn render_plugin_toolbar_slot(
             None,
         ))
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
+            if this.overlays.popover == Some(PopoverKind::PluginOverflow)
+                && this.plugin_ui.overflow_from_status
+            {
+                this.plugin_ui.overflow_from_status = false;
+                this.notify_ui(cx);
+            } else {
+                this.plugin_ui.overflow_from_status = false;
+                this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
+            }
         }));
         anchor_wrap(slot, btn)
     });
