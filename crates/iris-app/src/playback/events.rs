@@ -30,6 +30,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     ) -> PlaybackEventReport {
         let batch = S::coalesce_updates(batch);
         let was_ended = self.session.state().ended;
+        let was_live = self.session.state().is_live;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
         let mut clock_changed = false;
@@ -45,6 +46,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 ev,
                 SessionEvent::Position(_)
                     | SessionEvent::Duration(_)
+                    | SessionEvent::Seekable(_)
                     | SessionEvent::Paused(_)
                     | SessionEvent::Speed(_)
                     | SessionEvent::Buffering(_)
@@ -65,7 +67,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::Ended(true) => saw_ended_now = true,
                 SessionEvent::Audio(_) => changes.audio_track_changed = true,
                 SessionEvent::SubtitleTrack(_) => changes.subtitle_track_changed = true,
-                SessionEvent::Volume(_) => changes.volume_changed = true,
+                SessionEvent::Volume(v) => {
+                    if v.is_finite() && *v > 0.5 {
+                        self.last_nonzero_volume = *v;
+                    }
+                    changes.volume_changed = true;
+                }
                 SessionEvent::Buffering(_) => changes.buffering_changed = true,
                 SessionEvent::Loaded | SessionEvent::Reconfigured => {
                     changes.loaded_or_reconfigured = true;
@@ -80,6 +87,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
         }
         self.session.flush_deferred();
+        if self.session.state().is_live != was_live {
+            clock_changed = true;
+            changes.duration_changed = true;
+        }
 
         let kind = self.session.kind();
         changes.media_kind = kind;

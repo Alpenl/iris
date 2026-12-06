@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use iris_core::library::Kind;
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     AspectMode, AudioDevice, Chapter, Command, MediaStats, PlaybackState, PlayerActionError,
@@ -43,6 +44,7 @@ struct FakeSession {
     commands: Vec<String>,
     fail_next: Option<PlayerActionError>,
     fail_subtitle_name: Option<String>,
+    failed: bool,
     shutdowns: Cell<usize>,
 }
 
@@ -78,6 +80,7 @@ impl Default for FakeSession {
             commands: Vec::new(),
             fail_next: None,
             fail_subtitle_name: None,
+            failed: false,
             shutdowns: Cell::new(0),
         }
     }
@@ -96,6 +99,10 @@ impl SessionPort for FakeSession {
 
     fn kind(&self) -> Option<Kind> {
         self.kind
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed
     }
 
     fn current(&self) -> Option<&Path> {
@@ -280,6 +287,9 @@ impl SessionPort for FakeSession {
             }
             Command::SetVolume(v) => {
                 self.state.volume = *v;
+                if *v > 0. && self.state.muted {
+                    self.state.muted = false;
+                }
                 self.commands.push(format!("SetVolume({v})"));
             }
             Command::SetVideoEq {
@@ -428,11 +438,11 @@ fn speed_ab_loop_seek_sub_delay_and_transform_actions_cover_success_and_failure_
     );
     assert_eq!(
         ctrl.cycle_audio_track().osd.as_deref(),
-        Some("当前视频没有其他音轨")
+        Some("当前媒体没有其他音轨")
     );
     assert_eq!(
         ctrl.step_chapter(true).osd.as_deref(),
-        Some("当前视频没有章节")
+        Some("当前媒体没有章节")
     );
 
     ctrl.session_mut().state.chapters.push(Chapter {
@@ -1223,4 +1233,72 @@ fn pro_video_eq_profiles_deinterlace_audio_processing_and_sub_style_dispatch_cle
             "SetSubStyle(Noto Sans,2.5,1.5,40,Force)",
         ]
     );
+}
+
+#[test]
+fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    // 1. PlaybackView::is_failed reflects underlying session failure state.
+    assert!(!ctrl.view().is_failed());
+    ctrl.session_mut().failed = true;
+    assert!(ctrl.view().is_failed());
+    ctrl.session_mut().failed = false;
+
+    // 2. Unmuting from volume <= 0.5 restores last_nonzero_volume (both muted and unmuted zero).
+    assert!(ctrl.set_volume(72.0, t0).error.is_none());
+    assert!(ctrl.set_volume(0.0, t0).error.is_none());
+    assert_eq!(ctrl.session().state().volume, 0.0);
+    let unmute = ctrl.toggle_mute();
+    assert_eq!(unmute.osd.as_deref(), Some("已取消静音"));
+    assert_eq!(ctrl.session().state().volume, 72.0);
+    assert!(!ctrl.session().state().muted);
+
+    // Mute at 72%, drag to 0% while muted, then unmute restores 72%.
+    let muted = ctrl.toggle_mute();
+    assert_eq!(muted.osd.as_deref(), Some("已静音"));
+    assert!(ctrl.session().state().muted);
+    ctrl.session_mut().state.volume = 0.0;
+    let restored = ctrl.toggle_mute();
+    assert_eq!(restored.osd.as_deref(), Some("已取消静音"));
+    assert_eq!(ctrl.session().state().volume, 72.0);
+    assert!(!ctrl.session().state().muted);
+
+    // 3. A-B loop OSD feedback across Set A, Set B, and Clear in both locales.
+    ctrl.session_mut().state.time_pos = 15.0;
+    assert_eq!(
+        ctrl.cycle_ab_loop().osd.as_deref(),
+        Some("A-B 起点 · 00:15")
+    );
+    ctrl.session_mut().state.ab_start = Some(15.0);
+    ctrl.session_mut().state.time_pos = 45.0;
+    assert_eq!(
+        ctrl.cycle_ab_loop().osd.as_deref(),
+        Some("A-B 循环 · 00:15 – 00:45")
+    );
+    ctrl.session_mut().state.ab_end = Some(45.0);
+    assert_eq!(ctrl.cycle_ab_loop().osd.as_deref(), Some("A-B 循环已清除"));
+    ctrl.set_locale(UiLocale::En);
+    assert_eq!(
+        ctrl.clear_ab_loop().osd.as_deref(),
+        Some("A-B Loop Cleared")
+    );
+
+    // 4. Subtitle delay OSD clamps strictly to [-60.0, 60.0].
+    ctrl.session_mut().state.sub_delay = 59.8;
+    let clamped = ctrl.adjust_sub_delay(1.0);
+    assert_eq!(clamped.osd.as_deref(), Some("Sub Delay · +60.0s"));
+    assert_eq!(ctrl.session().state().sub_delay, 60.0);
+
+    // 5. Live and unloaded streams guard seek_relative_step and toggle_loop with zero OSD/commands.
+    ctrl.session_mut().commands.clear();
+    ctrl.session_mut().state.is_live = true;
+    assert!(ctrl.seek_relative_step(5.0, true).osd.is_none());
+    assert!(ctrl.toggle_loop().osd.is_none());
+    ctrl.session_mut().state.is_live = false;
+    ctrl.session_mut().state.loaded = false;
+    assert!(ctrl.seek_relative_step(5.0, true).osd.is_none());
+    assert!(ctrl.toggle_loop().osd.is_none());
+    assert!(ctrl.session().commands.is_empty());
 }

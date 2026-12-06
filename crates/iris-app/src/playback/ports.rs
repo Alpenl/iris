@@ -66,6 +66,9 @@ pub trait SessionPort {
     fn kind(&self) -> Option<Kind> {
         None
     }
+    fn is_failed(&self) -> bool {
+        false
+    }
     fn current_uri(&self) -> Option<&str> {
         None
     }
@@ -184,6 +187,10 @@ impl SessionPort for Session {
 
     fn kind(&self) -> Option<Kind> {
         Session::kind(self)
+    }
+
+    fn is_failed(&self) -> bool {
+        Session::is_failed(self)
     }
 
     fn current(&self) -> Option<&Path> {

@@ -525,7 +525,7 @@ impl AppModel<Session> {
                 let prefix = self.active_locale.pick("无法打开", "Unable to open");
                 MediaOpenCommit::Failed {
                     message: format!("{prefix} · {error}"),
-                    is_error_toast: false,
+                    is_error_toast: true,
                     now_playing,
                 }
             }
@@ -581,7 +581,7 @@ impl AppModel<Session> {
                 let prefix = self.active_locale.pick("无法打开", "Unable to open");
                 MediaOpenCommit::Failed {
                     message: format!("{prefix} · {error}"),
-                    is_error_toast: false,
+                    is_error_toast: true,
                     now_playing,
                 }
             }

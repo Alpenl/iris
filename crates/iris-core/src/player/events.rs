@@ -129,12 +129,27 @@ impl Session {
                     Ok(())
                 }
                 MpvOp::QueryDurationIfMissing => {
-                    if self.machine.state.duration <= 0.
-                        && let Ok(v) = self.mpv.get_property_f64("duration")
-                        && v.is_finite()
-                        && v > 0.
-                    {
-                        self.machine.state.duration = v;
+                    let queried_dur = if self.machine.state.duration <= 0. {
+                        self.mpv
+                            .get_property_f64("duration")
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.)
+                    } else {
+                        None
+                    };
+                    let queried_seekable = if self.machine.seekable().is_none() {
+                        self.mpv
+                            .get_property_string("seekable")
+                            .ok()
+                            .map(|s| s == "yes" || s == "true")
+                    } else {
+                        None
+                    };
+                    let live_ops = self
+                        .machine
+                        .sync_queried_live_state(queried_dur, queried_seekable);
+                    if !live_ops.is_empty() {
+                        let _ = self.run_ops(live_ops);
                     }
                     Ok(())
                 }
@@ -295,6 +310,7 @@ impl Session {
         if let Some(v) = f64_prop("duration") {
             self.machine.state.duration = v;
         }
+        let queried_seekable = flag_prop("seekable");
         if let Some(v) = flag_prop("pause") {
             self.machine.state.paused = v;
             if !v {
@@ -342,6 +358,8 @@ impl Session {
                 }
             }
         }
+        let live_ops = self.machine.sync_queried_live_state(None, queried_seekable);
+        let _ = self.run_ops(live_ops);
         let sub_ops = self.machine.drain_deferred_local_subs(
             self.enhancements.tracks.has_pending_adds(),
             self.enhancements.tracks.has_any_tracks(),

@@ -243,6 +243,7 @@ pub enum SessionEvent {
     },
     Position(f64),
     Duration(f64),
+    Seekable(bool),
     Paused(bool),
     Volume(f64),
     Muted(bool),

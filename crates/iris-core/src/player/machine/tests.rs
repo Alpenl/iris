@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 
 use crate::library::Kind;
+use crate::media_uri::MediaUri;
 use crate::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BORDER_SIZE,
     DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, Hwdec, MAX_SUB_BORDER_SIZE, MAX_SUB_SHADOW_OFFSET,
@@ -15,7 +17,10 @@ use super::{
     CommandReceipts, EnhancementView, FailedTransport, LoadedTransport, MediaIdentity,
     MediaSourceState, MpvOp, OpeningTransport, PlayerMachine, coalesce_updates,
 };
-use crate::player::model::{Command, PlayerActionError, SessionEvent, SessionUpdate};
+use crate::player::model::{
+    Command, PlayerActionError, RemoteMediaRequest, SessionEvent, SessionUpdate,
+};
+use crate::player::relay::{PlaybackRelay, RelayWorkerBudget};
 use crate::player::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
 
 #[derive(Default)]
@@ -59,6 +64,7 @@ fn scoped_playback(
         kind: Kind::Video,
         title: "Scoped Clip".into(),
         is_live: false,
+        photo: None,
         attachments,
         stream,
     })
@@ -781,4 +787,201 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
     );
     assert_eq!(MIN_SUB_BORDER_SIZE, 0.0);
     assert_eq!(MAX_SUB_SHADOW_OFFSET, 4.0);
+}
+
+#[test]
+fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cleanly() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.on_eof = OnEof::Loop;
+
+    let make_direct = |kind: Kind, is_live: bool| {
+        let url = url::Url::parse("https://example.invalid/live/index.m3u8").unwrap();
+        let relay =
+            PlaybackRelay::start_with_budget(url, BTreeMap::new(), &RelayWorkerBudget::default())
+                .unwrap();
+        let req = RemoteMediaRequest {
+            uri: MediaUri::HttpUrl("https://example.invalid/live/index.m3u8".into()),
+            title: "index.m3u8".into(),
+            playback_url: "https://example.invalid/live/index.m3u8".into(),
+            headers: BTreeMap::new(),
+            kind,
+            is_live,
+            photo: None,
+            subtitles: Vec::new(),
+        };
+        OpeningTransport::DirectRemote {
+            relay,
+            last_remote: Box::new(req),
+            pending_subs: Vec::new(),
+        }
+    };
+
+    // 1. DirectRemote stream starting with is_live=false transitions to live when unseekable with no duration.
+    machine.begin_load(
+        1,
+        identity("https://example.invalid/live/index.m3u8", Kind::Video),
+        false,
+        make_direct(Kind::Video, false),
+        false,
+    );
+    machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
+    let (live_ops, _) =
+        machine.reduce_event(&SessionEvent::Seekable(false), EnhancementView::default());
+    assert!(machine.state.is_live);
+    assert_eq!(
+        live_ops,
+        vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]
+    );
+
+    // Receiving finite duration clears is_live and restores OnEof::Loop.
+    let (vod_ops, _) =
+        machine.reduce_event(&SessionEvent::Duration(180.0), EnhancementView::default());
+    assert!(!machine.state.is_live);
+    assert_eq!(
+        vod_ops,
+        vec![MpvOp::cmd_async(&["set", "loop-file", "inf"])]
+    );
+
+    // 2. DirectRemote photo stays non-live even when unseekable with 0 duration.
+    machine.begin_load(
+        2,
+        identity("https://example.invalid/pic.jpg", Kind::Photo),
+        false,
+        make_direct(Kind::Photo, false),
+        false,
+    );
+    machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Seekable(false), EnhancementView::default());
+    assert!(!machine.state.is_live);
+
+    // 3. PluginScoped stream preserves explicit plugin-declared is_live even when seekable (DVR).
+    let stream = Arc::new(FakeScopedStream::default());
+    let pb = Arc::new(ScopedPlayback {
+        url: "http://127.0.0.1:9/live.m3u8".into(),
+        profile: None,
+        kind: Kind::Video,
+        title: "Plugin Live".into(),
+        is_live: true,
+        photo: None,
+        attachments: Vec::new(),
+        stream,
+    });
+    machine.begin_load(
+        3,
+        identity("iris-plugin://p/s/live", Kind::Video),
+        true,
+        OpeningTransport::PluginScoped {
+            playback: pb,
+            pending_tracks: Vec::new(),
+        },
+        false,
+    );
+    machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Duration(30.0), EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Seekable(true), EnhancementView::default());
+    assert!(machine.state.is_live);
+
+    // 4. Command::SetVolume synchronously updates volume and clears mute.
+    machine.state.muted = true;
+    machine.state.volume = 0.0;
+    let set_vol_ops = machine
+        .reduce_pure_command(&Command::SetVolume(42.5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 42.5);
+    assert!(!machine.state.muted);
+    assert_eq!(
+        set_vol_ops,
+        vec![
+            MpvOp::cmd_async(&["set", "mute", "no"]),
+            MpvOp::SetPropertyF64Async {
+                name: "volume".into(),
+                value: 42.5,
+            },
+        ]
+    );
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SetVolume(f64::NAN))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 5. Command::SubDelayBy & SetSubDelay synchronously update, clamp [-60, 60], and reject NaN.
+    let sub_ops_1 = machine
+        .reduce_pure_command(&Command::SubDelayBy(0.1))
+        .unwrap()
+        .unwrap();
+    let sub_ops_2 = machine
+        .reduce_pure_command(&Command::SubDelayBy(0.1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.sub_delay, 0.2);
+    assert_eq!(
+        sub_ops_1,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "sub-delay".into(),
+            value: 0.1,
+        }]
+    );
+    assert_eq!(
+        sub_ops_2,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "sub-delay".into(),
+            value: 0.2,
+        }]
+    );
+    let _ = machine
+        .reduce_pure_command(&Command::SetSubDelay(99.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.sub_delay, 60.0);
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SubDelayBy(f64::NAN))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 6. Command::SeekRelative optimistically clamps time_pos on loaded VOD, skips live/NaN.
+    machine.begin_load(
+        4,
+        identity("file:///vod.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Duration(30.0), EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Position(20.0), EnhancementView::default());
+    let _ = machine
+        .reduce_pure_command(&Command::SeekRelative(5.0))
+        .unwrap()
+        .unwrap();
+    let _ = machine
+        .reduce_pure_command(&Command::SeekRelative(10.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.time_pos, 30.0);
+    let _ = machine
+        .reduce_pure_command(&Command::SeekRelative(-50.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.time_pos, 0.0);
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SeekRelative(f64::NAN))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. MediaSourceState::is_failed() reflects Failed transition and clears on Idle.
+    assert!(!machine.source.is_failed());
+    machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());
+    assert!(machine.source.is_failed());
+    machine.transition_to_idle(false);
+    assert!(!machine.source.is_failed());
 }

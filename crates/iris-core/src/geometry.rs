@@ -103,10 +103,6 @@ impl ImageView {
     }
 
     pub fn toggle_actual_size(&mut self, viewport: [f64; 2], media: [f64; 2], backing_scale: f64) {
-        if self.zoomed() {
-            self.reset();
-            return;
-        }
         if !viewport[0].is_finite()
             || !viewport[1].is_finite()
             || !media[0].is_finite()
@@ -116,6 +112,10 @@ impl ImageView {
             || viewport[1] <= 0.
             || backing_scale <= 0.
         {
+            return;
+        }
+        if (self.pixel_scale(viewport, media, backing_scale) - 1.0).abs() < 0.02 {
+            self.reset();
             return;
         }
         let fit = fit(viewport, media);
@@ -498,6 +498,30 @@ mod tests {
         assert!((view.pixel_scale(viewport, media, 2.) - 0.5).abs() < 1e-9);
         view.toggle_actual_size(viewport, media, 2.);
         assert!((view.pixel_scale(viewport, media, 2.) - 1.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn toggle_actual_size_jumps_to_one_to_one_from_other_zooms_before_fitting() {
+        let mut view = ImageView::default();
+        let (viewport, media, bs) = ([800., 600.], [3200., 2400.], 2.);
+
+        // Zoom to 200% (`pixel_scale == 2.0`), then toggle actual size -> 100% (1:1), not Fit.
+        view.zoom_at(2.0, [400., 300.], viewport, media);
+        assert!((view.pixel_scale(viewport, media, bs) - 2.0).abs() < 1e-9);
+        view.toggle_actual_size(viewport, media, bs);
+        assert!((view.pixel_scale(viewport, media, bs) - 1.0).abs() < 1e-9);
+        assert_eq!(view.pan, [0., 0.]);
+
+        // Toggling again while already at ~100% resets back to Fit (`zoom == 0.0`).
+        view.toggle_actual_size(viewport, media, bs);
+        assert_eq!(view.zoom, 0.0);
+        assert_eq!(view.pan, [0., 0.]);
+
+        // Zoomed out to 25% -> toggles to 100% first.
+        view.zoom_at(-1.0, [400., 300.], viewport, media);
+        assert!((view.pixel_scale(viewport, media, bs) - 0.25).abs() < 1e-9);
+        view.toggle_actual_size(viewport, media, bs);
+        assert!((view.pixel_scale(viewport, media, bs) - 1.0).abs() < 1e-9);
     }
 
     #[test]

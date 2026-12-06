@@ -135,7 +135,14 @@ impl PlayerMachine {
             SessionEvent::Position(v) => {
                 self.state.time_pos = *v;
             }
-            SessionEvent::Duration(v) => self.state.duration = *v,
+            SessionEvent::Duration(v) => {
+                self.state.duration = if v.is_finite() { *v } else { 0. };
+                ops.extend(self.reconcile_direct_remote_live());
+            }
+            SessionEvent::Seekable(v) => {
+                self.seekable = Some(*v);
+                ops.extend(self.reconcile_direct_remote_live());
+            }
             SessionEvent::Paused(v) => {
                 self.state.paused = *v;
                 if !*v {
@@ -171,7 +178,9 @@ impl PlayerMachine {
                     self.state.secondary_sub.clone_from(v);
                 }
             }
-            SessionEvent::SubDelay(v) => self.state.sub_delay = *v,
+            SessionEvent::SubDelay(v) => {
+                self.state.sub_delay = if v.is_finite() { *v } else { 0. };
+            }
             SessionEvent::SubPos(v) => self.state.sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS),
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
@@ -291,6 +300,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::SecondarySubtitles(_) => Some(21),
         SessionEvent::SubPos(_) => Some(22),
         SessionEvent::AudioDelay(_) => Some(23),
+        SessionEvent::Seekable(_) => Some(24),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.

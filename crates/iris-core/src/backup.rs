@@ -322,7 +322,10 @@ pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupErro
     };
 
     let keymap = match &bundle.sections.keymap_json {
-        Some(raw) => Some(Keymap::validate_import_json(raw).map_err(BackupError::InvalidKeymap)?),
+        Some(raw) => Some(
+            Keymap::validate_import_json(raw)
+                .map_err(|e| BackupError::InvalidKeymap(e.to_string()))?,
+        ),
         None => None,
     };
 

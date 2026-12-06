@@ -133,6 +133,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) announce_audio: bool,
     pub(super) announce_volume: Option<Instant>,
     pub(super) announce_sub: bool,
+    pub(super) last_nonzero_volume: f64,
     pub(super) last_now_playing: Instant,
     pub(super) locale: UiLocale,
 }
@@ -179,6 +180,7 @@ impl<S> PlaybackOrchestrator<S> {
             announce_audio: false,
             announce_volume: None,
             announce_sub: false,
+            last_nonzero_volume: 50.0,
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             locale: UiLocale::default(),
         }

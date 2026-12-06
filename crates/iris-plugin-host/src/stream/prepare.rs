@@ -23,6 +23,7 @@ use iris_api::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_core::library::Kind;
+use iris_core::photo::Photo;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -59,6 +60,7 @@ pub struct Playback {
     pub source_id: Option<String>,
     pub entry_id: Option<String>,
     pub is_live: bool,
+    pub photo: Option<Photo>,
     pub attachments: Vec<AttachmentView>,
     pub variants: Vec<iris_api::StreamVariant>,
     pub active_variant: Option<String>,
@@ -111,6 +113,7 @@ impl Playback {
             kind: self.kind,
             title: self.title.clone(),
             is_live: self.is_live,
+            photo: self.photo.clone(),
             attachments,
             stream: self,
         })
@@ -183,7 +186,13 @@ impl Preparation {
         preparation_cancel
             .link(session.cancellation())
             .map_err(|_| ErrorCode::Cancelled)?;
+        let kind = match spec.kind {
+            Some(SourceEntryKind::Audio) => Kind::Audio,
+            Some(SourceEntryKind::Photo) => Kind::Photo,
+            _ => Kind::Video,
+        };
         let mut is_live = spec.is_live;
+        let mut photo: Option<Photo> = None;
         match &spec.source {
             StreamSource::DirectHttp {
                 primary,
@@ -195,11 +204,18 @@ impl Preparation {
                     .map(|i| Ok::<_, ErrorCode>((i, blob(i.hashes)?)))
                     .transpose()?;
                 let reader = factory.direct(primary, fallback_urls, proof)?;
-                let (prefix, eof) = probe_prefix_eof(&reader, ADAPTIVE_PROBE_LIMIT, cancel)
-                    .inspect_err(|err| {
+                let probe_limit = if kind == Kind::Photo {
+                    PHOTO_PROBE_LIMIT
+                } else {
+                    ADAPTIVE_PROBE_LIMIT
+                };
+                let (prefix, eof) =
+                    probe_prefix_eof(&reader, probe_limit, cancel).inspect_err(|err| {
                         log::warn!("plugin primary stream probe failed: {err:?}");
                     })?;
-                if adaptive(&prefix) {
+                let sniff = &prefix[..prefix.len().min(ADAPTIVE_PROBE_LIMIT)];
+                let sniff_eof = eof && prefix.len() <= ADAPTIVE_PROBE_LIMIT;
+                if adaptive(sniff) {
                     if identity.is_some() || !fallback_urls.is_empty() {
                         return Err(ErrorCode::Unsupported);
                     }
@@ -211,9 +227,17 @@ impl Preparation {
                     )?)?;
                     is_live = document.live;
                     remote_manifest::live::attach(&session, primary.clone(), &document)?;
-                } else if !eof && adaptive_undecided(&prefix) {
+                } else if !sniff_eof && adaptive_undecided(sniff) {
                     return Err(ErrorCode::Unsupported);
                 } else {
+                    if kind == Kind::Photo {
+                        let hint = spec
+                            .title
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .or(Some(primary.url.as_str()));
+                        photo = Some(iris_core::photo::probe_bytes(&prefix, hint));
+                    }
                     session.commit(session.prepare_reader(reader)?)?;
                 }
             }
@@ -227,6 +251,20 @@ impl Preparation {
                 // RandomAccess is an opaque byte representation, not an escape
                 // hatch for raw playlists. Adaptive output uses VirtualManifest.
                 ensure_non_adaptive_prefix(&reader, cancel)?;
+                if kind == Kind::Photo {
+                    match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
+                        Ok((bytes, _)) => {
+                            photo = Some(iris_core::photo::probe_bytes(
+                                &bytes,
+                                spec.title.as_deref().filter(|t| !t.is_empty()),
+                            ));
+                        }
+                        Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
+                        Err(err) => {
+                            log::warn!("plugin random-access photo header probe failed: {err:?}");
+                        }
+                    }
+                }
                 session.commit(session.prepare_reader(reader)?)?;
             }
             StreamSource::VirtualManifest {
@@ -305,11 +343,6 @@ impl Preparation {
         }
         let url = session.root_url()?;
         let profile = session.profile();
-        let kind = match spec.kind {
-            Some(SourceEntryKind::Audio) => Kind::Audio,
-            Some(SourceEntryKind::Photo) => Kind::Photo,
-            _ => Kind::Video,
-        };
         Ok(Playback {
             relay: bound.start(session)?,
             url,
@@ -319,6 +352,7 @@ impl Preparation {
             source_id: spec.source_id.clone(),
             entry_id: spec.entry_id.clone(),
             is_live,
+            photo,
             attachments,
             variants: spec.variants.clone(),
             active_variant: spec.active_variant.clone(),
@@ -327,6 +361,7 @@ impl Preparation {
     }
 }
 pub(crate) const ADAPTIVE_PROBE_LIMIT: usize = 4096;
+pub(crate) const PHOTO_PROBE_LIMIT: usize = 512 * 1024;
 #[cfg(test)]
 pub(crate) fn probe_prefix<R: Reader + ?Sized>(
     reader: &Arc<R>,
@@ -343,7 +378,8 @@ pub(crate) fn probe_prefix_eof<R: Reader + ?Sized>(
     let mut out = Vec::with_capacity(limit.min(ADAPTIVE_PROBE_LIMIT));
     let mut eof = false;
     while out.len() < limit {
-        let step = reader.read_at(out.len() as u64, (limit - out.len()) as u32, cancel)?;
+        let step_len = (limit - out.len()).min(iris_api::v2::CHUNK_LIMIT) as u32;
+        let step = reader.read_at(out.len() as u64, step_len, cancel)?;
         if step.blob.bytes.is_empty() {
             eof = step.eof;
             break;

@@ -205,6 +205,10 @@ impl MediaSourceState {
         }
     }
 
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
     pub fn is_plugin_scoped(&self) -> bool {
         matches!(
             self,
@@ -312,6 +316,7 @@ pub(in crate::player) struct PlayerMachine {
     pub source: MediaSourceState,
     pub user_hwdec: Hwdec,
     pub on_eof: OnEof,
+    seekable: Option<bool>,
     receipts: CommandReceipts,
 }
 
@@ -322,8 +327,71 @@ impl PlayerMachine {
             source: MediaSourceState::default(),
             user_hwdec: Hwdec::AutoSafe,
             on_eof: OnEof::Pause,
+            seekable: None,
             receipts,
         }
+    }
+
+    pub fn seekable(&self) -> Option<bool> {
+        self.seekable
+    }
+
+    /// Derives or clears `state.is_live` for loaded `DirectRemote` video/audio streams from
+    /// mpv's observed `duration` and `seekable` properties, preserving explicit plugin-declared
+    /// `is_live` on `PluginScoped` streams and leaving photos/local files untouched.
+    pub(in crate::player) fn reconcile_direct_remote_live(&mut self) -> Vec<MpvOp> {
+        let is_direct_av = matches!(
+            &self.source,
+            MediaSourceState::Loaded {
+                identity,
+                transport: LoadedTransport::DirectRemote { .. },
+                ..
+            } if matches!(identity.kind, Kind::Video | Kind::Audio)
+        );
+        if !is_direct_av {
+            return Vec::new();
+        }
+        let has_duration = self.state.duration.is_finite() && self.state.duration > 0.;
+        let derived = if has_duration {
+            Some(false)
+        } else {
+            match self.seekable {
+                Some(false) => Some(true),
+                Some(true) => Some(false),
+                None => None,
+            }
+        };
+        let Some(next_live) = derived else {
+            return Vec::new();
+        };
+        if self.state.is_live == next_live {
+            return Vec::new();
+        }
+        self.state.is_live = next_live;
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "loop-file",
+            self.loop_value(next_live),
+        ])]
+    }
+
+    /// Applies queried `duration` / `seekable` properties (e.g. at `FileLoaded` or overflow
+    /// resync) and reconciles `DirectRemote` live-stream state.
+    pub(in crate::player) fn sync_queried_live_state(
+        &mut self,
+        duration: Option<f64>,
+        seekable: Option<bool>,
+    ) -> Vec<MpvOp> {
+        if let Some(v) = duration
+            && v.is_finite()
+            && v > 0.
+        {
+            self.state.duration = v;
+        }
+        if let Some(v) = seekable {
+            self.seekable = Some(v);
+        }
+        self.reconcile_direct_remote_live()
     }
 
     pub fn kind(&self) -> Option<Kind> {
@@ -432,6 +500,7 @@ impl PlayerMachine {
             eof_paused: false,
         };
         self.state.is_live = is_live;
+        self.seekable = None;
         self.state.ab_start = None;
         self.state.ab_end = None;
         self.state.buffering = false;
@@ -483,6 +552,7 @@ impl PlayerMachine {
         self.state.buffering = false;
         self.state.cache_duration = 0.;
         self.state.is_live = false;
+        self.seekable = None;
     }
 
     /// Transitions `Opening` or `Loaded` into [`MediaSourceState::Failed`], preserving
@@ -674,6 +744,7 @@ impl PlayerMachine {
             other => other,
         };
         self.state.loaded = true;
+        ops.extend(self.reconcile_direct_remote_live());
         ops.push(MpvOp::LogLoaded);
         (ops, reattach)
     }

@@ -163,31 +163,23 @@ impl CatalogController {
         }
 
         let (mut videos, mut audio, mut photos) = (0, 0, 0);
-        let mut current_index = 0;
-        let mut photo_paths = Vec::new();
         for item in &source_items {
             match item.media_kind() {
                 Some(Kind::Video) => videos += 1,
                 Some(Kind::Audio) => audio += 1,
-                Some(Kind::Photo) => {
-                    photos += 1;
-                    if let Some(path) = item.uri.as_local_path() {
-                        if current_local == Some(path) {
-                            current_index = photo_paths.len();
-                        }
-                        photo_paths.push(path.to_path_buf());
-                    }
-                }
+                Some(Kind::Photo) => photos += 1,
                 None => {}
             }
         }
         self.counts.video = videos;
         self.counts.audio = audio;
         self.counts.photo = photos;
-        self.filmstrip_index = current_index;
-        self.photo_paths = photo_paths;
         self.sorted_source_items = source_items;
-        self.filter_rows(current_uri);
+        let fallback_uri = current_uri
+            .is_none()
+            .then(|| current_local.map(|p| MediaUri::Local(p.to_path_buf())))
+            .flatten();
+        self.filter_rows(current_uri.or(fallback_uri.as_ref()));
     }
 
     /// Re-filters `rows`, `items`, `playable_count`, and `current_playable_number` using the
@@ -244,12 +236,23 @@ impl CatalogController {
             }
         }
 
+        let current_local = current_uri.and_then(MediaUri::as_local_path);
         let (mut playable_count, mut current_playable_number) = (0, None);
+        let mut photo_paths = Vec::new();
+        let mut filmstrip_index = 0;
         rows.extend(filtered.iter().map(|item| {
             if !item.is_folder() {
                 playable_count += 1;
                 if current_playable_number.is_none() && current_uri == Some(&item.uri) {
                     current_playable_number = Some(playable_count);
+                }
+                if item.media_kind() == Some(Kind::Photo)
+                    && let Some(path) = item.uri.as_local_path()
+                {
+                    if current_local == Some(path) {
+                        filmstrip_index = photo_paths.len();
+                    }
+                    photo_paths.push(path.to_path_buf());
                 }
             }
             DirRow::Item(item.clone())
@@ -268,6 +271,8 @@ impl CatalogController {
         self.items = filtered;
         self.playable_count = playable_count;
         self.current_playable_number = current_playable_number;
+        self.photo_paths = photo_paths;
+        self.filmstrip_index = filmstrip_index;
         self.rows = rows;
     }
 
@@ -515,7 +520,7 @@ impl CatalogController {
             && self.active_source.is_local()
             && self.filter != MediaFilter::FavoritesOnly;
         if standalone_remote {
-            if !self.queue.is_empty() {
+            if self.is_queue_active(current_uri) {
                 let pos = current_uri
                     .and_then(|u| self.queue.position_of(u))
                     .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());

@@ -183,6 +183,7 @@ fn release_scoped_stops_plugin_stream_once_and_detaches_event_pump() {
         kind: Kind::Video,
         title: "Fixture".into(),
         is_live: false,
+        photo: None,
         attachments: Vec::new(),
         stream: stream.clone(),
     });
@@ -257,6 +258,7 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
         kind: Kind::Video,
         title: "Scoped Local Sub Fixture".into(),
         is_live: false,
+        photo: None,
         attachments: Vec::new(),
         stream,
     });
@@ -375,6 +377,7 @@ fn gpu_reset_reopen_of_plugin_scoped_does_not_advance_seek_and_clears_cancelled(
         kind: Kind::Video,
         title: "GPU Reset Fixture".into(),
         is_live: false,
+        photo: None,
         attachments: Vec::new(),
         stream: stream.clone(),
     });
@@ -532,6 +535,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
         kind: Kind::Video,
         title: "Post-EOF Scoped".into(),
         is_live: false,
+        photo: None,
         attachments: Vec::new(),
         stream,
     });
@@ -597,6 +601,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
         kind: Kind::Video,
         title: "Deferred Sub Fixture".into(),
         is_live: false,
+        photo: None,
         attachments: vec![ScopedAttachment {
             id: "default-sub".into(),
             url: scoped_sub_server.url.clone(),
@@ -745,6 +750,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         kind: Kind::Video,
         title: "Recovery Fixture".into(),
         is_live: false,
+        photo: None,
         attachments: Vec::new(),
         stream: stream.clone(),
     });

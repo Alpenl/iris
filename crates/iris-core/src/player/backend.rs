@@ -122,6 +122,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         ),
         (prop::AUDIO_DELAY, "audio-delay", Format::Double),
         (prop::SUB_POS, "sub-pos", Format::Int),
+        (prop::SEEKABLE, "seekable", Format::Flag),
     ] {
         mpv.observe_property(id, name, format)?;
     }
@@ -263,6 +264,8 @@ impl Session {
             "reset audio-delay",
             self.mpv.set_property_f64_async("audio-delay", 0.),
         );
+        Self::log_mpv_err("reset aid", self.mpv.command_async(&["set", "aid", "auto"]));
+        Self::log_mpv_err("reset sid", self.mpv.command_async(&["set", "sid", "auto"]));
         Self::log_mpv_err(
             "reset hwdec",
             self.mpv

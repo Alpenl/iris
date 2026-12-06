@@ -116,6 +116,7 @@ pub(super) mod prop {
     pub const SECONDARY_SUB_VISIBLE: u64 = 27;
     pub const AUDIO_DELAY: u64 = 28;
     pub const SUB_POS: u64 = 29;
+    pub const SEEKABLE: u64 = 30;
 }
 
 pub(in crate::player) struct EventPump {
@@ -421,6 +422,7 @@ impl SessionEvent {
                 (prop::SECONDARY_SUB_VISIBLE, Value::Flag(v)) => Self::SecondarySubtitles(v),
                 (prop::AUDIO_DELAY, Value::Double(v)) => Self::AudioDelay(v),
                 (prop::SUB_POS, Value::Int(v)) => Self::SubPos(v),
+                (prop::SEEKABLE, Value::Flag(v)) => Self::Seekable(v),
                 _ => return None,
             },
             Event::FileLoaded => Self::Loaded,

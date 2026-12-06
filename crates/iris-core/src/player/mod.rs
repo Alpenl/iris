@@ -199,6 +199,10 @@ impl Session {
         self.machine.kind()
     }
 
+    pub fn is_failed(&self) -> bool {
+        self.machine.source.is_failed()
+    }
+
     pub fn is_actively_playing_video(&self) -> bool {
         self.kind() == Some(Kind::Video)
             && self.machine.state.loaded
