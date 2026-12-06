@@ -8,15 +8,14 @@ use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::library::Kind;
 use iris_core::player::{SPEED_STEPS, TrackKind};
 
 use super::WindowShell;
 use super::actions::{
-    AddTimeMarker, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip, ToggleInfo, ToggleSlideshow,
-    ToggleVFlip,
+    AddTimeMarker, FitImage, JumpToTime, RotateCw, TakeScreenshot, ToggleFavorite, ToggleFilmstrip,
+    ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleLoop, ToggleMute, ToggleSlideshow, ToggleVFlip,
 };
-use super::controls::MAX_VISIBLE_TOOLBAR_BUTTONS;
+use super::controls::{DockOverflowControl, MAX_VISIBLE_TOOLBAR_BUTTONS};
 use super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::kit::modal::menu_row;
 use super::nav::ListCursor;
@@ -43,6 +42,13 @@ enum PopoverAction {
         plugin_id: String,
         action_id: String,
     },
+    OpenPopover(PopoverKind),
+    ToggleMute,
+    ToggleLoop,
+    ToggleFavorite,
+    FitImage,
+    ToggleImageSize,
+    ToggleFilmstrip,
     ToggleSlideshow,
     RotateCw,
     ToggleHFlip,
@@ -57,6 +63,7 @@ enum PopoverAction {
 struct PopoverEntry {
     label: SharedString,
     action: PopoverAction,
+    scroll_child: Option<usize>,
 }
 
 pub(super) fn popover_header(
@@ -121,6 +128,7 @@ pub(super) fn render_popover(
     };
     let base_max_h: f32 = match kind {
         PopoverKind::More | PopoverKind::Audio => 440.,
+        PopoverKind::Subtitles => 400.,
         PopoverKind::PluginOverflow => 320.,
         _ => 360.,
     };
@@ -178,7 +186,7 @@ pub(super) fn render_popover(
     {
         None
     } else {
-        let entries = m.popover_entries(kind);
+        let entries = m.popover_entries(kind, window);
         ListCursor::clamp(m.overlays.popover_index, entries.len())
             .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
     };
@@ -278,7 +286,7 @@ pub(super) fn render_popover(
 }
 
 impl WindowShell {
-    fn popover_entries(&self, kind: PopoverKind) -> Vec<PopoverEntry> {
+    fn popover_entries(&self, kind: PopoverKind, window: &Window) -> Vec<PopoverEntry> {
         let loc = self.ui_locale();
         let mut out = Vec::new();
         match kind {
@@ -293,11 +301,13 @@ impl WindowShell {
                     }
                     .into(),
                     action: PopoverAction::ToggleSubtitles,
+                    scroll_child: None,
                 });
-                for tr in session.tracks_of(TrackKind::Sub) {
+                for (i, tr) in session.tracks_of(TrackKind::Sub).into_iter().enumerate() {
                     out.push(PopoverEntry {
                         label: super::strings::chrome::track_label(loc, tr).into(),
                         action: PopoverAction::SelectSubtitle(tr.id),
+                        scroll_child: Some(i),
                     });
                 }
                 out.push(PopoverEntry {
@@ -305,17 +315,23 @@ impl WindowShell {
                         .pick("+ 加载外挂字幕…", "+ Load External Subtitle…")
                         .into(),
                     action: PopoverAction::LoadExternalSubtitle,
+                    scroll_child: None,
                 });
             }
             PopoverKind::Audio => {
                 let session = self.playback_view();
-                for tr in session.tracks_of(TrackKind::Audio) {
+                let tracks = session.tracks_of(TrackKind::Audio);
+                let track_slots = tracks.len().max(1);
+                for (i, tr) in tracks.into_iter().enumerate() {
                     out.push(PopoverEntry {
                         label: super::strings::chrome::track_label(loc, tr).into(),
                         action: PopoverAction::SelectAudioTrack(tr.id),
+                        scroll_child: Some(i),
                     });
                 }
-                for dev in self.playback().audio_devices() {
+                // Direct children in `#audio-popover-scroll`: track rows (or empty placeholder),
+                // then Channels/EQ block (+0), Output Device header (+1), then device rows (+2..).
+                for (i, dev) in self.playback().audio_devices().iter().enumerate() {
                     let label = super::strings::chrome::audio_device_label(loc, dev, false);
                     out.push(PopoverEntry {
                         label: label.clone().into(),
@@ -323,36 +339,40 @@ impl WindowShell {
                             name: dev.name.clone(),
                             osd_label: label,
                         },
+                        scroll_child: Some(track_slots + 2 + i),
                     });
                 }
             }
             PopoverKind::Speed => {
-                for &speed in SPEED_STEPS {
+                for (i, &speed) in SPEED_STEPS.iter().enumerate() {
                     out.push(PopoverEntry {
                         label: format!("{speed:.2}×").into(),
                         action: PopoverAction::SetSpeed(speed),
+                        scroll_child: Some(i),
                     });
                 }
             }
             PopoverKind::Variants => {
                 if let Some(meta) = self.plugins().active_stream_meta() {
-                    for v in &meta.variants {
+                    for (i, v) in meta.variants.iter().enumerate() {
                         out.push(PopoverEntry {
                             label: v.label.clone().into(),
                             action: PopoverAction::SelectVariant {
                                 id: v.id.clone(),
                                 label: v.label.clone(),
                             },
+                            scroll_child: Some(i),
                         });
                     }
                 }
             }
             PopoverKind::PluginOverflow => {
-                for (pid, btn) in self
+                for (i, (pid, btn)) in self
                     .plugins()
                     .toolbar_buttons()
                     .into_iter()
                     .skip(MAX_VISIBLE_TOOLBAR_BUTTONS)
+                    .enumerate()
                 {
                     out.push(PopoverEntry {
                         label: btn.label.clone().into(),
@@ -360,20 +380,193 @@ impl WindowShell {
                             plugin_id: pid.to_string(),
                             action_id: btn.action_id.clone(),
                         },
+                        scroll_child: Some(i),
                     });
                 }
             }
             PopoverKind::More => {
                 let session = self.playback_view();
                 let state = session.state();
-                let is_video = session.kind() == Some(Kind::Video);
-                let is_photo = session.kind() == Some(Kind::Photo);
-                let can_jump_time = matches!(session.kind(), Some(Kind::Video | Kind::Audio))
-                    && state.loaded
-                    && !state.is_live
-                    && state.duration.is_finite()
-                    && state.duration > 0.;
-                if is_photo {
+                let layout = more::compute_more_layout(self, window);
+                let mut child_ix = 0usize;
+
+                if layout.has_overflow_rows {
+                    // Header child
+                    child_ix += 1;
+                    let is_fav = session
+                        .current_media_uri()
+                        .is_some_and(|u| self.catalog().store().is_favorite(&u));
+                    for &ctrl in &layout.overflow {
+                        match ctrl {
+                            DockOverflowControl::Subtitles => {
+                                out.push(PopoverEntry {
+                                    label: loc.pick("字幕与时间偏移…", "Subtitles & Delay…").into(),
+                                    action: PopoverAction::OpenPopover(PopoverKind::Subtitles),
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::AudioTrack => {
+                                out.push(PopoverEntry {
+                                    label: loc
+                                        .pick("音轨与输出设备…", "Audio Tracks & Output…")
+                                        .into(),
+                                    action: PopoverAction::OpenPopover(PopoverKind::Audio),
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::Speed => {
+                                out.push(PopoverEntry {
+                                    label: format!(
+                                        "{} ({:.2}×)…",
+                                        loc.pick("播放速度", "Playback Speed"),
+                                        state.speed
+                                    )
+                                    .into(),
+                                    action: PopoverAction::OpenPopover(PopoverKind::Speed),
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::StreamVariant => {
+                                if let Some(var_label) = more::active_stream_variant_label(self) {
+                                    out.push(PopoverEntry {
+                                        label: format!(
+                                            "{} ({var_label})…",
+                                            loc.pick("清晰度", "Quality")
+                                        )
+                                        .into(),
+                                        action: PopoverAction::OpenPopover(PopoverKind::Variants),
+                                        scroll_child: Some(child_ix),
+                                    });
+                                    child_ix += 1;
+                                }
+                            }
+                            DockOverflowControl::Volume => {
+                                out.push(PopoverEntry {
+                                    label: if state.muted {
+                                        loc.pick("取消静音", "Unmute")
+                                    } else {
+                                        loc.pick("静音", "Mute")
+                                    }
+                                    .into(),
+                                    action: PopoverAction::ToggleMute,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::Loop => {
+                                out.push(PopoverEntry {
+                                    label: if state.loop_file {
+                                        loc.pick("关闭单曲循环", "Disable Loop")
+                                    } else {
+                                        loc.pick("单曲循环", "Loop")
+                                    }
+                                    .into(),
+                                    action: PopoverAction::ToggleLoop,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::Favorite => {
+                                out.push(PopoverEntry {
+                                    label: if is_fav {
+                                        loc.pick("取消收藏", "Remove Favorite")
+                                    } else {
+                                        loc.pick("收藏", "Favorite")
+                                    }
+                                    .into(),
+                                    action: PopoverAction::ToggleFavorite,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::MediaInfo => {
+                                out.push(PopoverEntry {
+                                    label: super::strings::chrome::media_info_label(loc).into(),
+                                    action: PopoverAction::ToggleInfo,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::PluginToolbar => {
+                                for (pid, btn) in self.plugins().toolbar_buttons() {
+                                    out.push(PopoverEntry {
+                                        label: btn.label.clone().into(),
+                                        action: PopoverAction::PluginToolbar {
+                                            plugin_id: pid.to_string(),
+                                            action_id: btn.action_id.clone(),
+                                        },
+                                        scroll_child: Some(child_ix),
+                                    });
+                                    child_ix += 1;
+                                }
+                            }
+                            DockOverflowControl::PhotoFit => {
+                                out.push(PopoverEntry {
+                                    label: loc.pick("适应窗口", "Fit to Window").into(),
+                                    action: PopoverAction::FitImage,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::PhotoActualSize => {
+                                out.push(PopoverEntry {
+                                    label: loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
+                                    action: PopoverAction::ToggleImageSize,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::PhotoRotateCw => {
+                                out.push(PopoverEntry {
+                                    label: super::strings::actions::action_title(loc, "rotate_cw")
+                                        .into(),
+                                    action: PopoverAction::RotateCw,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::PhotoFlipH => {
+                                out.push(PopoverEntry {
+                                    label: super::strings::actions::action_title(
+                                        loc,
+                                        "toggle_hflip",
+                                    )
+                                    .into(),
+                                    action: PopoverAction::ToggleHFlip,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                            DockOverflowControl::PhotoFilmstrip => {
+                                let on = self.settings().photo_filmstrip;
+                                out.push(PopoverEntry {
+                                    label: if on {
+                                        loc.pick("隐藏缩略图条", "Hide Filmstrip")
+                                    } else {
+                                        loc.pick("显示缩略图条", "Show Filmstrip")
+                                    }
+                                    .into(),
+                                    action: PopoverAction::ToggleFilmstrip,
+                                    scroll_child: Some(child_ix),
+                                });
+                                child_ix += 1;
+                            }
+                        }
+                    }
+                    // Trailing divider child
+                    child_ix += 1;
+                }
+
+                if layout.is_video {
+                    // Aspect / Deinterlace block
+                    child_ix += 1;
+                }
+                if layout.is_photo {
+                    // Slideshow header child
+                    child_ix += 1;
                     let active = self.catalog_ui.slideshow.is_active();
                     out.push(PopoverEntry {
                         label: if active {
@@ -383,45 +576,81 @@ impl WindowShell {
                         }
                         .into(),
                         action: PopoverAction::ToggleSlideshow,
+                        scroll_child: Some(child_ix),
                     });
+                    child_ix += 1;
+                    // Slideshow interval block
+                    child_ix += 1;
                 }
-                out.push(PopoverEntry {
-                    label: super::strings::actions::action_title(loc, "rotate_cw").into(),
-                    action: PopoverAction::RotateCw,
-                });
-                out.push(PopoverEntry {
-                    label: super::strings::actions::action_title(loc, "toggle_hflip").into(),
-                    action: PopoverAction::ToggleHFlip,
-                });
-                out.push(PopoverEntry {
-                    label: super::strings::actions::action_title(loc, "toggle_vflip").into(),
-                    action: PopoverAction::ToggleVFlip,
-                });
-                if can_jump_time {
+                if layout.is_visual {
+                    // Video EQ block
+                    child_ix += 1;
+                }
+                if layout.show_lower_rot {
+                    out.push(PopoverEntry {
+                        label: super::strings::actions::action_title(loc, "rotate_cw").into(),
+                        action: PopoverAction::RotateCw,
+                        scroll_child: Some(child_ix),
+                    });
+                    child_ix += 1;
+                }
+                if layout.show_lower_hflip {
+                    out.push(PopoverEntry {
+                        label: super::strings::actions::action_title(loc, "toggle_hflip").into(),
+                        action: PopoverAction::ToggleHFlip,
+                        scroll_child: Some(child_ix),
+                    });
+                    child_ix += 1;
+                }
+                if layout.show_lower_vflip {
+                    out.push(PopoverEntry {
+                        label: super::strings::actions::action_title(loc, "toggle_vflip").into(),
+                        action: PopoverAction::ToggleVFlip,
+                        scroll_child: Some(child_ix),
+                    });
+                    child_ix += 1;
+                }
+                if layout.can_jump_time {
                     out.push(PopoverEntry {
                         label: super::strings::actions::action_title(loc, "jump_to_time").into(),
                         action: PopoverAction::JumpToTime,
+                        scroll_child: Some(child_ix),
                     });
+                    child_ix += 1;
                     out.push(PopoverEntry {
                         label: super::strings::actions::action_title(loc, "add_time_marker").into(),
                         action: PopoverAction::AddTimeMarker,
+                        scroll_child: Some(child_ix),
                     });
+                    child_ix += 1;
                 }
-                if is_video {
+                if layout.show_lower_shot {
                     out.push(PopoverEntry {
                         label: super::strings::actions::action_title(loc, "take_screenshot").into(),
                         action: PopoverAction::TakeScreenshot,
+                        scroll_child: Some(child_ix),
                     });
+                    child_ix += 1;
                 }
-                out.push(PopoverEntry {
-                    label: super::strings::chrome::media_info_label(loc).into(),
-                    action: PopoverAction::ToggleInfo,
-                });
-                for (i, ch) in state.chapters.iter().enumerate() {
+                if layout.show_lower_info {
                     out.push(PopoverEntry {
-                        label: super::strings::chrome::chapter_title(loc, i, &ch.title).into(),
-                        action: PopoverAction::SelectChapter(i),
+                        label: super::strings::chrome::media_info_label(loc).into(),
+                        action: PopoverAction::ToggleInfo,
+                        scroll_child: Some(child_ix),
                     });
+                    child_ix += 1;
+                }
+                if !state.chapters.is_empty() {
+                    // Chapters header child
+                    child_ix += 1;
+                    for (i, ch) in state.chapters.iter().enumerate() {
+                        out.push(PopoverEntry {
+                            label: super::strings::chrome::chapter_title(loc, i, &ch.title).into(),
+                            action: PopoverAction::SelectChapter(i),
+                            scroll_child: Some(child_ix),
+                        });
+                        child_ix += 1;
+                    }
                 }
             }
         }
@@ -497,6 +726,20 @@ impl WindowShell {
                 self.overlays.popover_index = None;
                 self.invoke_plugin_action(&plugin_id, &action_id, window, cx);
             }
+            PopoverAction::OpenPopover(target) => {
+                self.overlays.popover = Some(target);
+                self.overlays.popover_index = None;
+                self.overlays.reset_menu_scroll();
+                self.notify_ui(cx);
+            }
+            PopoverAction::ToggleMute => self.toggle_mute(&ToggleMute, window, cx),
+            PopoverAction::ToggleLoop => self.toggle_loop(&ToggleLoop, window, cx),
+            PopoverAction::ToggleFavorite => self.toggle_favorite(&ToggleFavorite, window, cx),
+            PopoverAction::FitImage => self.fit_image(&FitImage, window, cx),
+            PopoverAction::ToggleImageSize => {
+                self.toggle_image_size(&ToggleImageSize, window, cx);
+            }
+            PopoverAction::ToggleFilmstrip => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
             PopoverAction::ToggleSlideshow => {
                 self.overlays.popover = None;
                 self.overlays.popover_index = None;
@@ -547,7 +790,7 @@ impl WindowShell {
         let Some(kind) = self.overlays.popover else {
             return false;
         };
-        let mut entries = self.popover_entries(kind);
+        let mut entries = self.popover_entries(kind, window);
         let len = entries.len();
         if len == 0 {
             return false;
@@ -557,11 +800,21 @@ impl WindowShell {
                 let delta = if key == "down" { 1 } else { -1 };
                 self.overlays.popover_index =
                     ListCursor::move_by(self.overlays.popover_index, delta, len);
+                if let Some(ix) = self.overlays.popover_index
+                    && let Some(child_ix) = entries.get(ix).and_then(|e| e.scroll_child)
+                {
+                    self.overlays.menu_scroll.scroll_to_item(child_ix);
+                }
                 self.notify_ui(cx);
                 true
             }
             "home" | "end" => {
                 self.overlays.popover_index = ListCursor::edge(key == "end", len);
+                if let Some(ix) = self.overlays.popover_index
+                    && let Some(child_ix) = entries.get(ix).and_then(|e| e.scroll_child)
+                {
+                    self.overlays.menu_scroll.scroll_to_item(child_ix);
+                }
                 self.notify_ui(cx);
                 true
             }
@@ -625,6 +878,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .track_scroll(&m.overlays.menu_scroll)
                 .py(px(4.))
                 .flex()
                 .flex_col()
@@ -693,6 +947,7 @@ fn render_variants_popover(
                 .min_h(px(0.))
                 .max_h(px(240.))
                 .overflow_y_scroll()
+                .track_scroll(&m.overlays.menu_scroll)
                 .py(px(4.))
                 .flex()
                 .flex_col()
@@ -778,6 +1033,7 @@ fn render_plugin_overflow_popover(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .track_scroll(&m.overlays.menu_scroll)
                 .p(px(4.))
                 .flex()
                 .flex_col()

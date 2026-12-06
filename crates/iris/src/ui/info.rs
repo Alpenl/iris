@@ -7,7 +7,7 @@ use gpui::{
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
-use iris_core::settings::Side;
+use iris_core::settings::{ResolvedChromeStyle, Side};
 
 use super::WindowShell;
 use super::kit::{icon_button, panel_header, tip};
@@ -160,9 +160,46 @@ pub(super) fn render_info_overlay(
     }
 
     let vp = window.viewport_size();
-    let top = if fullscreen { FLOAT_GAP + 36. } else { 12. };
-    let panel_w = (f32::from(vp.width) - 24.).clamp(200., 330.);
-    let max_h = (f32::from(vp.height) - top - 16.).max(160.);
+    let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
+    let sidebar_w = if !fullscreen && m.settings().directory_open {
+        m.settings().directory_width
+    } else {
+        0.
+    };
+    let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
+    let docked_tb_h = if !fullscreen && !m.frameless_titlebar_active() {
+        f32::from(t.titlebar_h)
+    } else {
+        0.
+    };
+    let dock_h = m.effective_dock_height(t);
+    let floating_dock = m.floating_dock_active();
+    let docked_dock_h = if !fullscreen && m.dock_is_visible() && !floating_dock {
+        dock_h
+    } else {
+        0.
+    };
+    let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
+    let floating_bottom_reserve = if floating_dock {
+        dock_h
+            + if m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
+                8.
+            } else {
+                0.
+            }
+    } else {
+        0.
+    };
+    let top = if fullscreen {
+        FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
+    } else if m.show_overlay_titlebar() {
+        f32::from(t.titlebar_h) + 12.
+    } else {
+        12.
+    };
+    let panel_w = (video_w - side_margin * 2.).clamp(140., 330.).min(video_w);
+    let upper_h = (video_h - top - 4.).max(80.);
+    let max_h = (video_h - top - floating_bottom_reserve - 12.).clamp(80., upper_h);
     let close_btn = icon_button("info-close", Icon::Close, false, t)
         .tooltip(tip(
             loc.pick("关闭详情", "Close Info"),
@@ -193,6 +230,7 @@ pub(super) fn render_info_overlay(
         .border_1()
         .border_color(t.line_strong)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(panel_header(
             super::strings::chrome::media_info_label(loc),
@@ -251,8 +289,8 @@ pub(super) fn render_info_overlay(
         );
 
     if place_left {
-        panel_box.left(px(if fullscreen { FLOAT_GAP } else { 12. }))
+        panel_box.left(px(side_margin))
     } else {
-        panel_box.right(px(if fullscreen { FLOAT_GAP } else { 12. }))
+        panel_box.right(px(side_margin))
     }
 }

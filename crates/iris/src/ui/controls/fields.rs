@@ -15,7 +15,7 @@ use super::super::state::PopoverKind;
 use super::super::views::model_listener;
 use super::anchor_wrap;
 use crate::assets::Icon;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Maximum plugin toolbar buttons rendered inline on the dock before collapsing into `+N`.
 pub(in crate::ui) const MAX_VISIBLE_TOOLBAR_BUTTONS: usize = 4;
@@ -115,8 +115,8 @@ pub(super) fn render_plugin_toolbar_slot(
             loc.pick("更多插件工具栏操作", "More Plugin Toolbar Actions"),
             None,
         ))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::PluginOverflow, cx);
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
         }));
         anchor_wrap(slot, btn)
     });
@@ -153,20 +153,31 @@ pub(super) fn render_variant_selector(
         .map(|v| v.label.clone())?;
     let var_pop = m.overlays.popover == Some(PopoverKind::Variants);
     let slot = m.chrome.probes.anchor_variants.clone();
-    let btn = text_button(("variants", usize::from(var_pop)), label, t, cx)
-        .whitespace_nowrap()
+    let tip_text = format!(
+        "{} · {label}",
+        loc.pick("切换清晰度 / 播放线路", "Switch Quality / Stream")
+    );
+    let btn = ghost(("variants", usize::from(var_pop)), var_pop, t)
+        .px(px(6.))
         .rounded(t.radius_md)
         .border_1()
         .border_color(if var_pop { t.accent } else { t.line_strong })
+        .font_family(ThemeFonts::of(cx).mono)
+        .text_size(t.text_sm)
         .when(var_pop, |d| d.bg(t.selected).text_color(t.accent))
         .when(!var_pop, |d| d.text_color(t.text))
-        .tooltip(tip(
-            loc.pick("切换清晰度 / 播放线路", "Switch Quality / Stream"),
-            None,
-        ))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::Variants, cx);
-        }));
+        .tooltip(tip(tip_text, None))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_popover(PopoverKind::Variants, w, cx);
+        }))
+        .child(
+            div()
+                .max_w(px((96. * t.ui_scale).round()))
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(label),
+        );
     Some(anchor_wrap(slot, btn))
 }
 
@@ -220,7 +231,6 @@ pub(super) fn loop_button(
 pub(super) fn speed_button(
     model: &Entity<WindowShell>,
     speed: f64,
-    with_wheel_and_reset: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
@@ -228,15 +238,11 @@ pub(super) fn speed_button(
     let loc = m.ui_locale();
     let speed_pop = m.overlays.popover == Some(PopoverKind::Speed);
     let slot = m.chrome.probes.anchor_speed.clone();
-    let tip_txt = if with_wheel_and_reset {
-        loc.pick(
-            "播放速度 · 点击选择，右键还原 1.0×",
-            "Playback Speed · Click to pick, right-click for 1.0×",
-        )
-    } else {
-        loc.pick("播放速度 · 点击选择", "Playback Speed · Click to pick")
-    };
-    let mut btn = text_button(
+    let tip_txt = loc.pick(
+        "播放速度 · 点击选择，右键还原 1.0×",
+        "Playback Speed · Click to pick, right-click for 1.0×",
+    );
+    let btn = text_button(
         ("speed", usize::from(speed_pop)),
         format!("{speed:.2}×"),
         t,
@@ -246,34 +252,31 @@ pub(super) fn speed_button(
     .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
     .when((speed - 1.).abs() > 0.001, |d| d.text_color(t.text))
     .tooltip(m.act_tip(tip_txt, "speed_up"))
-    .on_click(model_listener(model, |this, _, _, cx| {
-        this.toggle_popover(PopoverKind::Speed, cx);
-    }));
-    if with_wheel_and_reset {
-        btn = btn
-            .on_mouse_down(
-                MouseButton::Right,
-                model_listener(model, |this, _, _, cx| {
-                    this.overlays.popover = None;
-                    let out = this.app.playback_mut().reset_speed();
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .on_scroll_wheel(model_listener(
-                model,
-                |this, ev: &ScrollWheelEvent, _, cx| {
-                    let step = this.damped_wheel_steps(ev, 36.);
-                    if step != 0 {
-                        let out = this.app.playback_mut().step_speed(step.signum());
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }
-                    cx.stop_propagation();
-                },
-            ));
-    }
+    .on_click(model_listener(model, |this, _, w, cx| {
+        this.toggle_popover(PopoverKind::Speed, w, cx);
+    }))
+    .on_mouse_down(
+        MouseButton::Right,
+        model_listener(model, |this, _, _, cx| {
+            this.overlays.popover = None;
+            let out = this.app.playback_mut().reset_speed();
+            this.apply_playback_action(out, cx);
+            this.notify_ui(cx);
+            cx.stop_propagation();
+        }),
+    )
+    .on_scroll_wheel(model_listener(
+        model,
+        |this, ev: &ScrollWheelEvent, _, cx| {
+            let step = this.damped_wheel_steps(ev, 36.);
+            if step != 0 {
+                let out = this.app.playback_mut().step_speed(step.signum());
+                this.apply_playback_action(out, cx);
+                this.notify_ui(cx);
+            }
+            cx.stop_propagation();
+        },
+    ));
     anchor_wrap(slot, btn)
 }
 

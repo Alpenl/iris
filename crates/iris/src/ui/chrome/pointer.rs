@@ -8,7 +8,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::settings::OsdAnchor;
+use iris_core::settings::{OsdAnchor, ResolvedChromeStyle, Side};
 
 use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome};
 use crate::platform;
@@ -33,13 +33,32 @@ pub(in crate::ui) fn render_top_pill(
     let mut out = Vec::new();
     let top_margin = if fullscreen {
         FLOAT_GAP
-    } else if m.frameless_titlebar_active() {
+    } else if m.frameless_titlebar_active() && !m.show_overlay_titlebar() {
         12.
     } else {
         f32::from(t.titlebar_h) + 12.
     };
-    let bottom_margin = m.effective_dock_height(t) + 16.;
+    let mut bottom_margin = m.effective_dock_height(t) + 16.;
+    if m.floating_dock_active() && m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
+        bottom_margin += 8.;
+    }
+    if m.photo_filmstrip_visible() {
+        bottom_margin += 58.;
+    }
     let anchor = m.app.effective_osd_anchor();
+    let fs_chip_visible = fullscreen
+        && m.chrome.chrome_visible
+        && (m.playback_view().current().is_some() || m.playback_view().current_title().is_some());
+    let fs_chip_side_matches = fs_chip_visible
+        && matches!(
+            (anchor, m.settings().directory_side),
+            (OsdAnchor::TopRight, Side::Left) | (OsdAnchor::TopLeft, Side::Right)
+        );
+    let pill_top = if fs_chip_side_matches {
+        top_margin + f32::from(t.control_h_md) + 8.
+    } else {
+        top_margin
+    };
 
     if let Some((msg, is_toast, is_error)) = m
         .chrome
@@ -53,7 +72,8 @@ pub(in crate::ui) fn render_top_pill(
         let copy_msg = msg.to_string();
         let pill = div()
             .id("top-feedback-pill")
-            .max_w(px(560.))
+            .max_w_full()
+            .min_w(px(0.))
             .min_h(t.control_h_md)
             .px(px(10.))
             .py(px(4.))
@@ -86,6 +106,7 @@ pub(in crate::ui) fn render_top_pill(
             .child(div().flex_none().size(px(6.)).bg(dot_color))
             .child(
                 div()
+                    .flex_1()
                     .min_w(px(0.))
                     .line_clamp(1)
                     .text_ellipsis()
@@ -105,23 +126,26 @@ pub(in crate::ui) fn render_top_pill(
                 )
             });
 
+        let pill_wrap = div().max_w(px(560.)).min_w(px(0.)).flex().child(pill);
         let container = match anchor {
             OsdAnchor::TopCenter => div()
                 .absolute()
-                .top(px(top_margin))
+                .top(px(pill_top))
                 .left(px(12.))
                 .right(px(12.))
                 .flex()
                 .justify_center(),
             OsdAnchor::TopLeft => div()
                 .absolute()
-                .top(px(top_margin))
+                .top(px(pill_top))
                 .left(px(16.))
+                .right(px(16.))
                 .flex()
                 .justify_start(),
             OsdAnchor::TopRight => div()
                 .absolute()
-                .top(px(top_margin))
+                .top(px(pill_top))
+                .left(px(16.))
                 .right(px(16.))
                 .flex()
                 .justify_end(),
@@ -133,7 +157,7 @@ pub(in crate::ui) fn render_top_pill(
                 .flex()
                 .justify_center(),
         };
-        out.push(container.child(pill).into_any_element());
+        out.push(container.child(pill_wrap).into_any_element());
     }
 
     let status_msg = if m.playback_view().state().buffering {

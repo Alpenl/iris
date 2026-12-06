@@ -1113,18 +1113,22 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Subtitles,
         DockOverflowControl::AudioTrack,
         DockOverflowControl::Speed,
+        DockOverflowControl::StreamVariant,
         DockOverflowControl::Volume,
         DockOverflowControl::Loop,
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
+        DockOverflowControl::PluginToolbar,
     ];
     let expected_audio = [
         DockOverflowControl::AudioTrack,
         DockOverflowControl::Speed,
+        DockOverflowControl::StreamVariant,
         DockOverflowControl::Volume,
         DockOverflowControl::Loop,
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
+        DockOverflowControl::PluginToolbar,
     ];
     let expected_photo = [
         DockOverflowControl::PhotoFit,
@@ -1134,6 +1138,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::PhotoFilmstrip,
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
+        DockOverflowControl::PluginToolbar,
     ];
 
     for width in [480.0_f32, 600.0, 960.0, 1440.0] {
@@ -1313,4 +1318,75 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         "expected startup hit in General › Basic: {startup_hits:?}"
     );
     assert!(matching_settings_entries_for(UiLocale::En, "always on top").is_empty());
+}
+
+#[test]
+fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_bounds() {
+    use iris_core::library::Kind;
+    use iris_core::settings::ResolvedChromeStyle;
+
+    use super::controls::{DockOverflowControl, DockVisibility, FLOATING_DOCK_MAX_W};
+    use super::viewport_cards::photo_filmstrip_window_len;
+
+    // High ui_scale shrinks effective dock width so secondary controls overflow before clipping.
+    let unscaled =
+        DockVisibility::for_scaled_width(720., 1.0, Kind::Video, ResolvedChromeStyle::Standard);
+    let scaled =
+        DockVisibility::for_scaled_width(720., 1.35, Kind::Video, ResolvedChromeStyle::Standard);
+    assert!(unscaled.show_volume_bars && unscaled.show_speed);
+    assert!(!scaled.show_volume_bars && !scaled.show_speed);
+    assert!(
+        scaled
+            .overflow_controls(Kind::Video)
+            .contains(&DockOverflowControl::StreamVariant)
+    );
+    assert!(
+        scaled
+            .overflow_controls(Kind::Video)
+            .contains(&DockOverflowControl::PluginToolbar)
+    );
+
+    // DualRow extra video buttons (-1f / +1f / A-B) stay gated until >= 780 logical px.
+    assert!(
+        !DockVisibility::for_width(680., Kind::Video, ResolvedChromeStyle::DualRow)
+            .show_dual_extras
+    );
+    assert!(
+        !DockVisibility::for_width(760., Kind::Video, ResolvedChromeStyle::DualRow)
+            .show_dual_extras
+    );
+    assert!(
+        DockVisibility::for_width(780., Kind::Video, ResolvedChromeStyle::DualRow).show_dual_extras
+    );
+    assert!(
+        !DockVisibility::for_width(1200., Kind::Video, ResolvedChromeStyle::Standard)
+            .show_dual_extras
+    );
+    assert!(
+        !DockVisibility::for_width(1200., Kind::Audio, ResolvedChromeStyle::DualRow)
+            .show_dual_extras
+    );
+
+    // Floating dock capsule shows plugin UiStatus badges across all media kinds at max width.
+    for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
+        let floating = DockVisibility::for_scaled_width(
+            FLOATING_DOCK_MAX_W,
+            1.0,
+            kind,
+            ResolvedChromeStyle::Floating,
+        );
+        assert!(
+            floating.show_plugin_status,
+            "Floating dock at FLOATING_DOCK_MAX_W should show UiStatus for {kind:?}"
+        );
+    }
+
+    // Dynamic photo filmstrip thumbnail window clamps cleanly to [3, 11] across viewport widths.
+    assert_eq!(photo_filmstrip_window_len(f32::NAN), 3);
+    assert_eq!(photo_filmstrip_window_len(120.), 3);
+    assert_eq!(photo_filmstrip_window_len(200.), 3);
+    assert_eq!(photo_filmstrip_window_len(480.), 7);
+    assert_eq!(photo_filmstrip_window_len(666.), 10);
+    assert_eq!(photo_filmstrip_window_len(900.), 11);
+    assert_eq!(photo_filmstrip_window_len(1920.), 11);
 }

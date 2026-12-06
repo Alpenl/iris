@@ -149,6 +149,26 @@ impl TextInputState {
         self.move_to(len, extend);
     }
 
+    pub(in crate::ui) fn move_word_left(&mut self, extend: bool) {
+        let base = if !extend && !self.selected_range.is_empty() {
+            self.clamped_range(self.selected_range.clone()).start
+        } else {
+            self.caret()
+        };
+        let next = self.prev_word_boundary(base);
+        self.move_to(next, extend);
+    }
+
+    pub(in crate::ui) fn move_word_right(&mut self, extend: bool) {
+        let base = if !extend && !self.selected_range.is_empty() {
+            self.clamped_range(self.selected_range.clone()).end
+        } else {
+            self.caret()
+        };
+        let next = self.next_word_boundary(base);
+        self.move_to(next, extend);
+    }
+
     pub(in crate::ui) fn backspace(&mut self) {
         if self.selected_range == (0..0) {
             return;
@@ -168,6 +188,47 @@ impl TextInputState {
         } else {
             let pos = self.selected_range.end;
             self.grapheme_start(pos)..self.next_grapheme_boundary(pos)
+        };
+        self.replace_utf8(r, "");
+    }
+
+    pub(in crate::ui) fn delete_word_back(&mut self) {
+        let r = if !self.selected_range.is_empty() {
+            self.clamped_range(self.selected_range.clone())
+        } else {
+            let pos = self.caret();
+            let start = self.prev_word_boundary(pos);
+            if start == pos {
+                return;
+            }
+            start..pos
+        };
+        self.replace_utf8(r, "");
+    }
+
+    pub(in crate::ui) fn delete_word_forward(&mut self) {
+        let r = if !self.selected_range.is_empty() {
+            self.clamped_range(self.selected_range.clone())
+        } else {
+            let pos = self.caret();
+            let end = self.next_word_boundary(pos);
+            if end == pos {
+                return;
+            }
+            pos..end
+        };
+        self.replace_utf8(r, "");
+    }
+
+    pub(in crate::ui) fn delete_to_start(&mut self) {
+        let r = if !self.selected_range.is_empty() {
+            self.clamped_range(self.selected_range.clone())
+        } else {
+            let pos = self.caret();
+            if pos == 0 {
+                return;
+            }
+            0..pos
         };
         self.replace_utf8(r, "");
     }
@@ -363,6 +424,68 @@ impl TextInputState {
             .grapheme_indices(true)
             .find(|(i, _)| *i > pos)
             .map_or(self.content.len(), |(i, _)| i)
+    }
+
+    fn prev_word_boundary(&self, pos: usize) -> usize {
+        let pos = self.clamped_boundary(pos);
+        if pos == 0 || self.secret.get() {
+            return 0;
+        }
+        let mut iter = self.content[..pos]
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(_, g)| classify_grapheme(g) == GraphemeClass::Whitespace);
+        let Some((mut start, first)) = iter.next() else {
+            return 0;
+        };
+        let target = classify_grapheme(first);
+        for (idx, g) in iter {
+            if classify_grapheme(g) != target {
+                break;
+            }
+            start = idx;
+        }
+        start
+    }
+
+    fn next_word_boundary(&self, pos: usize) -> usize {
+        let pos = self.clamped_boundary(pos);
+        let len = self.content.len();
+        if pos >= len || self.secret.get() {
+            return len;
+        }
+        let mut iter = self.content[pos..]
+            .grapheme_indices(true)
+            .skip_while(|(_, g)| classify_grapheme(g) == GraphemeClass::Whitespace);
+        let Some((rel_start, first)) = iter.next() else {
+            return len;
+        };
+        let target = classify_grapheme(first);
+        let mut end = pos + rel_start + first.len();
+        for (rel_idx, g) in iter {
+            if classify_grapheme(g) != target {
+                break;
+            }
+            end = pos + rel_idx + g.len();
+        }
+        end
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphemeClass {
+    Whitespace,
+    Word,
+    Punctuation,
+}
+
+fn classify_grapheme(g: &str) -> GraphemeClass {
+    if g.chars().all(char::is_whitespace) {
+        GraphemeClass::Whitespace
+    } else if g.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        GraphemeClass::Word
+    } else {
+        GraphemeClass::Punctuation
     }
 }
 
@@ -808,5 +931,78 @@ mod tests {
             buffers.active_form_key.as_deref(),
             Some("modal:demo:wizard:phone")
         );
+    }
+
+    #[test]
+    fn word_and_line_navigation_and_deletion_handle_urls_cjk_emoji_and_selections() {
+        // Basic words + multiple spaces.
+        let mut input = TextInputState::with_text("hello   world");
+        input.move_word_left(false);
+        assert_eq!(input.selected_range, 8..8);
+        input.move_word_left(false);
+        assert_eq!(input.selected_range, 0..0);
+        input.move_word_right(false);
+        assert_eq!(input.selected_range, 5..5);
+        input.move_word_right(true);
+        assert_eq!(input.selected_range, 5..13);
+        assert!(!input.selection_reversed);
+        input.move_word_left(true);
+        assert_eq!(input.selected_range, 5..8);
+        input.move_word_left(true);
+        assert_eq!(input.selected_range, 0..5);
+        assert!(input.selection_reversed);
+
+        // URLs & paths split cleanly on punctuation runs vs identifiers.
+        let mut url = TextInputState::with_text("https://dav.example.com/ep_01");
+        url.delete_word_back();
+        assert_eq!(url.text(), "https://dav.example.com/");
+        url.delete_word_back();
+        assert_eq!(url.text(), "https://dav.example.com");
+        url.move_home(false);
+        url.delete_word_forward();
+        assert_eq!(url.text(), "://dav.example.com");
+        url.delete_word_forward();
+        assert_eq!(url.text(), "dav.example.com");
+
+        // Delete-to-start removes only text before caret, or active selection if present.
+        let mut line = TextInputState::with_text("alpha beta gamma");
+        line.move_word_left(false);
+        assert_eq!(line.caret(), 11);
+        line.delete_to_start();
+        assert_eq!(line.text(), "gamma");
+        assert_eq!(line.selected_range, 0..0);
+        line.delete_to_start();
+        assert_eq!(line.text(), "gamma");
+
+        // Deleting with active selection removes only the selection.
+        let mut sel = TextInputState::with_text("one two three");
+        sel.move_word_left(true);
+        assert_eq!(sel.selected_range, 8..13);
+        sel.delete_word_back();
+        assert_eq!(sel.text(), "one two ");
+        sel.move_home(true);
+        sel.delete_word_forward();
+        assert_eq!(sel.text(), "");
+
+        // CJK, combining marks, and emoji graphemes stay intact.
+        let mut unicode = TextInputState::with_text("你好 🎬 e\u{301}x");
+        unicode.move_word_left(false);
+        assert_eq!(&unicode.text()[unicode.caret()..], "e\u{301}x");
+        unicode.delete_word_forward();
+        assert_eq!(unicode.text(), "你好 🎬 ");
+        unicode.delete_word_back();
+        assert_eq!(unicode.text(), "你好 ");
+        unicode.delete_word_back();
+        assert_eq!(unicode.text(), "");
+
+        // Secret fields never expose internal word boundaries.
+        let mut secret = TextInputState::with_text("my secret-pass");
+        secret.mark_secret();
+        secret.move_word_left(false);
+        assert_eq!(secret.selected_range, 0..0);
+        secret.move_word_right(false);
+        assert_eq!(secret.selected_range, 14..14);
+        secret.delete_word_back();
+        assert!(secret.is_empty());
     }
 }

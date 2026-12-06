@@ -222,6 +222,7 @@ pub(super) struct OverlayState {
     pub(super) palette_open: bool,
     pub(super) palette_index: usize,
     pub(super) palette_scroll: ScrollHandle,
+    pub(super) menu_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
     pub(super) dialog_error: Option<SharedString>,
     pub(super) recording_shortcut: Option<(String, String)>,
@@ -254,6 +255,7 @@ impl Default for OverlayState {
             palette_open: false,
             palette_index: 0,
             palette_scroll: ScrollHandle::new(),
+            menu_scroll: ScrollHandle::new(),
             dialog: None,
             dialog_error: None,
             recording_shortcut: None,
@@ -390,11 +392,18 @@ impl OverlayState {
         self.settings_open
     }
 
+    pub(super) fn reset_menu_scroll(&self) {
+        self.menu_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+    }
+
     pub(super) fn toggle_palette(&mut self) -> bool {
         if self.palette_open {
             self.palette_open = false;
         } else {
             self.close_all();
+            self.palette_scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
             self.palette_open = true;
         }
         self.palette_open
@@ -411,6 +420,7 @@ impl OverlayState {
             self.popover = None;
         } else {
             self.popover = Some(kind);
+            self.reset_menu_scroll();
             self.close_settings();
         }
     }
@@ -423,6 +433,7 @@ impl OverlayState {
         self.dialog = None;
         self.dialog_error = None;
         self.context_menu_index = None;
+        self.reset_menu_scroll();
         self.context_menu = Some(menu);
     }
 

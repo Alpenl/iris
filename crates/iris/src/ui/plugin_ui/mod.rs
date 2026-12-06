@@ -61,11 +61,15 @@ pub(in crate::ui) fn render_plugin_status_slot(
                 let action = badge.action_id.clone();
                 let label = badge.text.clone();
                 let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
-                    format!("{} · {pid}", loc.pick("插件状态", "Plugin Status"))
+                    format!(
+                        "{} · {label} ({pid})",
+                        loc.pick("插件状态", "Plugin Status")
+                    )
                 });
                 let status_id = SharedString::from(format!("plugin-st:{pid}:{}", badge.id));
                 div()
                     .id(status_id)
+                    .flex_none()
                     .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
                     .px(px(7.))
                     .flex()
@@ -82,7 +86,6 @@ pub(in crate::ui) fn render_plugin_status_slot(
                     .font_family(mono_font.clone())
                     .text_size(t.text_xs)
                     .text_color(if badge.accent { t.text } else { t.text_muted })
-                    .whitespace_nowrap()
                     .when(action.is_some(), |d| {
                         d.cursor_pointer().hover(|s| s.bg(t.hover))
                     })
@@ -93,8 +96,17 @@ pub(in crate::ui) fn render_plugin_status_slot(
                                 this.invoke_plugin_action(&pid, &act, w, cx);
                             }))
                     })
-                    .when(badge.accent, |d| d.child(div().size(px(5.)).bg(t.accent)))
-                    .child(label)
+                    .when(badge.accent, |d| {
+                        d.child(div().flex_none().size(px(5.)).bg(t.accent))
+                    })
+                    .child(
+                        div()
+                            .max_w(px((110. * t.ui_scale).round()))
+                            .min_w(px(0.))
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .child(label),
+                    )
             }))
             .when_some(overflow_tip, |d, tip_str| {
                 d.child(

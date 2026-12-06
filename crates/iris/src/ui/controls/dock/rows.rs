@@ -42,7 +42,7 @@ pub(super) fn build_av_tokens(
     let loc = m.ui_locale();
     let session = m.playback_view();
     let state = session.state();
-    let dual_video = style == ResolvedChromeStyle::DualRow && kind == Kind::Video && !vis.compact;
+    let dual_video = vis.show_dual_extras;
     let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(22);
 
     toks.push(DockToken::Item(
@@ -165,8 +165,8 @@ pub(super) fn build_av_tokens(
             loc.pick("字幕 · 点击选轨与偏移", "Subtitles · Tracks & delay"),
             "cycle_sub",
         ))
-        .on_click(model_listener(model, |this, _, _, cx| {
-            this.toggle_popover(PopoverKind::Subtitles, cx);
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_popover(PopoverKind::Subtitles, w, cx);
         }));
         toks.push(DockToken::Item(
             anchor_wrap(slot, sub_btn).into_any_element(),
@@ -210,8 +210,8 @@ pub(super) fn build_av_tokens(
                     ),
                     "cycle_audio",
                 ))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.toggle_popover(PopoverKind::Audio, cx);
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_popover(PopoverKind::Audio, w, cx);
                 }))
         } else {
             icon_button(("audio", usize::from(audio_pop)), Icon::Audio, audio_pop, t)
@@ -219,8 +219,8 @@ pub(super) fn build_av_tokens(
                     loc.pick("音轨与输出设备", "Audio Tracks & Output"),
                     "cycle_audio",
                 ))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.toggle_popover(PopoverKind::Audio, cx);
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_popover(PopoverKind::Audio, w, cx);
                 }))
         };
         toks.push(DockToken::Item(
@@ -230,7 +230,7 @@ pub(super) fn build_av_tokens(
 
     if vis.show_speed {
         toks.push(DockToken::Item(
-            speed_button(model, state.speed, kind == Kind::Video, t, cx).into_any_element(),
+            speed_button(model, state.speed, t, cx).into_any_element(),
         ));
     }
 

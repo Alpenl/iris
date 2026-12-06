@@ -30,7 +30,7 @@ use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-pub(in crate::ui) const FLOATING_DOCK_MAX_W: f32 = 680.;
+pub(in crate::ui) const FLOATING_DOCK_MAX_W: f32 = 760.;
 
 pub(super) fn anchor_wrap(
     slot: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -115,7 +115,7 @@ impl WindowShell {
             total
         };
         if self.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-            base.min(FLOATING_DOCK_MAX_W)
+            (base - 24.).clamp(0., FLOATING_DOCK_MAX_W)
         } else {
             base
         }
@@ -124,8 +124,9 @@ impl WindowShell {
     pub(in crate::ui) fn current_dock_visibility(&self, window: &Window) -> Option<DockVisibility> {
         let kind = self.playback_view().kind()?;
         let avail_w = self.dock_available_width(window);
-        Some(DockVisibility::for_width(
+        Some(DockVisibility::for_scaled_width(
             avail_w,
+            self.settings().ui_font_scale,
             kind,
             self.app.effective_chrome_style(),
         ))
@@ -143,11 +144,17 @@ pub(in crate::ui) fn render_dock(
     let kind = m.playback_view().kind().unwrap_or(Kind::Video);
     let style = m.app.effective_chrome_style();
     let avail_w = m.dock_available_width(window);
-    let vis = DockVisibility::for_width(avail_w, kind, style);
+    let vis = DockVisibility::for_scaled_width(avail_w, t.ui_scale, kind, style);
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
     let show_seam_timeline = has_timeline && style == ResolvedChromeStyle::Standard;
     let total_h = m.effective_dock_height(t);
-    let pad_x = if vis.compact { 6. } else { 8. };
+    let pad_x = if crate::platform::IS_MACOS {
+        10.
+    } else if vis.compact {
+        6.
+    } else {
+        8.
+    };
     let gap_x = if vis.compact { 2. } else { 4. };
     let capsule = floating && style == ResolvedChromeStyle::Floating;
     let dock_slot = m.chrome.probes.dock_bounds.clone();

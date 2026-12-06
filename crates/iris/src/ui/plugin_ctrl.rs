@@ -216,10 +216,13 @@ impl WindowShell {
             }
         }
 
-        if self.plugins().modal().focus_pending()
-            && let Some(window) = window
-        {
-            self.sync_plugin_modal_focus(window);
+        if let Some(window) = window {
+            if self.plugins().modal().focus_pending() || d.consent_changed {
+                self.sync_plugin_modal_focus(window);
+            }
+            if d.consent_changed || d.close_overlays {
+                self.reconcile_input_focus(window, cx);
+            }
         }
         self.sync_view_timer(cx);
         if dirty {

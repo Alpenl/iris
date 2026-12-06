@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{InitialWindowMode, InitialWindowState};
+use iris_core::library::Kind;
 use iris_core::settings::{ResolvedChromeStyle, Side};
 
 pub(super) use self::pointer::render_top_pill;
@@ -83,6 +84,7 @@ pub(super) struct LayoutProbes {
     pub(super) progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) filmstrip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -100,6 +102,7 @@ impl LayoutProbes {
         self.progress_bounds.set(None);
         self.vol_bounds.set(None);
         self.dock_bounds.set(None);
+        self.filmstrip_bounds.set(None);
         self.anchor_sub.set(None);
         self.anchor_audio.set(None);
         self.anchor_speed.set(None);
@@ -207,8 +210,15 @@ impl WindowShell {
         self.chrome.probes.popover_anchor(kind)
     }
 
-    pub(super) fn toggle_popover(&mut self, kind: PopoverKind, cx: &mut Context<Self>) {
+    pub(super) fn toggle_popover(
+        &mut self,
+        kind: PopoverKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_menu_open = false;
         self.overlays.toggle_popover(kind);
+        self.reconcile_input_focus(window, cx);
         self.bump_activity(cx);
         self.notify_ui(cx);
     }
@@ -230,6 +240,18 @@ impl WindowShell {
 
     pub(super) fn chrome_shown(&self) -> bool {
         !self.auto_hide_chrome_active() || self.chrome.chrome_visible
+    }
+
+    /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
+    pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
+        let session = self.playback_view();
+        session.kind() == Some(Kind::Photo)
+            && self.settings().photo_filmstrip
+            && (!self.auto_hide_chrome_active() || self.chrome.chrome_visible)
+            && self.catalog().photo_paths().len() >= 2
+            && session
+                .current()
+                .is_some_and(|cur| self.catalog().photo_paths().iter().any(|p| p == cur))
     }
 
     pub(super) fn snapshot_window_state(&mut self, window: &Window) {
@@ -354,6 +376,13 @@ impl WindowShell {
             (Some(p), Some(b)) => b.contains(&p),
             _ => false,
         };
+        let over_filmstrip = match (
+            self.chrome.mouse_pos,
+            self.chrome.probes.filmstrip_bounds.get(),
+        ) {
+            (Some(p), Some(b)) => b.contains(&p),
+            _ => false,
+        };
         let over_frameless_tb = self.frameless_titlebar_active() && self.chrome.titlebar_hover;
         if self.auto_hide_chrome_active()
             && self.chrome.chrome_visible
@@ -364,6 +393,7 @@ impl WindowShell {
             && !self.chrome.scrub.dragging_volume
             && self.chrome.scrub.scrollbar_drag.is_none()
             && !over_dock
+            && !over_filmstrip
             && !over_frameless_tb
         {
             let hide_ms = self.settings().fullscreen_hide_ms;

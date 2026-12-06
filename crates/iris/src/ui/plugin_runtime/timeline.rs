@@ -9,6 +9,8 @@ use iris_app::can_seek_skip_range;
 pub(in crate::ui) fn plugin_timeline_ranges(
     model: &Entity<WindowShell>,
     duration: f64,
+    track_top: f32,
+    track_bottom: f32,
     t: ThemeTokens,
     cx: &App,
 ) -> Vec<AnyElement> {
@@ -21,6 +23,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         return Vec::new();
     };
     let ratio = |ms: u64| ((ms as f64 / 1000.) / duration).clamp(0., 1.) as f32;
+    let heat_top = (track_top - 3.).max(1.);
     let mut marks = Vec::new();
     for range in heat {
         let (start, end) = (ratio(range.start_ms.0), ratio(range.end_ms.0));
@@ -32,7 +35,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         marks.push(
             div()
                 .absolute()
-                .top(px(3.))
+                .top(px(heat_top))
                 .left(relative(start))
                 .w(relative(end - start))
                 .h(px(2.))
@@ -51,7 +54,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
             div()
                 .id(("plugin-skip", index))
                 .absolute()
-                .top(px(10.))
+                .top(px(track_bottom))
                 .left(relative(start))
                 .w(relative(end - start))
                 .h(px(4.))

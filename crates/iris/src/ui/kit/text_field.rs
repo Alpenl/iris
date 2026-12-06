@@ -562,6 +562,61 @@ fn handle_text_field_key(
         cx.stop_propagation();
         return;
     }
+    let mac_line_mod = IS_MACOS && mods.platform && !mods.alt && !mods.control;
+    let word_mod = if IS_MACOS {
+        mods.alt && !mods.platform && !mods.control
+    } else {
+        mods.control && !mods.alt && !mods.platform
+    };
+    if mac_line_mod || word_mod {
+        let handled = match key {
+            "left" => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    if mac_line_mod {
+                        i.move_home(mods.shift);
+                    } else {
+                        i.move_word_left(mods.shift);
+                    }
+                    shell.notify_ui(cx);
+                }
+                true
+            }
+            "right" => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    if mac_line_mod {
+                        i.move_end(mods.shift);
+                    } else {
+                        i.move_word_right(mods.shift);
+                    }
+                    shell.notify_ui(cx);
+                }
+                true
+            }
+            "backspace" => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    if mac_line_mod {
+                        i.delete_to_start();
+                    } else {
+                        i.delete_word_back();
+                    }
+                    on_slot_edited(shell, slot, cx);
+                }
+                true
+            }
+            "delete" if word_mod => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    i.delete_word_forward();
+                    on_slot_edited(shell, slot, cx);
+                }
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+            return;
+        }
+    }
     if mods.alt || mods.control || mods.platform {
         return;
     }
