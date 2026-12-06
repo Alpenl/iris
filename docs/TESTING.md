@@ -6,7 +6,7 @@
 brew install mpv                 # 开发用的 libmpv（GPL 构建，不能拿去分发）
 cargo build --release --features devtools  # 性能/控制测试专用，不能作为发行包
 cargo test --locked --workspace            # 单元、协议、默认启用纯 WAT ABI v2 契约与端到端回归
-python3 scripts/check-project.py           # 仓库约束：递归 UI/mpv 隔离、iris-core 与 iris-api 依赖/反向边/use super::* 门禁、devtools 默认特性门禁、单文件 650/850 行预算、SVG 图标与嵌入/示例插件校验
+python3 scripts/check-project.py           # 仓库约束：Python 单测、clippy.toml libmpv/Session 边界与禁止越权 allow、UI 无 target_os、分层依赖与零传递 gpui、模块零环棘轮、锁中毒与受管线程登记、devtools/test-support 门禁、SVG 图标、嵌入/示例插件与工具链同步校验
 cargo deny --locked check         # RustSec、许可证、依赖选型和来源检查
 ```
 
@@ -45,7 +45,7 @@ python3 scripts/icc-report.py out/
 
 ## 调试控制管道
 
-用法见 `scripts/control-client.py --help`。宿主入口在 `crates/iris/src/debug.rs`，窗口命令处理在 `crates/iris/src/ui/debug_cmd.rs`（除 `state` / `snap` / `key` / `resize` / `open` 外，还支持面向 UI 回归的 `ui_json`、`set_theme <id>` 与 `set_chrome_style <auto|standard|floating|dual_row>`）。
+用法见 `scripts/control-client.py --help`。宿主入口在 `crates/iris/src/debug.rs`，窗口命令处理在 `crates/iris/src/ui/debug_cmd.rs`（除 `state` / `snap` / `key` / `resize` / `open` 外，还支持面向 UI 回归的 `ui_json`、`set_theme <id>` 与 `set_chrome_style <auto|standard|floating|dual_row|minimal>`）。
 
 **驱动别人正在用的窗口之前，先发 `state` 看当前状态**：用户可能正在用那个测试窗口，合成的点击和按键会打断他。能用独立实例（如 `photo-harness.py`、`plugin-ui-harness.py`）就不要驱动用户的窗口。
 
@@ -55,9 +55,9 @@ python3 scripts/icc-report.py out/
 
 ### Layer 1 · 无头对比度与契约单测（`cargo test --locked --workspace`）
 
-- **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：直接解析 `examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio}/plugin.json` 喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` 保留半透明 `dock_bg`（`a < 0.99`）；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
+- **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：直接解析 5 套示例主题（`examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,slate-minimal}/plugin.json`）喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` / `slate-minimal` 保留半透明 `dock_bg`（`0.78..0.99`），以及 `slate-minimal` 的无边框透明线 `#00000000`、零圆角、`preferred_chrome_style: Minimal` 与 `UiShellSpec` 字段完整生效；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
 - **插件宿主主题与槽位契约**（`crates/iris-plugin-host/src/ui/tests.rs`、`tests/plugin_v2_examples.rs`）：断言非选中插件 `SetTheme` 产生 `dirty.theme == false`；选中插件 `SetTheme { theme: None }` 进入 `Cleared` 返回 `None`（不回滚至 `manifest.theme`）；未授 `Capability::UiTheme` 调用 `select_theme` 返回 `Err(ErrorCode::Denied)`；多插件并发（2 主题 + 3 工具栏共 6 钮 + 2 状态 + 2 叠层）槽位与含 `plugin_id` 稳定元素 ID 一致。
-- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`assets.rs`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 3 风格）、大面积 `OverlayNode::Box`（`w * h > 0.65`）有效填充透明度封顶（`<= 0.75`）、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
+- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 4 风格）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
 
 ### Layer 2 · 实窗几何与视觉回归（`debug_cmd.rs` + `scripts/plugin-ui-harness.py`）
 
@@ -72,8 +72,8 @@ cargo build --release --features devtools
 python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 ```
 
-- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`renders`、`window`、`colors`（`window_bg`/`dock_bg`/`text`/`text_dim`/`accent`/`danger`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`status_total`/`overlay_nodes`/`timed_cues`）。
-- **回归矩阵**：在 `1440×900`、`960×640`、`560×320` 下遍历空态、内置主题 + 4 个示例主题（`cinema-ui`、`daylight-studio`、`nordic-glass`、`pot-studio`）、`ChromeStyle`（`auto`/`standard`/`floating`/`dual_row`）及 `iris.guides` / `watch-stats`，断言 `bounds.settings` 与 `bounds.sidebar_toggle` 始终在窗口内可见且互不重叠、空态 `dock_visible == false` 且 `bounds.dock == null`、`colors.danger` 保持红相且 `lum(text) > lum(text_dim)`、`ResetAppearance` 前后 `snap` 色块恢复一致，以及隐藏插件侧栏后 2 秒内 `renders` 增量为 `0`。
+- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`active_plugin_theme_loaded`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`consent_open`、`installed_plugins`、`renders`、`window`、`shell`（`minimal`/`titlebar_mode`/`titlebar_hidden`/`titlebar_visible`/`dock_mode`/`hide_dividers`/`sidebar_entries`/`sidebar_entries_visible`/`viewport_drag_window`/`effective_sidebar_width`/`floating_dock_max_width`/`dock_margin`）、`colors`（`window_bg`/`dock_bg`/`text`/`text_muted`/`text_dim`/`text_faint`/`accent`/`accent_text`/`danger`/`line`/`line_strong`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`/`app_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`status_total`/`overlay_nodes`/`timed_cues`）。
+- **回归矩阵**：在 `1440×900`、`960×640`、`560×320` 下遍历空态、6 套内置主题 + 5 个示例主题（`cinema-ui`、`daylight-studio`、`nordic-glass`、`pot-studio`、`slate-minimal`）、`ChromeStyle`（`auto`/`standard`/`floating`/`dual_row`/`minimal`）及 `iris.guides` / `watch-stats`，断言 `bounds.settings` 与 `bounds.sidebar_toggle` 始终在窗口内可见且互不重叠、`slate-minimal` 下 `ui_json.shell.*` 与无边框 `#00000000` `line` 符合契约、空态 `dock_visible == false` 且 `bounds.dock == null`、`colors.danger` 保持红相且亮度单调、`ResetAppearance` 前后 `snap` 色块恢复一致且清空全部叠层与时间轴 cue，以及隐藏插件侧栏后 2 秒内 `renders` 增量为 `0`。
 
 ### Layer 3 · 提交前全量门禁与 macOS / Windows 实机点验清单
 
@@ -90,11 +90,11 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 | 检查项 | 验收要点 | macOS | Windows |
 |---|---|---|---|
 | 空态与首次启动 | 首次冷启动默认收起侧栏（`directory_open = false`）、纯媒体底栏隐藏、左上 `SidebarToggle` 与右上 `Settings` 清晰可见 | 未执行 | 未执行 |
-| `Theme × ChromeStyle` 优先级 | 切换内置与 4 套示例主题，验证「跟随主题」按 `preferred_chrome_style` 生效、显式选择 `Standard`/`Floating`/`DualRow` 覆盖主题建议 | 未执行 | 未执行 |
+| `Theme × ChromeStyle` 优先级 | 切换内置与 5 套示例主题（含 `slate-minimal`），验证「跟随主题」按 `theme.shell` / `preferred_chrome_style` 生效、显式选择 `Standard`/`Floating`/`DualRow`/`Minimal` 覆盖主题建议 | 未执行 | 未执行 |
 | `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行 | 未执行 |
 | 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行 | 未执行 |
-| 主题对比度、字体与叠层护栏 | 4 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线与大面积 `Box` 透明度封顶正常 | 未执行 | 未执行 |
-| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` ≤ 2、`UiToolbar` ≤ 4 + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行 | 未执行 |
+| 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行 | 未执行 |
+| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行 | 未执行 |
 | 旧配置兼容与 `ResetAppearance` | 载入含 6 个退役旧键的 `settings.conf` 无报错且保留未知键；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观，便携备份仅含 3 段配置 | 未执行 | 未执行 |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）
@@ -143,7 +143,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | 停靠侧栏与布局 | 混用 `Tab`、`⌘F`/`Ctrl+F`、命令面板切换目录/插件侧栏与设置开关保持同步 | #1 | `R-09`、`R-11`、`R-12` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 底栏时间、悬停气泡、章节菜单、OSD、音频卡片及原生 A-B 循环（含 `>1h` `H:MM:SS`）格式一致 | #1 | `R-10` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 设置 → 快捷键中 `R / Shift+R / H / Shift+H` 展示与实际视频/看图旋转、水平/垂直翻转行为一致 | #1 | `R-10`、`R-12` | 未执行 | 未执行 |
-| 外观风格与恢复默认 | 内置与示例插件主题（含 `preferred_chrome_style`）配合 `ChromeStyle`（跟随/标准/悬浮/双行）切换正常，`Floating` 展开侧栏自动停靠，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 / A1+B2 | `R-12` / A1+B2 | 未执行 | 未执行 |
+| 外观风格与恢复默认 | 内置与示例插件主题（含 `preferred_chrome_style` 与 `theme.shell`）配合 `ChromeStyle`（跟随/标准/悬浮/双行/极简）切换正常，`Floating` 展开侧栏自动停靠，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 / A1+B2 | `R-12` / A1+B2 | 未执行 | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows `d3d11va` 硬解、`FLIP_DISCARD`、窗口/最大化/全屏切换与实时拖拽缩放正常 | #1 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows 跨显示器移动窗口时后台 ICC 配置文件自动更新且播放不中断 | #1 | `R-10` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows D3D11 设备重置（`DXGI_ERROR_DEVICE_REMOVED`）/ 锁屏唤醒后视频与照片画面正常恢复，DirectComposition 叠层正常 | #1、#15 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |
@@ -173,7 +173,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | `L-06` | 原生 A-B 循环高精度边界真实媒体夹具与标注持久化终验（`A13`） | #8 | `Store` 标记持久化（不改原文件）与 3 次循环基础回归已在 `player_scoped_plugin` 覆盖；缺稀疏关键帧/边界真实媒体精度夹具 | 首发 `0.1.0` 正式发版前 | 播放核心维护者 | 使用固定 GOP/音频采样率真实媒体夹具记录原生 A-B 循环起止点误差边界、重启持久化一致性与源文件哈希不变证明 |
 | `L-07` | 真实自建公网/NAS 与动态公网 CDN 联调及未知 Origin 拦截实测 | #5 | 本地回路契约、SSRF/IPv4-mapped IPv6/DNS 钉扎与跨源凭据剥离单测已全覆盖；缺真实公网/NAS/CDN 联调归档 | 首发 `0.1.0` 正式发版前 | 网络与连接器维护者 | 真实公网/自建 NAS（含 HTTPS 与私有 Origin 授权）及多跳动态 CDN 实测通过，捕获未知 Origin 触发宿主确认弹窗且零静默增权证据 |
 | `L-08` | 全平台干净新装、旧资料迁移与迁移失败无损回退演练（`A14`） | #2、#9 | 协议 2 原子切换已在 `43eee92` 完成，迁移单测已覆盖且实机走查入上方回归清单；缺双平台故障注入回退演练归档 | 首发 `0.1.0` 正式发版前 | 发布负责人 / 存储维护者 | 在 macOS 与 Windows 上分别验证干净新装、含多套 `v1` WebDAV/收藏/续播数据的升级，以及模拟损坏/锁冲突时保留原 `v1` 文件与系统凭据不丢失 |
-| `L-09` | 正式版本号（`0.1.0`）发布授权与版本门禁切换 | #2 | `scripts/check-project.py` 与 `scripts/package.py` 当前强锁 `0.0.x` 版本门禁，防止设计决议被误当发布授权 | 准备切出首个正式发行版 `0.1.0` 时 | 项目维护者（Owner） | 全部 `L-01`–`L-08` 与双平台重构回归清单核销完成后，获得显式发布授权并在独立发布 PR 中同步调整版本门禁与签名公证流水线 |
+| `L-09` | 正式版本号（`0.1.0`）发布授权与版本门禁切换 | #2 | `scripts/release/package.py` 与 `.github/workflows/release-build.yml` 当前强锁 `0.0.x` 版本门禁，防止设计决议被误当发布授权 | 准备切出首个正式发行版 `0.1.0` 时 | 项目维护者（Owner） | 全部 `L-01`–`L-08` 与双平台重构回归清单核销完成后，获得显式发布授权并在独立发布 PR 中同步调整版本门禁与签名公证流水线 |
 | `L-10` | `external_tool`（公网 `yt-dlp` 任务专属代理与 BYOB 外部工具适配器）退役与未来重评 | #7 | **已于 `0.0.2` 退役**（见 `docs/PLUGIN_V2_DECISIONS.md` §4.1：因零调用方与高隔离维护成本，已移除 `external_tool`、`export_files`、`tools/` 与 `process_tree/`，仅保留 `FileExecutor` 私有临时产物与 `HashCurrentMedia`；特殊地址 DNS 出口拒绝测试已在 `iris-base` 保留） | **未来重新立项引入外部原生工具/子进程能力时触发**（不阻塞 `0.1.0`） | 安全与插件运行时维护者 | 独立架构与安全立项评审；恢复并扩展任务专属代理正向解析与特殊地址 DNS 出口拒绝实测、Windows Job / Unix 进程组回收与零宿主凭据泄露完整证据 |
 | `L-11` | WIT / WebAssembly Component Model 协议层迁移重评 | #18 | 当前保持严格有界 JSON + `Id`/`WireU64` + 裸字节 `Blob` 句柄表（`iris-api` 仅依赖 `serde`） | 满足 `docs/PLUGIN_V2_DECISIONS.md` §4.5 任一重评条件时（官方维护 ≥2 套非 Rust SDK 出现同步偏差、控制面 JSON CPU >5% 或胶水变体 >30 个，且 `pulley64` 无可执行页开销达标） | 插件协议与运行时维护者 | 同机基准对比报告（体积、冷编译耗时、无 `tokio` 同步宿主调用延迟）与跨语言 Guest 兼容迁移方案 |
 

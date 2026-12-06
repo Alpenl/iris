@@ -4,8 +4,8 @@
 //! All production OS threads across `iris-core` and `iris` must be spawned via
 //! [`spawn_thread`] or [`spawn_thread_named`] with a registered [`ThreadRole`].
 //! `scripts/check-project.py` forbids raw `std::thread::spawn` and unregistered
-//! `std::thread::Builder` calls in production code and verifies every role's
-//! documented name in `docs/ARCHITECTURE.md`.
+//! `std::thread::Builder` calls in production code; every role's canonical name
+//! and budget must also be recorded in `docs/ARCHITECTURE.md` §6.
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -169,7 +169,7 @@ jobs:
       - name: Cache cargo-deny binary
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ~/.cargo/bin/cargo-deny*
+          path: ~/.cargo/bin/cargo-deny
           key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Install Rust toolchain and license gate
         shell: bash
