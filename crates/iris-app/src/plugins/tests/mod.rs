@@ -249,8 +249,8 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                             },
                         ],
                         thumbnail: None,
-                        badge: None,
-                        description: None,
+                        badge: Some("4K".into()),
+                        description: Some("Director cut".into()),
                         watched_ratio: None,
                         actions: Vec::new(),
                         playable_folder: false,
@@ -285,7 +285,16 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                     selected: Some("new".into()),
                     required: false,
                 }],
-                breadcrumbs: Vec::new(),
+                breadcrumbs: vec![
+                    iris_api::v2::source::BreadcrumbItem {
+                        folder_id: None,
+                        label: "Root".into(),
+                    },
+                    iris_api::v2::source::BreadcrumbItem {
+                        folder_id: Some("/season1".into()),
+                        label: "Season 1".into(),
+                    },
+                ],
             }),
         }],
     })
@@ -344,7 +353,16 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                         },
                     ],
                     start_position_secs: None,
-                    chapters: Vec::new(),
+                    chapters: vec![
+                        iris_api::v2::enhance::Chapter {
+                            start_ms: iris_api::v2::WireU64(0),
+                            title: "Intro".into(),
+                        },
+                        iris_api::v2::enhance::Chapter {
+                            start_ms: iris_api::v2::WireU64(30_000),
+                            title: "Main".into(),
+                        },
+                    ],
                     heat: Vec::new(),
                     skip: Vec::new(),
                 }),
@@ -389,6 +407,39 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
 
     let mut rig = AppRig::new("stream-chain", Vec::new());
     rig.install_zip("demo.nas", &zip);
+
+    // Install a MediaClosed observer plugin (`subscribe_events: ["media_closed"]`) to verify
+    // `cleanup_playback_ref` emits `HostEvent::MediaClosed` when stopping plugin playback.
+    let closed_toast = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ShowToast {
+            message: "observer-saw-media-closed".into(),
+        }],
+    })
+    .unwrap();
+    let obs_wat = build_routed_wat(&[(b"a_closed", &closed_toast)], &empty_reply);
+    let obs_wasm = wat::parse_str(&obs_wat).expect("valid WAT");
+    let obs_manifest = serde_json::json!({
+        "id": "demo.observer",
+        "name": "Plugin demo.observer",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": [Capability::ReadState],
+        "subscribe_events": ["media_closed"],
+    });
+    let obs_zip = {
+        use std::io::{Cursor, Write};
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("plugin.json", opts).unwrap();
+        z.write_all(&serde_json::to_vec(&obs_manifest).unwrap())
+            .unwrap();
+        z.start_file("plugin.wasm", opts).unwrap();
+        z.write_all(&obs_wasm).unwrap();
+        z.finish().unwrap().into_inner()
+    };
+    rig.install_zip("demo.observer", &obs_zip);
     wait_until("sources registered", || {
         let _ = rig.poll(Instant::now());
         !rig.ctrl.media_sources().is_empty()
@@ -413,6 +464,26 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         let _ = rig.poll(Instant::now());
         rig.ctrl.source_entries("nas").count() == 2
     });
+    // `breadcrumbs` are preserved on `PluginSourceView`, and `source_entry_for_plugin`
+    // scopes lookups strictly to the owning plugin while exposing `badge` / `description`.
+    let ActiveSource::Plugin(view) = &rig.active_source else {
+        panic!("expected ActiveSource::Plugin");
+    };
+    assert_eq!(view.breadcrumbs.len(), 2);
+    assert_eq!(view.breadcrumbs[0].label, "Root");
+    assert_eq!(view.breadcrumbs[1].folder_id.as_deref(), Some("/season1"));
+    let owned_ep1 = rig
+        .ctrl
+        .source_entry_for_plugin("demo.nas", "nas", "ep1")
+        .expect("owning plugin lookup must find ep1");
+    assert_eq!(owned_ep1.badge.as_deref(), Some("4K"));
+    assert_eq!(owned_ep1.description.as_deref(), Some("Director cut"));
+    assert!(
+        rig.ctrl
+            .source_entry_for_plugin("other.plugin", "nas", "ep1")
+            .is_none(),
+        "foreign plugin must not match demo.nas cached entries"
+    );
 
     // 1. Failure path: `open_scoped` fails -> `admit_playback` rolls back active stream & cancels session!
     let target_uri = MediaUri::Plugin {
@@ -478,6 +549,30 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         uri: target_uri.clone(),
         resume: 33.0,
     }));
+    // `open_scoped` starts in `Opening` (`loaded == false`) and carries chapters on `ScopedPlayback`
+    // rather than prematurely calling `set_plugin_timeline` before `Loaded`.
+    assert!(!rig.player.state.loaded);
+    assert!(
+        !rig.player
+            .ops
+            .iter()
+            .any(|op| matches!(op, RecordedOp::SetTimeline { .. })),
+        "ResolvedMedia.chapters must not be applied via premature set_plugin_timeline during Opening"
+    );
+    assert_eq!(
+        rig.player
+            .scoped
+            .as_ref()
+            .and_then(|s| s.chapters.as_ref())
+            .map(|(_, c)| c.len()),
+        Some(2)
+    );
+    rig.player.simulate_loaded();
+    assert!(rig.player.state.loaded);
+    assert_eq!(rig.player.state.chapters.len(), 2);
+    assert_eq!(rig.player.state.chapters[0].title, "Intro");
+    assert_eq!(rig.player.state.chapters[1].title, "Main");
+    assert_eq!(rig.player.state.chapters[1].time, 30.0);
     let meta = rig.ctrl.active_stream_meta().expect("active stream meta");
     assert_eq!(meta.variants.len(), 2);
     assert_eq!(meta.active_variant.as_deref(), Some("1080p"));
@@ -536,7 +631,20 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         PluginSideEffect::ShowToast { message, .. } if message.contains("已播完插件播放列表")
     )));
 
-    // Disabling plugin cleans up active playback, stops player, and resets active_source to Local!
+    // Seed `last_state_snapshot` before disabling the streaming plugin.
+    let _ = rig.ctrl.broadcast_state_changed(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+        },
+        Instant::now(),
+    );
+    assert!(rig.ctrl.last_state_snapshot.is_some());
+
+    // Disabling plugin cleans up active playback, stops player, clears `last_state_snapshot`,
+    // broadcasts `HostEvent::MediaClosed`, and resets `active_source` to Local!
     let disable_out = rig.ctrl.toggle_plugin_enabled(
         PluginContext {
             player: &mut rig.player,
@@ -553,6 +661,26 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             .effects
             .contains(&PluginSideEffect::PlaybackStopped)
     );
+    assert!(rig.ctrl.last_state_snapshot.is_none());
     assert!(rig.active_source.is_local());
     assert!(!rig.ctrl.window().has_active_stream_for(None));
+    let mut saw_media_closed = disable_out.effects.iter().any(|e| {
+        matches!(
+            e,
+            PluginSideEffect::ShowToast { message, .. } if message == "observer-saw-media-closed"
+        )
+    });
+    wait_until(
+        "observer plugin receives MediaClosed from cleanup_playback_ref",
+        || {
+            let batch = rig.poll(Instant::now());
+            saw_media_closed |= batch.effects.iter().any(|e| {
+            matches!(
+                e,
+                PluginSideEffect::ShowToast { message, .. } if message == "observer-saw-media-closed"
+            )
+        });
+            saw_media_closed
+        },
+    );
 }

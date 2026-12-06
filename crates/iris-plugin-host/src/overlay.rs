@@ -252,6 +252,62 @@ impl OverlayBank {
     pub(crate) fn revoke(&mut self, owner: &str) {
         self.tracks.retain(|(id, _), _| id != owner);
     }
+    pub(crate) fn vector_owners(&self) -> BTreeSet<String> {
+        let mut owners = BTreeSet::new();
+        for ((owner, _), track) in &self.tracks {
+            if track
+                .cues
+                .values()
+                .any(|cue| matches!(cue.value.content, CueContent::Vector { .. }))
+            {
+                owners.insert(owner.clone());
+            }
+        }
+        owners
+    }
+    pub(crate) fn owner_has_opaque_vector_cover(
+        &self,
+        owner: &str,
+        position_ms: u64,
+        static_nodes: &[iris_api::OverlayNode],
+        check: impl Fn(&[&iris_api::OverlayNode]) -> bool,
+    ) -> bool {
+        let mut vector_cues: Vec<(u64, u64, &[iris_api::OverlayNode])> = Vec::new();
+        for ((track_owner, _), track) in &self.tracks {
+            if track_owner != owner {
+                continue;
+            }
+            for cue in track.cues.values() {
+                if let CueContent::Vector { nodes } = &cue.value.content {
+                    let start = cue.value.start_ms.0;
+                    let end = start.saturating_add(cue.value.duration_ms.0);
+                    vector_cues.push((start, end, nodes.as_slice()));
+                }
+            }
+        }
+        if vector_cues.is_empty() {
+            return false;
+        }
+        let mut probes = BTreeSet::new();
+        probes.insert(position_ms);
+        for &(start, _, _) in vector_cues.iter().take(256) {
+            probes.insert(start);
+        }
+        let mut combined: Vec<&iris_api::OverlayNode> = Vec::new();
+        for ts in probes {
+            combined.clear();
+            combined.extend(static_nodes.iter());
+            for &(start, end, nodes) in &vector_cues {
+                if start <= ts && ts < end {
+                    combined.extend(nodes.iter());
+                }
+            }
+            if check(&combined) {
+                return true;
+            }
+        }
+        false
+    }
     pub(crate) fn frame(
         &self,
         position_ms: u64,

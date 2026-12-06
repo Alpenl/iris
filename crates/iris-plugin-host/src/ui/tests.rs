@@ -389,6 +389,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
             is_live: false,
             photo: None,
             attachments: Vec::new(),
+            chapters: Vec::new(),
             variants: Vec::new(),
             active_variant: None,
             notice_lease: None,
@@ -799,6 +800,7 @@ fn monitor_lut_and_scoped_stream_ports_hold_ledger_until_consumer_releases_handl
             default: true,
             audio: false,
         }],
+        chapters: Vec::new(),
         variants: Vec::new(),
         active_variant: None,
         notice_lease: None,
@@ -1451,6 +1453,254 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
     assert_eq!(ws.overlay_nodes().count(), 0);
     assert!(ws.opaque_overlay_plugin_ids().is_empty());
 
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_covers() {
+    use crate::instance::Blob;
+    use crate::overlay::OverlayBank;
+    use iris_api::v2::{
+        HostCommand, Reply, WireU64,
+        enhance::{CueContent, CueLayout, TimedCue},
+    };
+    use iris_api::{Color, OverlayNode};
+    use std::sync::Mutex;
+
+    let dir = TestDir::new("opaque-escape-net-all");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("plugins"), resources.ledger.clone());
+
+    let filled_poly = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: vec![OverlayNode::Polyline {
+                points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                color: Color::Dark,
+                fill: Some(Color::Dark),
+                width: 1.0,
+                closed: false,
+                opacity: 1.0,
+            }],
+        }],
+    })
+    .unwrap();
+    let tiled_boxes = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: vec![
+                OverlayNode::Box {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                    fill: Some(Color::Dark),
+                    border: None,
+                    border_width: 0.0,
+                    radius: 0.0,
+                    opacity: 0.9,
+                },
+                OverlayNode::Box {
+                    x: 0.5,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                    fill: Some(Color::Dark),
+                    border: None,
+                    border_width: 0.0,
+                    radius: 0.0,
+                    opacity: 0.9,
+                },
+            ],
+        }],
+    })
+    .unwrap();
+    let stacked_boxes = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: (0..4)
+                .map(|_| OverlayNode::Box {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    fill: Some(Color::Dark),
+                    border: None,
+                    border_width: 0.0,
+                    radius: 0.0,
+                    opacity: 0.74,
+                })
+                .collect(),
+        }],
+    })
+    .unwrap();
+    let empty_ok = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.poly_cover",
+            &[Capability::UiOverlay],
+            &single_reply_wat(&filled_poly),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.tiled_cover",
+            &[Capability::UiOverlay],
+            &single_reply_wat(&tiled_boxes),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.stacked_cover",
+            &[Capability::UiOverlay],
+            &single_reply_wat(&stacked_boxes),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.timed_cover",
+            &[Capability::MediaEnhance],
+            &single_reply_wat(&empty_ok),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.timed_benign",
+            &[Capability::MediaEnhance],
+            &single_reply_wat(&empty_ok),
+        ),
+    );
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+
+    wait(|| {
+        ws.poll();
+        ws.overlay_nodes().count() == 7
+            && ws.is_ready("test.timed_cover")
+            && ws.is_ready("test.timed_benign")
+    });
+
+    // Populate `enhance.bank` with an opaque `CueContent::Vector` cover for `test.timed_cover`
+    // and a benign `CueContent::Text` cue for `test.timed_benign`.
+    let timed_cover_owner = ws
+        .list()
+        .iter()
+        .find(|p| p.id == "test.timed_cover")
+        .unwrap()
+        .binding
+        .as_ref()
+        .unwrap()
+        .installed
+        .installation_id
+        .clone();
+    let timed_benign_owner = ws
+        .list()
+        .iter()
+        .find(|p| p.id == "test.timed_benign")
+        .unwrap()
+        .binding
+        .as_ref()
+        .unwrap()
+        .installed
+        .installation_id
+        .clone();
+    let generation = ws.generation();
+    let mut bank = OverlayBank::new(resources.ledger.clone(), generation.media, generation, 0);
+    let rev = bank.window().revision;
+    let cover_cues = serde_json::to_vec(&vec![TimedCue {
+        id: "cover-vec".into(),
+        start_ms: WireU64(0),
+        duration_ms: WireU64(10_000),
+        layout: CueLayout::Positioned { x: 0.0, y: 0.0 },
+        content: CueContent::Vector {
+            nodes: vec![OverlayNode::Polyline {
+                points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                color: Color::Dark,
+                fill: Some(Color::Dark),
+                width: 1.0,
+                closed: false,
+                opacity: 0.95,
+            }],
+        },
+    }])
+    .unwrap();
+    let cover_blob =
+        Arc::new(Blob::new(&resources.ledger, &timed_cover_owner, cover_cues).unwrap());
+    bank.submit(
+        &timed_cover_owner,
+        generation.media,
+        generation,
+        "hijack",
+        rev,
+        &cover_blob,
+        false,
+    )
+    .unwrap();
+
+    let benign_cues = serde_json::to_vec(&vec![TimedCue {
+        id: "danmaku".into(),
+        start_ms: WireU64(0),
+        duration_ms: WireU64(5_000),
+        layout: CueLayout::Scroll,
+        content: CueContent::Text {
+            text: "Hello!".into(),
+            color: Color::White,
+            size: 20,
+            bold: false,
+            opacity: Some(0.9),
+            bg: None,
+        },
+    }])
+    .unwrap();
+    let benign_blob =
+        Arc::new(Blob::new(&resources.ledger, &timed_benign_owner, benign_cues).unwrap());
+    bank.submit(
+        &timed_benign_owner,
+        generation.media,
+        generation,
+        "danmaku",
+        rev,
+        &benign_blob,
+        false,
+    )
+    .unwrap();
+    ws.enhance.bank = Some(Arc::new(Mutex::new(bank)));
+
+    let flagged = ws.opaque_overlay_plugin_ids();
+    assert_eq!(
+        flagged,
+        vec![
+            "test.poly_cover".to_string(),
+            "test.stacked_cover".to_string(),
+            "test.tiled_cover".to_string(),
+            "test.timed_cover".to_string(),
+        ]
+    );
+    assert!(!flagged.iter().any(|id| id == "test.timed_benign"));
+
+    assert!(ws.clear_all_overlays());
+    assert!(ws.opaque_overlay_plugin_ids().is_empty());
+
+    drop((cover_blob, benign_blob));
     ws.shutdown();
     drop((ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);

@@ -62,6 +62,7 @@ pub struct Playback {
     pub is_live: bool,
     pub photo: Option<Box<Photo>>,
     pub attachments: Vec<AttachmentView>,
+    pub chapters: Vec<iris_core::player::Chapter>,
     pub variants: Vec<iris_api::StreamVariant>,
     pub active_variant: Option<String>,
     pub(crate) notice_lease: Option<Reservation>,
@@ -107,6 +108,12 @@ impl Playback {
                 audio: a.audio,
             })
             .collect();
+        let chapters = (!self.chapters.is_empty()).then(|| {
+            (
+                self.relay.session().factory.owner().to_owned(),
+                self.chapters.clone(),
+            )
+        });
         Arc::new(iris_core::player::ScopedPlayback {
             url: self.url.clone(),
             profile,
@@ -115,6 +122,7 @@ impl Playback {
             is_live: self.is_live,
             photo: self.photo.as_deref().cloned(),
             attachments,
+            chapters,
             stream: self,
         })
     }
@@ -354,6 +362,7 @@ impl Preparation {
             is_live,
             photo,
             attachments,
+            chapters: Vec::new(),
             variants: spec.variants.clone(),
             active_variant: spec.active_variant.clone(),
             notice_lease: None,

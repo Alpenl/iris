@@ -110,6 +110,25 @@ impl Default for FakePlayer {
     }
 }
 
+impl FakePlayer {
+    /// Mirrors `Session::apply(&SessionEvent::Loaded)` for `PluginScoped` playback,
+    /// promoting `loaded = true` and installing initial `ScopedPlayback.chapters`.
+    pub fn simulate_loaded(&mut self) {
+        self.state.loaded = true;
+        if let Some(scoped) = &self.scoped
+            && let Some((_, chapters)) = &scoped.chapters
+        {
+            self.state.chapters = chapters.clone();
+            self.state.current_chapter = self
+                .state
+                .chapters
+                .iter()
+                .rposition(|c| c.time <= self.state.time_pos)
+                .map_or(-1, |v| v as i64);
+        }
+    }
+}
+
 impl SessionPort for FakePlayer {
     type Update = ();
 
@@ -174,10 +193,21 @@ impl SessionPort for FakePlayer {
         if self.fail_open_scoped {
             return Err(anyhow::anyhow!("simulated open_scoped failure"));
         }
+        if let Some((_, chapters)) = &scoped.chapters
+            && (chapters.len() > 1000
+                || !chapters.iter().all(|c| c.time.is_finite() && c.time >= 0.)
+                || !chapters.windows(2).all(|w| w[0].time < w[1].time))
+        {
+            return Err(anyhow::anyhow!("invalid timeline"));
+        }
         self.ops.push(RecordedOp::OpenScoped {
             uri: uri.clone(),
             resume,
         });
+        // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.
+        self.state.loaded = false;
+        self.state.chapters.clear();
+        self.state.current_chapter = -1;
         self.title = Some(scoped.title.clone());
         self.scoped = Some(scoped);
         self.uri = Some(uri);
@@ -193,6 +223,9 @@ impl SessionPort for FakePlayer {
         if let Some(s) = self.scoped.take() {
             s.stream.stop();
         }
+        self.state.loaded = false;
+        self.state.chapters.clear();
+        self.state.current_chapter = -1;
         self.ops.push(RecordedOp::Stop);
         Ok(())
     }
@@ -209,9 +242,15 @@ impl SessionPort for FakePlayer {
             owner,
             count: chapters.len(),
         });
-        if self.fail_timeline {
-            return Err(anyhow::anyhow!("timeline rejected"));
+        if self.fail_timeline
+            || !self.state.loaded
+            || chapters.len() > 1000
+            || !chapters.iter().all(|c| c.time.is_finite() && c.time >= 0.)
+            || !chapters.windows(2).all(|w| w[0].time < w[1].time)
+        {
+            return Err(anyhow::anyhow!("invalid timeline"));
         }
+        self.state.chapters = chapters.to_vec();
         Ok(())
     }
 

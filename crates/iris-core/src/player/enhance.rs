@@ -403,8 +403,19 @@ impl Session {
         self.enhancements.tracks.revoke(&self.mpv, owner);
         match &mut self.machine.source {
             super::MediaSourceState::Opening {
-                reattach_on_load, ..
-            } => reattach_on_load.retain(|t| t.owner() != owner),
+                transport,
+                reattach_on_load,
+                ..
+            } => {
+                reattach_on_load.retain(|t| t.owner() != owner);
+                if let super::machine::OpeningTransport::PluginScoped {
+                    pending_chapters, ..
+                } = transport
+                    && pending_chapters.as_ref().is_some_and(|(o, _)| o == owner)
+                {
+                    *pending_chapters = None;
+                }
+            }
             super::MediaSourceState::Failed { enhancements, .. } => {
                 enhancements
                     .tracks
@@ -426,15 +437,8 @@ impl Session {
     }
 
     pub fn set_plugin_timeline(&mut self, owner: String, chapters: &[Chapter]) -> Result<()> {
-        ensure!(
-            self.machine.state.loaded && chapters.len() <= 1000,
-            "invalid timeline"
-        );
-        ensure!(
-            chapters.iter().all(|c| c.time.is_finite() && c.time >= 0.)
-                && chapters.windows(2).all(|w| w[0].time < w[1].time),
-            "unordered timeline"
-        );
+        ensure!(self.machine.state.loaded, "invalid timeline");
+        validate_plugin_chapters(chapters)?;
         self.enhancements.timeline_owner = Some(owner);
         self.machine.state.chapters = chapters.to_vec();
         self.update_plugin_chapter();
@@ -469,6 +473,16 @@ impl Session {
                 .map_or(self.machine.state.time_pos, |c| c.time),
         )
     }
+}
+
+pub(super) fn validate_plugin_chapters(chapters: &[Chapter]) -> Result<()> {
+    ensure!(chapters.len() <= 1000, "invalid timeline");
+    ensure!(
+        chapters.iter().all(|c| c.time.is_finite() && c.time >= 0.)
+            && chapters.windows(2).all(|w| w[0].time < w[1].time),
+        "unordered timeline"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

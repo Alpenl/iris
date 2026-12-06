@@ -29,8 +29,8 @@ mod support;
 use support::{
     FixtureServer, TempDir, build_cube_lut_wat, build_routed_wat, confirm_loopback_origin, drain,
     install_and_ready, package_zip, plugin_uri, prepare_attachment_effect,
-    prepare_direct_http_via_facade, prepare_lut_effect, read_http_head, silent_wav, wait_until,
-    y4m_video,
+    prepare_direct_http_via_facade, prepare_direct_http_with_chapters_via_facade,
+    prepare_lut_effect, read_http_head, silent_wav, wait_until, y4m_video,
 };
 
 #[test]
@@ -625,6 +625,87 @@ fn sustained_4k_scoped_transport() {
     });
     println!("IRIS_V2_TRANSPORT_RECEIPT={receipt}");
     assert_eq!(misses, 0, "transport failed 1.25x peak-one-second budget");
+}
+
+#[test]
+fn resolved_media_chapters_survive_real_session_open_scoped_to_loaded() {
+    use iris_api::v2::{WireU64, enhance::Chapter as ApiChapter};
+
+    let root = TempDir::new("resolved-chapters-host");
+    let media_dir = TempDir::new("resolved-chapters-media");
+    std::fs::write(media_dir.join("clip.y4m"), y4m_video(16, 16, 60)).unwrap();
+    let server = FixtureServer::start(&media_dir);
+    let api_chapters = vec![
+        ApiChapter {
+            start_ms: WireU64(0),
+            title: "Opening".into(),
+        },
+        ApiChapter {
+            start_ms: WireU64(1_500),
+            title: "Main Act".into(),
+        },
+        ApiChapter {
+            start_ms: WireU64(3_500),
+            title: "Credits".into(),
+        },
+    ];
+    let (host, window, scoped) = prepare_direct_http_with_chapters_via_facade(
+        &root,
+        &server.url,
+        "demo.chapters",
+        "clip.y4m",
+        Some("Chaptered Clip".into()),
+        Vec::new(),
+        Vec::new(),
+        api_chapters,
+    );
+    assert_eq!(
+        scoped.chapters.as_ref().map(|(_, c)| c.len()),
+        Some(3),
+        "ScopedPlayback must carry ResolvedMedia.chapters"
+    );
+
+    let mut player = Session::new_headless(true).unwrap();
+    let mut events = player.events().unwrap();
+    player
+        .open_scoped(
+            Arc::clone(&scoped),
+            plugin_uri("demo.chapters", "fixture", "clip.y4m"),
+            &Settings::default(),
+            0.,
+        )
+        .unwrap();
+    assert!(
+        !player.state().loaded,
+        "open_scoped starts in Opening state before mpv emits Loaded"
+    );
+    wait_until(Duration::from_secs(8), "chaptered clip load", || {
+        drain(&mut player, &mut events);
+        player.flush_deferred();
+        player.state().loaded
+    });
+    // Subsequent ChaptersChanged + flush_deferred must not overwrite plugin chapters with empty mpv list.
+    player.apply(&SessionEvent::ChaptersChanged);
+    player.flush_deferred();
+    assert_eq!(player.state().chapters.len(), 3);
+    assert_eq!(player.state().chapters[0].title, "Opening");
+    assert_eq!(player.state().chapters[1].title, "Main Act");
+    assert_eq!(player.state().chapters[1].time, 1.5);
+    assert_eq!(player.state().chapters[2].title, "Credits");
+    assert_eq!(player.state().current_chapter, 0);
+
+    player.apply(&SessionEvent::Position(2.0));
+    assert_eq!(player.state().current_chapter, 1);
+
+    player.stop().unwrap();
+    player.release_scoped();
+    player.shutdown();
+    window.shutdown();
+    host.shutdown();
+    drop((player, events, scoped, window));
+    wait_until(Duration::from_secs(5), "chapters ledger cleanup", || {
+        host.is_ledger_empty()
+    });
 }
 
 #[allow(dead_code)]

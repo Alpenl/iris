@@ -5,8 +5,8 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use iris_mpv::Mpv;
 
-use super::Session;
 use super::machine::{MediaIdentity, OpeningTransport};
+use super::{Chapter, Session};
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
 use crate::photo::Photo;
@@ -64,6 +64,8 @@ pub struct ScopedPlayback {
     pub is_live: bool,
     pub photo: Option<Photo>,
     pub attachments: Vec<ScopedAttachment>,
+    /// Optional initial plugin chapter timeline (`(owner_installation_id, chapters)`).
+    pub chapters: Option<(String, Vec<Chapter>)>,
     pub stream: Arc<dyn ScopedStream>,
 }
 
@@ -145,6 +147,9 @@ impl Session {
             "plugin media cannot adopt a local identity"
         );
         ensure!(!playback.stream.is_cancelled(), "playback session expired");
+        if let Some((_, chapters)) = &playback.chapters {
+            super::enhance::validate_plugin_chapters(chapters)?;
+        }
         let same_stream = self
             .machine
             .source
@@ -190,6 +195,7 @@ impl Session {
             }
         };
         let pending_tracks = playback.attachments.clone();
+        let pending_chapters = user_open.then(|| playback.chapters.clone()).flatten();
         let profile_label = match playback.profile {
             Some(StreamProfile::Hls) => "hls",
             None => "direct",
@@ -214,6 +220,7 @@ impl Session {
             OpeningTransport::PluginScoped {
                 playback,
                 pending_tracks,
+                pending_chapters,
             },
             unpause_after_eof,
         );

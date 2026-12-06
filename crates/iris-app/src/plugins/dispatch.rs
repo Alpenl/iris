@@ -549,6 +549,7 @@ impl PluginController {
                     view.auth_hint = p.auth_hint.clone();
                     view.next_page = p.next_page.clone();
                     if !append {
+                        view.breadcrumbs = p.breadcrumbs.clone();
                         self.browse.pages.clear();
                         self.browse.source_filters = p.filters.clone();
                         self.browse.filter_values = p
@@ -560,6 +561,8 @@ impl PluginController {
                                     .map(|value| (f.id.clone(), value.clone()))
                             })
                             .collect();
+                    } else if !p.breadcrumbs.is_empty() {
+                        view.breadcrumbs = p.breadcrumbs.clone();
                     }
                     ctx.store.backfill_plugin_recent_titles(
                         pid,
@@ -664,6 +667,16 @@ impl PluginController {
                 } else {
                     0.
                 };
+                if playback.chapters.is_empty() && !chapters.is_empty() {
+                    playback.chapters = chapters
+                        .into_iter()
+                        .map(|c| iris_core::player::Chapter {
+                            time: c.start_ms.0 as f64 / 1000.,
+                            title: c.title,
+                        })
+                        .collect();
+                }
+                let has_resolved_chapters = !playback.chapters.is_empty();
                 let stream_variants = playback.variants.clone();
                 let resolved_variant = playback.active_variant.clone();
                 let playback_source_id = playback.source_id.clone();
@@ -685,24 +698,8 @@ impl PluginController {
                         self.stream.playlist = playlist;
                         self.stream.playlist_binding = Some(binding.clone());
                         self.stream.clear_resolved_timeline();
-                        if !chapters.is_empty() {
-                            let mapped_chapters: Vec<iris_core::player::Chapter> = chapters
-                                .into_iter()
-                                .map(|c| iris_core::player::Chapter {
-                                    time: c.start_ms.0 as f64 / 1000.,
-                                    title: c.title,
-                                })
-                                .collect();
-                            if ctx
-                                .player
-                                .set_plugin_timeline(
-                                    binding.installed.installation_id.clone(),
-                                    &mapped_chapters,
-                                )
-                                .is_ok()
-                            {
-                                out.domain.timeline_changed = true;
-                            }
+                        if has_resolved_chapters {
+                            out.domain.timeline_changed = true;
                         }
                         if !heat.is_empty() || !skip.is_empty() {
                             self.stream.resolved_timeline = Some((binding.clone(), heat, skip));
@@ -858,7 +855,7 @@ impl PluginController {
             }
             Notice::Uninstalled(plugin_id) => {
                 self.on_plugin_uninstalled_github(&plugin_id);
-                out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None));
+                out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
                 out.merge(self.reconcile_active_source(ctx.active_source));
                 out.domain.theme_changed = true;
                 out.domain.uninstalled_changed = true;

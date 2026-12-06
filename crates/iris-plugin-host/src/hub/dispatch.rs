@@ -662,6 +662,14 @@ impl Worker {
                 let notice = match result {
                     Ok(mut playback) => {
                         playback.notice_lease = Some(memory);
+                        playback.chapters = media
+                            .chapters
+                            .iter()
+                            .map(|c| iris_core::player::Chapter {
+                                time: c.start_ms.0 as f64 / 1000.,
+                                title: c.title.clone(),
+                            })
+                            .collect();
                         let timeline = if media.start_position_secs.is_some()
                             || !media.chapters.is_empty()
                             || !media.heat.is_empty()

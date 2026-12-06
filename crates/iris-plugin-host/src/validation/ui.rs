@@ -7,12 +7,239 @@ const MAX_THEME_ICONS: usize = 128;
 const MAX_WIDGET_COUNT: usize = 512;
 const MAX_WIDGET_DEPTH: usize = 4;
 const MAX_SVG_BYTES: usize = 16 * 1024;
+const MIN_SVG_DIMENSION_PX: f64 = 1.0;
+const MAX_SVG_DIMENSION_PX: f64 = 1024.0;
+const MAX_SVG_ASPECT_RATIO: f64 = 64.0;
+const MAX_SVG_VIEWBOX_COORD: f64 = 1_000_000.0;
 const ALLOWED_SVG_TAGS: &[&str] = &[
     "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
 ];
 
+fn parse_svg_tag_attrs(attrs: &str) -> Result<Vec<(&str, &str)>, ErrorCode> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'_' | b'-'))
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || !matches!(bytes[i], b'"' | b'\'') {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            if bytes[i] == b'<' {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let value = &attrs[val_start..i];
+        i += 1;
+        if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+fn scan_svg_number_prefix(raw: &str, allow_negative: bool) -> Result<(f64, &str), ErrorCode> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || (allow_negative && bytes[i] == b'-')) {
+        i += 1;
+    }
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && matches!(bytes[exp_i], b'+' | b'-') {
+            exp_i += 1;
+        }
+        let exp_digits_start = exp_i;
+        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits_start {
+            i = exp_i;
+        }
+    }
+    let num: f64 = raw[..i].parse().map_err(|_| ErrorCode::InvalidArgument)?;
+    if !num.is_finite() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok((num, &raw[i..]))
+}
+
+fn parse_svg_length_px(raw: &str) -> Result<f64, ErrorCode> {
+    let s = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let (num, unit) = scan_svg_number_prefix(s, false)?;
+    let unit_lower = unit.to_ascii_lowercase();
+    let factor = match unit_lower.as_str() {
+        "" | "px" => 1.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        _ => return Err(ErrorCode::InvalidArgument),
+    };
+    let px = num * factor;
+    if !px.is_finite() || !(MIN_SVG_DIMENSION_PX..=MAX_SVG_DIMENSION_PX).contains(&px) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(px)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Result<(f64, f64), ErrorCode> {
+    let s = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut nums = [0.0_f64; 4];
+    let mut count = 0usize;
+    while i < bytes.len() {
+        if count >= 4 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let token_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+            i += 1;
+        }
+        if i == token_start {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let token = &s[token_start..i];
+        let (val, rest) = scan_svg_number_prefix(token, true)?;
+        if !rest.is_empty() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        nums[count] = val;
+        count += 1;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+        }
+    }
+    if count != 4 {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let [min_x, min_y, vb_w, vb_h] = nums;
+    if min_x.abs() > MAX_SVG_VIEWBOX_COORD
+        || min_y.abs() > MAX_SVG_VIEWBOX_COORD
+        || !(MIN_SVG_DIMENSION_PX..=MAX_SVG_DIMENSION_PX).contains(&vb_w)
+        || !(MIN_SVG_DIMENSION_PX..=MAX_SVG_DIMENSION_PX).contains(&vb_h)
+        || vb_w / vb_h > MAX_SVG_ASPECT_RATIO
+        || vb_h / vb_w > MAX_SVG_ASPECT_RATIO
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok((vb_w, vb_h))
+}
+
+fn validate_svg_element_dimensions(attrs: &[(&str, &str)]) -> Result<(), ErrorCode> {
+    let mut width = None;
+    let mut height = None;
+    let mut viewbox = None;
+    for &(name, value) in attrs {
+        match name {
+            "width" => width = Some(parse_svg_length_px(value)?),
+            "height" => height = Some(parse_svg_length_px(value)?),
+            "viewBox" => viewbox = Some(parse_svg_viewbox(value)?),
+            other
+                if other.eq_ignore_ascii_case("width")
+                    || other.eq_ignore_ascii_case("height")
+                    || other.eq_ignore_ascii_case("viewbox") =>
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            _ => {}
+        }
+    }
+    // Require `viewBox` OR both explicit `width` and `height` so `usvg` never falls
+    // back to `calculate_svg_bbox` over unbounded path geometry.
+    let (resolved_w, resolved_h) = match (width, height, viewbox) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((vb_w, vb_h))) => (w, w * (vb_h / vb_w)),
+        (None, Some(h), Some((vb_w, vb_h))) => (h * (vb_w / vb_h), h),
+        (None, None, Some((vb_w, vb_h))) => (vb_w, vb_h),
+        _ => return Err(ErrorCode::InvalidArgument),
+    };
+    if !resolved_w.is_finite()
+        || !resolved_h.is_finite()
+        || !(MIN_SVG_DIMENSION_PX..=MAX_SVG_DIMENSION_PX).contains(&resolved_w)
+        || !(MIN_SVG_DIMENSION_PX..=MAX_SVG_DIMENSION_PX).contains(&resolved_h)
+        || resolved_w / resolved_h > MAX_SVG_ASPECT_RATIO
+        || resolved_h / resolved_w > MAX_SVG_ASPECT_RATIO
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 /// Validates that an inline SVG icon uses strictly the safe static vector subset
-/// (no scripts, external references, embedded styles, entities, event handlers, or foreignObject).
+/// (no scripts, external references, embedded styles, entities, event handlers, or foreignObject)
+/// and caps intrinsic `<svg>` pixel dimensions to `1..=1024` pixels (aspect ratio `<= 64:1`).
 pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
     let trimmed = svg.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_SVG_BYTES {
@@ -24,13 +251,14 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
     {
         return Err(ErrorCode::InvalidArgument);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("<svg") || !lower.ends_with("</svg>") {
+    if !trimmed.starts_with("<svg") || !trimmed.ends_with("</svg>") {
         return Err(ErrorCode::InvalidArgument);
     }
+    let lower = trimmed.to_ascii_lowercase();
     for forbidden in [
         "<!",
         "<?",
+        "&#",
         "javascript:",
         "vbscript:",
         "data:",
@@ -43,20 +271,32 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
             return Err(ErrorCode::InvalidArgument);
         }
     }
-    let bytes = lower.as_bytes();
+    let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     let mut tag_count = 0usize;
+    let mut svg_depth = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
                 return Err(ErrorCode::InvalidArgument);
             };
-            let inner = lower[i + 1..i + 1 + rel_end].trim();
+            let inner = trimmed[i + 1..i + 1 + rel_end].trim();
             if inner.is_empty() || inner.contains('<') {
                 return Err(ErrorCode::InvalidArgument);
             }
             let is_closing = inner.starts_with('/');
-            let body = inner.trim_start_matches('/').trim_end_matches('/').trim();
+            let is_self_closing = !is_closing && inner.ends_with('/');
+            if is_closing && inner.ends_with('/') {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            let body = if is_closing {
+                &inner[1..]
+            } else if is_self_closing {
+                &inner[..inner.len() - 1]
+            } else {
+                inner
+            }
+            .trim();
             let tag_end = body
                 .find(|c: char| c.is_ascii_whitespace())
                 .unwrap_or(body.len());
@@ -68,21 +308,44 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
             if tag_count > 128 {
                 return Err(ErrorCode::QuotaExceeded);
             }
-            if !is_closing && tag_end < body.len() {
-                let attrs = &body[tag_end..];
-                for part in attrs.split('=') {
-                    let attr = part
-                        .split_ascii_whitespace()
-                        .next_back()
-                        .unwrap_or("")
-                        .trim();
-                    if attr.starts_with("on")
+            if tag_count == 1 && (is_closing || is_self_closing || tag_name != "svg") {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if tag_count > 1 && svg_depth == 0 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if is_closing {
+                if tag_end < body.len() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                if tag_name == "svg" {
+                    svg_depth = svg_depth.checked_sub(1).ok_or(ErrorCode::InvalidArgument)?;
+                }
+            } else {
+                if tag_name == "svg" && tag_count > 1 {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                let parsed_attrs = if tag_end < body.len() {
+                    parse_svg_tag_attrs(&body[tag_end..])?
+                } else {
+                    Vec::new()
+                };
+                for &(attr, _) in &parsed_attrs {
+                    let attr_lower = attr.to_ascii_lowercase();
+                    if attr_lower.starts_with("on")
+                        || attr_lower.ends_with(":href")
                         || matches!(
-                            attr,
+                            attr_lower.as_str(),
                             "href" | "style" | "filter" | "clip-path" | "mask" | "src"
                         )
                     {
                         return Err(ErrorCode::InvalidArgument);
+                    }
+                }
+                if tag_name == "svg" {
+                    validate_svg_element_dimensions(&parsed_attrs)?;
+                    if !is_self_closing {
+                        svg_depth += 1;
                     }
                 }
             }
@@ -91,7 +354,7 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
             i += 1;
         }
     }
-    if tag_count < 2 {
+    if tag_count < 2 || svg_depth != 0 {
         return Err(ErrorCode::InvalidArgument);
     }
     Ok(())
@@ -696,6 +959,86 @@ mod tests {
             assert!(
                 validate_safe_svg(bad).is_err(),
                 "expected malicious SVG to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_svg_enforces_intrinsic_dimension_caps_and_rejects_adversarial_units() {
+        for ok in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M0 0"/></svg>"#,
+            r#"<svg width="1024px" height="1024px"><rect x="0" y="0" width="10" height="10"/></svg>"#,
+            r#"<svg width="10in" height="25cm" viewBox="-10, -10, 512, 512"><circle cx="8" cy="8" r="6"/></svg>"#,
+            r#"<svg width="72pt" height="10pc"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 1024 1024"><path d="M0 0"/></svg>"#,
+            r#"<svg width="512" viewBox="0 0 16 16"><path d="M0 0"/></svg>"#,
+            r#"<svg height="512" viewBox="0 0 16 16"><path d="M0 0"/></svg>"#,
+        ] {
+            assert!(
+                validate_safe_svg(ok).is_ok(),
+                "expected bounded SVG to pass: {ok}"
+            );
+        }
+
+        for bad in [
+            // 4 GiB OOM reproducer from audit #225 P0
+            r#"<svg width="32768" height="32768"><path d="M0 0"/></svg>"#,
+            r#"<svg width="1025" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="16" height="1025px"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 32768 32768"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 1025 100"><path d="M0 0"/></svg>"#,
+            // Missing viewBox + missing width/height triggers usvg::calculate_svg_bbox 4 GiB OOM
+            r#"<svg><path d="M0 0 L32768 32768"/></svg>"#,
+            r#"<svg width="16"><path d="M0 0 L32768 32768"/></svg>"#,
+            r#"<svg height="16"><path d="M0 0 L32768 32768"/></svg>"#,
+            // Wrong XML case ignored by roxmltree/usvg -> calculate_svg_bbox 4 GiB OOM
+            r#"<svg viewbox="0 0 16 16"><path d="M0 0 L32768 32768"/></svg>"#,
+            r#"<svg WIDTH="16" HEIGHT="16"><path d="M0 0 L32768 32768"/></svg>"#,
+            r#"<SVG width="16" height="16"><path d="M0 0"/></SVG>"#,
+            r#"<svg width="16" WIDTH="32768" height="16"><path d="M0 0"/></svg>"#,
+            // Sub-pixel / extreme aspect ratio OOM on gpui::svg() theme icons
+            r#"<svg width="0.001" height="1000" viewBox="0 0 0.001 1000"><path d="M0 0"/></svg>"#,
+            r#"<svg width="0.5" height="16" viewBox="0 0 16 16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 0.5 16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="1" height="1024" viewBox="0 0 1 1024"><path d="M0 0"/></svg>"#,
+            // Aspect-ratio explosion with single-axis width + viewBox
+            r#"<svg width="1000" viewBox="0 0 1 10"><path d="M0 0"/></svg>"#,
+            r#"<svg height="1000" viewBox="0 0 10 1"><path d="M0 0"/></svg>"#,
+            // Oversized physical CSS units
+            r#"<svg width="11in" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="30cm" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="300mm" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="800pt" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="65pc" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="32768PX" height="16PX"><path d="M0 0"/></svg>"#,
+            // Relative / ambiguous CSS units rejected
+            r#"<svg width="100%" height="100%"><path d="M0 0"/></svg>"#,
+            r#"<svg width="10em" height="10em"><path d="M0 0"/></svg>"#,
+            r#"<svg width="10rem" height="10rem"><path d="M0 0"/></svg>"#,
+            r#"<svg width="10vw" height="10vh"><path d="M0 0"/></svg>"#,
+            // NaN / Infinity / zero / negative / scientific overflow
+            r#"<svg width="NaN" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="Infinity" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="-16" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="0" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="1e5" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="1E5" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg width="1e309" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 NaN 16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 -16 16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 0 16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 16 16 16"><path d="M0 0"/></svg>"#,
+            // Entity smuggling, duplicate attributes, nested <svg>, multiple roots
+            r#"<svg width="&#51;2768" height="&#51;2768"><path d="M0 0"/></svg>"#,
+            r#"<svg width="16" width="32768" height="16"><path d="M0 0"/></svg>"#,
+            r#"<svg viewBox="0 0 16 16"><svg width="16" height="16"><path d="M0 0"/></svg></svg>"#,
+            r#"<svg viewBox="0 0 16 16"><svg width="32768" height="32768"><path d="M0 0"/></svg></svg>"#,
+            r#"<svg width="16" height="16"><path d="M0 0"/></svg><svg width="16" height="16"><path d="M0 0"/></svg>"#,
+        ] {
+            assert!(
+                validate_safe_svg(bad).is_err(),
+                "expected oversized/malformed SVG to be rejected: {bad}"
             );
         }
     }

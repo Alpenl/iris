@@ -344,6 +344,32 @@ impl PluginController {
         self.browse.entries(source_id)
     }
 
+    /// Looks up a cached `SourceEntry` strictly scoped to `plugin_id`'s active browse view
+    /// so cross-plugin entries sharing `source_id`/`entry_id` never bleed metadata or actions.
+    pub fn source_entry_for_plugin(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        entry_id: &str,
+    ) -> Option<&SourceEntry> {
+        if !self
+            .browse
+            .view
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == plugin_id)
+        {
+            return None;
+        }
+        self.browse
+            .pages
+            .iter()
+            .filter(|p| p.page.source_id == source_id)
+            .flat_map(|p| &p.page.entries)
+            .find(|e| e.id == entry_id)
+    }
+
+    // Temporary unscoped wrapper kept until `crates/iris/src/ui/sidebar/files.rs` switches
+    // to `source_entry_for_plugin` in Batch D.
     pub fn source_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
         self.browse
             .pages

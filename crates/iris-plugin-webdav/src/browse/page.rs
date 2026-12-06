@@ -105,7 +105,6 @@ impl Cache {
                 match self {
                     Self::Folder(f) => SourceEntryBuilder::folder(&f.path, &f.name)
                         .modified_secs_nonzero(f.modified_secs)
-                        .playable_folder(true)
                         .build(),
                     Self::Entry(e) => SourceEntryBuilder::media(&e.path, &e.name, kind(e.kind))
                         .size(e.size)

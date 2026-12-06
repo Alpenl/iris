@@ -96,11 +96,7 @@ impl Cookies for CookieJar {
             .filter(|((scope, _, path), cookie)| {
                 scope.matches(&origin)
                     && (!cookie.secure || matches!(url.scheme(), "https" | "wss"))
-                    && (url.path() == path
-                        || url
-                            .path()
-                            .strip_prefix(path)
-                            .is_some_and(|rest| path.ends_with('/') || rest.starts_with('/')))
+                    && path_matches(url.path(), path)
             })
             .collect();
         matches.sort_by_key(|((scope, name, path), _)| {
@@ -143,6 +139,19 @@ impl Cookies for CookieJar {
                 continue;
             };
             let key = (scope, name, path);
+            // RFC 6265bis §5.6: non-secure origins must never overwrite, evict, or shadow
+            // an existing `Secure` cookie with the same name over overlapping domain/path.
+            if !matches!(url.scheme(), "https" | "wss")
+                && (next.get(&key).is_some_and(|existing| existing.secure)
+                    || next.iter().any(|((ex_scope, ex_name, ex_path), existing)| {
+                        existing.secure
+                            && ex_name == &key.1
+                            && scopes_overlap_for_https(ex_scope, &key.0)
+                            && paths_overlap(ex_path, &key.2)
+                    }))
+            {
+                continue;
+            }
             if cookie.expires.is_some_and(|time| time <= SystemTime::now()) {
                 if let Some(removed) = next.remove(&key) {
                     total_bytes -= cost(&key, &removed);
@@ -176,6 +185,30 @@ fn domain_matches(host: &str, domain: &str) -> bool {
         || host
             .strip_suffix(domain)
             .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+}
+
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    request_path == cookie_path
+        || request_path
+            .strip_prefix(cookie_path)
+            .is_some_and(|rest| cookie_path.ends_with('/') || rest.starts_with('/'))
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    path_matches(a, b) || path_matches(b, a)
+}
+
+fn scopes_overlap_for_https(existing: &CookieScope, incoming: &CookieScope) -> bool {
+    match (existing, incoming) {
+        (CookieScope::Domain(a), CookieScope::Domain(b)) => {
+            domain_matches(a, b) || domain_matches(b, a)
+        }
+        (CookieScope::Exact(orig), CookieScope::Domain(dom)) => {
+            orig.scheme == "https" && !is_ip_literal(&orig.host) && domain_matches(&orig.host, dom)
+        }
+        (CookieScope::Exact(a), CookieScope::Exact(b)) => a == b,
+        (CookieScope::Domain(_), CookieScope::Exact(orig)) => orig.scheme == "https",
+    }
 }
 
 fn is_valid_hostname_labels(domain: &str) -> bool {
@@ -213,6 +246,18 @@ fn is_public_suffix(domain: &str) -> bool {
         || domain.ends_with(".invalid")
         || domain.ends_with(".test")
         || domain.ends_with(".example")
+    {
+        return true;
+    }
+    if let Some(prefix) = domain.strip_suffix(".amazonaws.com")
+        && let Some(region) = prefix
+            .strip_prefix("s3.dualstack.")
+            .or_else(|| prefix.strip_prefix("s3-website."))
+            .or_else(|| prefix.strip_prefix("s3-website-"))
+            .or_else(|| prefix.strip_prefix("s3."))
+            .or_else(|| prefix.strip_prefix("s3-"))
+        && !region.is_empty()
+        && !region.contains('.')
     {
         return true;
     }
@@ -376,6 +421,12 @@ fn is_public_suffix(domain: &str) -> bool {
             | "appspot.com"
             | "cloudfront.net"
             | "amazonaws.com"
+            | "s3.amazonaws.com"
+            | "blob.core.windows.net"
+            | "storage.googleapis.com"
+            | "synology.me"
+            | "myqnapcloud.com"
+            | "quickconnect.to"
             | "azurewebsites.net"
             | "firebaseapp.com"
             | "web.app"
@@ -682,5 +733,132 @@ mod tests {
         .unwrap();
         assert_eq!(jar.header(&passport).as_deref(), Some("exact=2"));
         assert!(jar.header(&api).is_none());
+    }
+
+    #[test]
+    fn plaintext_http_cannot_overwrite_evict_or_shadow_https_secure_cookies() {
+        let (ledger, grant) = grant_with(NetworkDeclaration {
+            net_public: false,
+            net_hosts: vec![HostRule {
+                host: "*.bilibili.com".into(),
+                schemes: vec!["http".into(), "https".into()],
+                ports: vec![80, 443],
+            }],
+            ..Default::default()
+        });
+        let jar = CookieJar::new_public(grant, &ledger).unwrap();
+        let https_passport = Url::parse("https://passport.bilibili.com/login").unwrap();
+        let https_api = Url::parse("https://api.bilibili.com/x/nav").unwrap();
+        let http_api = Url::parse("http://api.bilibili.com/x/nav").unwrap();
+        let http_passport = Url::parse("http://passport.bilibili.com/").unwrap();
+
+        jar.receive(
+            &https_passport,
+            &set_cookie("SESSDATA=legit; Domain=.bilibili.com; Path=/; Secure"),
+        )
+        .unwrap();
+        jar.receive(
+            &https_passport,
+            &set_cookie("HOSTSEC=pinned; Path=/; Secure"),
+        )
+        .unwrap();
+
+        // Plaintext overwrite attempt -> ignored.
+        jar.receive(
+            &http_api,
+            &set_cookie("SESSDATA=attacker; Domain=.bilibili.com; Path=/"),
+        )
+        .unwrap();
+        assert_eq!(jar.header(&https_api).as_deref(), Some("SESSDATA=legit"));
+
+        // Plaintext Max-Age=0 eviction attempt -> ignored.
+        jar.receive(
+            &http_api,
+            &set_cookie("SESSDATA=; Domain=.bilibili.com; Path=/; Max-Age=0"),
+        )
+        .unwrap();
+        assert_eq!(jar.header(&https_api).as_deref(), Some("SESSDATA=legit"));
+
+        // Plaintext more-specific path shadow attempt -> ignored.
+        jar.receive(
+            &http_api,
+            &set_cookie("SESSDATA=shadow; Domain=.bilibili.com; Path=/x"),
+        )
+        .unwrap();
+        assert_eq!(jar.header(&https_api).as_deref(), Some("SESSDATA=legit"));
+
+        // Plaintext Domain= attempting to shadow HTTPS host-only Secure cookie -> ignored.
+        jar.receive(
+            &http_passport,
+            &set_cookie("HOSTSEC=evil; Domain=.bilibili.com; Path=/"),
+        )
+        .unwrap();
+        let passport_hdr = jar.header(&https_passport).unwrap();
+        assert!(passport_hdr.contains("HOSTSEC=pinned"));
+        assert!(!passport_hdr.contains("HOSTSEC=evil"));
+
+        // Unrelated non-Secure cookie over HTTP still succeeds.
+        jar.receive(
+            &http_api,
+            &set_cookie("PREF=dark; Domain=.bilibili.com; Path=/"),
+        )
+        .unwrap();
+        assert_eq!(jar.header(&http_api).as_deref(), Some("PREF=dark"));
+
+        // Legitimate HTTPS rotation still overwrites and evicts Secure cookie.
+        jar.receive(
+            &https_api,
+            &set_cookie("SESSDATA=rotated; Domain=.bilibili.com; Path=/; Secure"),
+        )
+        .unwrap();
+        let rotated_hdr = jar.header(&https_api).unwrap();
+        assert!(rotated_hdr.contains("SESSDATA=rotated"));
+        assert!(!rotated_hdr.contains("SESSDATA=legit"));
+    }
+
+    #[test]
+    fn public_suffix_blocks_cloud_and_nas_shared_domains() {
+        let (ledger, grant) = grant_with(NetworkDeclaration {
+            net_public: true,
+            ..Default::default()
+        });
+        let jar = CookieJar::new_public(grant, &ledger).unwrap();
+
+        let shared_suffixes = [
+            "s3.amazonaws.com",
+            "s3.us-east-1.amazonaws.com",
+            "s3.ap-northeast-1.amazonaws.com",
+            "s3.dualstack.us-east-1.amazonaws.com",
+            "s3-us-west-2.amazonaws.com",
+            "s3-website-us-east-1.amazonaws.com",
+            "s3-website.ap-northeast-1.amazonaws.com",
+            "blob.core.windows.net",
+            "storage.googleapis.com",
+            "synology.me",
+            "myqnapcloud.com",
+            "quickconnect.to",
+        ];
+        for suffix in shared_suffixes {
+            let tenant_a = Url::parse(&format!("https://tenant-a.{suffix}/")).unwrap();
+            let tenant_b = Url::parse(&format!("https://tenant-b.{suffix}/")).unwrap();
+            jar.receive(
+                &tenant_a,
+                &set_cookie(&format!("sid=leak; Domain=.{suffix}; Path=/; Secure")),
+            )
+            .unwrap();
+            assert!(
+                jar.header(&tenant_b).is_none(),
+                "cookie leaked across tenants on shared suffix {suffix}"
+            );
+            assert!(
+                jar.header(&tenant_a).is_none(),
+                "Domain=.{suffix} must be rejected as a public suffix"
+            );
+            // Host-only cookie on tenant-a remains scoped solely to tenant-a.
+            jar.receive(&tenant_a, &set_cookie("hostonly=ok; Path=/; Secure"))
+                .unwrap();
+            assert_eq!(jar.header(&tenant_a).as_deref(), Some("hostonly=ok"));
+            assert!(jar.header(&tenant_b).is_none());
+        }
     }
 }

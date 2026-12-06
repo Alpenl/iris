@@ -415,7 +415,8 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     assert_eq!(sub_listing.subtitles.len(), 1);
     assert_eq!(sub_listing.subtitles[0].name, "ep1.zh.ssa");
 
-    // Folders emitted by WebDAV browse cache mark `playable_folder = true`.
+    // Folders emitted by WebDAV browse cache are navigable only (not directly playable via
+    // `SourceResolve`, which resolves individual media entries + sibling playlists).
     let folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Season1/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>";
     let folder_listing = protocol::parse_propfind_xml(folder_xml, &url, &root, "/").unwrap();
     let cache =
@@ -425,6 +426,6 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
         panic!("expected ProvideSourcePage");
     };
     assert_eq!(page.entries.len(), 2);
-    assert!(page.entries[0].playable_folder);
+    assert!(!page.entries[0].playable_folder);
     assert!(!page.entries[1].playable_folder);
 }

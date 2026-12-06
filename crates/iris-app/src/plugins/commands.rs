@@ -183,6 +183,7 @@ impl PluginController {
                 folder_id,
                 parent_id: None,
                 title: sname,
+                breadcrumbs: Vec::new(),
                 next_page: None,
                 authenticated: true,
                 auth_hint: None,
@@ -459,7 +460,7 @@ impl PluginController {
         pid: Option<&str>,
         sid: Option<&str>,
     ) -> PluginBatchOutcome {
-        self.cleanup_playback_ref(&mut ctx, pid, sid)
+        self.cleanup_playback_ref(&mut ctx, pid, sid, Instant::now())
     }
 
     pub(super) fn cleanup_playback_ref<P: SessionPort>(
@@ -467,6 +468,7 @@ impl PluginController {
         ctx: &mut PluginContext<'_, P>,
         pid: Option<&str>,
         sid: Option<&str>,
+        now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = self.cancel_requests_for(ctx.active_source, pid, sid);
         if matches!(
@@ -527,9 +529,17 @@ impl PluginController {
             self.stream.playlist_current = None;
             self.stream.active_stream_meta = None;
             self.stream.clear_resolved_timeline();
+            self.last_state_snapshot = None;
+            out.merge(self.reset_timed_overlays());
             out.domain.stream_meta_cleared = true;
             out.domain.playback_changed = true;
             out.effects.push(PluginSideEffect::PlaybackStopped);
+            let closed = self
+                .window
+                .broadcast(&iris_api::v2::HostEvent::MediaClosed {
+                    generation: self.window.generation(),
+                });
+            out.merge(self.apply_poll_report_ref(ctx, closed, now));
         } else if self.stream.clear_meta_for(pid, sid) {
             out.domain.stream_meta_cleared = true;
         }

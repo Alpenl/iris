@@ -500,6 +500,29 @@ pub(super) fn prepare_direct_http_via_facade(
     audio_tracks: Vec<Attachment>,
     subtitles: Vec<Attachment>,
 ) -> (PluginHost, WindowSession, Arc<ScopedPlayback>) {
+    prepare_direct_http_with_chapters_via_facade(
+        root,
+        server_url,
+        plugin_id,
+        entry_name,
+        title,
+        audio_tracks,
+        subtitles,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_direct_http_with_chapters_via_facade(
+    root: &Path,
+    server_url: &str,
+    plugin_id: &str,
+    entry_name: &str,
+    title: Option<String>,
+    audio_tracks: Vec<Attachment>,
+    subtitles: Vec<Attachment>,
+    chapters: Vec<iris_api::v2::enhance::Chapter>,
+) -> (PluginHost, WindowSession, Arc<ScopedPlayback>) {
     let init_sources = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetSources {
             sources: vec![SourceDescriptor {
@@ -550,7 +573,7 @@ pub(super) fn prepare_direct_http_via_facade(
                 },
                 playlist: Vec::new(),
                 start_position_secs: None,
-                chapters: Vec::new(),
+                chapters,
                 heat: Vec::new(),
                 skip: Vec::new(),
             }),

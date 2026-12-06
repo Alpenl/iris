@@ -36,6 +36,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
+    time::Instant,
 };
 
 #[derive(Default)]
@@ -641,13 +642,51 @@ impl WindowSession {
     }
 
     /// Returns enabled plugin IDs holding an active large opaque viewport cover
-    /// (`w * h > 0.65 && fill.is_some() && opacity > 0.75`) for the `ResetAppearance` escape net.
+    /// (aggregate effective opacity `> 0.75` over `> 65%` of the viewport across declarative
+    /// `SetOverlay` nodes and resident `TimedOverlay` `CueContent::Vector` cues) for the
+    /// `ResetAppearance` escape net.
     pub fn opaque_overlay_plugin_ids(&self) -> Vec<String> {
-        self.slots
-            .iter()
-            .filter(|(id, slots)| self.enabled(id) && slots.has_opaque_cover())
-            .map(|(id, _)| id.clone())
-            .collect()
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, slots) in &self.slots {
+            if self.enabled(id) && slots.has_opaque_cover() {
+                ids.insert(id.clone());
+            }
+        }
+        if let Some(bank) = &self.enhance.bank {
+            let pos_ms = self.enhance.clock.position_ms(Instant::now());
+            let bank = bank.lock().unwrap_or_else(PoisonError::into_inner);
+            for owner in bank.vector_owners() {
+                let plugin_id = self
+                    .enhance
+                    .bindings
+                    .get(&owner)
+                    .map(|b| b.installed.plugin_id.as_str())
+                    .or_else(|| {
+                        self.catalog.plugins.iter().find_map(|p| {
+                            p.binding
+                                .as_ref()
+                                .filter(|b| b.installed.installation_id == owner)
+                                .map(|_| p.id.as_str())
+                        })
+                    });
+                let Some(pid) = plugin_id else {
+                    continue;
+                };
+                if !self.enabled(pid) || ids.contains(pid) {
+                    continue;
+                }
+                let static_nodes = self.slots.get(pid).map_or(&[][..], |s| s.overlay());
+                if bank.owner_has_opaque_vector_cover(
+                    &owner,
+                    pos_ms,
+                    static_nodes,
+                    slots::has_opaque_cover_node_refs,
+                ) {
+                    ids.insert(pid.to_owned());
+                }
+            }
+        }
+        ids.into_iter().collect()
     }
 
     pub fn active_modal(&self) -> Option<(&str, &PluginModal)> {
