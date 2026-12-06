@@ -38,6 +38,9 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.text_inputs.recorder_focus.is_focused(w) {
+            return;
+        }
         let Some((target_id, ctx_pred)) = self.overlays.recording_shortcut.clone() else {
             return;
         };

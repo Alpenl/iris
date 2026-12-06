@@ -9,7 +9,6 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::player::{SPEED_STEPS, TrackKind};
-use iris_core::settings::ResolvedChromeStyle;
 
 use super::WindowShell;
 use super::actions::{
@@ -179,10 +178,9 @@ pub(super) fn render_popover(
         );
         (top, base_max_h.min((vh - top - 8.).max(96.)))
     } else {
-        let floating_offset = if m.floating_dock_active()
-            && m.app.effective_chrome_style() == ResolvedChromeStyle::Floating
-        {
-            8.
+        let pres = m.shell_presentation();
+        let floating_offset = if pres.dock_floating {
+            pres.floating_dock.margin_bottom
         } else {
             0.
         };

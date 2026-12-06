@@ -659,7 +659,7 @@ pub(in crate::ui) fn render_viewport(
         })
         .when(fullscreen && dir_popup_open, |d| {
             let popup_bottom = if floating_dock && chrome_visible {
-                dock_h
+                dock_h + floating_geom.margin_bottom
             } else {
                 0.
             };

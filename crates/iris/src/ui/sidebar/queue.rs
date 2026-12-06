@@ -122,6 +122,7 @@ impl WindowShell {
                 let idle = this.playback_view().current_media_uri().is_none()
                     && !this.media_load_pending();
                 let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
+                this.broadcast_queue_changed_now(None, cx);
                 if let Some(q) = auto_open {
                     this.open_media_uri(&q.uri, Some(q.title), cx);
                 }
@@ -200,6 +201,7 @@ impl WindowShell {
                         let idle = this.playback_view().current_media_uri().is_none()
                             && !this.media_load_pending();
                         let out = this.app.import_playlist_items(items, skipped, idle);
+                        this.broadcast_queue_changed_now(None, cx);
                         if let Some(q) = out.auto_open {
                             this.open_media_uri(&q.uri, Some(q.title), cx);
                         }
@@ -359,10 +361,11 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
             ),
             None,
         ))
-        .on_click(model_listener(model, |this, _, _, cx| {
+        .on_click(model_listener(model, |this, _, w, cx| {
             let loc = this.ui_locale();
             let next = this.app.cycle_queue_order();
             let (_, toast, _) = queue_order_meta(loc, next);
+            this.broadcast_queue_changed_now(Some(w), cx);
             this.notify_ui(cx);
             this.show_toast(toast, cx);
         }))
@@ -406,11 +409,12 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
         icon_button("sb-q-clear", Icon::Close, false, t)
             .tooltip(tip(loc.pick("清空播放队列", "Clear Play Queue"), None))
     }
-    .on_click(model_listener(model, |this, _, _, cx| {
+    .on_click(model_listener(model, |this, _, w, cx| {
         if this.confirm_destructive("clear-queue", cx) {
             let loc = this.ui_locale();
             this.app.clear_queue();
             this.catalog_ui.hovered_queue_row = None;
+            this.broadcast_queue_changed_now(Some(w), cx);
             this.notify_ui(cx);
             this.show_toast(loc.pick("已清空播放队列", "Play queue cleared"), cx);
         }
@@ -454,9 +458,10 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
                                 loc.pick("加入当前目录全部媒体", "Add Current Folder"),
                                 None,
                             ))
-                            .on_click(model_listener(model, |this, _, _, cx| {
+                            .on_click(model_listener(model, |this, _, w, cx| {
                                 let loc = this.ui_locale();
                                 let added = this.app.extend_queue_from_catalog();
+                                this.broadcast_queue_changed_now(Some(w), cx);
                                 this.notify_ui(cx);
                                 let msg = match loc {
                                     UiLocale::ZhHans => format!("已加入 {added} 个目录条目"),
@@ -590,7 +595,7 @@ pub(super) fn render_sidebar_queue(
                                 let play_next = (!is_current && total > 1).then(|| {
                                     row_action_icon(("q-next", ix), Icon::Next, false, true, t)
                                         .tooltip(tip(loc.pick("下一首播放", "Play Next"), None))
-                                        .on_click(model_listener(&model, move |this, _, _, cx| {
+                                        .on_click(model_listener(&model, move |this, _, w, cx| {
                                             let loc = this.ui_locale();
                                             if let Some(q) = this.catalog().queue().get(ix).cloned()
                                             {
@@ -600,6 +605,7 @@ pub(super) fn render_sidebar_queue(
                                                         ix,
                                                         this.catalog().queue().len(),
                                                     );
+                                                this.broadcast_queue_changed_now(Some(w), cx);
                                                 this.show_toast(
                                                     loc.pick(
                                                         "已设为下一首播放",
@@ -615,13 +621,14 @@ pub(super) fn render_sidebar_queue(
                                 let move_up = (ix > 0).then(|| {
                                     queue_move_btn(("q-up", ix), "↑", t)
                                         .tooltip(tip(loc.pick("上移一项", "Move Up"), None))
-                                        .on_click(model_listener(&model, move |this, _, _, cx| {
+                                        .on_click(model_listener(&model, move |this, _, w, cx| {
                                             this.app.move_queue_item(ix, ix - 1);
                                             this.catalog_ui.hovered_queue_row =
                                                 sync_hovered_queue_row(
                                                     ix,
                                                     this.catalog().queue().len(),
                                                 );
+                                            this.broadcast_queue_changed_now(Some(w), cx);
                                             cx.stop_propagation();
                                             this.notify_ui(cx);
                                         }))
@@ -629,13 +636,14 @@ pub(super) fn render_sidebar_queue(
                                 let move_dn = (ix + 1 < total).then(|| {
                                     queue_move_btn(("q-dn", ix), "↓", t)
                                         .tooltip(tip(loc.pick("下移一项", "Move Down"), None))
-                                        .on_click(model_listener(&model, move |this, _, _, cx| {
+                                        .on_click(model_listener(&model, move |this, _, w, cx| {
                                             this.app.move_queue_item(ix, ix + 1);
                                             this.catalog_ui.hovered_queue_row =
                                                 sync_hovered_queue_row(
                                                     ix,
                                                     this.catalog().queue().len(),
                                                 );
+                                            this.broadcast_queue_changed_now(Some(w), cx);
                                             cx.stop_propagation();
                                             this.notify_ui(cx);
                                         }))
@@ -648,10 +656,11 @@ pub(super) fn render_sidebar_queue(
                                     t,
                                 )
                                 .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
-                                .on_click(model_listener(&model, move |this, _, _, cx| {
+                                .on_click(model_listener(&model, move |this, _, w, cx| {
                                     this.app.remove_queue_at(ix);
                                     this.catalog_ui.hovered_queue_row =
                                         sync_hovered_queue_row(ix, this.catalog().queue().len());
+                                    this.broadcast_queue_changed_now(Some(w), cx);
                                     cx.stop_propagation();
                                     this.notify_ui(cx);
                                 }));

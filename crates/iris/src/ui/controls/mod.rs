@@ -20,8 +20,10 @@ pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility};
 #[cfg(test)]
 pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
 pub(in crate::ui) use fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
-#[cfg(any(test, debug_assertions, feature = "devtools"))]
+#[cfg(test)]
 pub(in crate::ui) use fields::visible_toolbar_count;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(in crate::ui) use fields::visible_toolbar_count_for_width;
 
 use super::WindowShell;
 use super::actions::ToggleMute;
@@ -42,6 +44,18 @@ pub(super) fn anchor_wrap(
             .inset_0()
             .size_full(),
     )
+}
+
+pub(super) fn dock_uses_floating_timeline(
+    style: ResolvedChromeStyle,
+    dock_floating: bool,
+    capsule: bool,
+) -> bool {
+    (dock_floating && capsule)
+        || matches!(
+            style,
+            ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
+        )
 }
 
 pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
@@ -88,7 +102,8 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
-        if !self.dock_is_visible() {
+        let pres = self.shell_presentation();
+        if !pres.dock_visible {
             return 0.;
         }
         let Some(kind) = self.playback_view().kind() else {
@@ -96,22 +111,16 @@ impl WindowShell {
         };
         let base = f32::from(t.dock_h);
         let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
-        match self.app.effective_chrome_style() {
-            ResolvedChromeStyle::Standard => base,
-            ResolvedChromeStyle::DualRow => {
-                if has_timeline {
-                    base + 18.
-                } else {
-                    base
-                }
-            }
-            ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal => {
-                if has_timeline {
-                    base + 20.
-                } else {
-                    base
-                }
-            }
+        if !has_timeline {
+            return base;
+        }
+        let style = self.app.effective_chrome_style();
+        if dock_uses_floating_timeline(style, pres.dock_floating, pres.floating_dock.capsule) {
+            base + 20.
+        } else if style == ResolvedChromeStyle::DualRow {
+            base + 18.
+        } else {
+            base
         }
     }
 
@@ -151,8 +160,13 @@ pub(in crate::ui) fn render_dock(
     let style = m.app.effective_chrome_style();
     let avail_w = m.dock_available_width(window);
     let vis = DockVisibility::for_scaled_width(avail_w, t.ui_scale, kind, style);
+    let pres = m.shell_presentation();
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
-    let show_seam_timeline = has_timeline && style == ResolvedChromeStyle::Standard;
+    let capsule = floating && pres.floating_dock.capsule;
+    let use_floating_timeline =
+        dock_uses_floating_timeline(style, floating, pres.floating_dock.capsule);
+    let show_seam_timeline =
+        has_timeline && !use_floating_timeline && style == ResolvedChromeStyle::Standard;
     let total_h = m.effective_dock_height(t);
     let pad_x = if crate::platform::IS_MACOS {
         10.
@@ -161,9 +175,7 @@ pub(in crate::ui) fn render_dock(
     } else {
         8.
     };
-    let pres = m.shell_presentation();
     let gap_x = if vis.compact { 2. } else { 4. };
-    let capsule = floating && pres.floating_dock.capsule;
     let hide_dividers = pres.hide_dividers;
     let dock_slot = m.chrome.probes.dock_bounds.clone();
 
@@ -182,6 +194,8 @@ pub(in crate::ui) fn render_dock(
 
     let top_timeline_row = if !has_timeline {
         None
+    } else if use_floating_timeline {
+        Some(dock::render_floating_timeline_row(model, t, cx))
     } else if style == ResolvedChromeStyle::DualRow {
         Some(
             div()
@@ -194,11 +208,6 @@ pub(in crate::ui) fn render_dock(
                 .child(timeline::render_timeline_inline(model, false, t, cx))
                 .into_any_element(),
         )
-    } else if matches!(
-        style,
-        ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
-    ) {
-        Some(dock::render_floating_timeline_row(model, t, cx))
     } else {
         None
     };
@@ -389,4 +398,50 @@ pub(super) fn render_volume(
                 )
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::settings::ResolvedChromeStyle;
+
+    use super::dock_uses_floating_timeline;
+
+    #[test]
+    fn floating_capsule_dock_uses_inline_floating_timeline_even_under_standard_chrome_style() {
+        assert!(!dock_uses_floating_timeline(
+            ResolvedChromeStyle::Standard,
+            false,
+            false
+        ));
+        assert!(!dock_uses_floating_timeline(
+            ResolvedChromeStyle::Standard,
+            true,
+            false
+        ));
+        assert!(dock_uses_floating_timeline(
+            ResolvedChromeStyle::Standard,
+            true,
+            true
+        ));
+        assert!(!dock_uses_floating_timeline(
+            ResolvedChromeStyle::DualRow,
+            false,
+            false
+        ));
+        assert!(dock_uses_floating_timeline(
+            ResolvedChromeStyle::DualRow,
+            true,
+            true
+        ));
+        assert!(dock_uses_floating_timeline(
+            ResolvedChromeStyle::Floating,
+            true,
+            true
+        ));
+        assert!(dock_uses_floating_timeline(
+            ResolvedChromeStyle::Minimal,
+            true,
+            false
+        ));
+    }
 }

@@ -6,12 +6,15 @@
 pub(super) mod overlay;
 mod widgets;
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, Svg, Window, canvas, div,
-    prelude::FluentBuilder, px, svg,
+    AnyElement, App, BorrowAppContext as _, Context, Entity, Global, Image, ImageFormat,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderImage, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{DockMode, RemoteResource, SidebarPanel, StatusBadge};
 use iris_core::settings::ResolvedChromeStyle;
@@ -26,6 +29,341 @@ use overlay::resolve_overlay_color;
 use widgets::{WidgetSurface, render_plugin_widget};
 
 pub(in crate::ui) const MAX_VISIBLE_STATUS_BADGES: usize = 2;
+pub(super) const MAX_INLINE_SVG_RASTER_DIM: u32 = 1024;
+const MAX_INLINE_SVG_PER_PLUGIN: usize = 16;
+const MAX_INLINE_SVG_GLOBAL: usize = 64;
+const MAX_INLINE_SVG_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INLINE_SVG_IN_FLIGHT_PER_PLUGIN: usize = 4;
+const MAX_INLINE_SVG_IN_FLIGHT_GLOBAL: usize = 12;
+const MAX_INLINE_SVG_FRAME_SCHEDULE: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InlineSvgKey {
+    pub(super) owner: String,
+    pub(super) svg: String,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+pub(super) struct InlineSvgRequest {
+    pub(super) owner: String,
+    pub(super) svg: String,
+    pub(super) normalized_svg: String,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+pub(super) enum InlineSvgLookup {
+    Ready(Arc<RenderImage>),
+    InFlight,
+    Failed,
+}
+
+enum InlineSvgEntry {
+    Ready {
+        image: Arc<RenderImage>,
+        bytes: usize,
+    },
+    Failed,
+}
+
+struct InlineSvgSlot {
+    key: InlineSvgKey,
+    entry: InlineSvgEntry,
+    last_used: Cell<u64>,
+}
+
+/// Bounded, owner-evicted raster cache for inline `Widget::Image { svg }` payloads.
+///
+/// Replaces `gpui::img(Arc<Image>)` (which leaks decoded SVGs permanently in GPUI's
+/// `App::loading_assets` map and rasterizes unclamped intrinsic SVG sizes) with a
+/// bounded `Arc<RenderImage>` cache that explicitly drops GPU sprite-atlas textures on
+/// LRU eviction, plugin disable/uninstall/reload, and surface dismissal.
+#[derive(Default)]
+pub(in crate::ui) struct InlineSvgCache {
+    entries: Vec<InlineSvgSlot>,
+    in_flight: Vec<InlineSvgKey>,
+    generations: HashMap<String, u64>,
+    global_generation: u64,
+    total_bytes: usize,
+    clock: Cell<u64>,
+    frame_scheduled: Cell<usize>,
+}
+
+impl Global for InlineSvgCache {}
+
+impl InlineSvgCache {
+    fn next_tick(&self) -> u64 {
+        let next = self.clock.get().wrapping_add(1);
+        self.clock.set(next);
+        next
+    }
+
+    fn find_entry_index(&self, owner: &str, svg: &str, width: u32, height: u32) -> Option<usize> {
+        self.entries.iter().position(|slot| {
+            slot.key.width == width
+                && slot.key.height == height
+                && slot.key.owner == owner
+                && slot.key.svg == svg
+        })
+    }
+
+    fn find_in_flight_index(
+        &self,
+        owner: &str,
+        svg: &str,
+        width: u32,
+        height: u32,
+    ) -> Option<usize> {
+        self.in_flight.iter().position(|k| {
+            k.width == width && k.height == height && k.owner == owner && k.svg == svg
+        })
+    }
+
+    fn remove_entry_at(&mut self, index: usize, dropped: &mut Vec<Arc<RenderImage>>) {
+        let old = self.entries.swap_remove(index);
+        if let InlineSvgEntry::Ready { image, bytes } = old.entry {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            dropped.push(image);
+        }
+    }
+
+    pub(super) fn reset_frame_budget(&self) {
+        self.frame_scheduled.set(0);
+    }
+
+    pub(super) fn try_reserve_frame_slot(&self, owner: &str) -> bool {
+        let scheduled = self.frame_scheduled.get();
+        if scheduled >= MAX_INLINE_SVG_FRAME_SCHEDULE {
+            return false;
+        }
+        if self.in_flight.len() >= MAX_INLINE_SVG_IN_FLIGHT_GLOBAL {
+            return false;
+        }
+        let owner_in_flight = self.in_flight.iter().filter(|k| k.owner == owner).count();
+        if owner_in_flight >= MAX_INLINE_SVG_IN_FLIGHT_PER_PLUGIN {
+            return false;
+        }
+        self.frame_scheduled.set(scheduled + 1);
+        true
+    }
+
+    pub(super) fn lookup(
+        &self,
+        owner: &str,
+        svg: &str,
+        width: u32,
+        height: u32,
+    ) -> Option<InlineSvgLookup> {
+        if let Some(idx) = self.find_entry_index(owner, svg, width, height) {
+            let slot = &self.entries[idx];
+            slot.last_used.set(self.next_tick());
+            return Some(match &slot.entry {
+                InlineSvgEntry::Ready { image, .. } => InlineSvgLookup::Ready(image.clone()),
+                InlineSvgEntry::Failed => InlineSvgLookup::Failed,
+            });
+        }
+        if self
+            .find_in_flight_index(owner, svg, width, height)
+            .is_some()
+        {
+            return Some(InlineSvgLookup::InFlight);
+        }
+        None
+    }
+
+    pub(super) fn begin_raster(
+        &mut self,
+        owner: &str,
+        svg: &str,
+        width: u32,
+        height: u32,
+    ) -> Option<(InlineSvgKey, (u64, u64))> {
+        if self.find_entry_index(owner, svg, width, height).is_some()
+            || self
+                .find_in_flight_index(owner, svg, width, height)
+                .is_some()
+        {
+            return None;
+        }
+        if self.in_flight.len() >= MAX_INLINE_SVG_IN_FLIGHT_GLOBAL {
+            return None;
+        }
+        let owner_in_flight = self.in_flight.iter().filter(|k| k.owner == owner).count();
+        if owner_in_flight >= MAX_INLINE_SVG_IN_FLIGHT_PER_PLUGIN {
+            return None;
+        }
+        let key = InlineSvgKey {
+            owner: owner.to_owned(),
+            svg: svg.to_owned(),
+            width,
+            height,
+        };
+        self.in_flight.push(key.clone());
+        let owner_gen = self.generations.get(owner).copied().unwrap_or(0);
+        Some((key, (self.global_generation, owner_gen)))
+    }
+
+    pub(super) fn finish_raster(
+        &mut self,
+        key: InlineSvgKey,
+        expected_gen: (u64, u64),
+        decoded: Option<(Arc<RenderImage>, usize)>,
+        owner_active: bool,
+    ) -> (bool, Vec<Arc<RenderImage>>) {
+        if let Some(pos) = self.in_flight.iter().position(|k| k == &key) {
+            self.in_flight.swap_remove(pos);
+        }
+        let cur_owner_gen = self.generations.get(&key.owner).copied().unwrap_or(0);
+        if !owner_active || expected_gen != (self.global_generation, cur_owner_gen) {
+            return (false, Vec::new());
+        }
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.find_entry_index(&key.owner, &key.svg, key.width, key.height) {
+            self.remove_entry_at(pos, &mut evicted);
+        }
+        let entry = match decoded {
+            Some((image, bytes)) => {
+                self.total_bytes = self.total_bytes.saturating_add(bytes);
+                InlineSvgEntry::Ready { image, bytes }
+            }
+            None => InlineSvgEntry::Failed,
+        };
+        let owner = key.owner.clone();
+        let tick = self.next_tick();
+        self.entries.push(InlineSvgSlot {
+            key,
+            entry,
+            last_used: Cell::new(tick),
+        });
+        while self.entries.iter().filter(|s| s.key.owner == owner).count()
+            > MAX_INLINE_SVG_PER_PLUGIN
+        {
+            let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.key.owner == owner)
+                .min_by_key(|(_, s)| s.last_used.get())
+            else {
+                break;
+            };
+            self.remove_entry_at(idx, &mut evicted);
+        }
+        while self.entries.len() > MAX_INLINE_SVG_GLOBAL
+            || (self.total_bytes > MAX_INLINE_SVG_TOTAL_BYTES && self.entries.len() > 1)
+        {
+            let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used.get())
+            else {
+                break;
+            };
+            self.remove_entry_at(idx, &mut evicted);
+        }
+        (true, evicted)
+    }
+
+    pub(super) fn evict_owner(&mut self, owner: &str) -> Vec<Arc<RenderImage>> {
+        let next_gen = self
+            .generations
+            .get(owner)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        if self.generations.len() >= 256 && !self.generations.contains_key(owner) {
+            self.generations.clear();
+            self.global_generation = self.global_generation.wrapping_add(1);
+        }
+        self.generations.insert(owner.to_owned(), next_gen);
+        self.in_flight.retain(|k| k.owner != owner);
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key.owner == owner {
+                self.remove_entry_at(i, &mut dropped);
+            } else {
+                i += 1;
+            }
+        }
+        dropped
+    }
+
+    pub(super) fn retain_owners<F: FnMut(&str) -> bool>(
+        &mut self,
+        mut keep: F,
+    ) -> Vec<Arc<RenderImage>> {
+        let mut stale_owners: Vec<String> = Vec::new();
+        for slot in &self.entries {
+            if !keep(&slot.key.owner) && !stale_owners.contains(&slot.key.owner) {
+                stale_owners.push(slot.key.owner.clone());
+            }
+        }
+        for key in &self.in_flight {
+            if !keep(&key.owner) && !stale_owners.contains(&key.owner) {
+                stale_owners.push(key.owner.clone());
+            }
+        }
+        let mut dropped = Vec::new();
+        for owner in stale_owners {
+            dropped.extend(self.evict_owner(&owner));
+        }
+        dropped
+    }
+
+    pub(super) fn clear_all(&mut self) -> Vec<Arc<RenderImage>> {
+        self.global_generation = self.global_generation.wrapping_add(1);
+        self.generations.clear();
+        self.in_flight.clear();
+        self.total_bytes = 0;
+        let mut dropped = Vec::new();
+        for slot in self.entries.drain(..) {
+            if let InlineSvgEntry::Ready { image, .. } = slot.entry {
+                dropped.push(image);
+            }
+        }
+        dropped
+    }
+}
+
+fn premul_rgba_to_straight_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(&[b, g, r, 255]);
+        } else {
+            let alpha = u32::from(a);
+            let unpremul = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
+            out.extend_from_slice(&[unpremul(b), unpremul(g), unpremul(r), a]);
+        }
+    }
+    out
+}
+
+fn convert_svg_render_image_to_bgra(raw: &RenderImage) -> Option<(Arc<RenderImage>, usize)> {
+    if raw.frame_count() == 0 {
+        return None;
+    }
+    let sz = raw.size(0);
+    let w = u32::try_from(sz.width.0).ok()?;
+    let h = u32::try_from(sz.height.0).ok()?;
+    if w == 0 || h == 0 || w > MAX_INLINE_SVG_RASTER_DIM || h > MAX_INLINE_SVG_RASTER_DIM {
+        return None;
+    }
+    let bytes = raw.as_bytes(0)?;
+    let expected_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if bytes.len() != expected_len {
+        return None;
+    }
+    let bgra = premul_rgba_to_straight_bgra(bytes);
+    let buf = image::RgbaImage::from_raw(w, h, bgra)?;
+    let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
+    Some((img, expected_len))
+}
 
 /// Width-responsive visible status badge budget (`2..=6`) for a 1.0×-normalized dock width.
 pub(in crate::ui) fn visible_status_badge_limit(norm_width: f32) -> usize {
@@ -102,6 +440,153 @@ fn resolve_modal_dimensions(
 }
 
 impl WindowShell {
+    fn plugin_has_widget_surface(&self, owner: &str) -> bool {
+        self.plugins().is_ready(owner)
+            && (self
+                .plugins()
+                .active_modal()
+                .is_some_and(|(pid, _)| pid == owner)
+                || self
+                    .plugins()
+                    .sidebar_panels()
+                    .iter()
+                    .any(|(pid, _)| *pid == owner))
+    }
+
+    fn drop_inline_svg_images(
+        &self,
+        images: Vec<Arc<RenderImage>>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        if let Some(window) = window {
+            for image in images {
+                cx.drop_image(image, Some(window));
+            }
+            return;
+        }
+        for image in &images {
+            cx.drop_image(image.clone(), None);
+        }
+        let window_handle = self.window_handle;
+        cx.spawn(async move |_this, cx| {
+            let _ = window_handle.update(cx, |_, window, app| {
+                for image in images {
+                    app.drop_image(image, Some(window));
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn schedule_inline_svg_raster(
+        &mut self,
+        req: InlineSvgRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.plugin_has_widget_surface(&req.owner) {
+            return;
+        }
+        let started = cx.update_default_global::<InlineSvgCache, _>(|cache, _| {
+            cache.begin_raster(&req.owner, &req.svg, req.width, req.height)
+        });
+        let Some((key, expected_gen)) = started else {
+            return;
+        };
+        let svg_renderer = cx.svg_renderer();
+        let normalized_svg = req.normalized_svg;
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = Image::from_bytes(ImageFormat::Svg, normalized_svg.into_bytes())
+                        .to_image_data(svg_renderer)
+                        .ok()?;
+                    convert_svg_render_image_to_bgra(&raw)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_inline_svg_raster(key, expected_gen, decoded, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_inline_svg_raster(
+        &mut self,
+        key: InlineSvgKey,
+        expected_gen: (u64, u64),
+        decoded: Option<(Arc<RenderImage>, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner_active = self.plugin_has_widget_surface(&key.owner);
+        let (stored, evicted) = cx.update_default_global::<InlineSvgCache, _>(|cache, _| {
+            cache.finish_raster(key, expected_gen, decoded, owner_active)
+        });
+        self.drop_inline_svg_images(evicted, None, cx);
+        if stored {
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn evict_plugin_inline_svgs(
+        &mut self,
+        owner: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_global::<InlineSvgCache>() {
+            return;
+        }
+        let dropped = cx.update_global::<InlineSvgCache, _>(|cache, _| cache.evict_owner(owner));
+        self.drop_inline_svg_images(dropped, window, cx);
+    }
+
+    pub(in crate::ui) fn prune_inline_svgs(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_global::<InlineSvgCache>() {
+            return;
+        }
+        let active_owners: Vec<String> = {
+            let mut owners: Vec<String> = self
+                .plugins()
+                .sidebar_panels()
+                .into_iter()
+                .filter(|(pid, _)| self.plugins().is_ready(pid))
+                .map(|(pid, _)| pid.to_owned())
+                .collect();
+            if let Some((pid, _)) = self.plugins().active_modal()
+                && self.plugins().is_ready(pid)
+                && !owners.iter().any(|existing| existing == pid)
+            {
+                owners.push(pid.to_owned());
+            }
+            owners
+        };
+        let dropped = cx.update_global::<InlineSvgCache, _>(|cache, _| {
+            cache.retain_owners(|owner| active_owners.iter().any(|active| active == owner))
+        });
+        self.drop_inline_svg_images(dropped, window, cx);
+    }
+
+    pub(in crate::ui) fn clear_all_inline_svgs(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_global::<InlineSvgCache>() {
+            return;
+        }
+        let dropped = cx.update_global::<InlineSvgCache, _>(|cache, _| cache.clear_all());
+        self.drop_inline_svg_images(dropped, window, cx);
+    }
+
     /// Returns the dock's logical available width normalized to 1.0× UI scale (matching
     /// `DockVisibility::for_scaled_width`), preferring the live `dock_bounds` probe and falling
     /// back to `dock_available_width(window)` or the last known window width.
@@ -307,6 +792,9 @@ pub(in crate::ui) fn render_plugin_sidebar(
     window: &Window,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    if let Some(cache) = cx.try_global::<InlineSvgCache>() {
+        cache.reset_frame_budget();
+    }
     let m = model.read(cx);
     let loc = m.ui_locale();
     let panels: Vec<(String, SidebarPanel)> = m
@@ -493,6 +981,9 @@ pub(in crate::ui) fn render_plugin_modal(
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
+    if let Some(cache) = cx.try_global::<InlineSvgCache>() {
+        cache.reset_frame_budget();
+    }
     let m = model.read(cx);
     if m.has_host_consent() {
         return None;
@@ -610,10 +1101,101 @@ pub(in crate::ui) fn render_plugin_modal(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui::RenderImage;
+    use image::{Frame, RgbaImage};
+
     use super::{
-        MAX_VISIBLE_STATUS_BADGES, resolve_modal_dimensions, visible_status_badge_limit,
-        visible_toolbar_limit,
+        InlineSvgCache, InlineSvgLookup, MAX_INLINE_SVG_GLOBAL, MAX_INLINE_SVG_PER_PLUGIN,
+        MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, premul_rgba_to_straight_bgra,
+        resolve_modal_dimensions, visible_status_badge_limit, visible_toolbar_limit,
     };
+
+    fn dummy_img(w: u32, h: u32) -> Arc<RenderImage> {
+        Arc::new(RenderImage::new([Frame::new(RgbaImage::new(w, h))]))
+    }
+
+    #[test]
+    fn inline_svg_cache_enforces_per_plugin_global_byte_and_owner_eviction() {
+        let mut cache = InlineSvgCache::default();
+        // Per-plugin cap evicts oldest entry and returns its GPU handle for dropping.
+        for i in 0..(MAX_INLINE_SVG_PER_PLUGIN + 4) {
+            let svg =
+                format!("<svg viewBox=\"0 0 16 16\"><rect width=\"{i}\" height=\"1\"/></svg>");
+            let (key, epoch) = cache.begin_raster("p.a", &svg, 16, 16).unwrap();
+            assert!(matches!(
+                cache.lookup("p.a", &svg, 16, 16),
+                Some(InlineSvgLookup::InFlight)
+            ));
+            let (stored, evicted) =
+                cache.finish_raster(key, epoch, Some((dummy_img(1, 1), 64)), true);
+            assert!(stored);
+            if i < MAX_INLINE_SVG_PER_PLUGIN {
+                assert!(evicted.is_empty());
+            } else {
+                assert_eq!(evicted.len(), 1);
+            }
+        }
+        assert_eq!(cache.entries.len(), MAX_INLINE_SVG_PER_PLUGIN);
+
+        // Stale in-flight rasterization after owner eviction is discarded.
+        let (stale_key, stale_epoch) = cache
+            .begin_raster("p.a", "<svg viewBox=\"0 0 8 8\"/>", 8, 8)
+            .unwrap();
+        let dropped = cache.evict_owner("p.a");
+        assert_eq!(dropped.len(), MAX_INLINE_SVG_PER_PLUGIN);
+        assert!(cache.entries.is_empty());
+        let (stored, evicted) =
+            cache.finish_raster(stale_key, stale_epoch, Some((dummy_img(1, 1), 64)), true);
+        assert!(!stored);
+        assert!(evicted.is_empty());
+        assert!(cache.entries.is_empty());
+
+        // Byte budget evicts oldest entries across plugins before exceeding MAX_INLINE_SVG_TOTAL_BYTES.
+        let big_bytes = 4 * 1024 * 1024;
+        let max_fit = MAX_INLINE_SVG_TOTAL_BYTES / big_bytes;
+        for i in 0..(max_fit + 2) {
+            let owner = format!("p.{i}");
+            let (key, epoch) = cache
+                .begin_raster(&owner, "<svg viewBox=\"0 0 1024 1024\"/>", 1024, 1024)
+                .unwrap();
+            let (stored, evicted) =
+                cache.finish_raster(key, epoch, Some((dummy_img(1, 1), big_bytes)), true);
+            assert!(stored);
+            if i >= max_fit {
+                assert_eq!(evicted.len(), 1);
+            }
+        }
+        assert!(cache.total_bytes <= MAX_INLINE_SVG_TOTAL_BYTES);
+        assert!(cache.entries.len() <= max_fit);
+
+        // Clear drops everything and bumps generation.
+        let cleared = cache.clear_all();
+        assert_eq!(cleared.len(), max_fit);
+        assert_eq!(cache.total_bytes, 0);
+
+        // Global count cap across many owners.
+        for i in 0..(MAX_INLINE_SVG_GLOBAL + 5) {
+            let owner = format!("g.{}", i / 4);
+            let svg = format!("<svg viewBox=\"0 0 16 16\" id=\"{i}\"/>");
+            let (key, epoch) = cache.begin_raster(&owner, &svg, 16, 16).unwrap();
+            let (stored, _) = cache.finish_raster(key, epoch, Some((dummy_img(1, 1), 64)), true);
+            assert!(stored);
+        }
+        assert_eq!(cache.entries.len(), MAX_INLINE_SVG_GLOBAL);
+        let retained_drop = cache.retain_owners(|owner| owner == "g.0");
+        assert!(!retained_drop.is_empty());
+        assert!(cache.entries.iter().all(|s| s.key.owner == "g.0"));
+    }
+
+    #[test]
+    fn premul_rgba_to_straight_bgra_swaps_channels_and_unpremultiplies_alpha() {
+        assert_eq!(
+            premul_rgba_to_straight_bgra(&[0, 0, 0, 0, 200, 100, 50, 255, 64, 32, 0, 128]),
+            vec![0, 0, 0, 0, 50, 100, 200, 255, 0, 64, 128, 128]
+        );
+    }
 
     #[test]
     fn responsive_status_and_toolbar_limits_scale_across_width_tiers() {

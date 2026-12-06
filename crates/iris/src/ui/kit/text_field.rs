@@ -203,6 +203,7 @@ fn focus_form_field(
     secret: bool,
     window: &mut Window,
 ) {
+    shell.overlays.recording_shortcut = None;
     let ti = &mut shell.text_inputs;
     let state = ti
         .form_fields

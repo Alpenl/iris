@@ -853,6 +853,7 @@ impl WindowShell {
                     self.app.push_queue_item(QueueItem::new(uri, title, kind));
                     self.show_toast(loc.pick("已加入播放队列", "Added to queue"), cx);
                 }
+                self.broadcast_queue_changed_now(Some(w), cx);
                 self.notify_ui(cx);
             }
             ContextAction::MediaPinBookmark {

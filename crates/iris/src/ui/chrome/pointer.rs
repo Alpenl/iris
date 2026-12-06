@@ -349,7 +349,13 @@ impl WindowShell {
         {
             let viewport = window.viewport_size();
             let dock_excl = if self.chrome.chrome_visible {
+                let pres = self.shell_presentation();
                 self.effective_dock_height(t)
+                    + if pres.dock_floating {
+                        pres.floating_dock.margin_bottom
+                    } else {
+                        0.
+                    }
             } else {
                 0.
             };
@@ -483,6 +489,11 @@ impl WindowShell {
                 self.reveal_dock(cx);
             } else if wake_chrome || in_hot {
                 self.wake_cursor(cx);
+            } else if !in_dock_zone
+                && (self.chrome.chrome_visible || self.chrome.cursor_visible)
+                && !self.chrome.hide_armed
+            {
+                self.arm_chrome_hide(cx);
             }
         }
     }

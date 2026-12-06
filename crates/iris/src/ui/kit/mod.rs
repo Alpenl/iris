@@ -307,7 +307,7 @@ pub(in crate::ui) fn section_label(text: impl Into<SharedString>, t: ThemeTokens
 }
 
 /// Horizontal tab strip container for sidebar mode and media filter switches.
-pub(in crate::ui) fn tab_strip(t: ThemeTokens) -> Div {
+pub(in crate::ui) fn tab_strip(hide_dividers: bool, t: ThemeTokens) -> Div {
     div()
         .min_h(px(f32::from(t.control_h_sm) + 6.))
         .flex_none()
@@ -316,8 +316,7 @@ pub(in crate::ui) fn tab_strip(t: ThemeTokens) -> Div {
         .flex()
         .items_center()
         .gap(px(2.))
-        .border_b_1()
-        .border_color(t.line)
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
 }
 
 /// Shrink-safe truncated tab item inside [`tab_strip`].

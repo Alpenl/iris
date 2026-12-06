@@ -599,6 +599,7 @@ impl WindowShell {
         self.overlays.palette_open = false;
         self.text_inputs.palette_input.clear();
         self.focus.focus(window);
+        self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
 
         match target {
@@ -711,6 +712,7 @@ pub(super) fn render_command_palette(
                 this.overlays.palette_open = false;
                 this.text_inputs.palette_input.clear();
                 this.focus.focus(w);
+                this.touch_dock_if_visible(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),

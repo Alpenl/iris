@@ -11,7 +11,45 @@ use iris_core::catalog::SidebarMode;
 use super::WindowShell;
 use super::actions::{TakeScreenshot, ToggleFullscreen};
 use super::chrome::DirectoryPopup;
+use super::plugin_ui::InlineSvgCache;
 use super::views::should_repaint_plugin_outcome;
+
+fn sidebar_slider_drag_owner(scope: &str) -> Option<&str> {
+    let rest = scope.strip_prefix("sb:")?;
+    let (len_str, after_len) = rest.split_once(':')?;
+    let pid_len: usize = len_str.parse().ok()?;
+    let pid = after_len.get(..pid_len)?;
+    after_len
+        .as_bytes()
+        .get(pid_len)
+        .is_some_and(|&b| b == b':')
+        .then_some(pid)
+}
+
+fn should_clear_slider_drag(
+    active_drag: Option<&str>,
+    close_overlays: bool,
+    has_host_consent: bool,
+    has_active_plugin_modal: bool,
+    has_sidebar_panel_for_owner: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(scope) = active_drag else {
+        return false;
+    };
+    if close_overlays || has_host_consent {
+        return true;
+    }
+    if scope.starts_with("md:") {
+        return !has_active_plugin_modal;
+    }
+    if scope.starts_with("sb:") {
+        if has_active_plugin_modal {
+            return true;
+        }
+        return !sidebar_slider_drag_owner(scope).is_some_and(has_sidebar_panel_for_owner);
+    }
+    true
+}
 
 impl WindowShell {
     pub(super) fn has_active_modal(&self) -> bool {
@@ -82,6 +120,9 @@ impl WindowShell {
             sidebar_plugins_visible,
         );
 
+        if outcome.dirty_slots.sidebar || outcome.dirty_slots.modal || d.modal_changed {
+            let _ = cx.default_global::<InlineSvgCache>();
+        }
         if d.close_overlays {
             self.close_app_menu();
             self.overlays.close_all();
@@ -89,7 +130,21 @@ impl WindowShell {
         if self.has_host_consent() || self.plugins().active_modal().is_some() {
             self.close_app_menu();
         }
-        if self.plugins().active_modal().is_none() {
+        let clear_slider_drag = should_clear_slider_drag(
+            self.plugin_ui.active_slider_drag.as_deref(),
+            d.close_overlays,
+            self.has_host_consent(),
+            self.plugins().active_modal().is_some(),
+            |owner| {
+                self.plugins().is_ready(owner)
+                    && self
+                        .plugins()
+                        .sidebar_panels()
+                        .iter()
+                        .any(|(pid, _)| *pid == owner)
+            },
+        );
+        if clear_slider_drag {
             self.plugin_ui.active_slider_drag = None;
         }
         if d.stream_meta_cleared {
@@ -318,6 +373,7 @@ impl WindowShell {
                 }
                 PluginSideEffect::ClearOwnerGlyphs(owner) => {
                     self.plugin_ui.glyphs.clear_owner(&owner);
+                    self.evict_plugin_inline_svgs(&owner, window.as_deref_mut(), cx);
                 }
                 PluginSideEffect::ClearAllGlyphs => {
                     self.plugin_ui.glyphs.clear();
@@ -327,25 +383,18 @@ impl WindowShell {
                 }
             }
         }
+        if outcome.status_changed
+            || outcome.dirty_slots.sidebar
+            || outcome.dirty_slots.modal
+            || d.modal_changed
+        {
+            self.prune_inline_svgs(window.as_deref_mut(), cx);
+        }
         if workspace_dirty {
-            let ws_out = self.app.broadcast_plugin_workspace_changed(now);
-            if ws_out.status_changed
-                || ws_out.dirty_slots != Default::default()
-                || ws_out.domain != Default::default()
-                || !ws_out.effects.is_empty()
-            {
-                self.apply_plugin_outcome(ws_out, window.as_deref_mut(), cx);
-            }
+            self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
         }
         if queue_dirty {
-            let q_out = self.app.broadcast_plugin_queue_changed(now);
-            if q_out.status_changed
-                || q_out.dirty_slots != Default::default()
-                || q_out.domain != Default::default()
-                || !q_out.effects.is_empty()
-            {
-                self.apply_plugin_outcome(q_out, window.as_deref_mut(), cx);
-            }
+            self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
         }
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
@@ -371,6 +420,36 @@ impl WindowShell {
         self.sync_view_timer(cx);
         if dirty {
             self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn broadcast_workspace_changed_now(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self.app.broadcast_plugin_workspace_changed(Instant::now());
+        if out.status_changed
+            || out.dirty_slots != Default::default()
+            || out.domain != Default::default()
+            || !out.effects.is_empty()
+        {
+            self.apply_plugin_outcome(out, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn broadcast_queue_changed_now(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self.app.broadcast_plugin_queue_changed(Instant::now());
+        if out.status_changed
+            || out.dirty_slots != Default::default()
+            || out.domain != Default::default()
+            || !out.effects.is_empty()
+        {
+            self.apply_plugin_outcome(out, window, cx);
         }
     }
 
@@ -431,7 +510,14 @@ impl WindowShell {
         let Some(out) = self.app.cancel_active_plugin_modal(Instant::now()) else {
             return;
         };
-        self.plugin_ui.active_slider_drag = None;
+        if self
+            .plugin_ui
+            .active_slider_drag
+            .as_deref()
+            .is_some_and(|s| s.starts_with("md:"))
+        {
+            self.plugin_ui.active_slider_drag = None;
+        }
         self.text_inputs.clear_modal_fields();
         self.apply_plugin_outcome(out, window, cx);
         self.wake_cursor(cx);
@@ -505,6 +591,16 @@ impl WindowShell {
     ) {
         if !enabled {
             self.text_inputs.clear_plugin_sidebar_fields(id);
+            self.evict_plugin_inline_svgs(id, None, cx);
+            if self
+                .plugin_ui
+                .active_slider_drag
+                .as_deref()
+                .and_then(sidebar_slider_drag_owner)
+                == Some(id)
+            {
+                self.plugin_ui.active_slider_drag = None;
+            }
         }
         let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
@@ -519,6 +615,16 @@ impl WindowShell {
             return;
         }
         self.text_inputs.clear_plugin_sidebar_fields(id);
+        self.evict_plugin_inline_svgs(id, None, cx);
+        if self
+            .plugin_ui
+            .active_slider_drag
+            .as_deref()
+            .and_then(sidebar_slider_drag_owner)
+            == Some(id)
+        {
+            self.plugin_ui.active_slider_drag = None;
+        }
         if self.overlays.plugin_detail.as_deref() == Some(id) {
             self.overlays.plugin_detail = None;
         }
@@ -529,6 +635,8 @@ impl WindowShell {
 
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
+        self.plugin_ui.active_slider_drag = None;
+        self.clear_all_inline_svgs(None, cx);
         self.apply_plugin_outcome(out, None, cx);
         self.text_inputs
             .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
@@ -622,5 +730,101 @@ impl WindowShell {
         let out = self.app.open_plugin_github_review(plugin_id);
         self.apply_plugin_outcome(out, Some(window), cx);
         self.notify_ui(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_clear_slider_drag, sidebar_slider_drag_owner};
+
+    #[test]
+    fn sidebar_slider_drag_owner_parses_length_prefixed_plugin_ids() {
+        assert_eq!(
+            sidebar_slider_drag_owner("sb:11:iris.guides:0:2"),
+            Some("iris.guides")
+        );
+        assert_eq!(
+            sidebar_slider_drag_owner("sb:7:foo:bar:1:0"),
+            Some("foo:bar")
+        );
+        assert_eq!(
+            sidebar_slider_drag_owner("md:11:iris.guides:4:auth:0"),
+            None
+        );
+        assert_eq!(sidebar_slider_drag_owner("sb:99:short:0:0"), None);
+    }
+
+    #[test]
+    fn slider_drag_clearing_preserves_active_sidebar_drags_and_clears_modal_or_removed_panels() {
+        let sb_scope = Some("sb:11:iris.guides:0:1");
+        let md_scope = Some("md:11:iris.guides:4:auth:0");
+
+        // Sidebar drag survives when no modal is open and owning panel remains present.
+        assert!(!should_clear_slider_drag(
+            sb_scope,
+            false,
+            false,
+            false,
+            |pid| pid == "iris.guides"
+        ));
+        // Sidebar drag clears on overlay close, modal open, consent open, or panel removal.
+        assert!(should_clear_slider_drag(
+            sb_scope,
+            true,
+            false,
+            false,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            sb_scope,
+            false,
+            true,
+            false,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            sb_scope,
+            false,
+            false,
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            sb_scope,
+            false,
+            false,
+            false,
+            |pid| pid == "other.plugin"
+        ));
+
+        // Modal drag stays alive while modal is open and clears when modal closes or consent opens.
+        assert!(!should_clear_slider_drag(
+            md_scope,
+            false,
+            false,
+            true,
+            |_| false
+        ));
+        assert!(should_clear_slider_drag(
+            md_scope,
+            false,
+            false,
+            false,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            md_scope,
+            false,
+            true,
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            md_scope,
+            true,
+            false,
+            true,
+            |_| true
+        ));
     }
 }

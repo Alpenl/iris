@@ -22,7 +22,7 @@ use super::super::kit::list_row::{
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    bordered_button, hstack, icon, icon_button, tab_strip, tab_strip_item, tip,
+    badge_pill, bordered_button, hstack, icon, icon_button, tab_strip, tab_strip_item, tip,
 };
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
@@ -41,12 +41,16 @@ struct DirRowCtx<'a> {
     t: ThemeTokens,
 }
 
-fn item_meta(item: &CatalogItem) -> Option<SharedString> {
+fn item_meta_with_description(
+    item: &CatalogItem,
+    description: Option<&str>,
+) -> Option<SharedString> {
     let sub = item
         .subtitle
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| description.map(str::trim).filter(|s| !s.is_empty()));
     let dur = item
         .duration
         .filter(|d| d.is_finite() && *d > 0.)
@@ -57,6 +61,11 @@ fn item_meta(item: &CatalogItem) -> Option<SharedString> {
         (None, Some(dur)) => Some(dur.into()),
         (None, None) => None,
     }
+}
+
+#[cfg(test)]
+fn item_meta(item: &CatalogItem) -> Option<SharedString> {
+    item_meta_with_description(item, None)
 }
 
 fn entry_action_buttons(
@@ -126,10 +135,11 @@ fn source_banner(
     ps: &PluginSourceView,
     has_source_filters: bool,
     has_rows: bool,
-    loc: UiLocale,
+    hide_dividers: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
+    let loc = model.read(cx).ui_locale();
     let pid = ps.plugin_id.clone();
     let auth_cmd = ps.auth_command_id.clone();
     let badge = format!("{} · {}", ps.plugin_name, ps.source_name);
@@ -202,6 +212,80 @@ fn source_banner(
                 ),
             )
         });
+    let visible_crumbs: Vec<(usize, Option<String>, String)> = ps
+        .breadcrumbs
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, crumb)| {
+            let label = crumb.label.trim();
+            (!label.is_empty()).then(|| (ix, crumb.folder_id.clone(), label.to_owned()))
+        })
+        .collect();
+    let breadcrumb_row = (!visible_crumbs.is_empty()).then(|| {
+        let last_pos = visible_crumbs.len() - 1;
+        let pid_bc = ps.plugin_id.clone();
+        let sid_bc = ps.source_id.clone();
+        let mut row = div().w_full().flex().flex_wrap().items_center().gap(px(4.));
+        for (pos, (ix, folder_id, label)) in visible_crumbs.into_iter().enumerate() {
+            if pos > 0 {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child("/"),
+                );
+            }
+            if pos == last_pos {
+                row = row.child(
+                    div()
+                        .max_w(px(140.))
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_size(t.text_xs)
+                        .text_color(t.text)
+                        .child(label),
+                );
+            } else {
+                let pid = pid_bc.clone();
+                let sid = sid_bc.clone();
+                row = row.child(
+                    div()
+                        .id(("src-crumb", ix))
+                        .max_w(px(120.))
+                        .min_w(px(0.))
+                        .px(px(3.))
+                        .py(px(1.))
+                        .rounded(t.radius_sm)
+                        .cursor_pointer()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            this.clear_search_on_navigation();
+                            this.browse_plugin_source(
+                                &pid,
+                                &sid,
+                                folder_id.clone(),
+                                None,
+                                None,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .child(label),
+                        ),
+                );
+            }
+        }
+        row
+    });
     div()
         .w_full()
         .flex_none()
@@ -211,9 +295,9 @@ fn source_banner(
         .flex_col()
         .gap(px(4.))
         .bg(t.window_bg)
-        .border_b_1()
-        .border_color(t.line)
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         .child(title_row)
+        .children(breadcrumb_row)
         .when(has_source_filters, |d| {
             d.child(render_source_filters(model, cx))
         })
@@ -234,6 +318,7 @@ fn source_banner(
 fn search_bar(
     model: &Entity<WindowShell>,
     window: &Window,
+    hide_dividers: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -248,8 +333,7 @@ fn search_bar(
         .w_full()
         .flex_none()
         .p(px(6.))
-        .border_b_1()
-        .border_color(t.line)
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         .flex()
         .items_center()
         .gap(px(4.))
@@ -299,6 +383,7 @@ fn filter_tabs(
     model: &Entity<WindowShell>,
     filter: MediaFilter,
     counts: [usize; 5],
+    hide_dividers: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -315,7 +400,7 @@ fn filter_tabs(
             MediaFilter::FavoritesOnly,
         ),
     ];
-    tab_strip(t).children(tabs.into_iter().enumerate().map(|(i, (lbl, cnt, f))| {
+    tab_strip(hide_dividers, t).children(tabs.into_iter().enumerate().map(|(i, (lbl, cnt, f))| {
         let label = match format_tab_count(cnt) {
             Some(compact) => format!("{lbl} {compact}"),
             None => lbl.to_string(),
@@ -390,30 +475,55 @@ fn folder_item_row(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let sub = item.subtitle.clone().map(SharedString::from);
     let title = item.name.clone();
     let fid_menu = match &item.kind {
         CatalogItemKind::Folder { folder_id } => folder_id.clone(),
         CatalogItemKind::Media(_) => None,
     };
-    let (playable_folder, actions, active_folder_id) = {
+    let (playable_folder, actions, entry_badge, entry_desc, active_folder_id) = {
         let m = model.read(cx);
         let active_fid = match m.catalog().active_source() {
             ActiveSource::Plugin(ps) => ps.folder_id.clone(),
             ActiveSource::Local => None,
         };
         if let MediaUri::Plugin {
+            plugin_id,
             source_id,
             entry_id,
-            ..
         } = &item.uri
-            && let Some(entry) = m.plugins().source_entry(source_id, entry_id)
+            && let Some(entry) = m
+                .plugins()
+                .source_entry_for_plugin(plugin_id, source_id, entry_id)
         {
-            (entry.playable_folder, entry.actions.clone(), active_fid)
+            (
+                entry.playable_folder,
+                entry.actions.clone(),
+                entry
+                    .badge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                entry
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                active_fid,
+            )
         } else {
-            (false, Vec::new(), active_fid)
+            (false, Vec::new(), None, None, active_fid)
         }
     };
+    let sub = item
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(entry_desc.as_deref())
+        .map(|s| SharedString::from(s.to_owned()));
+    let badge_el = entry_badge.map(|b| badge_pill(b, false, t, cx).into_any_element());
     let play_btn = if playable_folder
         && let MediaUri::Plugin {
             plugin_id,
@@ -447,6 +557,8 @@ fn folder_item_row(
     );
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
     folder_row(("dir-folder", ix), false, title, sub, kb_focused, t, cx)
+        .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
+        .children(badge_el)
         .children(play_btn)
         .children(action_btns)
         .on_mouse_down(MouseButton::Right, on_menu)
@@ -492,21 +604,39 @@ fn media_item_row(
     }
     let kind = item.media_kind().unwrap_or(Kind::Video);
     let store = m.catalog().store();
-    let (entry_watched, entry_actions, active_folder_id) = {
+    let (entry_watched, entry_actions, entry_badge, entry_desc, active_folder_id) = {
         let active_fid = match m.catalog().active_source() {
             ActiveSource::Plugin(ps) => ps.folder_id.clone(),
             ActiveSource::Local => None,
         };
         if let MediaUri::Plugin {
+            plugin_id,
             source_id,
             entry_id,
-            ..
         } = &item.uri
-            && let Some(entry) = m.plugins().source_entry(source_id, entry_id)
+            && let Some(entry) = m
+                .plugins()
+                .source_entry_for_plugin(plugin_id, source_id, entry_id)
         {
-            (entry.watched_ratio, entry.actions.clone(), active_fid)
+            (
+                entry.watched_ratio,
+                entry.actions.clone(),
+                entry
+                    .badge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                entry
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                active_fid,
+            )
         } else {
-            (None, Vec::new(), active_fid)
+            (None, Vec::new(), None, None, active_fid)
         }
     };
     let star_btn = favorite_star(
@@ -516,6 +646,7 @@ fn media_item_row(
         store.is_favorite(&item.uri),
         ctx.t,
     );
+    let badge_el = entry_badge.map(|b| badge_pill(b, false, ctx.t, cx).into_any_element());
     let action_btns = entry_action_buttons(
         model,
         "dir-media-act",
@@ -525,11 +656,12 @@ fn media_item_row(
         &entry_actions,
         ctx.t,
     );
-    let trailing = if action_btns.is_empty() {
+    let trailing = if badge_el.is_none() && action_btns.is_empty() {
         star_btn
     } else {
-        hstack(2.)
+        hstack(4.)
             .flex_none()
+            .children(badge_el)
             .children(action_btns)
             .child(star_btn)
             .into_any_element()
@@ -538,7 +670,7 @@ fn media_item_row(
         thumbnail,
         kind,
         title: item.name.clone().into(),
-        meta: item_meta(&item),
+        meta: item_meta_with_description(&item, entry_desc.as_deref()),
         is_current: ctx.cur_uri == Some(&item.uri),
         kb_focused: ctx.focused_ix == Some(ix),
         is_live: item.is_live,
@@ -548,6 +680,7 @@ fn media_item_row(
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
     media_row(("dir-media", ix), spec, ctx.t, cx)
+        .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_catalog_item(item.clone(), cx);
@@ -710,6 +843,7 @@ pub(super) fn render_sidebar_files(
         && favorite_count > 0;
     let dir_scroll = m.catalog_ui.dir_scroll.clone();
     let has_source_filters = !m.plugins().source_filters().is_empty();
+    let hide_dividers = m.hide_shell_dividers();
 
     let banner = match m.catalog().active_source() {
         ActiveSource::Local => None,
@@ -718,7 +852,7 @@ pub(super) fn render_sidebar_files(
             ps,
             has_source_filters,
             row_count > 0,
-            loc,
+            hide_dividers,
             t,
             cx,
         )),
@@ -726,7 +860,7 @@ pub(super) fn render_sidebar_files(
     let search = m
         .text_inputs
         .search_open
-        .then(|| search_bar(model, window, loc, t, cx));
+        .then(|| search_bar(model, window, hide_dividers, loc, t, cx));
 
     let dragging_scroll = m
         .chrome
@@ -956,7 +1090,15 @@ pub(super) fn render_sidebar_files(
         .flex_col()
         .children(banner)
         .children(search)
-        .child(filter_tabs(model, filter, tab_counts, loc, t, cx))
+        .child(filter_tabs(
+            model,
+            filter,
+            tab_counts,
+            hide_dividers,
+            loc,
+            t,
+            cx,
+        ))
         .child(
             div()
                 .relative()
@@ -974,7 +1116,7 @@ mod tests {
     use iris_core::library::Kind;
     use iris_core::media_uri::MediaUri;
 
-    use super::{format_tab_count, item_meta};
+    use super::{format_tab_count, item_meta, item_meta_with_description};
 
     #[test]
     fn format_tab_count_omits_zero_and_compacts_large_counts() {
@@ -1010,5 +1152,20 @@ mod tests {
         );
         assert_eq!(item_meta(&base(None, Some(3661.0))), Some("1:01:01".into()));
         assert_eq!(item_meta(&base(Some("  "), Some(0.0))), None);
+        assert_eq!(
+            item_meta_with_description(&base(None, Some(90.0)), Some("Season 1 Premiere")),
+            Some("Season 1 Premiere · 01:30".into())
+        );
+        assert_eq!(
+            item_meta_with_description(
+                &base(Some("1080p"), Some(90.0)),
+                Some("Ignored when subtitle present")
+            ),
+            Some("1080p · 01:30".into())
+        );
+        assert_eq!(
+            item_meta_with_description(&base(None, None), Some("  ")),
+            None
+        );
     }
 }

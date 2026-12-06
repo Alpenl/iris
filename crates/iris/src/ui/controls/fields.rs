@@ -20,9 +20,14 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 /// Minimum baseline plugin toolbar buttons rendered inline on narrow docks before `+N`.
 pub(in crate::ui) const MAX_VISIBLE_TOOLBAR_BUTTONS: usize = 4;
 
-#[cfg(any(test, debug_assertions, feature = "devtools"))]
+#[cfg(test)]
 pub(in crate::ui) fn visible_toolbar_count(total: usize) -> usize {
     total.min(MAX_VISIBLE_TOOLBAR_BUTTONS)
+}
+
+/// Width-responsive visible plugin toolbar button count (`4` / `8` / `12`) matching the dock.
+pub(in crate::ui) fn visible_toolbar_count_for_width(total: usize, norm_width: f32) -> usize {
+    total.min(visible_toolbar_limit(norm_width))
 }
 
 pub(super) fn render_plugin_toolbar_slot(
@@ -43,7 +48,7 @@ pub(super) fn render_plugin_toolbar_slot(
         return None;
     }
     let total = buttons.len();
-    let visible = total.min(visible_toolbar_limit(m.plugin_slot_norm_width(None)));
+    let visible = visible_toolbar_count_for_width(total, m.plugin_slot_norm_width(None));
     let overflow = total.saturating_sub(visible);
 
     let items = buttons.into_iter().take(visible).map(|(pid, btn)| {
