@@ -6,6 +6,26 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.15] — 2026-12-07
+
+### Fixed
+- **Debug Crash on Disabled Modal Submit & Updater Buttons (#152, PR #157)**:
+  - Introduced `kit::button_disabled(...)` omitting `.hover()` and `.active()` and updated both `modal_shell` disabled submit buttons and Settings → Updates `Checking`/`Downloading` states so GPUI's duplicate-interactivity `debug_assert!` can no longer abort debug builds.
+- **Bottom Popover & Measurement Anchor Alignment (#153, PR #158)**:
+  - Pinned all 13 unpositioned `.absolute().size_full()` measurement/anchor canvases (`controls`, `timeline`, `titlebar`, `sidebar/entries`, `plugin_ui` `+N` overflow, `info`, and `viewport_cards`) with `.inset_0()`, fixing bottom popovers covering their own anchor buttons and downward-shifted `ui_json` anchor bounds.
+- **Borderless `hide_dividers` Dock Group Separators (#154, PR #158)**:
+  - Threaded `UiShellSpec.hide_dividers` through `render_dock` → `render_dock_controls_row` → `materialize_tokens` → `dock_sep` so `Minimal` / borderless themes (`community.slate` / `example.slate-minimal`) hide vertical dock group lines while preserving exact horizontal button spacing, and documented scope in `iris-api` and `docs/PLUGINS.md`.
+- **Fail-Closed Plugin UI Harness & Devtools Diagnostics (#156)**:
+  - Exposed `consent_open`, `active_plugin_theme_loaded`, and sorted `installed_plugins` strictly under `#[cfg(any(debug_assertions, feature = "devtools"))]` in `DebugUiSnapshot` and `[iris/control] ui` / `ui_json`.
+  - Hardened `scripts/plugin-ui-harness.py` so `install_dev_plugin` waits for `consent_open=True` before sending `key enter`, waits for `consent_open=False`, and asserts both `plugins-v2/installed/<id>.json` on disk and `<id>` in `ui_json.installed_plugins`; `_select_theme_with_retry` verifies `active_plugin_theme_loaded` and manifest-defined colors from each example plugin's `plugin.json`; `validate_ui_snapshot` asserts `bounds.more_menu` lies inside `bounds.dock` when both are present.
+
+### Changed
+- **Faster LGPL Release CI Pipeline (PR #159)**:
+  - Cached `cargo-deny` (`--force`, isolated from `CARGO_TARGET_DIR`) and Cargo third-party release dependencies (pruning all workspace crates before cache save so Iris always builds fresh from source).
+  - Added a shared `ubuntu-24.04` `rust-source` job (`--prepare-rust-only` / fail-closed `--reuse-rust`) and cross-compiled `macos-x86_64` on `macos-15` while keeping native `macos-15-intel` pre-credential runtime verification (`--verify-media-only`) and packaging.
+
+---
+
 ## [v0.0.14] — 2026-12-07
 
 ### Added

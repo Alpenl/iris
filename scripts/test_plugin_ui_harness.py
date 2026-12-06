@@ -39,12 +39,15 @@ harness = _load_harness_module()
 def _make_snapshot(**overrides) -> dict:
     snap = {
         "theme_id": "graphite",
+        "active_plugin_theme_loaded": False,
         "chrome_style_pref": "auto",
         "effective_chrome_style": "standard",
         "directory_open": False,
         "sidebar_tabs": ["files", "sources", "queue"],
         "dock_visible": True,
         "chrome_visible": True,
+        "consent_open": False,
+        "installed_plugins": [],
         "renders": 14,
         "window": {"w": 1440.0, "h": 900.0},
         "shell": {
@@ -274,6 +277,44 @@ class BoundsGeometryTests(unittest.TestCase):
         # Null or zero-area never overlaps.
         self.assertFalse(harness.bounds_overlap(a, None))
         self.assertFalse(harness.bounds_overlap(a, {"x": 20.0, "y": 15.0, "w": 0.0, "h": 10.0}))
+
+    def test_bounds_within_rect_and_more_menu_inside_dock(self):
+        dock = {"x": 0.0, "y": 856.0, "w": 1440.0, "h": 44.0}
+        # Button cleanly inside dock
+        self.assertTrue(
+            harness.bounds_within_rect({"x": 1364.0, "y": 864.0, "w": 28.0, "h": 28.0}, dock)
+        )
+        # Tolerance allows sub-pixel rounding at edge
+        self.assertTrue(
+            harness.bounds_within_rect(
+                {"x": 1364.0, "y": 872.4, "w": 28.0, "h": 28.0}, dock, tolerance=0.5
+            )
+        )
+        # Shifted down by one button height (Issue #153 regression) fails
+        self.assertFalse(
+            harness.bounds_within_rect(
+                {"x": 1364.0, "y": 892.0, "w": 28.0, "h": 28.0}, dock, tolerance=0.5
+            )
+        )
+        # Floating dock centered above bottom edge: shifted more_menu stays inside window but leaves dock!
+        floating_dock = {"x": 340.0, "y": 816.0, "w": 760.0, "h": 56.0}
+        shifted_more = {"x": 1056.0, "y": 864.0, "w": 28.0, "h": 28.0}
+        self.assertTrue(harness.bounds_within_window(shifted_more, {"w": 1440.0, "h": 900.0}))
+        self.assertFalse(harness.bounds_within_rect(shifted_more, floating_dock, tolerance=0.5))
+        # Left/top overflow & degenerate rectangles
+        self.assertFalse(harness.bounds_within_rect({"x": 330.0, "y": 824.0, "w": 28.0, "h": 28.0}, floating_dock))
+        self.assertFalse(harness.bounds_within_rect(None, dock))
+        self.assertFalse(harness.bounds_within_rect({"x": 10.0, "y": 860.0, "w": 0.0, "h": 28.0}, dock))
+
+        # validate_ui_snapshot rejects more_menu shifted outside dock even when inside window
+        snap_shifted = _make_snapshot(
+            bounds={
+                "dock": floating_dock,
+                "more_menu": shifted_more,
+            }
+        )
+        errs = harness.validate_ui_snapshot(snap_shifted, expect_dock_visible=True, bounds_tolerance=0.5)
+        self.assertTrue(any("more_menu" in e and "lies outside bounds.dock" in e for e in errs), msg=errs)
 
 
 class ValidateUiSnapshotTests(unittest.TestCase):
@@ -573,6 +614,41 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertTrue(any("overlay_nodes" in e for e in errs_leaked), msg=errs_leaked)
         self.assertTrue(any("timed_cues" in e for e in errs_leaked), msg=errs_leaked)
 
+        # ResetAppearance must also unload any active plugin theme.
+        still_loaded = copy.deepcopy(restored)
+        still_loaded["active_plugin_theme_loaded"] = True
+        errs_loaded = harness.validate_reset_appearance_recovery(slate_closed, still_loaded)
+        self.assertTrue(any("active_plugin_theme_loaded" in e for e in errs_loaded), msg=errs_loaded)
+
+    def test_validates_active_plugin_theme_flag_and_manifest_colors(self):
+        # Verify expected_manifest_theme_colors reads all 5 real example plugin manifests.
+        repo_root = SCRIPT_DIR.parent
+        for spec in harness.EXAMPLE_THEMES:
+            artifact = repo_root / "examples" / "plugins" / spec.dir_name
+            colors = harness.expected_manifest_theme_colors(artifact)
+            self.assertIn("window_bg", colors, msg=spec.plugin_id)
+            self.assertRegex(colors["window_bg"], r"^#[0-9A-F]{6}$")
+
+        # Normalize handles lowercase, #RRGGBBFF -> #RRGGBB, and force_opaque for window_bg.
+        self.assertEqual(harness.normalize_hex_color("#161310ff"), "#161310")
+        self.assertEqual(harness.normalize_hex_color("#1e1813eb"), "#1E1813EB")
+        self.assertEqual(harness.normalize_hex_color("#16131080", force_opaque=True), "#161310")
+
+        # Mismatched active_plugin_theme_loaded or colors fails validate_ui_snapshot.
+        echoed_only = _make_snapshot(
+            theme_id="example.cinema-ui",
+            active_plugin_theme_loaded=False,
+        )
+        errs = harness.validate_ui_snapshot(
+            echoed_only,
+            expected_theme_id="example.cinema-ui",
+            expect_active_plugin_theme_loaded=True,
+            expected_colors={"window_bg": "#161310", "dock_bg": "#1E1813EB"},
+        )
+        self.assertTrue(any("active_plugin_theme_loaded" in e for e in errs), msg=errs)
+        self.assertTrue(any("colors.window_bg" in e for e in errs), msg=errs)
+        self.assertTrue(any("colors.dock_bg" in e for e in errs), msg=errs)
+
 
 class HiddenPanelRenderDeltaTests(unittest.TestCase):
     def test_render_delta_zero_passes_and_nonzero_fails(self):
@@ -758,18 +834,19 @@ import json, os, socket, struct, sys, zipfile, zlib
 from pathlib import Path
 
 THEMES = {{
-    "graphite": ("standard", {{"window_bg": "#0E0F11", "dock_bg": "#0E0F11", "text": "#E6E8EB", "text_dim": "#8D939A", "accent": "#FF5B1F", "danger": "#F05252", "line": "#2A2E33", "line_strong": "#3A3F46"}}),
-    "oled": ("standard", {{"window_bg": "#000000", "dock_bg": "#000000", "text": "#E0E2E6", "text_dim": "#7A8088", "accent": "#FF5B1F", "danger": "#F05252", "line": "#242830", "line_strong": "#343A45"}}),
-    "studio": ("standard", {{"window_bg": "#141312", "dock_bg": "#141312", "text": "#EAE6E1", "text_dim": "#8F8981", "accent": "#E59934", "danger": "#F05252", "line": "#36322E", "line_strong": "#4A453F"}}),
-    "glacier": ("standard", {{"window_bg": "#0B0E14", "dock_bg": "#0B0E14", "text": "#ECF2FA", "text_dim": "#8695AB", "accent": "#38BDF8", "danger": "#F05252", "line": "#263145", "line_strong": "#374661"}}),
-    "daylight": ("standard", {{"window_bg": "#F5F6F8", "dock_bg": "#FFFFFF", "text": "#16181D", "text_dim": "#5C6472", "accent": "#D9480F", "danger": "#DC2626", "line": "#D8DCE3", "line_strong": "#BFC6D1"}}),
-    "paper": ("standard", {{"window_bg": "#EFECE6", "dock_bg": "#F8F6F1", "text": "#1E1B18", "text_dim": "#625C54", "accent": "#B45309", "danger": "#C81E1E", "line": "#D0C9BD", "line_strong": "#B8B0A2"}}),
-    "example.cinema-ui": ("floating", {{"window_bg": "#161310", "dock_bg": "#1E1813EB", "text": "#F4EEE5", "text_dim": "#8D939A", "accent": "#E7AB55", "danger": "#F87171", "line": "#2E251E", "line_strong": "#473A2F"}}),
-    "example.daylight-studio": ("standard", {{"window_bg": "#F7F8FA", "dock_bg": "#FFFFFF", "text": "#14181F", "text_dim": "#454F5E", "accent": "#B43B0A", "danger": "#DC2626", "line": "#C4CCD8", "line_strong": "#9AA5B6"}}),
-    "example.nordic-glass": ("floating", {{"window_bg": "#0C1118", "dock_bg": "#131C28E6", "text": "#EDF4FC", "text_dim": "#A9C1DB", "accent": "#67D5FA", "danger": "#F87171", "line": "#2E4059", "line_strong": "#445C7E"}}),
-    "example.pot-studio": ("dual_row", {{"window_bg": "#111315", "dock_bg": "#16191D", "text": "#ECEFF2", "text_dim": "#B0BAC5", "accent": "#34D399", "danger": "#F87171", "line": "#383F48", "line_strong": "#525B67"}}),
-    "example.slate-minimal": ("minimal", {{"window_bg": "#0B0D10", "dock_bg": "#101318E6", "text": "#ECEFF4", "text_dim": "#96A1B2", "accent": "#60A5FA", "danger": "#F87171", "line": "#00000000", "line_strong": "#00000000"}}),
+    "graphite": ("standard", {{"window_bg": "#0E0F11", "dock_bg": "#0E0F11", "text": "#E6E8EB", "text_muted": "#B4B9BF", "text_dim": "#8D939A", "text_faint": "#676D75", "accent": "#FF5B1F", "accent_text": "#0E0F11", "danger": "#F05252", "line": "#2A2E33", "line_strong": "#3A3F46"}}),
+    "oled": ("standard", {{"window_bg": "#000000", "dock_bg": "#000000", "text": "#E0E2E6", "text_muted": "#A6ABB3", "text_dim": "#7A8088", "text_faint": "#646A73", "accent": "#FF5B1F", "accent_text": "#000000", "danger": "#F05252", "line": "#242830", "line_strong": "#343A45"}}),
+    "studio": ("standard", {{"window_bg": "#141312", "dock_bg": "#141312", "text": "#EAE6E1", "text_muted": "#B8B2AA", "text_dim": "#8F8981", "text_faint": "#746E67", "accent": "#E59934", "accent_text": "#141312", "danger": "#F05252", "line": "#36322E", "line_strong": "#4A453F"}}),
+    "glacier": ("standard", {{"window_bg": "#0B0E14", "dock_bg": "#0B0E14", "text": "#ECF2FA", "text_muted": "#B6C2D4", "text_dim": "#8695AB", "text_faint": "#64738A", "accent": "#38BDF8", "accent_text": "#0B0E14", "danger": "#F05252", "line": "#263145", "line_strong": "#374661"}}),
+    "daylight": ("standard", {{"window_bg": "#F5F6F8", "dock_bg": "#FFFFFF", "text": "#16181D", "text_muted": "#3D434F", "text_dim": "#5C6472", "text_faint": "#7A8290", "accent": "#D9480F", "accent_text": "#F5F6F8", "danger": "#DC2626", "line": "#D8DCE3", "line_strong": "#BFC6D1"}}),
+    "paper": ("standard", {{"window_bg": "#EFECE6", "dock_bg": "#F8F6F1", "text": "#1E1B18", "text_muted": "#45403A", "text_dim": "#625C54", "text_faint": "#80796F", "accent": "#B45309", "accent_text": "#EFECE6", "danger": "#C81E1E", "line": "#D0C9BD", "line_strong": "#B8B0A2"}}),
+    "example.cinema-ui": ("floating", {{"window_bg": "#161310", "dock_bg": "#1E1813EB", "text": "#F4EEE5", "text_muted": "#B4B9BF", "text_dim": "#8D939A", "text_faint": "#676D75", "accent": "#E7AB55", "accent_text": "#161310", "danger": "#F87171", "line": "#2A2E33", "line_strong": "#3A3F46"}}),
+    "example.daylight-studio": ("standard", {{"window_bg": "#F7F8FA", "dock_bg": "#FFFFFF", "text": "#14181F", "text_muted": "#2F3744", "text_dim": "#454F5E", "text_faint": "#556070", "accent": "#B43B0A", "accent_text": "#F7F8FA", "danger": "#DC2626", "line": "#C4CCD8", "line_strong": "#9AA5B6"}}),
+    "example.nordic-glass": ("floating", {{"window_bg": "#0C1118", "dock_bg": "#131C28E6", "text": "#EDF4FC", "text_muted": "#C4D6EA", "text_dim": "#A9C1DB", "text_faint": "#9BB5D2", "accent": "#67D5FA", "accent_text": "#0C1118", "danger": "#F87171", "line": "#2E4059", "line_strong": "#445C7E"}}),
+    "example.pot-studio": ("dual_row", {{"window_bg": "#111315", "dock_bg": "#16191D", "text": "#ECEFF2", "text_muted": "#C9D1D9", "text_dim": "#B0BAC5", "text_faint": "#A0ABB7", "accent": "#34D399", "accent_text": "#111315", "danger": "#F87171", "line": "#383F48", "line_strong": "#525B67"}}),
+    "example.slate-minimal": ("minimal", {{"window_bg": "#0B0D10", "dock_bg": "#101318E6", "text": "#ECEFF4", "text_muted": "#C0C8D4", "text_dim": "#96A1B2", "text_faint": "#7A8598", "accent": "#60A5FA", "accent_text": "#0B0D10", "danger": "#F87171", "line": "#00000000", "line_strong": "#00000000"}}),
 }}
+BUILTINS = {{"graphite", "oled", "studio", "glacier", "daylight", "paper"}}
 
 def write_png(path, rgb_tuple):
     w, h = 16, 16
@@ -798,7 +875,7 @@ state = {{
     "pref": "auto",
     "dir_open": False,
     "renders": 10,
-    "installed": {{"graphite", "oled", "studio", "glacier", "daylight", "paper"}},
+    "installed": set(),
     "pending_review": None,
     "watch_stats": False,
     "hovered": False,
@@ -807,12 +884,29 @@ state = {{
     "timed_cues": 0,
     "storm": os.environ.get("MOCK_IRIS_STORM") == "1",
     "leak_overlay": os.environ.get("MOCK_IRIS_LEAK_OVERLAY") == "1",
+    "no_consent": os.environ.get("MOCK_IRIS_NO_CONSENT") == "1",
+    "consent_no_disk": os.environ.get("MOCK_IRIS_CONSENT_NO_DISK") == "1",
+    "consent_no_catalog": os.environ.get("MOCK_IRIS_CONSENT_NO_CATALOG") == "1",
+    "echo_unloaded_theme": os.environ.get("MOCK_IRIS_ECHO_UNLOADED_THEME") == "1",
+    "mismatch_colors": os.environ.get("MOCK_IRIS_MISMATCH_COLORS") == "1",
+    "shift_more_menu": os.environ.get("MOCK_IRIS_SHIFT_MORE_MENU") == "1",
 }}
+plugins_v2_dir = Path(os.environ["IRIS_PLUGINS_V2"])
+
+def active_plugin_theme_loaded():
+    tid = state["theme_id"]
+    if tid in BUILTINS:
+        return False
+    if state["echo_unloaded_theme"]:
+        return False
+    return tid in state["installed"]
 
 def effective_style():
     if state["pref"] != "auto":
         return state["pref"]
-    return THEMES[state["theme_id"]][0]
+    if state["theme_id"] in BUILTINS or active_plugin_theme_loaded():
+        return THEMES[state["theme_id"]][0]
+    return "standard"
 
 def effective_shell():
     eff = effective_style()
@@ -894,18 +988,30 @@ while True:
             emit(f"[iris/control] mpv {{arg}} ok")
         elif cmd == "plugin_dev_open":
             pid = load_plugin_id(arg)
-            state["pending_review"] = pid
+            if not state["no_consent"]:
+                state["pending_review"] = pid
             emit(f"[iris/control] plugin_dev_open {{arg}} ok review=1")
         elif cmd == "key":
             if arg == "enter" and state["pending_review"]:
                 pid = state["pending_review"]
                 state["pending_review"] = None
-                state["installed"].add(pid)
-                if pid == "example.watch-stats":
+                if not state["consent_no_catalog"]:
+                    state["installed"].add(pid)
+                if not state["consent_no_disk"]:
+                    inst_dir = plugins_v2_dir / "installed"
+                    inst_dir.mkdir(parents=True, exist_ok=True)
+                    (inst_dir / f"{{pid}}.json").write_text(
+                        json.dumps({{"plugin_id": pid, "installation_id": "mock-inst"}}),
+                        encoding="utf-8",
+                    )
+                if pid == "example.watch-stats" and not state["consent_no_catalog"]:
                     state["watch_stats"] = True
                     state["overlay_nodes"] = 3
                     state["timed_cues"] = 1
                 state["renders"] += 1
+                emit("[iris/control] key enter handled=true")
+            elif arg == "enter":
+                # Simulate workspace cycle_window_size binding eating Enter when no consent is open!
                 emit("[iris/control] key enter handled=true")
             elif arg == "secondary-alt-shift-r":
                 state["theme_id"] = "graphite"
@@ -922,7 +1028,8 @@ while True:
             else:
                 emit(f"[iris/control] key {{arg}} handled=false")
         elif cmd == "set_theme":
-            if arg in state["installed"]:
+            # Real WindowSession::select_theme accepts unknown plugin IDs for startup compatibility.
+            if arg in BUILTINS or arg in state["installed"] or state["echo_unloaded_theme"]:
                 state["theme_id"] = arg
                 state["renders"] += 1
                 emit(f"[iris/control] set_theme {{arg}} ok")
@@ -945,7 +1052,8 @@ while True:
             write_png(arg, rgb)
             emit(f"[iris/control] snap {{arg}} ok")
         elif cmd == "ui":
-            emit("[iris/control] ui theme=" + state["theme_id"] + " toast=None")
+            consent_str = "true" if state["pending_review"] else "false"
+            emit(f"[iris/control] ui theme={{state['theme_id']}} modal=false consent={{consent_str}} toast=None")
         elif cmd == "ui_json":
             if state["storm"]:
                 state["renders"] += 1
@@ -961,7 +1069,8 @@ while True:
             dock_x = sb_w if state["dir_open"] else 0.0
             dock_w = max(0.0, w - dock_x)
             dock = {{"x": dock_x, "y": h - dock_h, "w": dock_w, "h": dock_h}} if dock_vis else None
-            more = {{"x": w - 68.0, "y": h - 36.0, "w": 28.0, "h": 28.0}} if dock_vis else None
+            more_y = (h - 8.0) if state["shift_more_menu"] else (h - 36.0)
+            more = {{"x": w - 68.0, "y": more_y, "w": 28.0, "h": 28.0}} if dock_vis else None
             if title_vis:
                 settings_b = {{"x": w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0}}
                 sidebar_b = {{"x": 76.0, "y": 4.0, "w": 28.0, "h": 28.0}}
@@ -970,14 +1079,24 @@ while True:
                 settings_b = ({{"x": sb_w - 34.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
                 sidebar_b = ({{"x": dock_x + 10.0, "y": h - dock_h + 4.0, "w": 28.0, "h": 28.0}} if dock_vis else None)
                 app_menu_b = ({{"x": 6.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
+            loaded = active_plugin_theme_loaded()
+            if state["theme_id"] in BUILTINS:
+                colors = THEMES[state["theme_id"]][1]
+            elif loaded and not state["mismatch_colors"]:
+                colors = THEMES[state["theme_id"]][1]
+            else:
+                colors = THEMES["graphite"][1]
             payload = {{
                 "theme_id": state["theme_id"],
+                "active_plugin_theme_loaded": loaded,
                 "chrome_style_pref": state["pref"],
                 "effective_chrome_style": eff,
                 "directory_open": state["dir_open"],
                 "sidebar_tabs": ["files", "sources", "queue", "plugins"],
                 "dock_visible": dock_vis,
                 "chrome_visible": True,
+                "consent_open": state["pending_review"] is not None,
+                "installed_plugins": sorted(state["installed"]),
                 "renders": state["renders"],
                 "window": {{"w": w, "h": h}},
                 "shell": {{
@@ -994,7 +1113,7 @@ while True:
                     "floating_dock_max_width": None,
                     "dock_margin": sh["dock_margin"],
                 }},
-                "colors": THEMES[state["theme_id"]][1],
+                "colors": colors,
                 "bounds": {{
                     "settings": settings_b,
                     "sidebar_toggle": sidebar_b,
@@ -1152,6 +1271,362 @@ class EndToEndMockIpcTests(unittest.TestCase):
                 any("redraw storm" in msg for msg in storm_data["failures"]),
                 msg=storm_data["failures"],
             )
+
+    def _run_mock_with_env(
+        self,
+        fake_bin: Path,
+        plugins_dir: Path,
+        report_path: Path,
+        env_overrides: dict[str, str],
+        *,
+        timeout: str = "1.0",
+    ) -> tuple[int, dict]:
+        saved = {k: os.environ.get(k) for k in env_overrides}
+        os.environ.update(env_overrides)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = harness.main(
+                    [
+                        "--bin",
+                        str(fake_bin),
+                        "--plugins-dir",
+                        str(plugins_dir),
+                        "--output-report",
+                        str(report_path),
+                        "--skip-snap",
+                        "--idle-wait",
+                        "0",
+                        "--settle-ms",
+                        "0",
+                        "--timeout",
+                        timeout,
+                    ]
+                )
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+        return code, json.loads(report_path.read_text(encoding="utf-8"))
+
+    def test_issue_156_and_153_fault_injection_fail_closed_over_mock_ipc(self):
+        if os.name == "nt":
+            self.skipTest("Unix domain socket mock IPC test")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin, plugins_dir = self._write_mock_iris_and_watch_stats(root)
+
+            # 1. Consent never opens (even though workspace Enter reports handled=true) -> fail closed!
+            code_nc, data_nc = self._run_mock_with_env(
+                fake_bin,
+                plugins_dir,
+                root / "no-consent.json",
+                {"MOCK_IRIS_NO_CONSENT": "1"},
+                timeout="0.4",
+            )
+            self.assertEqual(code_nc, 1)
+            self.assertFalse(data_nc["ok"])
+            self.assertTrue(
+                any("never opened" in msg for msg in data_nc["failures"]),
+                msg=data_nc["failures"],
+            )
+
+            # 2. Consent closes without writing plugins-v2/installed/<id>.json on disk -> fail closed!
+            code_nd, data_nd = self._run_mock_with_env(
+                fake_bin,
+                plugins_dir,
+                root / "no-disk.json",
+                {"MOCK_IRIS_CONSENT_NO_DISK": "1"},
+                timeout="0.4",
+            )
+            self.assertEqual(code_nd, 1)
+            self.assertFalse(data_nd["ok"])
+            self.assertTrue(
+                any("disk record check failed" in msg for msg in data_nd["failures"]),
+                msg=data_nd["failures"],
+            )
+
+            # 3. Consent closes & writes disk record, but host never reports <id> in installed_plugins -> fail closed!
+            code_ncat, data_ncat = self._run_mock_with_env(
+                fake_bin,
+                plugins_dir,
+                root / "no-catalog.json",
+                {"MOCK_IRIS_CONSENT_NO_CATALOG": "1"},
+                timeout="0.4",
+            )
+            self.assertEqual(code_ncat, 1)
+            self.assertFalse(data_ncat["ok"])
+            self.assertTrue(
+                any("missing from ui_json.installed_plugins" in msg for msg in data_ncat["failures"]),
+                msg=data_ncat["failures"],
+            )
+
+            # 4. Theme ID echoed while active_plugin_theme_loaded stays False -> fail closed!
+            code_unloaded, data_unloaded = self._run_mock_with_env(
+                fake_bin,
+                plugins_dir,
+                root / "unloaded-theme.json",
+                {"MOCK_IRIS_ECHO_UNLOADED_THEME": "1"},
+                timeout="0.5",
+            )
+            self.assertEqual(code_unloaded, 1)
+            self.assertFalse(data_unloaded["ok"])
+            self.assertTrue(
+                any("active_plugin_theme_loaded=False" in msg for msg in data_unloaded["failures"]),
+                msg=data_unloaded["failures"],
+            )
+
+            # 5. Theme ID echoed & active_plugin_theme_loaded=True, but colors still graphite -> fail closed!
+            code_colors, data_colors = self._run_mock_with_env(
+                fake_bin,
+                plugins_dir,
+                root / "mismatch-colors.json",
+                {"MOCK_IRIS_MISMATCH_COLORS": "1"},
+                timeout="0.5",
+            )
+            self.assertEqual(code_colors, 1)
+            self.assertFalse(data_colors["ok"])
+            self.assertTrue(
+                any("colors.window_bg" in msg for msg in data_colors["failures"]),
+                msg=data_colors["failures"],
+            )
+
+            # 6. Issue #153 regression: more_menu shifted below dock -> fail closed!
+            code_shift, data_shift = self._run_mock_with_env(
+                fake_bin,
+                plugins_dir,
+                root / "shifted-more.json",
+                {"MOCK_IRIS_SHIFT_MORE_MENU": "1"},
+                timeout="2.0",
+            )
+            self.assertEqual(code_shift, 1)
+            self.assertFalse(data_shift["ok"])
+            self.assertTrue(
+                any("bounds.more_menu" in msg and "bounds.dock" in msg for msg in data_shift["failures"]),
+                msg=data_shift["failures"],
+            )
+
+
+class _StubHarnessSession:
+    """In-memory IrisHarnessSession stand-in for cross-platform unit tests of install & theme guards."""
+
+    def __init__(self, plugins_v2_dir: Path, *, snapshots: list[dict], enter_handled: bool = True):
+        self.plugins_v2_dir = plugins_v2_dir
+        self.timeout = 2.0
+        self._snapshots = list(snapshots)
+        self._snap_idx = 0
+        self._enter_handled = enter_handled
+        self.sent_commands: list[str] = []
+        self.sent_keys: list[str] = []
+        self.on_enter: object | None = None
+
+    def send(self, command: str) -> None:
+        self.sent_commands.append(command)
+
+    def wait_for(self, prefixes, timeout=None):
+        prefix = prefixes[0] if isinstance(prefixes, tuple) else prefixes
+        if prefix.startswith("[iris/control] plugin_dev_open"):
+            return 0.0, "[iris/control] plugin_dev_open /fake ok review=1"
+        if prefix.startswith("[iris/control] ui"):
+            return 0.0, "[iris/control] ui theme=graphite modal=false consent=false toast=None"
+        return 0.0, f"{prefix} ok"
+
+    def query_ui_json(self) -> dict:
+        snap = self._snapshots[min(self._snap_idx, len(self._snapshots) - 1)]
+        if self._snap_idx < len(self._snapshots) - 1:
+            self._snap_idx += 1
+        return snap
+
+    def send_key(self, keystroke: str) -> bool:
+        self.sent_keys.append(keystroke)
+        if callable(self.on_enter):
+            self.on_enter()
+        return self._enter_handled
+
+    def set_theme(self, theme_id: str, settle_s: float = 0.0) -> tuple[bool, str]:
+        self.sent_commands.append(f"set_theme {theme_id}")
+        return True, f"[iris/control] set_theme {theme_id} ok"
+
+    def _safe_ui_summary(self) -> str:
+        return "[iris/control] ui theme=graphite modal=false consent=false toast=None"
+
+
+class DirectGuardUnitTests(unittest.TestCase):
+    def _write_theme_dir(self, root: Path, plugin_id: str = "example.cinema-ui") -> Path:
+        dev_dir = root / "cinema-ui"
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        (dev_dir / "plugin.json").write_text(
+            json.dumps(
+                {
+                    "id": plugin_id,
+                    "entry": None,
+                    "permissions": ["ui_theme"],
+                    "theme": {"window_bg": "#161310", "dock_bg": "#1E1813EB"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return dev_dir
+
+    def test_install_dev_plugin_never_sends_enter_when_consent_never_opens(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            artifact = self._write_theme_dir(root)
+            stub = _StubHarnessSession(
+                root / "plugins-v2",
+                snapshots=[_make_snapshot(consent_open=False, installed_plugins=[])],
+                enter_handled=True,
+            )
+            with self.assertRaises(TimeoutError) as ctx:
+                harness.IrisHarnessSession.install_dev_plugin(
+                    stub, artifact, approve_timeout=0.12, settle_s=0.0
+                )
+            self.assertIn("never opened", str(ctx.exception))
+            self.assertEqual(stub.sent_keys, [], "must never send 'enter' before consent_open is True")
+
+    def test_install_dev_plugin_fails_if_consent_never_closes_after_enter(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            artifact = self._write_theme_dir(root)
+            stub = _StubHarnessSession(
+                root / "plugins-v2",
+                snapshots=[_make_snapshot(consent_open=True, installed_plugins=[])],
+                enter_handled=True,
+            )
+            with self.assertRaises(TimeoutError) as ctx:
+                harness.IrisHarnessSession.install_dev_plugin(
+                    stub, artifact, approve_timeout=0.12, settle_s=0.0
+                )
+            self.assertIn("never closed", str(ctx.exception))
+            self.assertEqual(stub.sent_keys, ["enter"])
+
+    def test_install_dev_plugin_requires_both_disk_record_and_installed_plugins(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            artifact = self._write_theme_dir(root)
+            p2 = root / "plugins-v2"
+
+            # Missing disk record even when installed_plugins contains id
+            stub_no_disk = _StubHarnessSession(
+                p2,
+                snapshots=[
+                    _make_snapshot(consent_open=True, installed_plugins=[]),
+                    _make_snapshot(consent_open=False, installed_plugins=["example.cinema-ui"]),
+                ],
+            )
+            with self.assertRaises(RuntimeError) as ctx1:
+                harness.IrisHarnessSession.install_dev_plugin(
+                    stub_no_disk, artifact, approve_timeout=0.12, settle_s=0.0
+                )
+            self.assertIn("disk record check failed", str(ctx1.exception))
+
+            # Disk record exists but installed_plugins omits id
+            rec = p2 / "installed" / "example.cinema-ui.json"
+            rec.parent.mkdir(parents=True, exist_ok=True)
+            rec.write_text(json.dumps({"plugin_id": "example.cinema-ui"}), encoding="utf-8")
+            stub_no_host = _StubHarnessSession(
+                p2,
+                snapshots=[
+                    _make_snapshot(consent_open=True, installed_plugins=[]),
+                    _make_snapshot(consent_open=False, installed_plugins=[]),
+                ],
+            )
+            with self.assertRaises(RuntimeError) as ctx2:
+                harness.IrisHarnessSession.install_dev_plugin(
+                    stub_no_host, artifact, approve_timeout=0.12, settle_s=0.0
+                )
+            self.assertIn("missing from ui_json.installed_plugins", str(ctx2.exception))
+
+            # Both disk record and installed_plugins present -> succeeds!
+            stub_ok = _StubHarnessSession(
+                p2,
+                snapshots=[
+                    _make_snapshot(consent_open=False, installed_plugins=[]),
+                    _make_snapshot(consent_open=True, installed_plugins=[]),
+                    _make_snapshot(consent_open=False, installed_plugins=["example.cinema-ui"]),
+                ],
+            )
+            installed_id = harness.IrisHarnessSession.install_dev_plugin(
+                stub_ok, artifact, approve_timeout=0.5, settle_s=0.0
+            )
+            self.assertEqual(installed_id, "example.cinema-ui")
+            self.assertEqual(stub_ok.sent_keys, ["enter"])
+
+    def test_select_theme_with_retry_rejects_unloaded_or_color_mismatched_plugin_theme(self):
+        expected = {"window_bg": "#161310", "dock_bg": "#1E1813EB"}
+        with tempfile.TemporaryDirectory() as td:
+            p2 = Path(td) / "plugins-v2"
+
+            # 1. Echoed theme_id with active_plugin_theme_loaded=False -> rejected
+            stub_unloaded = _StubHarnessSession(
+                p2,
+                snapshots=[
+                    _make_snapshot(
+                        theme_id="example.cinema-ui",
+                        active_plugin_theme_loaded=False,
+                        colors={"window_bg": "#161310", "dock_bg": "#1E1813EB"},
+                    )
+                ],
+            )
+            with self.assertRaises(RuntimeError) as ctx1:
+                harness._select_theme_with_retry(
+                    stub_unloaded,
+                    "example.cinema-ui",
+                    timeout=0.12,
+                    settle_s=0.0,
+                    expected_colors=expected,
+                )
+            self.assertIn("active_plugin_theme_loaded=False", str(ctx1.exception))
+
+            # 2. active_plugin_theme_loaded=True but graphite fallback colors -> rejected
+            stub_wrong_color = _StubHarnessSession(
+                p2,
+                snapshots=[
+                    _make_snapshot(
+                        theme_id="example.cinema-ui",
+                        active_plugin_theme_loaded=True,
+                        colors={"window_bg": "#0E0F11", "dock_bg": "#0E0F11"},
+                    )
+                ],
+            )
+            with self.assertRaises(RuntimeError) as ctx2:
+                harness._select_theme_with_retry(
+                    stub_wrong_color,
+                    "example.cinema-ui",
+                    timeout=0.12,
+                    settle_s=0.0,
+                    expected_colors=expected,
+                )
+            self.assertIn("colors.window_bg='#0E0F11' != expected '#161310'", str(ctx2.exception))
+
+            # 3. Transient unloaded state then loaded + matching colors -> retries and succeeds
+            stub_eventual = _StubHarnessSession(
+                p2,
+                snapshots=[
+                    _make_snapshot(
+                        theme_id="example.cinema-ui",
+                        active_plugin_theme_loaded=False,
+                        colors={"window_bg": "#0E0F11", "dock_bg": "#0E0F11"},
+                    ),
+                    _make_snapshot(
+                        theme_id="example.cinema-ui",
+                        active_plugin_theme_loaded=True,
+                        colors={"window_bg": "#161310", "dock_bg": "#1E1813EB"},
+                    ),
+                ],
+            )
+            snap = harness._select_theme_with_retry(
+                stub_eventual,
+                "example.cinema-ui",
+                timeout=1.0,
+                settle_s=0.0,
+                expected_colors=expected,
+            )
+            self.assertEqual(snap["theme_id"], "example.cinema-ui")
+            self.assertTrue(snap["active_plugin_theme_loaded"])
 
 
 if __name__ == "__main__":
