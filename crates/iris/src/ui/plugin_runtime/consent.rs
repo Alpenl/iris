@@ -65,7 +65,7 @@ impl WindowShell {
         if !had_focus_pending && !focus_handled {
             self.focus.focus(window);
         }
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
         self.notify_ui(cx);
     }
 
@@ -76,7 +76,7 @@ impl WindowShell {
     ) {
         let out = self.app.approve_host_consent();
         self.apply_plugin_outcome(out, Some(window), cx);
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
         self.notify_ui(cx);
     }
 }

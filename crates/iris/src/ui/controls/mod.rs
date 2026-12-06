@@ -105,14 +105,14 @@ impl WindowShell {
             ResolvedChromeStyle::Standard => base,
             ResolvedChromeStyle::DualRow => {
                 if has_timeline {
-                    base + 24.
+                    base + 18.
                 } else {
                     base
                 }
             }
             ResolvedChromeStyle::Floating => {
                 if has_timeline {
-                    base + 28.
+                    base + 20.
                 } else {
                     base
                 }
@@ -191,7 +191,7 @@ pub(in crate::ui) fn render_dock(
             div()
                 .id("dock-row-timeline")
                 .w_full()
-                .h(px(22.))
+                .h(px(18.))
                 .px(px(pad_x + 2.))
                 .flex()
                 .items_center()
@@ -329,6 +329,7 @@ pub(super) fn render_volume(
                         MouseButton::Left,
                         model_listener(model, |this, ev: &MouseDownEvent, _, cx| {
                             this.chrome.scrub.dragging_volume = true;
+                            this.reveal_dock(cx);
                             this.set_volume_from_x(ev.position.x, cx);
                             cx.stop_propagation();
                         }),

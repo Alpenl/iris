@@ -242,7 +242,7 @@ impl WindowShell {
             && !self.has_blocking_overlay()
             && self.auto_hide_chrome_active()
         {
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
         }
         self.sync_view_timer(cx);
         if dirty {
@@ -310,7 +310,7 @@ impl WindowShell {
         self.plugin_ui.active_slider_drag = None;
         self.text_inputs.clear_modal_fields();
         self.apply_plugin_outcome(out, window, cx);
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
         self.notify_ui(cx);
     }
 

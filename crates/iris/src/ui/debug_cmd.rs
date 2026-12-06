@@ -290,7 +290,7 @@ impl WindowShell {
                     directory_open: snap.directory_open,
                     sidebar_tabs: &snap.sidebar_tabs,
                     dock_visible,
-                    chrome_visible: self.chrome.chrome_visible,
+                    chrome_visible: self.chrome_shown(),
                     renders: self.chrome.render_count.get(),
                     window_w: f32::from(vp_size.width),
                     window_h: f32::from(vp_size.height),

@@ -34,7 +34,7 @@ pub(crate) const SPACE_LG: f32 = 16.;
 
 const TITLEBAR_H: f32 = 36.;
 /// The control bar under the picture; floating in fullscreen or Floating chrome style.
-const DOCK_H: f32 = 44.;
+const DOCK_H: f32 = 36.;
 /// Padding for fullscreen overlays such as the media title and info panel.
 pub(crate) const FLOAT_GAP: f32 = SPACE_LG;
 const ROW_H: f32 = 28.;
@@ -453,7 +453,7 @@ impl ThemeTokens {
             apply_hex_override(&mut timeline_marker, spec.timeline_marker.as_deref());
 
             apply_metric_override(&mut tb_h, spec.titlebar_height, 28.0, 52.0);
-            apply_metric_override(&mut dk_h, spec.dock_height, 34.0, 64.0);
+            apply_metric_override(&mut dk_h, spec.dock_height, 32.0, 64.0);
             apply_metric_override(&mut rw_h, spec.row_height, 22.0, 40.0);
             apply_metric_override(&mut radius, spec.corner_radius, 0.0, 14.0);
             if let Some(density) = spec.density {
@@ -504,8 +504,8 @@ impl ThemeTokens {
             .clamp(28., (52. * s * density_mul).ceil());
         let dk_h = (dk_h * s * density_mul)
             .round()
-            .max(min_line_h + 12.)
-            .clamp(34., (64. * s * density_mul).ceil());
+            .max(min_line_h + 8.)
+            .clamp(32., (64. * s * density_mul).ceil());
         let rw_h = (rw_h * s * density_mul)
             .round()
             .max(min_line_h)
@@ -774,7 +774,7 @@ mod tests {
     #[test]
     fn clamps_extreme_and_non_finite_metrics_table_driven() {
         let cases = [
-            (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 28.0, 34.0, 22.0),
+            (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 28.0, 32.0, 22.0),
             (999.0, 999.0, 999.0, 999.0, 14.0, 6.0, 3.0, 52.0, 64.0, 40.0),
             (
                 f32::NAN,
@@ -866,7 +866,8 @@ mod tests {
             assert!(t.text_xs <= t.text_sm && t.text_sm <= t.text_md && t.text_md <= t.text_lg);
             assert!(f32::from(t.row_h) >= f32::from(t.text_md) * 1.8);
             assert!(f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.);
-            assert!(f32::from(t.dock_h) >= f32::from(t.text_md) * 1.8 + 12.);
+            assert!(f32::from(t.dock_h) >= f32::from(t.text_md) * 1.8 + 8.);
+            assert!(f32::from(t.dock_h) >= f32::from(t.control_h_md) + 4.);
             assert!(f32::from(t.control_h_sm) >= f32::from(t.text_sm) * 1.8);
             assert!(f32::from(t.control_h_md) >= f32::from(t.text_md) * 1.8);
         }

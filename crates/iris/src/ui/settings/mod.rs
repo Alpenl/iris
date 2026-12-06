@@ -654,7 +654,7 @@ pub(in crate::ui) fn render_settings(
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.close_settings_panel();
         this.focus.focus(w);
-        this.bump_activity(cx);
+        this.wake_cursor(cx);
         this.notify_ui(cx);
     });
 

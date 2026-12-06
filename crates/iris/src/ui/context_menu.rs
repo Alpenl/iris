@@ -610,7 +610,7 @@ impl WindowShell {
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.overlays.context_menu = None;
         self.overlays.context_menu_index = None;
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
     }
 
     pub(in crate::ui) fn handle_context_menu_key(

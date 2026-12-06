@@ -297,10 +297,11 @@ pub(super) fn render_floating_timeline_row(
     let m = model.read(cx);
     let state = m.playback_view().state();
     let mono_font = ThemeFonts::of(cx).mono;
+    let row_h = (18. * t.ui_scale).round().max(18.);
     if state.is_live {
         return div()
             .w_full()
-            .h(px(24.))
+            .h(px(row_h))
             .px(px(10.))
             .flex()
             .items_center()
@@ -331,7 +332,7 @@ pub(super) fn render_floating_timeline_row(
     let loc = m.ui_locale();
     div()
         .w_full()
-        .h(px(24.))
+        .h(px(row_h))
         .px(px(10.))
         .flex()
         .items_center()

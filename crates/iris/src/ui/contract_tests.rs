@@ -208,6 +208,7 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
     ];
     for action in [
         &super::actions::ToggleDirectory as &dyn Action,
+        &super::actions::CycleWindowSize,
         &super::actions::ToggleSearch,
         &super::actions::OpenFile,
         &super::actions::OpenCommandPalette,
@@ -219,6 +220,21 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
             .unwrap();
         assert!(binding.predicate().unwrap().depth_of(&modal_ctx).is_none());
     }
+    let cycle_binding = bindings
+        .iter()
+        .find(|b| super::actions::CycleWindowSize.partial_eq(b.action()))
+        .unwrap();
+    assert_eq!(
+        cycle_binding.match_keystrokes(&[Keystroke::parse("enter").unwrap()]),
+        Some(false)
+    );
+    assert!(
+        cycle_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&typing)
+            .is_none()
+    );
     let classic_quit = classic_bindings
         .iter()
         .find(|b| Quit.partial_eq(b.action()))

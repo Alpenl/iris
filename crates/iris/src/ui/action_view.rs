@@ -10,11 +10,11 @@ use iris_core::library::Kind;
 
 use super::WindowShell;
 use super::actions::{
-    CycleAspect, ExitFullscreen, FitImage, JumpToTime, OpenCommandPalette, OpenFile, OpenFolder,
-    OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
-    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
-    ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip, TriggerPluginCommand,
-    ZoomIn, ZoomOut,
+    CycleAspect, CycleWindowSize, ExitFullscreen, FitImage, JumpToTime, OpenCommandPalette,
+    OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw,
+    TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
+    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip,
+    TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
@@ -276,7 +276,7 @@ impl WindowShell {
             };
             self.sync_view_timer(cx);
             self.reconcile_input_focus(window, cx);
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
             self.notify_ui(cx);
             return;
         }
@@ -303,7 +303,7 @@ impl WindowShell {
         }
         if self.chrome.fullscreen {
             self.overlays.dir_popup = DirectoryPopup::Manual;
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
         } else if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
             self.apply_workbench_changes(wb, Some(window), cx);
         }
@@ -376,7 +376,7 @@ impl WindowShell {
         self.toggle_settings_panel();
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
         self.notify_ui(cx);
     }
 
@@ -400,7 +400,7 @@ impl WindowShell {
         } else {
             self.focus.focus(window);
         }
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
         self.notify_ui(cx);
     }
 
@@ -411,7 +411,17 @@ impl WindowShell {
         _: &mut Context<Self>,
     ) {
         self.chrome.pending_initial_fullscreen = false;
+        self.chrome.pending_window_bounds = None;
         platform::toggle_fullscreen(window, self.settings().always_on_top);
+    }
+
+    pub(super) fn cycle_window_size(
+        &mut self,
+        _: &CycleWindowSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.perform_window_size_cycle(window, cx);
     }
 
     pub(super) fn exit_fullscreen(
@@ -429,7 +439,7 @@ impl WindowShell {
             let was_visible = self.app_menu_visible();
             self.close_app_menu();
             if was_visible {
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
                 return;
             }
@@ -447,42 +457,48 @@ impl WindowShell {
         match step {
             EscapeStep::CancelRecording => {
                 self.focus.focus(window);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::CloseContextMenu
             | EscapeStep::CloseInfo
             | EscapeStep::LeavePluginDetail => {
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::CancelPluginModal => {
                 self.cancel_active_plugin_modal(Some(window), cx);
             }
+            EscapeStep::ClosePopover => {
+                self.sync_view_timer(cx);
+                self.focus.focus(window);
+                self.touch_dock_if_visible(cx);
+                self.notify_ui(cx);
+            }
             EscapeStep::CloseBuiltinDialog
             | EscapeStep::ClosePalette
-            | EscapeStep::ClosePopover
             | EscapeStep::CloseSettings
             | EscapeStep::CloseDirPopup
             | EscapeStep::BlurSidebarForm => {
                 self.sync_view_timer(cx);
                 self.focus.focus(window);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::ClearSearchText => {
                 self.clear_directory_search(cx);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::CloseSearch => {
                 self.clear_directory_search(cx);
                 self.focus.focus(window);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen => {
                 self.chrome.pending_initial_fullscreen = false;
+                self.chrome.pending_window_bounds = None;
                 platform::toggle_fullscreen(window, self.settings().always_on_top);
             }
             EscapeStep::Noop => {}

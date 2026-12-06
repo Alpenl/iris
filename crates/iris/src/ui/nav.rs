@@ -241,7 +241,7 @@ impl WindowShell {
             target,
             grab_offset,
         });
-        self.bump_activity(cx);
+        self.wake_cursor(cx);
         self.notify_ui(cx);
     }
 
@@ -255,7 +255,7 @@ impl WindowShell {
         };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.chrome.scrub.scrollbar_drag = None;
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
             self.notify_ui(cx);
             return true;
         }
@@ -286,7 +286,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn finish_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
         if self.chrome.scrub.scrollbar_drag.take().is_some() {
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
             self.notify_ui(cx);
         }
     }
@@ -310,7 +310,7 @@ impl WindowShell {
             let was_visible = self.app_menu_visible();
             self.close_app_menu();
             if was_visible {
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
                 cx.stop_propagation();
                 return;

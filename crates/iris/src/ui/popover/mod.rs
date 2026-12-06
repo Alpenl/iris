@@ -298,7 +298,7 @@ impl WindowShell {
     pub(super) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
         self.overlays.popover = None;
         self.overlays.popover_index = None;
-        self.bump_activity(cx);
+        self.touch_dock_if_visible(cx);
     }
 
     fn popover_entries(&self, kind: PopoverKind, window: &Window) -> Vec<PopoverEntry> {

@@ -260,7 +260,7 @@ pub(super) fn speed_button(
         model_listener(model, |this, _, _, cx| {
             if this.overlays.popover.take().is_some() {
                 this.overlays.popover_index = None;
-                this.bump_activity(cx);
+                this.touch_dock_if_visible(cx);
             }
             let out = this.app.playback_mut().reset_speed();
             this.apply_playback_action(out, cx);

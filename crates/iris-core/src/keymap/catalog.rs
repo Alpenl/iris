@@ -511,6 +511,15 @@ pub const ACTIONS: &[ActionEntry] = &[
         "f",
     ),
     act(
+        "cycle_window_size",
+        C_WIN,
+        CTX_WS_SAFE,
+        "enter",
+        "enter",
+        "alt-enter",
+        "enter",
+    ),
+    act(
         "toggle_always_on_top",
         C_WIN,
         CTX_WS_SAFE,

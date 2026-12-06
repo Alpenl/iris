@@ -143,6 +143,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "take_screenshot" => locale.pick("保存当前帧截图", "Save Screenshot"),
         "toggle_directory" => locale.pick("展开 / 收起侧栏", "Toggle Sidebar"),
         "toggle_fullscreen" => locale.pick("切换全屏", "Toggle Fullscreen"),
+        "cycle_window_size" => locale.pick("循环切换窗口大小", "Cycle Window Size"),
         "toggle_always_on_top" => locale.pick("切换窗口置顶", "Toggle Always on Top"),
         "toggle_info" => media_info_label(locale),
         "open_palette" => locale.pick("打开命令面板…", "Command Palette…"),
@@ -218,6 +219,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "take_screenshot" => "screenshot capture snapshot jt jietu",
         "toggle_directory" => "sidebar directory panel cl celan mulu",
         "toggle_fullscreen" => "fullscreen qp quanping",
+        "cycle_window_size" => {
+            "window size cycle default custom fullscreen enter ck chuangkou daxiao quanping huiche"
+        }
         "toggle_always_on_top" => "pin always on top zd zhiding",
         "toggle_info" => "info stats media codec fps xq xiangqing tongji",
         "open_palette" => "command palette ml minglingmianban",
