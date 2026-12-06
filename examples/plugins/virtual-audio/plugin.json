@@ -5,10 +5,13 @@
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "独立 StreamStore 提供三秒可调频 PCM 音频，并演示 v0.0.9 侧栏连续滑块、列表项可选缩略图与 SDK 构建器；不联网。",
+  "description": "独立 StreamStore 提供三秒可调频 PCM 音频，演示 OpenSourceEntry、QueueAdd、SourceEntry 徽标/右键动作、内联 Blob 字幕附加、连续滑块与列表项可选缩略图；不联网。",
   "entry": "plugin.wasm",
   "permissions": [
     "media_source",
+    "control_playback",
+    "media_enhance",
+    "read_state",
     "ui_sidebar"
   ],
   "sources": [

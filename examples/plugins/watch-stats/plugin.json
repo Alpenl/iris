@@ -5,15 +5,24 @@
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "公开 SDK Wasm 示例：各窗口独立计时、v0.0.9 富播放快照侧栏概览与安全回放快捷控制；不持久化、不联网。",
+  "description": "公开 SDK Wasm 示例：Init 特性探测、opt-in 工作区事件订阅、插件设置入口、富播放快照侧栏（Row/Badge）、矢量波形 HUD（Circle/Polyline）与 SetPaused/ShowOsd/CopyToClipboard 安全动作；不持久化、不联网。",
   "entry": "plugin.wasm",
   "permissions": [
     "read_state",
     "control_playback",
     "ui_status",
     "ui_sidebar",
+    "ui_overlay",
+    "ui_modal",
     "notifications"
   ],
+  "subscribe_events": [
+    "workspace_changed",
+    "media_closed",
+    "media_ended",
+    "seeked"
+  ],
+  "settings_command_id": "open_settings",
   "commands": [
     {
       "id": "reset",
@@ -21,8 +30,23 @@
       "context_menu": true
     },
     {
+      "id": "toggle_hud",
+      "title": "切换视口矢量 HUD",
+      "context_menu": true
+    },
+    {
       "id": "toggle_subs",
       "title": "切换当前窗口字幕显示",
+      "context_menu": false
+    },
+    {
+      "id": "copy_summary",
+      "title": "复制当前窗口媒体摘要",
+      "context_menu": false
+    },
+    {
+      "id": "open_settings",
+      "title": "观影统计设置",
       "context_menu": false
     }
   ]

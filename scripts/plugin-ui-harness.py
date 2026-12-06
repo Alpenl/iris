@@ -61,6 +61,13 @@ class ExampleThemeSpec:
     plugin_id: str
     preferred_chrome_style: str
     expect_translucent_dock: bool = False
+    expect_titlebar_hidden: bool = False
+    expect_hide_dividers: bool = False
+    expect_dock_mode: str | None = None
+    expect_sidebar_entries: str | None = None
+    expect_viewport_drag_window: bool | None = None
+    expect_dock_margin: float | None = None
+    expect_borderless_line: bool = False
 
 
 EXAMPLE_THEMES: tuple[ExampleThemeSpec, ...] = (
@@ -68,13 +75,29 @@ EXAMPLE_THEMES: tuple[ExampleThemeSpec, ...] = (
     ExampleThemeSpec("daylight-studio", "example.daylight-studio", "standard", False),
     ExampleThemeSpec("nordic-glass", "example.nordic-glass", "floating", True),
     ExampleThemeSpec("pot-studio", "example.pot-studio", "dual_row", False),
+    ExampleThemeSpec(
+        "slate-minimal",
+        "example.slate-minimal",
+        "minimal",
+        expect_translucent_dock=True,
+        expect_titlebar_hidden=True,
+        expect_hide_dividers=True,
+        expect_dock_mode="bottom_hover",
+        expect_sidebar_entries="bottom",
+        expect_viewport_drag_window=True,
+        expect_dock_margin=0.0,
+        expect_borderless_line=True,
+    ),
 )
 
 WATCH_STATS_DIR_NAME = "watch-stats"
 WATCH_STATS_PLUGIN_ID = "example.watch-stats"
 
-CHROME_STYLES: tuple[str, ...] = ("auto", "standard", "floating", "dual_row")
-RESOLVED_CHROME_STYLES: frozenset[str] = frozenset({"standard", "floating", "dual_row"})
+CHROME_STYLES: tuple[str, ...] = ("auto", "standard", "floating", "dual_row", "minimal")
+RESOLVED_CHROME_STYLES: frozenset[str] = frozenset({"standard", "floating", "dual_row", "minimal"})
+TITLEBAR_MODES: frozenset[str] = frozenset({"docked", "overlay_hover", "hidden"})
+DOCK_MODES: frozenset[str] = frozenset({"docked", "floating_auto_hide", "bottom_hover", "hidden"})
+SIDEBAR_ENTRY_PLACEMENTS: frozenset[str] = frozenset({"auto", "top", "bottom", "hidden"})
 
 MAX_VISIBLE_TOOLBAR_BUTTONS = 4
 MIN_TEXT_CONTRAST = 4.5
@@ -93,9 +116,24 @@ REQUIRED_UI_JSON_KEYS: tuple[str, ...] = (
     "chrome_visible",
     "renders",
     "window",
+    "shell",
     "colors",
     "bounds",
     "plugins",
+)
+REQUIRED_SHELL_KEYS: tuple[str, ...] = (
+    "minimal",
+    "titlebar_mode",
+    "titlebar_hidden",
+    "titlebar_visible",
+    "dock_mode",
+    "hide_dividers",
+    "sidebar_entries",
+    "sidebar_entries_visible",
+    "viewport_drag_window",
+    "effective_sidebar_width",
+    "floating_dock_max_width",
+    "dock_margin",
 )
 REQUIRED_COLOR_KEYS: tuple[str, ...] = (
     "window_bg",
@@ -392,11 +430,23 @@ def validate_ui_snapshot(
     expected_effective_chrome_style: str | None = None,
     expect_directory_open: bool | None = None,
     expect_translucent_dock: bool = False,
+    expect_borderless_line: bool = False,
+    expected_minimal: bool | None = None,
+    expected_titlebar_mode: str | None = None,
+    expect_titlebar_hidden: bool | None = None,
+    expected_dock_mode: str | None = None,
+    expect_hide_dividers: bool | None = None,
+    expected_sidebar_entries: str | None = None,
+    expect_sidebar_entries_visible: bool | None = None,
+    expect_viewport_drag_window: bool | None = None,
+    expected_dock_margin: float | None = None,
     require_plugins_tab: bool = False,
     min_status_total: int | None = None,
+    max_overlay_nodes: int | None = None,
+    max_timed_cues: int | None = None,
     bounds_tolerance: float = 0.0,
 ) -> list[str]:
-    """Validate a parsed ``ui_json`` snapshot against Layer 2 geometry & color invariants.
+    """Validate a parsed ``ui_json`` snapshot against Layer 2 geometry, shell & color invariants.
 
     Returns a list of violation descriptions; an empty list means all assertions passed.
     """
@@ -458,6 +508,105 @@ def validate_ui_snapshot(
     if expect_dock_visible is not None and snapshot["dock_visible"] is not expect_dock_visible:
         errors.append(f"expected dock_visible={expect_dock_visible!r}, got {snapshot['dock_visible']!r}")
 
+    # 1b. Shell layout probes (`ui_json.shell.*`)
+    shell = snapshot["shell"]
+    titlebar_hidden = False
+    sidebar_entries_visible = False
+    if not isinstance(shell, dict):
+        errors.append(f"shell must be a dict, got {type(shell).__name__}")
+    else:
+        missing_shell = [key for key in REQUIRED_SHELL_KEYS if key not in shell]
+        if missing_shell:
+            errors.append(f"shell missing required keys: {', '.join(missing_shell)}")
+        else:
+            for bkey in (
+                "minimal",
+                "titlebar_hidden",
+                "titlebar_visible",
+                "hide_dividers",
+                "sidebar_entries_visible",
+                "viewport_drag_window",
+            ):
+                if not isinstance(shell[bkey], bool):
+                    errors.append(f"shell.{bkey} must be a bool, got {shell[bkey]!r}")
+
+            if shell["titlebar_mode"] not in TITLEBAR_MODES:
+                errors.append(f"invalid shell.titlebar_mode={shell['titlebar_mode']!r}")
+            if shell["dock_mode"] not in DOCK_MODES:
+                errors.append(f"invalid shell.dock_mode={shell['dock_mode']!r}")
+            if shell["sidebar_entries"] not in SIDEBAR_ENTRY_PLACEMENTS:
+                errors.append(f"invalid shell.sidebar_entries={shell['sidebar_entries']!r}")
+            if (
+                isinstance(shell["titlebar_hidden"], bool)
+                and isinstance(shell["titlebar_visible"], bool)
+                and shell["titlebar_hidden"] == shell["titlebar_visible"]
+            ):
+                errors.append(
+                    f"shell.titlebar_hidden={shell['titlebar_hidden']!r} contradicts "
+                    f"shell.titlebar_visible={shell['titlebar_visible']!r}"
+                )
+            if isinstance(shell["minimal"], bool) and effective in RESOLVED_CHROME_STYLES:
+                if shell["minimal"] != (effective == "minimal"):
+                    errors.append(
+                        f"shell.minimal={shell['minimal']!r} disagrees with effective_chrome_style={effective!r}"
+                    )
+            if not _is_real_number(shell["effective_sidebar_width"]) or shell["effective_sidebar_width"] <= 0.0:
+                errors.append(
+                    f"shell.effective_sidebar_width must be positive finite, got {shell['effective_sidebar_width']!r}"
+                )
+            for opt_num in ("floating_dock_max_width", "dock_margin"):
+                val = shell[opt_num]
+                if val is not None and (not _is_real_number(val) or float(val) < 0.0):
+                    errors.append(f"shell.{opt_num} must be null or non-negative finite, got {val!r}")
+
+            titlebar_hidden = shell["titlebar_hidden"] is True
+            sidebar_entries_visible = shell["sidebar_entries_visible"] is True
+
+            if expected_minimal is not None and shell["minimal"] is not expected_minimal:
+                errors.append(f"expected shell.minimal={expected_minimal!r}, got {shell['minimal']!r}")
+            if expected_titlebar_mode is not None and shell["titlebar_mode"] != expected_titlebar_mode:
+                errors.append(
+                    f"expected shell.titlebar_mode={expected_titlebar_mode!r}, got {shell['titlebar_mode']!r}"
+                )
+            if expect_titlebar_hidden is not None and shell["titlebar_hidden"] is not expect_titlebar_hidden:
+                errors.append(
+                    f"expected shell.titlebar_hidden={expect_titlebar_hidden!r}, got {shell['titlebar_hidden']!r}"
+                )
+            if expected_dock_mode is not None and shell["dock_mode"] != expected_dock_mode:
+                errors.append(
+                    f"expected shell.dock_mode={expected_dock_mode!r}, got {shell['dock_mode']!r}"
+                )
+            if expect_hide_dividers is not None and shell["hide_dividers"] is not expect_hide_dividers:
+                errors.append(
+                    f"expected shell.hide_dividers={expect_hide_dividers!r}, got {shell['hide_dividers']!r}"
+                )
+            if expected_sidebar_entries is not None and shell["sidebar_entries"] != expected_sidebar_entries:
+                errors.append(
+                    f"expected shell.sidebar_entries={expected_sidebar_entries!r}, got {shell['sidebar_entries']!r}"
+                )
+            if (
+                expect_sidebar_entries_visible is not None
+                and shell["sidebar_entries_visible"] is not expect_sidebar_entries_visible
+            ):
+                errors.append(
+                    f"expected shell.sidebar_entries_visible={expect_sidebar_entries_visible!r}, "
+                    f"got {shell['sidebar_entries_visible']!r}"
+                )
+            if (
+                expect_viewport_drag_window is not None
+                and shell["viewport_drag_window"] is not expect_viewport_drag_window
+            ):
+                errors.append(
+                    f"expected shell.viewport_drag_window={expect_viewport_drag_window!r}, "
+                    f"got {shell['viewport_drag_window']!r}"
+                )
+            if expected_dock_margin is not None:
+                actual_margin = shell["dock_margin"]
+                if not _is_real_number(actual_margin) or abs(float(actual_margin) - expected_dock_margin) > 0.01:
+                    errors.append(
+                        f"expected shell.dock_margin={expected_dock_margin!r}, got {actual_margin!r}"
+                    )
+
     # 2. Window & bounds geometry invariants
     window_size: tuple[float, float] | None = None
     try:
@@ -473,9 +622,14 @@ def validate_ui_snapshot(
         sidebar_rect = bounds.get("sidebar_toggle")
         dock_rect = bounds.get("dock")
         more_rect = bounds.get("more_menu")
+        app_menu_rect = bounds.get("app_menu")
+
+        settings_required = (not titlebar_hidden) or sidebar_entries_visible
+        sidebar_toggle_required = (not titlebar_hidden) or (snapshot["dock_visible"] is True)
 
         if settings_rect is None:
-            errors.append("bounds.settings must be non-null")
+            if settings_required:
+                errors.append("bounds.settings must be non-null")
         elif window_size is not None and not bounds_within_window(
             settings_rect, window_size, tolerance=bounds_tolerance
         ):
@@ -484,7 +638,8 @@ def validate_ui_snapshot(
             )
 
         if sidebar_rect is None:
-            errors.append("bounds.sidebar_toggle must be non-null")
+            if sidebar_toggle_required:
+                errors.append("bounds.sidebar_toggle must be non-null")
         elif window_size is not None and not bounds_within_window(
             sidebar_rect, window_size, tolerance=bounds_tolerance
         ):
@@ -512,7 +667,9 @@ def validate_ui_snapshot(
         if dock_rect is not None:
             if settings_rect is not None and bounds_overlap(settings_rect, dock_rect):
                 errors.append(f"bounds.settings {settings_rect!r} overlaps bounds.dock {dock_rect!r}")
-            if sidebar_rect is not None and bounds_overlap(sidebar_rect, dock_rect):
+            # When the titlebar is visible, sidebar_toggle lives in the titlebar and must stay disjoint
+            # from the dock. When the titlebar is hidden (Minimal), sidebar_toggle is hosted inside the dock.
+            if not titlebar_hidden and sidebar_rect is not None and bounds_overlap(sidebar_rect, dock_rect):
                 errors.append(
                     f"bounds.sidebar_toggle {sidebar_rect!r} overlaps bounds.dock {dock_rect!r}"
                 )
@@ -530,6 +687,12 @@ def validate_ui_snapshot(
                 errors.append(
                     f"bounds.sidebar_toggle {sidebar_rect!r} overlaps bounds.more_menu {more_rect!r}"
                 )
+
+        if app_menu_rect is not None:
+            if window_size is not None and not bounds_within_window(
+                app_menu_rect, window_size, tolerance=bounds_tolerance
+            ):
+                errors.append(f"bounds.app_menu {app_menu_rect!r} outside window {window_size!r}")
 
     # 3. Color guardrails (danger red hue, contrast, luminance monotonicity, dock translucency)
     colors = snapshot["colors"]
@@ -589,7 +752,22 @@ def validate_ui_snapshot(
                     f"got {dock_alpha:.3f} ({colors['dock_bg']!r})"
                 )
 
-    # 4. Plugin UI slot counts
+        if expect_borderless_line:
+            line_raw = colors.get("line")
+            if line_raw is None:
+                errors.append("expected transparent colors.line for borderless theme, got missing key")
+            else:
+                try:
+                    line_alpha = hex_to_rgba(line_raw)[3]
+                except ValueError as exc:
+                    errors.append(f"invalid colors.line: {exc}")
+                else:
+                    if line_alpha > 0.01:
+                        errors.append(
+                            f"expected transparent borderless colors.line alpha == 0.0, got {line_alpha:.3f} ({line_raw!r})"
+                        )
+
+    # 4. Plugin UI slot counts & overlay recovery caps
     plugins = snapshot["plugins"]
     if not isinstance(plugins, dict):
         errors.append(f"plugins must be a dict, got {type(plugins).__name__}")
@@ -619,7 +797,71 @@ def validate_ui_snapshot(
             errors.append(
                 f"plugins.status_total={plugins['status_total']} < expected minimum {min_status_total}"
             )
+        if (
+            max_overlay_nodes is not None
+            and _is_non_negative_int(plugins.get("overlay_nodes"))
+            and plugins["overlay_nodes"] > max_overlay_nodes
+        ):
+            errors.append(
+                f"plugins.overlay_nodes={plugins['overlay_nodes']} exceeds expected maximum {max_overlay_nodes}"
+            )
+        if (
+            max_timed_cues is not None
+            and _is_non_negative_int(plugins.get("timed_cues"))
+            and plugins["timed_cues"] > max_timed_cues
+        ):
+            errors.append(
+                f"plugins.timed_cues={plugins['timed_cues']} exceeds expected maximum {max_timed_cues}"
+            )
 
+    return errors
+
+
+def validate_reset_appearance_recovery(
+    before_snapshot: dict[str, Any] | None,
+    after_snapshot: dict[str, Any],
+    *,
+    bounds_tolerance: float = 0.0,
+) -> list[str]:
+    """Validate that ``ResetAppearance`` restores graphite/standard chrome AND clears all overlays."""
+    errors = validate_ui_snapshot(
+        after_snapshot,
+        expect_dock_visible=True,
+        expected_theme_id="graphite",
+        expected_chrome_style_pref="auto",
+        expected_effective_chrome_style="standard",
+        expected_minimal=False,
+        expected_titlebar_mode="docked",
+        expect_titlebar_hidden=False,
+        expected_dock_mode="docked",
+        expect_hide_dividers=False,
+        expect_viewport_drag_window=False,
+        max_overlay_nodes=0,
+        max_timed_cues=0,
+        bounds_tolerance=bounds_tolerance,
+    )
+    if before_snapshot is not None:
+        before_plugins = before_snapshot.get("plugins")
+        after_plugins = after_snapshot.get("plugins")
+        if isinstance(before_plugins, dict) and isinstance(after_plugins, dict):
+            if (
+                _is_non_negative_int(before_plugins.get("overlay_nodes"))
+                and before_plugins["overlay_nodes"] > 0
+                and after_plugins.get("overlay_nodes") != 0
+            ):
+                errors.append(
+                    f"ResetAppearance failed to clear active overlay nodes "
+                    f"({before_plugins['overlay_nodes']} -> {after_plugins.get('overlay_nodes')!r})"
+                )
+            if (
+                _is_non_negative_int(before_plugins.get("timed_cues"))
+                and before_plugins["timed_cues"] > 0
+                and after_plugins.get("timed_cues") != 0
+            ):
+                errors.append(
+                    f"ResetAppearance failed to clear active timed overlay cues "
+                    f"({before_plugins['timed_cues']} -> {after_plugins.get('timed_cues')!r})"
+                )
     return errors
 
 
@@ -1009,13 +1251,70 @@ def discover_plugin_artifact(
 
 
 def expected_effective_chrome_style(theme_id: str, chrome_style_pref: str) -> str:
-    """Compute the expected resolved chrome style under A1+B2 single precedence."""
+    """Compute the expected resolved chrome style under single precedence."""
     if chrome_style_pref != "auto":
         return chrome_style_pref
     for spec in EXAMPLE_THEMES:
         if spec.plugin_id == theme_id:
             return spec.preferred_chrome_style
     return "standard"
+
+
+def expected_shell_contract(theme_id: str, chrome_style_pref: str) -> dict[str, Any]:
+    """Compute expected ``ui_json.shell.*`` probe values matching ``EffectiveShellConfig::resolve``."""
+    effective = expected_effective_chrome_style(theme_id, chrome_style_pref)
+    if effective in ("standard", "dual_row"):
+        contract: dict[str, Any] = {
+            "minimal": False,
+            "titlebar_mode": "docked",
+            "titlebar_hidden": False,
+            "dock_mode": "docked",
+            "hide_dividers": False,
+            "sidebar_entries": "auto",
+            "viewport_drag_window": False,
+            "dock_margin": None,
+        }
+    elif effective == "floating":
+        contract = {
+            "minimal": False,
+            "titlebar_mode": "overlay_hover",
+            "titlebar_hidden": False,
+            "dock_mode": "floating_auto_hide",
+            "hide_dividers": False,
+            "sidebar_entries": "auto",
+            "viewport_drag_window": True,
+            "dock_margin": None,
+        }
+    else:
+        contract = {
+            "minimal": True,
+            "titlebar_mode": "hidden",
+            "titlebar_hidden": True,
+            "dock_mode": "bottom_hover",
+            "hide_dividers": True,
+            "sidebar_entries": "auto",
+            "viewport_drag_window": True,
+            "dock_margin": None,
+        }
+
+    if chrome_style_pref == "auto":
+        for spec in EXAMPLE_THEMES:
+            if spec.plugin_id == theme_id:
+                if spec.expect_titlebar_hidden:
+                    contract["titlebar_mode"] = "hidden"
+                    contract["titlebar_hidden"] = True
+                if spec.expect_hide_dividers:
+                    contract["hide_dividers"] = True
+                if spec.expect_dock_mode is not None:
+                    contract["dock_mode"] = spec.expect_dock_mode
+                if spec.expect_sidebar_entries is not None:
+                    contract["sidebar_entries"] = spec.expect_sidebar_entries
+                if spec.expect_viewport_drag_window is not None:
+                    contract["viewport_drag_window"] = spec.expect_viewport_drag_window
+                if spec.expect_dock_margin is not None:
+                    contract["dock_margin"] = spec.expect_dock_margin
+                break
+    return contract
 
 
 # ---------------------------------------------------------------------------
@@ -1446,8 +1745,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
 
         # Stage 4: Full matrix sweep across sizes x themes x chrome styles.
-        sweep_themes: list[tuple[str, bool]] = [(tid, False) for tid in BUILTIN_THEMES] + [
-            (spec.plugin_id, spec.expect_translucent_dock) for spec in loaded_example_themes
+        sweep_themes: list[tuple[str, bool, bool]] = [(tid, False, False) for tid in BUILTIN_THEMES] + [
+            (spec.plugin_id, spec.expect_translucent_dock, spec.expect_borderless_line)
+            for spec in loaded_example_themes
         ]
         sweep_total = 0
         sweep_passed = 0
@@ -1455,7 +1755,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         for width, height in WINDOW_SIZES:
             iris.resize(width, height, settle_s=resize_settle_s)
-            for theme_id, expect_translucent in sweep_themes:
+            for theme_id, expect_translucent, expect_borderless in sweep_themes:
                 try:
                     _select_theme_with_retry(
                         iris, theme_id, timeout=min(args.timeout, 8.0), settle_s=settle_s
@@ -1470,13 +1770,25 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 for style in CHROME_STYLES:
                     sweep_total += 1
                     expected_eff = expected_effective_chrome_style(theme_id, style)
+                    shell_expect = expected_shell_contract(theme_id, style)
                     ok_style, reply = iris.set_chrome_style(style, settle_s=settle_s)
                     cell_errors: list[str] = []
                     if not ok_style:
                         cell_errors.append(f"set_chrome_style {style!r} rejected: {reply}")
                     if expected_eff == "floating":
-                        # Wake floating titlebar & floating dock before measuring anchors.
-                        iris.move_mouse(max(20.0, width / 2.0), 12.0)
+                        # Wake floating dock via bottom reveal zone (with >2px travel), then wake overlay titlebar.
+                        cx = max(20.0, width / 2.0)
+                        cy_bot = max(20.0, height - 10.0)
+                        iris.move_mouse(max(20.0, cx - 12.0), cy_bot)
+                        iris.move_mouse(cx, cy_bot)
+                        iris.move_mouse(cx, 12.0)
+                        time.sleep(settle_s)
+                    elif shell_expect["dock_mode"] == "bottom_hover":
+                        # Wake bottom-hover dock inside the bottom reveal zone with >2px travel (titlebar stays hidden).
+                        cx = max(20.0, width / 2.0)
+                        cy_bot = max(20.0, height - 10.0)
+                        iris.move_mouse(max(20.0, cx - 12.0), cy_bot)
+                        iris.move_mouse(cx, cy_bot)
                         time.sleep(settle_s)
                     snap = iris.query_ui_json()
                     cell_errors.extend(
@@ -1487,6 +1799,15 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             expected_chrome_style_pref=style,
                             expected_effective_chrome_style=expected_eff,
                             expect_translucent_dock=expect_translucent,
+                            expect_borderless_line=expect_borderless,
+                            expected_minimal=shell_expect["minimal"],
+                            expected_titlebar_mode=shell_expect["titlebar_mode"],
+                            expect_titlebar_hidden=shell_expect["titlebar_hidden"],
+                            expected_dock_mode=shell_expect["dock_mode"],
+                            expect_hide_dividers=shell_expect["hide_dividers"],
+                            expected_sidebar_entries=shell_expect["sidebar_entries"],
+                            expect_viewport_drag_window=shell_expect["viewport_drag_window"],
+                            expected_dock_margin=shell_expect["dock_margin"],
                             bounds_tolerance=bounds_tolerance,
                         )
                     )
@@ -1523,10 +1844,95 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "failures": sweep_failures,
         }
 
-        # Stage 5: ResetAppearance & visual pixel recovery verification.
+        # Stage 4b: Minimal / slate-minimal hidden-titlebar & sidebar fallback entry strip probe.
+        iris.resize(1440, 900, settle_s=resize_settle_s)
+        slate_loaded = any(spec.plugin_id == "example.slate-minimal" for spec in loaded_example_themes)
+        minimal_theme = "example.slate-minimal" if slate_loaded else "graphite"
+        minimal_pref = "auto" if slate_loaded else "minimal"
+        minimal_errors: list[str] = []
+        _select_theme_with_retry(iris, minimal_theme, timeout=args.timeout, settle_s=settle_s)
+        iris.set_chrome_style(minimal_pref, settle_s=settle_s)
+        iris.move_mouse(708.0, 890.0)
+        iris.move_mouse(720.0, 890.0)
+        if settle_s > 0:
+            time.sleep(settle_s)
+        minimal_closed = iris.query_ui_json()
+        if minimal_closed.get("directory_open") is True:
+            iris.send_key("tab")
+            if settle_s > 0:
+                time.sleep(settle_s)
+            iris.move_mouse(708.0, 890.0)
+            iris.move_mouse(720.0, 890.0)
+            minimal_closed = iris.query_ui_json()
+        minimal_contract = expected_shell_contract(minimal_theme, minimal_pref)
+        minimal_errors.extend(
+            validate_ui_snapshot(
+                minimal_closed,
+                expect_dock_visible=True,
+                expect_directory_open=False,
+                expected_theme_id=minimal_theme,
+                expected_chrome_style_pref=minimal_pref,
+                expected_effective_chrome_style="minimal",
+                expect_translucent_dock=slate_loaded,
+                expect_borderless_line=slate_loaded,
+                expected_minimal=True,
+                expected_titlebar_mode="hidden",
+                expect_titlebar_hidden=True,
+                expected_dock_mode="bottom_hover",
+                expect_hide_dividers=True,
+                expected_sidebar_entries=minimal_contract["sidebar_entries"],
+                expect_sidebar_entries_visible=False,
+                expect_viewport_drag_window=True,
+                expected_dock_margin=minimal_contract["dock_margin"],
+                bounds_tolerance=bounds_tolerance,
+            )
+        )
+        iris.send_key("tab")
+        if settle_s > 0:
+            time.sleep(max(settle_s, 0.12))
+        iris.move_mouse(708.0, 890.0)
+        iris.move_mouse(720.0, 890.0)
+        if settle_s > 0:
+            time.sleep(settle_s)
+        minimal_open = iris.query_ui_json()
+        minimal_errors.extend(
+            validate_ui_snapshot(
+                minimal_open,
+                expect_dock_visible=True,
+                expect_directory_open=True,
+                expected_theme_id=minimal_theme,
+                expected_chrome_style_pref=minimal_pref,
+                expected_effective_chrome_style="minimal",
+                expect_translucent_dock=slate_loaded,
+                expect_borderless_line=slate_loaded,
+                expected_minimal=True,
+                expected_titlebar_mode="hidden",
+                expect_titlebar_hidden=True,
+                expected_dock_mode="bottom_hover",
+                expect_hide_dividers=True,
+                expected_sidebar_entries=minimal_contract["sidebar_entries"],
+                expect_sidebar_entries_visible=True,
+                expect_viewport_drag_window=True,
+                expected_dock_margin=minimal_contract["dock_margin"],
+                bounds_tolerance=bounds_tolerance,
+            )
+        )
+        if minimal_open.get("directory_open") is True:
+            iris.send_key("tab")
+            if settle_s > 0:
+                time.sleep(settle_s)
+        report["stages"]["minimal_shell"] = {
+            "ok": not minimal_errors,
+            "theme_id": minimal_theme,
+            "errors": minimal_errors,
+        }
+        report["failures"].extend(f"minimal_shell: {e}" for e in minimal_errors)
+
+        # Stage 5: ResetAppearance, overlay-clear & visual pixel recovery verification.
         iris.resize(1440, 900, settle_s=resize_settle_s)
         _select_theme_with_retry(iris, "daylight", timeout=args.timeout, settle_s=settle_s)
-        iris.set_chrome_style("floating", settle_s=settle_s)
+        iris.set_chrome_style("minimal", settle_s=settle_s)
+        pre_reset_snap = iris.query_ui_json()
         reset_errors: list[str] = []
         reset_metrics: dict[str, Any] = {}
         handled_reset = iris.send_key("secondary-alt-shift-r")
@@ -1536,12 +1942,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if not handled_reset:
             reset_errors.append("key 'secondary-alt-shift-r' (reset_appearance) was not handled")
         reset_errors.extend(
-            validate_ui_snapshot(
+            validate_reset_appearance_recovery(
+                pre_reset_snap,
                 restored_snap,
-                expect_dock_visible=True,
-                expected_theme_id="graphite",
-                expected_chrome_style_pref="auto",
-                expected_effective_chrome_style="standard",
                 bounds_tolerance=bounds_tolerance,
             )
         )

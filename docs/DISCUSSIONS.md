@@ -69,7 +69,25 @@
      - Windows 裸机默认没有 Python（且存在系统商店假 `python.exe` 拦截），若只把 WebDAV 做成外部脚本会导致普通用户开箱无法连 NAS；若做成独立子二进制又会增加双端签名公证与进程冷启动负担。
      - 因此选择 **`R-Builtin+`**：将官方 WebDAV 严格按标准 `iris-api` 插件协议编写为编译期内嵌插件 `iris.webdav`（配后台线程异步回包通道 `PluginSink` 保证慢速 NAS 绝不卡主线程）。内核与 UI 对它零特权、零后门；用户可在插件面板一键禁用；同时锁定 `iris.*` 命名空间并将 Keychain 凭据按 `builtin.*` / `ext.*` 物理隔离，既保障双端单文件开箱即用，又允许随时禁用并换用第三方增强插件。
 
-### 决议四：拒绝机械切碎文件，立下先收敛再拆分与硬门禁纪律
-- 面对 12 个超千行文件，拒绝“把 3000 行意大利面条机械切成 6 个 500 行碎面条”：先通过统一 `CatalogItem` + 独立 `PlayQueue` + 共用 `ui/kit` 原语消除约四成重复代码，将 `IrisWindow` 收敛为 6 个粗粒度正交领域状态块，再拆分子模块并在 `check-project.py` 中用 **650 行软警告 / 1000 行生产代码硬阻断** 锁死模块规模，防止腐化复发。
+### 决议四：拒绝机械切碎文件，立下先收敛再拆分与架构门禁纪律
+- 面对 12 个超千行文件，拒绝“把 3000 行意大利面条机械切成 6 个 500 行碎面条”：先通过统一 `CatalogItem` + 独立 `PlayQueue` + 共用 `ui/kit` 原语消除约四成重复代码，将 `IrisWindow` 收敛为 6 个粗粒度正交领域状态块，再拆分子模块。
+- 早期曾在 `check-project.py` 中启用 650/850/1,000 行静态行数门禁；后续依 `AGENTS.md` §1.4 复盘，静态门禁已收敛为只守卫越层依赖、模块零环棘轮、安全边界、受管线程登记与确定性构建等架构硬不变量，不再用机械行数上限倒逼透传薄壳。
 
-当前门禁为超过 650 行生产代码提示、超过 850 行生产代码或 1,000 总行数阻断。
+---
+
+## 2026-12-06 · 插件能力与壳层自由度再校准（#141 / #142，更新决议一）
+
+### 背景
+2026-12-04 的 A1 + B2 收口成功清理了臃肿的 `PresetManager` 与 `layout.json`，但同时也引入了过度家长式的审美与结构禁令：强制重写插件主题色板的对比度/色相、把大面积叠层填充透明度封死在 `≤ 0.75`、把状态/工具栏槽位硬限为 2/4 枚，并彻底禁止声明式隐藏标题栏、零分割线或贴边底缘悬浮壳层。社区无边框主题诉求（#141）与能力盘点（#142）暴露出核心矛盾——把保护“本体默认体验”的审美规则错当成了“插件沙箱安全边界”。
+
+### 最终取舍：以“两层哲学 + 真正的宿主安全红线 + 防死锁逃生网”替代审美禁令
+1. **明确两层边界**：
+   - **宿主默认 UI 层**：内置 6 套配色、默认 36px 标题栏/底栏、直角排版与空态收起侧栏保持克制和高完成度（内置 6 套色板仍由 WCAG AA 单元测试严格守卫）。
+   - **插件能力层**：只要不危及宿主计算机、操作系统、用户数据与其他应用安全，就不再替用户审查插件“好不好看”——剥离 `theme/contrast.rs` 中的插件色板篡改逻辑（仅保留 `window_bg |= 0xFF` 防止 Metal / DirectComposition 视频底层透出透明窗口像素），移除叠层 `Box` 透明度封顶，放宽尺寸钳位与槽位容量（响应式 `UiStatus` 2..=6 + `SetStatuses`、`UiToolbar` 4/8/12、增量 `Widget`/`OverlayNode`/可调尺寸弹窗与 250ms `ViewTimer`）。
+2. **用可恢复的逃生网与壳层兜底替代结构禁令**：
+   - 新增 `ChromeStyle::Minimal` 与附加式 `UiThemeSpec.shell: Option<UiShellSpec>`（`titlebar` / `dock` / `hide_dividers` / `sidebar_entries` / `viewport_drag_window` / `sidebar_width` / `floating_dock_max_width` / `dock_margin`），由 `iris-app::EffectiveShellConfig` 按 `用户显式选择 > Auto + theme.shell > theme.preferred_chrome_style > Standard` 统一仲裁，用户随时可一键接管壳层形态。
+   - **隐藏标题栏不等于“无处可点、无法拖窗”**：`Minimal` / `TitlebarMode::Hidden` 同步隐藏 macOS 交通灯，但在视口与空态开放拖拽移动窗口、在底缘热区悬浮底栏中放置 `SidebarToggle`、在展开侧栏时渲染紧凑的兜底入口条（`Pin`、`Settings`、条件 `UpdatePill` 及 Windows `☰` 动态锚定应用菜单），并在视口右键常驻恢复与设置入口。
+   - **加固 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）防砖逃生网**：除禁用 `UiTheme` 插件、关闭插件弹窗与还原内置 `"graphite"` 外，同步清空全部静态 `UiOverlay` 与时间轴 `TimedOverlay`，并自动禁用持有大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件，彻底杜绝 `Tick`/`ViewTimer` 重绘死循环把视口重新盖死（同时保留 `iris.guides` 这类良性构图辅助线启用）；所有宿主安全审核弹窗（`HostConsent`）继续固定在内置 `"graphite"` 令牌渲染，永不受插件主题干扰。
+3. **不放松任何真正的安全红线，且保持 `protocol: 2 / ABI: 2` 双向兼容**：
+   - `pulley64` 零 JIT 解释执行、10 导入零 WASI、`Ledger` 防 DoS 账本、`OriginGrant` / 私网拦截 / TLS 守卫、`CredentialVault` 分桶隔离、只读本地媒体与私有 `TempRoot`、类型化 `MpvOp` 零注入全部 100% 保持严格；拒绝放开局域网明文 `http://` OAuth 回调，私网 `CookieJar` 保持严格同源，仅在公网 `NetworkExecutor` 启用受 `NetworkGrant` 与非公共后缀约束的 RFC 6265 子域 Cookie；`CopyToClipboard` 强制校验用户真实交互回合标志（禁止 `Tick`/`ViewTimer` 静默劫持剪贴板）。
+   - 通过 `decode_exact_with_open_keys`（放行 `theme` 下未知视觉键并写诊断警告，防夹带到其他顶层命令/安全字段）、可选视觉枚举未知值安全降级为 `None`、`HostEvent::Unknown`、`Init.features` 运行期特性发现与 opt-in `Manifest.subscribe_events`，确保旧版已编译 Wasm 插件零破坏，新版插件也可在旧宿主上优雅降级。

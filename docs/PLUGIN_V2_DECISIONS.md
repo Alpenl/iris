@@ -1,6 +1,6 @@
 # 2026-11-24 · 插件系统 v2 战略转向与决策记录
 
-> **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`），并于 2026-12-04（A1 + B2）完成主题契约收敛与多插件 UI 槽位加固（见 §4.7）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
+> **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`），并于 2026-12-04（A1 + B2）完成主题槽位收口、于 2026-12-06（#141 / #142）完成插件能力与壳层自由度解绑及前向兼容契约（见 §4.7 – §4.8）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
 > 本文记录方向、取舍及复审结论；接口、配额、错误语义、迁移顺序与验收矩阵以 [PLUGIN_V2_ARCHITECTURE.md](PLUGIN_V2_ARCHITECTURE.md) 为准。开发入口的实现和验证记录见 [PLUGIN_V2_IMPLEMENTATION.md](PLUGIN_V2_IMPLEMENTATION.md)；未记录通过的契约仍待验收，性能目标不是实测结果。
 
 ## 一、为何提前建设插件 v2
@@ -17,7 +17,7 @@
 
 1. **远程存储与媒体服务连接器**：WebDAV、OpenList、S3/R2、SMB/SFTP、Emby/Jellyfin/Plex、Immich、云盘与在线音视频服务。
 2. **实用扩展**：字幕搜索/翻译/转写、时间轴弹幕与歌词、审片标记导出、切片、同步观影、观看进度同步。
-3. **外观扩展**：保留声明式控件槽位与纯视觉主题能力（`UiThemeSpec`），**移除插件壳层布局覆写（`Manifest.chrome` / `ChromeLayoutSpec` / `ShellLayoutSpec`）与预设切换指令（`ActivatePreset`）**；主题保持需 `UiTheme` 授权的单一激活槽并由宿主按 `Theme × ChromeStyle` 统一仲裁，避免多插件混合覆盖或破坏宿主核心锚点。新增视觉能力服务于媒体工作流，不开放实时像素管线或任意原生 UI 代码。
+3. **外观与壳层扩展（#141 / #142 两层哲学）**：保持本体默认界面的克制与 WCAG AA 品质，同时在插件能力层提供高自由度声明式视觉与壳层表达——保留 `UiThemeSpec`（零家长式配色篡改，仅守 `window_bg |= 0xFF`）并引入 `ChromeStyle::Minimal` + 附加式声明壳层 `UiThemeSpec.shell: Option<UiShellSpec>`（由 `iris-app::EffectiveShellConfig` 按 `用户显式 > Auto + theme.shell > theme.preferred_chrome_style > Standard` 仲裁），继续保持旧版 `Manifest.chrome` / `ChromeLayoutSpec` / `ActivatePreset` 退役状态；所有风险收口至真正的主机/数据安全红线、固定 `"graphite"` 渲染的 `HostConsent` 与加固的全局 `ResetAppearance` 逃生网（清空叠层并禁用大面积遮罩循环插件）。新增视觉能力服务于媒体工作流，不开放实时像素管线或任意原生 UI 代码。
 
 这些是能力方向，不构成对某网站、任意编解码格式或任意硬件的兼容保证。
 
@@ -140,9 +140,25 @@ ABI 明确 wasm32 内存模型、UTF-8 JSON 控制编码、`u64 (ptr, len)` 布�
 2. **`UiTheme` 显式授权与 3 态运行期 `SetTheme` 语义**：
    - 激活或切换插件主题必须具备 `Capability::UiTheme` 授权；设置页仅展示已授权插件，`WindowSession::select_theme` 对未授权目标返回 `Err(ErrorCode::Denied)` 且宿主显式报错、不静默吞错。
    - 宿主槽位采用 3 态机 `ThemeSlotState::{Manifest, Runtime(Slot), Cleared}`：`SetTheme { theme: Some(_) }` 进入 `Runtime` 覆盖；`SetTheme { theme: None }` 进入 `Cleared` 彻底清空（不再意外回滚至 `manifest.theme`）；仅在重绑或重载时恢复 `Manifest`。非选中主题插件调用 `SetTheme` 仍受 500ms 限流并更新自身槽位，但仅当 `is_selected && changed` 时才置 `dirty.theme = true` 触发主窗口重绘。
-3. **多插件可见上限与渲染护栏**：
-   - 底栏槽位实施硬性可见上限：`UiStatus` 最多可见 **2** 枚（超限合并 `+N` 提示），`UiToolbar` 最多可见 **4** 枚（超限自动收纳至 `+N` 触发的 `PluginOverflow` 浮层），元素 ID 绑定 `plugin_id` 防止跨插件冲突。
-   - 主题令牌实施分层对比度与保色相 `accent`/`danger` 搜索（保留 `dock_bg`/`overlay` 半透明、全仓字体统一走 `ThemeFonts`）；视口叠层支持任意斜线 `OverlayNode::Line`，对大面积 `OverlayNode::Box`（`w * h > 0.65`）将填充透明度封顶至 `≤ 0.75`，钳位 `OverlayNode::Button` 防裁切，并消除 `TimedOverlay` 矢量节点的双重偏移。
+3. **多插件可见上限与渲染护栏（历史 A1 + B2 阶段，后于 §4.8 演进为响应式与自由度优先）**：
+   - 早期实施了固定 `UiStatus ≤ 2`、`UiToolbar ≤ 4`、分层对比度与保色相 `accent`/`danger` 搜索及大面积 `Box` 透明度 `≤ 0.75` 封顶；上述家长式审美钳制已于下方 §4.8（#141 / #142）替换为“两层哲学 + 加固 `ResetAppearance` 逃生网”。
+
+### 4.8 插件能力与壳层自由度解绑、两层哲学与前向兼容契约（#141 / #142，2026-12-06）
+
+1. **两层哲学与真正的硬边界**：
+   - 明确区分**本体默认体验**（内置 6 套配色继续由 WCAG AA 单元测试守卫，保持方向 C 克制风格）与**插件能力层**（最大化视觉、壳层与控制自由度，不再替用户篡改插件配色对比度/色相或强压大面积叠层透明度）。
+   - 所有安全红线 100% 保持零放松：`pulley64` 零 JIT 解释执行、10 导入零 WASI、`Ledger` 防 DoS 账本、`OriginGrant` / 私网 / TLS 守卫、隔离 `CredentialVault`（`≤ 2048B` 受 Windows 硬件限制）、只读媒体与私有 `TempRoot`、类型化 `MpvOp` 零注入、固定 `"graphite"` 的 `HostConsent`、强制 `user_initiated` 门禁的 `CopyToClipboard`，以及严格拒绝局域网明文 `http://` OAuth 与跨私网 Cookie 共享。
+   - **加固的 `ResetAppearance`（`⌘⌥⇧R` / `Ctrl+Alt+Shift+R`）逃生网**：在取消大面积 `OverlayNode::Box` 透明度封顶前，率先落地 `WindowSession::clear_all_overlays()` + `reset_timed_overlays()`，并在重置前检测并禁用持有大面积不透明视口遮罩（`w * h > 0.65 && fill.is_some() && opacity > 0.75`）的非主题插件，阻断 `Tick`/`ViewTimer` 重绘死循环同时保留 `iris.guides` 等良性参考线插件启用。
+2. **`ChromeStyle::Minimal` + 附加式声明壳层 `UiShellSpec`**：
+   - `ChromeStyle` 扩展为 `Standard | Floating | DualRow | Minimal`，`UiThemeSpec` 新增 `shell: Option<UiShellSpec>`（`titlebar`、`dock`、`hide_dividers`、`sidebar_entries`、`viewport_drag_window`、`sidebar_width`、`floating_dock_max_width`、`dock_margin`）、`accent_text`、`corner_radius_md`/`corner_radius_sm`，放宽尺寸钳位（标题栏 `20..=96`、底栏 `28..=120`、行高 `18..=72`、圆角 `0..=32`、图标上限 `64 → 128`），`theme/contrast.rs` 仅保留 `window_bg |= 0xFF`。
+   - `iris-app::EffectiveShellConfig` 成为唯一壳层仲裁真源（`用户显式 > Auto + theme.shell > theme.preferred_chrome_style > Standard`）。隐藏标题栏时自动隐藏 macOS 红绿灯、启用视口/空态拖拽、将 `SidebarToggle` 放入底缘热区悬浮底栏、在侧栏渲染紧凑兜底入口条（`Pin`/`Settings`/`UpdatePill`/动态锚定 Windows `☰`）并在视口右键常驻逃生项。
+3. **`protocol: 2 / ABI: 2` 双向兼容契约（零破坏已编译 Wasm）**：
+   - **`decode_exact_with_open_keys` 防夹带解码**：置于 `iris-base::bounded_json::decode_exact` 之后（保持与 `iris-plugin-sdk/src/json.rs` 逐行同步），仅在已解码目标对象实际拥有对应键（如 `theme`）时跳过其下未知未来视觉键并记录诊断警告，保证 `{"command":"toggle_playback","theme":{"x":1}}` 等非法夹带与顶层安全字段仍被严格拒绝；`UiThemeSpec`/`UiShellSpec` 可选视觉枚举遇未知字符串安全降级为 `None`。
+   - **`HostEvent::Unknown` + Opt-in `Manifest.subscribe_events`**：为 `HostEvent<T>` 增加 `#[serde(other)] Unknown`；宿主仅向在 `subscribe_events` 显式声明的插件投递增量事件（`media_closed` / `media_ended` / `seeked` / `workspace_changed` / `queue_changed`），既有旧版 `.wasm` 零隔离故障。
+   - **`Init.features` 运行期特性发现**：宿主广播 14 项能力标识（`window_scope`、`async_storage`、`ui_shell_v1`、`ui_widgets_v2`、`ui_overlay_v2`、`playback_v2`、`queue_control`、`workspace_events`、`source_v2`、`inline_subtitle_blob`、`clipboard`、`state_list`、`subdomain_cookies`、`settings_command`），Guest 通过 `Init::has_feature` 按需启用并安全降级。
+4. **全面解锁的 UI / 播放 / 源 / 存储 / 网络能力**：
+   - **UI 槽位与原语**：宽度响应式 `UiStatus`（`2..=6` + `SetStatuses` ≤ 8/插件 + 可点击 `+N`）与 `UiToolbar`（`4/8/12` + `PluginOverflow`）；`SidebarPanel`/`PluginModal` 上限扩至 `64` 分区 / `512` 控件 / 深度 `≤ 4`；新增 `Widget::{Row, Column, Card, Badge, Image}`、`OverlayNode::{Polyline, Circle}`、`CueContent::Text.{opacity, bg}`、可折叠分区、可调尺寸弹窗（`320..=920 × 240..=820`、`hide_footer`）与 `250ms` `ViewTimer`；叠层提升至 `256` 节点 / `2048` 成本 / `256` 柱并对齐验证与渲染边界。
+   - **核心运行时与能力闭环**：修复全字段去重 `StateChanged` 广播；将 `StorageExecutor`/`AuthExecutor`/`RequestOrigin` 作用域收口到 `(window, generation.context)` 避免切集误杀；解除 `RequestOrigin` 对 `UiModal` 的多余依赖并放开 `BeginAuth`/`OpenAuth` 为 `NetHttp || UiModal`；开放 `SetVolume 0..=150`、全套类型化播放/音视频/队列/源导航命令、内联 `EnhancementResource::Blob` 字幕、`SourceEntry.actions`/`badge`/`playable_folder`、`Manifest.settings_command_id` 详情页设置入口、`1 MiB / 512 键 / 48 KiB` 状态存储 + `Task::StateList`、`OriginStore` 上限 `64` 及仅限公网 CookieJar 的受限 RFC 6265 子域 Cookie。
 
 ## 五、存量内置插件：二拆一升与原子切换
 
