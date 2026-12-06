@@ -907,6 +907,7 @@ mod tests {
             ChromeStylePreference::Standard,
             ChromeStylePreference::Floating,
             ChromeStylePreference::DualRow,
+            ChromeStylePreference::Minimal,
         ]);
         assert_eq!(
             ChromeStylePreference::from_conf("follow_theme"),
@@ -916,6 +917,12 @@ mod tests {
             ChromeStylePreference::from_conf("dual-row"),
             Some(ChromeStylePreference::DualRow)
         );
+        assert_eq!(
+            ChromeStylePreference::from_conf("minimal"),
+            Some(ChromeStylePreference::Minimal)
+        );
+        assert_eq!(ChromeStylePreference::Minimal.conf_name(), "minimal");
+        assert_eq!(ChromeStylePreference::from_conf("future_shell"), None);
         assert_eq!(ChromeStylePreference::DualRow.conf_name(), "dual_row");
         assert_eq!(AppLocale::System.conf_name(), "system");
         assert_eq!(AppLocale::ZhHans.conf_name(), "zh-hans");
@@ -1133,5 +1140,29 @@ mod tests {
         assert_eq!(bad.window_y, None);
         assert!(bad.window_maximized);
         assert!(!bad.window_fullscreen);
+    }
+
+    #[test]
+    fn chrome_style_minimal_and_unknown_future_values_parse_cleanly() {
+        let dir = crate::test_util::TestDir::new("settings-chrome-style-minimal");
+        let file = dir.join("settings.conf");
+        std::fs::write(&file, "chrome_style = minimal\n").unwrap();
+        let checked = Settings::load_from_checked(&file);
+        assert!(!checked.write_blocked);
+        assert!(checked.error.is_none());
+        assert_eq!(
+            checked.settings.chrome_style,
+            ChromeStylePreference::Minimal
+        );
+
+        let future_file = dir.join("settings-future.conf");
+        std::fs::write(&future_file, "chrome_style = glass_future_v9\n").unwrap();
+        let future_checked = Settings::load_from_checked(&future_file);
+        assert!(!future_checked.write_blocked);
+        assert!(future_checked.error.is_none());
+        assert_eq!(
+            future_checked.settings.chrome_style,
+            ChromeStylePreference::Auto
+        );
     }
 }

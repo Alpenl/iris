@@ -22,7 +22,8 @@ impl Session {
                 | Command::NextChapter
                 | Command::PrevChapter
                 | Command::SelectChapter(_)
-        ) || (matches!(command, Command::TogglePlayback) && self.machine.state.ended))
+        ) || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
+            && self.machine.state.ended))
             && let Some(playback) = self.machine.source.scoped_playback()
         {
             playback.stream.advance_seek()?;

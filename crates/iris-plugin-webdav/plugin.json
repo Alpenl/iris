@@ -8,6 +8,7 @@
   "abi": 2,
   "entry": "plugin.wasm",
   "permissions": ["media_source", "net_http", "secrets", "ui_modal", "notifications"],
+  "settings_command_id": "add_server",
   "source_provider": {"label": "WebDAV 远程存储", "add_command_id": "add_server"},
   "commands": [{"id": "add_server", "title": "添加 WebDAV 服务器…"}]
 }

@@ -10,9 +10,9 @@ pub use manifest::{CommandSpec, SourceProviderSpec, is_valid_id};
 pub use overlay::{OverlayNode, TextAlign};
 pub use source::{MediaKind, RemoteResource, SourceEntryKind, SourceManageAction, StreamVariant};
 pub use workbench::{
-    ButtonSpec, ChromeStyle, Color, ControlDensity, PluginModal, SelectOption, SidebarPanel,
-    SidebarSection, StatusBadge, ThemeMode, ToolbarButton, UiThemeSpec, ViewTimer, Widget,
-    is_valid_hex_color,
+    ButtonSpec, ChromeStyle, Color, ControlDensity, DockMode, PluginModal, SelectOption,
+    SidebarEntryPlacement, SidebarPanel, SidebarSection, StatusBadge, ThemeMode, TitlebarMode,
+    ToolbarButton, UiShellSpec, UiThemeSpec, ViewTimer, Widget, is_valid_hex_color,
 };
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;

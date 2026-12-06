@@ -80,6 +80,7 @@ pub fn snapshot_from_input(
         fullscreen: false,
         ab_start: input.ab_start,
         ab_end: input.ab_end,
+        ..PlaybackSnapshot::default()
     }
 }
 

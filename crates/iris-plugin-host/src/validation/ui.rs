@@ -377,6 +377,34 @@ pub(crate) fn overlay_with_limit(
                 }
                 values.len() + 1
             }
+            Polyline {
+                points,
+                width,
+                opacity,
+                ..
+            } => {
+                if points.len() > 256 {
+                    return Err(ErrorCode::QuotaExceeded);
+                }
+                for (px, py) in points {
+                    numbers(&[*px, *py], 0., 1.)?;
+                }
+                numbers(&[*width], 0., 16.)?;
+                numbers(&[*opacity], 0., 1.)?;
+                points.len().max(1)
+            }
+            Circle {
+                x,
+                y,
+                r,
+                border_width,
+                opacity,
+                ..
+            } => {
+                numbers(&[*x, *y, *r, *opacity], 0., 1.)?;
+                numbers(&[*border_width], 0., 16.)?;
+                1
+            }
             Button {
                 id,
                 x,
@@ -422,6 +450,8 @@ mod tests {
             active: false,
             action_id: "play".into(),
             thumbnail: None,
+            badge_color: None,
+            secondary_action: None,
         };
         assert!(widgets(&[valid_none]).is_ok());
 
@@ -437,6 +467,8 @@ mod tests {
                 headers: vec![("Referer".into(), "https://example.com/".into())],
                 origin_grant: None,
             }),
+            badge_color: None,
+            secondary_action: None,
         };
         assert!(widgets(&[valid_https]).is_ok());
 
@@ -471,6 +503,8 @@ mod tests {
                 active: false,
                 action_id: "play".into(),
                 thumbnail: Some(bad),
+                badge_color: None,
+                secondary_action: None,
             };
             assert!(widgets(&[item]).is_err());
         }

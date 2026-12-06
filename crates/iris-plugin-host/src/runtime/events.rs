@@ -16,9 +16,26 @@ pub(super) fn filter(
         | HostEvent::StreamInit { .. }
         | HostEvent::StreamRead { .. }
         | HostEvent::StreamReadCancelled { .. }
-        | HostEvent::StreamContextChanged { .. } => return Err(ErrorCode::Denied),
-        HostEvent::MediaOpened { .. } | HostEvent::StateChanged { .. } if !read => return Ok(None),
-        HostEvent::MediaOpened { .. } | HostEvent::StateChanged { .. } => None,
+        | HostEvent::StreamContextChanged { .. }
+        | HostEvent::Unknown => return Err(ErrorCode::Denied),
+        HostEvent::MediaOpened { .. }
+        | HostEvent::StateChanged { .. }
+        | HostEvent::MediaClosed { .. }
+        | HostEvent::MediaEnded { .. }
+        | HostEvent::Seeked { .. }
+        | HostEvent::WorkspaceChanged { .. }
+        | HostEvent::QueueChanged { .. }
+            if !read =>
+        {
+            return Ok(None);
+        }
+        HostEvent::MediaOpened { .. }
+        | HostEvent::StateChanged { .. }
+        | HostEvent::MediaClosed { .. }
+        | HostEvent::MediaEnded { .. }
+        | HostEvent::Seeked { .. }
+        | HostEvent::WorkspaceChanged { .. }
+        | HostEvent::QueueChanged { .. } => None,
         HostEvent::Command { snapshot, .. } | HostEvent::Action { snapshot, .. } => {
             if !read {
                 *snapshot = None;
@@ -41,7 +58,9 @@ pub(super) fn filter(
             }
             Some(Capability::MediaSource)
         }
-        HostEvent::SourceManage { .. } => Some(Capability::MediaSource),
+        HostEvent::SourceManage { .. } | HostEvent::SourceEntryAction { .. } => {
+            Some(Capability::MediaSource)
+        }
         HostEvent::ResolveUrl { .. } => Some(Capability::UrlResolver),
         HostEvent::OverlayWindowChanged { .. } => Some(Capability::UiOverlay),
         HostEvent::SelectionGranted { .. } | HostEvent::AnnotationResult { .. } => {
@@ -54,7 +73,7 @@ pub(super) fn filter(
             {
                 return Err(ErrorCode::Denied);
             }
-            Some(Capability::UiModal)
+            None
         }
         HostEvent::StreamRefreshRequested { .. }
         | HostEvent::StreamStatus { .. }

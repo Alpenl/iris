@@ -123,3 +123,58 @@ fn extra_windows_past_cap_are_ignored_without_failing_plugin() {
         .expect("5th window must not fail control actor with fatal error");
     assert!(fifth.is_empty());
 }
+
+#[test]
+fn settings_command_syncs_sidebar_and_focuses_only_when_host_advertises_feature() {
+    let mut plugin = Guides::default();
+    let mut host = MockHost::default();
+    let without_feature = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::Command {
+                    id: "settings".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        without_feature
+            .iter()
+            .any(|c| matches!(c, HostCommand::SetSidebar { panel: Some(_) }))
+    );
+    assert!(
+        !without_feature
+            .iter()
+            .any(|c| matches!(c, HostCommand::FocusSidebar { .. }))
+    );
+
+    let mut init = iris_plugin_sdk::testing::init_event(iris_plugin_sdk::api::v2::Role::Control);
+    if let HostEvent::Init { features, .. } = &mut init {
+        features.insert("settings_command".into());
+    }
+    plugin.event(init, &mut host).unwrap();
+    let with_feature = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::Command {
+                    id: "settings".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(with_feature.iter().any(|c| matches!(
+        c,
+        HostCommand::FocusSidebar {
+            open: Some(true),
+            mode: Some(SidebarTab::Plugins),
+        }
+    )));
+}

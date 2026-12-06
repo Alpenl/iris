@@ -24,11 +24,17 @@ fn page(entry: &str, next: Option<&str>) -> SourcePage {
             subtitle: None,
             variants: vec![],
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: vec![],
+            playable_folder: false,
         }],
         next_page: next.map(Into::into),
         authenticated: true,
         auth_hint: None,
         filters: vec![],
+        breadcrumbs: vec![],
     }
 }
 #[test]

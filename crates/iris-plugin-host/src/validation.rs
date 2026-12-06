@@ -418,15 +418,52 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         // These commands carry opaque capabilities; consuming services check
         // instance/session ownership and current generation before mutation.
         TogglePlayback
+        | SetPaused { .. }
+        | StopPlayback
+        | SeekPercent { .. }
+        | FrameStep
+        | FrameBackStep
+        | NextChapter
+        | PrevChapter
+        | SelectChapter { .. }
+        | SubSeekPrev
+        | SubSeekNext
         | ToggleMute
         | OpenNext
         | OpenPrevious
         | ToggleFavorite
         | ClearAbLoop
+        | SelectSecondarySubtitleTrack { .. }
         | ToggleSubtitles
+        | ToggleSecondarySubtitles
+        | SetSubtitlePosition { .. }
+        | SetAudioDelay { .. }
+        | SetAudioEqPreset { .. }
+        | SetAudioChannels { .. }
+        | SetLoop { .. }
         | CycleAspect
+        | SetAspect { .. }
+        | RotateMedia { .. }
+        | ToggleHFlip
+        | ToggleVFlip
+        | SetVideoEq { .. }
+        | ResetVideoEq
+        | SetDeinterlace { .. }
         | TakeScreenshot
         | ToggleFullscreen
+        | SetAlwaysOnTop { .. }
+        | QueueRemove { .. }
+        | QueueClear
+        | QueuePlayIndex { .. }
+        | SetQueueOrder { .. }
+        | OpenSourceEntry { .. }
+        | OpenSourceFolder { .. }
+        | QueueAdd { .. }
+        | SwitchVariant { .. }
+        | ShowOsd { .. }
+        | FocusSidebar { .. }
+        | SetStatuses { .. }
+        | CopyToClipboard { .. }
         | UpdateStreamContext { .. }
         | UpdateManifest { .. }
         | SetMonitorLut { .. } => Ok(()),
@@ -554,6 +591,13 @@ mod tests {
             icon: None,
             accent: false,
             action_id: "x".into(),
+            color: None,
+            bg: None,
+            border: None,
+            opacity: None,
+            radius: None,
+            tooltip: None,
+            align: iris_api::TextAlign::Left,
         };
         assert_eq!(overlay(&[button], false), Err(ErrorCode::Denied));
     }

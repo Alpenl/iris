@@ -5,7 +5,11 @@ use iris_api::{
     RemoteResource, SourceEntryKind, StreamVariant,
     v2::{
         ErrorCode, HostCommand, Id, WireU64,
-        source::{PlaylistEntry, ResolvedMedia, SourceEntry, SourceFilter, SourcePage},
+        enhance::{Chapter, HeatRange, SkipRange},
+        source::{
+            BreadcrumbItem, EntryActionSpec, PlaylistEntry, ResolvedMedia, SourceEntry,
+            SourceFilter, SourcePage,
+        },
         stream::{Attachment, ManifestFormat, StreamContext, StreamSource, StreamSpec},
     },
 };
@@ -38,6 +42,11 @@ impl SourceEntryBuilder {
                 subtitle: None,
                 variants: Vec::new(),
                 thumbnail: None,
+                badge: None,
+                description: None,
+                watched_ratio: None,
+                actions: Vec::new(),
+                playable_folder: false,
             },
         }
     }
@@ -85,6 +94,40 @@ impl SourceEntryBuilder {
         self
     }
 
+    pub fn badge(mut self, badge: impl Into<String>) -> Self {
+        self.entry.badge = Some(badge.into());
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.entry.description = Some(description.into());
+        self
+    }
+
+    pub fn watched_ratio(mut self, ratio: f32) -> Self {
+        self.entry.watched_ratio = Some(ratio);
+        self
+    }
+
+    pub fn action(
+        mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        icon: Option<String>,
+    ) -> Self {
+        self.entry.actions.push(EntryActionSpec {
+            id: id.into(),
+            label: label.into(),
+            icon,
+        });
+        self
+    }
+
+    pub fn playable_folder(mut self, playable: bool) -> Self {
+        self.entry.playable_folder = playable;
+        self
+    }
+
     pub fn build(self) -> SourceEntry {
         self.entry
     }
@@ -112,6 +155,7 @@ impl PageBuilder {
                 authenticated: true,
                 auth_hint: None,
                 filters: Vec::new(),
+                breadcrumbs: Vec::new(),
             },
             bytes: 0,
             byte_budget: DEFAULT_PAGE_JSON_BUDGET,
@@ -142,6 +186,19 @@ impl PageBuilder {
 
     pub fn filter(mut self, filter: SourceFilter) -> Self {
         self.page.filters.push(filter);
+        self
+    }
+
+    pub fn breadcrumb(mut self, folder_id: Option<String>, label: impl Into<String>) -> Self {
+        self.page.breadcrumbs.push(BreadcrumbItem {
+            folder_id,
+            label: label.into(),
+        });
+        self
+    }
+
+    pub fn breadcrumbs(mut self, breadcrumbs: Vec<BreadcrumbItem>) -> Self {
+        self.page.breadcrumbs = breadcrumbs;
         self
     }
 
@@ -239,6 +296,10 @@ impl StreamBuilder {
                     subtitles: Vec::new(),
                 },
                 playlist: Vec::new(),
+                start_position_secs: None,
+                chapters: Vec::new(),
+                heat: Vec::new(),
+                skip: Vec::new(),
             },
         }
     }
@@ -313,6 +374,34 @@ impl StreamBuilder {
 
     pub fn subtitle(mut self, sub: Attachment) -> Self {
         self.media.stream.subtitles.push(sub);
+        self
+    }
+
+    /// Appends a fallback URL when the stream uses `StreamSource::DirectHttp`.
+    pub fn fallback_url(mut self, resource: RemoteResource) -> Self {
+        if let StreamSource::DirectHttp { fallback_urls, .. } = &mut self.media.stream.source {
+            fallback_urls.push(resource);
+        }
+        self
+    }
+
+    pub fn start_position(mut self, seconds: f64) -> Self {
+        self.media.start_position_secs = Some(seconds);
+        self
+    }
+
+    pub fn chapters(mut self, chapters: Vec<Chapter>) -> Self {
+        self.media.chapters = chapters;
+        self
+    }
+
+    pub fn heat(mut self, heat: Vec<HeatRange>) -> Self {
+        self.media.heat = heat;
+        self
+    }
+
+    pub fn skip(mut self, skip: Vec<SkipRange>) -> Self {
+        self.media.skip = skip;
         self
     }
 
@@ -426,5 +515,43 @@ mod tests {
                 ..
             }
         ));
+
+        let rich_entry = SourceEntryBuilder::folder("/season1", "Season 1")
+            .badge("4K")
+            .description("Complete season")
+            .watched_ratio(0.75)
+            .action("copy", "Copy Link", Some("link".into()))
+            .playable_folder(true)
+            .build();
+        assert_eq!(rich_entry.badge.as_deref(), Some("4K"));
+        assert_eq!(rich_entry.description.as_deref(), Some("Complete season"));
+        assert_eq!(rich_entry.watched_ratio, Some(0.75));
+        assert_eq!(rich_entry.actions.len(), 1);
+        assert!(rich_entry.playable_folder);
+
+        let page = PageBuilder::new("bili", "Season 1")
+            .breadcrumb(None, "Root")
+            .breadcrumb(Some("/season1".into()), "Season 1")
+            .build();
+        assert_eq!(page.breadcrumbs.len(), 2);
+
+        let direct = StreamBuilder::direct_http(iris_api::RemoteResource {
+            url: "https://cdn1.example/v.mp4".into(),
+            headers: Vec::new(),
+            origin_grant: None,
+        })
+        .fallback_url(iris_api::RemoteResource {
+            url: "https://cdn2.example/v.mp4".into(),
+            headers: Vec::new(),
+            origin_grant: None,
+        })
+        .start_position(30.0)
+        .chapters(vec![iris_api::v2::enhance::Chapter {
+            start_ms: iris_api::v2::WireU64(0),
+            title: "Intro".into(),
+        }])
+        .build();
+        assert_eq!(direct.start_position_secs, Some(30.0));
+        assert_eq!(direct.chapters.len(), 1);
     }
 }

@@ -414,4 +414,17 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     let sub_listing = protocol::parse_propfind_xml(sub_xml, &url, &root, "/").unwrap();
     assert_eq!(sub_listing.subtitles.len(), 1);
     assert_eq!(sub_listing.subtitles[0].name, "ep1.zh.ssa");
+
+    // Folders emitted by WebDAV browse cache mark `playable_folder = true`.
+    let folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Season1/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>";
+    let folder_listing = protocol::parse_propfind_xml(folder_xml, &url, &root, "/").unwrap();
+    let cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(folder_listing), Id(1), None).unwrap();
+    let page_cmds = cache.first_page(Id(1), None).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = page_cmds.as_slice() else {
+        panic!("expected ProvideSourcePage");
+    };
+    assert_eq!(page.entries.len(), 2);
+    assert!(page.entries[0].playable_folder);
+    assert!(!page.entries[1].playable_folder);
 }

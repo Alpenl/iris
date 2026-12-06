@@ -28,6 +28,7 @@ fn parse_chrome_style_pref(raw: &str) -> Option<ChromeStylePreference> {
         "standard" => Some(ChromeStylePreference::Standard),
         "floating" => Some(ChromeStylePreference::Floating),
         "dual_row" | "dual-row" => Some(ChromeStylePreference::DualRow),
+        "minimal" => Some(ChromeStylePreference::Minimal),
         _ => None,
     }
 }
@@ -38,6 +39,7 @@ fn chrome_style_pref_str(pref: ChromeStylePreference) -> &'static str {
         ChromeStylePreference::Standard => "standard",
         ChromeStylePreference::Floating => "floating",
         ChromeStylePreference::DualRow => "dual_row",
+        ChromeStylePreference::Minimal => "minimal",
     }
 }
 
@@ -46,6 +48,7 @@ fn resolved_chrome_style_str(style: ResolvedChromeStyle) -> &'static str {
         ResolvedChromeStyle::Standard => "standard",
         ResolvedChromeStyle::Floating => "floating",
         ResolvedChromeStyle::DualRow => "dual_row",
+        ResolvedChromeStyle::Minimal => "minimal",
     }
 }
 

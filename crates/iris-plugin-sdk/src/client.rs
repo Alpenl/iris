@@ -1,6 +1,159 @@
 //! Portable host adapter for deterministic guest state-machine tests. The Wasm
 //! adapter imports only Iris capabilities; it has no filesystem or socket API.
-use iris_api::v2::{ErrorCode, Id, crypto::CryptoSpec, task::Task};
+use iris_api::v2::{Capability, ErrorCode, HostEvent, Id, crypto::CryptoSpec, task::Task};
+use std::collections::BTreeSet;
+
+/// Parsed host initialization metadata from [`HostEvent::Init`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Init {
+    pub protocol: u32,
+    pub abi: u32,
+    pub host_version: String,
+    pub capabilities: BTreeSet<Capability>,
+    pub features: BTreeSet<String>,
+}
+
+impl Init {
+    /// Extracts host metadata when `event` is [`HostEvent::Init`].
+    pub fn from_event<T>(event: &HostEvent<T>) -> Option<Self> {
+        match event {
+            HostEvent::Init {
+                protocol,
+                abi,
+                host_version,
+                capabilities,
+                features,
+                ..
+            } => Some(Self {
+                protocol: *protocol,
+                abi: *abi,
+                host_version: host_version.clone(),
+                capabilities: capabilities.clone(),
+                features: features.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if the host advertised `feature` during `Init`.
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.contains(feature)
+    }
+
+    /// Returns `true` if the host granted `capability` during `Init`.
+    pub fn has_capability(&self, capability: Capability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+}
+
+/// Convenience wrappers over [`Host::crypto`] (host-executed, bounded, zero guest crypto bloat).
+pub mod crypto {
+    use super::Host;
+    use iris_api::v2::{
+        ErrorCode,
+        crypto::{Cipher, CryptoSpec, Hash},
+    };
+
+    pub fn hash(host: &mut impl Host, algorithm: Hash, input: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let out_cap = match algorithm {
+            Hash::Md5 => 16,
+            Hash::Sha1 => 20,
+            Hash::Sha256 | Hash::Blake3 => 32,
+        };
+        host.crypto(&CryptoSpec::Hash { algorithm }, input, out_cap)
+    }
+
+    pub fn sha256(host: &mut impl Host, input: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        hash(host, Hash::Sha256, input)
+    }
+
+    pub fn hmac_sha256(
+        host: &mut impl Host,
+        key: &[u8],
+        input: &[u8],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let key_id = host.blob(key)?;
+        let res = host.crypto(&CryptoSpec::HmacSha256 { key: key_id }, input, 32);
+        host.close(key_id);
+        res
+    }
+
+    pub fn aes_gcm_encrypt(
+        host: &mut impl Host,
+        key: &[u8],
+        nonce: &[u8],
+        aad: Option<&[u8]>,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let out_cap = plaintext
+            .len()
+            .checked_add(16)
+            .ok_or(ErrorCode::QuotaExceeded)?;
+        run_aead(host, true, key, nonce, aad, plaintext, out_cap)
+    }
+
+    pub fn aes_gcm_decrypt(
+        host: &mut impl Host,
+        key: &[u8],
+        nonce: &[u8],
+        aad: Option<&[u8]>,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        run_aead(host, false, key, nonce, aad, ciphertext, ciphertext.len())
+    }
+
+    fn run_aead(
+        host: &mut impl Host,
+        encrypt: bool,
+        key: &[u8],
+        nonce: &[u8],
+        aad: Option<&[u8]>,
+        input: &[u8],
+        out_cap: usize,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let key_id = host.blob(key)?;
+        let nonce_id = match host.blob(nonce) {
+            Ok(id) => id,
+            Err(err) => {
+                host.close(key_id);
+                return Err(err);
+            }
+        };
+        let aad_id = match aad {
+            Some(bytes) => match host.blob(bytes) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    host.close(nonce_id);
+                    host.close(key_id);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+        let spec = if encrypt {
+            CryptoSpec::Encrypt {
+                algorithm: Cipher::Aes256Gcm,
+                key: key_id,
+                nonce: nonce_id,
+                aad: aad_id,
+            }
+        } else {
+            CryptoSpec::Decrypt {
+                algorithm: Cipher::Aes256Gcm,
+                key: key_id,
+                nonce: nonce_id,
+                aad: aad_id,
+            }
+        };
+        let res = host.crypto(&spec, input, out_cap);
+        if let Some(id) = aad_id {
+            host.close(id);
+        }
+        host.close(nonce_id);
+        host.close(key_id);
+        res
+    }
+}
 pub trait Host {
     fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode>;
     fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode>;
@@ -127,9 +280,95 @@ pub fn completed<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::Host;
-    use crate::testing::MockHost;
-    use iris_api::v2::{ErrorCode, Id, task::Task};
+    use super::{Host, Init, crypto};
+    use crate::testing::{MockHost, init_event};
+    use iris_api::v2::{
+        Capability, ErrorCode, HostEvent, Id, Role, crypto::CryptoSpec, task::Task,
+    };
+
+    struct CryptoMockHost {
+        inner: MockHost,
+        seen: Vec<String>,
+    }
+
+    impl CryptoMockHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::default(),
+                seen: Vec::new(),
+            }
+        }
+    }
+
+    impl Host for CryptoMockHost {
+        fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+            self.inner.submit(task)
+        }
+        fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+            self.inner.blob(bytes)
+        }
+        fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+            self.inner.take_blob(id)
+        }
+        fn close(&mut self, id: Id) {
+            self.inner.close(id)
+        }
+        fn crypto(
+            &mut self,
+            spec: &CryptoSpec,
+            input: &[u8],
+            out_cap: usize,
+        ) -> Result<Vec<u8>, ErrorCode> {
+            self.seen.push(format!("{spec:?}"));
+            Ok(input.iter().copied().take(out_cap).collect())
+        }
+    }
+
+    #[test]
+    fn init_parses_features_and_capabilities() {
+        let mut ev = init_event(Role::Control);
+        if let HostEvent::Init {
+            capabilities,
+            features,
+            ..
+        } = &mut ev
+        {
+            capabilities.insert(Capability::ControlPlayback);
+            features.insert("playback_v2".into());
+            features.insert("settings_command".into());
+        }
+        let init = Init::from_event(&ev).expect("Init event");
+        assert!(init.has_feature("playback_v2"));
+        assert!(init.has_feature("settings_command"));
+        assert!(!init.has_feature("nonexistent"));
+        assert!(init.has_capability(Capability::ControlPlayback));
+        assert!(!init.has_capability(Capability::NetHttp));
+        assert!(Init::from_event(&HostEvent::<serde_json::Value>::Shutdown).is_none());
+    }
+
+    #[test]
+    fn crypto_helpers_clean_up_temporary_blobs() {
+        let mut host = CryptoMockHost::new();
+        assert_eq!(crypto::sha256(&mut host, b"abc").unwrap(), b"abc");
+        assert_eq!(
+            crypto::hmac_sha256(&mut host, b"secret", b"msg").unwrap(),
+            b"msg"
+        );
+        assert_eq!(
+            crypto::aes_gcm_encrypt(&mut host, &[1u8; 32], &[2u8; 12], Some(b"aad"), b"hi")
+                .unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            crypto::aes_gcm_decrypt(&mut host, &[1u8; 32], &[2u8; 12], None, b"ct").unwrap(),
+            b"ct"
+        );
+        assert!(
+            host.inner.blobs.is_empty(),
+            "all temporary crypto blobs must be closed"
+        );
+        assert_eq!(host.seen.len(), 4);
+    }
 
     #[test]
     fn scoped_blob_closes_on_drop_and_early_error_but_not_after_transfer() {

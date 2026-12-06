@@ -413,6 +413,7 @@ pub(in crate::ui) const fn resolved_chrome_style_label(
         ResolvedChromeStyle::Standard => loc.pick("标准停靠", "Standard"),
         ResolvedChromeStyle::Floating => loc.pick("悬浮沉浸", "Floating"),
         ResolvedChromeStyle::DualRow => loc.pick("双行工作台", "Dual Row"),
+        ResolvedChromeStyle::Minimal => loc.pick("极简无框", "Minimal"),
     }
 }
 
@@ -812,6 +813,7 @@ mod tests {
             ResolvedChromeStyle::Standard,
             ResolvedChromeStyle::Floating,
             ResolvedChromeStyle::DualRow,
+            ResolvedChromeStyle::Minimal,
         ] {
             let en = resolved_chrome_style_label(UiLocale::En, style);
             assert!(!resolved_chrome_style_label(UiLocale::ZhHans, style).is_empty());

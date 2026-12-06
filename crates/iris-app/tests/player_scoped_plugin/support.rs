@@ -549,6 +549,10 @@ pub(super) fn prepare_direct_http_via_facade(
                     subtitles,
                 },
                 playlist: Vec::new(),
+                start_position_secs: None,
+                chapters: Vec::new(),
+                heat: Vec::new(),
+                skip: Vec::new(),
             }),
         }],
     })

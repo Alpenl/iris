@@ -11,6 +11,8 @@ fn cue(id: usize, start: u64) -> TimedCue {
             size: 20,
             color: Default::default(),
             bold: false,
+            opacity: None,
+            bg: None,
         },
     }
 }

@@ -1050,6 +1050,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
                         active: false,
                         accent: false,
                         action_id: "a".into(),
+                        color: None,
                     },
                     ToolbarButton {
                         id: "btn-2".into(),
@@ -1059,6 +1060,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
                         active: idx == 2,
                         accent: false,
                         action_id: "b".into(),
+                        color: None,
                     },
                 ],
             }],
@@ -1084,6 +1086,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
                     tooltip: None,
                     accent: idx == 1,
                     action_id: None,
+                    color: None,
                 })),
             }],
         })

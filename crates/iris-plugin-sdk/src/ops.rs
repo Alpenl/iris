@@ -3,11 +3,11 @@
 
 use crate::client::Host;
 use iris_api::v2::{
-    ErrorCode, Id,
-    task::{CredentialBucket, Task},
+    CHUNK_LIMIT, ErrorCode, Id, WireU64,
+    task::{ArtifactFormat, CredentialBucket, FileHash, Task},
     task_result::TaskError,
 };
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -155,6 +155,10 @@ pub fn state_write(
     })
 }
 
+pub fn state_list(host: &mut impl Host, prefix: Option<String>) -> Result<Id, ErrorCode> {
+    host.submit(&Task::StateList { prefix })
+}
+
 pub fn secret_read(
     host: &mut impl Host,
     bucket: CredentialBucket,
@@ -185,8 +189,199 @@ pub fn origin_lookup(host: &mut impl Host, origin: impl Into<String>) -> Result<
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn http_start(
+    host: &mut impl Host,
+    method: impl Into<String>,
+    url: impl Into<String>,
+    headers: Vec<(String, String)>,
+    body_handle: Option<Id>,
+    stream_body: bool,
+    follow_redirects: bool,
+    timeout_ms: Option<u32>,
+    origin_grant: Option<Id>,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::HttpStart {
+        method: method.into(),
+        url: url.into(),
+        headers,
+        body_handle,
+        stream_body,
+        follow_redirects,
+        timeout_ms,
+        origin_grant,
+    })
+}
+
+pub fn http_get(
+    host: &mut impl Host,
+    url: impl Into<String>,
+    headers: Vec<(String, String)>,
+    origin_grant: Option<Id>,
+) -> Result<Id, ErrorCode> {
+    http_start(
+        host,
+        "GET",
+        url,
+        headers,
+        None,
+        false,
+        true,
+        None,
+        origin_grant,
+    )
+}
+
+pub fn http_post_json<T: Serialize>(
+    host: &mut impl Host,
+    url: impl Into<String>,
+    mut headers: Vec<(String, String)>,
+    body: &T,
+    origin_grant: Option<Id>,
+) -> Result<Id, ErrorCode> {
+    let encoded = crate::json::encode(body, CHUNK_LIMIT)?;
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type".into(), "application/json".into()));
+    }
+    let mut scoped = host.scoped_blob(&encoded)?;
+    let blob_id = scoped.id();
+    http_start(
+        scoped.host(),
+        "POST",
+        url,
+        headers,
+        Some(blob_id),
+        false,
+        true,
+        None,
+        origin_grant,
+    )
+}
+
 pub fn http_read(host: &mut impl Host, handle: Id, len: u32) -> Result<Id, ErrorCode> {
     host.submit(&Task::HttpRead { handle, len })
+}
+
+pub fn http_write(
+    host: &mut impl Host,
+    handle: Id,
+    blob: Id,
+    finish: bool,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::HttpWrite {
+        handle,
+        blob,
+        finish,
+    })
+}
+
+pub fn ws_connect(
+    host: &mut impl Host,
+    url: impl Into<String>,
+    headers: Vec<(String, String)>,
+    origin_grant: Option<Id>,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::WsConnect {
+        url: url.into(),
+        headers,
+        origin_grant,
+    })
+}
+
+pub fn ws_read(host: &mut impl Host, handle: Id) -> Result<Id, ErrorCode> {
+    host.submit(&Task::WsRead { handle })
+}
+
+pub fn ws_write(host: &mut impl Host, handle: Id, blob: Id, text: bool) -> Result<Id, ErrorCode> {
+    host.submit(&Task::WsWrite { handle, blob, text })
+}
+
+pub fn tcp_connect(
+    host: &mut impl Host,
+    host_name: impl Into<String>,
+    port: u16,
+    tls: bool,
+    origin_grant: Option<Id>,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::TcpConnect {
+        host: host_name.into(),
+        port,
+        tls,
+        origin_grant,
+    })
+}
+
+pub fn tcp_read(host: &mut impl Host, handle: Id, len: u32) -> Result<Id, ErrorCode> {
+    host.submit(&Task::TcpRead { handle, len })
+}
+
+pub fn tcp_write(host: &mut impl Host, handle: Id, blob: Id) -> Result<Id, ErrorCode> {
+    host.submit(&Task::TcpWrite { handle, blob })
+}
+
+pub fn auth_begin(
+    host: &mut impl Host,
+    callback_path: impl Into<String>,
+    issuer: Option<String>,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::BeginAuth {
+        callback_path: callback_path.into(),
+        issuer,
+    })
+}
+
+pub fn auth_open(
+    host: &mut impl Host,
+    transaction: Id,
+    url: impl Into<String>,
+    origin_grant: Option<Id>,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::OpenAuth {
+        transaction,
+        url: url.into(),
+        origin_grant,
+    })
+}
+
+pub fn artifact_begin(host: &mut impl Host, format: ArtifactFormat) -> Result<Id, ErrorCode> {
+    host.submit(&Task::ArtifactBegin { format })
+}
+
+pub fn artifact_write(
+    host: &mut impl Host,
+    handle: Id,
+    blob: Id,
+    finish: bool,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::ArtifactWrite {
+        handle,
+        blob,
+        finish,
+    })
+}
+
+pub fn artifact_read(
+    host: &mut impl Host,
+    handle: Id,
+    offset: u64,
+    len: u32,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::ArtifactRead {
+        handle,
+        offset: WireU64(offset),
+        len,
+    })
+}
+
+pub fn hash_current_media(
+    host: &mut impl Host,
+    media: Id,
+    algorithm: FileHash,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::HashCurrentMedia { media, algorithm })
 }
 
 /// Like [`crate::client::completed`], but preserves any host-supplied diagnostic
@@ -258,9 +453,38 @@ mod tests {
         let mut host = MockHost::default();
         let _ = state_read(&mut host, "k").unwrap();
         let _ = state_write(&mut host, "k", Some("v".into())).unwrap();
+        let _ = super::state_list(&mut host, Some("pref.".into())).unwrap();
         let _ = secret_read(&mut host, CredentialBucket::Plugin, "s").unwrap();
         let _ = origin_lookup(&mut host, "https://example.com").unwrap();
-        assert_eq!(host.tasks.len(), 4);
+        let _ = super::http_get(&mut host, "https://example.com/a", Vec::new(), None).unwrap();
+        let _ = super::http_post_json(
+            &mut host,
+            "https://example.com/b",
+            Vec::new(),
+            &json!({"ok": true}),
+            None,
+        )
+        .unwrap();
+        let _ = super::ws_connect(&mut host, "wss://example.com/ws", Vec::new(), None).unwrap();
+        let _ = super::ws_read(&mut host, Id(1)).unwrap();
+        let _ = super::ws_write(&mut host, Id(1), Id(2), true).unwrap();
+        let _ = super::tcp_connect(&mut host, "example.com", 443, true, None).unwrap();
+        let _ = super::tcp_read(&mut host, Id(3), 1024).unwrap();
+        let _ = super::tcp_write(&mut host, Id(3), Id(4)).unwrap();
+        let _ = super::auth_begin(&mut host, "/cb", None).unwrap();
+        let _ = super::auth_open(&mut host, Id(5), "https://auth.example/go", None).unwrap();
+        let _ =
+            super::artifact_begin(&mut host, iris_api::v2::task::ArtifactFormat::SubRip).unwrap();
+        let _ = super::artifact_write(&mut host, Id(6), Id(7), true).unwrap();
+        let _ = super::artifact_read(&mut host, Id(6), 0, 512).unwrap();
+        let _ =
+            super::hash_current_media(&mut host, Id(8), iris_api::v2::task::FileHash::FullSha256)
+                .unwrap();
+        assert_eq!(host.tasks.len(), 19);
+        assert!(
+            host.blobs.is_empty(),
+            "http_post_json must close its temporary body blob"
+        );
 
         let ok: StoreRead =
             completed_with_message(json!({"ok":{"store_value":"hi","revision":"1"}})).unwrap();

@@ -269,13 +269,18 @@ fn altered_approval_cannot_be_loaded_against_an_existing_record() {
 }
 
 #[test]
-fn origin_granted_filter_accepts_net_tcp_only_with_ui_modal() {
+fn origin_granted_filter_accepts_net_transport_without_ui_modal() {
     let event = || HostEvent::OriginGranted {
         request_id: Id(1),
         origin: "http://192.168.1.61:9000".into(),
         grant: Some(Id(7)),
         insecure_auth: false,
     };
+    assert!(
+        events::filter(event(), &BTreeSet::from([Capability::NetTcp]), &[])
+            .unwrap()
+            .is_some()
+    );
     assert!(
         events::filter(
             event(),
@@ -284,10 +289,6 @@ fn origin_granted_filter_accepts_net_tcp_only_with_ui_modal() {
         )
         .unwrap()
         .is_some()
-    );
-    assert_eq!(
-        events::filter(event(), &BTreeSet::from([Capability::NetTcp]), &[]).err(),
-        Some(ErrorCode::Denied)
     );
     assert_eq!(
         events::filter(event(), &BTreeSet::from([Capability::UiModal]), &[]).err(),

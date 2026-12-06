@@ -138,6 +138,11 @@ impl GuideMode {
                         mono: true,
                         align: TextAlign::Left,
                         opacity: 0.9,
+                        bold: false,
+                        border: None,
+                        bg_radius: None,
+                        padding: None,
+                        max_width: None,
                     },
                 ]
             }
@@ -174,6 +179,11 @@ impl GuideMode {
                     mono: true,
                     align: TextAlign::Left,
                     opacity: 0.9,
+                    bold: false,
+                    border: None,
+                    bg_radius: None,
+                    padding: None,
+                    max_width: None,
                 },
             ],
         }

@@ -1,7 +1,7 @@
 use super::{
     Capability, Generation, Id, Role, WireU64,
     enhance::{AnnotationEdit, Chapter, EnhancementResource, OverlayWindow, SubtitleFormat},
-    source::{PlaybackSnapshot, ResolvedMedia, SourceDescriptor, SourcePage},
+    source::{PlaybackSnapshot, PlaylistEntry, ResolvedMedia, SourceDescriptor, SourcePage},
     stream::{ManifestFormat, StreamContext},
 };
 use crate::{
@@ -10,6 +10,71 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Typed aspect-ratio mode for `HostCommand::SetAspect` (never raw mpv strings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectMode {
+    #[default]
+    Original,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio21x9,
+    FillCrop,
+}
+
+/// Typed playback queue ordering policy for `HostCommand::SetQueueOrder` and `HostEvent::QueueChanged`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueOrder {
+    #[default]
+    Sequential,
+    RepeatAll,
+    Shuffle,
+}
+
+/// Typed sidebar navigation tab for `HostCommand::FocusSidebar` and `HostEvent::WorkspaceChanged`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    #[default]
+    Files,
+    Sources,
+    Queue,
+    Plugins,
+}
+
+/// Typed safe audio EQ preset for `HostCommand::SetAudioEqPreset`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEqPreset {
+    #[default]
+    Flat,
+    Voice,
+    BassBoost,
+    Cinema,
+    LateNight,
+}
+
+/// Typed speaker channel downmix policy for `HostCommand::SetAudioChannels`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioChannelsMode {
+    #[default]
+    AutoSafe,
+    Stereo,
+    Mono,
+}
+
+/// Typed video deinterlacing mode for `HostCommand::SetDeinterlace`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeinterlaceMode {
+    #[default]
+    Auto,
+    Yes,
+    No,
+}
 
 /// T is the versioned completed-task result. Hosts serialize only results defined
 /// by the submitted operation; guests deserialize typed structs from `task_result`.
@@ -157,7 +222,48 @@ pub enum HostEvent<T> {
         grant: Option<Id>,
         insecure_auth: bool,
     },
+    /// Opt-in (`subscribe_events: ["media_closed"]`): emitted when media stops/closes.
+    MediaClosed {
+        generation: Generation,
+    },
+    /// Opt-in (`subscribe_events: ["media_ended"]`): emitted when playback reaches EOF.
+    MediaEnded {
+        generation: Generation,
+    },
+    /// Opt-in (`subscribe_events: ["seeked"]`): emitted after a seek settles.
+    Seeked {
+        generation: Generation,
+        position: f64,
+    },
+    /// Opt-in (`subscribe_events: ["workspace_changed"]`): emitted when locale, theme,
+    /// fullscreen, always-on-top, or sidebar state changes.
+    WorkspaceChanged {
+        locale: String,
+        theme_mode: String,
+        active_theme_id: String,
+        fullscreen: bool,
+        always_on_top: bool,
+        sidebar_open: bool,
+        sidebar_mode: SidebarTab,
+    },
+    /// Opt-in (`subscribe_events: ["queue_changed"]`): emitted when the play queue changes.
+    QueueChanged {
+        len: u32,
+        current_index: Option<u32>,
+        order: QueueOrder,
+    },
+    /// Dispatched when a user invokes a custom right-click [`crate::v2::source::EntryActionSpec`]
+    /// declared on one of this plugin's own [`crate::v2::source::SourceEntry`] items.
+    SourceEntryAction {
+        source_id: String,
+        folder_id: Option<String>,
+        entry_id: String,
+        action_id: String,
+    },
     Shutdown,
+    /// Forward-compatibility fallback for future host events unknown to older guests.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,12 +279,28 @@ pub enum LogLevel {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
     TogglePlayback,
+    SetPaused {
+        paused: bool,
+    },
+    StopPlayback,
     SeekRelative {
         seconds: f64,
     },
     SeekAbsolute {
         seconds: f64,
     },
+    SeekPercent {
+        percent: f64,
+    },
+    FrameStep,
+    FrameBackStep,
+    NextChapter,
+    PrevChapter,
+    SelectChapter {
+        index: u32,
+    },
+    SubSeekPrev,
+    SubSeekNext,
     SetSpeed {
         speed: f64,
     },
@@ -197,24 +319,112 @@ pub enum HostCommand {
     SelectSubtitleTrack {
         id: Option<i64>,
     },
+    SelectSecondarySubtitleTrack {
+        id: Option<i64>,
+    },
     SelectAudioTrack {
         id: Option<i64>,
     },
     ToggleSubtitles,
+    ToggleSecondarySubtitles,
     SetSubtitleDelay {
         seconds: f64,
     },
+    SetSubtitlePosition {
+        pos: i64,
+    },
+    SetAudioDelay {
+        seconds: f64,
+    },
+    SetAudioEqPreset {
+        preset: AudioEqPreset,
+    },
+    SetAudioChannels {
+        channels: AudioChannelsMode,
+    },
+    SetLoop {
+        enabled: bool,
+    },
     CycleAspect,
+    SetAspect {
+        mode: AspectMode,
+    },
+    RotateMedia {
+        delta_deg: i32,
+    },
+    ToggleHFlip,
+    ToggleVFlip,
+    SetVideoEq {
+        brightness: i32,
+        contrast: i32,
+        saturation: i32,
+        gamma: i32,
+    },
+    ResetVideoEq,
+    SetDeinterlace {
+        mode: DeinterlaceMode,
+    },
     TakeScreenshot,
     ToggleFullscreen,
+    SetAlwaysOnTop {
+        enabled: bool,
+    },
+    QueueRemove {
+        index: u32,
+    },
+    QueueClear,
+    QueuePlayIndex {
+        index: u32,
+    },
+    SetQueueOrder {
+        order: QueueOrder,
+    },
+    /// Opens an entry from the calling plugin's own `MediaSource`.
+    OpenSourceEntry {
+        source_id: String,
+        entry_id: String,
+        #[serde(default)]
+        variant: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Navigates the Files sidebar to a folder in the calling plugin's own `MediaSource`.
+    OpenSourceFolder {
+        source_id: String,
+        #[serde(default)]
+        folder_id: Option<String>,
+    },
+    /// Enqueues entries scoped strictly to the calling plugin's own `MediaSource`.
+    QueueAdd {
+        items: Vec<PlaylistEntry>,
+        #[serde(default)]
+        play_next: bool,
+    },
+    /// Switches quality/CDN variant on the calling plugin's own active stream.
+    SwitchVariant {
+        variant_id: String,
+    },
     ShowToast {
+        message: String,
+    },
+    ShowOsd {
         message: String,
     },
     SetSidebar {
         panel: Option<Box<SidebarPanel>>,
     },
+    FocusSidebar {
+        #[serde(default)]
+        open: Option<bool>,
+        #[serde(default)]
+        mode: Option<SidebarTab>,
+    },
     SetStatus {
         badge: Option<Box<StatusBadge>>,
+    },
+    SetStatuses {
+        #[serde(default)]
+        badges: Vec<StatusBadge>,
     },
     SetOverlay {
         #[serde(default)]
@@ -333,6 +543,12 @@ pub enum HostCommand {
         request_id: Id,
         origin: String,
     },
+    /// Copies bounded UTF-8 text (<= 64 KiB) to the clipboard. Host strictly enforces
+    /// that this command only executes during user-initiated event turns (`Command`,
+    /// clicked `Action`, `ModalSubmit`, `SourceEntryAction`), never `Tick` or `ViewTimer`.
+    CopyToClipboard {
+        text: String,
+    },
     /// Structured diagnostic log emitted to host logs (redacted and rate-limited).
     Log {
         level: LogLevel,
@@ -343,21 +559,35 @@ impl HostCommand {
     pub fn authorized(&self, grants: &BTreeSet<Capability>) -> bool {
         match self {
             Self::RequestOrigin { .. } => {
-                grants.contains(&Capability::UiModal)
-                    && (grants.contains(&Capability::NetHttp)
-                        || grants.contains(&Capability::NetWs)
-                        || grants.contains(&Capability::NetTcp))
+                grants.contains(&Capability::NetHttp)
+                    || grants.contains(&Capability::NetWs)
+                    || grants.contains(&Capability::NetTcp)
             }
             Self::ResolveStream { .. }
             | Self::SourceError { .. }
             | Self::UpdateStreamContext { .. }
-            | Self::UpdateManifest { .. } => {
+            | Self::UpdateManifest { .. }
+            | Self::SwitchVariant { .. } => {
                 grants.contains(&Capability::MediaSource)
                     || grants.contains(&Capability::UrlResolver)
             }
+            Self::QueueAdd { .. } => {
+                grants.contains(&Capability::MediaSource)
+                    && grants.contains(&Capability::ControlPlayback)
+            }
             Self::TogglePlayback
+            | Self::SetPaused { .. }
+            | Self::StopPlayback
             | Self::SeekRelative { .. }
             | Self::SeekAbsolute { .. }
+            | Self::SeekPercent { .. }
+            | Self::FrameStep
+            | Self::FrameBackStep
+            | Self::NextChapter
+            | Self::PrevChapter
+            | Self::SelectChapter { .. }
+            | Self::SubSeekPrev
+            | Self::SubSeekNext
             | Self::SetSpeed { .. }
             | Self::SetVolume { .. }
             | Self::ToggleMute
@@ -367,15 +597,40 @@ impl HostCommand {
             | Self::SetAbLoop { .. }
             | Self::ClearAbLoop
             | Self::SelectSubtitleTrack { .. }
+            | Self::SelectSecondarySubtitleTrack { .. }
             | Self::SelectAudioTrack { .. }
             | Self::ToggleSubtitles
+            | Self::ToggleSecondarySubtitles
             | Self::SetSubtitleDelay { .. }
+            | Self::SetSubtitlePosition { .. }
+            | Self::SetAudioDelay { .. }
+            | Self::SetAudioEqPreset { .. }
+            | Self::SetAudioChannels { .. }
+            | Self::SetLoop { .. }
             | Self::CycleAspect
+            | Self::SetAspect { .. }
+            | Self::RotateMedia { .. }
+            | Self::ToggleHFlip
+            | Self::ToggleVFlip
+            | Self::SetVideoEq { .. }
+            | Self::ResetVideoEq
+            | Self::SetDeinterlace { .. }
             | Self::TakeScreenshot
-            | Self::ToggleFullscreen => grants.contains(&Capability::ControlPlayback),
-            Self::ShowToast { .. } => grants.contains(&Capability::Notifications),
-            Self::SetSidebar { .. } => grants.contains(&Capability::UiSidebar),
-            Self::SetStatus { .. } => grants.contains(&Capability::UiStatus),
+            | Self::ToggleFullscreen
+            | Self::SetAlwaysOnTop { .. }
+            | Self::QueueRemove { .. }
+            | Self::QueueClear
+            | Self::QueuePlayIndex { .. }
+            | Self::SetQueueOrder { .. } => grants.contains(&Capability::ControlPlayback),
+            Self::ShowToast { .. } | Self::ShowOsd { .. } => {
+                grants.contains(&Capability::Notifications)
+            }
+            Self::SetSidebar { .. } | Self::FocusSidebar { .. } => {
+                grants.contains(&Capability::UiSidebar)
+            }
+            Self::SetStatus { .. } | Self::SetStatuses { .. } => {
+                grants.contains(&Capability::UiStatus)
+            }
             Self::SetOverlay { .. }
             | Self::SetTimedOverlay { .. }
             | Self::AppendTimedCues { .. }
@@ -387,7 +642,9 @@ impl HostCommand {
             Self::SetTheme { .. } => grants.contains(&Capability::UiTheme),
             Self::SetSources { .. }
             | Self::RefreshSource { .. }
-            | Self::ProvideSourcePage { .. } => grants.contains(&Capability::MediaSource),
+            | Self::ProvideSourcePage { .. }
+            | Self::OpenSourceEntry { .. }
+            | Self::OpenSourceFolder { .. } => grants.contains(&Capability::MediaSource),
             Self::AttachSubtitle { .. }
             | Self::AttachAudioTrack { .. }
             | Self::SetMonitorLut { .. }
@@ -395,7 +652,7 @@ impl HostCommand {
             Self::EditAnnotation { .. } | Self::ReadAnnotation { .. } => {
                 grants.contains(&Capability::Annotations)
             }
-            Self::Log { .. } => true,
+            Self::CopyToClipboard { .. } | Self::Log { .. } => true,
         }
     }
 
@@ -429,9 +686,24 @@ impl HostCommand {
             Self::SetTimedOverlay { cues, .. } | Self::AppendTimedCues { cues, .. } => {
                 out.push(*cues)
             }
+            Self::AttachSubtitle { resource, .. } | Self::AttachAudioTrack { resource, .. } => {
+                if let EnhancementResource::Blob { blob } = resource {
+                    out.push(*blob);
+                }
+            }
             Self::TogglePlayback
+            | Self::SetPaused { .. }
+            | Self::StopPlayback
             | Self::SeekRelative { .. }
             | Self::SeekAbsolute { .. }
+            | Self::SeekPercent { .. }
+            | Self::FrameStep
+            | Self::FrameBackStep
+            | Self::NextChapter
+            | Self::PrevChapter
+            | Self::SelectChapter { .. }
+            | Self::SubSeekPrev
+            | Self::SubSeekNext
             | Self::SetSpeed { .. }
             | Self::SetVolume { .. }
             | Self::ToggleMute
@@ -441,15 +713,41 @@ impl HostCommand {
             | Self::SetAbLoop { .. }
             | Self::ClearAbLoop
             | Self::SelectSubtitleTrack { .. }
+            | Self::SelectSecondarySubtitleTrack { .. }
             | Self::SelectAudioTrack { .. }
             | Self::ToggleSubtitles
+            | Self::ToggleSecondarySubtitles
             | Self::SetSubtitleDelay { .. }
+            | Self::SetSubtitlePosition { .. }
+            | Self::SetAudioDelay { .. }
+            | Self::SetAudioEqPreset { .. }
+            | Self::SetAudioChannels { .. }
+            | Self::SetLoop { .. }
             | Self::CycleAspect
+            | Self::SetAspect { .. }
+            | Self::RotateMedia { .. }
+            | Self::ToggleHFlip
+            | Self::ToggleVFlip
+            | Self::SetVideoEq { .. }
+            | Self::ResetVideoEq
+            | Self::SetDeinterlace { .. }
             | Self::TakeScreenshot
             | Self::ToggleFullscreen
+            | Self::SetAlwaysOnTop { .. }
+            | Self::QueueRemove { .. }
+            | Self::QueueClear
+            | Self::QueuePlayIndex { .. }
+            | Self::SetQueueOrder { .. }
+            | Self::OpenSourceEntry { .. }
+            | Self::OpenSourceFolder { .. }
+            | Self::QueueAdd { .. }
+            | Self::SwitchVariant { .. }
             | Self::ShowToast { .. }
+            | Self::ShowOsd { .. }
             | Self::SetSidebar { .. }
+            | Self::FocusSidebar { .. }
             | Self::SetStatus { .. }
+            | Self::SetStatuses { .. }
             | Self::SetOverlay { .. }
             | Self::SetToolbar { .. }
             | Self::OpenModal { .. }
@@ -459,14 +757,13 @@ impl HostCommand {
             | Self::RefreshSource { .. }
             | Self::ProvideSourcePage { .. }
             | Self::SourceError { .. }
-            | Self::AttachSubtitle { .. }
-            | Self::AttachAudioTrack { .. }
             | Self::SetMonitorLut { .. }
             | Self::SetTimelineMeta { .. }
             | Self::ClearTimedOverlay { .. }
             | Self::EditAnnotation { .. }
             | Self::ReadAnnotation { .. }
             | Self::RequestOrigin { .. }
+            | Self::CopyToClipboard { .. }
             | Self::Log { .. } => {}
         }
         out
@@ -486,11 +783,10 @@ mod tests {
             origin: "wss://stream.example".into(),
         };
         assert!(!req_origin.authorized(&BTreeSet::from([Capability::UiModal])));
-        assert!(!req_origin.authorized(&BTreeSet::from([Capability::NetWs])));
-        assert!(!req_origin.authorized(&BTreeSet::from([Capability::NetTcp])));
+        assert!(req_origin.authorized(&BTreeSet::from([Capability::NetHttp])));
+        assert!(req_origin.authorized(&BTreeSet::from([Capability::NetWs])));
+        assert!(req_origin.authorized(&BTreeSet::from([Capability::NetTcp])));
         assert!(req_origin.authorized(&BTreeSet::from([Capability::UiModal, Capability::NetHttp])));
-        assert!(req_origin.authorized(&BTreeSet::from([Capability::UiModal, Capability::NetWs])));
-        assert!(req_origin.authorized(&BTreeSet::from([Capability::UiModal, Capability::NetTcp])));
 
         let err_cmd = HostCommand::SourceError {
             request_id: Id(2),
@@ -511,18 +807,201 @@ mod tests {
         let playback_grant = BTreeSet::from([Capability::ControlPlayback]);
         let denied_grant = BTreeSet::from([Capability::Notifications]);
         for cmd in [
+            HostCommand::SetPaused { paused: true },
+            HostCommand::StopPlayback,
+            HostCommand::SeekPercent { percent: 50.0 },
+            HostCommand::FrameStep,
+            HostCommand::FrameBackStep,
+            HostCommand::NextChapter,
+            HostCommand::PrevChapter,
+            HostCommand::SelectChapter { index: 1 },
+            HostCommand::SubSeekPrev,
+            HostCommand::SubSeekNext,
             HostCommand::SelectSubtitleTrack { id: Some(2) },
+            HostCommand::SelectSecondarySubtitleTrack { id: Some(3) },
             HostCommand::SelectAudioTrack { id: None },
             HostCommand::ToggleSubtitles,
+            HostCommand::ToggleSecondarySubtitles,
             HostCommand::SetSubtitleDelay { seconds: -0.5 },
+            HostCommand::SetSubtitlePosition { pos: 95 },
+            HostCommand::SetAudioDelay { seconds: 0.1 },
+            HostCommand::SetAudioEqPreset {
+                preset: super::AudioEqPreset::Cinema,
+            },
+            HostCommand::SetAudioChannels {
+                channels: super::AudioChannelsMode::Stereo,
+            },
+            HostCommand::SetLoop { enabled: true },
             HostCommand::CycleAspect,
+            HostCommand::SetAspect {
+                mode: super::AspectMode::Ratio21x9,
+            },
+            HostCommand::RotateMedia { delta_deg: 90 },
+            HostCommand::ToggleHFlip,
+            HostCommand::ToggleVFlip,
+            HostCommand::SetVideoEq {
+                brightness: 5,
+                contrast: 10,
+                saturation: 0,
+                gamma: -5,
+            },
+            HostCommand::ResetVideoEq,
+            HostCommand::SetDeinterlace {
+                mode: super::DeinterlaceMode::Yes,
+            },
             HostCommand::TakeScreenshot,
             HostCommand::ToggleFullscreen,
+            HostCommand::SetAlwaysOnTop { enabled: true },
+            HostCommand::QueueRemove { index: 0 },
+            HostCommand::QueueClear,
+            HostCommand::QueuePlayIndex { index: 0 },
+            HostCommand::SetQueueOrder {
+                order: super::QueueOrder::Shuffle,
+            },
         ] {
             assert!(cmd.authorized(&playback_grant), "{cmd:?} should authorize");
             assert!(!cmd.authorized(&denied_grant), "{cmd:?} should deny");
             assert!(cmd.blobs().is_empty());
         }
+
+        // MediaSource / UrlResolver / composite capability gates.
+        let open_entry = HostCommand::OpenSourceEntry {
+            source_id: "src".into(),
+            entry_id: "e1".into(),
+            variant: None,
+            title: None,
+        };
+        assert!(open_entry.authorized(&BTreeSet::from([Capability::MediaSource])));
+        assert!(!open_entry.authorized(&BTreeSet::from([Capability::ControlPlayback])));
+
+        let open_folder = HostCommand::OpenSourceFolder {
+            source_id: "src".into(),
+            folder_id: Some("/movies".into()),
+        };
+        assert!(open_folder.authorized(&BTreeSet::from([Capability::MediaSource])));
+
+        let queue_add = HostCommand::QueueAdd {
+            items: Vec::new(),
+            play_next: true,
+        };
+        assert!(!queue_add.authorized(&BTreeSet::from([Capability::MediaSource])));
+        assert!(!queue_add.authorized(&BTreeSet::from([Capability::ControlPlayback])));
+        assert!(queue_add.authorized(&BTreeSet::from([
+            Capability::MediaSource,
+            Capability::ControlPlayback,
+        ])));
+
+        let switch_variant = HostCommand::SwitchVariant {
+            variant_id: "1080p".into(),
+        };
+        assert!(switch_variant.authorized(&BTreeSet::from([Capability::MediaSource])));
+        assert!(switch_variant.authorized(&BTreeSet::from([Capability::UrlResolver])));
+        assert!(!switch_variant.authorized(&BTreeSet::from([Capability::ControlPlayback])));
+
+        assert!(
+            HostCommand::ShowOsd {
+                message: "Hi".into()
+            }
+            .authorized(&BTreeSet::from([Capability::Notifications]))
+        );
+        assert!(
+            HostCommand::FocusSidebar {
+                open: Some(true),
+                mode: Some(super::SidebarTab::Plugins),
+            }
+            .authorized(&BTreeSet::from([Capability::UiSidebar]))
+        );
+        assert!(
+            HostCommand::SetStatuses { badges: Vec::new() }
+                .authorized(&BTreeSet::from([Capability::UiStatus]))
+        );
+        assert!(
+            HostCommand::CopyToClipboard {
+                text: "clip".into()
+            }
+            .authorized(&BTreeSet::new())
+        );
+
+        // Inline subtitle Blob must be detached by HostCommand::blobs().
+        let inline_sub = HostCommand::AttachSubtitle {
+            media: Id(1),
+            generation: crate::v2::Generation::default(),
+            id: "sub-1".into(),
+            label: "English".into(),
+            lang: Some("en".into()),
+            format: crate::v2::enhance::SubtitleFormat::SubRip,
+            resource: crate::v2::enhance::EnhancementResource::Blob { blob: Id(77) },
+        };
+        assert!(inline_sub.authorized(&BTreeSet::from([Capability::MediaEnhance])));
+        assert_eq!(inline_sub.blobs(), vec![Id(77)]);
+    }
+
+    #[test]
+    fn host_event_unknown_and_opt_in_events_roundtrip_safely() {
+        use super::{HostEvent, QueueOrder, SidebarTab};
+
+        // Unknown future host event degrades to HostEvent::Unknown (both top-level and inside Window).
+        let unknown: HostEvent<serde_json::Value> =
+            serde_json::from_str(r#"{"event":"future_v3_magic","payload":{"a":[1,2,3]}}"#).unwrap();
+        assert!(matches!(unknown, HostEvent::Unknown));
+
+        let wrapped_unknown: HostEvent<serde_json::Value> = serde_json::from_str(
+            r#"{"event":"window","window":"1","generation":{"media":"0","seek":"0","context":"0"},"body":{"event":"future_v3_magic","x":42}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            wrapped_unknown,
+            HostEvent::Window { body, .. } if matches!(*body, HostEvent::Unknown)
+        ));
+
+        // New opt-in events round-trip cleanly.
+        let ws = HostEvent::<serde_json::Value>::WorkspaceChanged {
+            locale: "en".into(),
+            theme_mode: "dark".into(),
+            active_theme_id: "graphite".into(),
+            fullscreen: false,
+            always_on_top: true,
+            sidebar_open: true,
+            sidebar_mode: SidebarTab::Plugins,
+        };
+        let ws_decoded: HostEvent<serde_json::Value> =
+            serde_json::from_str(&serde_json::to_string(&ws).unwrap()).unwrap();
+        assert!(matches!(
+            ws_decoded,
+            HostEvent::WorkspaceChanged {
+                sidebar_mode: SidebarTab::Plugins,
+                always_on_top: true,
+                ..
+            }
+        ));
+
+        let qc = HostEvent::<serde_json::Value>::QueueChanged {
+            len: 5,
+            current_index: Some(2),
+            order: QueueOrder::Shuffle,
+        };
+        let qc_decoded: HostEvent<serde_json::Value> =
+            serde_json::from_str(&serde_json::to_string(&qc).unwrap()).unwrap();
+        assert!(matches!(
+            qc_decoded,
+            HostEvent::QueueChanged {
+                len: 5,
+                current_index: Some(2),
+                order: QueueOrder::Shuffle,
+            }
+        ));
+
+        // Typed snake_case enums reject arbitrary raw mpv strings.
+        assert!(
+            serde_json::from_str::<HostCommand>(r#"{"command":"set_aspect","mode":"16:9; quit"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HostCommand>(
+                r#"{"command":"set_audio_eq_preset","preset":"lavfi=[evil]"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

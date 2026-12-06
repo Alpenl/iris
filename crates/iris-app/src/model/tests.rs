@@ -542,6 +542,9 @@ fn sample_plugin_modal() -> PluginModal {
                 action_id: None,
             },
         ],
+        width: None,
+        max_height: None,
+        hide_footer: false,
     }
 }
 
@@ -609,16 +612,25 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             source_id: "recommend".into(),
             entry_id: "ugc:BV1xx:101".into(),
             title: "P1".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
         },
         PlaylistEntry {
             source_id: "recommend".into(),
             entry_id: "ugc:BV1xx:102".into(),
             title: "P2".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
         },
         PlaylistEntry {
             source_id: "recommend".into(),
             entry_id: "ugc:BV1xx:103".into(),
             title: "P3".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
         },
     ];
     let private_uri = MediaUri::HttpUrl("https://plugin.invalid/private".into());

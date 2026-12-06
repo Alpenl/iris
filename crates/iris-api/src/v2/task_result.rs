@@ -23,6 +23,13 @@ pub struct StoreWrite {
     pub stored: bool,
     pub revision: Option<Id>,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreList {
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HttpResult {

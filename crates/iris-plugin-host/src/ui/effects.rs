@@ -140,13 +140,51 @@ pub(super) fn classify_command(
         | HostCommand::OpenModal { .. }
         | HostCommand::CloseModal { .. }
         | HostCommand::SetTheme { .. } => return None,
-        // Consumed by the runtime / hub (catalog, stream requests, logging).
+        // Consumed by the runtime / hub (catalog, stream requests, logging),
+        // or protocol-v2 additive commands wired in Batch P2.
         HostCommand::SetSources { .. }
         | HostCommand::ProvideSourcePage { .. }
         | HostCommand::ResolveStream { .. }
         | HostCommand::SourceError { .. }
         | HostCommand::RequestOrigin { .. }
-        | HostCommand::Log { .. } => return None,
+        | HostCommand::Log { .. }
+        | HostCommand::SetPaused { .. }
+        | HostCommand::StopPlayback
+        | HostCommand::SeekPercent { .. }
+        | HostCommand::FrameStep
+        | HostCommand::FrameBackStep
+        | HostCommand::NextChapter
+        | HostCommand::PrevChapter
+        | HostCommand::SelectChapter { .. }
+        | HostCommand::SubSeekPrev
+        | HostCommand::SubSeekNext
+        | HostCommand::SelectSecondarySubtitleTrack { .. }
+        | HostCommand::ToggleSecondarySubtitles
+        | HostCommand::SetSubtitlePosition { .. }
+        | HostCommand::SetAudioDelay { .. }
+        | HostCommand::SetAudioEqPreset { .. }
+        | HostCommand::SetAudioChannels { .. }
+        | HostCommand::SetLoop { .. }
+        | HostCommand::SetAspect { .. }
+        | HostCommand::RotateMedia { .. }
+        | HostCommand::ToggleHFlip
+        | HostCommand::ToggleVFlip
+        | HostCommand::SetVideoEq { .. }
+        | HostCommand::ResetVideoEq
+        | HostCommand::SetDeinterlace { .. }
+        | HostCommand::SetAlwaysOnTop { .. }
+        | HostCommand::QueueRemove { .. }
+        | HostCommand::QueueClear
+        | HostCommand::QueuePlayIndex { .. }
+        | HostCommand::SetQueueOrder { .. }
+        | HostCommand::OpenSourceEntry { .. }
+        | HostCommand::OpenSourceFolder { .. }
+        | HostCommand::QueueAdd { .. }
+        | HostCommand::SwitchVariant { .. }
+        | HostCommand::ShowOsd { .. }
+        | HostCommand::FocusSidebar { .. }
+        | HostCommand::SetStatuses { .. }
+        | HostCommand::CopyToClipboard { .. } => return None,
     };
     Some(WindowAction {
         plugin_id: binding.installed.plugin_id.clone(),

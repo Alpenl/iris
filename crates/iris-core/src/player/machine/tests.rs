@@ -225,6 +225,44 @@ fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
         ]
     );
 
+    // SetPaused(false) at EOF replays from 0; SetPaused(true) stays idempotently paused.
+    let replay_ops = machine
+        .reduce_pure_command(&Command::SetPaused(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replay_ops,
+        vec![
+            MpvOp::cmd_async(&["seek", "0", "absolute+exact"]),
+            MpvOp::cmd_async(&["set", "pause", "no"]),
+        ]
+    );
+    let stay_paused_ops = machine
+        .reduce_pure_command(&Command::SetPaused(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stay_paused_ops,
+        vec![MpvOp::cmd_async(&["set", "pause", "yes"])]
+    );
+
+    // During normal playback, SetPaused sets mpv pause explicitly without toggling.
+    machine.state.ended = false;
+    assert_eq!(
+        machine
+            .reduce_pure_command(&Command::SetPaused(false))
+            .unwrap()
+            .unwrap(),
+        vec![MpvOp::cmd_async(&["set", "pause", "no"])]
+    );
+    assert_eq!(
+        machine
+            .reduce_pure_command(&Command::SetPaused(true))
+            .unwrap()
+            .unwrap(),
+        vec![MpvOp::cmd_async(&["set", "pause", "yes"])]
+    );
+
     // Explicit stop at EOF retains eof_paused in MediaSourceState::Idle so the next load unpauses.
     machine.transition_to_idle(false);
     assert!(matches!(

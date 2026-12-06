@@ -160,6 +160,7 @@ fn shape_frame(
             size,
             bold,
             color,
+            ..
         } = &cue.cue.content
         else {
             continue;
