@@ -5,6 +5,7 @@ use super::{
 use crate::json_error;
 use iris_api::v2::{
     CHUNK_LIMIT, Capability, ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role,
+    task::Task,
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::CancelToken;
@@ -17,6 +18,19 @@ use std::{
 };
 mod windows;
 
+pub(super) fn is_context_scoped_task(task: &Task) -> bool {
+    matches!(
+        task,
+        Task::StateRead { .. }
+            | Task::StateWrite { .. }
+            | Task::StateList { .. }
+            | Task::SecretRead { .. }
+            | Task::SecretWrite { .. }
+            | Task::BeginAuth { .. }
+            | Task::OpenAuth { .. }
+    )
+}
+
 pub(super) enum Message {
     Sweep,
     Closed {
@@ -26,6 +40,7 @@ pub(super) enum Message {
     Event {
         bytes: Vec<u8>,
         initialization: bool,
+        user_initiated: bool,
         request_cancel: Option<HttpCancel>,
         generation: Generation,
         window: Option<Id>,
@@ -38,6 +53,7 @@ pub(super) enum Message {
         result: Result<IoOutcome, ErrorCode>,
         generation: Generation,
         window: Option<Id>,
+        context_scoped: bool,
         request_cancel: Option<HttpCancel>,
         read: Option<Id>,
         _lease: TaskLease,
@@ -62,10 +78,29 @@ impl Message {
             _ => None,
         }
     }
+    pub(crate) fn is_context_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed {
+                context_scoped: true,
+                ..
+            }
+        )
+    }
+    pub(crate) fn is_user_initiated(&self) -> bool {
+        matches!(
+            self,
+            Self::Event {
+                user_initiated: true,
+                ..
+            }
+        )
+    }
 }
 struct WindowContext {
     generation: Generation,
     cancel: HttpCancel,
+    context_cancel: HttpCancel,
     ready: bool,
     _lease: Reservation,
 }
@@ -99,6 +134,7 @@ struct State {
     status: Status,
     generation: Generation,
     io_cancel: HttpCancel,
+    context_io_cancel: HttpCancel,
     events: VecDeque<Message>,
     completions: VecDeque<Message>,
     reads: BTreeMap<u64, ReadPending>,
@@ -154,6 +190,7 @@ impl Mailbox {
                 status: Status::Initializing,
                 generation,
                 io_cancel: HttpCancel::default(),
+                context_io_cancel: HttpCancel::default(),
                 events: VecDeque::new(),
                 completions: VecDeque::new(),
                 reads: BTreeMap::new(),
@@ -185,10 +222,20 @@ impl Mailbox {
         read.delivered = true;
         true
     }
+    #[cfg(test)]
     pub(crate) fn io_context(
         &self,
         read: Option<Id>,
         window: Option<Id>,
+    ) -> Result<IoContext, ErrorCode> {
+        self.io_context_scoped(read, window, false)
+    }
+
+    pub(crate) fn io_context_scoped(
+        &self,
+        read: Option<Id>,
+        window: Option<Id>,
+        context_scoped: bool,
     ) -> Result<IoContext, ErrorCode> {
         let state = self.lock();
         if self.cancel.is_cancelled() {
@@ -206,9 +253,14 @@ impl Mailbox {
             if !scope.ready {
                 return Err(ErrorCode::Backpressure);
             }
+            let parent = if context_scoped {
+                &scope.context_cancel
+            } else {
+                &scope.cancel
+            };
             return Ok(IoContext {
                 generation: scope.generation,
-                cancel: scope.cancel.child().map_err(|_| ErrorCode::Cancelled)?,
+                cancel: parent.child().map_err(|_| ErrorCode::Cancelled)?,
                 read: None,
             });
         }
@@ -217,7 +269,14 @@ impl Mailbox {
                 let read = state.reads.get(&id.0).ok_or(ErrorCode::Cancelled)?;
                 (&read.cancel, Some(read.lease.clone()))
             }
-            None => (&state.io_cancel, None),
+            None => (
+                if context_scoped {
+                    &state.context_io_cancel
+                } else {
+                    &state.io_cancel
+                },
+                None,
+            ),
         };
         Ok(IoContext {
             generation: state.generation,
@@ -249,6 +308,7 @@ impl Mailbox {
         state.events.push_back(Message::Event {
             bytes,
             initialization,
+            user_initiated: false,
             request_cancel: None,
             generation,
             window: None,
@@ -292,6 +352,7 @@ impl Mailbox {
         state.events.push_back(Message::Event {
             bytes,
             initialization: false,
+            user_initiated: false,
             request_cancel: None,
             generation,
             window: None,
@@ -344,7 +405,7 @@ impl Mailbox {
         self.changed.notify_one();
     }
     pub(crate) fn advance(&self, generation: Generation) -> Result<(), ErrorCode> {
-        let (cancel, reads) = {
+        let (cancel, context_cancel, reads) = {
             let mut state = self.lock();
             if self.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
@@ -363,17 +424,29 @@ impl Mailbox {
                 // version. Explicit revocation must use stop/seek cancellation.
                 return Ok(());
             }
+            let context_changed = generation.context != old.context;
+            let context_cancel = if context_changed {
+                Some(std::mem::take(&mut state.context_io_cancel))
+            } else {
+                None
+            };
             state
                 .events
                 .retain(|m| m.window().is_some() || matches!(m, Message::Event { read: None, .. }));
-            state.completions.retain(|m| m.window().is_some());
+            state
+                .completions
+                .retain(|m| m.window().is_some() || (!context_changed && m.is_context_scoped()));
             state.sweep = true;
             (
                 std::mem::take(&mut state.io_cancel),
+                context_cancel,
                 std::mem::take(&mut state.reads),
             )
         };
         cancel.cancel();
+        if let Some(context_cancel) = context_cancel {
+            context_cancel.cancel();
+        }
         self.executor.generation_changed(generation);
         for (_, read) in reads {
             read.slot.deliver(Err(ErrorCode::Cancelled));
@@ -385,7 +458,7 @@ impl Mailbox {
         if !self.cancel.cancel() {
             return;
         }
-        let (cancel, reads, window) = {
+        let (cancel, context_cancel, reads, window) = {
             let mut state = self.lock();
             state.status = Status::Stopping;
             state.events.clear();
@@ -393,13 +466,16 @@ impl Mailbox {
             state.closed.clear();
             (
                 std::mem::take(&mut state.io_cancel),
+                std::mem::take(&mut state.context_io_cancel),
                 std::mem::take(&mut state.reads),
                 state.window.take(),
             )
         };
         cancel.cancel();
+        context_cancel.cancel();
         if let Some((_, scope)) = window {
             scope.cancel.cancel();
+            scope.context_cancel.cancel();
         }
         for (_, read) in reads {
             read.slot.deliver(Err(ErrorCode::Cancelled));
@@ -476,6 +552,7 @@ impl Mailbox {
         state.events.push_back(Message::Event {
             bytes,
             initialization: false,
+            user_initiated: false,
             request_cancel: None,
             generation,
             read: Some(Id(request)),
@@ -550,6 +627,7 @@ impl Mailbox {
     pub(crate) fn validate_commands_detailed(
         &self,
         commands: &[HostCommand],
+        user_initiated: bool,
     ) -> Result<(), (ErrorCode, String)> {
         if self.role != Role::Control {
             return Err((
@@ -558,6 +636,12 @@ impl Mailbox {
             ));
         }
         for command in commands {
+            if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
+                return Err((
+                    ErrorCode::Denied,
+                    "CopyToClipboard 仅允许在用户主动交互事件中调用".to_owned(),
+                ));
+            }
             if !command.authorized(&self.grants) {
                 return Err((
                     ErrorCode::Denied,

@@ -156,7 +156,22 @@ impl Control {
                 role: Role::Control,
                 generation: Generation::default(),
                 capabilities: installed.grants.clone(),
-                features: BTreeSet::from(["window_scope".into(), "async_storage".into()]),
+                features: BTreeSet::from([
+                    "window_scope".into(),
+                    "async_storage".into(),
+                    "ui_shell_v1".into(),
+                    "ui_widgets_v2".into(),
+                    "ui_overlay_v2".into(),
+                    "playback_v2".into(),
+                    "queue_control".into(),
+                    "workspace_events".into(),
+                    "source_v2".into(),
+                    "inline_subtitle_blob".into(),
+                    "clipboard".into(),
+                    "state_list".into(),
+                    "subdomain_cookies".into(),
+                    "settings_command".into(),
+                ]),
                 snapshot: None,
             };
             actor.send(
@@ -179,6 +194,15 @@ impl Control {
             &installed.plugin_id,
             &format!("插件已加载 v{}", manifest.version),
         );
+        if !package.skipped_keys.is_empty() {
+            setup.resources.diagnostics.record_warning(
+                &installed.plugin_id,
+                &format!(
+                    "清单中存在未识别的主题扩展字段，已忽略: {}",
+                    package.skipped_keys.join(", ")
+                ),
+            );
+        }
         Ok(Self {
             control_id: Id(next_id()?),
             installed,

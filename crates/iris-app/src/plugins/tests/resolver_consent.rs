@@ -376,3 +376,233 @@ fn thumbnail_cache_and_view_timer_primitives_enforce_bounds_and_drop_safety() {
     assert!(fut.now_or_never().is_none());
     assert_eq!(dropped_ticks.get(), 0);
 }
+
+#[test]
+fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_benign_guide() {
+    use iris_api::{Color, OverlayNode};
+
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let opaque_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: vec![OverlayNode::Box {
+                x: 0.0,
+                y: 0.0,
+                w: 0.95,
+                h: 0.95,
+                fill: Some(Color::Dark),
+                border: None,
+                border_width: 0.0,
+                radius: 0.0,
+                opacity: 0.95,
+            }],
+        }],
+    })
+    .unwrap();
+    let guide_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: vec![OverlayNode::Grid {
+                cols: 3,
+                rows: 3,
+                color: Color::White,
+                opacity: 0.8,
+            }],
+        }],
+    })
+    .unwrap();
+
+    let opaque_wat = build_routed_wat(&[(b"cover_on", &opaque_reply)], &empty_reply);
+    let guide_wat = build_routed_wat(&[(b"guide_on", &guide_reply)], &empty_reply);
+    let opaque_zip = package_zip(
+        "demo.opaque",
+        &[Capability::UiOverlay],
+        &[CommandSpec {
+            id: "cover_on".into(),
+            title: "Cover".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &opaque_wat,
+    );
+    let guide_zip = package_zip(
+        "demo.guide",
+        &[Capability::UiOverlay],
+        &[CommandSpec {
+            id: "guide_on".into(),
+            title: "Guide".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &guide_wat,
+    );
+
+    let mut rig = AppRig::new("reset-opaque-escape", Vec::new());
+    rig.install_zip("demo.opaque", &opaque_zip);
+    rig.install_zip("demo.guide", &guide_zip);
+
+    for (pid, cmd) in [("demo.opaque", "cover_on"), ("demo.guide", "guide_on")] {
+        let _ = rig.ctrl.invoke_command(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+            },
+            pid,
+            cmd,
+            Instant::now(),
+        );
+    }
+    wait_until("both overlays published", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.overlay_nodes().count() == 2
+    });
+
+    let (disabled_ids, reset_out) = rig.ctrl.reset_theme_plugins_and_modals(
+        &mut rig.player,
+        &mut rig.store,
+        &mut rig.settings,
+        &mut rig.active_source,
+        Instant::now(),
+    );
+    assert!(reset_out.domain.overlay_changed);
+    assert_eq!(rig.ctrl.overlay_nodes().count(), 0);
+    // Only the hijacking opaque cover plugin is disabled; benign guide stays enabled!
+    assert_eq!(disabled_ids, vec!["demo.opaque".to_owned()]);
+    assert!(
+        rig.settings
+            .disabled_plugins
+            .iter()
+            .any(|d| d == "demo.opaque")
+    );
+    assert!(
+        !rig.settings
+            .disabled_plugins
+            .iter()
+            .any(|d| d == "demo.guide")
+    );
+    wait_until("opaque plugin disabled while guide remains enabled", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl
+            .list()
+            .iter()
+            .find(|p| p.id == "demo.opaque")
+            .is_some_and(|p| !p.enabled)
+            && rig
+                .ctrl
+                .list()
+                .iter()
+                .find(|p| p.id == "demo.guide")
+                .is_some_and(|p| p.enabled)
+    });
+}
+
+#[test]
+fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
+    use iris_api::StreamVariant;
+    use iris_api::v2::source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor};
+
+    use crate::plugins::dispatch::{
+        convert_owned_queue_items, owns_media_source, state_changed_meaningfully,
+    };
+    use crate::plugins::sources::prefer_fresh_stream_variants;
+
+    // 1. StateChanged dedup ignores position & cache_duration ticks, fires on real state diffs.
+    let base = PlaybackSnapshot {
+        position: 10.0,
+        cache_duration: 5.0,
+        volume: 80.0,
+        ..PlaybackSnapshot::default()
+    };
+    let mut only_pos_tick = base.clone();
+    only_pos_tick.position = 12.5;
+    only_pos_tick.cache_duration = 14.0;
+    assert!(!state_changed_meaningfully(&base, &only_pos_tick));
+
+    let mut volume_changed = only_pos_tick.clone();
+    volume_changed.volume = 120.0;
+    assert!(state_changed_meaningfully(&base, &volume_changed));
+
+    let mut aspect_changed = base.clone();
+    aspect_changed.aspect = Some("ratio16x9".into());
+    assert!(state_changed_meaningfully(&base, &aspect_changed));
+
+    // 2. OpenSourceEntry / QueueAdd caller-source ownership is strictly fail-closed.
+    let owned_desc = SourceDescriptor {
+        id: "main".into(),
+        name: "Main".into(),
+        ..SourceDescriptor::default()
+    };
+    let other_desc = SourceDescriptor {
+        id: "secret".into(),
+        name: "Secret".into(),
+        ..SourceDescriptor::default()
+    };
+    let sources = vec![
+        ("plugin.a", "Plugin A", &owned_desc),
+        ("plugin.b", "Plugin B", &other_desc),
+    ];
+    assert!(owns_media_source(&sources, "plugin.a", "main"));
+    assert!(!owns_media_source(&sources, "plugin.a", "secret"));
+
+    let ok_items = convert_owned_queue_items(
+        &sources,
+        "plugin.a",
+        vec![PlaylistEntry {
+            source_id: "main".into(),
+            entry_id: "ep1".into(),
+            title: "EP 1".into(),
+            kind: Some(SourceEntryKind::Video),
+            duration: None,
+            subtitle: None,
+        }],
+    );
+    assert_eq!(ok_items.as_ref().map(Vec::len), Some(1));
+    // Mixed list containing a foreign source_id fails closed completely.
+    let cross_plugin = convert_owned_queue_items(
+        &sources,
+        "plugin.a",
+        vec![
+            PlaylistEntry {
+                source_id: "main".into(),
+                entry_id: "ep1".into(),
+                title: "EP 1".into(),
+                kind: None,
+                duration: None,
+                subtitle: None,
+            },
+            PlaylistEntry {
+                source_id: "secret".into(),
+                entry_id: "steal".into(),
+                title: "Stolen".into(),
+                kind: None,
+                duration: None,
+                subtitle: None,
+            },
+        ],
+    );
+    assert!(cross_plugin.is_none());
+
+    // 3. Fresh stream_variants take precedence over stale browse-page entry_variants.
+    let fresh = vec![StreamVariant {
+        id: "4k".into(),
+        label: "4K HDR".into(),
+    }];
+    let stale = vec![StreamVariant {
+        id: "720p".into(),
+        label: "720p".into(),
+    }];
+    assert_eq!(
+        prefer_fresh_stream_variants(fresh.clone(), stale.clone()),
+        fresh
+    );
+    assert_eq!(
+        prefer_fresh_stream_variants(Vec::new(), stale.clone()),
+        stale
+    );
+}

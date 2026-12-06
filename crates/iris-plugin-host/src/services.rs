@@ -179,6 +179,28 @@ impl ControlServices {
             .retain(|s| !s.network.is_quiescent() || !s.files.is_quiescent());
     }
 
+    fn check_window_context(
+        &self,
+        window: Option<Id>,
+        generation: Generation,
+    ) -> Result<(), ErrorCode> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return Err(ErrorCode::Cancelled);
+        }
+        if let Some(id) = window {
+            let (_, scope) = state
+                .active
+                .as_ref()
+                .filter(|(active_id, _)| *active_id == id)
+                .ok_or(ErrorCode::StaleHandle)?;
+            if scope.generation.context != generation.context {
+                return Err(ErrorCode::StaleHandle);
+            }
+        }
+        Ok(())
+    }
+
     fn window_executors(
         &self,
         window: Option<Id>,
@@ -215,13 +237,19 @@ impl Executor for ControlServices {
         if context.owner != self.owner || context.role != Role::Control {
             return Err(ErrorCode::Denied);
         }
-        let (network, files) = self.window_executors(context.window, Some(context.generation))?;
         match &task {
             Task::StateRead { .. }
             | Task::StateWrite { .. }
             | Task::StateList { .. }
             | Task::SecretRead { .. }
-            | Task::SecretWrite { .. } => self.storage.prepare(task, blobs, context),
+            | Task::SecretWrite { .. } => {
+                self.check_window_context(context.window, context.generation)?;
+                self.storage.prepare(task, blobs, context)
+            }
+            Task::BeginAuth { .. } | Task::OpenAuth { .. } => {
+                self.check_window_context(context.window, context.generation)?;
+                self.auth.prepare(task, blobs, context)
+            }
             Task::OriginLookup { .. }
             | Task::HttpStart { .. }
             | Task::HttpRead { .. }
@@ -231,14 +259,18 @@ impl Executor for ControlServices {
             | Task::WsWrite { .. }
             | Task::TcpConnect { .. }
             | Task::TcpRead { .. }
-            | Task::TcpWrite { .. } => network.prepare(task, blobs, context),
-            Task::BeginAuth { .. } | Task::OpenAuth { .. } => {
-                self.auth.prepare(task, blobs, context)
+            | Task::TcpWrite { .. } => {
+                let (network, _) =
+                    self.window_executors(context.window, Some(context.generation))?;
+                network.prepare(task, blobs, context)
             }
             Task::HashCurrentMedia { .. }
             | Task::ArtifactBegin { .. }
             | Task::ArtifactWrite { .. }
-            | Task::ArtifactRead { .. } => files.prepare(task, blobs, context),
+            | Task::ArtifactRead { .. } => {
+                let (_, files) = self.window_executors(context.window, Some(context.generation))?;
+                files.prepare(task, blobs, context)
+            }
         }
     }
 

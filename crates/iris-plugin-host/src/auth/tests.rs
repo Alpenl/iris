@@ -249,3 +249,83 @@ fn expired_auth_is_not_opened_and_query_rejects_ambiguous_encoding() {
         Err(ErrorCode::StaleHandle)
     ));
 }
+
+#[test]
+fn auth_transaction_survives_media_switch_and_cancels_on_context_change() {
+    let (auth, _network, ledger, _browser) = setup();
+    let pool = IoPool::new().unwrap();
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_ctx = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+    let (tx, rx) = mpsc::sync_channel(4);
+    auth.open_window(
+        Id(7),
+        gen0,
+        Arc::new(move |_, _, url| {
+            tx.try_send(url.to_owned())
+                .map_err(|_| ErrorCode::Backpressure)
+        }),
+    );
+    let mut ctx0 = context(&ledger);
+    ctx0.window = Some(Id(7));
+    ctx0.generation = gen0;
+    let value = start(
+        &pool,
+        auth.prepare(
+            Task::BeginAuth {
+                callback_path: "/oauth/cb".into(),
+                issuer: None,
+            },
+            &BTreeMap::new(),
+            ctx0,
+        )
+        .unwrap(),
+    )
+    .recv_timeout(Duration::from_secs(2))
+    .unwrap()
+    .unwrap()
+    .value;
+
+    // Switching media (same context) keeps the transaction alive and openable.
+    auth.window_changed(Id(7), Some(gen_next_media));
+    let mut ctx1 = context(&ledger);
+    ctx1.window = Some(Id(7));
+    ctx1.generation = gen_next_media;
+    let pending = start(
+        &pool,
+        auth.prepare(open_task(&value), &BTreeMap::new(), ctx1)
+            .unwrap(),
+    );
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+
+    // Another media switch while waiting for browser callback still keeps it alive.
+    auth.window_changed(
+        Id(7),
+        Some(Generation {
+            media: Id(3),
+            seek: Id(0),
+            context: Id(1),
+        }),
+    );
+    assert!(pending.try_recv().is_err());
+
+    // Context change cancels the pending OAuth transaction.
+    auth.window_changed(Id(7), Some(gen_next_ctx));
+    assert!(matches!(
+        pending.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Err(ErrorCode::Cancelled)
+    ));
+    released(&ledger);
+}

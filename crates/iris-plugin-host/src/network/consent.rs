@@ -22,7 +22,8 @@ use std::{
     time::Duration,
 };
 
-const MAX_RECORD: usize = 64 << 10;
+const MAX_RECORD: usize = 128 << 10;
+const MAX_ORIGINS: usize = super::grant::MAX_CONFIRMED_ORIGINS;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedOrigin {
@@ -103,7 +104,10 @@ impl OriginStore {
             .read_to_end(&mut bytes)
             .map_err(|_| ErrorCode::IoError)?;
         let record: Record = bounded_json::decode(&bytes, MAX_RECORD).map_err(json_error)?;
-        if record.schema != 1 || record.installation != self.owner || record.entries.len() > 16 {
+        if record.schema != 1
+            || record.installation != self.owner
+            || record.entries.len() > MAX_ORIGINS
+        {
             return Err(ErrorCode::InvalidArgument);
         }
         for (key, entry) in &record.entries {
@@ -214,7 +218,7 @@ impl OriginStore {
         if record.entries.get(&review.origin) != review.previous.as_ref() {
             return Err(ErrorCode::StaleHandle);
         }
-        if record.entries.len() >= 16 && !record.entries.contains_key(&review.origin) {
+        if record.entries.len() >= MAX_ORIGINS && !record.entries.contains_key(&review.origin) {
             return Err(ErrorCode::QuotaExceeded);
         }
         record.entries.insert(

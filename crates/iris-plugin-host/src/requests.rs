@@ -222,7 +222,7 @@ impl SourceRequests {
         owner: &str,
         id: Id,
         generation: Id,
-        page: SourcePage,
+        mut page: SourcePage,
     ) -> Result<AcceptedPage, ErrorCode> {
         super::validation::page(&page)?;
         let request = self.checked(owner, id, generation)?;
@@ -232,9 +232,11 @@ impl SourceRequests {
         let (view, cursor) = (*view, cursor.clone());
         let append = cursor.is_some();
         let state = self.views.get_mut(&view).ok_or(ErrorCode::StaleHandle)?;
+        let canonicalize_root =
+            !append && state.target.folder.is_none() && page.folder_id.is_some();
         if state.pending != Some(id)
             || state.target.source != page.source_id
-            || state.target.folder != page.folder_id
+            || (!canonicalize_root && state.target.folder != page.folder_id)
         {
             return Err(ErrorCode::Denied);
         }
@@ -245,15 +247,14 @@ impl SourceRequests {
         {
             return Err(ErrorCode::InvalidArgument);
         }
+        // Gracefully deduplicate repeated entry IDs (within a page or across overlapping pages)
+        // rather than quarantining the plugin on dynamic/paginated feeds.
+        let mut seen_in_page = BTreeSet::new();
+        page.entries.retain(|entry| {
+            !state.entries.contains(&entry.id) && seen_in_page.insert(entry.id.clone())
+        });
         if state.entries.len() + page.entries.len() > 10_000 {
             return Err(ErrorCode::QuotaExceeded);
-        }
-        if page
-            .entries
-            .iter()
-            .any(|entry| state.entries.contains(&entry.id))
-        {
-            return Err(ErrorCode::InvalidArgument);
         }
         let estimated = estimate_page_bytes(&page)?;
         let lease = self
@@ -266,6 +267,9 @@ impl SourceRequests {
             .sum::<usize>()
             + page.next_page.as_ref().map_or(0, |s| s.len() + 128);
         state._lease.extend(&[(Resource::HostBytes, cost as u64)])?;
+        if canonicalize_root {
+            state.target.folder = page.folder_id.clone();
+        }
         state
             .entries
             .extend(page.entries.iter().map(|entry| entry.id.clone()));
@@ -390,7 +394,16 @@ fn estimate_page_bytes(page: &SourcePage) -> Result<u64, ErrorCode> {
             .saturating_add(160)
             .saturating_add(entry.id.len())
             .saturating_add(entry.name.len())
-            .saturating_add(entry.subtitle.as_ref().map_or(0, String::len));
+            .saturating_add(entry.subtitle.as_ref().map_or(0, String::len))
+            .saturating_add(entry.badge.as_ref().map_or(0, String::len))
+            .saturating_add(entry.description.as_ref().map_or(0, String::len));
+        for action in &entry.actions {
+            total = total
+                .saturating_add(32)
+                .saturating_add(action.id.len())
+                .saturating_add(action.label.len())
+                .saturating_add(action.icon.as_ref().map_or(0, String::len));
+        }
         for v in &entry.variants {
             total = total
                 .saturating_add(32)
@@ -422,6 +435,15 @@ fn estimate_page_bytes(page: &SourcePage) -> Result<u64, ErrorCode> {
                 .saturating_add(opt.value.len())
                 .saturating_add(opt.label.len());
         }
+        if total > iris_api::v2::MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+    }
+    for crumb in &page.breadcrumbs {
+        total = total
+            .saturating_add(32)
+            .saturating_add(crumb.label.len())
+            .saturating_add(crumb.folder_id.as_ref().map_or(0, String::len));
         if total > iris_api::v2::MESSAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }

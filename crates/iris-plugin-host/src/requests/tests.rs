@@ -62,11 +62,6 @@ fn pages_require_owner_view_generation_and_exact_cursor_without_overwriting_on_r
             .accept_page("install-a", second.id, Id(1), page("two", Some("p2")))
             .is_err()
     );
-    assert!(
-        table
-            .accept_page("install-a", second.id, Id(1), page("one", None))
-            .is_err()
-    );
     let mut wrong = page("two", None);
     wrong.folder_id = Some("/private".into());
     assert!(
@@ -74,10 +69,19 @@ fn pages_require_owner_view_generation_and_exact_cursor_without_overwriting_on_r
             .accept_page("install-a", second.id, Id(1), wrong)
             .is_err()
     );
+    let mut overlapping = page("one", None);
+    overlapping
+        .entries
+        .push(page("two", None).entries.remove(0));
+    overlapping
+        .entries
+        .push(page("two", None).entries.remove(0));
     let second_page = table
-        .accept_page("install-a", second.id, Id(1), page("two", None))
+        .accept_page("install-a", second.id, Id(1), overlapping)
         .unwrap();
     assert!(second_page.append);
+    assert_eq!(second_page.page.entries.len(), 1);
+    assert_eq!(second_page.page.entries[0].id, "two");
     assert!(
         table
             .accept_page("install-a", second.id, Id(1), page("three", None))
@@ -113,5 +117,50 @@ fn closing_a_view_cancels_in_flight_requests_and_keeps_actual_worker_reservation
             .is_err()
     );
     drop(old);
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}
+
+#[test]
+fn root_browse_canonicalizes_folder_id_and_deduplicates_duplicate_only_page() {
+    let ledger = Ledger::default();
+    let mut table = SourceRequests::new(ledger.clone());
+    let root_target = BrowseTarget {
+        source: "nas".into(),
+        folder: None,
+        query: None,
+        filters: BTreeMap::new(),
+    };
+    let (view, first) = table.open_view("install-a", Id(1), root_target).unwrap();
+    let mut p1 = page("ep1", Some("cursor-2"));
+    p1.folder_id = Some("/".into());
+    let accepted1 = table.accept_page("install-a", first.id, Id(1), p1).unwrap();
+    assert!(!accepted1.append);
+    assert_eq!(
+        table.target("install-a", view).unwrap().folder.as_deref(),
+        Some("/")
+    );
+
+    let second = table.next_page("install-a", view, "cursor-2").unwrap();
+    let mut wrong_folder = page("ep2", None);
+    wrong_folder.folder_id = Some("/other".into());
+    assert_eq!(
+        table
+            .accept_page("install-a", second.id, Id(1), wrong_folder)
+            .err(),
+        Some(ErrorCode::Denied)
+    );
+
+    // Duplicate-only page is gracefully accepted with empty deduplicated entries.
+    let mut dup_only = page("ep1", None);
+    dup_only.folder_id = Some("/".into());
+    let accepted2 = table
+        .accept_page("install-a", second.id, Id(1), dup_only)
+        .unwrap();
+    assert!(accepted2.append);
+    assert!(accepted2.page.entries.is_empty());
+
+    table.close_view("install-a", view).unwrap();
+    drop((first, second, accepted1, accepted2, table));
+    assert_eq!(ledger.used(None, Resource::Handle), 0);
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
 }

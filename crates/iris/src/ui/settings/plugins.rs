@@ -621,6 +621,29 @@ fn render_detail_header(
     } else {
         None
     };
+    let settings_btn = if enabled && matches!(f.info.status, PluginStatus::Ready) {
+        f.manifest
+            .and_then(|mf| mf.settings_command_id.clone())
+            .map(|cmd_id| {
+                let pid = f.info.id.clone();
+                button(
+                    "plugin-detail-settings",
+                    s_ws::plugin_settings_btn(loc),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.overlays.settings_open = false;
+                    this.invoke_plugin_command(&pid, &cmd_id, w, cx);
+                    this.notify_ui(cx);
+                }))
+                .into_any_element()
+            })
+    } else {
+        None
+    };
+    let has_actions_row = settings_btn.is_some() || dev_reload.is_some();
 
     surface_card(10., t)
         .p(px(12.))
@@ -711,7 +734,13 @@ fn render_detail_header(
                     .child(desc.to_owned()),
             )
         })
-        .when_some(dev_reload, |d, chip| d.child(hstack(6.).child(chip)))
+        .when(has_actions_row, |d| {
+            d.child(
+                hstack(6.)
+                    .when_some(settings_btn, |row, btn| row.child(btn))
+                    .when_some(dev_reload, |row, chip| row.child(chip)),
+            )
+        })
         .into_any_element()
 }
 

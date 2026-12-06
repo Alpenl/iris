@@ -305,6 +305,17 @@ impl DiagnosticsStore {
         );
     }
 
+    pub(crate) fn record_warning(&self, plugin_id: &str, message: &str) {
+        self.record(
+            plugin_id,
+            LogLevel::Warn,
+            DiagnosticSource::Lifecycle,
+            None,
+            message,
+            false,
+        );
+    }
+
     pub(crate) fn clear(&self, plugin_id: &str) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(buf) = state.plugins.get_mut(plugin_id) {

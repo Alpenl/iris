@@ -131,10 +131,14 @@ impl WorkbenchController {
     }
 
     pub fn ensure_docked_directory_open(&mut self) -> Option<WorkbenchDomainChanges> {
-        if self.settings.directory_open {
+        self.set_docked_directory_open(true)
+    }
+
+    pub fn set_docked_directory_open(&mut self, open: bool) -> Option<WorkbenchDomainChanges> {
+        if self.settings.directory_open == open {
             return None;
         }
-        self.settings.directory_open = true;
+        self.settings.directory_open = open;
         self.save_settings();
         Some(WorkbenchDomainChanges::layout())
     }
@@ -165,17 +169,24 @@ impl WorkbenchController {
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.settings.always_on_top = !self.settings.always_on_top;
+        let next = !self.settings.always_on_top;
+        let changes = self
+            .set_always_on_top(next)
+            .unwrap_or_else(WorkbenchDomainChanges::empty);
+        (next, changes)
+    }
+
+    pub fn set_always_on_top(&mut self, pinned: bool) -> Option<WorkbenchDomainChanges> {
+        if self.settings.always_on_top == pinned {
+            return None;
+        }
+        self.settings.always_on_top = pinned;
         self.save_settings();
-        let pinned = self.settings.always_on_top;
-        (
-            pinned,
-            WorkbenchDomainChanges {
-                changed: true,
-                always_on_top_changed: Some(pinned),
-                ..WorkbenchDomainChanges::empty()
-            },
-        )
+        Some(WorkbenchDomainChanges {
+            changed: true,
+            always_on_top_changed: Some(pinned),
+            ..WorkbenchDomainChanges::empty()
+        })
     }
 
     pub fn set_osd_anchor(&mut self, anchor: OsdAnchor) -> WorkbenchDomainChanges {

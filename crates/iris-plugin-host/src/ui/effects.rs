@@ -6,11 +6,16 @@ use crate::{
     overlay::OverlayFrame,
 };
 use iris_api::v2::{
-    ErrorCode, Generation, HostCommand,
+    AspectMode as ApiAspectMode, AudioChannelsMode as ApiAudioChannelsMode,
+    AudioEqPreset as ApiAudioEqPreset, DeinterlaceMode as ApiDeinterlaceMode, ErrorCode,
+    Generation, HostCommand, QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
     enhance::{HeatRange, SkipRange},
+    source::PlaylistEntry,
 };
 use iris_core::{
-    player::{Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter},
+    catalog::{QueueOrder, SidebarMode},
+    player::{AspectMode, Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter},
+    settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode},
     store::AnnotationSnapshot,
 };
 use std::{sync::Arc, time::Duration};
@@ -38,13 +43,60 @@ impl EnhancementRequest {
 /// Application-facing typed plugin action surfaced by [`super::WindowSession::poll`].
 pub enum ActionKind {
     Player(PlayerCommand),
-    StepQueue { delta: isize },
+    StopPlayback,
+    StepQueue {
+        delta: isize,
+    },
     ToggleFavorite,
     CycleAspect,
     TakeScreenshot,
     ToggleFullscreen,
-    ShowToast { message: String },
-    RefreshSource { source_id: String },
+    SetAlwaysOnTop {
+        enabled: bool,
+    },
+    QueueRemove {
+        index: u32,
+    },
+    QueueClear,
+    QueuePlayIndex {
+        index: u32,
+    },
+    SetQueueOrder {
+        order: QueueOrder,
+    },
+    OpenSourceEntry {
+        source_id: String,
+        entry_id: String,
+        variant: Option<String>,
+        title: Option<String>,
+    },
+    OpenSourceFolder {
+        source_id: String,
+        folder_id: Option<String>,
+    },
+    QueueAdd {
+        items: Vec<PlaylistEntry>,
+        play_next: bool,
+    },
+    SwitchVariant {
+        variant_id: String,
+    },
+    ShowToast {
+        message: String,
+    },
+    ShowOsd {
+        message: String,
+    },
+    FocusSidebar {
+        open: Option<bool>,
+        mode: Option<SidebarMode>,
+    },
+    CopyToClipboard {
+        text: String,
+    },
+    RefreshSource {
+        source_id: String,
+    },
     Enhancement(EnhancementRequest),
 }
 
@@ -76,6 +128,59 @@ impl WindowAction {
     }
 }
 
+fn map_aspect_mode(mode: ApiAspectMode) -> AspectMode {
+    match mode {
+        ApiAspectMode::Original => AspectMode::Original,
+        ApiAspectMode::Ratio16x9 => AspectMode::Ratio16x9,
+        ApiAspectMode::Ratio4x3 => AspectMode::Ratio4x3,
+        ApiAspectMode::Ratio21x9 => AspectMode::Ratio21x9,
+        ApiAspectMode::FillCrop => AspectMode::FillCrop,
+    }
+}
+
+fn map_audio_eq_preset(preset: ApiAudioEqPreset) -> AudioEqPreset {
+    match preset {
+        ApiAudioEqPreset::Flat => AudioEqPreset::Flat,
+        ApiAudioEqPreset::Voice => AudioEqPreset::Voice,
+        ApiAudioEqPreset::BassBoost => AudioEqPreset::BassBoost,
+        ApiAudioEqPreset::Cinema => AudioEqPreset::Cinema,
+        ApiAudioEqPreset::LateNight => AudioEqPreset::LateNight,
+    }
+}
+
+fn map_audio_channels(mode: ApiAudioChannelsMode) -> AudioChannelsMode {
+    match mode {
+        ApiAudioChannelsMode::AutoSafe => AudioChannelsMode::AutoSafe,
+        ApiAudioChannelsMode::Stereo => AudioChannelsMode::Stereo,
+        ApiAudioChannelsMode::Mono => AudioChannelsMode::Mono,
+    }
+}
+
+fn map_deinterlace_mode(mode: ApiDeinterlaceMode) -> DeinterlaceMode {
+    match mode {
+        ApiDeinterlaceMode::Auto => DeinterlaceMode::Auto,
+        ApiDeinterlaceMode::Yes => DeinterlaceMode::Yes,
+        ApiDeinterlaceMode::No => DeinterlaceMode::No,
+    }
+}
+
+fn map_queue_order(order: ApiQueueOrder) -> QueueOrder {
+    match order {
+        ApiQueueOrder::Sequential => QueueOrder::Sequential,
+        ApiQueueOrder::RepeatAll => QueueOrder::RepeatAll,
+        ApiQueueOrder::Shuffle => QueueOrder::Shuffle,
+    }
+}
+
+fn map_sidebar_tab(tab: ApiSidebarTab) -> SidebarMode {
+    match tab {
+        ApiSidebarTab::Files => SidebarMode::Files,
+        ApiSidebarTab::Sources => SidebarMode::Sources,
+        ApiSidebarTab::Queue => SidebarMode::Queue,
+        ApiSidebarTab::Plugins => SidebarMode::Plugins,
+    }
+}
+
 pub(super) fn classify_command(
     binding: &Arc<Binding>,
     update: &Arc<Update>,
@@ -83,12 +188,26 @@ pub(super) fn classify_command(
 ) -> Option<WindowAction> {
     let kind = match &update.commands[index] {
         HostCommand::TogglePlayback => ActionKind::Player(PlayerCommand::TogglePlayback),
+        HostCommand::SetPaused { paused } => ActionKind::Player(PlayerCommand::SetPaused(*paused)),
+        HostCommand::StopPlayback => ActionKind::StopPlayback,
         HostCommand::SeekRelative { seconds } => {
             ActionKind::Player(PlayerCommand::SeekRelative(*seconds))
         }
         HostCommand::SeekAbsolute { seconds } => {
             ActionKind::Player(PlayerCommand::SeekAbsolute(*seconds))
         }
+        HostCommand::SeekPercent { percent } => {
+            ActionKind::Player(PlayerCommand::SeekPercent(*percent))
+        }
+        HostCommand::FrameStep => ActionKind::Player(PlayerCommand::FrameStep),
+        HostCommand::FrameBackStep => ActionKind::Player(PlayerCommand::FrameBackStep),
+        HostCommand::NextChapter => ActionKind::Player(PlayerCommand::NextChapter),
+        HostCommand::PrevChapter => ActionKind::Player(PlayerCommand::PrevChapter),
+        HostCommand::SelectChapter { index } => {
+            ActionKind::Player(PlayerCommand::SelectChapter(*index as usize))
+        }
+        HostCommand::SubSeekPrev => ActionKind::Player(PlayerCommand::SubSeekPrev),
+        HostCommand::SubSeekNext => ActionKind::Player(PlayerCommand::SubSeekNext),
         HostCommand::SetSpeed { speed } => ActionKind::Player(PlayerCommand::SetSpeed(*speed)),
         HostCommand::SetVolume { volume } => ActionKind::Player(PlayerCommand::SetVolume(*volume)),
         HostCommand::ToggleMute => ActionKind::Player(PlayerCommand::ToggleMute),
@@ -100,20 +219,107 @@ pub(super) fn classify_command(
         HostCommand::SelectSubtitleTrack { id } => {
             ActionKind::Player(PlayerCommand::SelectSubtitle(*id))
         }
+        HostCommand::SelectSecondarySubtitleTrack { id } => {
+            ActionKind::Player(PlayerCommand::SelectSecondarySubtitle(*id))
+        }
         HostCommand::SelectAudioTrack { id } => ActionKind::Player(PlayerCommand::SelectAudio(*id)),
         HostCommand::ToggleSubtitles => ActionKind::Player(PlayerCommand::ToggleSubtitles),
+        HostCommand::ToggleSecondarySubtitles => {
+            ActionKind::Player(PlayerCommand::ToggleSecondarySubtitles)
+        }
         HostCommand::SetSubtitleDelay { seconds } => {
             ActionKind::Player(PlayerCommand::SetSubDelay(*seconds))
         }
+        HostCommand::SetSubtitlePosition { pos } => {
+            ActionKind::Player(PlayerCommand::SetSubPos(*pos))
+        }
+        HostCommand::SetAudioDelay { seconds } => {
+            ActionKind::Player(PlayerCommand::SetAudioDelay(*seconds))
+        }
+        HostCommand::SetAudioEqPreset { preset } => ActionKind::Player(
+            PlayerCommand::SetAudioEqPreset(map_audio_eq_preset(*preset)),
+        ),
+        HostCommand::SetAudioChannels { channels } => ActionKind::Player(
+            PlayerCommand::SetAudioChannels(map_audio_channels(*channels)),
+        ),
+        HostCommand::SetLoop { enabled } => ActionKind::Player(PlayerCommand::SetLoop(*enabled)),
         HostCommand::CycleAspect => ActionKind::CycleAspect,
+        HostCommand::SetAspect { mode } => {
+            ActionKind::Player(PlayerCommand::SetAspect(map_aspect_mode(*mode)))
+        }
+        HostCommand::RotateMedia { delta_deg } => {
+            ActionKind::Player(PlayerCommand::RotateMedia(i64::from(*delta_deg)))
+        }
+        HostCommand::ToggleHFlip => ActionKind::Player(PlayerCommand::ToggleHFlip),
+        HostCommand::ToggleVFlip => ActionKind::Player(PlayerCommand::ToggleVFlip),
+        HostCommand::SetVideoEq {
+            brightness,
+            contrast,
+            saturation,
+            gamma,
+        } => ActionKind::Player(PlayerCommand::SetVideoEq {
+            brightness: i64::from(*brightness),
+            contrast: i64::from(*contrast),
+            saturation: i64::from(*saturation),
+            gamma: i64::from(*gamma),
+        }),
+        HostCommand::ResetVideoEq => ActionKind::Player(PlayerCommand::ResetVideoEq),
+        HostCommand::SetDeinterlace { mode } => {
+            ActionKind::Player(PlayerCommand::SetDeinterlace(map_deinterlace_mode(*mode)))
+        }
         HostCommand::TakeScreenshot => ActionKind::TakeScreenshot,
         HostCommand::ToggleFullscreen => ActionKind::ToggleFullscreen,
+        HostCommand::SetAlwaysOnTop { enabled } => ActionKind::SetAlwaysOnTop { enabled: *enabled },
         HostCommand::OpenNext => ActionKind::StepQueue { delta: 1 },
         HostCommand::OpenPrevious => ActionKind::StepQueue { delta: -1 },
         HostCommand::ToggleFavorite => ActionKind::ToggleFavorite,
+        HostCommand::QueueRemove { index } => ActionKind::QueueRemove { index: *index },
+        HostCommand::QueueClear => ActionKind::QueueClear,
+        HostCommand::QueuePlayIndex { index } => ActionKind::QueuePlayIndex { index: *index },
+        HostCommand::SetQueueOrder { order } => ActionKind::SetQueueOrder {
+            order: map_queue_order(*order),
+        },
+        HostCommand::OpenSourceEntry {
+            source_id,
+            entry_id,
+            variant,
+            title,
+        } => ActionKind::OpenSourceEntry {
+            source_id: source_id.clone(),
+            entry_id: entry_id.clone(),
+            variant: variant.clone(),
+            title: title.clone(),
+        },
+        HostCommand::OpenSourceFolder {
+            source_id,
+            folder_id,
+        } => ActionKind::OpenSourceFolder {
+            source_id: source_id.clone(),
+            folder_id: folder_id.clone(),
+        },
+        HostCommand::QueueAdd { items, play_next } => ActionKind::QueueAdd {
+            items: items.clone(),
+            play_next: *play_next,
+        },
+        HostCommand::SwitchVariant { variant_id } => ActionKind::SwitchVariant {
+            variant_id: variant_id.clone(),
+        },
         HostCommand::ShowToast { message } => ActionKind::ShowToast {
             message: message.clone(),
         },
+        HostCommand::ShowOsd { message } => ActionKind::ShowOsd {
+            message: message.clone(),
+        },
+        HostCommand::FocusSidebar { open, mode } => ActionKind::FocusSidebar {
+            open: *open,
+            mode: mode.map(map_sidebar_tab),
+        },
+        HostCommand::CopyToClipboard { text } => {
+            if !update.user_initiated {
+                return None;
+            }
+            ActionKind::CopyToClipboard { text: text.clone() }
+        }
         HostCommand::RefreshSource { source_id } => ActionKind::RefreshSource {
             source_id: source_id.clone(),
         },
@@ -135,56 +341,19 @@ pub(super) fn classify_command(
         // Applied to UI slots by `Slots::apply` before this is consulted.
         HostCommand::SetSidebar { .. }
         | HostCommand::SetStatus { .. }
+        | HostCommand::SetStatuses { .. }
         | HostCommand::SetOverlay { .. }
         | HostCommand::SetToolbar { .. }
         | HostCommand::OpenModal { .. }
         | HostCommand::CloseModal { .. }
         | HostCommand::SetTheme { .. } => return None,
-        // Consumed by the runtime / hub (catalog, stream requests, logging),
-        // or protocol-v2 additive commands wired in Batch P2.
+        // Consumed by the runtime / hub (catalog, stream requests, consent, logging).
         HostCommand::SetSources { .. }
         | HostCommand::ProvideSourcePage { .. }
         | HostCommand::ResolveStream { .. }
         | HostCommand::SourceError { .. }
         | HostCommand::RequestOrigin { .. }
-        | HostCommand::Log { .. }
-        | HostCommand::SetPaused { .. }
-        | HostCommand::StopPlayback
-        | HostCommand::SeekPercent { .. }
-        | HostCommand::FrameStep
-        | HostCommand::FrameBackStep
-        | HostCommand::NextChapter
-        | HostCommand::PrevChapter
-        | HostCommand::SelectChapter { .. }
-        | HostCommand::SubSeekPrev
-        | HostCommand::SubSeekNext
-        | HostCommand::SelectSecondarySubtitleTrack { .. }
-        | HostCommand::ToggleSecondarySubtitles
-        | HostCommand::SetSubtitlePosition { .. }
-        | HostCommand::SetAudioDelay { .. }
-        | HostCommand::SetAudioEqPreset { .. }
-        | HostCommand::SetAudioChannels { .. }
-        | HostCommand::SetLoop { .. }
-        | HostCommand::SetAspect { .. }
-        | HostCommand::RotateMedia { .. }
-        | HostCommand::ToggleHFlip
-        | HostCommand::ToggleVFlip
-        | HostCommand::SetVideoEq { .. }
-        | HostCommand::ResetVideoEq
-        | HostCommand::SetDeinterlace { .. }
-        | HostCommand::SetAlwaysOnTop { .. }
-        | HostCommand::QueueRemove { .. }
-        | HostCommand::QueueClear
-        | HostCommand::QueuePlayIndex { .. }
-        | HostCommand::SetQueueOrder { .. }
-        | HostCommand::OpenSourceEntry { .. }
-        | HostCommand::OpenSourceFolder { .. }
-        | HostCommand::QueueAdd { .. }
-        | HostCommand::SwitchVariant { .. }
-        | HostCommand::ShowOsd { .. }
-        | HostCommand::FocusSidebar { .. }
-        | HostCommand::SetStatuses { .. }
-        | HostCommand::CopyToClipboard { .. } => return None,
+        | HostCommand::Log { .. } => return None,
     };
     Some(WindowAction {
         plugin_id: binding.installed.plugin_id.clone(),

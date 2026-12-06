@@ -101,3 +101,63 @@ fn preview_and_rejected_reserved_package_do_not_register_redaction() {
         assert_eq!(iris_core::logging::redact_text(&sample), sample);
     }
 }
+
+#[test]
+fn manifest_ignores_unknown_theme_cosmetic_keys_with_warning_while_rejecting_chrome_and_smuggling()
+{
+    let future_theme = br##"{
+        "id": "test.future_theme",
+        "name": "Future Theme",
+        "version": "1.0.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "name": "Future",
+            "future_palette_hint": "#112233",
+            "shell": {
+                "titlebar": "hidden",
+                "future_shell_flag": true
+            }
+        }
+    }"##;
+    let bytes = archive(&[("plugin.json", future_theme)]);
+    let pkg = Package::from_zip(&bytes, Provenance::User).unwrap();
+    assert!(!pkg.skipped_keys.is_empty());
+    assert!(
+        pkg.skipped_keys
+            .iter()
+            .any(|k| k.contains("future_palette_hint"))
+    );
+    assert!(
+        pkg.skipped_keys
+            .iter()
+            .any(|k| k.contains("future_shell_flag"))
+    );
+
+    // Removed top-level `chrome` field and arbitrary unknown security fields stay strictly rejected.
+    let legacy_chrome = br#"{
+        "id": "test.legacy_chrome",
+        "name": "Legacy",
+        "version": "1.0.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "chrome": { "floating_dock": true }
+    }"#;
+    let bytes = archive(&[("plugin.json", legacy_chrome), ("plugin.wasm", b"wasm")]);
+    assert!(Package::from_zip(&bytes, Provenance::User).is_err());
+
+    let unknown_top = br#"{
+        "id": "test.unknown_top",
+        "name": "Unknown",
+        "version": "1.0.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "extra_security_field": true
+    }"#;
+    let bytes = archive(&[("plugin.json", unknown_top), ("plugin.wasm", b"wasm")]);
+    assert!(Package::from_zip(&bytes, Provenance::User).is_err());
+}

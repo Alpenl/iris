@@ -111,6 +111,7 @@ pub(crate) struct Update {
     pub blobs: BTreeMap<Id, DetachedBlob>,
     pub generation: Generation,
     pub window: Option<Id>,
+    pub user_initiated: bool,
     request_cancel: Option<HttpCancel>,
     _memory: Reservation,
 }
@@ -256,6 +257,7 @@ impl Actor {
         self.shared.close_window(window)
     }
     /// Bytes contain an unwrapped HostEvent. Only the host can select a window.
+    #[cfg(test)]
     pub(crate) fn send_window(
         &self,
         window: Id,
@@ -263,6 +265,16 @@ impl Actor {
         bytes: Vec<u8>,
     ) -> Result<(), ErrorCode> {
         self.shared.send_window(window, generation, bytes)
+    }
+    pub(crate) fn send_window_user(
+        &self,
+        window: Id,
+        generation: Generation,
+        bytes: Vec<u8>,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        self.shared
+            .send_window_user(window, generation, bytes, user_initiated)
     }
     pub(crate) fn send_cancellable(
         &self,
@@ -272,7 +284,7 @@ impl Actor {
         cancel: HttpCancel,
     ) -> Result<(), ErrorCode> {
         self.shared
-            .send_cancellable(window, generation, bytes, Some(cancel))
+            .send_cancellable(window, generation, bytes, Some(cancel), false)
     }
     /// Host-controlled attachment field, never a guest-selected destination.
     /// A fresh handle is reserved before queueing; cancellation drops it with
@@ -304,7 +316,11 @@ impl Actor {
         while let Some(update) = queue.items.pop_front() {
             cv.notify_one();
             if !self.shared.cancel.is_cancelled()
-                && self.shared.is_current(update.window, update.generation)
+                && self.shared.is_update_deliverable(
+                    update.window,
+                    update.generation,
+                    &update.commands,
+                )
                 && !update.is_cancelled()
             {
                 return Some(update);
@@ -435,6 +451,8 @@ fn run(
         };
         let window = message.window();
         let request_cancel = message.request_cancel();
+        let user_initiated = message.is_user_initiated();
+        let context_completed = message.is_context_scoped();
         let is_closed = matches!(&message, Message::Closed { .. });
         let session_event =
             window.is_none() && matches!(&message, Message::Event { read: None, .. });
@@ -446,6 +464,11 @@ fn run(
             global
         } else if session_event {
             let Some(current) = shared.is_session_current(generation) else {
+                continue;
+            };
+            current
+        } else if context_completed {
+            let Some(current) = shared.current_context_generation(window, generation) else {
                 continue;
             };
             current
@@ -493,10 +516,7 @@ fn run(
             .map_err(|_| ErrorCode::Internal)?,
             Message::Sweep => unreachable!(),
             Message::Completed {
-                operation,
-                result,
-                generation,
-                ..
+                operation, result, ..
             } => {
                 let result = match result {
                     Ok(outcome) => {
@@ -573,7 +593,21 @@ fn run(
         } else {
             instance.on_event(&bytes)
         } {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                let skipped = instance.take_skipped_keys();
+                if !skipped.is_empty()
+                    && let Some((plugin_id, store)) = diag
+                {
+                    store.record_warning(
+                        plugin_id,
+                        &format!(
+                            "返回指令中存在未识别的主题扩展字段，已忽略: {}",
+                            skipped.join(", ")
+                        ),
+                    );
+                }
+                reply
+            }
             Err(code) => {
                 if code != ErrorCode::Cancelled {
                     let phase = if initialization {
@@ -595,7 +629,8 @@ fn run(
         };
         match reply {
             Reply::Ok { ok } if !ok.is_empty() => {
-                if let Err((code, detail)) = shared.validate_commands_detailed(&ok) {
+                if let Err((code, detail)) = shared.validate_commands_detailed(&ok, user_initiated)
+                {
                     record_actor_error(diag, code, &detail);
                     return Err(code);
                 }
@@ -621,7 +656,7 @@ fn run(
                         return Err(code);
                     }
                 };
-                if !shared.is_current(window, generation)
+                if !shared.is_update_deliverable(window, generation, &ok)
                     || request_cancel
                         .as_ref()
                         .is_some_and(HttpCancel::is_cancelled)
@@ -637,6 +672,7 @@ fn run(
                     blobs,
                     generation,
                     window,
+                    user_initiated,
                     request_cancel,
                     _memory: memory,
                 };
@@ -678,7 +714,9 @@ fn push_update(
         if queue.closed || shared.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        if !shared.is_current(window, generation) || update.is_cancelled() {
+        if !shared.is_update_deliverable(window, generation, &update.commands)
+            || update.is_cancelled()
+        {
             return Ok(false);
         }
         let remaining = deadline

@@ -58,7 +58,7 @@ impl Worker {
         }
         if self
             .active_window(window)
-            .is_none_or(|w| w.generation != generation)
+            .is_none_or(|w| w.generation.context != generation.context)
             || !binding.is_live()
         {
             return Err(ErrorCode::StaleHandle);
@@ -117,7 +117,7 @@ impl Worker {
             let (_, win_gen, inbox) = active
                 .filter(|(win_id, _, _)| *win_id == pending.window)
                 .ok_or(ErrorCode::StaleHandle)?;
-            if !pending.binding.is_live() || win_gen != pending.generation {
+            if !pending.binding.is_live() || win_gen.context != pending.generation.context {
                 return Err(ErrorCode::StaleHandle);
             }
             let summary = Arc::new(OriginSummary {
@@ -151,7 +151,7 @@ impl Worker {
         }
         if self
             .active_window(window)
-            .is_none_or(|w| w.generation != pending.generation)
+            .is_none_or(|w| w.generation.context != pending.generation.context)
             || pending.expires <= Instant::now()
             || !pending.binding.is_live()
         {
@@ -207,7 +207,7 @@ impl Worker {
         if let Err(err) = inbox.push(Notice::OriginClosed(id)) {
             log::warn!("failed to deliver OriginClosed notice for {id:?}: {err:?}");
         }
-        if win_gen != pending.generation || !pending.binding.is_live() {
+        if win_gen.context != pending.generation.context || !pending.binding.is_live() {
             return;
         }
         let plugin = &pending.binding.installed.plugin_id;
@@ -242,14 +242,17 @@ impl Worker {
         }
     }
     pub(crate) fn expire_origins(&mut self) {
-        let active = self.window.as_ref().map(|w| (w.inbox.id, w.generation));
+        let active = self
+            .window
+            .as_ref()
+            .map(|w| (w.inbox.id, w.generation.context));
         let expired: Vec<_> = self
             .origins
             .iter()
             .filter_map(|(id, r)| {
                 (!r.binding.is_live()
                     || r.expires <= Instant::now()
-                    || active != Some((r.window, r.generation)))
+                    || active != Some((r.window, r.generation.context)))
                 .then_some(*id)
             })
             .collect();

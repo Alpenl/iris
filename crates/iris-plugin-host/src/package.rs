@@ -15,6 +15,7 @@ pub(crate) const ENTRY_LIMIT: usize = 1024;
 pub(crate) struct Package {
     pub manifest: Manifest,
     pub digest: [u8; 32],
+    pub skipped_keys: Vec<String>,
     files: BTreeMap<String, Vec<u8>>,
     _reservation: Option<super::ledger::Reservation>,
 }
@@ -161,11 +162,13 @@ impl Package {
                 return Err(ErrorCode::Unsupported);
             }
         }
-        let manifest: Manifest = iris_core::bounded_json::decode_exact(
-            files.get("plugin.json").ok_or(ErrorCode::InvalidArgument)?,
-            MESSAGE_LIMIT,
-        )
-        .map_err(super::json_error)?;
+        let (manifest, skipped_keys): (Manifest, Vec<String>) =
+            iris_core::bounded_json::decode_exact_with_open_keys(
+                files.get("plugin.json").ok_or(ErrorCode::InvalidArgument)?,
+                MESSAGE_LIMIT,
+                &["theme"],
+            )
+            .map_err(super::json_error)?;
         manifest
             .validate()
             .map_err(|_| ErrorCode::InvalidArgument)?;
@@ -194,6 +197,7 @@ impl Package {
         Ok(Self {
             manifest,
             digest,
+            skipped_keys,
             files,
             _reservation: None,
         })

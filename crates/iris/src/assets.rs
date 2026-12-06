@@ -8,6 +8,8 @@ use std::sync::{LazyLock, PoisonError, RwLock};
 
 use gpui::{AssetSource, SharedString};
 
+const MAX_THEME_ICONS: usize = 128;
+
 #[derive(Default)]
 struct ThemeIconPack {
     version: u64,
@@ -17,25 +19,36 @@ struct ThemeIconPack {
 static THEME_ICONS: LazyLock<RwLock<ThemeIconPack>> =
     LazyLock::new(|| RwLock::new(ThemeIconPack::default()));
 
-/// Updates the active theme SVG icon override pack. Returns the monotonic pack version
-/// used in `"theme-icons/{version}/{name}.svg"` cache-busting asset paths.
+/// Updates the active theme SVG icon override pack (built-in icon overrides and custom named
+/// theme SVGs, capped at `MAX_THEME_ICONS = 128`). Returns the monotonic pack version used in
+/// `"theme-icons/{version}/{name}.svg"` cache-busting asset paths.
 pub(crate) fn set_theme_icon_overrides(overrides: Option<&BTreeMap<String, String>>) -> u64 {
     let mut next = BTreeMap::new();
     if let Some(map) = overrides {
         for (raw_name, svg) in map {
-            if let Some(icon) = Icon::from_name(raw_name) {
-                let trimmed = svg.trim();
-                let bytes = trimmed.as_bytes();
-                if bytes.len() <= 16 * 1024
-                    && bytes
-                        .get(..4)
-                        .is_some_and(|head| head.eq_ignore_ascii_case(b"<svg"))
-                    && bytes
-                        .get(bytes.len().saturating_sub(6)..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(b"</svg>"))
-                {
-                    next.insert(icon.name().to_string(), bytes.to_vec());
+            if next.len() >= MAX_THEME_ICONS {
+                break;
+            }
+            let key = if let Some(icon) = Icon::from_name(raw_name) {
+                icon.name().to_string()
+            } else {
+                let trimmed = raw_name.trim();
+                if !iris_api::is_valid_id(trimmed) {
+                    continue;
                 }
+                trimmed.to_ascii_lowercase()
+            };
+            let trimmed = svg.trim();
+            let bytes = trimmed.as_bytes();
+            if bytes.len() <= 16 * 1024
+                && bytes
+                    .get(..4)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"<svg"))
+                && bytes
+                    .get(bytes.len().saturating_sub(6)..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b"</svg>"))
+            {
+                next.insert(key, bytes.to_vec());
             }
         }
     }
@@ -56,6 +69,23 @@ pub(crate) fn icon_path(icon: Icon) -> SharedString {
     } else {
         SharedString::from(icon.path())
     }
+}
+
+/// Resolves a host icon name or theme-bundled custom SVG icon name into a GPUI asset path.
+pub(crate) fn custom_icon_path(name: &str) -> Option<SharedString> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(builtin) = Icon::from_name(trimmed) {
+        return Some(icon_path(builtin));
+    }
+    let key = trimmed.to_ascii_lowercase();
+    let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .icons
+        .contains_key(&key)
+        .then(|| SharedString::from(format!("theme-icons/{}/{key}.svg", guard.version)))
 }
 
 macro_rules! icons {
@@ -293,5 +323,43 @@ mod tests {
             mixed_svg.as_bytes()
         );
         let _ = super::set_theme_icon_overrides(None);
+    }
+
+    #[test]
+    fn custom_theme_icons_support_up_to_128_and_resolve_via_custom_icon_path() {
+        use std::collections::BTreeMap;
+
+        let _guard = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let custom_svg = r#"<svg viewBox="0 0 16 16"><path d="M2 8h12"/></svg>"#;
+        let mut map = BTreeMap::new();
+        for i in 0..130 {
+            map.insert(format!("custom_{i:03}"), custom_svg.to_string());
+        }
+        let ver = super::set_theme_icon_overrides(Some(&map));
+        assert_eq!(
+            super::custom_icon_path("custom_000"),
+            Some(format!("theme-icons/{ver}/custom_000.svg").into())
+        );
+        assert_eq!(
+            super::custom_icon_path("custom_127"),
+            Some(format!("theme-icons/{ver}/custom_127.svg").into())
+        );
+        assert_eq!(super::custom_icon_path("custom_128"), None);
+        assert_eq!(
+            super::custom_icon_path("play"),
+            Some("icons/play.svg".into())
+        );
+        assert_eq!(
+            Assets
+                .load(&format!("theme-icons/{ver}/custom_000.svg"))
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            custom_svg.as_bytes()
+        );
+        let _ = super::set_theme_icon_overrides(None);
+        assert_eq!(super::custom_icon_path("custom_000"), None);
     }
 }

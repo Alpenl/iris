@@ -55,7 +55,7 @@ impl PluginController {
             return out;
         };
         out.domain.modal_changed = true;
-        let report = self.window.send_to(
+        let report = self.window.send_user_event(
             &pid,
             HostEvent::ModalSubmit {
                 id: modal.id,
@@ -152,7 +152,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = self.grant_current_annotations_ref(ctx, plugin_id, now);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
-        let report = self.window.send_to(
+        let report = self.window.send_user_event(
             plugin_id,
             HostEvent::Command {
                 id: command_id.to_owned(),
@@ -173,12 +173,48 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = self.grant_current_annotations_ref(&mut ctx, plugin_id, now);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
-        let report = self.window.send_to(
+        let report = self.window.send_user_event(
             plugin_id,
             HostEvent::Action {
                 id: action_id.to_owned(),
                 value,
                 snapshot: Some(snap),
+            },
+        );
+        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_source_entry_action<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<String>,
+        entry_id: &str,
+        action_id: &str,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let owns_source = self
+            .window
+            .media_sources()
+            .iter()
+            .any(|(pid, _, src)| *pid == plugin_id && src.id == source_id);
+        if !owns_source {
+            log::warn!(
+                "ignoring source entry action `{action_id}` for unowned source `{source_id}` on plugin `{plugin_id}`"
+            );
+            return PluginBatchOutcome::default();
+        }
+        let mut out = self.grant_current_annotations_ref(&mut ctx, plugin_id, now);
+        let report = self.window.send_user_event(
+            plugin_id,
+            HostEvent::SourceEntryAction {
+                source_id: source_id.to_owned(),
+                folder_id,
+                entry_id: entry_id.to_owned(),
+                action_id: action_id.to_owned(),
             },
         );
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
@@ -340,8 +376,11 @@ impl PluginController {
         out
     }
 
-    /// Disables all active `UiTheme` plugins, dismisses all plugin modals, clears active
-    /// plugin theme selection, and updates `settings.disabled_plugins` during `ResetAppearance`.
+    /// Disables all active `UiTheme` plugins, clears all declarative and timed viewport
+    /// overlays, disables any non-`UiTheme` plugin holding an active large opaque viewport
+    /// cover (`w * h > 0.65 && fill && opacity > 0.75`) so a redraw loop cannot re-brick
+    /// the window (leaving benign guides enabled), dismisses all plugin modals, clears
+    /// active plugin theme selection, and updates `settings.disabled_plugins`.
     pub fn reset_theme_plugins_and_modals<P: SessionPort>(
         &mut self,
         player: &mut P,
@@ -351,14 +390,27 @@ impl PluginController {
         now: Instant,
     ) -> (Vec<String>, PluginBatchOutcome) {
         let mut out = PluginBatchOutcome::default();
-        let theme_plugin_ids: Vec<String> = self
+        // Inspect opaque-cover plugins BEFORE clearing overlays.
+        let opaque_overlay_ids = self.window.opaque_overlay_plugin_ids();
+        let cleared_overlays = self.window.clear_all_overlays();
+        out.merge(self.reset_timed_overlays());
+        if cleared_overlays {
+            out.dirty_slots.overlay = true;
+            out.domain.overlay_changed = true;
+        }
+        let mut disable_plugin_ids: Vec<String> = self
             .window
             .list()
             .iter()
             .filter(|p| p.enabled && p.has_ui_theme_grant())
             .map(|p| p.id.clone())
             .collect();
-        for pid in &theme_plugin_ids {
+        for pid in opaque_overlay_ids {
+            if !disable_plugin_ids.iter().any(|existing| existing == &pid) {
+                disable_plugin_ids.push(pid);
+            }
+        }
+        for pid in &disable_plugin_ids {
             if !settings.disabled_plugins.iter().any(|d| d == pid) {
                 settings.disabled_plugins.push(pid.clone());
             }
@@ -375,7 +427,7 @@ impl PluginController {
                 out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
             }
         }
-        if !theme_plugin_ids.is_empty() {
+        if !disable_plugin_ids.is_empty() {
             push_reset_thumbnails(&mut out);
         }
         while let Some((plugin, _)) = self.window.active_modal() {
@@ -387,7 +439,7 @@ impl PluginController {
         self.modal.mark_focus_pending();
         out.domain.modal_changed = true;
         out.domain.theme_changed = true;
-        (theme_plugin_ids, out)
+        (disable_plugin_ids, out)
     }
 }
 

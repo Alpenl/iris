@@ -111,7 +111,7 @@ impl AuthExecutor {
             None => {
                 if state
                     .global_generation
-                    .is_some_and(|g| g.media != context.generation.media)
+                    .is_some_and(|g| g.context != context.generation.context)
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
@@ -125,7 +125,7 @@ impl AuthExecutor {
                     .ok_or(ErrorCode::StaleHandle)?;
                 if scope
                     .generation
-                    .is_some_and(|g| g.media != context.generation.media)
+                    .is_some_and(|g| g.context != context.generation.context)
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
@@ -224,7 +224,7 @@ impl AuthExecutor {
                 };
                 if state.stopped
                     || transaction.cancel.is_cancelled()
-                    || scope_gen.is_some_and(|g| g.media != transaction.generation.media)
+                    || scope_gen.is_some_and(|g| g.context != transaction.generation.context)
                 {
                     return Err(ErrorCode::Cancelled);
                 }
@@ -287,7 +287,7 @@ impl AuthExecutor {
         };
         if transaction.window != context.window
             || transaction.instance != context.instance_id
-            || transaction.generation.media != context.generation.media
+            || transaction.generation.context != context.generation.context
         {
             return Err(ErrorCode::StaleHandle);
         }
@@ -401,11 +401,11 @@ impl Executor for AuthExecutor {
     fn generation_changed(&self, generation: Generation) {
         let cancelled = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            let media_changed = state
+            let context_changed = state
                 .global_generation
-                .is_some_and(|old| old.media != generation.media);
+                .is_some_and(|old| old.context != generation.context);
             state.global_generation = Some(generation);
-            if media_changed {
+            if context_changed {
                 let ids: Vec<_> = state
                     .transactions
                     .iter()
@@ -429,10 +429,11 @@ impl Executor for AuthExecutor {
                 Some(next) => {
                     if let Some((_, scope)) = state.window.as_mut().filter(|(id, _)| *id == window)
                     {
-                        let media_changed =
-                            scope.generation.is_some_and(|old| old.media != next.media);
+                        let context_changed = scope
+                            .generation
+                            .is_some_and(|old| old.context != next.context);
                         scope.generation = Some(next);
-                        media_changed
+                        context_changed
                     } else {
                         false
                     }

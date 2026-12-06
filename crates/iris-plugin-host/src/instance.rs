@@ -10,7 +10,7 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{CancelToken, Deadline};
-use iris_core::bounded_json::{decode, decode_exact};
+use iris_core::bounded_json::{decode, decode_exact_with_open_keys};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -58,9 +58,14 @@ pub(crate) struct Instance {
     healthy: bool,
     current_context: (Option<Id>, iris_api::v2::Generation),
     parked: BTreeMap<Option<Id>, contexts::BlobContext>,
+    last_skipped_keys: Vec<String>,
 }
 
 impl Instance {
+    pub(crate) fn take_skipped_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_skipped_keys)
+    }
+
     pub(crate) fn request_scope(&mut self, cancel: Option<HttpCancel>) {
         if let Some(services) = self.store.data_mut().services.as_mut() {
             services.on_request(cancel);
@@ -219,6 +224,7 @@ impl Instance {
             healthy: true,
             current_context: (None, Default::default()),
             parked: BTreeMap::new(),
+            last_skipped_keys: Vec::new(),
         })
     }
 
@@ -291,12 +297,14 @@ impl Instance {
         self.store.data().check_live()?;
         self.store.set_epoch_deadline(1);
         let _execution = self.engine.execution()?;
+        self.last_skipped_keys.clear();
         let result = self.invoke(input).and_then(|bytes| {
             if bytes.is_empty() {
-                return Ok(Reply::Ok { ok: Vec::new() });
+                return Ok((Reply::Ok { ok: Vec::new() }, Vec::new()));
             }
-            let reply: Reply<HostCommand> =
-                decode_exact(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
+            let (reply, skipped): (Reply<HostCommand>, Vec<String>) =
+                decode_exact_with_open_keys(&bytes, MESSAGE_LIMIT, &["theme"])
+                    .map_err(json_error)?;
             match &reply {
                 Reply::Ok { ok } if ok.len() > COMMAND_LIMIT => {
                     return Err(ErrorCode::QuotaExceeded);
@@ -308,12 +316,18 @@ impl Instance {
                 }
                 _ => {}
             }
-            Ok(reply)
+            Ok((reply, skipped))
         });
-        if result.is_err() {
-            self.healthy = false;
+        match result {
+            Ok((reply, skipped)) => {
+                self.last_skipped_keys = skipped;
+                Ok(reply)
+            }
+            Err(error) => {
+                self.healthy = false;
+                Err(error)
+            }
         }
-        result
     }
 
     fn invoke(&mut self, bytes: &[u8]) -> Result<Vec<u8>, ErrorCode> {

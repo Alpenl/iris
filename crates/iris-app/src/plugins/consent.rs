@@ -212,22 +212,6 @@ impl HostConsentState {
         changed
     }
 
-    pub fn clear_origin_on_media_advance(
-        &mut self,
-        connected: bool,
-        has_active_modal: bool,
-        modal: &mut PluginModalState,
-    ) -> bool {
-        if connected && let Some(origin) = self.origin.take() {
-            self.consent_busy.remove(&origin.id);
-            if !self.has_active() && has_active_modal {
-                modal.mark_focus_pending();
-            }
-            return true;
-        }
-        false
-    }
-
     pub fn cancel_front(
         &mut self,
         window: &WindowSession,
@@ -333,7 +317,7 @@ impl HostConsentState {
         if self
             .origin
             .as_ref()
-            .is_some_and(|r| !r.binding.is_live() || r.generation != current_gen)
+            .is_some_and(|r| !r.binding.is_live() || r.generation.context != current_gen.context)
         {
             if let Some(origin) = self.origin.take() {
                 self.consent_busy.remove(&origin.id);

@@ -423,6 +423,12 @@ impl WindowSession {
         Self::sent(Some(plugin), self.client.send(plugin, event))
     }
 
+    /// Dispatches a user-initiated interactive event (`Command`, clicked `Action`,
+    /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard`.
+    pub fn send_user_event(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
+        Self::sent(Some(plugin), self.client.send_user_event(plugin, event))
+    }
+
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
         let mut report = PollReport::default();
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
@@ -602,7 +608,7 @@ impl WindowSession {
         self.slots
             .iter()
             .filter(|(id, _)| self.enabled(id))
-            .filter_map(|(id, s)| s.status().map(|p| (id.as_str(), p)))
+            .flat_map(|(id, s)| s.statuses().into_iter().map(move |p| (id.as_str(), p)))
             .collect()
     }
 
@@ -619,6 +625,29 @@ impl WindowSession {
             .iter()
             .filter(|(id, _)| self.enabled(id))
             .flat_map(|(id, s)| s.overlay().iter().map(move |p| (id.as_str(), p)))
+    }
+
+    /// Clears all active declarative and timed viewport overlays across all plugins.
+    pub fn clear_all_overlays(&mut self) -> bool {
+        let mut cleared = false;
+        for slots in self.slots.values_mut() {
+            cleared |= slots.clear_overlay();
+        }
+        if self.enhance.bank.is_some() {
+            cleared = true;
+        }
+        self.enhance.reset_overlays();
+        cleared
+    }
+
+    /// Returns enabled plugin IDs holding an active large opaque viewport cover
+    /// (`w * h > 0.65 && fill.is_some() && opacity > 0.75`) for the `ResetAppearance` escape net.
+    pub fn opaque_overlay_plugin_ids(&self) -> Vec<String> {
+        self.slots
+            .iter()
+            .filter(|(id, slots)| self.enabled(id) && slots.has_opaque_cover())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub fn active_modal(&self) -> Option<(&str, &PluginModal)> {

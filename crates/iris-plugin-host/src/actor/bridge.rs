@@ -44,20 +44,30 @@ impl Bridge {
         blobs: &BTreeMap<u64, Arc<Blob>>,
     ) -> Result<u64, ErrorCode> {
         let shared = &self.shared;
+        let context_scoped = mailbox::is_context_scoped_task(&task);
         let mailbox::IoContext {
             generation,
             cancel,
             read: read_lease,
-        } = shared.io_context(self.read, self.window)?;
+        } = shared.io_context_scoped(self.read, self.window, context_scoped)?;
         if let Some(parent) = &self.request_cancel {
             parent.link(&cancel).map_err(|_| ErrorCode::Cancelled)?;
         }
-        if self.generation.media != generation.media
-            || self.generation.seek != generation.seek
-            || (self.window.is_some() && self.generation != generation)
-        {
+        let stale = if context_scoped {
+            self.generation.context != generation.context
+        } else {
+            self.generation.media != generation.media
+                || self.generation.seek != generation.seek
+                || (self.window.is_some() && self.generation != generation)
+        };
+        if stale {
             return Err(ErrorCode::StaleHandle);
         }
+        let task_generation = if context_scoped {
+            generation
+        } else {
+            self.generation
+        };
         let reservation = shared.ledger.reserve(
             &shared.owner,
             &[
@@ -70,7 +80,7 @@ impl Bridge {
             window: self.window,
             owner: shared.owner.clone(),
             role: shared.role,
-            generation: self.generation,
+            generation: task_generation,
             cancel: cancel.clone(),
             ledger: shared.ledger.clone(),
         };
@@ -96,7 +106,7 @@ impl Bridge {
                 },
             );
         let weak = Arc::downgrade(shared);
-        let generation = self.generation;
+        let generation = task_generation;
         let read = self.read;
         let window = self.window;
         let request_cancel = self.request_cancel.clone();
@@ -123,6 +133,7 @@ impl Bridge {
                         generation,
                         read,
                         window,
+                        context_scoped,
                         request_cancel,
                         _lease: lease,
                     });

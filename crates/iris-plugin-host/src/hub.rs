@@ -22,6 +22,7 @@ pub(crate) use client::Client;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostEvent, Id, Manifest,
+    enhance::{Chapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
 pub use origin::OriginSummary;
@@ -111,6 +112,15 @@ pub struct Commands {
     /// be applied by the UI. The Arc retains all decoded-message reservations.
     pub(crate) indices: Vec<usize>,
 }
+/// Optional playback resume position and timeline annotations bundled with [`Notice::Playback`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedTimelineMeta {
+    pub start_position_secs: Option<f64>,
+    pub chapters: Vec<Chapter>,
+    pub heat: Vec<HeatRange>,
+    pub skip: Vec<SkipRange>,
+}
+
 pub enum Notice {
     Commands(Commands),
     Page {
@@ -125,6 +135,7 @@ pub enum Notice {
         ticket: Arc<RequestTicket>,
         playback: Playback,
         playlist: Vec<PlaylistEntry>,
+        timeline: Option<Box<ResolvedTimelineMeta>>,
     },
     Error {
         plugin: Option<String>,
@@ -300,6 +311,7 @@ enum Command {
         event: HostEvent<serde_json::Value>,
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
+        user_initiated: bool,
     },
     Enabled {
         plugin: String,

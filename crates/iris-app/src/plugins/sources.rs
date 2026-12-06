@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use iris_api::StreamVariant;
 use iris_api::v2::{
     Capability, ErrorCode, Id,
+    enhance::{HeatRange, SkipRange},
     source::{PlaylistEntry, SourceEntry, SourceFilter},
 };
 use iris_base::net::http_client::validate_stream_url;
@@ -260,6 +261,7 @@ pub(super) struct StreamPlaybackState {
     pub playlist_binding: Option<Arc<Binding>>,
     pub playlist_current: Option<(String, String)>,
     pub active_stream_meta: Option<ActiveStreamMeta>,
+    pub resolved_timeline: Option<(Arc<Binding>, Vec<HeatRange>, Vec<SkipRange>)>,
 }
 
 impl StreamPlaybackState {
@@ -281,10 +283,21 @@ impl StreamPlaybackState {
         self.playlist_current = None;
     }
 
+    pub fn clear_resolved_timeline(&mut self) {
+        self.resolved_timeline = None;
+    }
+
     pub fn reconcile_live(&mut self, window: &WindowSession) -> bool {
         let mut meta_cleared = false;
         if self.playlist_binding.as_ref().is_some_and(|b| !b.is_live()) {
             self.clear_playlist();
+        }
+        if self
+            .resolved_timeline
+            .as_ref()
+            .is_some_and(|(b, _, _)| !b.is_live())
+        {
+            self.resolved_timeline = None;
         }
         if let Some(pid) = self
             .active_stream_meta
@@ -298,6 +311,19 @@ impl StreamPlaybackState {
             meta_cleared = self.clear_meta_for(Some(&pid), None);
         }
         meta_cleared
+    }
+}
+
+/// Resolves active stream variant list giving priority to fresh stream-resolved variants
+/// over cached browse-page entry variants.
+pub(super) fn prefer_fresh_stream_variants(
+    stream_variants: Vec<StreamVariant>,
+    entry_variants: Vec<StreamVariant>,
+) -> Vec<StreamVariant> {
+    if !stream_variants.is_empty() {
+        stream_variants
+    } else {
+        entry_variants
     }
 }
 

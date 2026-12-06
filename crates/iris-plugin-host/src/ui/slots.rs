@@ -99,10 +99,11 @@ impl Slots {
             _ => None,
         }
     }
-    pub(crate) fn status(&self) -> Option<&StatusBadge> {
-        match self.status.as_ref()?.command() {
-            HostCommand::SetStatus { badge } => badge.as_deref(),
-            _ => None,
+    pub(crate) fn statuses(&self) -> Vec<&StatusBadge> {
+        match self.status.as_ref().map(Slot::command) {
+            Some(HostCommand::SetStatus { badge }) => badge.as_deref().into_iter().collect(),
+            Some(HostCommand::SetStatuses { badges }) => badges.iter().collect(),
+            _ => Vec::new(),
         }
     }
     pub(crate) fn toolbar(&self) -> &[ToolbarButton] {
@@ -116,6 +117,12 @@ impl Slots {
             Some(HostCommand::SetOverlay { nodes }) => nodes,
             _ => &[],
         }
+    }
+    pub(crate) fn clear_overlay(&mut self) -> bool {
+        self.overlay.take().is_some()
+    }
+    pub(crate) fn has_opaque_cover(&self) -> bool {
+        self.overlay().iter().any(is_opaque_cover_node)
     }
     pub(crate) fn modal(&self) -> Option<&PluginModal> {
         match self.modal.as_ref()?.command() {
@@ -159,9 +166,17 @@ impl Slots {
                 }
             }
             HostCommand::SetStatus { badge } => {
-                if self.status() != badge.as_deref() {
+                let next: Vec<&StatusBadge> = badge.as_deref().into_iter().collect();
+                if self.statuses() != next {
                     dirty.status = true;
                     self.status = badge.as_ref().map(|_| slot());
+                }
+            }
+            HostCommand::SetStatuses { badges } => {
+                let next: Vec<&StatusBadge> = badges.iter().collect();
+                if self.statuses() != next {
+                    dirty.status = true;
+                    self.status = (!badges.is_empty()).then(slot);
                 }
             }
             HostCommand::SetToolbar { buttons } => {
@@ -273,7 +288,6 @@ impl Slots {
             | HostCommand::ShowToast { .. }
             | HostCommand::ShowOsd { .. }
             | HostCommand::FocusSidebar { .. }
-            | HostCommand::SetStatuses { .. }
             | HostCommand::SetSources { .. }
             | HostCommand::RefreshSource { .. }
             | HostCommand::ProvideSourcePage { .. }
@@ -295,5 +309,24 @@ impl Slots {
             | HostCommand::Log { .. } => return false,
         }
         true
+    }
+}
+
+/// Detects an opaque viewport-covering overlay primitive (`w * h > 0.65 && fill && opacity > 0.75`)
+/// so the `ResetAppearance` escape net can disable hijacking overlay plugins without touching
+/// benign wireframe guides.
+pub(crate) fn is_opaque_cover_node(node: &OverlayNode) -> bool {
+    match node {
+        OverlayNode::Box {
+            w,
+            h,
+            fill,
+            opacity,
+            ..
+        } => fill.is_some() && (*w * *h) > 0.65 && *opacity > 0.75,
+        OverlayNode::Circle {
+            r, fill, opacity, ..
+        } => fill.is_some() && (std::f32::consts::PI * *r * *r) > 0.65 && *opacity > 0.75,
+        _ => false,
     }
 }

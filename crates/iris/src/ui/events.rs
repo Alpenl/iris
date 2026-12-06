@@ -32,6 +32,9 @@ impl WindowShell {
         }
         if changes.seeked {
             self.advance_plugin_seek(cx);
+            let pos = self.playback_view().state().time_pos;
+            let seek_out = self.app.broadcast_plugin_seeked(pos, now);
+            self.apply_plugin_outcome(seek_out, None, cx);
         }
         if changes.loaded_or_reconfigured {
             self.announce_plugin_media_if_loaded(cx);
@@ -97,6 +100,10 @@ impl WindowShell {
             if self.plugins().has_state_listeners() {
                 let out = self.app.maybe_tick_plugins(now);
                 self.apply_plugin_outcome(out, None, cx);
+                let ws_out = self.app.broadcast_plugin_workspace_changed(now);
+                self.apply_plugin_outcome(ws_out, None, cx);
+                let q_out = self.app.broadcast_plugin_queue_changed(now);
+                self.apply_plugin_outcome(q_out, None, cx);
             }
         }
 
@@ -137,9 +144,20 @@ impl WindowShell {
             self.apply_now_playing_snapshot(np);
         }
 
-        if changes.pause_or_speed_changed {
+        if changes.affects_plugin_state() {
             let out = self.app.broadcast_plugin_state_changed(now);
             self.apply_plugin_outcome(out, None, cx);
+            if self.plugins().has_state_listeners() {
+                let ws_out = self.app.broadcast_plugin_workspace_changed(now);
+                self.apply_plugin_outcome(ws_out, None, cx);
+                let q_out = self.app.broadcast_plugin_queue_changed(now);
+                self.apply_plugin_outcome(q_out, None, cx);
+            }
+        }
+
+        if report.eof_outcome != EofOutcome::None {
+            let eof_out = self.app.broadcast_plugin_media_ended(now);
+            self.apply_plugin_outcome(eof_out, None, cx);
         }
 
         match report.eof_outcome {
@@ -249,8 +267,12 @@ impl WindowShell {
                 self.on_media_opened_ui(cx);
                 if flush_idle_subtitles {
                     self.flush_pending_subtitles(cx);
+                    let closed_out = self.app.broadcast_plugin_media_closed(Instant::now());
+                    self.apply_plugin_outcome(closed_out, None, cx);
                 }
                 if let Some(count) = queued_count {
+                    let q_out = self.app.broadcast_plugin_queue_changed(Instant::now());
+                    self.apply_plugin_outcome(q_out, None, cx);
                     let msg = match self.ui_locale() {
                         iris_core::locale::UiLocale::ZhHans => {
                             format!("已加入播放队列 · {count} 个文件")

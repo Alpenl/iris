@@ -61,7 +61,7 @@ impl NetworkExecutor {
         ledger: Ledger,
         stream_origins: BTreeSet<Id>,
     ) -> Result<Self, ErrorCode> {
-        let cookies = Arc::new(CookieJar::new(grant.owner(), &ledger)?);
+        let cookies = Arc::new(CookieJar::new_public(grant.clone(), &ledger)?);
         Ok(Self(Arc::new(Inner {
             grant,
             ledger,

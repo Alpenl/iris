@@ -570,6 +570,7 @@ fn attachment_preparation_enforces_format_owner_quota_and_holds_ledger_until_ext
         lang: None,
         subtitle: Some(SubtitleFormat::WebVtt),
         resource: EnhancementResource::Artifact { handle: artifact },
+        inline_blob: None,
     };
 
     // 1. Format mismatch -> InvalidArgument.
@@ -610,6 +611,94 @@ fn attachment_preparation_enforces_format_owner_quota_and_holds_ledger_until_ext
     assert_eq!(ledger.used(None, Resource::EnhancementTrack), 1);
     in_flight_receipts.clear();
     assert_eq!(ledger.used(None, Resource::EnhancementTrack), 0);
+
+    // 5. Inline subtitle Blob attaches cleanly, rejects ASS [Fonts], rejects > 1 MiB, and
+    //    is unsupported for audio tracks.
+    let vtt_blob = Arc::new(
+        Blob::new(
+            &ledger,
+            &access.owner,
+            b"WEBVTT\n\n00:00.000 --> 00:02.000\nInline\n".to_vec(),
+        )
+        .unwrap(),
+    );
+    let inline_track = access
+        .prepare_attachment(AttachmentSpec {
+            id: "inline-sub".into(),
+            label: "Inline VTT".into(),
+            lang: Some("en".into()),
+            subtitle: Some(SubtitleFormat::WebVtt),
+            resource: EnhancementResource::Blob { blob: Id(10) },
+            inline_blob: Some(vtt_blob.clone()),
+        })
+        .unwrap();
+    assert!(!inline_track.is_audio());
+    drop(inline_track);
+
+    let bad_ass_blob = Arc::new(
+        Blob::new(
+            &ledger,
+            &access.owner,
+            b"[Script Info]\nTitle: Bad\n[Fonts]\nfontname: evil\n[Events]\n".to_vec(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        access.prepare_attachment(AttachmentSpec {
+            id: "bad-ass".into(),
+            label: "Bad ASS".into(),
+            lang: None,
+            subtitle: Some(SubtitleFormat::Ass),
+            resource: EnhancementResource::Blob { blob: Id(11) },
+            inline_blob: Some(bad_ass_blob),
+        }),
+        Err(ErrorCode::Unsupported)
+    ));
+    assert!(matches!(
+        Blob::new(&ledger, &access.owner, vec![b'a'; (1 << 20) + 1]),
+        Err(ErrorCode::QuotaExceeded)
+    ));
+    assert!(matches!(
+        access.prepare_attachment(AttachmentSpec {
+            id: "missing-blob".into(),
+            label: "Missing".into(),
+            lang: None,
+            subtitle: Some(SubtitleFormat::WebVtt),
+            resource: EnhancementResource::Blob { blob: Id(12) },
+            inline_blob: None,
+        }),
+        Err(ErrorCode::StaleHandle)
+    ));
+    let foreign_blob = Arc::new(
+        Blob::new(
+            &ledger,
+            "other-plugin",
+            b"WEBVTT\n\n00:00.000 --> 00:01.000\nForeign\n".to_vec(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        access.prepare_attachment(AttachmentSpec {
+            id: "foreign-blob".into(),
+            label: "Foreign".into(),
+            lang: None,
+            subtitle: Some(SubtitleFormat::WebVtt),
+            resource: EnhancementResource::Blob { blob: Id(13) },
+            inline_blob: Some(foreign_blob),
+        }),
+        Err(ErrorCode::Denied)
+    ));
+    assert!(matches!(
+        access.prepare_attachment(AttachmentSpec {
+            id: "inline-audio".into(),
+            label: "Audio".into(),
+            lang: None,
+            subtitle: None,
+            resource: EnhancementResource::Blob { blob: Id(10) },
+            inline_blob: Some(vtt_blob),
+        }),
+        Err(ErrorCode::Unsupported)
+    ));
 
     access.cancel.cancel();
     access.files.stop();
@@ -1203,6 +1292,164 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
     );
     assert_eq!(ws.status_badges().len(), 2);
     assert_eq!(ws.overlay_nodes().count(), 2);
+
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_benign_guides() {
+    use iris_api::{
+        Color, OverlayNode, StatusBadge,
+        v2::{HostCommand, Reply},
+    };
+
+    let dir = TestDir::new("p2-statuses-overlays");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+
+    let install_approved = |installer: &mut Installer, bytes: &[u8]| {
+        let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
+        installer
+            .install(
+                bytes,
+                Approval {
+                    digest: pkg.digest,
+                    grants: pkg.manifest.permissions.into_iter().collect(),
+                    network: pkg.manifest.network,
+                    previous: None,
+                },
+            )
+            .unwrap();
+    };
+
+    let multi_status = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetStatuses {
+            badges: vec![
+                StatusBadge {
+                    id: "b1".into(),
+                    text: "HDR".into(),
+                    tooltip: None,
+                    accent: true,
+                    action_id: None,
+                    color: None,
+                },
+                StatusBadge {
+                    id: "b2".into(),
+                    text: "60fps".into(),
+                    tooltip: None,
+                    accent: false,
+                    action_id: None,
+                    color: None,
+                },
+            ],
+        }],
+    })
+    .unwrap();
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.multi_status",
+            &[Capability::UiStatus],
+            &single_reply_wat(&multi_status),
+        ),
+    );
+
+    let benign_guide = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: vec![
+                OverlayNode::Grid {
+                    cols: 3,
+                    rows: 3,
+                    color: Color::White,
+                    opacity: 0.9,
+                },
+                OverlayNode::Box {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    fill: None,
+                    border: Some(Color::White),
+                    border_width: 1.0,
+                    radius: 0.0,
+                    opacity: 1.0,
+                },
+            ],
+        }],
+    })
+    .unwrap();
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.benign_guide",
+            &[Capability::UiOverlay],
+            &single_reply_wat(&benign_guide),
+        ),
+    );
+
+    let opaque_cover = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetOverlay {
+            nodes: vec![OverlayNode::Box {
+                x: 0.0,
+                y: 0.0,
+                w: 0.9,
+                h: 0.9,
+                fill: Some(Color::Dark),
+                border: None,
+                border_width: 0.0,
+                radius: 0.0,
+                opacity: 0.95,
+            }],
+        }],
+    })
+    .unwrap();
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.opaque_cover",
+            &[Capability::UiOverlay],
+            &single_reply_wat(&opaque_cover),
+        ),
+    );
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+
+    wait(|| {
+        ws.poll();
+        ws.status_badges().len() == 2 && ws.overlay_nodes().count() == 3
+    });
+
+    assert_eq!(
+        ws.status_badges()
+            .into_iter()
+            .map(|(pid, b)| (pid, b.id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("test.multi_status", "b1"), ("test.multi_status", "b2")]
+    );
+    // Only the opaque cover plugin is flagged; the benign guide is not.
+    assert_eq!(
+        ws.opaque_overlay_plugin_ids(),
+        vec!["test.opaque_cover".to_string()]
+    );
+    assert!(ws.clear_all_overlays());
+    assert_eq!(ws.overlay_nodes().count(), 0);
+    assert!(ws.opaque_overlay_plugin_ids().is_empty());
 
     ws.shutdown();
     drop((ws, hub));

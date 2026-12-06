@@ -234,9 +234,9 @@ impl Client {
                     binding,
                     generation: g,
                     ..
-                } => binding.is_live() && *g == generation,
+                } => binding.is_live() && g.context == generation.context,
                 Notice::Origin(review) => {
-                    review.binding.is_live() && review.generation == generation
+                    review.binding.is_live() && review.generation.context == generation.context
                 }
                 _ => true,
             };
@@ -281,6 +281,30 @@ impl Client {
         plugin: &str,
         event: HostEvent<serde_json::Value>,
     ) -> Result<(), ErrorCode> {
+        self.send_with_user_initiated(plugin, event, false)
+    }
+
+    pub(crate) fn send_user_event(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+    ) -> Result<(), ErrorCode> {
+        let user_initiated = matches!(
+            event,
+            HostEvent::Command { .. }
+                | HostEvent::Action { .. }
+                | HostEvent::ModalSubmit { .. }
+                | HostEvent::SourceEntryAction { .. }
+        );
+        self.send_with_user_initiated(plugin, event, user_initiated)
+    }
+
+    fn send_with_user_initiated(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
         if matches!(
             event,
             HostEvent::SourceBrowse { .. }
@@ -290,7 +314,7 @@ impl Client {
         ) {
             return Err(ErrorCode::Denied);
         }
-        self.send_request(plugin, event, None)
+        self.send_request(plugin, event, None, user_initiated)
     }
 
     fn send_request(
@@ -298,6 +322,7 @@ impl Client {
         plugin: &str,
         event: HostEvent<serde_json::Value>,
         request: Option<Arc<RequestTicket>>,
+        user_initiated: bool,
     ) -> Result<(), ErrorCode> {
         let (_, inbox) = self.live()?;
         super::super::validation::identifier(plugin)?;
@@ -316,6 +341,7 @@ impl Client {
             event,
             generation,
             request,
+            user_initiated,
         })
     }
 
@@ -429,7 +455,7 @@ impl Client {
             filters: target.filters,
         };
         let id = ticket.id;
-        if let Err(error) = self.send_request(plugin, event, Some(ticket)) {
+        if let Err(error) = self.send_request(plugin, event, Some(ticket), false) {
             let _ = inbox
                 .lock()
                 .requests
@@ -466,6 +492,7 @@ impl Client {
                 filters: target.filters,
             },
             Some(ticket),
+            false,
         );
         self.finish_send(inbox, owner, id, result)?;
         Ok(id)
@@ -526,7 +553,7 @@ impl Client {
             state.requests.issue(owner, context_gen, target)?
         };
         let id = ticket.id;
-        let result = self.send_request(plugin, event(id), Some(ticket));
+        let result = self.send_request(plugin, event(id), Some(ticket), false);
         self.finish_send(inbox, owner, id, result)?;
         Ok(id)
     }

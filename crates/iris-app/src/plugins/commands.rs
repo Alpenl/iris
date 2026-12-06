@@ -526,6 +526,7 @@ impl PluginController {
             self.stream.stream_plugin = None;
             self.stream.playlist_current = None;
             self.stream.active_stream_meta = None;
+            self.stream.clear_resolved_timeline();
             out.domain.stream_meta_cleared = true;
             out.domain.playback_changed = true;
             out.effects.push(PluginSideEffect::PlaybackStopped);

@@ -1,10 +1,28 @@
 use iris_api::v2::{Capability, ErrorCode, HostCommand, HostEvent, source::SourceDescriptor};
 use std::collections::BTreeSet;
+
+fn opt_in_event_name(event: &HostEvent<serde_json::Value>) -> Option<&'static str> {
+    match event {
+        HostEvent::MediaClosed { .. } => Some("media_closed"),
+        HostEvent::MediaEnded { .. } => Some("media_ended"),
+        HostEvent::Seeked { .. } => Some("seeked"),
+        HostEvent::WorkspaceChanged { .. } => Some("workspace_changed"),
+        HostEvent::QueueChanged { .. } => Some("queue_changed"),
+        _ => None,
+    }
+}
+
 pub(super) fn filter(
     mut event: HostEvent<serde_json::Value>,
     grants: &BTreeSet<Capability>,
     sources: &[SourceDescriptor],
+    subscribe_events: &[String],
 ) -> Result<Option<HostEvent<serde_json::Value>>, ErrorCode> {
+    if let Some(name) = opt_in_event_name(&event)
+        && !subscribe_events.iter().any(|s| s == name)
+    {
+        return Ok(None);
+    }
     let read = grants.contains(&Capability::ReadState);
     let required = match &mut event {
         HostEvent::Init { .. }
@@ -52,15 +70,15 @@ pub(super) fn filter(
             None
         }
         HostEvent::ModalSubmit { .. } | HostEvent::ModalCancel { .. } => Some(Capability::UiModal),
-        HostEvent::SourceBrowse { source_id, .. } | HostEvent::SourceResolve { source_id, .. } => {
+        HostEvent::SourceBrowse { source_id, .. }
+        | HostEvent::SourceResolve { source_id, .. }
+        | HostEvent::SourceEntryAction { source_id, .. } => {
             if !sources.iter().any(|source| source.id == *source_id) {
                 return Err(ErrorCode::StaleHandle);
             }
             Some(Capability::MediaSource)
         }
-        HostEvent::SourceManage { .. } | HostEvent::SourceEntryAction { .. } => {
-            Some(Capability::MediaSource)
-        }
+        HostEvent::SourceManage { .. } => Some(Capability::MediaSource),
         HostEvent::ResolveUrl { .. } => Some(Capability::UrlResolver),
         HostEvent::OverlayWindowChanged { .. } => Some(Capability::UiOverlay),
         HostEvent::SelectionGranted { .. } | HostEvent::AnnotationResult { .. } => {
@@ -98,6 +116,7 @@ pub(super) fn global_command(command: &HostCommand) -> bool {
             | HostCommand::SetSidebar { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetStatus { .. }
+            | HostCommand::SetStatuses { .. }
             | HostCommand::SetOverlay { .. }
             | HostCommand::SetTheme { .. }
             | HostCommand::Log { .. }

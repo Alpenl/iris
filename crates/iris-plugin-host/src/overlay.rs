@@ -436,9 +436,19 @@ fn validate(value: &TimedCue) -> Result<(), ErrorCode> {
         return Err(ErrorCode::InvalidArgument);
     }
     match &value.content {
-        CueContent::Text { text, size, .. } => {
+        CueContent::Text {
+            text,
+            size,
+            opacity,
+            ..
+        } => {
             validation::text(text, 1024)?;
-            if !(9..=64).contains(size) {
+            if !(8..=160).contains(size) {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if let Some(op) = opacity
+                && (!op.is_finite() || !(0. ..=1.).contains(op))
+            {
                 return Err(ErrorCode::InvalidArgument);
             }
         }

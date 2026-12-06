@@ -415,3 +415,28 @@ fn review_and_approve_reject_grants_without_network_capabilities_before_dns_or_d
     assert!(!store.path.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn origin_store_supports_up_to_64_origins_and_enforces_cap_on_65th() {
+    let f = Fixture::new();
+    let cancel = HttpCancel::default();
+    for i in 1..=64u16 {
+        let raw = format!("http://192.168.1.50:{}/", 8000 + i);
+        let review = f.store.review(&f.grant, &raw, &cancel).unwrap();
+        f.store.approve(&f.grant, review, false, &cancel).unwrap();
+    }
+    let review65 = f
+        .store
+        .review(&f.grant, "http://192.168.1.50:9999/", &cancel)
+        .unwrap();
+    assert_eq!(
+        f.store.approve(&f.grant, review65, false, &cancel).err(),
+        Some(ErrorCode::QuotaExceeded)
+    );
+    let reloaded = f.reload();
+    assert!(
+        reloaded
+            .lookup_origin("http://192.168.1.50:8064/", TransportKind::Http)
+            .is_ok()
+    );
+}

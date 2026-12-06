@@ -67,6 +67,26 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_state_changed(ctx, now))
     }
 
+    pub fn broadcast_plugin_media_closed(&mut self, now: Instant) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_media_closed(ctx, now))
+    }
+
+    pub fn broadcast_plugin_media_ended(&mut self, now: Instant) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_media_ended(ctx, now))
+    }
+
+    pub fn broadcast_plugin_seeked(&mut self, position: f64, now: Instant) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_seeked(ctx, position, now))
+    }
+
+    pub fn broadcast_plugin_workspace_changed(&mut self, now: Instant) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_workspace_changed(ctx, now))
+    }
+
+    pub fn broadcast_plugin_queue_changed(&mut self, now: Instant) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_queue_changed(ctx, now))
+    }
+
     pub fn broadcast_plugin_event(
         &mut self,
         event: PluginEvent,
@@ -215,6 +235,23 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PluginBatchOutcome {
         self.run_plugin_outcome(|ctrl, ctx| {
             ctrl.invoke_widget_action(ctx, plugin_id, action_id, value, now)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_plugin_source_entry_action(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<String>,
+        entry_id: &str,
+        action_id: &str,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.invoke_source_entry_action(
+                ctx, plugin_id, source_id, folder_id, entry_id, action_id, now,
+            )
         })
     }
 

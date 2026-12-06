@@ -3,7 +3,13 @@
 
 use std::time::Instant;
 
-use iris_api::v2::{ErrorCode, HostEvent};
+use iris_api::SourceEntryKind;
+use iris_api::v2::{
+    ErrorCode, HostEvent, QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
+    source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
+};
+use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
+use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
     ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, WindowAction,
@@ -14,10 +20,10 @@ use super::ports::{
     DEFAULT_PLUGIN_MEDIA_TITLE, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
 };
 use super::sources::{
-    ActiveSource, ActiveStreamMeta, StreamReply, resolve_playlist_current,
-    save_player_progress_sync, should_fallback_error_toast,
+    ActiveSource, ActiveStreamMeta, StreamReply, prefer_fresh_stream_variants,
+    resolve_playlist_current, save_player_progress_sync, should_fallback_error_toast,
 };
-use super::{PluginController, TICK_MIN_INTERVAL};
+use super::{PluginController, QueueEventDigest, TICK_MIN_INTERVAL, WorkspaceEventDigest};
 
 impl PluginController {
     /// Drains bounded `WindowSession` events, reconciles lifetimes, applies actions/effects/notices
@@ -57,9 +63,10 @@ impl PluginController {
         }
         self.bind_current_file(ctx.player);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
-        let Some(report) = self.window.announce_media_opened(snap) else {
+        let Some(report) = self.window.announce_media_opened(snap.clone()) else {
             return PluginBatchOutcome::default();
         };
+        self.last_state_snapshot = Some(snap);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
@@ -87,17 +94,121 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
+    /// Broadcasts `HostEvent::StateChanged` whenever any non-position field of the full
+    /// [`PlaybackSnapshot`] changed since the last broadcast (eliminating `StateChanged`
+    /// starvation while avoiding 5Hz position jitter spam).
     pub fn broadcast_state_changed<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
         let snap = self.playback_snapshot(ctx.player, ctx.store);
+        if self
+            .last_state_snapshot
+            .as_ref()
+            .is_some_and(|prev| !state_changed_meaningfully(prev, &snap))
+        {
+            return PluginBatchOutcome::default();
+        }
+        self.last_state_snapshot = Some(snap.clone());
         let ev = HostEvent::StateChanged {
             generation: self.window.generation(),
             snapshot: snap,
         };
         self.bind_current_file(ctx.player);
+        let report = self.window.broadcast(&ev);
+        self.apply_poll_report_ref(&mut ctx, report, now)
+    }
+
+    pub fn broadcast_media_closed<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        self.last_state_snapshot = None;
+        let ev = HostEvent::MediaClosed {
+            generation: self.window.generation(),
+        };
+        let report = self.window.broadcast(&ev);
+        self.apply_poll_report_ref(&mut ctx, report, now)
+    }
+
+    pub fn broadcast_media_ended<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let ev = HostEvent::MediaEnded {
+            generation: self.window.generation(),
+        };
+        let report = self.window.broadcast(&ev);
+        self.apply_poll_report_ref(&mut ctx, report, now)
+    }
+
+    pub fn broadcast_seeked<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        position: f64,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let ev = HostEvent::Seeked {
+            generation: self.window.generation(),
+            position,
+        };
+        let report = self.window.broadcast(&ev);
+        self.apply_poll_report_ref(&mut ctx, report, now)
+    }
+
+    pub fn broadcast_workspace_changed<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let digest = WorkspaceEventDigest {
+            locale: self.workspace_meta.locale.clone(),
+            theme_mode: self.workspace_meta.theme_mode.clone(),
+            active_theme_id: self.workspace_meta.active_theme_id.clone(),
+            fullscreen: self.workspace_meta.fullscreen,
+            always_on_top: self.workspace_meta.always_on_top,
+            sidebar_open: self.workspace_meta.sidebar_open,
+            sidebar_mode: self.workspace_meta.sidebar_mode,
+        };
+        if self.last_workspace_event.as_ref() == Some(&digest) {
+            return PluginBatchOutcome::default();
+        }
+        self.last_workspace_event = Some(digest.clone());
+        let ev = HostEvent::WorkspaceChanged {
+            locale: digest.locale,
+            theme_mode: digest.theme_mode,
+            active_theme_id: digest.active_theme_id,
+            fullscreen: digest.fullscreen,
+            always_on_top: digest.always_on_top,
+            sidebar_open: digest.sidebar_open,
+            sidebar_mode: map_sidebar_mode_to_api(digest.sidebar_mode),
+        };
+        let report = self.window.broadcast(&ev);
+        self.apply_poll_report_ref(&mut ctx, report, now)
+    }
+
+    pub fn broadcast_queue_changed<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let digest = QueueEventDigest {
+            len: self.workspace_meta.queue_len,
+            current_index: self.workspace_meta.queue_index,
+            order: self.workspace_meta.queue_order,
+        };
+        if self.last_queue_event == Some(digest) {
+            return PluginBatchOutcome::default();
+        }
+        self.last_queue_event = Some(digest);
+        let ev = HostEvent::QueueChanged {
+            len: digest.len,
+            current_index: digest.current_index,
+            order: map_queue_order_to_api(digest.order),
+        };
         let report = self.window.broadcast(&ev);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
@@ -187,6 +298,33 @@ impl PluginController {
                     out.push_toast(crate::playback::player_action_error_label(&err), true);
                 }
             }
+            ActionKind::StopPlayback => {
+                save_player_progress_sync(
+                    ctx.player,
+                    ctx.store,
+                    ctx.settings.resume_playback,
+                    self.stream.scoped_released,
+                );
+                self.window.clear_active_stream();
+                if let Err(err) = ctx.player.stop() {
+                    log::warn!("stop playback command failed: {err:#}");
+                }
+                ctx.player.release_scoped();
+                self.stream.scoped_released = false;
+                self.stream.stream_plugin = None;
+                self.stream.clear_playlist();
+                self.stream.clear_resolved_timeline();
+                self.stream.active_stream_meta = None;
+                self.last_state_snapshot = None;
+                out.merge(self.reset_timed_overlays());
+                out.domain.stream_meta_cleared = true;
+                out.domain.playback_changed = true;
+                out.effects.push(PluginSideEffect::PlaybackStopped);
+                let closed = self.window.broadcast(&HostEvent::MediaClosed {
+                    generation: self.window.generation(),
+                });
+                out.merge(self.apply_poll_report_ref(ctx, closed, now));
+            }
             ActionKind::StepQueue { delta } => {
                 out.domain.playback_changed = true;
                 out.effects
@@ -218,6 +356,88 @@ impl PluginController {
             ActionKind::ToggleFullscreen => {
                 out.effects.push(PluginSideEffect::ToggleFullscreen);
             }
+            ActionKind::SetAlwaysOnTop { enabled } => {
+                out.effects
+                    .push(PluginSideEffect::SetAlwaysOnTop { enabled });
+            }
+            ActionKind::QueueRemove { index } => {
+                out.effects.push(PluginSideEffect::QueueRemove { index });
+            }
+            ActionKind::QueueClear => {
+                out.effects.push(PluginSideEffect::QueueClear);
+            }
+            ActionKind::QueuePlayIndex { index } => {
+                out.effects.push(PluginSideEffect::QueuePlayIndex { index });
+            }
+            ActionKind::SetQueueOrder { order } => {
+                out.effects.push(PluginSideEffect::SetQueueOrder { order });
+            }
+            ActionKind::OpenSourceEntry {
+                source_id,
+                entry_id,
+                variant,
+                title,
+            } => {
+                let sources = self.window.media_sources();
+                if owns_media_source(&sources, &pid, &source_id) {
+                    out.effects.push(PluginSideEffect::OpenSourceEntry {
+                        plugin_id: pid,
+                        source_id,
+                        entry_id,
+                        variant,
+                        title,
+                    });
+                } else {
+                    log::warn!(
+                        "rejecting OpenSourceEntry from `{pid}` targeting unowned source `{source_id}`"
+                    );
+                }
+            }
+            ActionKind::OpenSourceFolder {
+                source_id,
+                folder_id,
+            } => {
+                let sources = self.window.media_sources();
+                if owns_media_source(&sources, &pid, &source_id) {
+                    out.effects.push(PluginSideEffect::OpenSourceFolder {
+                        plugin_id: pid,
+                        source_id,
+                        folder_id,
+                    });
+                } else {
+                    log::warn!(
+                        "rejecting OpenSourceFolder from `{pid}` targeting unowned source `{source_id}`"
+                    );
+                }
+            }
+            ActionKind::QueueAdd { items, play_next } => {
+                let sources = self.window.media_sources();
+                if let Some(queue_items) = convert_owned_queue_items(&sources, &pid, items) {
+                    if !queue_items.is_empty() {
+                        out.effects.push(PluginSideEffect::QueueAdd {
+                            items: queue_items,
+                            play_next,
+                        });
+                    }
+                } else {
+                    log::warn!("rejecting QueueAdd from `{pid}` containing unowned source_id");
+                }
+            }
+            ActionKind::SwitchVariant { variant_id } => {
+                if self
+                    .stream
+                    .active_stream_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.plugin_id.as_deref() == Some(pid.as_str()))
+                {
+                    out.effects
+                        .push(PluginSideEffect::SwitchVariant { variant_id });
+                } else {
+                    log::warn!(
+                        "rejecting SwitchVariant from `{pid}`: active stream belongs to another source"
+                    );
+                }
+            }
             ActionKind::ShowToast { message } => {
                 out.domain.modal_changed = true;
                 if self.modal.clear_submitting_for(&pid)
@@ -227,6 +447,16 @@ impl PluginController {
                 } else {
                     out.push_toast(message, false);
                 }
+            }
+            ActionKind::ShowOsd { message } => {
+                out.effects.push(PluginSideEffect::ShowOsd { message });
+            }
+            ActionKind::FocusSidebar { open, mode } => {
+                out.effects
+                    .push(PluginSideEffect::FocusSidebar { open, mode });
+            }
+            ActionKind::CopyToClipboard { text } => {
+                out.effects.push(PluginSideEffect::CopyToClipboard { text });
             }
             ActionKind::RefreshSource { source_id } => {
                 out.effects.push(PluginSideEffect::RefreshSource {
@@ -347,8 +577,17 @@ impl PluginController {
                 ticket,
                 mut playback,
                 playlist,
-                ..
+                timeline,
             } => {
+                let (start_position_secs, chapters, heat, skip) = match timeline {
+                    Some(meta) => (
+                        meta.start_position_secs,
+                        meta.chapters,
+                        meta.heat,
+                        meta.skip,
+                    ),
+                    None => (None, Vec::new(), Vec::new(), Vec::new()),
+                };
                 if !binding.is_live()
                     || generation != self.window.generation()
                     || ticket.cancel.is_cancelled()
@@ -410,13 +649,25 @@ impl PluginController {
                     ctx.settings.resume_playback,
                     self.stream.scoped_released,
                 );
-                let resume = if !private && ctx.settings.resume_playback && !playback.is_live {
+                let stored_resume = if !private && ctx.settings.resume_playback && !playback.is_live
+                {
                     ctx.store.resume(&uri)
+                } else {
+                    0.
+                };
+                let resume = if stored_resume > 0. {
+                    stored_resume
+                } else if !playback.is_live {
+                    start_position_secs
+                        .filter(|s| s.is_finite() && *s > 0.)
+                        .unwrap_or(0.)
                 } else {
                     0.
                 };
                 let stream_variants = playback.variants.clone();
                 let resolved_variant = playback.active_variant.clone();
+                let playback_source_id = playback.source_id.clone();
+                let playback_entry_id = playback.entry_id.clone();
                 let settings = ctx.settings;
                 let player = &mut *ctx.player;
                 let admitted = self
@@ -433,6 +684,30 @@ impl PluginController {
                         self.stream.playlist_current = playlist_current;
                         self.stream.playlist = playlist;
                         self.stream.playlist_binding = Some(binding.clone());
+                        self.stream.clear_resolved_timeline();
+                        if !chapters.is_empty() {
+                            let mapped_chapters: Vec<iris_core::player::Chapter> = chapters
+                                .into_iter()
+                                .map(|c| iris_core::player::Chapter {
+                                    time: c.start_ms.0 as f64 / 1000.,
+                                    title: c.title,
+                                })
+                                .collect();
+                            if ctx
+                                .player
+                                .set_plugin_timeline(
+                                    binding.installed.installation_id.clone(),
+                                    &mapped_chapters,
+                                )
+                                .is_ok()
+                            {
+                                out.domain.timeline_changed = true;
+                            }
+                        }
+                        if !heat.is_empty() || !skip.is_empty() {
+                            self.stream.resolved_timeline = Some((binding.clone(), heat, skip));
+                            out.domain.timeline_changed = true;
+                        }
                         self.stream.active_stream_meta = match uri {
                             MediaUri::Plugin {
                                 plugin_id,
@@ -453,15 +728,26 @@ impl PluginController {
                                     _ => Vec::new(),
                                 };
                                 Some(ActiveStreamMeta {
-                                    variants: if entry_variants.is_empty() {
-                                        stream_variants
-                                    } else {
-                                        entry_variants
-                                    },
+                                    variants: prefer_fresh_stream_variants(
+                                        stream_variants,
+                                        entry_variants,
+                                    ),
                                     plugin_id: Some(plugin_id),
                                     source_id: Some(source_id),
                                     entry_id: Some(entry_id),
                                     active_variant: variant.or(resolved_variant),
+                                })
+                            }
+                            _ if !stream_variants.is_empty()
+                                || playback_source_id.is_some()
+                                || playback_entry_id.is_some() =>
+                            {
+                                Some(ActiveStreamMeta {
+                                    variants: stream_variants,
+                                    plugin_id: Some(pid.clone()),
+                                    source_id: playback_source_id,
+                                    entry_id: playback_entry_id,
+                                    active_variant: resolved_variant,
                                 })
                             }
                             _ => None,
@@ -546,7 +832,7 @@ impl PluginController {
                 url,
                 ..
             } => {
-                if binding.is_live() && generation == self.window.generation() {
+                if binding.is_live() && generation.context == self.window.generation().context {
                     out.effects.push(PluginSideEffect::OpenExternalUrl(url));
                 }
             }
@@ -646,5 +932,71 @@ impl PluginController {
             Notice::Commands(_) => {}
         }
         out
+    }
+}
+
+pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &PlaybackSnapshot) -> bool {
+    let normalize = |snap: &PlaybackSnapshot| {
+        let mut s = snap.clone();
+        s.position = 0.0;
+        s.cache_duration = 0.0;
+        s
+    };
+    normalize(prev) != normalize(next)
+}
+
+pub(super) fn owns_media_source(
+    sources: &[(&str, &str, &SourceDescriptor)],
+    plugin_id: &str,
+    source_id: &str,
+) -> bool {
+    sources
+        .iter()
+        .any(|(owner_pid, _, src)| *owner_pid == plugin_id && src.id == source_id)
+}
+
+pub(super) fn convert_owned_queue_items(
+    sources: &[(&str, &str, &SourceDescriptor)],
+    plugin_id: &str,
+    items: Vec<PlaylistEntry>,
+) -> Option<Vec<QueueItem>> {
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        if !owns_media_source(sources, plugin_id, &entry.source_id) {
+            return None;
+        }
+        let kind = match entry.kind {
+            Some(SourceEntryKind::Audio) => Kind::Audio,
+            Some(SourceEntryKind::Photo) => Kind::Photo,
+            Some(SourceEntryKind::Video | SourceEntryKind::Live | SourceEntryKind::Folder)
+            | None => Kind::Video,
+        };
+        out.push(QueueItem::new(
+            MediaUri::Plugin {
+                plugin_id: plugin_id.to_owned(),
+                source_id: entry.source_id,
+                entry_id: entry.entry_id,
+            },
+            entry.title,
+            kind,
+        ));
+    }
+    Some(out)
+}
+
+fn map_sidebar_mode_to_api(mode: SidebarMode) -> ApiSidebarTab {
+    match mode {
+        SidebarMode::Files => ApiSidebarTab::Files,
+        SidebarMode::Sources => ApiSidebarTab::Sources,
+        SidebarMode::Queue => ApiSidebarTab::Queue,
+        SidebarMode::Plugins => ApiSidebarTab::Plugins,
+    }
+}
+
+fn map_queue_order_to_api(order: QueueOrder) -> ApiQueueOrder {
+    match order {
+        QueueOrder::Sequential => ApiQueueOrder::Sequential,
+        QueueOrder::RepeatAll => ApiQueueOrder::RepeatAll,
+        QueueOrder::Shuffle => ApiQueueOrder::Shuffle,
     }
 }

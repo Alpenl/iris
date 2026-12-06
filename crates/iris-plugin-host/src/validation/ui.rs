@@ -1,9 +1,11 @@
 use super::{finite, identifier, single_line, text};
 use iris_api::v2::ErrorCode;
-use iris_api::{OverlayNode, UiThemeSpec, Widget};
+use iris_api::{ButtonSpec, OverlayNode, UiThemeSpec, Widget};
 use std::collections::BTreeSet;
 
-const MAX_THEME_ICONS: usize = 64;
+const MAX_THEME_ICONS: usize = 128;
+const MAX_WIDGET_COUNT: usize = 512;
+const MAX_WIDGET_DEPTH: usize = 4;
 const MAX_SVG_BYTES: usize = 16 * 1024;
 const ALLOWED_SVG_TAGS: &[&str] = &[
     "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
@@ -114,6 +116,7 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
         &value.text_dim,
         &value.text_faint,
         &value.accent,
+        &value.accent_text,
         &value.danger,
         &value.overlay,
         &value.scrim,
@@ -139,11 +142,24 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
         value.dock_height,
         value.row_height,
         value.corner_radius,
+        value.corner_radius_md,
+        value.corner_radius_sm,
     ]
     .into_iter()
     .flatten()
     {
         finite(metric.into(), 0., 512.)?;
+    }
+    if let Some(shell) = &value.shell {
+        if let Some(width) = shell.sidebar_width {
+            finite(width.into(), 0., 1024.)?;
+        }
+        if let Some(max_w) = shell.floating_dock_max_width {
+            finite(max_w.into(), 0., 4096.)?;
+        }
+        if let Some(margin) = shell.dock_margin {
+            finite(margin.into(), 0., 128.)?;
+        }
     }
     if value.icons.len() > MAX_THEME_ICONS {
         return Err(ErrorCode::QuotaExceeded);
@@ -154,18 +170,47 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
     }
     Ok(())
 }
+
+fn validate_button_spec(button: &ButtonSpec) -> Result<(), ErrorCode> {
+    text(&button.label, 256)?;
+    identifier(&button.action_id)?;
+    if let Some(icon) = &button.icon {
+        identifier(icon)?;
+    }
+    if let Some(tooltip) = &button.tooltip {
+        text(tooltip, 512)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
-    if values.len() > 256 {
+    let mut ids = BTreeSet::new();
+    let mut count = 0usize;
+    validate_widgets_recursive(values, 0, &mut ids, &mut count)
+}
+
+fn validate_widgets_recursive<'a>(
+    values: &'a [Widget],
+    depth: usize,
+    ids: &mut BTreeSet<&'a str>,
+    count: &mut usize,
+) -> Result<(), ErrorCode> {
+    if depth > MAX_WIDGET_DEPTH {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    *count = count.saturating_add(values.len());
+    if *count > MAX_WIDGET_COUNT {
         return Err(ErrorCode::QuotaExceeded);
     }
-    let mut ids = BTreeSet::new();
-    let mut count = values.len();
     for widget in values {
         // The transport cap also bounds total strings/QR data. Per-field bounds
         // keep a single widget from monopolizing layout and text shaping.
+        // Skip `"svg"` here because `validate_safe_svg` validates up to `MAX_SVG_BYTES` (16 KiB).
         let fields = serde_json::to_value(widget).map_err(|_| ErrorCode::InvalidArgument)?;
-        for (_, field) in fields.as_object().ok_or(ErrorCode::Internal)? {
-            if let Some(value) = field.as_str() {
+        for (key, field) in fields.as_object().ok_or(ErrorCode::Internal)? {
+            if key != "svg"
+                && let Some(value) = field.as_str()
+            {
                 text(value, 4096)?;
             }
         }
@@ -174,7 +219,7 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
             | Widget::Input { id, .. }
             | Widget::Toggle { id, .. }
             | Widget::Select { id, .. }
-            | Widget::ListItem { id, .. } => Some(id),
+            | Widget::ListItem { id, .. } => Some(id.as_str()),
             _ => None,
         };
         if let Some(id) = id {
@@ -184,7 +229,17 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
             }
         }
         match widget {
-            Widget::Progress { ratio, .. } => finite((*ratio).into(), 0., 1.)?,
+            Widget::Label { size, .. } => {
+                if let Some(size) = size {
+                    finite(f64::from(*size), 8., 64.)?;
+                }
+            }
+            Widget::Progress { ratio, height, .. } => {
+                finite((*ratio).into(), 0., 1.)?;
+                if let Some(height) = height {
+                    finite(f64::from(*height), 2., 32.)?;
+                }
+            }
             Widget::Slider {
                 value,
                 min,
@@ -203,21 +258,34 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
                 }
             }
             Widget::Button {
-                action_id, icon, ..
+                label,
+                action_id,
+                icon,
+                tooltip,
+                ..
             } => {
+                text(label, 256)?;
                 identifier(action_id)?;
                 if let Some(icon) = icon {
                     identifier(icon)?;
+                }
+                if let Some(tooltip) = tooltip {
+                    text(tooltip, 512)?;
                 }
             }
             Widget::ListItem {
                 action_id,
                 thumbnail,
+                secondary_action,
                 ..
             } => {
                 identifier(action_id)?;
                 if let Some(resource) = thumbnail {
                     super::remote(resource)?;
+                }
+                if let Some(secondary) = secondary_action {
+                    *count = count.saturating_add(1);
+                    validate_button_spec(secondary)?;
                 }
             }
             Widget::Input { action_id, .. }
@@ -228,13 +296,9 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
                 }
             }
             Widget::ButtonGroup { buttons } => {
-                count += buttons.len();
+                *count = count.saturating_add(buttons.len());
                 for button in buttons {
-                    text(&button.label, 256)?;
-                    identifier(&button.action_id)?;
-                    if let Some(icon) = &button.icon {
-                        identifier(icon)?;
-                    }
+                    validate_button_spec(button)?;
                 }
             }
             Widget::PixelGrid { rows, .. } => {
@@ -253,13 +317,79 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
             Widget::Link { url, .. } => {
                 crate::url_resolver::normalize_url(url, crate::url_resolver::TransportKind::Http)?;
             }
-            _ => {}
+            Widget::Row { children, gap, .. } | Widget::Column { children, gap } => {
+                if let Some(gap) = gap {
+                    finite(f64::from(*gap), 0., 64.)?;
+                }
+                validate_widgets_recursive(children, depth + 1, ids, count)?;
+            }
+            Widget::Card {
+                title, children, ..
+            } => {
+                if let Some(title) = title {
+                    text(title, 256)?;
+                }
+                validate_widgets_recursive(children, depth + 1, ids, count)?;
+            }
+            Widget::Badge {
+                text: badge_text,
+                icon,
+                action_id,
+                ..
+            } => {
+                single_line(badge_text, 128)?;
+                if let Some(icon) = icon {
+                    identifier(icon)?;
+                }
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+            }
+            Widget::Image {
+                remote,
+                svg,
+                width,
+                height,
+                aspect_ratio,
+                radius,
+                caption,
+                action_id,
+            } => {
+                if remote.is_some() == svg.is_some() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                if let Some(resource) = remote {
+                    super::remote(resource)?;
+                }
+                if let Some(svg_doc) = svg {
+                    validate_safe_svg(svg_doc)?;
+                }
+                if let Some(w) = width {
+                    finite(f64::from(*w), 8., 1024.)?;
+                }
+                if let Some(h) = height {
+                    finite(f64::from(*h), 8., 1024.)?;
+                }
+                if let Some(aspect) = aspect_ratio {
+                    numbers(&[*aspect], 0.1, 10.)?;
+                }
+                if let Some(radius) = radius {
+                    finite(f64::from(*radius), 0., 64.)?;
+                }
+                if let Some(caption) = caption {
+                    text(caption, 512)?;
+                }
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+            }
+            Widget::Stat { .. } | Widget::Divider => {}
         }
         if let Widget::Select {
             selected, options, ..
         } = widget
         {
-            count += options.len();
+            *count = count.saturating_add(options.len());
             let mut keys = BTreeSet::new();
             for option in options {
                 text(&option.label, 256)?;
@@ -272,27 +402,29 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
                 return Err(ErrorCode::InvalidArgument);
             }
         }
-        if count > 256 {
+        if *count > MAX_WIDGET_COUNT {
             return Err(ErrorCode::QuotaExceeded);
         }
     }
     Ok(())
 }
-fn numbers(values: &[f32], min: f64, max: f64) -> Result<(), ErrorCode> {
+fn numbers(values: &[f32], min: f32, max: f32) -> Result<(), ErrorCode> {
     for value in values {
-        finite((*value).into(), min, max)?;
+        if !value.is_finite() || !(min..=max).contains(value) {
+            return Err(ErrorCode::InvalidArgument);
+        }
     }
     Ok(())
 }
 pub(crate) fn overlay(nodes: &[OverlayNode], interactive: bool) -> Result<(), ErrorCode> {
-    overlay_with_limit(nodes, interactive, 512)
+    overlay_with_limit(nodes, interactive, 2048)
 }
 pub(crate) fn overlay_with_limit(
     nodes: &[OverlayNode],
     interactive: bool,
     limit: usize,
 ) -> Result<(), ErrorCode> {
-    if nodes.len() > 64 {
+    if nodes.len() > 256 {
         return Err(ErrorCode::QuotaExceeded);
     }
     let mut elements = 0;
@@ -310,7 +442,8 @@ pub(crate) fn overlay_with_limit(
                 ..
             } => {
                 numbers(&[*x, *y, *w, *h, *opacity], 0., 1.)?;
-                numbers(&[*border_width, *radius], 0., 64.)?;
+                numbers(&[*border_width], 0., 16.)?;
+                numbers(&[*radius], 0., 64.)?;
                 1
             }
             Line {
@@ -323,7 +456,7 @@ pub(crate) fn overlay_with_limit(
                 ..
             } => {
                 numbers(&[*x1, *y1, *x2, *y2, *opacity], 0., 1.)?;
-                numbers(&[*width], 0., 16.)?;
+                numbers(&[*width], 0.5, 16.)?;
                 1
             }
             Grid {
@@ -332,7 +465,7 @@ pub(crate) fn overlay_with_limit(
                 opacity,
                 ..
             } => {
-                if !(2..=16).contains(cols) || !(2..=16).contains(rows) {
+                if !(1..=32).contains(cols) || !(1..=32).contains(rows) {
                     return Err(ErrorCode::InvalidArgument);
                 }
                 numbers(&[*opacity], 0., 1.)?;
@@ -345,7 +478,8 @@ pub(crate) fn overlay_with_limit(
                 opacity,
                 ..
             } => {
-                numbers(&[*x, *y, *size, *opacity], 0., 1.)?;
+                numbers(&[*x, *y, *opacity], 0., 1.)?;
+                numbers(&[*size], 0.005, 1.0)?;
                 2
             }
             Text {
@@ -354,10 +488,22 @@ pub(crate) fn overlay_with_limit(
                 text: value,
                 size,
                 opacity,
+                bg_radius,
+                padding,
+                max_width,
                 ..
             } => {
                 numbers(&[*x, *y, *opacity], 0., 1.)?;
-                numbers(&[*size], 9., 64.)?;
+                numbers(&[*size], 8., 160.)?;
+                if let Some(bg_radius) = bg_radius {
+                    numbers(&[*bg_radius], 0., 64.)?;
+                }
+                if let Some(padding) = padding {
+                    numbers(&[*padding], 0., 64.)?;
+                }
+                if let Some(max_width) = max_width {
+                    numbers(&[*max_width], 0.01, 4096.)?;
+                }
                 text(value, 4096)?;
                 4
             }
@@ -368,11 +514,19 @@ pub(crate) fn overlay_with_limit(
                 h,
                 values,
                 opacity,
+                gap,
+                radius,
                 ..
             } => {
                 numbers(&[*x, *y, *w, *h, *opacity], 0., 1.)?;
                 numbers(values, 0., 1.)?;
-                if values.len() > 128 {
+                if let Some(gap) = gap {
+                    numbers(&[*gap], 0., 32.)?;
+                }
+                if let Some(radius) = radius {
+                    numbers(&[*radius], 0., 32.)?;
+                }
+                if values.len() > 256 {
                     return Err(ErrorCode::QuotaExceeded);
                 }
                 values.len() + 1
@@ -389,7 +543,7 @@ pub(crate) fn overlay_with_limit(
                 for (px, py) in points {
                     numbers(&[*px, *py], 0., 1.)?;
                 }
-                numbers(&[*width], 0., 16.)?;
+                numbers(&[*width], 0.5, 16.)?;
                 numbers(&[*opacity], 0., 1.)?;
                 points.len().max(1)
             }
@@ -412,6 +566,9 @@ pub(crate) fn overlay_with_limit(
                 label,
                 icon,
                 action_id,
+                opacity,
+                radius,
+                tooltip,
                 ..
             } => {
                 if !interactive {
@@ -423,6 +580,15 @@ pub(crate) fn overlay_with_limit(
                 numbers(&[*x, *y], 0., 1.)?;
                 if let Some(icon) = icon {
                     identifier(icon)?;
+                }
+                if let Some(opacity) = opacity {
+                    numbers(&[*opacity], 0., 1.)?;
+                }
+                if let Some(radius) = radius {
+                    numbers(&[*radius], 0., 64.)?;
+                }
+                if let Some(tooltip) = tooltip {
+                    text(tooltip, 512)?;
                 }
                 4
             }
@@ -532,5 +698,162 @@ mod tests {
                 "expected malicious SVG to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn recursive_widgets_enforce_depth_four_image_xor_and_expanded_overlay_bounds() {
+        use super::{overlay, widgets};
+        use iris_api::v2::ErrorCode;
+        use iris_api::{Color, OverlayNode, TextAlign, Widget};
+
+        let leaf = Widget::Badge {
+            text: "4K".into(),
+            color: Some(Color::White),
+            bg: Some(Color::Accent),
+            icon: None,
+            action_id: None,
+        };
+        let wrap_row = |child: Widget| Widget::Row {
+            children: vec![child],
+            gap: Some(4.0),
+            wrap: false,
+        };
+        // 4 nested containers -> depth 4 leaf -> OK.
+        let depth_four = wrap_row(wrap_row(wrap_row(wrap_row(leaf.clone()))));
+        assert_eq!(widgets(&[depth_four]), Ok(()));
+        // 5 nested containers -> depth 5 -> InvalidArgument.
+        let depth_five = wrap_row(wrap_row(wrap_row(wrap_row(wrap_row(leaf)))));
+        assert_eq!(widgets(&[depth_five]), Err(ErrorCode::InvalidArgument));
+
+        // Widget::Image requires exactly one of `remote` or `svg`.
+        let valid_svg_image = Widget::Image {
+            remote: None,
+            svg: Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#
+                    .into(),
+            ),
+            width: Some(32.0),
+            height: Some(32.0),
+            aspect_ratio: None,
+            radius: Some(4.0),
+            caption: None,
+            action_id: None,
+        };
+        assert_eq!(widgets(&[valid_svg_image]), Ok(()));
+        let empty_image = Widget::Image {
+            remote: None,
+            svg: None,
+            width: None,
+            height: None,
+            aspect_ratio: None,
+            radius: None,
+            caption: None,
+            action_id: None,
+        };
+        assert_eq!(widgets(&[empty_image]), Err(ErrorCode::InvalidArgument));
+
+        // Aligned overlay bounds: Box border_width <= 16, Line width 0.5..=16, Grid 1..=32,
+        // Text size 8..=160, Crosshair arm 0.005..=1.0, Bars values <= 256.
+        assert_eq!(
+            overlay(
+                &[
+                    OverlayNode::Box {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.5,
+                        h: 0.5,
+                        fill: Some(Color::Dark),
+                        border: Some(Color::White),
+                        border_width: 16.0,
+                        radius: 64.0,
+                        opacity: 1.0,
+                    },
+                    OverlayNode::Line {
+                        x1: 0.0,
+                        y1: 0.5,
+                        x2: 1.0,
+                        y2: 0.5,
+                        color: Color::White,
+                        width: 0.5,
+                        opacity: 0.8,
+                    },
+                    OverlayNode::Grid {
+                        cols: 1,
+                        rows: 32,
+                        color: Color::White,
+                        opacity: 0.4,
+                    },
+                    OverlayNode::Crosshair {
+                        x: 0.5,
+                        y: 0.5,
+                        size: 0.005,
+                        color: Color::Accent,
+                        opacity: 1.0,
+                    },
+                    OverlayNode::Text {
+                        x: 0.5,
+                        y: 0.5,
+                        text: "Big".into(),
+                        size: 160.0,
+                        color: Color::White,
+                        bg: None,
+                        mono: false,
+                        align: TextAlign::Center,
+                        opacity: 1.0,
+                        bold: true,
+                        border: None,
+                        bg_radius: Some(8.0),
+                        padding: Some(6.0),
+                        max_width: Some(320.0),
+                    },
+                    OverlayNode::Bars {
+                        x: 0.1,
+                        y: 0.8,
+                        w: 0.8,
+                        h: 0.1,
+                        values: vec![0.5; 256],
+                        color: Color::Accent,
+                        opacity: 0.8,
+                        gap: Some(1.0),
+                        radius: Some(2.0),
+                        bg: None,
+                    },
+                ],
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            overlay(
+                &[OverlayNode::Line {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 1.0,
+                    y2: 1.0,
+                    color: Color::White,
+                    width: 0.25,
+                    opacity: 1.0,
+                }],
+                true,
+            ),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            overlay(
+                &[OverlayNode::Box {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.2,
+                    h: 0.2,
+                    fill: None,
+                    border: None,
+                    border_width: 17.0,
+                    radius: 0.0,
+                    opacity: 1.0,
+                }],
+                true,
+            ),
+            Err(ErrorCode::InvalidArgument)
+        );
     }
 }
