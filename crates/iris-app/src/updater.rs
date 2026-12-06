@@ -493,7 +493,8 @@ fn shows_in_titlebar(state: &UpdaterState) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Instant;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use iris_core::settings::AutoUpdateMode;
     use iris_updater::{
@@ -503,8 +504,22 @@ mod tests {
 
     use super::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController};
 
+    static APP_UPDATER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_for_app_updater_idle() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater) > 0 {
+            assert!(Instant::now() < deadline, "AppUpdater thread did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn updater_controller_transitions_schedule_throttling_and_readonly_reveal_fallback() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wait_for_app_updater_idle();
         let mut ctrl = UpdaterController::with_config(UpdaterConfig {
             current_version: "0.0.4".into(),
             latest_json_url: String::new(),
@@ -569,10 +584,15 @@ mod tests {
                 reason: "只读测试目录".into(),
             }
         );
+        wait_for_app_updater_idle();
     }
 
     #[test]
     fn cancel_and_reset_resets_busy_state_and_drops_stale_events() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wait_for_app_updater_idle();
         let mut ctrl = UpdaterController::with_config(UpdaterConfig {
             current_version: "0.0.4".into(),
             latest_json_url: String::new(),
@@ -615,6 +635,9 @@ mod tests {
         assert!(!stale.state_changed);
         assert_eq!(*ctrl.state(), UpdaterState::Idle);
 
+        // Wait for the cancelled singleton AppUpdater worker thread to unwind before re-checking.
+        wait_for_app_updater_idle();
+
         // Starting a new manual check re-enables state transitions.
         assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
         let fresh = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
@@ -625,6 +648,8 @@ mod tests {
             ctrl.state(),
             UpdaterState::Checking { manual: true }
         ));
+        ctrl.shutdown();
+        wait_for_app_updater_idle();
     }
 
     #[test]
