@@ -3,17 +3,16 @@
 
 use std::time::Instant;
 
-use gpui::{
-    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled,
-};
+use gpui::{AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
-use super::super::kit::{ButtonSize, ButtonVariant, button, section_label, vstack};
+use super::super::kit::{
+    ButtonSize, ButtonVariant, button, button_disabled, section_label, vstack,
+};
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
@@ -45,7 +44,7 @@ pub(super) fn render_update_section(
         ),
         UpdaterState::Checking { .. } => (
             s_str::update_checking_desc(loc).into(),
-            button(
+            button_disabled(
                 "upd-checking-btn",
                 s_str::update_checking_btn(loc),
                 ButtonVariant::Secondary,
@@ -53,9 +52,6 @@ pub(super) fn render_update_section(
                 t,
             )
             .opacity(0.6)
-            .cursor_default()
-            .hover(|s| s.bg(t.panel).text_color(t.text_muted))
-            .active(|s| s.bg(t.panel))
             .into_any_element(),
         ),
         UpdaterState::UpToDate { .. } => (
@@ -121,7 +117,7 @@ pub(super) fn render_update_section(
             total_bytes,
         } => (
             s_str::update_downloading_desc(loc, &info.version, *downloaded_bytes, *total_bytes),
-            button(
+            button_disabled(
                 "upd-downloading-btn",
                 s_str::update_downloading_btn(loc),
                 ButtonVariant::Secondary,
@@ -129,9 +125,6 @@ pub(super) fn render_update_section(
                 t,
             )
             .opacity(0.6)
-            .cursor_default()
-            .hover(|s| s.bg(t.panel).text_color(t.text_muted))
-            .active(|s| s.bg(t.panel))
             .into_any_element(),
         ),
         UpdaterState::ReadyToRestart {

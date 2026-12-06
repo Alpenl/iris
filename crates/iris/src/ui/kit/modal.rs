@@ -11,7 +11,8 @@ use gpui::{
 
 use super::super::WindowShell;
 use super::{
-    ButtonSize, ButtonVariant, bordered_button, button, icon, icon_button, panel_header, tip,
+    ButtonSize, ButtonVariant, bordered_button, button, button_disabled, icon, icon_button,
+    panel_header, tip,
 };
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
@@ -182,16 +183,13 @@ pub(in crate::ui) fn modal_shell(
             ButtonVariant::Primary
         };
         let submit_el = if f.submit_disabled {
-            button(
+            button_disabled(
                 (spec.id_prefix, 5usize),
                 f.submit_label,
                 submit_variant,
                 ButtonSize::Md,
                 t,
             )
-            .opacity(0.45)
-            .cursor_default()
-            .hover(|s| s.opacity(0.45))
         } else {
             button(
                 (spec.id_prefix, 5usize),

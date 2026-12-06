@@ -119,10 +119,10 @@ pub(super) fn text_button(
         .child(label.into())
 }
 
-/// Unified action button with 3 semantic variants and 3 scale-aware sizes.
-pub(in crate::ui) fn button(
+/// Shared geometry, surface styling, and click isolation for [`button`] and [`button_disabled`].
+/// Intentionally omits cursor and `.hover()` / `.active()` styles.
+fn button_base(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
     variant: ButtonVariant,
     size: ButtonSize,
     t: ThemeTokens,
@@ -150,34 +150,65 @@ pub(in crate::ui) fn button(
         .justify_center()
         .gap(px(6.))
         .rounded(radius)
-        .cursor_pointer()
         .text_size(text_sz)
         .whitespace_nowrap()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    let styled = match variant {
+    match variant {
         ButtonVariant::Primary => base
             .border_1()
             .bg(t.accent)
             .border_color(t.accent)
             .font_weight(FontWeight::MEDIUM)
-            .text_color(t.accent_text)
-            .hover(|s| s.opacity(0.9)),
+            .text_color(t.accent_text),
         ButtonVariant::Secondary => base
             .border_1()
             .bg(t.panel)
             .border_color(t.line_strong)
-            .text_color(t.text_muted)
-            .hover(|s| s.bg(t.hover).text_color(t.text))
-            .active(|s| s.bg(t.selected)),
+            .text_color(t.text_muted),
         ButtonVariant::Danger => base
             .border_1()
             .bg(t.window_bg)
             .border_color(t.danger)
             .font_weight(FontWeight::MEDIUM)
-            .text_color(t.danger)
-            .hover(|s| s.bg(t.danger).text_color(t.window_bg)),
+            .text_color(t.danger),
+    }
+}
+
+/// Unified action button with 3 semantic variants and 3 scale-aware sizes.
+pub(in crate::ui) fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let base = button_base(id, variant, size, t).cursor_pointer();
+    let styled = match variant {
+        ButtonVariant::Primary => base.hover(|s| s.opacity(0.9)),
+        ButtonVariant::Secondary => base
+            .hover(|s| s.bg(t.hover).text_color(t.text))
+            .active(|s| s.bg(t.selected)),
+        ButtonVariant::Danger => base.hover(|s| s.bg(t.danger).text_color(t.window_bg)),
     };
     styled.child(label.into())
+}
+
+/// Non-interactive muted action button for disabled/busy states.
+///
+/// Omits `.hover()` and `.active()` completely (matching [`icon_button_disabled`]) so
+/// disabled buttons show no hover/active feedback and cannot trigger GPUI's debug assert
+/// on duplicate hover handlers.
+pub(in crate::ui) fn button_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    button_base(id, variant, size, t)
+        .opacity(0.45)
+        .cursor_default()
+        .child(label.into())
 }
 
 /// Framed medium action button (`primary = true` fills with `t.accent`).
@@ -417,5 +448,42 @@ pub(super) fn tip(
             key: key_hint.clone(),
         })
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{CursorStyle, InteractiveElement, Styled};
+
+    use super::{ButtonSize, ButtonVariant, button, button_disabled};
+    use crate::theme::ThemeTokens;
+
+    #[test]
+    fn button_disabled_omits_hover_style_and_uses_muted_default_cursor() {
+        let t = ThemeTokens::resolve_scaled("graphite", None, 1.0);
+        for variant in [
+            ButtonVariant::Primary,
+            ButtonVariant::Secondary,
+            ButtonVariant::Danger,
+        ] {
+            for size in [ButtonSize::Xs, ButtonSize::Sm, ButtonSize::Md] {
+                let mut disabled = button_disabled("btn-disabled", "Label", variant, size, t);
+                assert!(matches!(
+                    disabled.style().opacity,
+                    Some(o) if (o - 0.45).abs() < f32::EPSILON
+                ));
+                assert_eq!(disabled.style().mouse_cursor, Some(CursorStyle::Arrow));
+                // GPUI's `.hover(...)` runs `debug_assert!(hover_style.is_none())`; calling it
+                // once here only succeeds when `button_disabled` registered no hover style.
+                let _ = disabled.hover(|s| s.opacity(0.45));
+
+                let mut enabled = button("btn-enabled", "Label", variant, size, t);
+                assert!(enabled.style().opacity.is_none());
+                assert_eq!(
+                    enabled.style().mouse_cursor,
+                    Some(CursorStyle::PointingHand)
+                );
+            }
+        }
     }
 }
