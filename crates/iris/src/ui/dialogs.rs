@@ -21,7 +21,7 @@ use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::BuiltinDialog;
+use super::state::{AppearanceView, BuiltinDialog, SettingsTab};
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -132,31 +132,83 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keys: Vec<String> = if let Some((pid, modal)) = self.plugins().active_modal() {
-            modal
-                .widgets
-                .iter()
-                .filter_map(|w| match w {
-                    Widget::Input { id, .. } => Some(format!("modal:{pid}:{}:{id}", modal.id)),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if keys.len() < 2 {
+        let targets: Vec<(String, Option<usize>)> =
+            if let Some((pid, modal)) = self.plugins().active_modal() {
+                let subtitle_offset = usize::from(
+                    modal
+                        .subtitle
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                );
+                modal
+                    .widgets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(wi, w)| match w {
+                        Widget::Input { id, .. } => Some((
+                            format!("modal:{pid}:{}:{id}", modal.id),
+                            Some(subtitle_offset + wi),
+                        )),
+                        _ => None,
+                    })
+                    .collect()
+            } else if self.overlays.settings_open
+                && self.overlays.dialog.is_none()
+                && self.overlays.settings_tab == SettingsTab::Appearance
+                && self.overlays.appearance_view == AppearanceView::ThemeFonts
+                && self.form_value("settings:global-search").trim().is_empty()
+                && self.text_inputs.active_form_key.as_deref() != Some("settings:global-search")
+            {
+                let ui_seed = self.settings().ui_font.clone();
+                let mono_seed = self.settings().mono_font.clone();
+                self.text_inputs
+                    .form_fields
+                    .entry("settings:ui-font".into())
+                    .or_insert_with(|| TextInputState::with_text(ui_seed));
+                self.text_inputs
+                    .form_fields
+                    .entry("settings:mono-font".into())
+                    .or_insert_with(|| TextInputState::with_text(mono_seed));
+                vec![
+                    ("settings:ui-font".into(), None),
+                    ("settings:mono-font".into(), None),
+                ]
+            } else {
+                Vec::new()
+            };
+        if targets.is_empty() {
             return;
         }
         let cur = self
             .text_inputs
             .active_form_key
             .as_ref()
-            .and_then(|k| keys.iter().position(|x| x == k))
-            .unwrap_or(0);
-        let delta: isize = if reverse { -1 } else { 1 };
-        let next = (cur as isize + delta).rem_euclid(keys.len() as isize) as usize;
-        self.text_inputs.active_form_key = Some(keys[next].clone());
+            .and_then(|k| targets.iter().position(|(x, _)| x == k));
+        let next = match cur {
+            Some(ix) => {
+                if targets.len() < 2 {
+                    if let Some(scroll_ix) = targets[ix].1 {
+                        self.text_inputs.modal_scroll.scroll_to_item(scroll_ix);
+                    }
+                    return;
+                }
+                let delta: isize = if reverse { -1 } else { 1 };
+                (ix as isize + delta).rem_euclid(targets.len() as isize) as usize
+            }
+            None => {
+                if reverse {
+                    targets.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let (key, scroll_ix) = &targets[next];
+        self.text_inputs.active_form_key = Some(key.clone());
         self.text_inputs.form_focus.focus(window);
+        if let Some(ix) = *scroll_ix {
+            self.text_inputs.modal_scroll.scroll_to_item(ix);
+        }
         self.notify_ui(cx);
     }
 
@@ -428,7 +480,7 @@ impl DialogCx<'_> {
                 let id = id.clone();
                 let name = color_label_opt_name(loc, opt);
                 chip_button(("marker-dlg-color", ix), name, color == opt, t).on_click(
-                    model_listener(self.model, move |this, _, _, cx| {
+                    model_listener(self.model, move |this, _, w, cx| {
                         let cur_label = this.form_value("marker_label").to_owned();
                         this.overlays.dialog = Some(BuiltinDialog::EditTimeMarker {
                             id: id.clone(),
@@ -436,6 +488,9 @@ impl DialogCx<'_> {
                             label: cur_label,
                             color: opt,
                         });
+                        this.overlays.dialog_error = None;
+                        this.text_inputs.active_form_key = Some("marker_label".into());
+                        this.text_inputs.form_focus.focus(w);
                         this.notify_ui(cx);
                     }),
                 )
@@ -646,8 +701,9 @@ pub(super) fn render_builtin_dialog(
     let dialog_error = m.overlays.dialog_error.clone();
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
+    let scrim_top = f32::from(m.modal_scrim_top(t));
     let modal_w = (f32::from(vp.width) - 32.).clamp(0., 460.);
-    let max_h = (f32::from(vp.height) - 32.).clamp(0., 520.);
+    let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., 520.);
 
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.overlays.dialog = None;
@@ -672,6 +728,16 @@ pub(super) fn render_builtin_dialog(
     let (cur_pos, cur_dur) = {
         let st = m.playback_view().state();
         (st.time_pos, st.duration)
+    };
+    let is_danger = matches!(dialog, BuiltinDialog::ConfirmUninstallPlugin { .. });
+    let scroll_key: SharedString = match &dialog {
+        BuiltinDialog::OpenUrl => "open-url".into(),
+        BuiltinDialog::JumpToTime => "jump-to-time".into(),
+        BuiltinDialog::EditTimeMarker { id, .. } => format!("edit-marker:{id}").into(),
+        BuiltinDialog::InstallGithubPlugin => "install-github-plugin".into(),
+        BuiltinDialog::ConfirmUninstallPlugin { plugin_id, .. } => {
+            format!("confirm-uninstall:{plugin_id}").into()
+        }
     };
     let (title, submit_label, body) = match dialog {
         BuiltinDialog::OpenUrl => dcx.open_url(),
@@ -705,6 +771,8 @@ pub(super) fn render_builtin_dialog(
             cancel_cb,
             submit_cb,
         )
+        .with_body_scroll_key(scroll_key)
+        .with_submit_danger(is_danger)
         .with_error(dialog_error),
         t,
         cx,

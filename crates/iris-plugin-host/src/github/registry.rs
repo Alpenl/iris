@@ -2,6 +2,7 @@
 //! bounded JSON + Unicode bidi validation, and trusted GitHub CDN fetcher.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use iris_api::is_valid_id;
@@ -9,11 +10,15 @@ use iris_api::v2::Capability;
 use iris_base::net::http_client::{NetworkScope, Request, open_stream, read_bounded};
 use iris_base::rt::CancelToken;
 use iris_core::bounded_json::{self, BoundedJsonError};
+use iris_core::locale::UiLocale;
 use iris_core::semver::parse_semver;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::spec::parse_github_plugin_spec;
+use super::spec::GithubPluginSpec;
+
+/// Active UI locale used when formatting background registry fetch errors (`0 = En`, `1 = ZhHans`).
+static REGISTRY_ERROR_LOCALE: AtomicU8 = AtomicU8::new(0);
 
 /// Canonical read-only GitHub raw CDN URL for the Iris community plugin & theme directory.
 pub const DEFAULT_PLUGIN_REGISTRY_URL: &str =
@@ -57,6 +62,31 @@ pub struct PluginRegistry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     pub entries: Vec<RegistryEntry>,
+}
+
+impl PluginRegistry {
+    /// Sets the active UI locale used for background Discover directory fetch errors.
+    pub fn set_error_locale(locale: UiLocale) {
+        REGISTRY_ERROR_LOCALE.store(
+            match locale {
+                UiLocale::En => 0,
+                UiLocale::ZhHans => 1,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn error_locale() -> UiLocale {
+        match REGISTRY_ERROR_LOCALE.load(Ordering::Relaxed) {
+            1 => UiLocale::ZhHans,
+            _ => UiLocale::En,
+        }
+    }
+
+    /// Validates and parses a read-only community registry JSON document with errors localized for `locale`.
+    pub fn parse_json_for(bytes: &[u8], locale: UiLocale) -> Result<Self, String> {
+        parse_registry_json_for(bytes, locale)
+    }
 }
 
 /// Single plugin or declarative theme pack advertised in [`PluginRegistry`].
@@ -120,20 +150,32 @@ fn is_bidi_format(ch: char) -> bool {
     )
 }
 
-fn validate_text_field(field: &str, raw: &str, max_bytes: usize) -> Result<String, String> {
+fn validate_text_field(
+    field: &str,
+    raw: &str,
+    max_bytes: usize,
+    locale: UiLocale,
+) -> Result<String, String> {
     if raw.chars().any(|c| c.is_control() || is_bidi_format(c)) {
-        return Err(format!(
-            "directory field `{field}` contains disallowed control or bidi characters"
-        ));
+        return Err(match locale {
+            UiLocale::ZhHans => format!("目录字段 `{field}` 包含不允许的控制或双向格式字符"),
+            UiLocale::En => {
+                format!("directory field `{field}` contains disallowed control or bidi characters")
+            }
+        });
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!("directory field `{field}` must not be empty"));
+        return Err(match locale {
+            UiLocale::ZhHans => format!("目录字段 `{field}` 不能为空"),
+            UiLocale::En => format!("directory field `{field}` must not be empty"),
+        });
     }
     if trimmed.len() > max_bytes {
-        return Err(format!(
-            "directory field `{field}` exceeds {max_bytes} byte limit"
-        ));
+        return Err(match locale {
+            UiLocale::ZhHans => format!("目录字段 `{field}` 超过 {max_bytes} 字节上限"),
+            UiLocale::En => format!("directory field `{field}` exceeds {max_bytes} byte limit"),
+        });
     }
     Ok(trimmed.to_owned())
 }
@@ -142,100 +184,148 @@ fn validate_optional_text(
     field: &str,
     raw: Option<String>,
     max_bytes: usize,
+    locale: UiLocale,
 ) -> Result<Option<String>, String> {
     match raw {
-        Some(text) => Ok(Some(validate_text_field(field, &text, max_bytes)?)),
+        Some(text) => Ok(Some(validate_text_field(field, &text, max_bytes, locale)?)),
         None => Ok(None),
     }
 }
 
-fn validate_homepage(raw: Option<String>) -> Result<Option<String>, String> {
+fn validate_homepage(raw: Option<String>, locale: UiLocale) -> Result<Option<String>, String> {
     let Some(text) = raw else {
         return Ok(None);
     };
-    let clean = validate_text_field("homepage", &text, 512)?;
-    let url = Url::parse(&clean).map_err(|_| "invalid homepage URL".to_owned())?;
+    let clean = validate_text_field("homepage", &text, 512, locale)?;
+    let url = Url::parse(&clean).map_err(|_| {
+        locale
+            .pick("主页链接 URL 无效", "invalid homepage URL")
+            .to_owned()
+    })?;
     if url.scheme() != "https" {
-        return Err("homepage URL must use HTTPS".into());
+        return Err(locale
+            .pick("主页链接必须使用 HTTPS", "homepage URL must use HTTPS")
+            .into());
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("homepage URL must not contain credentials".into());
+        return Err(locale
+            .pick(
+                "主页链接不允许包含凭据信息",
+                "homepage URL must not contain credentials",
+            )
+            .into());
     }
     if url.host_str().is_none_or(str::is_empty) {
-        return Err("homepage URL is missing a host".into());
+        return Err(locale
+            .pick("主页链接缺少主机名", "homepage URL is missing a host")
+            .into());
     }
     Ok(Some(clean))
 }
 
 /// Validates and parses a read-only community [`PluginRegistry`] JSON document.
 pub fn parse_registry_json(bytes: &[u8]) -> Result<PluginRegistry, String> {
+    parse_registry_json_for(bytes, UiLocale::En)
+}
+
+fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegistry, String> {
     let mut doc: PluginRegistry =
         bounded_json::decode(bytes, MAX_REGISTRY_BYTES).map_err(|err| match err {
-            BoundedJsonError::QuotaExceeded => {
-                format!("registry exceeds {MAX_REGISTRY_BYTES} byte limit")
-            }
-            BoundedJsonError::Invalid => "invalid or malformed registry JSON".to_owned(),
+            BoundedJsonError::QuotaExceeded => match locale {
+                UiLocale::ZhHans => format!("插件目录体积超过 {MAX_REGISTRY_BYTES} 字节上限"),
+                UiLocale::En => format!("registry exceeds {MAX_REGISTRY_BYTES} byte limit"),
+            },
+            BoundedJsonError::Invalid => locale
+                .pick(
+                    "插件目录 JSON 格式无效或损坏",
+                    "invalid or malformed registry JSON",
+                )
+                .to_owned(),
         })?;
 
     if doc.schema_version != REGISTRY_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported registry schema_version {}",
-            doc.schema_version
-        ));
+        return Err(match locale {
+            UiLocale::ZhHans => format!(
+                "不支持的插件目录版本（schema_version = {}）",
+                doc.schema_version
+            ),
+            UiLocale::En => format!("unsupported registry schema_version {}", doc.schema_version),
+        });
     }
-    doc.updated_at = validate_optional_text("updated_at", doc.updated_at, 64)?;
+    doc.updated_at = validate_optional_text("updated_at", doc.updated_at, 64, locale)?;
     if doc.entries.len() > MAX_REGISTRY_ENTRIES {
-        return Err(format!(
-            "registry entry count {} exceeds limit {MAX_REGISTRY_ENTRIES}",
-            doc.entries.len()
-        ));
+        return Err(match locale {
+            UiLocale::ZhHans => format!(
+                "插件目录条目数量（{}）超过 {MAX_REGISTRY_ENTRIES} 上限",
+                doc.entries.len()
+            ),
+            UiLocale::En => format!(
+                "registry entry count {} exceeds limit {MAX_REGISTRY_ENTRIES}",
+                doc.entries.len()
+            ),
+        });
     }
 
     let mut seen_ids = BTreeSet::new();
     let mut validated = Vec::with_capacity(doc.entries.len());
     for entry in doc.entries {
-        let id = validate_text_field("id", &entry.id, 64)?;
+        let id = validate_text_field("id", &entry.id, 64, locale)?;
         if !is_valid_id(&id) {
-            return Err(format!("invalid plugin id `{id}` in registry"));
+            return Err(match locale {
+                UiLocale::ZhHans => format!("插件目录包含无效的插件 ID `{id}`"),
+                UiLocale::En => format!("invalid plugin id `{id}` in registry"),
+            });
         }
         if id.to_ascii_lowercase().starts_with("iris.") {
-            return Err(format!(
-                "community registry cannot advertise reserved `iris.*` id `{id}`"
-            ));
+            return Err(match locale {
+                UiLocale::ZhHans => format!("社区目录不允许声明官方保留 ID `{id}`"),
+                UiLocale::En => {
+                    format!("community registry cannot advertise reserved `iris.*` id `{id}`")
+                }
+            });
         }
         if !seen_ids.insert(id.clone()) {
-            return Err(format!("duplicate plugin id `{id}` in registry"));
+            return Err(match locale {
+                UiLocale::ZhHans => format!("插件目录包含重复的插件 ID `{id}`"),
+                UiLocale::En => format!("duplicate plugin id `{id}` in registry"),
+            });
         }
 
-        let name = validate_text_field("name", &entry.name, 80)?;
-        let name_en = validate_optional_text("name_en", entry.name_en, 80)?;
-        let summary = validate_text_field("summary", &entry.summary, 280)?;
-        let summary_en = validate_optional_text("summary_en", entry.summary_en, 280)?;
-        let github_spec = validate_text_field("github_spec", &entry.github_spec, 512)?;
-        parse_github_plugin_spec(&github_spec)
-            .map_err(|e| format!("entry `{id}` has invalid github_spec: {e}"))?;
-        let author = validate_optional_text("author", entry.author, 64)?;
+        let name = validate_text_field("name", &entry.name, 80, locale)?;
+        let name_en = validate_optional_text("name_en", entry.name_en, 80, locale)?;
+        let summary = validate_text_field("summary", &entry.summary, 280, locale)?;
+        let summary_en = validate_optional_text("summary_en", entry.summary_en, 280, locale)?;
+        let github_spec = validate_text_field("github_spec", &entry.github_spec, 512, locale)?;
+        GithubPluginSpec::parse_for(&github_spec, locale).map_err(|e| match locale {
+            UiLocale::ZhHans => format!("目录条目 `{id}` 的 GitHub 地址无效：{e}"),
+            UiLocale::En => format!("entry `{id}` has invalid github_spec: {e}"),
+        })?;
+        let author = validate_optional_text("author", entry.author, 64, locale)?;
 
         if entry.tags.len() > 8 {
-            return Err(format!("entry `{id}` has more than 8 tags"));
+            return Err(match locale {
+                UiLocale::ZhHans => format!("目录条目 `{id}` 的标签数量超过 8 个上限"),
+                UiLocale::En => format!("entry `{id}` has more than 8 tags"),
+            });
         }
         let mut tags = Vec::with_capacity(entry.tags.len());
         for raw_tag in entry.tags {
-            let tag = validate_text_field("tags", &raw_tag, 32)?;
+            let tag = validate_text_field("tags", &raw_tag, 32, locale)?;
             if !tags.contains(&tag) {
                 tags.push(tag);
             }
         }
 
-        let homepage = validate_homepage(entry.homepage)?;
+        let homepage = validate_homepage(entry.homepage, locale)?;
         let min_iris_version =
-            validate_optional_text("min_iris_version", entry.min_iris_version, 32)?;
+            validate_optional_text("min_iris_version", entry.min_iris_version, 32, locale)?;
         if let Some(ref min_ver) = min_iris_version
             && parse_semver(min_ver).is_none()
         {
-            return Err(format!(
-                "entry `{id}` has invalid min_iris_version `{min_ver}`"
-            ));
+            return Err(match locale {
+                UiLocale::ZhHans => format!("目录条目 `{id}` 的最低版本要求 `{min_ver}` 无效"),
+                UiLocale::En => format!("entry `{id}` has invalid min_iris_version `{min_ver}`"),
+            });
         }
 
         let mut permissions_hint = Vec::with_capacity(entry.permissions_hint.len());
@@ -268,17 +358,36 @@ pub fn parse_registry_json(bytes: &[u8]) -> Result<PluginRegistry, String> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn parse_trusted_registry_url(
     raw: &str,
     allow_loopback_http: bool,
 ) -> Result<Url, String> {
-    let parsed = Url::parse(raw).map_err(|_| format!("invalid registry URL: {raw}"))?;
+    parse_trusted_registry_url_for(raw, allow_loopback_http, UiLocale::En)
+}
+
+fn parse_trusted_registry_url_for(
+    raw: &str,
+    allow_loopback_http: bool,
+    locale: UiLocale,
+) -> Result<Url, String> {
+    let parsed = Url::parse(raw).map_err(|_| match locale {
+        UiLocale::ZhHans => format!("无效的插件目录地址：{raw}"),
+        UiLocale::En => format!("invalid registry URL: {raw}"),
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("registry URL must not contain credentials".into());
+        return Err(locale
+            .pick(
+                "插件目录地址不允许包含凭据信息",
+                "registry URL must not contain credentials",
+            )
+            .into());
     }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "registry URL is missing a host".to_owned())?;
+    let host = parsed.host_str().ok_or_else(|| {
+        locale
+            .pick("插件目录地址缺少主机名", "registry URL is missing a host")
+            .to_owned()
+    })?;
     if allow_loopback_http
         && parsed.scheme() == "http"
         && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
@@ -286,16 +395,22 @@ pub(super) fn parse_trusted_registry_url(
         return Ok(parsed);
     }
     if parsed.scheme() != "https" {
-        return Err(format!(
-            "registry URL must use HTTPS (got `{}`)",
-            parsed.scheme()
-        ));
+        return Err(match locale {
+            UiLocale::ZhHans => format!(
+                "插件目录地址必须使用 HTTPS（当前协议：`{}`）",
+                parsed.scheme()
+            ),
+            UiLocale::En => format!("registry URL must use HTTPS (got `{}`)", parsed.scheme()),
+        });
     }
     let trusted = ALLOWED_REGISTRY_HOSTS
         .iter()
         .any(|allowed| host.eq_ignore_ascii_case(allowed));
     if !trusted {
-        return Err(format!("untrusted registry host: {host}"));
+        return Err(match locale {
+            UiLocale::ZhHans => format!("不受信任的插件目录域名：{host}"),
+            UiLocale::En => format!("untrusted registry host: {host}"),
+        });
     }
     Ok(parsed)
 }
@@ -307,9 +422,10 @@ pub(super) fn fetch_plugin_registry(
     allow_loopback_http: bool,
     cancel: &CancelToken,
 ) -> Result<PluginRegistry, String> {
-    let url = parse_trusted_registry_url(raw_url, allow_loopback_http)?;
+    let locale = PluginRegistry::error_locale();
+    let url = parse_trusted_registry_url_for(raw_url, allow_loopback_http, locale)?;
     let scope = NetworkScope::new(url.clone()).with_url_check(move |hop| {
-        parse_trusted_registry_url(hop.as_str(), allow_loopback_http)
+        parse_trusted_registry_url_for(hop.as_str(), allow_loopback_http, locale)
             .map(|_| ())
             .map_err(anyhow::Error::msg)
     });
@@ -327,17 +443,25 @@ pub(super) fn fetch_plugin_registry(
         cancel,
         Some(deadline),
     )
-    .map_err(|e| format!("failed to fetch community plugin registry: {e:#}"))?;
+    .map_err(|e| match locale {
+        UiLocale::ZhHans => format!("拉取社区插件目录失败：{e:#}"),
+        UiLocale::En => format!("failed to fetch community plugin registry: {e:#}"),
+    })?;
 
     if stream.status != 200 {
-        return Err(format!(
-            "community plugin registry returned HTTP {}",
-            stream.status
-        ));
+        return Err(match locale {
+            UiLocale::ZhHans => format!("社区插件目录返回异常状态 HTTP {}", stream.status),
+            UiLocale::En => format!("community plugin registry returned HTTP {}", stream.status),
+        });
     }
-    let bytes = read_bounded(&mut stream, MAX_REGISTRY_BYTES, false, cancel, deadline)
-        .map_err(|e| format!("failed to read community plugin registry: {e}"))?;
-    parse_registry_json(&bytes)
+    let bytes =
+        read_bounded(&mut stream, MAX_REGISTRY_BYTES, false, cancel, deadline).map_err(|e| {
+            match locale {
+                UiLocale::ZhHans => format!("读取社区插件目录内容失败：{e}"),
+                UiLocale::En => format!("failed to read community plugin registry: {e}"),
+            }
+        })?;
+    parse_registry_json_for(&bytes, locale)
 }
 
 #[cfg(test)]

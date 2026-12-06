@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
+    RenderOnce, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::backup::{BackupSelection, MAX_BACKUP_BYTES};
 use iris_core::fs_util;
@@ -18,29 +18,33 @@ use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::form::{checkbox, chip_button};
-use super::super::kit::{hstack, surface_card, vstack};
+use super::super::kit::{ButtonSize, ButtonVariant, button, hstack, surface_card, vstack};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use crate::theme::ThemeTokens;
 
 const BOOKMARKS_TOGGLE_KEY: &str = "settings:backup-bookmarks";
+const CONFIRM_IMPORT_FILE_KEY: &str = "backup-import-file";
+const CONFIRM_IMPORT_CLIPBOARD_KEY: &str = "backup-import-clipboard";
 
-fn export_selection(include_bookmarks: bool) -> BackupSelection {
+fn backup_selection(include_bookmarks: bool) -> BackupSelection {
     BackupSelection {
         bookmarks: include_bookmarks,
         ..BackupSelection::default()
     }
 }
 
-fn ensure_json_extension(mut path: PathBuf) -> PathBuf {
+fn ensure_json_extension(path: PathBuf) -> PathBuf {
     let has_json = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if !has_json {
-        path.set_extension("json");
+    if has_json {
+        return path;
     }
-    path
+    let mut os = path.into_os_string();
+    os.push(".json");
+    PathBuf::from(os)
 }
 
 fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
@@ -57,13 +61,28 @@ impl WindowShell {
     }
 
     fn apply_imported_backup(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        let sel = backup_selection(self.backup_include_bookmarks());
         match self
             .app
-            .import_profile_bundle_bytes(bytes, BackupSelection::all(), Instant::now())
+            .import_profile_bundle_bytes(bytes, sel, Instant::now())
         {
             Ok((outcome, plugin_out)) => {
                 self.overlays.recording_shortcut = None;
                 self.overlays.shortcut_conflict = None;
+                if self
+                    .text_inputs
+                    .active_form_key
+                    .as_deref()
+                    .is_some_and(|k| {
+                        matches!(
+                            k,
+                            "settings:ui-font" | "settings:mono-font" | "settings:sub-font"
+                        )
+                    })
+                {
+                    self.text_inputs.active_form_key = None;
+                    self.focus.focus(window);
+                }
                 self.text_inputs.form_fields.remove("settings:ui-font");
                 self.text_inputs.form_fields.remove("settings:mono-font");
                 self.text_inputs.form_fields.remove("settings:sub-font");
@@ -80,7 +99,7 @@ impl WindowShell {
     }
 
     fn prompt_export_backup_file(&mut self, cx: &mut Context<Self>) {
-        let sel = export_selection(self.backup_include_bookmarks());
+        let sel = backup_selection(self.backup_include_bookmarks());
         let json = match self
             .app
             .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
@@ -149,101 +168,205 @@ impl WindowShell {
     }
 }
 
+#[derive(IntoElement)]
+struct BackupSection {
+    model: Entity<WindowShell>,
+    include_bookmarks: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+}
+
+impl RenderOnce for BackupSection {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            model,
+            include_bookmarks,
+            loc,
+            t,
+        } = self;
+        let m = model.read(cx);
+        let confirm_import_file = m.is_confirming(CONFIRM_IMPORT_FILE_KEY);
+        let confirm_import_clipboard = m.is_confirming(CONFIRM_IMPORT_CLIPBOARD_KEY);
+
+        let import_file_btn = button(
+            "backup-import-file",
+            if confirm_import_file {
+                s_str::confirm_again(loc)
+            } else {
+                s_bk::import_file_btn(loc)
+            },
+            if confirm_import_file {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Secondary
+            },
+            ButtonSize::Sm,
+            t,
+        )
+        .on_click(model_listener(&model, |this, _, window, cx| {
+            if !this.confirm_destructive(CONFIRM_IMPORT_FILE_KEY, cx) {
+                return;
+            }
+            this.prompt_import_backup_file(window, cx);
+        }));
+
+        let import_clipboard_btn = button(
+            "backup-import-clipboard",
+            if confirm_import_clipboard {
+                s_str::confirm_again(loc)
+            } else {
+                s_bk::import_clipboard_btn(loc)
+            },
+            if confirm_import_clipboard {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Secondary
+            },
+            ButtonSize::Sm,
+            t,
+        )
+        .on_click(model_listener(&model, |this, _, window, cx| {
+            if !this.confirm_destructive(CONFIRM_IMPORT_CLIPBOARD_KEY, cx) {
+                return;
+            }
+            let cur = this.ui_locale();
+            let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                this.show_error_toast(s_str::clipboard_no_text(cur), cx);
+                return;
+            };
+            this.apply_imported_backup(raw.as_bytes(), window, cx);
+        }));
+
+        surface_card(10., t)
+            .p(px(12.))
+            .child(
+                vstack(2.)
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(t.text_md)
+                            .text_color(t.text)
+                            .child(s_bk::backup_section_title(loc)),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint)
+                            .child(s_bk::backup_section_hint(loc)),
+                    ),
+            )
+            .child(checkbox(
+                "backup-toggle-bookmarks",
+                include_bookmarks,
+                s_bk::include_bookmarks_label(loc),
+                t,
+                model_listener(&model, |this, _, _, cx| {
+                    let next = if this.backup_include_bookmarks() {
+                        ""
+                    } else {
+                        "1"
+                    };
+                    this.set_form_value(BOOKMARKS_TOGGLE_KEY, next);
+                    this.notify_ui(cx);
+                }),
+            ))
+            .child(
+                hstack(6.)
+                    .w_full()
+                    .flex_wrap()
+                    .child(
+                        chip_button("backup-export-file", s_bk::export_file_btn(loc), true, t)
+                            .on_click(model_listener(&model, |this, _, _, cx| {
+                                this.prompt_export_backup_file(cx);
+                            })),
+                    )
+                    .child(import_file_btn)
+                    .child(
+                        chip_button("backup-copy-json", s_bk::copy_bundle_btn(loc), false, t)
+                            .on_click(model_listener(&model, |this, _, _, cx| {
+                                let sel = backup_selection(this.backup_include_bookmarks());
+                                match this
+                                    .app
+                                    .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
+                                {
+                                    Ok(json) => {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                        let cur = this.ui_locale();
+                                        this.show_toast(s_bk::copied_bundle_toast(cur), cx);
+                                    }
+                                    Err(err) => {
+                                        let cur = this.ui_locale();
+                                        this.show_error_toast(
+                                            s_bk::backup_error_message(cur, &err),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            })),
+                    )
+                    .child(import_clipboard_btn),
+            )
+            .when(confirm_import_file || confirm_import_clipboard, |d| {
+                d.child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.danger)
+                        .child(s_bk::confirm_restore_warning(loc, include_bookmarks)),
+                )
+            })
+    }
+}
+
 pub(super) fn render_backup_section(
     model: &Entity<WindowShell>,
     include_bookmarks: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    surface_card(10., t)
-        .p(px(12.))
-        .child(
-            vstack(2.)
-                .w_full()
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(s_bk::backup_section_title(loc)),
-                )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(s_bk::backup_section_hint(loc)),
-                ),
-        )
-        .child(checkbox(
-            "backup-toggle-bookmarks",
-            include_bookmarks,
-            s_bk::include_bookmarks_label(loc),
-            t,
-            model_listener(model, |this, _, _, cx| {
-                let next = if this.backup_include_bookmarks() {
-                    ""
-                } else {
-                    "1"
-                };
-                this.set_form_value(BOOKMARKS_TOGGLE_KEY, next);
-                this.notify_ui(cx);
-            }),
-        ))
-        .child(
-            hstack(6.)
-                .w_full()
-                .flex_wrap()
-                .child(
-                    chip_button("backup-export-file", s_bk::export_file_btn(loc), true, t)
-                        .on_click(model_listener(model, |this, _, _, cx| {
-                            this.prompt_export_backup_file(cx);
-                        })),
-                )
-                .child(
-                    chip_button("backup-import-file", s_bk::import_file_btn(loc), false, t)
-                        .on_click(model_listener(model, |this, _, window, cx| {
-                            this.prompt_import_backup_file(window, cx);
-                        })),
-                )
-                .child(
-                    chip_button("backup-copy-json", s_bk::copy_bundle_btn(loc), false, t).on_click(
-                        model_listener(model, |this, _, _, cx| {
-                            let sel = export_selection(this.backup_include_bookmarks());
-                            match this
-                                .app
-                                .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
-                            {
-                                Ok(json) => {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                    let cur = this.ui_locale();
-                                    this.show_toast(s_bk::copied_bundle_toast(cur), cx);
-                                }
-                                Err(err) => {
-                                    let cur = this.ui_locale();
-                                    this.show_error_toast(
-                                        s_bk::backup_error_message(cur, &err),
-                                        cx,
-                                    );
-                                }
-                            }
-                        }),
-                    ),
-                )
-                .child(
-                    chip_button(
-                        "backup-import-clipboard",
-                        s_bk::import_clipboard_btn(loc),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, window, cx| {
-                        let cur = this.ui_locale();
-                        let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-                            this.show_error_toast(s_str::clipboard_no_text(cur), cx);
-                            return;
-                        };
-                        this.apply_imported_backup(raw.as_bytes(), window, cx);
-                    })),
-                ),
-        )
-        .into_any_element()
+    BackupSection {
+        model: model.clone(),
+        include_bookmarks,
+        loc,
+        t,
+    }
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{backup_selection, ensure_json_extension};
+
+    #[test]
+    fn ensure_json_extension_appends_without_corrupting_dotted_filenames() {
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("iris-backup-v0.0.13")),
+            PathBuf::from("iris-backup-v0.0.13.json")
+        );
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("/tmp/my.profile.2026")),
+            PathBuf::from("/tmp/my.profile.2026.json")
+        );
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("backup")),
+            PathBuf::from("backup.json")
+        );
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("backup.json")),
+            PathBuf::from("backup.json")
+        );
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("backup.JSON")),
+            PathBuf::from("backup.JSON")
+        );
+    }
+
+    #[test]
+    fn backup_selection_honors_bookmarks_checkbox() {
+        let without = backup_selection(false);
+        assert!(without.settings && without.keymap && !without.bookmarks);
+        let with = backup_selection(true);
+        assert!(with.settings && with.keymap && with.bookmarks);
+    }
 }

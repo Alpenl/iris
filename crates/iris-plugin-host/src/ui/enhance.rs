@@ -331,7 +331,7 @@ impl WindowSession {
                 result: Reply::Error {
                     error: GuestError {
                         code: code as i32,
-                        message: format!("{code:?}"),
+                        message: crate::diagnostics::error_code_display(code).to_owned(),
                     },
                 },
             },
@@ -690,7 +690,7 @@ impl WindowSession {
                     Reply::Error {
                         error: GuestError {
                             code: error as i32,
-                            message: format!("{error:?}"),
+                            message: crate::diagnostics::error_code_display(error).to_owned(),
                         },
                     },
                 ),

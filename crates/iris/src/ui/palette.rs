@@ -14,6 +14,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
 use super::WindowShell;
+use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, hstack};
 use super::state::{BuiltinDialog, SettingsTab};
@@ -620,7 +621,18 @@ impl WindowShell {
                 "check_updates" => self.trigger_manual_update_check(cx),
                 "apply_update" => self.apply_ready_update_and_restart(cx),
                 "install_github_plugin" => {
-                    self.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, window, cx);
+                    if let Some(spec) = self.plugins().is_github_installing() {
+                        let loc = self.ui_locale();
+                        let msg = match loc {
+                            UiLocale::ZhHans => format!("正在从 GitHub 安装插件：{spec}"),
+                            UiLocale::En => {
+                                format!("Already installing plugin from GitHub: {spec}")
+                            }
+                        };
+                        self.show_toast(msg, cx);
+                    } else {
+                        self.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, window, cx);
+                    }
                 }
                 "check_plugin_updates" => {
                     self.trigger_github_plugin_update_check(None, cx);
@@ -775,19 +787,23 @@ pub(super) fn render_command_palette(
                         .children(entries.into_iter().enumerate().map(|(ix, entry)| {
                             let selected = Some(ix) == active_ix;
                             let target = entry.target;
-                            div()
-                                .id(("pal-row", ix))
-                                .w_full()
-                                .px(px(10.))
-                                .py(px(7.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.))
-                                .rounded(t.radius_sm)
-                                .cursor_pointer()
-                                .when(selected, |d| d.bg(t.selected))
-                                .when(!selected, |d| d.hover(|s| s.bg(t.hover)))
+                            let row = with_kb_focus_ring(
+                                div()
+                                    .id(("pal-row", ix))
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .rounded(t.radius_sm)
+                                    .cursor_pointer()
+                                    .when(!selected, |d| d.hover(|s| s.bg(t.hover))),
+                                selected,
+                                t,
+                            );
+                            row.when(selected, |d| d.bg(t.selected))
                                 .on_click(model_listener(model, move |this, _, w, cx| {
                                     this.run_palette_target(target.clone(), w, cx);
                                 }))
@@ -831,7 +847,10 @@ pub(super) fn render_command_palette(
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
-                                        .child(badge_pill(entry.badge, selected, t, cx))
+                                        .child(
+                                            badge_pill(entry.badge, selected, t, cx)
+                                                .when(selected, |d| d.bg(t.panel)),
+                                        )
                                         .when_some(entry.shortcut, |d, key| {
                                             d.child(
                                                 div()

@@ -9,15 +9,19 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Font, InteractiveElement, IntoElement, KeyContext,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Rgba, ShapedLine,
-    SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill,
-    point, prelude::FluentBuilder, px, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Rgba, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
+    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
+    prelude::FluentBuilder, px, size,
 };
 use iris_core::catalog::SidebarMode;
 
 use super::super::WindowShell;
-use super::icon;
+use super::super::actions::{OsCopy, OsCut, OsPaste, OsSelectAll};
+use super::super::views::model_listener;
+use super::text_buffer::compute_scroll_x;
 pub(in crate::ui) use super::text_buffer::{TextInputBuffers, TextInputState};
+use super::{icon, tip};
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::ThemeTokens;
@@ -59,7 +63,10 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) form_focus: FocusHandle,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
+    pub(in crate::ui) modal_scroll: ScrollHandle,
+    modal_scroll_tag: RefCell<Option<String>>,
     active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
+    dragging_slot: Option<(ActiveSlot, Option<String>)>,
 }
 
 impl Deref for TextInputHub {
@@ -84,8 +91,22 @@ impl TextInputHub {
             form_focus: cx.focus_handle(),
             recorder_focus: cx.focus_handle(),
             buffers: TextInputBuffers::default(),
+            modal_scroll: ScrollHandle::new(),
+            modal_scroll_tag: RefCell::new(None),
             active_layout: Rc::new(RefCell::new(None)),
+            dragging_slot: None,
         }
+    }
+
+    /// Returns the shared plugin-modal scroll handle, resetting scroll offset to the top
+    /// whenever the active modal identity changes.
+    pub(in crate::ui) fn modal_scroll_for(&self, tag: &str) -> ScrollHandle {
+        let mut cur = self.modal_scroll_tag.borrow_mut();
+        if cur.as_deref() != Some(tag) {
+            *cur = Some(tag.to_owned());
+            self.modal_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.modal_scroll.clone()
     }
 
     pub(in crate::ui) fn is_any_focused(&self, window: &Window) -> bool {
@@ -208,11 +229,63 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
             if shell.text_inputs.active_form_key.as_deref() == Some("settings:global-search") {
                 shell.overlays.settings_search_index = None;
             }
-            shell.app.clear_plugin_modal_feedback();
+            shell.app.clear_plugin_modal_error();
             shell.overlays.dialog_error = None;
         }
     }
     shell.notify_ui(cx);
+}
+
+fn supports_clear_button(kind: &TextFieldKind) -> bool {
+    match kind {
+        TextFieldKind::Palette => true,
+        TextFieldKind::Form { key, .. } => matches!(
+            key.as_str(),
+            "settings:global-search" | "settings:plugin-dir-search" | "url"
+        ),
+        TextFieldKind::Search => false,
+    }
+}
+
+fn exec_select_all(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    if let Some(i) = slot_mut(shell, slot) {
+        i.select_all();
+    }
+    shell.notify_ui(cx);
+}
+
+fn exec_copy(shell: &WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    if slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some()) {
+        return;
+    }
+    if let Some(text) = slot_ref(shell, slot).and_then(|i| i.clipboard_text(true)) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    }
+}
+
+fn exec_cut(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    if slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some()) {
+        return;
+    }
+    if let Some(i) = slot_mut(shell, slot)
+        && let Some(text) = i.clipboard_text(false)
+    {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        i.backspace();
+        on_slot_edited(shell, slot, cx);
+    }
+}
+
+fn exec_paste(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    if slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some()) {
+        return;
+    }
+    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
+        && let Some(i) = slot_mut(shell, slot)
+    {
+        i.insert_paste(&clip);
+        on_slot_edited(shell, slot, cx);
+    }
 }
 
 fn build_text_runs(
@@ -306,8 +379,11 @@ pub(in crate::ui) fn render_text_field(
 
     let is_empty = state_ref.is_empty();
     let shown = SharedString::from(state_ref.display_text());
+    let shown_len = shown.len();
     let caret_display = state_ref.display_caret_index();
     let sel_display = state_ref.display_range(&state_ref.selected_range);
+    let all_selected = !is_empty && sel_display == (0..shown_len);
+    let scroll_x_cell = state_ref.scroll_x_cell();
     let marked_display = state_ref
         .marked_range
         .as_ref()
@@ -315,15 +391,24 @@ pub(in crate::ui) fn render_text_field(
     let placeholder = spec.placeholder;
     let font_size = t.text_md;
     let line_height = px((f32::from(font_size) * 1.45).ceil());
+    let loc = shell.ui_locale();
+    let show_clear = supports_clear_button(&spec.kind) && !is_empty;
 
     let active_layout = ti.active_layout.clone();
     let field_layout: Rc<RefCell<Option<PaintedTextLayout>>> = Rc::new(RefCell::new(None));
     let paint_field_layout = field_layout.clone();
     let click_layout = field_layout;
 
-    let (kind_click, kind_key) = (spec.kind.clone(), spec.kind);
+    let drag_target = (slot_id, form_key_for_layout.clone());
+    let drag_target_click = drag_target.clone();
+    let kind_click = spec.kind.clone();
+    let kind_clear = spec.kind.clone();
+    let kind_key = spec.kind;
+    let clear_id = SharedString::from(format!("{}-clear", spec.id));
     let (focus_ime, entity_ime) = (focus_handle.clone(), model.clone());
     let weak_click = model.downgrade();
+    let weak_drag_move = model.downgrade();
+    let weak_drag_up = model.downgrade();
     let weak_key = model.downgrade();
 
     let text_el = canvas(
@@ -341,7 +426,7 @@ pub(in crate::ui) fn render_text_field(
                 let run = TextRun {
                     len: placeholder.len(),
                     font,
-                    color: t.text_faint.into(),
+                    color: t.text_dim.into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -359,8 +444,18 @@ pub(in crate::ui) fn render_text_field(
             };
             let caret_w = px(1.5);
             let scroll_x = if focused {
-                (caret_x + caret_w - bounds.size.width).max(px(0.))
+                let next = compute_scroll_x(
+                    scroll_x_cell.get(),
+                    f32::from(caret_x),
+                    f32::from(content_line.width),
+                    f32::from(bounds.size.width),
+                    f32::from(caret_w),
+                    all_selected,
+                );
+                scroll_x_cell.set(next);
+                px(next)
             } else {
+                scroll_x_cell.set(0.0);
                 px(0.)
             };
             let origin = point(
@@ -405,6 +500,59 @@ pub(in crate::ui) fn render_text_field(
                 line: content_line,
             };
             *paint_field_layout.borrow_mut() = Some(painted.clone());
+            let drag_painted = painted.clone();
+            let drag_target_move = drag_target.clone();
+            let drag_target_up = drag_target;
+            w.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let mut handled = false;
+                let _ = weak_drag_move.update(cx, |this, cx| {
+                    if this.text_inputs.dragging_slot.as_ref() != Some(&drag_target_move) {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.text_inputs.dragging_slot = None;
+                        return;
+                    }
+                    handled = true;
+                    let local_x = (ev.position.x - drag_painted.origin.x).max(px(0.));
+                    let display_idx = drag_painted.line.closest_index_for_x(local_x);
+                    if let Some(state) = slot_mut(this, slot_id) {
+                        let prev_sel = state.selected_range.clone();
+                        let prev_rev = state.selection_reversed;
+                        state.set_cursor_from_display(display_idx, true);
+                        let outside_x = ev.position.x < drag_painted.bounds.origin.x
+                            || ev.position.x
+                                > drag_painted.bounds.origin.x + drag_painted.bounds.size.width;
+                        if state.selected_range != prev_sel
+                            || state.selection_reversed != prev_rev
+                            || outside_x
+                        {
+                            this.notify_ui(cx);
+                        }
+                    }
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            });
+            w.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                if !phase.capture() || ev.button != MouseButton::Left {
+                    return;
+                }
+                let mut handled = false;
+                let _ = weak_drag_up.update(cx, |this, _| {
+                    if this.text_inputs.dragging_slot.as_ref() == Some(&drag_target_up) {
+                        this.text_inputs.dragging_slot = None;
+                        handled = true;
+                    }
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            });
             if focused {
                 *active_layout.borrow_mut() = Some(ActiveTextLayout {
                     slot: slot_id,
@@ -419,6 +567,47 @@ pub(in crate::ui) fn render_text_field(
     .min_w(px(0.))
     .h_full()
     .into_any_element();
+
+    let clear_btn = show_clear.then(|| {
+        div()
+            .id(clear_id)
+            .w(px(18.))
+            .h(px(18.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(t.radius_sm)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.hover))
+            .tooltip(tip(loc.pick("清除", "Clear"), None))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.text_inputs.dragging_slot = None;
+                match &kind_clear {
+                    TextFieldKind::Search => {
+                        this.text_inputs.search_input.clear();
+                        this.text_inputs.search_focus.focus(w);
+                        on_slot_edited(this, ActiveSlot::Search, cx);
+                    }
+                    TextFieldKind::Palette => {
+                        this.text_inputs.palette_input.clear();
+                        this.text_inputs.palette_focus.focus(w);
+                        on_slot_edited(this, ActiveSlot::Palette, cx);
+                    }
+                    TextFieldKind::Form {
+                        key, seed, secret, ..
+                    } => {
+                        focus_form_field(this, key.clone(), seed.as_deref(), *secret, w);
+                        if let Some(state) = this.text_inputs.form_fields.get_mut(key) {
+                            state.clear();
+                        }
+                        on_slot_edited(this, ActiveSlot::Form, cx);
+                    }
+                }
+            }))
+            .child(icon(Icon::Close, 11., t.text_dim))
+    });
 
     let field_h = px(f32::from(spec.height).max(f32::from(t.control_h_md)));
     let mut el = div()
@@ -462,12 +651,25 @@ pub(in crate::ui) fn render_text_field(
                     }
                 };
                 if let Some(state) = slot_mut(this, slot) {
-                    if ev.click_count >= 2 {
+                    if ev.click_count >= 3 {
                         state.select_all();
+                        this.text_inputs.dragging_slot = None;
+                    } else if ev.click_count == 2 {
+                        if let Some(painted) = &layout {
+                            let local_x = (ev.position.x - painted.origin.x).max(px(0.));
+                            let display_idx = painted.line.closest_index_for_x(local_x);
+                            state.select_word_at_display(display_idx);
+                        } else {
+                            state.select_all();
+                        }
+                        this.text_inputs.dragging_slot = None;
                     } else if let Some(painted) = &layout {
                         let local_x = (ev.position.x - painted.origin.x).max(px(0.));
                         let display_idx = painted.line.closest_index_for_x(local_x);
                         state.set_cursor_from_display(display_idx, ev.modifiers.shift);
+                        this.text_inputs.dragging_slot = Some(drag_target_click.clone());
+                    } else {
+                        this.text_inputs.dragging_slot = None;
                     }
                 }
                 this.notify_ui(cx);
@@ -479,15 +681,37 @@ pub(in crate::ui) fn render_text_field(
         let mut kc = KeyContext::default();
         kc.add(ctx_tag);
         kc.add("TextInput");
-        el = el.track_focus(&focus_handle).key_context(kc).on_key_down(
-            move |ev: &KeyDownEvent, w, cx| {
+        el = el
+            .track_focus(&focus_handle)
+            .key_context(kc)
+            .on_action(model_listener(model, move |this, _: &OsCut, _, cx| {
+                exec_cut(this, slot_id, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(model_listener(model, move |this, _: &OsCopy, _, cx| {
+                exec_copy(this, slot_id, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(model_listener(model, move |this, _: &OsPaste, _, cx| {
+                exec_paste(this, slot_id, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(model_listener(
+                model,
+                move |this, _: &OsSelectAll, _, cx| {
+                    exec_select_all(this, slot_id, cx);
+                    cx.stop_propagation();
+                },
+            ))
+            .on_key_down(move |ev: &KeyDownEvent, w, cx| {
                 let _ = weak_key.update(cx, |this, cx| {
                     handle_text_field_key(this, &kind_key, ev, w, cx);
                 });
-            },
-        );
+            });
     }
-    el.child(text_el).into_any_element()
+    el.child(text_el)
+        .when_some(clear_btn, |d, btn| d.child(btn))
+        .into_any_element()
 }
 
 fn handle_text_field_key(
@@ -516,6 +740,11 @@ fn handle_text_field_key(
     let edit = match key {
         "a" | "c" | "x" if mods.secondary() && !mods.alt && !mods.shift => Some(key),
         "v" if mods.secondary() && !mods.alt => Some("v"),
+        "z" if mods.secondary() && !mods.alt && !mods.shift => Some("undo"),
+        "z" if mods.secondary() && !mods.alt && mods.shift => Some("redo"),
+        "y" if !IS_MACOS && mods.control && !mods.alt && !mods.platform && !mods.shift => {
+            Some("redo")
+        }
         "insert" if !IS_MACOS && !mods.alt && !mods.platform && mods.control && !mods.shift => {
             Some("c")
         }
@@ -529,31 +758,17 @@ fn handle_text_field_key(
     };
     if let Some(edit) = edit {
         match edit {
-            "a" => {
-                if let Some(i) = slot_mut(shell, slot) {
-                    i.select_all();
-                }
-                shell.notify_ui(cx);
-            }
-            "c" => {
-                if let Some(text) = slot_ref(shell, slot).and_then(|i| i.clipboard_text(true)) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-                }
-            }
-            "x" => {
-                if let Some(i) = slot_mut(shell, slot)
-                    && let Some(text) = i.clipboard_text(false)
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-                    i.backspace();
+            "a" => exec_select_all(shell, slot, cx),
+            "c" => exec_copy(shell, slot, cx),
+            "x" => exec_cut(shell, slot, cx),
+            "v" => exec_paste(shell, slot, cx),
+            "undo" => {
+                if slot_mut(shell, slot).is_some_and(TextInputState::undo) {
                     on_slot_edited(shell, slot, cx);
                 }
             }
-            "v" => {
-                if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
-                    && let Some(i) = slot_mut(shell, slot)
-                {
-                    i.insert_paste(&clip);
+            "redo" => {
+                if slot_mut(shell, slot).is_some_and(TextInputState::redo) {
                     on_slot_edited(shell, slot, cx);
                 }
             }
@@ -746,6 +961,7 @@ impl WindowShell {
             || (!form_visible && self.text_inputs.form_focus.is_focused(window))
             || (!recording && recorder_focused)
         {
+            self.text_inputs.dragging_slot = None;
             self.focus.focus(window);
             dirty = true;
         }
@@ -804,7 +1020,11 @@ impl EntityInputHandler for WindowShell {
         let Some(s) = active_slot(self, w) else {
             return;
         };
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let clean: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect();
         if let Some(i) = slot_mut(self, s) {
             i.replace_utf16(range, &clean);
         }

@@ -243,6 +243,10 @@ impl<S: SessionPort> AppModel<S> {
         Some(out)
     }
 
+    pub fn clear_plugin_modal_error(&mut self) {
+        self.plugins.modal_mut().clear_error();
+    }
+
     pub fn clear_plugin_modal_feedback(&mut self) {
         self.plugins.modal_mut().clear_feedback();
     }
@@ -265,12 +269,23 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         raw_spec: &str,
     ) -> Result<PluginBatchOutcome, String> {
+        let _ = iris_plugin_host::GithubPluginSpec::parse_for(raw_spec, self.active_locale)?;
+        if self.plugins.is_github_installing().is_some() {
+            return Err(self
+                .active_locale
+                .pick(
+                    "已有 GitHub 插件正在下载或等待审核，请稍候",
+                    "Another GitHub plugin download or review is already in progress",
+                )
+                .to_owned());
+        }
         let mut out = self.plugins.install_plugin_from_github(raw_spec)?;
         self.reconcile_plugin_outcome(&mut out);
         Ok(out)
     }
 
     pub fn refresh_plugin_directory(&mut self) -> bool {
+        iris_plugin_host::PluginRegistry::set_error_locale(self.active_locale);
         self.plugins.refresh_plugin_directory()
     }
 

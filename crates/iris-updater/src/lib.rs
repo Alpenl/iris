@@ -19,7 +19,7 @@ use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 use serde::{Deserialize, Serialize};
 
 pub use apply::{
-    InstallTargetKind, cleanup_stale_updates, inspect_current_install_target,
+    InstallTargetKind, RelaunchError, cleanup_stale_updates, inspect_current_install_target,
     spawn_in_place_relaunch,
 };
 pub use iris_base::semver::{SemVer, parse_semver};
@@ -75,6 +75,83 @@ pub struct StagedUpdate {
     pub payload_path: PathBuf,
 }
 
+/// Structured reason explaining why in-place update replacement is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FallbackReason {
+    CannotLocateExecutable,
+    NotMacAppBundle,
+    MacReadOnlyDiskImage,
+    MacAppTranslocation,
+    CannotResolveInstallDir,
+    InstallDirNotWritable,
+    UnsupportedPlatform,
+    UnsignedRelease,
+    NoPlatformAsset,
+    Custom(String),
+}
+
+impl From<&str> for FallbackReason {
+    fn from(value: &str) -> Self {
+        Self::Custom(value.to_owned())
+    }
+}
+
+impl From<String> for FallbackReason {
+    fn from(value: String) -> Self {
+        Self::Custom(value)
+    }
+}
+
+impl std::fmt::Display for FallbackReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CannotLocateExecutable => f.write_str("cannot locate current executable path"),
+            Self::NotMacAppBundle => {
+                f.write_str("not launched from a standard .app bundle; download manually to update")
+            }
+            Self::MacReadOnlyDiskImage => f.write_str(
+                "running from a read-only disk image (.dmg); drag Iris to Applications first",
+            ),
+            Self::MacAppTranslocation => f.write_str(
+                "running under macOS App Translocation; move Iris to Applications first",
+            ),
+            Self::CannotResolveInstallDir => f.write_str("cannot resolve installation directory"),
+            Self::InstallDirNotWritable => {
+                f.write_str("installation directory is not writable for automatic replacement")
+            }
+            Self::UnsupportedPlatform => {
+                f.write_str("in-place executable replacement is not supported on this platform")
+            }
+            Self::UnsignedRelease => f.write_str(
+                "this release has no signed auto-update package; download from the release page",
+            ),
+            Self::NoPlatformAsset => f.write_str(
+                "no auto-update package is available for this platform; download from the release page",
+            ),
+            Self::Custom(text) => f.write_str(text),
+        }
+    }
+}
+
+/// Structured category for [`UpdaterState::Error`] so callers can localize without string matching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdaterErrorKind {
+    SpawnCheckThread,
+    SpawnDownloadThread,
+    InvalidCurrentVersion,
+    CheckFailed,
+    CacheDirUnavailable,
+    DownloadHttpStatus(u16),
+    ArchiveTooLarge,
+    DownloadCancelled,
+    DownloadTimeout,
+    SizeMismatch,
+    Sha256Mismatch,
+    InvalidArchive,
+    CodeSignatureInvalid,
+    DownloadOrVerifyFailed,
+}
+
 /// Pure domain state of the client updater surfaced to `iris-app` and `iris`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdaterState {
@@ -90,7 +167,7 @@ pub enum UpdaterState {
     Available {
         info: ReleaseUpdateInfo,
         can_replace_in_place: bool,
-        fallback_reason: Option<String>,
+        fallback_reason: Option<FallbackReason>,
     },
     Downloading {
         info: ReleaseUpdateInfo,
@@ -101,9 +178,10 @@ pub enum UpdaterState {
         info: ReleaseUpdateInfo,
         staged: StagedUpdate,
         can_replace_in_place: bool,
-        fallback_reason: Option<String>,
+        fallback_reason: Option<FallbackReason>,
     },
     Error {
+        kind: UpdaterErrorKind,
         message: String,
         retry_info: Option<ReleaseUpdateInfo>,
         manual: bool,
@@ -191,14 +269,12 @@ impl UpdaterHandle {
     fn start_job<F>(
         &self,
         initial_state: UpdaterState,
-        spawn_err_prefix: &'static str,
+        spawn_err_kind: UpdaterErrorKind,
         manual: bool,
         run: F,
     ) -> bool
     where
-        F: FnOnce(UpdaterConfig, CancelToken, UnboundedSender<UpdaterEvent>) -> UpdaterState
-            + Send
-            + 'static,
+        F: FnOnce(UpdaterConfig, CancelToken, JobEmitter) -> UpdaterState + Send + 'static,
     {
         let cancel = CancelToken::new();
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
@@ -219,21 +295,25 @@ impl UpdaterHandle {
         // Spawn before emitting `initial_state` (emitted first by the worker to keep FIFO order)
         // so `WouldBlock` never leaves the UI stuck in `Checking`/`Downloading`.
         let spawned = spawn_thread(ThreadRole::AppUpdater, move || {
-            if !cancel.is_cancelled() {
-                let _ = tx.unbounded_send(UpdaterEvent::StateChanged(initial_state));
-            }
+            let emitter = JobEmitter {
+                job_id,
+                active: active_slot.clone(),
+                cancel: cancel.clone(),
+                tx: tx.clone(),
+            };
+            emitter.emit(initial_state);
             let outcome = if cancel.is_cancelled() {
                 None
             } else {
-                Some(run(config, cancel.clone(), tx.clone()))
+                Some(run(config, cancel.clone(), emitter))
             };
-            {
-                let mut guard = active_slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.as_ref().is_some_and(|job| job.id == job_id) {
-                    guard.take();
-                }
+            let mut guard = active_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let still_active = guard.as_ref().is_some_and(|job| job.id == job_id);
+            if still_active {
+                guard.take();
             }
             if let Some(outcome) = outcome
+                && still_active
                 && !cancel.is_cancelled()
             {
                 let _ = tx.unbounded_send(UpdaterEvent::StateChanged(outcome));
@@ -251,7 +331,8 @@ impl UpdaterHandle {
                 let _ = self
                     .tx
                     .unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Error {
-                        message: format!("{spawn_err_prefix}：{err}"),
+                        kind: spawn_err_kind,
+                        message: err.to_string(),
                         retry_info: None,
                         manual,
                     }));
@@ -266,10 +347,10 @@ impl UpdaterHandle {
     pub fn start_check(&self, manual: bool, auto_download: bool) -> bool {
         self.start_job(
             UpdaterState::Checking { manual },
-            "无法启动后台更新线程",
+            UpdaterErrorKind::SpawnCheckThread,
             manual,
-            move |config, cancel, tx| {
-                run_check_and_optional_download(&config, auto_download, manual, &cancel, &tx)
+            move |config, cancel, emitter| {
+                run_check_and_optional_download(&config, auto_download, manual, &cancel, &emitter)
             },
         )
     }
@@ -284,9 +365,9 @@ impl UpdaterHandle {
         };
         self.start_job(
             initial,
-            "无法启动更新下载线程",
+            UpdaterErrorKind::SpawnDownloadThread,
             true,
-            move |config, cancel, tx| run_download_job(&config, info, true, &cancel, &tx),
+            move |config, cancel, emitter| run_download_job(&config, info, true, &cancel, &emitter),
         )
     }
 
@@ -303,24 +384,43 @@ impl UpdaterHandle {
     }
 }
 
+#[derive(Clone)]
+struct JobEmitter {
+    job_id: u64,
+    active: Arc<Mutex<Option<ActiveJob>>>,
+    cancel: CancelToken,
+    tx: UnboundedSender<UpdaterEvent>,
+}
+
+impl JobEmitter {
+    fn emit(&self, state: UpdaterState) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.cancel.is_cancelled() && guard.as_ref().is_some_and(|job| job.id == self.job_id) {
+            let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged(state));
+        }
+    }
+}
+
 impl Drop for UpdaterHandle {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-const UNSIGNED_RELEASE_REASON: &str = "此版本未提供经签名校验的自动更新包，请前往发布页下载";
-
 fn run_check_and_optional_download(
     config: &UpdaterConfig,
     auto_download: bool,
     manual: bool,
     cancel: &CancelToken,
-    tx: &UnboundedSender<UpdaterEvent>,
+    emitter: &JobEmitter,
 ) -> UpdaterState {
     let Some(current_ver) = parse_semver(&config.current_version) else {
         return UpdaterState::Error {
-            message: format!("当前版本号格式无效：{}", config.current_version),
+            kind: UpdaterErrorKind::InvalidCurrentVersion,
+            message: config.current_version.clone(),
             retry_info: None,
             manual,
         };
@@ -330,7 +430,8 @@ fn run_check_and_optional_download(
         Err(err) => {
             log::debug!("update check failed: {err:#}");
             return UpdaterState::Error {
-                message: format!("检查更新失败：{err}"),
+                kind: UpdaterErrorKind::CheckFailed,
+                message: err.to_string(),
                 retry_info: None,
                 manual,
             };
@@ -351,7 +452,7 @@ fn run_check_and_optional_download(
 
     let (can_replace, mut fallback_reason) = config.install_target.replacement_capability();
     if discovered.asset.is_none() {
-        fallback_reason = fallback_reason.or_else(|| Some(UNSIGNED_RELEASE_REASON.into()));
+        fallback_reason = fallback_reason.or(Some(FallbackReason::UnsignedRelease));
         return UpdaterState::Available {
             info: discovered,
             can_replace_in_place: false,
@@ -360,12 +461,12 @@ fn run_check_and_optional_download(
     }
     if auto_download && can_replace {
         let total_bytes = discovered.asset.as_ref().and_then(|a| a.size);
-        let _ = tx.unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Downloading {
+        emitter.emit(UpdaterState::Downloading {
             info: discovered.clone(),
             downloaded_bytes: 0,
             total_bytes,
-        }));
-        return run_download_job(config, discovered, manual, cancel, tx);
+        });
+        return run_download_job(config, discovered, manual, cancel, emitter);
     }
 
     UpdaterState::Available {
@@ -380,20 +481,20 @@ fn run_download_job(
     info: ReleaseUpdateInfo,
     manual: bool,
     cancel: &CancelToken,
-    tx: &UnboundedSender<UpdaterEvent>,
+    emitter: &JobEmitter,
 ) -> UpdaterState {
     let Some(ref asset) = info.asset else {
         let (can_replace, fallback_reason) = config.install_target.replacement_capability();
         return UpdaterState::Available {
             info,
             can_replace_in_place: can_replace,
-            fallback_reason: fallback_reason
-                .or_else(|| Some("当前平台未提供自动更新安装包，请前往发布页下载".into())),
+            fallback_reason: fallback_reason.or(Some(FallbackReason::NoPlatformAsset)),
         };
     };
     let Some(ref updates_root) = config.updates_root else {
         return UpdaterState::Error {
-            message: "无法解析本地更新缓存目录".into(),
+            kind: UpdaterErrorKind::CacheDirUnavailable,
+            message: "failed to resolve local update cache directory".into(),
             retry_info: Some(info),
             manual,
         };
@@ -401,19 +502,21 @@ fn run_download_job(
 
     let mut last_emit = Instant::now();
     let progress_info = info.clone();
-    let progress_tx = tx.clone();
+    let progress_emitter = emitter.clone();
     let mut on_progress = |downloaded: u64, total: Option<u64>| {
+        if cancel.is_cancelled() {
+            return;
+        }
         let now = Instant::now();
         if now.duration_since(last_emit) >= Duration::from_millis(120)
             || total.is_some_and(|t| downloaded >= t)
         {
             last_emit = now;
-            let _ =
-                progress_tx.unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Downloading {
-                    info: progress_info.clone(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                }));
+            progress_emitter.emit(UpdaterState::Downloading {
+                info: progress_info.clone(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+            });
         }
     };
 
@@ -436,8 +539,10 @@ fn run_download_job(
         }
         Err(err) => {
             log::warn!("staging client update v{} failed: {err:#}", info.version);
+            let kind = apply::classify_download_error(&err);
             UpdaterState::Error {
-                message: format!("下载或校验更新包失败：{err}"),
+                kind,
+                message: err.to_string(),
                 retry_info: Some(info),
                 manual,
             }

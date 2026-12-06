@@ -35,6 +35,23 @@ pub(in crate::ui) const fn import_clipboard_btn(loc: UiLocale) -> &'static str {
     loc.pick("从剪贴板还原", "Restore Clipboard")
 }
 
+pub(in crate::ui) const fn confirm_restore_warning(
+    loc: UiLocale,
+    include_bookmarks: bool,
+) -> &'static str {
+    if include_bookmarks {
+        loc.pick(
+            "再次点击将覆盖当前的设置、快捷键与常驻书签",
+            "Click again to overwrite your current settings, shortcuts, and bookmarks",
+        )
+    } else {
+        loc.pick(
+            "再次点击将覆盖当前的设置与快捷键（保留现有书签）",
+            "Click again to overwrite your current settings and shortcuts (existing bookmarks kept)",
+        )
+    }
+}
+
 pub(in crate::ui) const fn import_dialog_prompt(loc: UiLocale) -> &'static str {
     loc.pick(
         "选择 Iris 配置备份文件 (.json)",

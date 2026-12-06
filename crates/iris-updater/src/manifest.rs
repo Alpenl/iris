@@ -104,9 +104,9 @@ struct GithubReleaseApiAsset {
 
 /// Validates that `raw` points to an authorized HTTPS GitHub release host (or loopback in tests).
 pub(super) fn parse_trusted_update_url(raw: &str, allow_loopback_http: bool) -> Result<Url> {
-    let url = Url::parse(raw.trim()).context("无效的更新地址 URL")?;
+    let url = Url::parse(raw.trim()).context("invalid update URL")?;
     if !url.username().is_empty() || url.password().is_some() {
-        bail!("拒绝包含凭据的更新地址");
+        bail!("update URL must not contain credentials");
     }
     if allow_loopback_http
         && url.scheme() == "http"
@@ -116,10 +116,10 @@ pub(super) fn parse_trusted_update_url(raw: &str, allow_loopback_http: bool) -> 
         return Ok(url);
     }
     if url.scheme() != "https" {
-        bail!("更新地址必须使用 HTTPS 协议");
+        bail!("update URL must use HTTPS");
     }
     let Some(Host::Domain(host)) = url.host() else {
-        bail!("更新地址主机名无效");
+        bail!("invalid update URL host");
     };
     let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
     if !matches!(
@@ -129,7 +129,7 @@ pub(super) fn parse_trusted_update_url(raw: &str, allow_loopback_http: bool) -> 
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
     ) {
-        bail!("拒绝不受信任的更新源域名：{host_lc}");
+        bail!("untrusted update host: {host_lc}");
     }
     Ok(url)
 }
@@ -169,7 +169,7 @@ pub(super) fn fetch_latest_release(
             }
         }
     }
-    Err(primary_err.unwrap_or_else(|| anyhow::anyhow!("未配置可用的更新检查端点")))
+    Err(primary_err.unwrap_or_else(|| anyhow::anyhow!("no update endpoint configured")))
 }
 
 fn fetch_from_latest_json(
@@ -198,13 +198,13 @@ fn parse_manifest_release_info(
     signed: bool,
 ) -> Result<ReleaseUpdateInfo> {
     let doc: LatestManifestDoc = iris_base::bounded_json::decode(bytes, MANIFEST_MAX_BYTES)
-        .map_err(|_| anyhow::anyhow!("解析 latest.json 失败"))?;
+        .map_err(|_| anyhow::anyhow!("failed to parse latest.json"))?;
     if doc.schema != 1 {
-        bail!("不支持的 latest.json schema 版本：{}", doc.schema);
+        bail!("unsupported latest.json schema version: {}", doc.schema);
     }
     let semver = parse_semver(&doc.version)
         .or_else(|| parse_semver(&doc.tag))
-        .context("latest.json 中的版本号无效")?;
+        .context("invalid version in latest.json")?;
     let version = semver.to_string();
     let html_url = parse_trusted_update_url(&doc.html_url, config.allow_loopback_http)?.to_string();
 
@@ -244,7 +244,7 @@ fn verify_latest_json_at(
     cancel: &CancelToken,
 ) -> Result<()> {
     if config.manifest_keys.is_empty() {
-        bail!("此构建未配置更新签名公钥");
+        bail!("no update signing public key configured");
     }
     let sig_url = parse_trusted_update_url(sig_url_raw, config.allow_loopback_http)?;
     let sig = fetch_bounded_bytes(&sig_url, &BTreeMap::new(), cancel)?;
@@ -260,11 +260,12 @@ fn fetch_from_github_api(
     headers.insert("Accept".into(), "application/vnd.github+json".into());
     let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
     let rel: GithubReleaseResponse = iris_base::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
-        .map_err(|_| anyhow::anyhow!("解析 GitHub Releases 响应失败"))?;
+        .map_err(|_| anyhow::anyhow!("failed to parse GitHub Releases response"))?;
     if rel.draft || rel.prerelease {
-        bail!("最新响应为草稿或预览版，已忽略");
+        bail!("latest release is a draft or prerelease");
     }
-    let semver = parse_semver(&rel.tag_name).context("GitHub Release tag 不是稳定版语义版本号")?;
+    let semver = parse_semver(&rel.tag_name)
+        .context("GitHub Release tag is not a stable semantic version")?;
     let version = semver.to_string();
     let html_url = parse_trusted_update_url(&rel.html_url, config.allow_loopback_http)?.to_string();
 

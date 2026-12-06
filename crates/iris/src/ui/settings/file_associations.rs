@@ -4,8 +4,8 @@
 //! `#[cfg]` branches in the UI layer.
 
 use gpui::{
-    AnyElement, App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::media_extensions;
 use iris_core::locale::UiLocale;
@@ -13,7 +13,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, section_label, surface_card,
-    vstack,
+    tip, vstack,
 };
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
@@ -74,7 +74,7 @@ pub(super) fn render_file_associations_section(
                                 this.show_toast(s_str::file_assoc_register_ok_toast(cur), cx);
                             }
                             Err(err) => this.show_error_toast(
-                                s_str::file_assoc_open_default_err_toast(cur, err),
+                                s_str::file_assoc_open_default_err_toast(cur, err.message(cur)),
                                 cx,
                             ),
                         }
@@ -83,7 +83,10 @@ pub(super) fn render_file_associations_section(
                         this.overlays.file_association_status =
                             Some(platform::file_association_status());
                         this.notify_ui(cx);
-                        this.show_error_toast(s_str::file_assoc_register_err_toast(cur, err), cx);
+                        this.show_error_toast(
+                            s_str::file_assoc_register_err_toast(cur, err.message(cur)),
+                            cx,
+                        );
                     }
                 }
             }));
@@ -122,7 +125,10 @@ pub(super) fn render_file_associations_section(
                                             Some(platform::file_association_status());
                                         this.notify_ui(cx);
                                         this.show_error_toast(
-                                            s_str::file_assoc_unregister_err_toast(cur, err),
+                                            s_str::file_assoc_unregister_err_toast(
+                                                cur,
+                                                err.message(cur),
+                                            ),
                                             cx,
                                         );
                                     }
@@ -156,9 +162,11 @@ pub(super) fn render_file_associations_section(
                         .child(desc),
                 )
                 .when_some(other_path, |d, p| {
+                    let full_tip = p.clone();
                     d.child(
                         hstack(0.).w_full().child(
                             div()
+                                .id("file-assoc-other-path")
                                 .flex_1()
                                 .min_w(px(0.))
                                 .font_family(mono_font)
@@ -166,6 +174,7 @@ pub(super) fn render_file_associations_section(
                                 .text_color(t.text_faint)
                                 .line_clamp(1)
                                 .text_ellipsis()
+                                .tooltip(tip(full_tip, None))
                                 .child(p),
                         ),
                     )

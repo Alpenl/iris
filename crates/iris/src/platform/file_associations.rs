@@ -8,7 +8,114 @@
 //! - macOS: relies on `CFBundleDocumentTypes` in `Info.plist`; UI presents
 //!   native Finder "Get Info -> Open With -> Change All" guidance.
 
+use std::fmt;
 use std::path::PathBuf;
+
+use iris_core::locale::UiLocale;
+
+/// Structured error returned by OS file-association registration and settings deep-link helpers.
+#[allow(dead_code)] // Platform-specific variants are constructed conditionally by target OS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FileAssociationError {
+    FinderManaged,
+    FinderGetInfoOnly,
+    CurrentExeUnavailable(String),
+    InvalidExePathUtf8,
+    InvalidExePathChars,
+    CreateRegKey {
+        subkey: String,
+        error: String,
+    },
+    OpenRegKey {
+        subkey: String,
+        error: String,
+    },
+    WriteRegValue {
+        subkey: String,
+        error: String,
+    },
+    DeleteRegValue {
+        subkey: String,
+        name: String,
+        error: String,
+    },
+    DeleteRegTree {
+        subkey: String,
+        error: String,
+    },
+    OpenSettingsFailed(usize),
+}
+
+impl FileAssociationError {
+    pub(crate) fn message(&self, loc: UiLocale) -> String {
+        match self {
+            Self::FinderManaged => loc
+                .pick(
+                    "当前平台通过系统访达管理文件关联",
+                    "File associations on this platform are managed through Finder",
+                )
+                .to_owned(),
+            Self::FinderGetInfoOnly => loc
+                .pick(
+                    "当前平台请通过访达「显示简介」设置默认打开方式",
+                    "Use Finder \"Get Info\" to change the default app on this platform",
+                )
+                .to_owned(),
+            Self::CurrentExeUnavailable(err) => match loc {
+                UiLocale::ZhHans => format!("无法获取当前程序路径：{err}"),
+                UiLocale::En => format!("Cannot resolve current executable path: {err}"),
+            },
+            Self::InvalidExePathUtf8 => loc
+                .pick(
+                    "当前程序路径包含无效 UTF-8 字符",
+                    "Current executable path contains invalid UTF-8",
+                )
+                .to_owned(),
+            Self::InvalidExePathChars => loc
+                .pick(
+                    "当前程序路径无效，无法写入系统文件关联",
+                    "Current executable path contains unsupported characters",
+                )
+                .to_owned(),
+            Self::CreateRegKey { subkey, error } => match loc {
+                UiLocale::ZhHans => format!("创建注册表项 {subkey} 失败：{error}"),
+                UiLocale::En => format!("Failed to create registry key {subkey}: {error}"),
+            },
+            Self::OpenRegKey { subkey, error } => match loc {
+                UiLocale::ZhHans => format!("打开注册表项 {subkey} 失败：{error}"),
+                UiLocale::En => format!("Failed to open registry key {subkey}: {error}"),
+            },
+            Self::WriteRegValue { subkey, error } => match loc {
+                UiLocale::ZhHans => format!("写入注册表项 {subkey} 失败：{error}"),
+                UiLocale::En => format!("Failed to write registry key {subkey}: {error}"),
+            },
+            Self::DeleteRegValue {
+                subkey,
+                name,
+                error,
+            } => match loc {
+                UiLocale::ZhHans => format!("删除注册表值 {subkey}\\{name} 失败：{error}"),
+                UiLocale::En => {
+                    format!("Failed to delete registry value {subkey}\\{name}: {error}")
+                }
+            },
+            Self::DeleteRegTree { subkey, error } => match loc {
+                UiLocale::ZhHans => format!("删除注册表项 {subkey} 失败：{error}"),
+                UiLocale::En => format!("Failed to delete registry key {subkey}: {error}"),
+            },
+            Self::OpenSettingsFailed(code) => match loc {
+                UiLocale::ZhHans => format!("无法启动系统设置（错误码 {code}）"),
+                UiLocale::En => format!("Failed to open system settings (error code {code})"),
+            },
+        }
+    }
+}
+
+impl fmt::Display for FileAssociationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message(UiLocale::En))
+    }
+}
 
 /// Platform capability for OS file-association management.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,36 +157,36 @@ pub(crate) fn file_association_status() -> FileAssociationStatus {
     }
 }
 
-pub(crate) fn register_file_associations() -> Result<(), String> {
+pub(crate) fn register_file_associations() -> Result<(), FileAssociationError> {
     #[cfg(target_os = "windows")]
     {
         win32::register()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("当前平台通过系统访达管理文件关联".into())
+        Err(FileAssociationError::FinderManaged)
     }
 }
 
-pub(crate) fn unregister_file_associations() -> Result<(), String> {
+pub(crate) fn unregister_file_associations() -> Result<(), FileAssociationError> {
     #[cfg(target_os = "windows")]
     {
         win32::unregister()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("当前平台通过系统访达管理文件关联".into())
+        Err(FileAssociationError::FinderManaged)
     }
 }
 
-pub(crate) fn open_default_apps_settings() -> Result<(), String> {
+pub(crate) fn open_default_apps_settings() -> Result<(), FileAssociationError> {
     #[cfg(target_os = "windows")]
     {
         win32::open_default_apps_settings()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("当前平台请通过访达「显示简介」设置默认打开方式".into())
+        Err(FileAssociationError::FinderGetInfoOnly)
     }
 }
 
@@ -91,7 +198,7 @@ mod spec {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    use super::FileAssociationStatus;
+    use super::{FileAssociationError, FileAssociationStatus};
 
     pub(super) const PROGID: &str = "Iris.Media";
     pub(super) const PROGID_KEY: &str = r"Software\Classes\Iris.Media";
@@ -129,10 +236,10 @@ mod spec {
         Cow::Borrowed(raw)
     }
 
-    pub(super) fn normalize_exe_path(path: &Path) -> Result<String, String> {
+    pub(super) fn normalize_exe_path(path: &Path) -> Result<String, FileAssociationError> {
         let raw = path
             .to_str()
-            .ok_or_else(|| "当前程序路径包含无效 UTF-8 字符".to_string())?;
+            .ok_or(FileAssociationError::InvalidExePathUtf8)?;
         let stripped = strip_verbatim_prefix(raw);
         let trimmed = stripped.trim();
         if trimmed.is_empty()
@@ -141,7 +248,7 @@ mod spec {
             || trimmed.contains('\r')
             || trimmed.contains('\n')
         {
-            return Err("当前程序路径无效，无法写入系统文件关联".into());
+            return Err(FileAssociationError::InvalidExePathChars);
         }
         Ok(trimmed.to_string())
     }
@@ -157,7 +264,7 @@ mod spec {
     /// Builds the exact `HKCU` registry entries matching `scripts/release/windows-installer.iss`.
     pub(super) fn build_registration_entries(
         exe_path: &Path,
-    ) -> Result<Vec<RegistryValueSpec>, String> {
+    ) -> Result<Vec<RegistryValueSpec>, FileAssociationError> {
         let exe = normalize_exe_path(exe_path)?;
         let icon = format_icon_location(&exe);
         let command = format_open_command(&exe);
@@ -333,13 +440,13 @@ mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::FileAssociationStatus;
     use super::spec::{
         APP_ROOT_KEY, CAPABILITIES_KEY, DEFAULT_APPS_APP_URI, DEFAULT_APPS_FALLBACK_URI,
         FILE_ASSOC_KEY, PROGID, PROGID_COMMAND_KEY, PROGID_KEY, REGISTERED_APP_NAME,
         REGISTERED_APPS_KEY, build_registration_entries, classify_registration,
         decode_reg_sz_bytes, encode_reg_sz_bytes, open_with_cleanup_keys,
     };
+    use super::{FileAssociationError, FileAssociationStatus};
 
     struct RegKey(HKEY);
 
@@ -362,16 +469,15 @@ mod win32 {
         code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
     }
 
-    fn check_win32(code: WIN32_ERROR, context: &str) -> Result<(), String> {
-        if code == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            let err = std::io::Error::from_raw_os_error(code.0 as i32);
-            Err(format!("{context}: {err}"))
-        }
+    fn win32_error_string(code: WIN32_ERROR) -> String {
+        std::io::Error::from_raw_os_error(code.0 as i32).to_string()
     }
 
-    fn create_reg_key(root: HKEY, subkey: &str, sam: REG_SAM_FLAGS) -> Result<RegKey, String> {
+    fn create_reg_key(
+        root: HKEY,
+        subkey: &str,
+        sam: REG_SAM_FLAGS,
+    ) -> Result<RegKey, FileAssociationError> {
         let subkey_w = encode_wide_nul(subkey);
         let mut handle = HKEY::default();
         // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `handle` is a valid out-pointer.
@@ -388,7 +494,12 @@ mod win32 {
                 None,
             )
         };
-        check_win32(code, &format!("创建注册表项 {subkey} 失败"))?;
+        if code != ERROR_SUCCESS {
+            return Err(FileAssociationError::CreateRegKey {
+                subkey: subkey.to_owned(),
+                error: win32_error_string(code),
+            });
+        }
         Ok(RegKey(handle))
     }
 
@@ -396,7 +507,7 @@ mod win32 {
         root: HKEY,
         subkey: &str,
         sam: REG_SAM_FLAGS,
-    ) -> Result<Option<RegKey>, String> {
+    ) -> Result<Option<RegKey>, FileAssociationError> {
         let subkey_w = encode_wide_nul(subkey);
         let mut handle = HKEY::default();
         // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `handle` is a valid out-pointer.
@@ -405,7 +516,12 @@ mod win32 {
         if is_not_found(code) {
             return Ok(None);
         }
-        check_win32(code, &format!("打开注册表项 {subkey} 失败"))?;
+        if code != ERROR_SUCCESS {
+            return Err(FileAssociationError::OpenRegKey {
+                subkey: subkey.to_owned(),
+                error: win32_error_string(code),
+            });
+        }
         Ok(Some(RegKey(handle)))
     }
 
@@ -414,7 +530,7 @@ mod win32 {
         subkey: &str,
         name: Option<&str>,
         value: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), FileAssociationError> {
         let key = create_reg_key(root, subkey, KEY_WRITE)?;
         let name_w = name.map(encode_wide_nul);
         let name_ptr = name_w
@@ -424,7 +540,13 @@ mod win32 {
         // SAFETY: `key.0` is valid, `name_ptr` is either null or NUL-terminated UTF-16,
         // and `bytes` is a NUL-terminated UTF-16LE byte slice.
         let code = unsafe { RegSetValueExW(key.0, name_ptr, None, REG_SZ, Some(bytes.as_slice())) };
-        check_win32(code, &format!("写入注册表项 {subkey} 失败"))
+        if code != ERROR_SUCCESS {
+            return Err(FileAssociationError::WriteRegValue {
+                subkey: subkey.to_owned(),
+                error: win32_error_string(code),
+            });
+        }
+        Ok(())
     }
 
     fn read_reg_sz(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
@@ -530,27 +652,38 @@ mod win32 {
         names
     }
 
-    fn delete_value_if_present(root: HKEY, subkey: &str, name: &str) -> Result<(), String> {
+    fn delete_value_if_present(
+        root: HKEY,
+        subkey: &str,
+        name: &str,
+    ) -> Result<(), FileAssociationError> {
         let Some(key) = open_reg_key(root, subkey, KEY_SET_VALUE)? else {
             return Ok(());
         };
         let name_w = encode_wide_nul(name);
         // SAFETY: `key.0` is valid and `name_w` is NUL-terminated UTF-16.
         let code = unsafe { RegDeleteValueW(key.0, PCWSTR(name_w.as_ptr())) };
-        if is_not_found(code) {
+        if is_not_found(code) || code == ERROR_SUCCESS {
             return Ok(());
         }
-        check_win32(code, &format!("删除注册表值 {subkey}\\{name} 失败"))
+        Err(FileAssociationError::DeleteRegValue {
+            subkey: subkey.to_owned(),
+            name: name.to_owned(),
+            error: win32_error_string(code),
+        })
     }
 
-    fn delete_tree_if_present(root: HKEY, subkey: &str) -> Result<(), String> {
+    fn delete_tree_if_present(root: HKEY, subkey: &str) -> Result<(), FileAssociationError> {
         let subkey_w = encode_wide_nul(subkey);
         // SAFETY: `subkey_w` is NUL-terminated UTF-16.
         let code = unsafe { RegDeleteTreeW(root, PCWSTR(subkey_w.as_ptr())) };
-        if is_not_found(code) {
+        if is_not_found(code) || code == ERROR_SUCCESS {
             return Ok(());
         }
-        check_win32(code, &format!("删除注册表项 {subkey} 失败"))
+        Err(FileAssociationError::DeleteRegTree {
+            subkey: subkey.to_owned(),
+            error: win32_error_string(code),
+        })
     }
 
     /// Removes `subkey` only when it has zero subkeys and zero values (never touching shared keys).
@@ -593,14 +726,17 @@ mod win32 {
         }
     }
 
-    pub(super) fn register_under_root(root: HKEY, exe_path: &Path) -> Result<(), String> {
+    pub(super) fn register_under_root(
+        root: HKEY,
+        exe_path: &Path,
+    ) -> Result<(), FileAssociationError> {
         for spec in build_registration_entries(exe_path)? {
             write_reg_sz(root, &spec.subkey, spec.name.as_deref(), &spec.data)?;
         }
         Ok(())
     }
 
-    pub(super) fn unregister_under_root(root: HKEY) -> Result<(), String> {
+    pub(super) fn unregister_under_root(root: HKEY) -> Result<(), FileAssociationError> {
         let extra_dot_exts = enum_value_names(root, FILE_ASSOC_KEY);
         delete_value_if_present(root, REGISTERED_APPS_KEY, REGISTERED_APP_NAME)?;
         delete_tree_if_present(root, CAPABILITIES_KEY)?;
@@ -641,20 +777,21 @@ mod win32 {
         status_under_root(HKEY_CURRENT_USER, &exe)
     }
 
-    pub(super) fn register() -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    pub(super) fn register() -> Result<(), FileAssociationError> {
+        let exe = std::env::current_exe()
+            .map_err(|e| FileAssociationError::CurrentExeUnavailable(e.to_string()))?;
         register_under_root(HKEY_CURRENT_USER, &exe)?;
         notify_associations_changed();
         Ok(())
     }
 
-    pub(super) fn unregister() -> Result<(), String> {
+    pub(super) fn unregister() -> Result<(), FileAssociationError> {
         unregister_under_root(HKEY_CURRENT_USER)?;
         notify_associations_changed();
         Ok(())
     }
 
-    fn open_shell_uri(uri: &str) -> Result<(), String> {
+    fn open_shell_uri(uri: &str) -> Result<(), FileAssociationError> {
         let op = encode_wide_nul("open");
         let target = encode_wide_nul(uri);
         // SAFETY: `op` and `target` are NUL-terminated UTF-16 buffers outliving the call.
@@ -672,11 +809,11 @@ mod win32 {
         if code > 32 {
             Ok(())
         } else {
-            Err(format!("无法启动系统设置（错误码 {code}）"))
+            Err(FileAssociationError::OpenSettingsFailed(code))
         }
     }
 
-    pub(super) fn open_default_apps_settings() -> Result<(), String> {
+    pub(super) fn open_default_apps_settings() -> Result<(), FileAssociationError> {
         open_shell_uri(DEFAULT_APPS_APP_URI).or_else(|first_err| {
             log::warn!(
                 "Opening `{DEFAULT_APPS_APP_URI}` failed ({first_err}); falling back to `{DEFAULT_APPS_FALLBACK_URI}`"
@@ -847,7 +984,6 @@ mod win32 {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::FileAssociationStatus;
     use super::spec::{
         APP_DESCRIPTION, APP_NAME, APP_ROOT_KEY, CAPABILITIES_KEY, DEFAULT_APPS_APP_URI,
         DEFAULT_APPS_FALLBACK_URI, FILE_ASSOC_KEY, PROGID, PROGID_COMMAND_KEY,
@@ -857,6 +993,7 @@ mod tests {
         normalize_exe_path, open_with_cleanup_keys, parse_command_exe, paths_match_windows,
         strip_verbatim_prefix,
     };
+    use super::{FileAssociationError, FileAssociationStatus};
 
     #[test]
     fn registry_plan_matches_windows_installer_schema_and_all_media_extensions() {
@@ -1079,5 +1216,26 @@ mod tests {
             decode_reg_sz_bytes(&[b'a', 0, 0, 0, 0, 0]),
             Some("a".into())
         );
+    }
+
+    #[test]
+    fn file_association_error_localizes_without_cross_language_leaks() {
+        use iris_core::locale::UiLocale;
+
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        let samples = [
+            FileAssociationError::FinderManaged,
+            FileAssociationError::FinderGetInfoOnly,
+            FileAssociationError::InvalidExePathUtf8,
+            FileAssociationError::InvalidExePathChars,
+            FileAssociationError::CurrentExeUnavailable("missing".into()),
+            FileAssociationError::OpenSettingsFailed(5),
+        ];
+        for err in samples {
+            let en = err.message(UiLocale::En);
+            let zh = err.message(UiLocale::ZhHans);
+            assert!(!en.is_empty() && !has_cjk(&en), "CJK leaked in: {en}");
+            assert!(has_cjk(&zh), "expected Chinese text in: {zh}");
+        }
     }
 }

@@ -192,49 +192,49 @@ fn render_global_search_results(
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> AnyElement {
+) -> Vec<AnyElement> {
     let matches = matching_settings_entries_with_target(loc, query);
     let focused_ix = ListCursor::clamp(focused_index, matches.len());
-
-    vstack(8.)
-        .w_full()
-        .child(
-            hbetween(8.)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(s_str::search_results_heading(loc, matches.len())),
-                )
-                .child(
-                    chip_button(
-                        "clear-settings-search",
-                        s_str::clear_search_label(loc),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.set_form_value("settings:global-search", "");
-                        this.overlays.settings_search_index = None;
-                        this.notify_ui(cx);
-                    })),
-                ),
-        )
-        .when(matches.is_empty(), |d| {
-            d.child(
+    let mut items = Vec::with_capacity(matches.len() + 2);
+    items.push(
+        hbetween(8.)
+            .w_full()
+            .flex_wrap()
+            .gap_y(px(6.))
+            .child(
                 div()
-                    .py(px(16.))
-                    .text_size(t.text_sm)
-                    .text_color(t.text_faint)
-                    .child(s_str::search_empty_hint(loc)),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(s_str::search_results_heading(loc, matches.len())),
             )
-        })
-        .children(
+            .child(
+                chip_button(
+                    "clear-settings-search",
+                    s_str::clear_search_label(loc),
+                    false,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.set_form_value("settings:global-search", "");
+                    this.overlays.settings_search_index = None;
+                    this.notify_ui(cx);
+                })),
+            )
+            .into_any_element(),
+    );
+    if matches.is_empty() {
+        items.push(
+            div()
+                .py(px(16.))
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(s_str::search_empty_hint(loc))
+                .into_any_element(),
+        );
+    } else {
+        items.extend(
             matches
                 .into_iter()
                 .enumerate()
@@ -274,9 +274,11 @@ fn render_global_search_results(
                                     cx,
                                 ))),
                         )
+                        .into_any_element()
                 }),
-        )
-        .into_any_element()
+        );
+    }
+    items
 }
 
 impl WindowShell {
@@ -287,6 +289,9 @@ impl WindowShell {
         self.text_inputs
             .form_fields
             .remove("settings:shortcut-filter");
+        self.text_inputs
+            .form_fields
+            .remove("settings:plugin-dir-search");
         if self
             .text_inputs
             .active_form_key
@@ -294,6 +299,15 @@ impl WindowShell {
             .is_some_and(|k| k.starts_with("settings:"))
         {
             self.text_inputs.active_form_key = None;
+        }
+    }
+
+    fn scroll_settings_search_hit(&self, ix: usize) {
+        let base = usize::from(!self.app.write_blocked_configs().is_empty()) + 1;
+        if ix == 0 {
+            self.overlays.settings_scroll.scroll_to_top_of_item(0);
+        } else {
+            self.overlays.settings_scroll.scroll_to_item(base + ix);
         }
     }
 
@@ -384,6 +398,7 @@ impl WindowShell {
             return false;
         };
         self.overlays.settings_search_index = Some(next);
+        self.scroll_settings_search_hit(next);
         self.notify_ui(cx);
         true
     }
@@ -444,6 +459,7 @@ impl WindowShell {
                     return false;
                 };
                 self.overlays.settings_search_index = Some(next);
+                self.scroll_settings_search_hit(next);
                 self.notify_ui(cx);
                 true
             }
@@ -462,8 +478,9 @@ pub(in crate::ui) fn render_settings(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
+    let scrim_top = f32::from(m.modal_scrim_top(t));
     let modal_w = (f32::from(vp.width) - 24.).clamp(0., 740.);
-    let modal_h = (f32::from(vp.height) - 24.).clamp(0., 560.);
+    let modal_h = (f32::from(vp.height) - scrim_top - 24.).clamp(0., 560.);
     let is_recording = m.overlays.recording_shortcut.is_some();
     let cur_tab = m.overlays.settings_tab;
     let recorder_focus = m.text_inputs.recorder_focus.clone();
@@ -473,10 +490,11 @@ pub(in crate::ui) fn render_settings(
     let search_focused_ix = m.overlays.settings_search_index;
     let tab_kb_focused = m.overlays.settings_tab_kb_focused;
 
-    let page: AnyElement = if !global_query.is_empty() {
+    let searching = !global_query.is_empty();
+    let page_items: Vec<AnyElement> = if searching {
         render_global_search_results(model, &global_query, search_focused_ix, loc, t, cx)
     } else {
-        match cur_tab {
+        let page = match cur_tab {
             SettingsTab::General => general::settings_general(model, t, cx).into_any_element(),
             SettingsTab::Appearance => {
                 appearance::settings_appearance(model, window, t, cx).into_any_element()
@@ -489,7 +507,8 @@ pub(in crate::ui) fn render_settings(
             SettingsTab::Plugins => {
                 plugins::settings_plugins(model, window, t, cx).into_any_element()
             }
-        }
+        };
+        vec![page]
     };
 
     let nav_search = div()
@@ -605,11 +624,11 @@ pub(in crate::ui) fn render_settings(
                 .p(px(18.))
                 .flex()
                 .flex_col()
-                .gap(px(14.))
+                .gap(px(if searching { 8. } else { 14. }))
                 .when(!blocked_configs.is_empty(), |d| {
                     d.child(render_write_blocked_banner(&blocked_configs, loc, t))
                 })
-                .child(page),
+                .children(page_items),
         );
 
     let mut content = div()
@@ -651,6 +670,10 @@ pub(in crate::ui) fn render_settings(
             max_height: modal_h,
             raw_body: true,
             accent_border: is_recording,
+            body_scroll_key: None,
+            body_scroll_handle: None,
+            body_children: None,
+            body_gap: 0.,
             body: content.into_any_element(),
             on_cancel: cancel_cb,
             footer: None,

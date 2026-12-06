@@ -5,12 +5,14 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px,
 };
 
 use super::super::WindowShell;
-use super::{bordered_button, icon, icon_button, panel_header, tip};
+use super::{
+    ButtonSize, ButtonVariant, bordered_button, button, icon, icon_button, panel_header, tip,
+};
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
@@ -20,6 +22,7 @@ pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) cancel_label: SharedString,
     pub(in crate::ui) submit_label: SharedString,
     pub(in crate::ui) submit_disabled: bool,
+    pub(in crate::ui) submit_danger: bool,
     pub(in crate::ui) on_submit: ModalCallback<V>,
 }
 
@@ -33,6 +36,10 @@ pub(in crate::ui) struct ModalShellSpec<V> {
     pub(in crate::ui) max_height: f32,
     pub(in crate::ui) raw_body: bool,
     pub(in crate::ui) accent_border: bool,
+    pub(in crate::ui) body_scroll_key: Option<SharedString>,
+    pub(in crate::ui) body_scroll_handle: Option<ScrollHandle>,
+    pub(in crate::ui) body_children: Option<Vec<AnyElement>>,
+    pub(in crate::ui) body_gap: f32,
     pub(in crate::ui) body: AnyElement,
     pub(in crate::ui) on_cancel: ModalCallback<V>,
     pub(in crate::ui) footer: Option<ModalFooterSpec<V>>,
@@ -61,12 +68,17 @@ impl<V> ModalShellSpec<V> {
             max_height,
             raw_body: false,
             accent_border: false,
+            body_scroll_key: None,
+            body_scroll_handle: None,
+            body_children: None,
+            body_gap: 0.,
             body,
             on_cancel,
             footer: Some(ModalFooterSpec {
                 cancel_label: cancel_label.into(),
                 submit_label: submit_label.into(),
                 submit_disabled: false,
+                submit_danger: false,
                 on_submit,
             }),
         }
@@ -83,6 +95,29 @@ impl<V> ModalShellSpec<V> {
         }
         self
     }
+
+    pub(in crate::ui) fn with_submit_danger(mut self, danger: bool) -> Self {
+        if let Some(footer) = &mut self.footer {
+            footer.submit_danger = danger;
+        }
+        self
+    }
+
+    pub(in crate::ui) fn with_body_scroll_key(mut self, key: impl Into<SharedString>) -> Self {
+        self.body_scroll_key = Some(key.into());
+        self
+    }
+
+    pub(in crate::ui) fn with_body_scroll_handle(mut self, handle: ScrollHandle) -> Self {
+        self.body_scroll_handle = Some(handle);
+        self
+    }
+
+    pub(in crate::ui) fn with_body_children(mut self, children: Vec<AnyElement>, gap: f32) -> Self {
+        self.body_children = Some(children);
+        self.body_gap = gap;
+        self
+    }
 }
 
 /// Centered modal shell with scrim backdrop anchored below any docked titlebar
@@ -93,7 +128,7 @@ pub(in crate::ui) fn modal_shell(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let scrim_top = entity.read(cx).modal_scrim_top(t);
+    let scrim_top = entity.read(cx).modal_scrim_top(ThemeTokens::of(cx));
     let weak = entity.downgrade();
     let weak_surface = weak.clone();
     let (cancel_bd, cancel_x, cancel_btn) = (
@@ -141,16 +176,33 @@ pub(in crate::ui) fn modal_shell(
         let submit_btn = f.on_submit;
         let weak_sub = weak.clone();
         let weak_can = weak.clone();
-        let submit_el = if f.submit_disabled {
-            bordered_button((spec.id_prefix, 5usize), f.submit_label, true, t)
-                .opacity(0.45)
-                .cursor_default()
+        let submit_variant = if f.submit_danger {
+            ButtonVariant::Danger
         } else {
-            bordered_button((spec.id_prefix, 5usize), f.submit_label, true, t).on_click(
-                move |_, w, cx| {
-                    let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
-                },
+            ButtonVariant::Primary
+        };
+        let submit_el = if f.submit_disabled {
+            button(
+                (spec.id_prefix, 5usize),
+                f.submit_label,
+                submit_variant,
+                ButtonSize::Md,
+                t,
             )
+            .opacity(0.45)
+            .cursor_default()
+            .hover(|s| s.opacity(0.45))
+        } else {
+            button(
+                (spec.id_prefix, 5usize),
+                f.submit_label,
+                submit_variant,
+                ButtonSize::Md,
+                t,
+            )
+            .on_click(move |_, w, cx| {
+                let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
+            })
         };
         div()
             .w_full()
@@ -175,25 +227,36 @@ pub(in crate::ui) fn modal_shell(
             .child(submit_el)
     });
 
+    let body_id: ElementId = match spec.body_scroll_key {
+        Some(key) => SharedString::from(format!("{}-body:{key}", spec.id_prefix)).into(),
+        None => (spec.id_prefix, 3usize).into(),
+    };
     let body_wrap = if spec.raw_body {
         div()
-            .id((spec.id_prefix, 3usize))
+            .id(body_id)
             .w_full()
             .flex_1()
             .min_h(px(0.))
             .flex()
             .child(spec.body)
     } else {
-        div()
-            .id((spec.id_prefix, 3usize))
+        let mut wrap = div()
+            .id(body_id)
             .w_full()
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .p(px(14.))
             .flex()
-            .flex_col()
-            .child(spec.body)
+            .flex_col();
+        if let Some(handle) = spec.body_scroll_handle {
+            wrap = wrap.track_scroll(&handle);
+        }
+        if let Some(children) = spec.body_children {
+            wrap.gap(px(spec.body_gap)).children(children)
+        } else {
+            wrap.child(spec.body)
+        }
     };
 
     div()
