@@ -98,9 +98,13 @@ try {
   }
   Start-Sleep -Milliseconds 150
   if ($env:IRIS_UPD_MODE -eq 'inno') {
-    $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34))
+    $installerPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $installerPsi.FileName = $env:IRIS_UPD_SRC
+    $installerPsi.Arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34
+    $installerPsi.UseShellExecute = $true
+    $installerPsi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     [Console]::Out.WriteLine(('Running Inno installer: {0}' -f $env:IRIS_UPD_SRC))
-    $installer = Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $installerArgs -PassThru -WindowStyle Hidden
+    $installer = [System.Diagnostics.Process]::Start($installerPsi)
     if ($null -eq $installer) {
       [Console]::Error.WriteLine(('Inno installer failed to start (no process handle); staging directory preserved: {0}' -f $env:IRIS_UPD_STAGE))
       exit 3
@@ -133,7 +137,7 @@ try {
     }
     $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
     if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
-    $backupDir = Join-Path $backupRoot ('.iris-backup-' + $PID)
+    $backupDir = [System.IO.Path]::Combine($backupRoot, ('.iris-backup-' + $PID))
     if (Test-Path -LiteralPath $backupDir) {
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -168,7 +172,11 @@ try {
     Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
   }
   [Console]::Out.WriteLine(('Relaunching updated application: {0}' -f $env:IRIS_UPD_EXE))
-  Start-Process -FilePath $env:IRIS_UPD_EXE -WorkingDirectory $env:IRIS_UPD_DST
+  $relaunchPsi = New-Object System.Diagnostics.ProcessStartInfo
+  $relaunchPsi.FileName = $env:IRIS_UPD_EXE
+  $relaunchPsi.WorkingDirectory = $env:IRIS_UPD_DST
+  $relaunchPsi.UseShellExecute = $true
+  $null = [System.Diagnostics.Process]::Start($relaunchPsi)
 } catch {
   if ($env:IRIS_UPD_MODE -eq 'portable') {
     [Console]::Error.WriteLine(('Portable update failed: {0}; installation directory may be incomplete; staged package path: {1}; download the full package again from the release page.' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
@@ -1107,8 +1115,14 @@ mod tests {
             !WINDOWS_SWAP_PS1.contains("New-Item -ItemType Directory -Path"),
             "portable swap script must not pass wildcard-sensitive -Path to New-Item"
         );
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("Start-Process"),
+            "swap script must use literal .NET ProcessStartInfo rather than wildcard-sensitive Start-Process"
+        );
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.File]::Copy"));
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::CreateDirectory"));
+        assert!(WINDOWS_SWAP_PS1.contains("System.Diagnostics.ProcessStartInfo"));
+        assert!(WINDOWS_SWAP_PS1.contains("[System.Diagnostics.Process]::Start"));
         assert!(WINDOWS_SWAP_PS1.contains("Get-ChildItem -LiteralPath"));
         assert!(WINDOWS_SWAP_PS1.contains("Remove-Item -LiteralPath"));
     }
