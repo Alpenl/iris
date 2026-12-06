@@ -689,6 +689,9 @@ fn monitor_lut_and_scoped_stream_ports_hold_ledger_until_consumer_releases_handl
     let sub_url = session
         .add_attachment("sub", "vtt", mem(b"WEBVTT\n\n".to_vec()))
         .unwrap();
+    let mut expected_photo = iris_core::photo::Photo::default();
+    expected_photo.size = Some((1200, 800));
+    expected_photo.rotate_cw = 90;
     let playback = Arc::new(Playback {
         relay: bound.start(session.clone()).unwrap(),
         url: session.root_url().unwrap(),
@@ -698,11 +701,7 @@ fn monitor_lut_and_scoped_stream_ports_hold_ledger_until_consumer_releases_handl
         source_id: Some("src".into()),
         entry_id: Some("ep".into()),
         is_live: false,
-        photo: Some(iris_core::photo::Photo {
-            size: Some((1200, 800)),
-            rotate_cw: 90,
-            ..Default::default()
-        }),
+        photo: Some(expected_photo),
         attachments: vec![AttachmentView {
             id: "sub".into(),
             url: sub_url,
