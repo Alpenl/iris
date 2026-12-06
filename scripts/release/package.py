@@ -76,8 +76,36 @@ def sha(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _workspace_member_dirs():
+    manifest = ROOT / "Cargo.toml"
+    if not manifest.is_file():
+        return []
+    with manifest.open("rb") as file:
+        workspace = tomllib.load(file).get("workspace", {})
+    root_resolved = ROOT.resolve()
+    dirs = []
+    for member in workspace.get("members", []):
+        if not isinstance(member, str) or not member:
+            continue
+        if any(ch in member for ch in "*?["):
+            candidates = sorted(p for p in ROOT.glob(member) if p.is_dir() and (p / "Cargo.toml").is_file())
+        else:
+            candidate = ROOT / member
+            if not candidate.is_dir():
+                raise RuntimeError(f"Workspace member directory missing: {member}")
+            candidates = [candidate]
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                raise RuntimeError(f"Workspace member escapes repository root: {member}")
+            rel = resolved.relative_to(root_resolved).as_posix()
+            if rel != "." and rel not in dirs:
+                dirs.append(rel)
+    return dirs
+
+
 def application_inputs():
-    files = [
+    files = {
         ROOT / name
         for name in (
             "Cargo.toml",
@@ -86,19 +114,31 @@ def application_inputs():
             "rust-toolchain.toml",
             "LICENSE-MIT",
             "LICENSE-APACHE",
+            "scripts/build-official-plugins.py",
         )
         if (ROOT / name).is_file()
-    ]
-    files += [
-        p
-        for directory in ("crates", "Resources", "scripts/release")
-        for p in (ROOT / directory).rglob("*")
-        if p.is_file()
-        and p.name != ".DS_Store"
-        and "__pycache__" not in p.parts
-        and "IconConcepts" not in p.parts
-        and p.suffix != ".pyc"
-    ]
+    }
+    directories = ["crates", "Resources", "scripts/release"]
+    for member_dir in _workspace_member_dirs():
+        if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
+            directories.append(member_dir)
+    for directory in directories:
+        base = ROOT / directory
+        if not base.is_dir():
+            continue
+        for p in base.rglob("*"):
+            rel_parts = p.relative_to(ROOT).parts
+            rel_dir_parts = rel_parts[:-1]
+            if (
+                p.is_file()
+                and not p.is_symlink()
+                and p.name != ".DS_Store"
+                and "__pycache__" not in rel_dir_parts
+                and "IconConcepts" not in rel_dir_parts
+                and "target" not in rel_dir_parts
+                and p.suffix != ".pyc"
+            ):
+                files.add(p)
     return {p.relative_to(ROOT).as_posix(): sha(p) for p in sorted(files)}
 
 
@@ -417,7 +457,7 @@ def rust_notices(destination, env, checkpoint, state):
 
 
 def application_source(destination):
-    # Bundle only explicit application build inputs (never docs/, examples/, or web assets).
+    # Bundle explicit application and workspace build inputs (never docs/, non-member examples/, or web assets).
     app = destination / "iris-source"
     app.mkdir(parents=True, exist_ok=True)
     for rel in application_inputs():
@@ -754,8 +794,9 @@ def verify_official_plugins(env, output=None):
 
 def check_plugin_runtime(payload, windows, output):
     executable = payload / ("iris.exe" if windows else "Contents/MacOS/iris")
+    env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     with tempfile.TemporaryDirectory() as run_dir:
-        smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir,
+        smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", timeout=180, check=True)
     receipt = json.loads(smoke.stdout)

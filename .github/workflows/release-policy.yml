@@ -44,7 +44,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version)" != "cargo-deny 0.22.0" ]]; then
-            cargo install cargo-deny --version 0.22.0 --locked
+          if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.22.0" ]]; then
+            cargo install --force cargo-deny --version 0.22.0 --locked
           fi
           cargo deny --locked check advisories licenses bans sources

@@ -748,7 +748,11 @@ def main():
         if base.is_dir():
             for script in sorted(base.rglob("*.py")):
                 ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
-    for unit_suite in ("scripts/test_package.py", "scripts/test_iris_plugin_cli.py"):
+    for unit_suite in (
+        "scripts/test_package.py",
+        "scripts/test_iris_plugin_cli.py",
+        "scripts/test_plugin_ui_harness.py",
+    ):
         subprocess.run(
             [sys.executable, "-B", "-m", "unittest", unit_suite],
             cwd=ROOT,

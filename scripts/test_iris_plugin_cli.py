@@ -13,6 +13,7 @@ import tempfile
 import threading
 import tomllib
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -251,6 +252,32 @@ class IrisPluginCliTests(unittest.TestCase):
         # Rejects iris.* and missing endpoint.
         code_bad, _, _ = self._run_cli("reload", "iris.webdav", "--control", str(sock_path))
         self.assertNotEqual(code_bad, 0)
+
+    def test_init_fallback_sdk_repo_uses_official_alpenl_url(self):
+        empty_repo = self.root / "outside-checkout"
+        empty_repo.mkdir()
+        proj = self.root / "standalone-plugin"
+        with patch.object(iris_plugin, "ROOT", empty_repo):
+            self.assertEqual(
+                iris_plugin._resolve_sdk_dep(proj, None),
+                '{ git = "https://github.com/Alpenl/iris", package = "iris-plugin-sdk" }',
+            )
+            code, _, err = self._run_cli(
+                "init",
+                str(proj),
+                "--id",
+                "vendor.standalone",
+                "--name",
+                "Standalone",
+                "--template",
+                "basic",
+            )
+        self.assertEqual(code, 0, msg=f"standalone init failed: {err}")
+        cargo = tomllib.loads((proj / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            cargo["dependencies"]["iris-plugin-sdk"],
+            {"git": "https://github.com/Alpenl/iris", "package": "iris-plugin-sdk"},
+        )
 
     def test_check_devtools_gates_guards_plugin_host_and_dev_modules(self):
         dt_root = self.root / "repo"

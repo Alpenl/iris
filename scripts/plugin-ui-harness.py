@@ -100,7 +100,6 @@ TITLEBAR_MODES: frozenset[str] = frozenset({"docked", "overlay_hover", "hidden"}
 DOCK_MODES: frozenset[str] = frozenset({"docked", "floating_auto_hide", "bottom_hover", "hidden"})
 SIDEBAR_ENTRY_PLACEMENTS: frozenset[str] = frozenset({"auto", "top", "bottom", "hidden"})
 
-MAX_VISIBLE_TOOLBAR_BUTTONS = 4
 MIN_TEXT_CONTRAST = 4.5
 MIN_DIM_TEXT_CONTRAST = 3.0
 MIN_DANGER_CONTRAST = 3.0
@@ -183,6 +182,21 @@ def _is_real_number(value: Any) -> bool:
 
 def _is_non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def visible_toolbar_limit(width: float) -> int:
+    """Return the width-responsive visible toolbar button cap (``4`` / ``8`` / ``12``).
+
+    Matches ``crates/iris/src/ui/plugin_ui/mod.rs::visible_toolbar_limit``.
+    """
+    if not _is_real_number(width) or width < 0.0:
+        return 4
+    w = float(width)
+    if w >= 1120.0:
+        return 12
+    if w >= 760.0:
+        return 8
+    return 4
 
 
 # ---------------------------------------------------------------------------
@@ -896,10 +910,13 @@ def validate_ui_snapshot(
             _is_non_negative_int(plugins.get("toolbar_visible"))
             and _is_non_negative_int(plugins.get("toolbar_total"))
         ):
-            if plugins["toolbar_visible"] > MAX_VISIBLE_TOOLBAR_BUTTONS:
-                errors.append(
-                    f"plugins.toolbar_visible={plugins['toolbar_visible']} exceeds cap {MAX_VISIBLE_TOOLBAR_BUTTONS}"
-                )
+            if window_size is not None:
+                toolbar_cap = visible_toolbar_limit(window_size[0])
+                if plugins["toolbar_visible"] > toolbar_cap:
+                    errors.append(
+                        f"plugins.toolbar_visible={plugins['toolbar_visible']} exceeds cap {toolbar_cap} "
+                        f"for window width {window_size[0]:.0f}"
+                    )
             if plugins["toolbar_visible"] > plugins["toolbar_total"]:
                 errors.append(
                     f"plugins.toolbar_visible={plugins['toolbar_visible']} > toolbar_total={plugins['toolbar_total']}"

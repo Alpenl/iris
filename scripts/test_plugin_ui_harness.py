@@ -441,8 +441,8 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 "dock": {"x": 0.0, "y": 10.0, "w": 1440.0, "h": 44.0},
             },
             plugins={
-                "toolbar_total": 6,
-                "toolbar_visible": 5,
+                "toolbar_total": 14,
+                "toolbar_visible": 13,
                 "status_total": 0,
                 "overlay_nodes": 0,
                 "timed_cues": 0,
@@ -455,9 +455,62 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         )
         self.assertTrue(any("settings" in e and "sidebar_toggle" in e for e in errs), msg=errs)
         self.assertTrue(any("overlaps bounds.dock" in e for e in errs), msg=errs)
-        self.assertTrue(any("toolbar_visible=5 exceeds cap 4" in e for e in errs), msg=errs)
+        self.assertTrue(any("toolbar_visible=13 exceeds cap 12" in e for e in errs), msg=errs)
         self.assertTrue(any("'plugins' tab" in e for e in errs), msg=errs)
         self.assertTrue(any("status_total=0 < expected minimum 1" in e for e in errs), msg=errs)
+
+    def test_responsive_toolbar_cap_tracks_window_width(self):
+        for width, expected in (
+            (float("nan"), 4),
+            (float("inf"), 4),
+            (-100.0, 4),
+            (0.0, 4),
+            (560.0, 4),
+            (759.9, 4),
+            (760.0, 8),
+            (960.0, 8),
+            (1119.9, 8),
+            (1120.0, 12),
+            (1440.0, 12),
+        ):
+            self.assertEqual(harness.visible_toolbar_limit(width), expected, msg=f"width={width!r}")
+
+        for (win_w, win_h), cap in (
+            ((560.0, 320.0), 4),
+            ((960.0, 640.0), 8),
+            ((1440.0, 900.0), 12),
+        ):
+            base_bounds = {
+                "settings": {"x": win_w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0},
+                "sidebar_toggle": {"x": 80.0, "y": 4.0, "w": 28.0, "h": 28.0},
+                "dock": {"x": 0.0, "y": win_h - 44.0, "w": win_w, "h": 44.0},
+                "more_menu": {"x": win_w - 68.0, "y": win_h - 36.0, "w": 28.0, "h": 28.0},
+                "app_menu": None,
+            }
+            at_cap = _make_snapshot(
+                window={"w": win_w, "h": win_h},
+                bounds=base_bounds,
+                plugins={"toolbar_total": cap + 2, "toolbar_visible": cap},
+            )
+            self.assertEqual(harness.validate_ui_snapshot(at_cap), [], msg=f"width={win_w}, cap={cap}")
+
+            over_cap = _make_snapshot(
+                window={"w": win_w, "h": win_h},
+                bounds=base_bounds,
+                plugins={"toolbar_total": cap + 2, "toolbar_visible": cap + 1},
+            )
+            errs = harness.validate_ui_snapshot(over_cap)
+            self.assertTrue(
+                any(f"toolbar_visible={cap + 1} exceeds cap {cap}" in e for e in errs),
+                msg=f"width={win_w}, errs={errs}",
+            )
+
+        impossible = _make_snapshot(
+            window={"w": 1440.0, "h": 900.0},
+            plugins={"toolbar_total": 3, "toolbar_visible": 4},
+        )
+        errs_impossible = harness.validate_ui_snapshot(impossible)
+        self.assertTrue(any("toolbar_visible=4 > toolbar_total=3" in e for e in errs_impossible), msg=errs_impossible)
 
     def test_expected_effective_chrome_style_precedence(self):
         self.assertEqual(harness.expected_effective_chrome_style("graphite", "auto"), "standard")

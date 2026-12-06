@@ -89,7 +89,7 @@ python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --releas
 
 ## 3. 运行时、ABI 与异步生命周期
 
-每个安装身份共享一个 ControlStore；宿主按窗口封装事件，最多四个活跃窗口。窗口共享同一插件内存，不是不同插件之间的隔离边界。每路需要 Guest 读取的播放会话有独立 StreamStore，共享已编译 Module；目录或配置等待不占播放 Store。
+每个安装身份共享一个 ControlStore；宿主按窗口会话封装事件并收敛为单一活跃窗口会话（并发打开第二个窗口直接拒绝，线协议仍保留单调递增的 `window: Id` 会话纪元令牌与 `WindowOpened`/`WindowClosed` 事件以隔离关窗重开并兼容 ABI v2 Guest）。每路需要 Guest 读取的播放会话有独立 StreamStore，共享已编译 Module；目录或配置等待不占播放 Store。
 
 控制面采用有界、严格 JSON；宿主导入 `host_submit` 立即返回请求 ID，后台完成以事件交付。回调不能阻塞等待网络或用户。64 位 ID/长度以十进制字符串编码，`u64(ptr,len)` 为高 32 位指针、低 32 位长度。消息上限 64 KiB、单次 Blob 1 MiB，错误表及导出签名见 [ABI 规范](PLUGIN_V2_ARCHITECTURE.md#4-abi-v2控制编码字节与所有权)。
 

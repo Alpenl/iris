@@ -456,6 +456,22 @@ class PluginRuntimeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_plugin_v2_ci.verify_runtime_receipt(bad)
 
+    def test_check_plugin_runtime_strips_signing_env_secrets(self):
+        receipt = {"status": "ok", "protocol": 2, "abi": 2, "plugins": [{"plugin": "iris.guides"}, {"plugin": "iris.webdav"}]}
+        poisoned_env = {key: f"secret-{key}" for key in package.SIGNING_ENV}
+        poisoned_env["IRIS_NON_SIGNING_SENTINEL"] = "keep-me"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for windows in (False, True):
+                with patch.dict(package.os.environ, poisoned_env, clear=False), \
+                     patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(receipt), "")) as run:
+                    package.check_plugin_runtime(root, windows, root)
+                    passed_env = run.call_args.kwargs.get("env")
+                    self.assertIsInstance(passed_env, dict)
+                    for key in package.SIGNING_ENV:
+                        self.assertNotIn(key, passed_env)
+                    self.assertEqual(passed_env.get("IRIS_NON_SIGNING_SENTINEL"), "keep-me")
+
     def test_signed_entitlement_mismatch_is_rejected_before_distribution(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -909,6 +925,81 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
         self.assertFalse((package.ROOT / "Resources/IconConcepts").exists())
         inputs = package.application_inputs()
         self.assertFalse(any("IconConcepts" in path for path in inputs))
+
+    def test_application_source_passes_offline_cargo_metadata_and_excludes_build_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            package.application_source(dest)
+            source_root = dest / "iris-source"
+            self.assertTrue((source_root / "scripts/build-official-plugins.py").is_file())
+            self.assertTrue((source_root / "examples/plugins/watch-stats/Cargo.toml").is_file())
+            self.assertTrue((source_root / "examples/plugins/virtual-audio/Cargo.toml").is_file())
+            self.assertFalse((source_root / "docs").exists())
+            self.assertFalse((source_root / "examples/registry.json").exists())
+            self.assertFalse((source_root / "examples/plugins/cinema-ui").exists())
+
+            metadata = json.loads(
+                subprocess.run(
+                    ["cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"],
+                    cwd=source_root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )
+            names = {pkg["name"] for pkg in metadata["packages"]}
+            self.assertTrue({"iris", "iris-example-watch-stats", "iris-example-virtual-audio"} <= names)
+
+        reuse_inputs = package._rust_reuse_inputs(package.application_inputs())
+        self.assertIn("examples/plugins/watch-stats/Cargo.toml", reuse_inputs)
+        self.assertIn("examples/plugins/virtual-audio/Cargo.toml", reuse_inputs)
+
+        # Verify workspace member build artifacts and excluded paths are omitted.
+        with tempfile.TemporaryDirectory() as directory:
+            fake_root = Path(directory).resolve()
+            (fake_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/demo", "examples/plugins/ws-member"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (fake_root / "scripts").mkdir()
+            (fake_root / "scripts/build-official-plugins.py").write_text("# official\n", encoding="utf-8")
+            for rel in (
+                "crates/demo/Cargo.toml",
+                "crates/demo/src/lib.rs",
+                "crates/demo/.DS_Store",
+                "crates/demo/target/debug/build.out",
+                "Resources/IconConcepts/draft.svg",
+                "Resources/Icons/ok.svg",
+                "scripts/release/package.py",
+                "scripts/release/__pycache__/package.pyc",
+                "scripts/release/stale.pyc",
+                "examples/plugins/ws-member/Cargo.toml",
+                "examples/plugins/ws-member/src/lib.rs",
+                "examples/plugins/ws-member/target/release/ws_member.wasm",
+                "examples/plugins/ws-member/__pycache__/tmp.pyc",
+                "examples/plugins/ws-member/.DS_Store",
+                "examples/plugins/non-member/plugin.json",
+            ):
+                p = fake_root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x\n", encoding="utf-8")
+
+            with patch.object(package, "ROOT", fake_root):
+                fake_inputs = package.application_inputs()
+            self.assertEqual(
+                set(fake_inputs.keys()),
+                {
+                    "Cargo.toml",
+                    "scripts/build-official-plugins.py",
+                    "crates/demo/Cargo.toml",
+                    "crates/demo/src/lib.rs",
+                    "Resources/Icons/ok.svg",
+                    "scripts/release/package.py",
+                    "examples/plugins/ws-member/Cargo.toml",
+                    "examples/plugins/ws-member/src/lib.rs",
+                },
+            )
 
     def test_verify_sdk_files_enforces_path_traversal_checks_on_all_platforms(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2775,12 +2866,12 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         header = workflow.split("jobs:\n", 1)[0]
         self.assertRegex(header, r"(?m)^  CARGO_INCREMENTAL: '0'$")
 
-        # rust-source job policies.
+        # rust-source job policies (matches Linux cargo-deny cache path used by release-policy.yml & check.yml).
         rust_source = job_block(workflow, "rust-source")
         self.assertIn("needs: resolve", rust_source)
         self.assertIn("runs-on: ubuntu-24.04", rust_source)
         self.assertIn("actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830", rust_source)
-        self.assertIn("~/.cargo/bin/cargo-deny*", rust_source)
+        self.assertIn("path: ~/.cargo/bin/cargo-deny\n", rust_source)
         self.assertIn("iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}", rust_source)
         self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", rust_source)
         self.assertIn("~/.cargo/registry/index", rust_source)
@@ -2830,8 +2921,17 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertGreater(win_import_idx, verify_idx)
         self.assertGreater(mac_import_idx, verify_idx)
 
-        # check.yml must retain macos-15-intel.
+        # check.yml must retain macos-15-intel, split wasm-fixtures cache prefix, and harden cargo-deny install.
         self.assertIn("macos-15-intel", check_wf)
+        self.assertIn(
+            "iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles(",
+            check_wf,
+        )
+        policy_wf = (root / ".github/workflows/release-policy.yml").read_text(encoding="utf-8")
+        for wf_name, wf_text in (("check.yml", check_wf), ("release-policy.yml", policy_wf)):
+            self.assertIn("path: ~/.cargo/bin/cargo-deny\n", wf_text, msg=wf_name)
+            self.assertIn("cargo-deny --version 2>/dev/null || true", wf_text, msg=wf_name)
+            self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", wf_text, msg=wf_name)
 
 
 if __name__ == "__main__":
