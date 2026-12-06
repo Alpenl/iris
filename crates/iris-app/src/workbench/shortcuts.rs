@@ -135,25 +135,21 @@ impl WorkbenchController {
         &mut self,
         raw: &str,
     ) -> Result<(usize, WorkbenchDomainChanges), String> {
-        let count = self.keymap.import_json(raw).map_err(|err| match err {
-            KeymapImportError::TooLarge => self
-                .locale
-                .pick(
+        let count = self.keymap.import_json(raw).map_err(|err| {
+            match err {
+                KeymapImportError::TooLarge => self.locale.pick(
                     "快捷键 JSON 体积过大（上限 256 KiB）",
                     "Keymap JSON is too large (256 KiB limit)",
-                )
-                .into(),
-            KeymapImportError::InvalidJson(_) => self
-                .locale
-                .pick("快捷键 JSON 格式无效", "Invalid keymap JSON format")
-                .into(),
-            KeymapImportError::WriteBlocked => self
-                .locale
-                .pick(
+                ),
+                KeymapImportError::InvalidJson(_) => self
+                    .locale
+                    .pick("快捷键 JSON 格式无效", "Invalid keymap JSON format"),
+                KeymapImportError::WriteBlocked => self.locale.pick(
                     "快捷键配置已写入保护（请先修复损坏的 keymap.json）",
                     "Keymap config is write-blocked (repair corrupt keymap.json first)",
-                )
-                .into(),
+                ),
+            }
+            .to_owned()
         })?;
         Ok((count, Self::keymap_domain_changes()))
     }
