@@ -38,6 +38,8 @@ pub struct PluginSourceView {
     pub auth_hint: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
+    /// Trimmed remote search query that produced the current server-side page set, if any.
+    pub remote_search_query: Option<String>,
 }
 
 /// Tracks which media source is currently browsed in the catalog Files view.

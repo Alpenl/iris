@@ -270,6 +270,30 @@ impl CatalogController {
         }
     }
 
+    /// Clears `search_query` and, when the active remote plugin source was showing
+    /// server-side search results (`remote_search_query.is_some()`), re-browses the
+    /// same location with `query: None` to restore the normal feed.
+    pub fn clear_directory_search(
+        &mut self,
+        plugins: &mut PluginController,
+        current_uri: Option<&MediaUri>,
+        now: Instant,
+    ) -> Option<(bool, PluginBatchOutcome)> {
+        self.clear_search_query(current_uri);
+        if let ActiveSource::Plugin(ps) = &self.active_source
+            && ps.remote_search_query.is_some()
+        {
+            let (pid, sid, fid) = (
+                ps.plugin_id.clone(),
+                ps.source_id.clone(),
+                ps.folder_id.clone(),
+            );
+            Some(self.browse_plugin_source(plugins, &pid, &sid, fid, None, None, now))
+        } else {
+            None
+        }
+    }
+
     /// Updates a plugin source filter value and immediately triggers a fresh `browse` if a plugin source is active.
     pub fn select_plugin_source_filter(
         &mut self,

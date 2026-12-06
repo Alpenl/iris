@@ -761,7 +761,9 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     });
     assert_eq!(rig.catalog.items()[0].name, "Feature Film");
 
-    // Remote search submission trims query and dispatches server-side `browse`.
+    // Remote search submission trims query, records `remote_search_query`, and skips local
+    // substring filtering so multi-word server hits (`"eva 4k"` -> `"EVA Episode 01"`) are
+    // preserved while media-type filters and unsubmitted edits still work as expected.
     rig.catalog.set_search_query("  eva 4k  ", None);
     assert!(
         rig.catalog
@@ -772,14 +774,61 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         let _ = rig.poll(Instant::now());
         rig.catalog.sidebar_header_title() == "Search: eva"
     });
-    rig.catalog.clear_search_query(None);
+    assert!(matches!(
+        rig.catalog.active_source(),
+        ActiveSource::Plugin(ps) if ps.remote_search_query.as_deref() == Some("eva 4k")
+    ));
+    assert_eq!(rig.catalog.items().len(), 1);
     assert_eq!(rig.catalog.items()[0].name, "EVA Episode 01");
+
+    // Media-type filter still narrows remote search results.
+    rig.catalog.set_filter(MediaFilter::Audio, None);
+    assert!(rig.catalog.items().is_empty());
+    rig.catalog.set_filter(MediaFilter::All, None);
+    assert_eq!(rig.catalog.items()[0].name, "EVA Episode 01");
+
+    // Editing search text without submitting still filters the loaded page locally.
+    rig.catalog.set_search_query("unmatched local edit", None);
+    assert!(rig.catalog.items().is_empty());
+    rig.catalog.set_search_query("  eva 4k  ", None);
+    assert_eq!(rig.catalog.items()[0].name, "EVA Episode 01");
+
+    // Clearing search while a remote search query is active re-browses with `query: None`
+    // and restores the normal feed cleanly.
+    let cleared = rig
+        .catalog
+        .clear_directory_search(&mut rig.plugins, None, Instant::now());
+    assert!(matches!(cleared, Some((true, _))));
+    assert!(rig.catalog.search_query().is_empty());
+    assert!(matches!(
+        rig.catalog.active_source(),
+        ActiveSource::Plugin(ps) if ps.remote_search_query.is_none()
+    ));
+    wait_until("normal feed restored after clearing remote search", || {
+        let _ = rig.poll(Instant::now());
+        rig.catalog.sidebar_header_title() == "Cloud Root"
+    });
+    assert_eq!(rig.catalog.items().len(), 2);
+    assert_eq!(rig.catalog.items()[0].name, "Season 1");
+    assert_eq!(rig.catalog.items()[1].name, "🚀 Launch Video.mp4");
+
+    // Clearing again without an active remote search does not issue a redundant browse.
+    assert!(
+        rig.catalog
+            .clear_directory_search(&mut rig.plugins, None, Instant::now())
+            .is_none()
+    );
 
     // Returning to local source closes plugin browse view and restores local rows immediately.
     let _ = rig
         .catalog
         .browse_local_source(&mut rig.plugins, None, None);
     assert!(rig.catalog.active_source().is_local());
+    assert!(
+        rig.catalog
+            .clear_directory_search(&mut rig.plugins, None, Instant::now())
+            .is_none()
+    );
     assert_eq!(
         rig.catalog.active_sort(),
         Some((SortBy::Name, SortOrder::Asc))

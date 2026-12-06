@@ -16,7 +16,7 @@ use iris_api::{
     ChromeStyle, CommandSpec, PluginModal, SidebarPanel, StreamVariant, UiThemeSpec, Widget,
 };
 use iris_core::bookmarks::LocationStore;
-use iris_core::catalog::SidebarMode;
+use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
@@ -32,9 +32,9 @@ use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
 use super::AppModel;
-use crate::catalog::CatalogController;
+use crate::catalog::{CatalogController, StepAction};
 use crate::playback::{
-    PlaybackOrchestrator, PlayerProgress, SessionPort, WindowShutdownCoordinator,
+    EofOutcome, PlaybackOrchestrator, PlayerProgress, SessionPort, WindowShutdownCoordinator,
 };
 use crate::plugins::{
     ActiveStreamMeta, PluginController, PluginModalState, PluginThemeStatus,
@@ -170,6 +170,9 @@ impl SessionPort for MockAppSession {
     fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
 
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        if let SessionEvent::Ended(ended) = update {
+            self.state.ended = *ended;
+        }
         Some(update)
     }
 
@@ -1175,6 +1178,122 @@ fn effective_sidebar_tabs_hides_empty_plugins_and_auto_falls_back_to_files() {
         app.plugins().sidebar_panels().is_empty()
     });
     assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_single_file_policy() {
+    let dir = TempAppDir::new("queue-eof");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    let t1 = dir.join("track-01.mp4");
+    let t2 = dir.join("track-02.mp4");
+    let t3 = dir.join("track-03.mp4");
+    let standalone = dir.join("standalone.mp4");
+    for path in [&t1, &t2, &t3, &standalone] {
+        std::fs::write(path, b"stub").unwrap();
+    }
+
+    let u1 = MediaUri::Local(t1.clone());
+    let u2 = MediaUri::Local(t2.clone());
+    let u3 = MediaUri::Local(t3.clone());
+    assert!(app.push_queue_item(QueueItem::new(u1.clone(), "Track 1", Kind::Video)));
+    assert!(app.push_queue_item(QueueItem::new(u2.clone(), "Track 2", Kind::Video)));
+    assert!(app.push_queue_item(QueueItem::new(u3.clone(), "Track 3", Kind::Video)));
+
+    let fire_eof = |app: &mut AppModel<MockAppSession>, path: &Path, loop_file: bool| {
+        let sess = app.playback.session_mut();
+        sess.local_path = Some(path.to_path_buf());
+        sess.state.loaded = true;
+        sess.state.ended = false;
+        sess.state.loop_file = loop_file;
+        app.process_session_updates(vec![SessionEvent::Ended(true)], now)
+            .eof_outcome
+    };
+
+    // Default setting is `OnEof::Pause`, yet playing inside a non-empty PlayQueue must
+    // auto-advance instead of halting on Track 1.
+    assert_eq!(app.settings().on_eof, OnEof::Pause);
+    assert_eq!(app.queue_order(), QueueOrder::Sequential);
+    assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndStepNext);
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == u2
+    ));
+    assert_eq!(fire_eof(&mut app, &t2, false), EofOutcome::SaveAndStepNext);
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == u3
+    ));
+    assert_eq!(fire_eof(&mut app, &t3, false), EofOutcome::SaveAndStepNext);
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::EndOfQueue
+    ));
+
+    // `RepeatAll` wraps from the last queued item back to Track 1 on EOF.
+    app.set_queue_order(QueueOrder::RepeatAll);
+    assert_eq!(fire_eof(&mut app, &t3, false), EofOutcome::SaveAndStepNext);
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == u1
+    ));
+
+    // `Shuffle` auto-advances through every queued item in shuffled order before ending.
+    app.set_queue_order(QueueOrder::Shuffle);
+    let first_shuffle = app
+        .catalog()
+        .queue()
+        .first_for_step(1)
+        .expect("non-empty shuffled queue")
+        .uri
+        .clone();
+    let mut visited = vec![first_shuffle.clone()];
+    let mut cur_path = first_shuffle
+        .as_local_path()
+        .expect("local queue item")
+        .to_path_buf();
+    for _ in 0..2 {
+        assert_eq!(
+            fire_eof(&mut app, &cur_path, false),
+            EofOutcome::SaveAndStepNext
+        );
+        match app.step_media(1, false, now) {
+            StepAction::OpenMediaUri { uri, .. } => {
+                cur_path = uri.as_local_path().expect("local queue item").to_path_buf();
+                visited.push(uri);
+            }
+            other => panic!("expected next shuffled queue item, got {other:?}"),
+        }
+    }
+    let unique: BTreeSet<String> = visited.iter().map(MediaUri::to_uri_string).collect();
+    assert_eq!(unique.len(), 3);
+    assert_eq!(
+        fire_eof(&mut app, &cur_path, false),
+        EofOutcome::SaveAndStepNext
+    );
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::EndOfQueue
+    ));
+
+    // Single-file `loop_file` overrides queue auto-advance.
+    assert_eq!(fire_eof(&mut app, &t1, true), EofOutcome::SaveAndSettle);
+
+    // Non-queue standalone file keeps `OnEof::Pause` behavior even when a queue exists.
+    assert_eq!(
+        fire_eof(&mut app, &standalone, false),
+        EofOutcome::SaveAndSettle
+    );
+
+    // Empty queue obeys `settings.on_eof` (`Pause` vs `Next`).
+    app.clear_queue();
+    assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndSettle);
+    app.set_on_eof(OnEof::Next);
+    assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndStepNext);
 
     app.shutdown_plugins();
 }

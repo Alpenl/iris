@@ -165,6 +165,8 @@ fn icon_pill_button(
     hstack(6.)
         .id(id)
         .h(height)
+        .max_w_full()
+        .min_w(px(0.))
         .px(px(9.))
         .rounded(t.radius_md)
         .cursor_pointer()
@@ -178,7 +180,13 @@ fn icon_pill_button(
         .when_some(glyph, |d, g| {
             d.child(icon(g, 12., if hi { t.accent } else { t.text_dim }))
         })
-        .child(label.into())
+        .child(
+            div()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(label.into()),
+        )
 }
 
 /// ISO/IEC 18004 requires at least 4 modules of pure-white quiet zone on every side.
@@ -513,6 +521,7 @@ pub(super) fn render_plugin_widget(
         }
 
         Widget::ButtonGroup { buttons } => div()
+            .w_full()
             .flex()
             .flex_wrap()
             .gap(px(4.))

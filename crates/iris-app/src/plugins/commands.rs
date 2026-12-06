@@ -131,7 +131,7 @@ impl PluginController {
             self.window
                 .browse(
                     &pid,
-                    build_browse_target(source_id, folder_id.clone(), query, filters),
+                    build_browse_target(source_id, folder_id.clone(), query.clone(), filters),
                 )
                 .map(|(view, request)| {
                     self.browse.view = Some((pid.clone(), view));
@@ -188,6 +188,7 @@ impl PluginController {
                 auth_hint: None,
                 loading: true,
                 error: None,
+                remote_search_query: query,
             }));
         }
         out.domain.catalog_changed = true;

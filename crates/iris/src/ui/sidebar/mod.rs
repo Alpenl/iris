@@ -24,11 +24,17 @@ use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
+const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
+
 fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_sort = m.catalog().active_sort();
-    let sort_active = active_sort.is_some() && !m.catalog().active_source().is_local();
+    let sort_active = if m.catalog().active_source().is_local() {
+        active_sort.is_some_and(|sort| sort != (SortBy::Name, SortOrder::Asc))
+    } else {
+        active_sort.is_some()
+    };
     let sort_tip = match active_sort {
         Some((by, order)) => {
             let sort_by_label = match by {
@@ -210,6 +216,9 @@ pub(in crate::ui) fn render_sidebar(
                     app,
                 )
                 .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.catalog_ui.hovered_queue_row = None;
+                    this.catalog_ui.hovered_recent_row = None;
+                    this.plugin_ui.active_slider_drag = None;
                     this.app.set_sidebar_mode(target_mode);
                     this.sync_view_timer(cx);
                     this.reconcile_input_focus(w, cx);
@@ -218,16 +227,27 @@ pub(in crate::ui) fn render_sidebar(
             }))
     };
 
+    let scrollbar_right_inset = if !floating && side == Side::Left {
+        SIDEBAR_RESIZE_HANDLE_W
+    } else {
+        0.
+    };
+
     let mode_actions = match mode {
         SidebarMode::Files => Some(files_action_bar(model, t, cx)),
+        SidebarMode::Queue => Some(queue::queue_action_bar(model, t, cx)),
         SidebarMode::Plugins => Some(plugins_action_bar(model, loc, t)),
-        SidebarMode::Sources | SidebarMode::Queue => None,
+        SidebarMode::Sources => None,
     };
 
     let body = match mode {
-        SidebarMode::Files => files::render_sidebar_files(model, window, cx).into_any_element(),
+        SidebarMode::Files => {
+            files::render_sidebar_files(model, scrollbar_right_inset, window, cx).into_any_element()
+        }
         SidebarMode::Sources => sources::render_sidebar_sources(model, cx).into_any_element(),
-        SidebarMode::Queue => queue::render_sidebar_queue(model, cx).into_any_element(),
+        SidebarMode::Queue => {
+            queue::render_sidebar_queue(model, scrollbar_right_inset, cx).into_any_element()
+        }
         SidebarMode::Plugins => {
             super::plugin_ui::render_plugin_sidebar(model, window, cx).into_any_element()
         }
@@ -254,7 +274,7 @@ pub(in crate::ui) fn render_sidebar(
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .w(px(5.))
+                .w(px(SIDEBAR_RESIZE_HANDLE_W))
                 .cursor(CursorStyle::ResizeLeftRight)
                 .on_mouse_down(
                     MouseButton::Left,
