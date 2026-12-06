@@ -9,7 +9,6 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Rgba, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use iris_api::Widget;
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
 use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
@@ -18,7 +17,8 @@ use super::WindowShell;
 use super::kit::form::{checkbox, chip_button};
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{
-    FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
+    FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputBuffers, TextInputState,
+    render_text_field,
 };
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab};
@@ -134,24 +134,7 @@ impl WindowShell {
     ) {
         let targets: Vec<(String, Option<usize>)> =
             if let Some((pid, modal)) = self.plugins().active_modal() {
-                let subtitle_offset = usize::from(
-                    modal
-                        .subtitle
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                );
-                modal
-                    .widgets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(wi, w)| match w {
-                        Widget::Input { id, .. } => Some((
-                            format!("modal:{pid}:{}:{id}", modal.id),
-                            Some(subtitle_offset + wi),
-                        )),
-                        _ => None,
-                    })
-                    .collect()
+                TextInputBuffers::modal_input_targets(pid, modal)
             } else if self.overlays.settings_open
                 && self.overlays.dialog.is_none()
                 && self.overlays.settings_tab == SettingsTab::Appearance

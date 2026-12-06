@@ -1,13 +1,13 @@
-//! Unified renderer for all 13 `iris_api::Widget` variants shared between
+//! Unified renderer for all 18 `iris_api::Widget` variants shared between
 //! `SidebarPanel` and `PluginModal`, backed by `kit::text_field` and `kit::form`.
 
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
-    px, relative, rgb, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Rgba, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    prelude::FluentBuilder, px, relative, rgb, size,
 };
 use iris_api::{RemoteResource, Widget};
 use iris_core::locale::UiLocale;
@@ -15,14 +15,25 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::FormEnterCallback;
-use super::super::kit::{hbetween, hstack, icon, surface_card, vstack};
+use super::super::kit::{hbetween, hstack, surface_card, tip, vstack};
 use super::super::views::model_listener;
-use crate::assets::Icon;
+use super::overlay::resolve_overlay_color;
+use super::plugin_icon_svg;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 mod controls;
+mod layout;
+
+const MAX_WIDGET_DEPTH: usize = 4;
 
 type ValCallback<T> = Rc<dyn Fn(&mut WindowShell, T, &mut Window, &mut Context<WindowShell>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowMode {
+    Stacked,
+    Inline,
+    Wrapped,
+}
 
 #[derive(Clone)]
 pub(super) enum WidgetSurface<'a> {
@@ -32,6 +43,7 @@ pub(super) enum WidgetSurface<'a> {
     },
     Modal {
         modal_id: &'a str,
+        modal_w: f32,
         on_submit: FormEnterCallback,
         window: &'a Window,
     },
@@ -123,12 +135,15 @@ fn row_box(id: impl Into<ElementId>, bg: Rgba, border: Rgba, t: ThemeTokens) -> 
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-fn progress_bar(ratio: f32, t: ThemeTokens) -> Div {
+fn progress_bar(ratio: f32, bar_color: Rgba, height_px: f32, t: ThemeTokens) -> Div {
+    let rad = (height_px * 0.5).min(f32::from(t.radius_sm));
     div()
-        .h(px(4.))
+        .h(px(height_px))
         .w_full()
+        .rounded(px(rad))
+        .overflow_hidden()
         .bg(t.line)
-        .child(div().h_full().w(relative(ratio)).bg(t.accent))
+        .child(div().h_full().w(relative(ratio)).bg(bar_color))
 }
 
 fn dispatch_widget_value(
@@ -153,15 +168,32 @@ fn dispatch_widget_value(
     }
 }
 
+pub(super) struct PillButtonStyle {
+    pub(super) icon_path: Option<SharedString>,
+    pub(super) accent: bool,
+    pub(super) color: Option<Rgba>,
+    pub(super) disabled: bool,
+    pub(super) tooltip: Option<String>,
+}
+
 fn icon_pill_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    glyph: Option<Icon>,
-    hi: bool,
+    style: PillButtonStyle,
     height: Pixels,
     rest_bg: Rgba,
     t: ThemeTokens,
 ) -> Stateful<Div> {
+    let PillButtonStyle {
+        icon_path,
+        accent: hi,
+        color,
+        disabled,
+        tooltip,
+    } = style;
+    let border_col = color.unwrap_or(if hi { t.accent } else { t.line_strong });
+    let text_col = color.unwrap_or(if hi { t.text } else { t.text_muted });
+    let icon_col = color.unwrap_or(if hi { t.accent } else { t.text_dim });
     hstack(6.)
         .id(id)
         .h(height)
@@ -169,16 +201,22 @@ fn icon_pill_button(
         .min_w(px(0.))
         .px(px(9.))
         .rounded(t.radius_md)
-        .cursor_pointer()
         .border_1()
-        .border_color(if hi { t.accent } else { t.line_strong })
+        .border_color(border_col)
         .bg(if hi { t.selected } else { rest_bg })
         .text_size(t.text_sm)
-        .text_color(if hi { t.text } else { t.text_muted })
-        .hover(|s| s.bg(t.hover).text_color(t.text))
+        .text_color(text_col)
+        .when(disabled, |d| d.opacity(0.45).cursor_default())
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+        })
+        .when_some(tooltip.filter(|s| !s.is_empty()), |d, tip_str| {
+            d.tooltip(tip(tip_str, None))
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when_some(glyph, |d, g| {
-            d.child(icon(g, 12., if hi { t.accent } else { t.text_dim }))
+        .when_some(icon_path, |d, path| {
+            d.child(plugin_icon_svg(path, 12., icon_col))
         })
         .child(
             div()
@@ -416,14 +454,52 @@ pub(super) fn render_plugin_widget(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let scope = widget_id_scope(pid, &surface, base_id);
+    render_widget_node(
+        model,
+        pid,
+        scope,
+        0,
+        RowMode::Stacked,
+        widget,
+        &surface,
+        missing_thumbs,
+        t,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_widget_node(
+    model: &Entity<WindowShell>,
+    pid: &str,
+    scope: String,
+    depth: usize,
+    row_mode: RowMode,
+    widget: Widget,
+    surface: &WidgetSurface<'_>,
+    missing_thumbs: &mut Vec<(String, RemoteResource)>,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    if depth > MAX_WIDGET_DEPTH {
+        return div().into_any_element();
+    }
+    let is_intrinsic = matches!(
+        &widget,
+        Widget::Badge { .. }
+            | Widget::Button { .. }
+            | Widget::Divider
+            | Widget::Image { width: Some(_), .. }
+    );
     let is_modal = matches!(surface, WidgetSurface::Modal { .. });
     let loc = model.read(cx).ui_locale();
     let fonts = ThemeFonts::of(cx);
     let ctx = WidgetCx {
         model,
         pid,
-        scope: widget_id_scope(pid, &surface, base_id),
-        modal_id: match &surface {
+        scope,
+        modal_id: match surface {
             WidgetSurface::Modal { modal_id, .. } => Some(*modal_id),
             WidgetSurface::Sidebar { .. } => None,
         },
@@ -436,46 +512,97 @@ pub(super) fn render_plugin_widget(
 
     let content = match widget {
         Widget::Label {
-            text, muted, mono, ..
-        } => txt(text, t.text_sm, if muted { t.text_dim } else { t.text })
-            .font_family(if mono { fonts.mono } else { fonts.ui })
-            .when(is_modal, |d| {
-                d.p(px(8.))
-                    .rounded(t.radius_md)
-                    .bg(t.window_bg)
-                    .border_1()
-                    .border_color(t.line)
-            })
-            .into_any_element(),
+            text,
+            muted,
+            mono,
+            color,
+            size,
+            bold,
+        } => {
+            let col = color
+                .as_ref()
+                .map(|c| resolve_overlay_color(c, 1.0, t))
+                .unwrap_or(if muted { t.text_dim } else { t.text });
+            let sz = size
+                .filter(|s| s.is_finite())
+                .map_or(t.text_sm, |s| px(s.clamp(8., 64.)));
+            txt(text, sz, col)
+                .font_family(if mono { fonts.mono } else { fonts.ui })
+                .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                .when(
+                    is_modal && depth == 0 && row_mode == RowMode::Stacked,
+                    |d| {
+                        d.p(px(8.))
+                            .rounded(t.radius_md)
+                            .bg(t.window_bg)
+                            .border_1()
+                            .border_color(t.line)
+                    },
+                )
+                .into_any_element()
+        }
 
         Widget::Stat {
             label,
             value,
             accent,
-            ..
-        } => hbetween(8.)
-            .w_full()
-            .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
-            .child(
-                txt(value, t.text_sm, if accent { t.accent } else { t.text })
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .font_family(fonts.mono),
-            )
-            .into_any_element(),
+            color,
+        } => {
+            let val_col = color
+                .as_ref()
+                .map(|c| resolve_overlay_color(c, 1.0, t))
+                .unwrap_or(if accent { t.accent } else { t.text });
+            hbetween(8.)
+                .w_full()
+                .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
+                .child(
+                    txt(value, t.text_sm, val_col)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_family(fonts.mono),
+                )
+                .into_any_element()
+        }
 
-        Widget::Progress { label, ratio, .. } => {
+        Widget::Progress {
+            label,
+            ratio,
+            color,
+            value_text,
+            height,
+        } => {
             let pct = if ratio.is_finite() {
                 ratio.clamp(0., 1.)
             } else {
                 0.
             };
+            let bar_col = color
+                .as_ref()
+                .map(|c| resolve_overlay_color(c, 1.0, t))
+                .unwrap_or(t.accent);
+            let bar_h = height
+                .filter(|h| h.is_finite())
+                .map_or(4., |h| h.clamp(2., 32.));
+            let val_txt = value_text.filter(|s| !s.is_empty());
+            let has_header = !label.is_empty() || val_txt.is_some();
             vstack(4.)
                 .w_full()
-                .when(!label.is_empty(), |d| {
-                    d.child(txt(label, t.text_xs, t.text_dim))
+                .when(has_header, |d| {
+                    d.child(
+                        hbetween(8.)
+                            .w_full()
+                            .child(trunc_txt(label, t.text_xs, t.text_dim).flex_1())
+                            .when_some(val_txt, |r, vt| {
+                                r.child(
+                                    txt(vt, t.text_xs, t.text_muted)
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .font_family(fonts.mono),
+                                )
+                            }),
+                    )
                 })
-                .child(progress_bar(pct, t))
+                .child(progress_bar(pct, bar_col, bar_h, t))
                 .into_any_element()
         }
 
@@ -504,21 +631,34 @@ pub(super) fn render_plugin_widget(
             action_id,
             icon: icon_name,
             accent,
-            ..
+            color,
+            disabled,
+            tooltip,
         } => {
             let pid_owned = pid.to_string();
+            let custom_col = color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+            let icon_path = icon_name
+                .as_deref()
+                .and_then(crate::assets::custom_icon_path);
             icon_pill_button(
                 widget_element_id("pl-btn", &ctx.scope, None),
                 label,
-                icon_name.as_deref().and_then(Icon::from_name),
-                accent,
+                PillButtonStyle {
+                    icon_path,
+                    accent,
+                    color: custom_col,
+                    disabled,
+                    tooltip,
+                },
                 t.control_h_md,
                 ctx.rest_bg,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
-            }))
+            .when(!disabled, |d| {
+                d.on_click(model_listener(model, move |this, _, w, cx| {
+                    this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+                }))
+            })
             .into_any_element()
         }
 
@@ -528,21 +668,32 @@ pub(super) fn render_plugin_widget(
             .flex_wrap()
             .gap(px(4.))
             .children(buttons.into_iter().enumerate().map(|(bi, btn)| {
-                let (pid_b, act) = (pid.to_string(), btn.action_id);
-                let g = btn.icon.as_deref().and_then(Icon::from_name);
+                let (pid_b, act, disabled) = (pid.to_string(), btn.action_id, btn.disabled);
+                let icon_path = btn
+                    .icon
+                    .as_deref()
+                    .and_then(crate::assets::custom_icon_path);
+                let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
                 let bid = widget_element_id("pl-gbtn", &ctx.scope, Some(&bi.to_string()));
                 icon_pill_button(
                     bid,
                     btn.label,
-                    g,
-                    btn.accent,
+                    PillButtonStyle {
+                        icon_path,
+                        accent: btn.accent,
+                        color: custom_col,
+                        disabled,
+                        tooltip: btn.tooltip,
+                    },
                     t.control_h_sm,
                     ctx.rest_bg,
                     t,
                 )
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.invoke_plugin_action(&pid_b, &act, w, cx);
-                }))
+                .when(!disabled, |d| {
+                    d.on_click(model_listener(model, move |this, _, w, cx| {
+                        this.invoke_plugin_action(&pid_b, &act, w, cx);
+                    }))
+                })
             }))
             .into_any_element(),
 
@@ -567,7 +718,8 @@ pub(super) fn render_plugin_widget(
                     modal_id,
                     on_submit,
                     window,
-                } => ctx.modal_input(spec, modal_id, on_submit, window),
+                    ..
+                } => ctx.modal_input(spec, modal_id, on_submit.clone(), window),
                 WidgetSurface::Sidebar { window, .. } => ctx.sidebar_input(spec, window),
             }
         }
@@ -595,7 +747,8 @@ pub(super) fn render_plugin_widget(
             active,
             action_id,
             thumbnail,
-            ..
+            badge_color,
+            secondary_action,
         } => {
             let has_thumbnail = thumbnail.is_some();
             let cached_image = thumbnail.as_ref().and_then(|res| {
@@ -615,10 +768,12 @@ pub(super) fn render_plugin_widget(
                 title,
                 subtitle,
                 badge,
+                badge_color,
                 active,
                 action_id,
                 has_thumbnail,
                 thumbnail: cached_image,
+                secondary_action,
             })
         }
 
@@ -628,15 +783,14 @@ pub(super) fn render_plugin_widget(
             copy_text,
             caption,
         } => {
-            let window = match &surface {
-                WidgetSurface::Sidebar { window, .. } | WidgetSurface::Modal { window, .. } => {
-                    *window
-                }
-            };
-            let max_logical_side = if is_modal {
-                (f32::from(window.viewport_size().width) - 108.0).clamp(160.0, 260.0)
-            } else {
-                (model.read(cx).settings().directory_width - 64.0).clamp(140.0, 256.0)
+            let (window, max_logical_side) = match surface {
+                WidgetSurface::Modal {
+                    window, modal_w, ..
+                } => (*window, (*modal_w - 64.0).clamp(160.0, 320.0)),
+                WidgetSurface::Sidebar { window, .. } => (
+                    *window,
+                    (model.read(cx).settings().directory_width - 64.0).clamp(140.0, 256.0),
+                ),
             };
             render_pixel_grid_widget(
                 model,
@@ -655,24 +809,101 @@ pub(super) fn render_plugin_widget(
             button_text,
         } => ctx.link(label, url, button_text),
 
-        Widget::Row { .. }
-        | Widget::Column { .. }
-        | Widget::Card { .. }
-        | Widget::Badge { .. }
-        | Widget::Image { .. } => div().into_any_element(),
+        Widget::Row {
+            children,
+            gap,
+            wrap,
+        } => layout::render_row(&ctx, surface, depth, children, gap, wrap, missing_thumbs),
 
-        Widget::Divider => div()
-            .h(px(1.))
-            .w_full()
-            .my(px(2.))
-            .bg(t.line)
-            .into_any_element(),
+        Widget::Column { children, gap } => {
+            layout::render_column(&ctx, surface, depth, children, gap, missing_thumbs)
+        }
+
+        Widget::Card {
+            title,
+            children,
+            bg,
+            border,
+            accent,
+        } => layout::render_card(
+            &ctx,
+            surface,
+            depth,
+            title,
+            children,
+            bg,
+            border,
+            accent,
+            missing_thumbs,
+        ),
+
+        Widget::Badge {
+            text,
+            color,
+            bg,
+            icon: icon_name,
+            action_id,
+        } => layout::render_badge(&ctx, row_mode, text, color, bg, icon_name, action_id),
+
+        Widget::Image {
+            remote,
+            svg,
+            width,
+            height,
+            aspect_ratio,
+            radius,
+            caption,
+            action_id,
+        } => layout::render_image(
+            &ctx,
+            surface,
+            layout::ImageSpec {
+                remote,
+                svg,
+                width,
+                height,
+                aspect_ratio,
+                radius,
+                caption,
+                action_id,
+            },
+            missing_thumbs,
+        ),
+
+        Widget::Divider => {
+            if row_mode == RowMode::Stacked {
+                div()
+                    .h(px(1.))
+                    .w_full()
+                    .my(px(2.))
+                    .bg(t.line)
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .flex_none()
+                    .mx(px(2.))
+                    .bg(t.line)
+                    .into_any_element()
+            }
+        }
     };
-    div()
-        .id(widget_element_id("plugin-widget", &ctx.scope, None))
-        .w_full()
-        .child(content)
-        .into_any_element()
+    let wrapper = div().id(widget_element_id("plugin-widget", &ctx.scope, None));
+    match row_mode {
+        RowMode::Stacked => wrapper.w_full().child(content).into_any_element(),
+        RowMode::Wrapped => wrapper.min_w(px(0.)).child(content).into_any_element(),
+        RowMode::Inline if is_intrinsic => wrapper
+            .flex_none()
+            .min_w(px(0.))
+            .child(content)
+            .into_any_element(),
+        RowMode::Inline => wrapper
+            .flex_1()
+            .min_w(px(0.))
+            .child(content)
+            .into_any_element(),
+    }
 }
 
 #[cfg(test)]

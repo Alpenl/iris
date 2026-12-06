@@ -826,10 +826,37 @@ impl TextInputBuffers {
         let Some(input_id) = rest.strip_prefix(&prefix) else {
             return false;
         };
-        modal
-            .widgets
-            .iter()
-            .any(|w| matches!(w, Widget::Input { id, .. } if id == input_id))
+        let mut found = false;
+        visit_modal_widgets(&modal.widgets, 0, &mut |w| {
+            if matches!(w, Widget::Input { id, .. } if id == input_id) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Returns `(form_key, top_level_scroll_child_ix)` in visual order for every `Widget::Input`
+    /// inside `modal` (including inputs nested inside `Row`/`Column`/`Card` up to depth 4).
+    pub(in crate::ui) fn modal_input_targets(
+        pid: &str,
+        modal: &PluginModal,
+    ) -> Vec<(String, Option<usize>)> {
+        let subtitle_offset = usize::from(
+            modal
+                .subtitle
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        );
+        let mut targets = Vec::new();
+        for (top_wi, top_widget) in modal.widgets.iter().enumerate() {
+            let scroll_ix = Some(subtitle_offset + top_wi);
+            visit_modal_widgets(std::slice::from_ref(top_widget), 0, &mut |w| {
+                if let Widget::Input { id, .. } = w {
+                    targets.push((format!("modal:{pid}:{}:{id}", modal.id), scroll_ix));
+                }
+            });
+        }
+        targets
     }
 
     pub(in crate::ui) fn sync_plugin_modal(
@@ -851,7 +878,9 @@ impl TextInputBuffers {
         let mut first_input = None;
         let mut active_input_still_live = false;
         let mut live_keys = BTreeSet::new();
-        for w in &modal.widgets {
+        let active_key_ref = self.active_form_key.as_deref();
+        let form_fields = &mut self.form_fields;
+        visit_modal_widgets(&modal.widgets, 0, &mut |w| {
             let field_key = |id: &str| format!("modal:{pid}:{}:{id}", modal.id);
             match w {
                 Widget::Input {
@@ -859,12 +888,11 @@ impl TextInputBuffers {
                 } => {
                     let key = field_key(id);
                     live_keys.insert(key.clone());
-                    if self.active_form_key.as_deref() == Some(key.as_str()) {
+                    if active_key_ref == Some(key.as_str()) {
                         active_input_still_live = true;
                     }
                     first_input.get_or_insert_with(|| key.clone());
-                    let state = self
-                        .form_fields
+                    let state = form_fields
                         .entry(key)
                         .or_insert_with(|| TextInputState::with_text(value.as_str()));
                     if *secret {
@@ -874,14 +902,14 @@ impl TextInputBuffers {
                 Widget::Toggle { id, checked, .. } => {
                     let key = field_key(id);
                     live_keys.insert(key.clone());
-                    self.form_fields
+                    form_fields
                         .entry(key)
                         .or_insert_with(|| TextInputState::with_text(checked.to_string()));
                 }
                 Widget::Select { id, selected, .. } => {
                     let key = field_key(id);
                     live_keys.insert(key.clone());
-                    self.form_fields
+                    form_fields
                         .entry(key)
                         .or_insert_with(|| TextInputState::with_text(selected.as_str()));
                 }
@@ -890,13 +918,13 @@ impl TextInputBuffers {
                 } => {
                     let key = field_key(id);
                     live_keys.insert(key.clone());
-                    self.form_fields.entry(key).or_insert_with(|| {
+                    form_fields.entry(key).or_insert_with(|| {
                         TextInputState::with_text(format_slider_value(*value, *step))
                     });
                 }
                 _ => {}
             }
-        }
+        });
         if same {
             let modal_prefix = format!("modal:{pid}:{}:", modal.id);
             self.form_fields
@@ -915,7 +943,7 @@ impl TextInputBuffers {
         modal: &PluginModal,
     ) -> BTreeMap<String, String> {
         let mut values = BTreeMap::new();
-        for widget in &modal.widgets {
+        visit_modal_widgets(&modal.widgets, 0, &mut |widget| {
             let (id, fallback) = match widget {
                 Widget::Input { id, value, .. } => (id, value.clone()),
                 Widget::Toggle { id, checked, .. } => (id, checked.to_string()),
@@ -923,7 +951,7 @@ impl TextInputBuffers {
                 Widget::Slider {
                     id, value, step, ..
                 } => (id, format_slider_value(*value, *step)),
-                _ => continue,
+                _ => return,
             };
             let key = format!("modal:{pid}:{}:{id}", modal.id);
             let val = self
@@ -931,8 +959,31 @@ impl TextInputBuffers {
                 .get(&key)
                 .map_or(fallback, |s| s.text().to_string());
             values.insert(id.clone(), val);
-        }
+        });
         values
+    }
+}
+
+const MAX_MODAL_WIDGET_DEPTH: usize = 4;
+
+fn visit_modal_widgets<'a>(
+    widgets: &'a [Widget],
+    depth: usize,
+    visit: &mut impl FnMut(&'a Widget),
+) {
+    if depth > MAX_MODAL_WIDGET_DEPTH {
+        return;
+    }
+    for widget in widgets {
+        visit(widget);
+        match widget {
+            Widget::Row { children, .. }
+            | Widget::Column { children, .. }
+            | Widget::Card { children, .. } => {
+                visit_modal_widgets(children, depth + 1, visit);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1405,5 +1456,139 @@ mod tests {
             "https://a.example/dav"
         );
         assert!(!buffers.form_fields.contains_key("modal:p:cfg:tls"));
+    }
+
+    #[test]
+    fn nested_container_widgets_sync_focus_tab_and_collect_values_up_to_depth_four() {
+        use super::{PluginModal, TextInputBuffers, Widget};
+        use iris_api::SelectOption;
+
+        let wrap_col = |child: Widget| Widget::Column {
+            children: vec![child],
+            gap: None,
+        };
+        let depth_five_input = wrap_col(wrap_col(wrap_col(wrap_col(wrap_col(Widget::Input {
+            id: "too_deep".into(),
+            label: None,
+            value: "ignored".into(),
+            placeholder: String::new(),
+            secret: false,
+            action_id: None,
+        })))));
+
+        let modal = PluginModal {
+            id: "conn".into(),
+            title: "Connect".into(),
+            subtitle: Some("Server credentials".into()),
+            widgets: vec![
+                Widget::Card {
+                    title: Some("Endpoint".into()),
+                    children: vec![Widget::Row {
+                        children: vec![
+                            Widget::Input {
+                                id: "host".into(),
+                                label: None,
+                                value: "dav.example".into(),
+                                placeholder: String::new(),
+                                secret: false,
+                                action_id: None,
+                            },
+                            Widget::Input {
+                                id: "token".into(),
+                                label: None,
+                                value: "s3cr3t".into(),
+                                placeholder: String::new(),
+                                secret: true,
+                                action_id: None,
+                            },
+                        ],
+                        gap: Some(6.),
+                        wrap: false,
+                    }],
+                    bg: None,
+                    border: None,
+                    accent: false,
+                },
+                Widget::Column {
+                    children: vec![
+                        Widget::Toggle {
+                            id: "verify".into(),
+                            label: "Verify TLS".into(),
+                            checked: true,
+                            action_id: None,
+                        },
+                        Widget::Select {
+                            id: "proto".into(),
+                            label: None,
+                            selected: "https".into(),
+                            options: vec![SelectOption {
+                                value: "https".into(),
+                                label: "HTTPS".into(),
+                            }],
+                            action_id: None,
+                        },
+                        Widget::Slider {
+                            id: "retries".into(),
+                            label: "Retries".into(),
+                            value: 3.0,
+                            min: 0.0,
+                            max: 10.0,
+                            step: 1.0,
+                            unit: None,
+                            action_id: "retries".into(),
+                        },
+                    ],
+                    gap: Some(4.),
+                },
+                depth_five_input,
+            ],
+            submit_label: None,
+            cancel_label: None,
+            timer: None,
+            width: Some(640.),
+            max_height: None,
+            hide_footer: false,
+        };
+
+        let mut buffers = TextInputBuffers::default();
+        assert!(buffers.sync_plugin_modal(Some(("p", &modal))));
+        assert_eq!(
+            buffers.active_form_key.as_deref(),
+            Some("modal:p:conn:host")
+        );
+        assert!(TextInputBuffers::modal_has_input_key(
+            "p",
+            &modal,
+            "modal:p:conn:token",
+        ));
+        assert!(!TextInputBuffers::modal_has_input_key(
+            "p",
+            &modal,
+            "modal:p:conn:too_deep",
+        ));
+        // Subtitle occupies child index 0, so top-level Card at index 0 maps to scroll child 1.
+        assert_eq!(
+            TextInputBuffers::modal_input_targets("p", &modal),
+            vec![
+                ("modal:p:conn:host".to_string(), Some(1)),
+                ("modal:p:conn:token".to_string(), Some(1)),
+            ]
+        );
+        assert_eq!(
+            buffers.form_fields["modal:p:conn:token"].display_text(),
+            "••••••"
+        );
+        buffers
+            .form_fields
+            .get_mut("modal:p:conn:host")
+            .unwrap()
+            .replace_utf16(None, ":443");
+        let values = buffers.collect_modal_values("p", &modal);
+        assert_eq!(values["host"], "dav.example:443");
+        assert_eq!(values["token"], "s3cr3t");
+        assert_eq!(values["verify"], "true");
+        assert_eq!(values["proto"], "https");
+        assert_eq!(values["retries"], "3");
+        assert!(!values.contains_key("too_deep"));
     }
 }

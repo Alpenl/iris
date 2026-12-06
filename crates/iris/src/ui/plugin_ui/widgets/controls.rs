@@ -17,11 +17,12 @@ use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
 use super::super::super::views::model_listener;
+use super::super::overlay::resolve_overlay_color;
 use super::{
-    ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button, row_box,
-    sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
+    PillButtonStyle, ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button,
+    row_box, sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
 };
-use iris_api::SelectOption;
+use iris_api::{ButtonSpec, Color, SelectOption};
 use iris_core::locale::UiLocale;
 
 use crate::assets::Icon;
@@ -52,10 +53,12 @@ pub(super) struct ListItemSpec {
     pub(super) title: String,
     pub(super) subtitle: Option<String>,
     pub(super) badge: Option<String>,
+    pub(super) badge_color: Option<Color>,
     pub(super) active: bool,
     pub(super) action_id: String,
     pub(super) has_thumbnail: bool,
     pub(super) thumbnail: Option<Arc<RenderImage>>,
+    pub(super) secondary_action: Option<ButtonSpec>,
 }
 
 fn slider_value_at_x(
@@ -470,10 +473,12 @@ impl WidgetCx<'_> {
             title,
             subtitle,
             badge,
+            badge_color,
             active,
             action_id,
             has_thumbnail,
             thumbnail,
+            secondary_action,
         } = spec;
         let thumb_el = has_thumbnail.then(|| {
             let frame = div()
@@ -508,6 +513,62 @@ impl WidgetCx<'_> {
                         .child(trunc_txt(sub, t.text_xs, t.text_faint).flex_1()),
                 )
             });
+        let badge_el = badge.filter(|b| !b.is_empty()).map(|b| {
+            if let Some(bc) = badge_color.as_ref() {
+                let col = resolve_overlay_color(bc, 1.0, t);
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(t.radius_sm)
+                    .border_1()
+                    .border_color(col)
+                    .bg(if active { t.selected } else { t.window_bg })
+                    .font_family(ThemeFonts::of(self.cx).mono)
+                    .text_size(t.text_xs)
+                    .text_color(col)
+                    .whitespace_nowrap()
+                    .child(b)
+            } else {
+                badge_pill(b, active, t, self.cx)
+            }
+        });
+        let secondary_el = secondary_action.map(|sec| {
+            let pid_sec = self.pid.to_string();
+            let sec_act = sec.action_id;
+            let sec_disabled = sec.disabled;
+            let sec_color = sec.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+            let sec_icon = sec
+                .icon
+                .as_deref()
+                .and_then(crate::assets::custom_icon_path);
+            let sec_h = px((f32::from(t.control_h_sm) - 2.).max(20.));
+            let sec_id = widget_element_id("pl-li-sec", &self.scope, Some(&id));
+            icon_pill_button(
+                sec_id,
+                sec.label,
+                PillButtonStyle {
+                    icon_path: sec_icon,
+                    accent: sec.accent,
+                    color: sec_color,
+                    disabled: sec_disabled,
+                    tooltip: sec.tooltip,
+                },
+                sec_h,
+                self.rest_bg,
+                t,
+            )
+            .flex_none()
+            .when(!sec_disabled, |d| {
+                d.on_click(model_listener(self.model, move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.invoke_plugin_action(&pid_sec, &sec_act, w, cx);
+                }))
+            })
+            .when(sec_disabled, |d| {
+                d.on_click(|_, _, cx| cx.stop_propagation())
+            })
+        });
         let (bg, border) = if active {
             (t.selected, t.accent)
         } else {
@@ -523,9 +584,8 @@ impl WidgetCx<'_> {
             }))
             .children(thumb_el)
             .child(text_col)
-            .when_some(badge.filter(|b| !b.is_empty()), |d, b| {
-                d.child(badge_pill(b, active, t, self.cx))
-            })
+            .children(badge_el)
+            .children(secondary_el)
             .into_any_element()
     }
 
@@ -560,8 +620,13 @@ impl WidgetCx<'_> {
             icon_pill_button(
                 widget_element_id("pl-lnk-open", &self.scope, None),
                 open_lbl,
-                Some(Icon::Link),
-                confirming,
+                PillButtonStyle {
+                    icon_path: Some(crate::assets::icon_path(Icon::Link)),
+                    accent: confirming,
+                    color: None,
+                    disabled: false,
+                    tooltip: None,
+                },
                 t.control_h_md,
                 t.panel,
                 t,
@@ -588,8 +653,13 @@ impl WidgetCx<'_> {
         let copy_btn = icon_pill_button(
             widget_element_id("pl-lnk-copy", &self.scope, None),
             loc.pick("复制链接", "Copy Link"),
-            None,
-            false,
+            PillButtonStyle {
+                icon_path: None,
+                accent: false,
+                color: None,
+                disabled: false,
+                tooltip: None,
+            },
             t.control_h_md,
             t.panel,
             t,

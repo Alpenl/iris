@@ -10,11 +10,13 @@ pub(in crate::ui) mod sources;
 mod thumbnails;
 pub(in crate::ui) mod timeline;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, RenderImage, SharedString};
+use gpui::{Bounds, Context, Pixels, RenderImage, SharedString};
 use iris_app::{ThumbnailCache, ViewTimerSlot, run_view_timer};
 use iris_core::catalog::SidebarMode;
 
@@ -49,6 +51,9 @@ pub(in crate::ui) struct PluginUiState {
     pub(super) marker_page: usize,
     pub(in crate::ui) expanded_diagnostics: Option<String>,
     pub(in crate::ui) active_slider_drag: Option<String>,
+    pub(in crate::ui) status_overflow_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(in crate::ui) overflow_from_status: bool,
+    pub(in crate::ui) section_collapsed: BTreeMap<String, bool>,
 }
 
 pub(super) fn desired_view_timers_for_ui(
@@ -83,6 +88,34 @@ impl WindowShell {
         } else {
             self.plugin_ui.expanded_diagnostics = Some(plugin_id.to_owned());
         }
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn is_plugin_section_collapsed(
+        &self,
+        section_key: &str,
+        default_collapsed: bool,
+    ) -> bool {
+        self.plugin_ui
+            .section_collapsed
+            .get(section_key)
+            .copied()
+            .unwrap_or(default_collapsed)
+    }
+
+    pub(in crate::ui) fn toggle_plugin_section_collapsed(
+        &mut self,
+        section_key: String,
+        default_collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.is_plugin_section_collapsed(&section_key, default_collapsed);
+        if !self.plugin_ui.section_collapsed.contains_key(&section_key)
+            && self.plugin_ui.section_collapsed.len() >= 256
+        {
+            self.plugin_ui.section_collapsed.clear();
+        }
+        self.plugin_ui.section_collapsed.insert(section_key, next);
         self.notify_ui(cx);
     }
 
@@ -195,24 +228,24 @@ mod tests {
 
     #[test]
     fn ui_view_timers_gate_sidebar_panels_on_plugins_sidebar_visibility() {
-        let modal = Some(("plugin.a".to_owned(), "poll_qr".to_owned(), 1_500));
+        let modal = Some(("plugin.a".to_owned(), "poll_qr".to_owned(), 250));
         let panels = vec![
             ("plugin.a".to_owned(), "tick_a".to_owned(), 2_000),
-            ("plugin.b".to_owned(), "tick_b".to_owned(), 1_000),
+            ("plugin.b".to_owned(), "tick_b".to_owned(), 250),
         ];
 
         let hidden = desired_view_timers_for_ui(modal.clone(), panels.clone(), false);
         assert_eq!(hidden.len(), 1);
         assert_eq!(
             hidden.get(&ViewTimerSlot::Modal("plugin.a".into())),
-            Some(&("poll_qr".to_owned(), 1_500))
+            Some(&("poll_qr".to_owned(), 250))
         );
 
         let visible = desired_view_timers_for_ui(modal, panels, true);
         assert_eq!(visible.len(), 3);
         assert_eq!(
             visible.get(&ViewTimerSlot::Sidebar("plugin.b".into())),
-            Some(&("tick_b".to_owned(), 1_000))
+            Some(&("tick_b".to_owned(), 250))
         );
     }
 }
