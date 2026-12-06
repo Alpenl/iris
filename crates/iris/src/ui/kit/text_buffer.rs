@@ -2,13 +2,23 @@
 //! window-independent form/modal field store (`TextInputBuffers`).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 
 use iris_api::{PluginModal, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Default)]
+pub(super) const MAX_UNDO_SNAPSHOTS: usize = 32;
+const HORIZONTAL_SCROLL_LOOKAHEAD: f32 = 16.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UndoSnapshot {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
 pub(in crate::ui) struct TextInputState {
     content: String,
     pub(in crate::ui) selected_range: Range<usize>,
@@ -17,6 +27,75 @@ pub(in crate::ui) struct TextInputState {
     // A plugin can refresh a field spec while its edit buffer is still alive.
     // Once classified as secret, retained text must never become readable on refresh.
     secret: Cell<bool>,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    scroll_x: Rc<Cell<f32>>,
+}
+
+impl Default for TextInputState {
+    fn default() -> Self {
+        Self {
+            content: String::new(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            secret: Cell::new(false),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            scroll_x: Rc::new(Cell::new(0.0)),
+        }
+    }
+}
+
+impl Clone for TextInputState {
+    fn clone(&self) -> Self {
+        Self {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+            marked_range: self.marked_range.clone(),
+            secret: Cell::new(self.secret.get()),
+            undo_stack: self.undo_stack.clone(),
+            redo_stack: self.redo_stack.clone(),
+            scroll_x: Rc::new(Cell::new(self.scroll_x.get())),
+        }
+    }
+}
+
+/// Computes the next horizontal scroll offset for a single-line text input with ~16px
+/// lookahead margin, clamping cleanly when text shrinks and keeping Select All stable.
+pub(super) fn compute_scroll_x(
+    prev_scroll: f32,
+    caret_x: f32,
+    line_width: f32,
+    viewport_width: f32,
+    caret_w: f32,
+    all_selected: bool,
+) -> f32 {
+    if !viewport_width.is_finite() || viewport_width <= 0.0 {
+        return 0.0;
+    }
+    let max_scroll = (line_width + caret_w - viewport_width).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let mut scroll = if prev_scroll.is_finite() {
+        prev_scroll.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    if all_selected {
+        return scroll;
+    }
+    let lookahead = HORIZONTAL_SCROLL_LOOKAHEAD.min((viewport_width * 0.25).max(0.0));
+    let right_limit = scroll + viewport_width - lookahead;
+    let left_limit = scroll + lookahead;
+    if caret_x + caret_w > right_limit {
+        scroll = (caret_x + caret_w + lookahead - viewport_width).clamp(0.0, max_scroll);
+    } else if caret_x < left_limit {
+        scroll = (caret_x - lookahead).clamp(0.0, max_scroll);
+    }
+    scroll
 }
 
 impl TextInputState {
@@ -30,11 +109,84 @@ impl TextInputState {
             selection_reversed: false,
             marked_range: None,
             secret: Cell::new(false),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            scroll_x: Rc::new(Cell::new(0.0)),
         }
     }
 
     pub(super) fn mark_secret(&self) {
         self.secret.set(true);
+    }
+
+    pub(super) fn scroll_x_cell(&self) -> Rc<Cell<f32>> {
+        self.scroll_x.clone()
+    }
+
+    fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            content: self.content.clone(),
+            selected_range: self.clamped_range(self.selected_range.clone()),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if self.secret.get() {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            return;
+        }
+        let snap = self.snapshot();
+        if self.undo_stack.last() != Some(&snap) {
+            if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(snap);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub(in crate::ui) fn undo(&mut self) -> bool {
+        if self.secret.get() {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            return false;
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.snapshot();
+        if self.redo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(cur);
+        self.content = prev.content;
+        self.selected_range = self.clamped_range(prev.selected_range);
+        self.selection_reversed = prev.selection_reversed;
+        self.marked_range = None;
+        true
+    }
+
+    pub(in crate::ui) fn redo(&mut self) -> bool {
+        if self.secret.get() {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            return false;
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur = self.snapshot();
+        if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(cur);
+        self.content = next.content;
+        self.selected_range = self.clamped_range(next.selected_range);
+        self.selection_reversed = next.selection_reversed;
+        self.marked_range = None;
+        true
     }
 
     pub(in crate::ui) fn is_empty(&self) -> bool {
@@ -46,15 +198,78 @@ impl TextInputState {
     }
 
     pub(in crate::ui) fn clear(&mut self) {
+        if !self.content.is_empty() {
+            self.push_undo();
+        }
         self.content.clear();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x.set(0.0);
     }
 
     pub(in crate::ui) fn select_all(&mut self) {
         self.marked_range = None;
         self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+    }
+
+    pub(super) fn select_word_at_display(&mut self, display_byte: usize) {
+        self.marked_range = None;
+        if self.content.is_empty() {
+            self.selected_range = 0..0;
+            self.selection_reversed = false;
+            return;
+        }
+        if self.secret.get() {
+            self.select_all();
+            return;
+        }
+        let pos = self.content_offset_from_display(display_byte);
+        let len = self.content.len();
+        let anchor = if pos >= len {
+            self.prev_grapheme_boundary(len)
+        } else if pos > 0 {
+            let at_class = self.content[pos..]
+                .graphemes(true)
+                .next()
+                .map(classify_grapheme);
+            let prev_start = self.prev_grapheme_boundary(pos);
+            let prev_class = self.content[prev_start..pos]
+                .graphemes(true)
+                .next()
+                .map(classify_grapheme);
+            if at_class == Some(GraphemeClass::Whitespace)
+                && prev_class == Some(GraphemeClass::Word)
+            {
+                prev_start
+            } else {
+                pos
+            }
+        } else {
+            0
+        };
+        let Some(first) = self.content[anchor..].graphemes(true).next() else {
+            self.selected_range = 0..0;
+            self.selection_reversed = false;
+            return;
+        };
+        let target = classify_grapheme(first);
+        let mut start = anchor;
+        for (idx, g) in self.content[..anchor].grapheme_indices(true).rev() {
+            if classify_grapheme(g) != target {
+                break;
+            }
+            start = idx;
+        }
+        let mut end = anchor + first.len();
+        for (rel_idx, g) in self.content[anchor + first.len()..].grapheme_indices(true) {
+            if classify_grapheme(g) != target {
+                break;
+            }
+            end = anchor + first.len() + rel_idx + g.len();
+        }
+        self.selected_range = start..end;
         self.selection_reversed = false;
     }
 
@@ -244,6 +459,9 @@ impl TextInputState {
 
     fn replace_utf8(&mut self, range: Range<usize>, new_text: &str) {
         let range = self.clamped_range(range);
+        if self.content[range.clone()] != *new_text {
+            self.push_undo();
+        }
         self.content.replace_range(range.clone(), new_text);
         let pos = range.start + new_text.len();
         self.selected_range = pos..pos;
@@ -347,17 +565,29 @@ impl TextInputState {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
     ) {
+        let was_marked = self.marked_range.is_some();
         let range = self.clamped_range(
             range_utf16
                 .map(|r| self.range_from_utf16(&r))
                 .or_else(|| self.marked_range.clone())
                 .unwrap_or_else(|| self.selected_range.clone()),
         );
+        if !was_marked && self.content[range.clone()] != *new_text {
+            self.push_undo();
+        }
         self.content.replace_range(range.clone(), new_text);
         let pos = range.start + new_text.len();
         self.selected_range = pos..pos;
         self.selection_reversed = false;
         self.marked_range = None;
+        if was_marked
+            && self
+                .undo_stack
+                .last()
+                .is_some_and(|s| s.content == self.content)
+        {
+            self.undo_stack.pop();
+        }
     }
 
     pub(in crate::ui) fn replace_and_mark_utf16(
@@ -366,6 +596,7 @@ impl TextInputState {
         new_text: &str,
         new_selected_utf16: Option<Range<usize>>,
     ) {
+        let was_marked = self.marked_range.is_some();
         let range = self.clamped_range(
             range_utf16
                 .map(|r| self.range_from_utf16(&r))
@@ -381,6 +612,9 @@ impl TextInputState {
                 .sum::<usize>()
         };
         let clean: String = new_text.chars().filter(|c| !c.is_control()).collect();
+        if !was_marked && self.content[range.clone()] != clean {
+            self.push_undo();
+        }
         self.content.replace_range(range.clone(), &clean);
         let end = range.start + clean.len();
         self.marked_range = (!clean.is_empty()).then_some(range.start..end);
@@ -389,6 +623,14 @@ impl TextInputState {
                 ..(range.start + filtered_offset(r.end.max(r.start)))
         });
         self.selection_reversed = false;
+        if self.marked_range.is_none()
+            && self
+                .undo_stack
+                .last()
+                .is_some_and(|s| s.content == self.content)
+        {
+            self.undo_stack.pop();
+        }
     }
 
     fn clamped_boundary(&self, pos: usize) -> usize {
@@ -608,6 +850,7 @@ impl TextInputBuffers {
         }
         let mut first_input = None;
         let mut active_input_still_live = false;
+        let mut live_keys = BTreeSet::new();
         for w in &modal.widgets {
             let field_key = |id: &str| format!("modal:{pid}:{}:{id}", modal.id);
             match w {
@@ -615,6 +858,7 @@ impl TextInputBuffers {
                     id, value, secret, ..
                 } => {
                     let key = field_key(id);
+                    live_keys.insert(key.clone());
                     if self.active_form_key.as_deref() == Some(key.as_str()) {
                         active_input_still_live = true;
                     }
@@ -628,24 +872,35 @@ impl TextInputBuffers {
                     }
                 }
                 Widget::Toggle { id, checked, .. } => {
+                    let key = field_key(id);
+                    live_keys.insert(key.clone());
                     self.form_fields
-                        .entry(field_key(id))
+                        .entry(key)
                         .or_insert_with(|| TextInputState::with_text(checked.to_string()));
                 }
                 Widget::Select { id, selected, .. } => {
+                    let key = field_key(id);
+                    live_keys.insert(key.clone());
                     self.form_fields
-                        .entry(field_key(id))
+                        .entry(key)
                         .or_insert_with(|| TextInputState::with_text(selected.as_str()));
                 }
                 Widget::Slider {
                     id, value, step, ..
                 } => {
-                    self.form_fields.entry(field_key(id)).or_insert_with(|| {
+                    let key = field_key(id);
+                    live_keys.insert(key.clone());
+                    self.form_fields.entry(key).or_insert_with(|| {
                         TextInputState::with_text(format_slider_value(*value, *step))
                     });
                 }
                 _ => {}
             }
+        }
+        if same {
+            let modal_prefix = format!("modal:{pid}:{}:", modal.id);
+            self.form_fields
+                .retain(|k, _| !k.starts_with(&modal_prefix) || live_keys.contains(k));
         }
         if !same || !active_input_still_live {
             self.active_form_key = first_input;
@@ -1004,5 +1259,139 @@ mod tests {
         assert_eq!(secret.selected_range, 14..14);
         secret.delete_word_back();
         assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_are_bounded_at_32_and_skipped_for_secret_fields() {
+        use super::MAX_UNDO_SNAPSHOTS;
+
+        let mut input = TextInputState::with_text("00:12:34");
+        input.select_all();
+        input.replace_utf16(None, "x");
+        assert_eq!(input.text(), "x");
+        assert!(input.undo());
+        assert_eq!(input.text(), "00:12:34");
+        assert_eq!(input.selected_range, 0..8);
+        assert!(input.redo());
+        assert_eq!(input.text(), "x");
+        assert!(!input.redo());
+
+        // New edit clears redo stack and caps undo history at MAX_UNDO_SNAPSHOTS.
+        for i in 0..(MAX_UNDO_SNAPSHOTS + 8) {
+            input.replace_utf16(None, &format!("{}", i % 10));
+        }
+        let mut steps = 0;
+        while input.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, MAX_UNDO_SNAPSHOTS);
+
+        // Secret fields never record or replay undo/redo history.
+        let mut secret = TextInputState::with_text("top-secret");
+        secret.mark_secret();
+        secret.select_all();
+        secret.backspace();
+        assert!(secret.is_empty());
+        assert!(!secret.undo());
+        assert!(!secret.redo());
+        assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn double_click_word_selection_handles_urls_cjk_whitespace_and_secret() {
+        let mut url = TextInputState::with_text("https://dav.example.com/ep_01");
+        url.select_word_at_display(13); // inside "example"
+        assert_eq!(&url.text()[url.selected_range.clone()], "example");
+        url.select_word_at_display(6); // inside "://"
+        assert_eq!(&url.text()[url.selected_range.clone()], "://");
+        url.select_word_at_display(url.text().len()); // trailing end selects last word
+        assert_eq!(&url.text()[url.selected_range.clone()], "ep_01");
+
+        let mut cjk = TextInputState::with_text("你好 世界");
+        cjk.select_word_at_display(3); // on '好'
+        assert_eq!(&cjk.text()[cjk.selected_range.clone()], "你好");
+        cjk.select_word_at_display(6); // boundary right after '好' before space
+        assert_eq!(&cjk.text()[cjk.selected_range.clone()], "你好");
+
+        let mut secret = TextInputState::with_text("alpha beta");
+        secret.mark_secret();
+        secret.select_word_at_display('•'.len_utf8());
+        assert_eq!(secret.selected_range, 0..10);
+    }
+
+    #[test]
+    fn compute_scroll_x_preserves_lookahead_and_select_all_stability() {
+        use super::compute_scroll_x;
+
+        // Text fits inside viewport -> always 0.
+        assert_eq!(compute_scroll_x(40.0, 50.0, 100.0, 200.0, 1.5, false), 0.0);
+        // Caret moving inside middle keeps existing scroll without jumping.
+        assert_eq!(
+            compute_scroll_x(50.0, 120.0, 400.0, 200.0, 1.5, false),
+            50.0
+        );
+        // Caret approaching right edge scrolls forward with 16px lookahead.
+        let scrolled_right = compute_scroll_x(0.0, 190.0, 400.0, 200.0, 1.5, false);
+        assert!((scrolled_right - 7.5).abs() < 1e-3, "got {scrolled_right}");
+        // Caret approaching left edge scrolls backward with 16px lookahead.
+        let scrolled_left = compute_scroll_x(100.0, 108.0, 400.0, 200.0, 1.5, false);
+        assert!((scrolled_left - 92.0).abs() < 1e-3, "got {scrolled_left}");
+        // Select All keeps existing scroll (e.g. 0.0) instead of jumping to end.
+        assert_eq!(compute_scroll_x(0.0, 400.0, 400.0, 200.0, 1.5, true), 0.0);
+    }
+
+    #[test]
+    fn sync_plugin_modal_prunes_removed_keys_without_clobbering_live_inputs() {
+        use super::{PluginModal, TextInputBuffers, Widget};
+
+        let make_modal = |widgets: Vec<Widget>| PluginModal {
+            id: "cfg".into(),
+            title: "Config".into(),
+            subtitle: None,
+            widgets,
+            submit_label: None,
+            cancel_label: None,
+            timer: None,
+        };
+        let mut buffers = TextInputBuffers::default();
+        let initial = make_modal(vec![
+            Widget::Input {
+                id: "host".into(),
+                label: None,
+                value: "https://a.example".into(),
+                placeholder: String::new(),
+                secret: false,
+                action_id: None,
+            },
+            Widget::Toggle {
+                id: "tls".into(),
+                label: "TLS".into(),
+                checked: true,
+                action_id: None,
+            },
+        ]);
+        assert!(buffers.sync_plugin_modal(Some(("p", &initial))));
+        buffers
+            .form_fields
+            .get_mut("modal:p:cfg:host")
+            .unwrap()
+            .replace_utf16(None, "/dav");
+
+        // Same-modal refresh drops `tls` and updates `host`'s default value, but must NOT
+        // clobber the user's edited buffer while pruning removed `tls`.
+        let refreshed = make_modal(vec![Widget::Input {
+            id: "host".into(),
+            label: None,
+            value: "https://server-default.example".into(),
+            placeholder: String::new(),
+            secret: false,
+            action_id: None,
+        }]);
+        buffers.sync_plugin_modal(Some(("p", &refreshed)));
+        assert_eq!(
+            buffers.form_fields["modal:p:cfg:host"].text(),
+            "https://a.example/dav"
+        );
+        assert!(!buffers.form_fields.contains_key("modal:p:cfg:tls"));
     }
 }

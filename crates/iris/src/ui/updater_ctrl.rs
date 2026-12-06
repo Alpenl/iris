@@ -78,9 +78,18 @@ impl WindowShell {
                 cx,
             );
             self.notify_ui(cx);
-        } else if let UpdaterState::Available { info, .. } = self.app.updater_state() {
-            let url = info.html_url.clone();
-            cx.open_url(&url);
+        } else {
+            let fallback_url = match self.app.updater_state() {
+                UpdaterState::Available { info, .. } => Some(info.html_url.clone()),
+                UpdaterState::Error {
+                    retry_info: Some(info),
+                    ..
+                } => Some(info.html_url.clone()),
+                _ => None,
+            };
+            if let Some(url) = fallback_url {
+                cx.open_url(&url);
+            }
         }
     }
 
@@ -104,5 +113,19 @@ impl WindowShell {
         self.overlays.general_view = GeneralView::Basic;
         self.open_settings_tab(Some(SettingsTab::General));
         self.notify_ui(cx);
+        let entity = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let Some(handle) = cx
+                .active_window()
+                .or_else(|| cx.windows().into_iter().next())
+            else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.reconcile_input_focus(window, cx);
+                });
+            });
+        });
     }
 }

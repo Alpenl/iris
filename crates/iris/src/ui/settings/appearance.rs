@@ -524,8 +524,8 @@ fn custom_fonts_section(
                             d.child(
                                 chip_button("reset-fonts-btn", s_str::reset_default(loc), false, t)
                                     .on_click(model_listener(model, |this, _, _, cx| {
-                                        this.text_inputs.form_fields.remove("settings:ui-font");
-                                        this.text_inputs.form_fields.remove("settings:mono-font");
+                                        this.set_form_value("settings:ui-font", "");
+                                        this.set_form_value("settings:mono-font", "");
                                         let mut wb = this.app.workbench_mut().set_ui_font("");
                                         wb.merge(this.app.workbench_mut().set_mono_font(""));
                                         this.apply_workbench_changes(wb, None, cx);

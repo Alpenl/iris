@@ -8,14 +8,17 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use iris_base::net::http_client::{NetworkScope, Request, open_stream};
 use iris_base::rt::CancelToken;
 use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 
 use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
-use super::{ReleaseAssetSpec, ReleaseUpdateInfo, StagedUpdate, TargetAssetKind, parse_semver};
+use super::{
+    FallbackReason, ReleaseAssetSpec, ReleaseUpdateInfo, StagedUpdate, TargetAssetKind,
+    UpdaterErrorKind, parse_semver,
+};
 
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
@@ -155,17 +158,110 @@ try {
 exit 0
 "#;
 
+/// Structured error returned when spawning the detached in-place update swapper fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelaunchError {
+    MissingOrMismatchedMacPayload,
+    MissingOrMismatchedWindowsSetupPayload,
+    MissingOrMismatchedWindowsPortablePayload,
+    UnsupportedTarget(FallbackReason),
+    SpawnMacHelperFailed(String),
+    SpawnWindowsHelperFailed(String),
+    WindowsHelperOnlyOnWindows,
+}
+
+impl std::fmt::Display for RelaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingOrMismatchedMacPayload => {
+                f.write_str("staged macOS update bundle is missing or mismatched")
+            }
+            Self::MissingOrMismatchedWindowsSetupPayload => {
+                f.write_str("staged Windows installer is missing or mismatched")
+            }
+            Self::MissingOrMismatchedWindowsPortablePayload => {
+                f.write_str("staged Windows portable directory is missing or mismatched")
+            }
+            Self::UnsupportedTarget(reason) => write!(f, "{reason}"),
+            Self::SpawnMacHelperFailed(err) => {
+                write!(f, "failed to launch macOS in-place swap helper: {err}")
+            }
+            Self::SpawnWindowsHelperFailed(err) => {
+                write!(f, "failed to launch Windows in-place swap helper: {err}")
+            }
+            Self::WindowsHelperOnlyOnWindows => {
+                f.write_str("Windows update swap helper is only available on Windows")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RelaunchError {}
+
+#[derive(Debug)]
+enum StageError {
+    HttpStatus(u16),
+    ArchiveTooLarge,
+    Cancelled,
+    Timeout,
+    SizeMismatch { expected: u64, actual: u64 },
+    Sha256Mismatch { expected: String, actual: String },
+    InvalidArchive(String),
+    CodeSignatureInvalid,
+}
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus(code) => write!(f, "download returned HTTP {code}"),
+            Self::ArchiveTooLarge => f.write_str("update archive exceeds 256 MiB safety limit"),
+            Self::Cancelled => f.write_str("download cancelled"),
+            Self::Timeout => f.write_str("update download timed out"),
+            Self::SizeMismatch { expected, actual } => write!(
+                f,
+                "update archive size mismatch (expected {expected} B, got {actual} B)"
+            ),
+            Self::Sha256Mismatch { expected, actual } => write!(
+                f,
+                "update archive SHA-256 mismatch (expected {expected}, got {actual})"
+            ),
+            Self::InvalidArchive(detail) => f.write_str(detail),
+            Self::CodeSignatureInvalid => {
+                f.write_str("updated Iris.app code signature verification failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StageError {}
+
+pub(super) fn classify_download_error(err: &anyhow::Error) -> UpdaterErrorKind {
+    if let Some(stage) = err.downcast_ref::<StageError>() {
+        return match stage {
+            StageError::HttpStatus(code) => UpdaterErrorKind::DownloadHttpStatus(*code),
+            StageError::ArchiveTooLarge => UpdaterErrorKind::ArchiveTooLarge,
+            StageError::Cancelled => UpdaterErrorKind::DownloadCancelled,
+            StageError::Timeout => UpdaterErrorKind::DownloadTimeout,
+            StageError::SizeMismatch { .. } => UpdaterErrorKind::SizeMismatch,
+            StageError::Sha256Mismatch { .. } => UpdaterErrorKind::Sha256Mismatch,
+            StageError::InvalidArchive(_) => UpdaterErrorKind::InvalidArchive,
+            StageError::CodeSignatureInvalid => UpdaterErrorKind::CodeSignatureInvalid,
+        };
+    }
+    UpdaterErrorKind::DownloadOrVerifyFailed
+}
+
 /// Detected installation layout of the currently running Iris executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallTargetKind {
     MacAppBundle { app_bundle: PathBuf },
     WindowsInnoInstaller { app_dir: PathBuf, exe_path: PathBuf },
     WindowsPortableDir { app_dir: PathBuf, exe_path: PathBuf },
-    Unsupported { reason: String },
+    Unsupported { reason: FallbackReason },
 }
 
 impl InstallTargetKind {
-    pub fn replacement_capability(&self) -> (bool, Option<String>) {
+    pub fn replacement_capability(&self) -> (bool, Option<FallbackReason>) {
         match self {
             Self::MacAppBundle { .. }
             | Self::WindowsInnoInstaller { .. }
@@ -187,7 +283,7 @@ struct ReadyMarker {
 pub fn inspect_current_install_target() -> InstallTargetKind {
     let Ok(exe) = std::env::current_exe() else {
         return InstallTargetKind::Unsupported {
-            reason: "无法定位当前可执行文件路径".into(),
+            reason: FallbackReason::CannotLocateExecutable,
         };
     };
     inspect_exe_install_target(&exe)
@@ -197,29 +293,28 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
     if cfg!(target_os = "macos") {
         let Some(bundle) = find_enclosing_mac_app_bundle(exe) else {
             return InstallTargetKind::Unsupported {
-                reason: "当前未从标准 .app 应用包启动，请手动下载安装包升级".into(),
+                reason: FallbackReason::NotMacAppBundle,
             };
         };
         let bundle_str = bundle.to_string_lossy();
         if bundle_str.starts_with("/Volumes/") {
             return InstallTargetKind::Unsupported {
-                reason: "当前正从只读磁盘映像 (.dmg) 运行，请先将 Iris 拖入「应用程序」文件夹"
-                    .into(),
+                reason: FallbackReason::MacReadOnlyDiskImage,
             };
         }
         if bundle_str.contains("/AppTranslocation/") {
             return InstallTargetKind::Unsupported {
-                reason: "当前处于系统应用隔离目录，请先将 Iris 移动至「应用程序」文件夹".into(),
+                reason: FallbackReason::MacAppTranslocation,
             };
         }
         let Some(parent) = bundle.parent() else {
             return InstallTargetKind::Unsupported {
-                reason: "无法解析应用包上级目录".into(),
+                reason: FallbackReason::CannotResolveInstallDir,
             };
         };
         if !probe_dir_writable(parent) {
             return InstallTargetKind::Unsupported {
-                reason: "当前应用所在目录无写入权限，无法自动覆盖更新".into(),
+                reason: FallbackReason::InstallDirNotWritable,
             };
         }
         return InstallTargetKind::MacAppBundle { app_bundle: bundle };
@@ -228,7 +323,7 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
     if cfg!(target_os = "windows") {
         let Some(app_dir) = exe.parent().map(Path::to_path_buf) else {
             return InstallTargetKind::Unsupported {
-                reason: "无法解析程序所在目录".into(),
+                reason: FallbackReason::CannotResolveInstallDir,
             };
         };
         if app_dir.join("unins000.exe").is_file() || app_dir.join("unins001.exe").is_file() {
@@ -244,12 +339,12 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
             };
         }
         return InstallTargetKind::Unsupported {
-            reason: "当前程序目录无写入权限，请下载安装程序完成更新".into(),
+            reason: FallbackReason::InstallDirNotWritable,
         };
     }
 
     InstallTargetKind::Unsupported {
-        reason: "当前平台开发环境不支持原地替换可执行文件".into(),
+        reason: FallbackReason::UnsupportedPlatform,
     }
 }
 
@@ -313,10 +408,11 @@ pub(super) fn download_and_stage_update(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate> {
-    let expected_sha =
-        normalize_sha256_hex(&asset.sha256).context("更新资产缺少有效的 SHA-256 摘要")?;
+    let expected_sha = normalize_sha256_hex(&asset.sha256).ok_or_else(|| {
+        StageError::InvalidArchive("update asset missing valid SHA-256 digest".into())
+    })?;
     if !is_safe_single_filename(&asset.name) {
-        bail!("更新资产文件名不合法");
+        return Err(StageError::InvalidArchive("invalid update asset filename".into()).into());
     }
     let stage_dir = updates_root.join(format!("v{}", info.version));
     let marker_path = stage_dir.join("ready.json");
@@ -343,7 +439,7 @@ pub(super) fn download_and_stage_update(
     if stage_dir.exists() {
         let _ = fs::remove_dir_all(&stage_dir);
     }
-    fs::create_dir_all(&stage_dir).context("创建更新暂存目录失败")?;
+    fs::create_dir_all(&stage_dir).context("failed to create update staging directory")?;
 
     let archive_path = stage_dir.join(&asset.name);
     let part_path = stage_dir.join(format!("{}.part", asset.name));
@@ -363,7 +459,7 @@ pub(super) fn download_and_stage_update(
         return Err(err);
     }
     iris_base::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
-        .context("重命名已校验更新包失败")?;
+        .context("failed to rename verified update package")?;
 
     let payload_rel = match asset.kind {
         TargetAssetKind::WindowsSetupExe => {
@@ -372,14 +468,14 @@ pub(super) fn download_and_stage_update(
         }
         TargetAssetKind::MacAppZip => {
             let extract_dir = stage_dir.join("extracted");
-            fs::create_dir_all(&extract_dir).context("创建解压目录失败")?;
+            fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
             stage_macos_zip(&archive_path, &extract_dir)?;
             let _ = fs::remove_file(&archive_path);
             "extracted/Iris.app".to_owned()
         }
         TargetAssetKind::WindowsPortableZip => {
             let extract_dir = stage_dir.join("extracted");
-            fs::create_dir_all(&extract_dir).context("创建解压目录失败")?;
+            fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
             let rel = stage_windows_portable_zip(&archive_path, &extract_dir)?;
             let _ = fs::remove_file(&archive_path);
             rel
@@ -393,7 +489,7 @@ pub(super) fn download_and_stage_update(
         payload_rel: payload_rel.clone(),
     };
     iris_base::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
-        .context("写入更新就绪标记失败")?;
+        .context("failed to write update ready marker")?;
 
     let payload_path = stage_dir.join(&payload_rel);
     Ok(StagedUpdate {
@@ -431,7 +527,7 @@ fn stream_download_verified(
         Some(deadline),
     )?;
     if stream.status != 200 {
-        bail!("下载返回 HTTP {}", stream.status);
+        return Err(StageError::HttpStatus(stream.status).into());
     }
     let content_len = stream
         .headers
@@ -439,40 +535,49 @@ fn stream_download_verified(
         .and_then(|v| v.parse::<u64>().ok())
         .or(declared_asset_size);
     if content_len.is_some_and(|len| len > MAX_ARCHIVE_BYTES) {
-        bail!("更新包大小超过 256 MiB 安全上限");
+        return Err(StageError::ArchiveTooLarge.into());
     }
 
-    let mut file = File::create(part_path).context("创建临时更新文件失败")?;
+    let mut file = File::create(part_path).context("failed to create temporary update file")?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut downloaded = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
         if cancel.is_cancelled() {
-            bail!("下载已取消");
+            return Err(StageError::Cancelled.into());
         }
         if Instant::now() >= deadline {
-            bail!("下载更新包超时");
+            return Err(StageError::Timeout.into());
         }
-        let n = stream.body().read(&mut buf).context("读取更新数据流失败")?;
+        let n = stream
+            .body()
+            .read(&mut buf)
+            .context("failed to read update stream")?;
         if n == 0 {
             break;
         }
         downloaded = downloaded.saturating_add(n as u64);
         if downloaded > MAX_ARCHIVE_BYTES {
-            bail!("更新包超过 256 MiB 安全上限");
+            return Err(StageError::ArchiveTooLarge.into());
         }
         hasher.update(&buf[..n]);
-        file.write_all(&buf[..n]).context("写入更新包磁盘失败")?;
+        file.write_all(&buf[..n])
+            .context("failed to write update package to disk")?;
         on_progress(downloaded, content_len);
     }
-    file.sync_data().context("同步更新包磁盘缓冲失败")?;
+    file.sync_data()
+        .context("failed to flush update package to disk")?;
     drop(file);
 
     if let Some(expected_len) = declared_asset_size
         && downloaded != expected_len
     {
-        bail!("更新包字节数不完整（预期 {expected_len} B，实际 {downloaded} B）");
+        return Err(StageError::SizeMismatch {
+            expected: expected_len,
+            actual: downloaded,
+        }
+        .into());
     }
 
     let actual_hex: String = hasher
@@ -482,27 +587,34 @@ fn stream_download_verified(
         .map(|b| format!("{b:02x}"))
         .collect();
     if actual_hex != expected_sha256 {
-        bail!("更新包 SHA-256 校验不匹配（预期 {expected_sha256}，实际 {actual_hex}）");
+        return Err(StageError::Sha256Mismatch {
+            expected: expected_sha256.to_owned(),
+            actual: actual_hex,
+        }
+        .into());
     }
     Ok(())
 }
 
 fn verify_pe_executable_magic(path: &Path) -> Result<()> {
-    let mut f = File::open(path).context("打开 Windows 安装程序失败")?;
+    let mut f = File::open(path).context("failed to open Windows installer")?;
     let mut magic = [0u8; 2];
     f.read_exact(&mut magic)
-        .context("读取 Windows 可执行头失败")?;
+        .context("failed to read Windows executable header")?;
     if &magic != b"MZ" {
-        bail!("下载的 Windows 更新程序缺少有效 PE (MZ) 文件头");
+        return Err(StageError::InvalidArchive(
+            "downloaded Windows updater lacks valid PE (MZ) header".into(),
+        )
+        .into());
     }
     Ok(())
 }
 
 fn verify_macho_magic(path: &Path) -> Result<()> {
-    let mut f = File::open(path).context("打开 macOS 主程序二进制失败")?;
+    let mut f = File::open(path).context("failed to open macOS executable")?;
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)
-        .context("读取 macOS Mach-O 头失败")?;
+        .context("failed to read macOS Mach-O header")?;
     let valid = matches!(
         magic,
         [0xCF, 0xFA, 0xED, 0xFE]
@@ -511,31 +623,46 @@ fn verify_macho_magic(path: &Path) -> Result<()> {
             | [0xBE, 0xBA, 0xFE, 0xCA]
     );
     if !valid {
-        bail!("更新包中的 macOS 主程序不是有效的 Mach-O 可执行文件");
+        return Err(StageError::InvalidArchive(
+            "updated macOS binary is not a valid Mach-O executable".into(),
+        )
+        .into());
     }
     Ok(())
 }
 
 fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Result<()> {
-    let file = File::open(archive_path).context("打开更新压缩包失败")?;
-    let mut zip = zip::ZipArchive::new(file).context("无效的 ZIP 更新包")?;
+    let file = File::open(archive_path).context("failed to open update archive")?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| StageError::InvalidArchive(format!("invalid ZIP update archive: {e}")))?;
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
-        bail!("ZIP 更新包条目数量异常（{}）", zip.len());
+        return Err(StageError::InvalidArchive(format!(
+            "unexpected ZIP entry count ({})",
+            zip.len()
+        ))
+        .into());
     }
     let mut total_uncompressed = 0u64;
     for i in 0..zip.len() {
-        let entry = zip.by_index(i).context("读取 ZIP 条目头失败")?;
-        let raw_name = std::str::from_utf8(entry.name_raw()).context("ZIP 条目路径非 UTF-8")?;
+        let entry = zip.by_index(i).context("failed to read ZIP entry header")?;
+        let raw_name = std::str::from_utf8(entry.name_raw())
+            .map_err(|_| StageError::InvalidArchive("ZIP entry path is not valid UTF-8".into()))?;
         validate_relative_zip_path(raw_name)?;
         if require_mac_app_root {
             let top = raw_name.split('/').next().unwrap_or("");
             if top != "Iris.app" && top != "__MACOSX" {
-                bail!("macOS 更新包包含非预期顶层条目：{top}");
+                return Err(StageError::InvalidArchive(format!(
+                    "unexpected top-level entry in macOS archive: {top}"
+                ))
+                .into());
             }
         }
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > MAX_EXTRACTED_BYTES {
-            bail!("ZIP 解压后总大小超过 512 MiB 上限");
+            return Err(StageError::InvalidArchive(
+                "extracted ZIP size exceeds 512 MiB limit".into(),
+            )
+            .into());
         }
     }
     Ok(())
@@ -552,9 +679,12 @@ fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .status()
-            .context("调用 ditto 解压 macOS 应用包失败")?;
+            .context("failed to run ditto for macOS bundle extraction")?;
         if !status.success() {
-            bail!("ditto 解压 macOS 更新包返回非零状态");
+            return Err(StageError::InvalidArchive(
+                "ditto failed to extract macOS update archive".into(),
+            )
+            .into());
         }
     } else {
         extract_zip_pure_rust(archive_path, extract_dir)?;
@@ -563,7 +693,10 @@ fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     let app_bundle = extract_dir.join("Iris.app");
     let macos_bin = app_bundle.join("Contents/MacOS/iris");
     if !macos_bin.is_file() {
-        bail!("更新包内缺少 Iris.app/Contents/MacOS/iris");
+        return Err(StageError::InvalidArchive(
+            "update archive is missing Iris.app/Contents/MacOS/iris".into(),
+        )
+        .into());
     }
     verify_macho_magic(&macos_bin)?;
 
@@ -582,9 +715,9 @@ fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .context("调用 codesign 校验新版本应用签名失败")?;
+            .context("failed to run codesign on updated app bundle")?;
         if !verify.success() {
-            bail!("新版本 Iris.app 代码签名完整性校验未通过");
+            return Err(StageError::CodeSignatureInvalid.into());
         }
     }
     Ok(())
@@ -603,18 +736,22 @@ fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result
         verify_pe_executable_magic(&flat_exe)?;
         return Ok("extracted".to_owned());
     }
-    bail!("Windows 便携更新包内未找到 iris.exe")
+    Err(StageError::InvalidArchive(
+        "iris.exe not found inside Windows portable update archive".into(),
+    )
+    .into())
 }
 
 pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<()> {
-    let file = File::open(archive_path).context("打开 ZIP 包失败")?;
-    let mut zip = zip::ZipArchive::new(file).context("解析 ZIP 包失败")?;
+    let file = File::open(archive_path).context("failed to open ZIP archive")?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| StageError::InvalidArchive(format!("failed to parse ZIP archive: {e}")))?;
     let mut written_total = 0u64;
 
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).context("读取 ZIP 条目失败")?;
-        let raw_name =
-            std::str::from_utf8(entry.name_raw()).context("ZIP 条目名称不是有效 UTF-8")?;
+        let mut entry = zip.by_index(i).context("failed to read ZIP entry")?;
+        let raw_name = std::str::from_utf8(entry.name_raw())
+            .map_err(|_| StageError::InvalidArchive("ZIP entry name is not valid UTF-8".into()))?;
         let rel = validate_relative_zip_path(raw_name)?;
         if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") {
             continue;
@@ -640,7 +777,10 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
         let n = io::copy(&mut (&mut entry).take(MAX_EXTRACTED_BYTES + 1), &mut out)?;
         written_total = written_total.saturating_add(n);
         if written_total > MAX_EXTRACTED_BYTES {
-            bail!("解压体积超出 512 MiB 限制");
+            return Err(StageError::InvalidArchive(
+                "extracted ZIP size exceeds 512 MiB limit".into(),
+            )
+            .into());
         }
         drop(out);
         #[cfg(unix)]
@@ -657,20 +797,26 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
 
 fn validate_relative_zip_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
-        bail!("拒绝不安全的 ZIP 路径：{raw}");
+        return Err(StageError::InvalidArchive(format!("unsafe ZIP entry path: {raw}")).into());
     }
     let mut clean = PathBuf::new();
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
                 if seg.is_empty() {
-                    bail!("拒绝空路径段：{raw}");
+                    return Err(StageError::InvalidArchive(format!(
+                        "empty ZIP path segment: {raw}"
+                    ))
+                    .into());
                 }
                 clean.push(seg);
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("拒绝越界 ZIP 路径：{raw}");
+                return Err(StageError::InvalidArchive(format!(
+                    "out-of-bounds ZIP entry path: {raw}"
+                ))
+                .into());
             }
         }
     }
@@ -684,7 +830,9 @@ fn validate_relative_symlink_target(entry_rel: &Path, raw_target: &str) -> Resul
         || raw_target.contains('\\')
         || Path::new(raw_target).is_absolute()
     {
-        bail!("拒绝绝对路径符号链接：{raw_target}");
+        return Err(
+            StageError::InvalidArchive(format!("unsafe symlink target: {raw_target}")).into(),
+        );
     }
     let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
     for comp in Path::new(raw_target).components() {
@@ -693,11 +841,17 @@ fn validate_relative_symlink_target(entry_rel: &Path, raw_target: &str) -> Resul
             Component::CurDir => {}
             Component::ParentDir => {
                 if !resolved.pop() {
-                    bail!("拒绝逃逸解压根目录的符号链接：{raw_target}");
+                    return Err(StageError::InvalidArchive(format!(
+                        "symlink escapes extraction root: {raw_target}"
+                    ))
+                    .into());
                 }
             }
             Component::RootDir | Component::Prefix(_) => {
-                bail!("拒绝非法符号链接前缀：{raw_target}");
+                return Err(StageError::InvalidArchive(format!(
+                    "invalid symlink target prefix: {raw_target}"
+                ))
+                .into());
             }
         }
     }
@@ -722,7 +876,7 @@ pub fn spawn_in_place_relaunch(
     match install_target {
         InstallTargetKind::MacAppBundle { app_bundle } => {
             if staged.kind != TargetAssetKind::MacAppZip || !staged.payload_path.exists() {
-                bail!("macOS 更新暂存包不存在或类型不匹配");
+                return Err(RelaunchError::MissingOrMismatchedMacPayload.into());
             }
             spawn_macos_swap_helper(
                 std::process::id(),
@@ -734,18 +888,18 @@ pub fn spawn_in_place_relaunch(
         }
         InstallTargetKind::WindowsInnoInstaller { app_dir, exe_path } => {
             if staged.kind != TargetAssetKind::WindowsSetupExe || !staged.payload_path.is_file() {
-                bail!("Windows 安装更新包不存在或类型不匹配");
+                return Err(RelaunchError::MissingOrMismatchedWindowsSetupPayload.into());
             }
             spawn_windows_swap_helper("inno", app_dir, exe_path, staged)
         }
         InstallTargetKind::WindowsPortableDir { app_dir, exe_path } => {
             if staged.kind != TargetAssetKind::WindowsPortableZip || !staged.payload_path.is_dir() {
-                bail!("Windows 便携更新目录不存在或类型不匹配");
+                return Err(RelaunchError::MissingOrMismatchedWindowsPortablePayload.into());
             }
             spawn_windows_swap_helper("portable", app_dir, exe_path, staged)
         }
         InstallTargetKind::Unsupported { reason } => {
-            bail!("{reason}");
+            Err(RelaunchError::UnsupportedTarget(reason.clone()).into())
         }
     }
 }
@@ -771,7 +925,8 @@ pub(super) fn spawn_macos_swap_helper(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn().context("启动 macOS 原地替换后台进程失败")?;
+    cmd.spawn()
+        .map_err(|err| RelaunchError::SpawnMacHelperFailed(err.to_string()))?;
     log::info!("Update swap helper started; log: {}", log_path.display());
     Ok(())
 }
@@ -850,7 +1005,7 @@ pub(super) fn spawn_windows_swap_helper_with_pid(
     let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
-        .context("启动 Windows 原地更新辅助进程失败")?;
+        .map_err(|err| RelaunchError::SpawnWindowsHelperFailed(err.to_string()))?;
     Ok(log_path)
 }
 
@@ -905,5 +1060,5 @@ fn spawn_windows_swap_helper(
     _exe_path: &Path,
     _staged: &StagedUpdate,
 ) -> Result<()> {
-    bail!("Windows 更新辅助脚本仅在 Windows 平台可用")
+    Err(RelaunchError::WindowsHelperOnlyOnWindows.into())
 }

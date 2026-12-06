@@ -373,10 +373,17 @@ pub(in crate::ui) const fn sub_font_reset_toast(loc: UiLocale) -> &'static str {
 }
 
 pub(in crate::ui) const fn sub_font_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "默认：sans-serif（例如 PingFang SC / Noto Sans CJK SC）",
-        "Default: sans-serif (e.g. Inter / Noto Sans)",
-    )
+    if crate::platform::IS_MACOS {
+        loc.pick(
+            "默认：sans-serif（例如 PingFang SC / Noto Sans CJK SC）",
+            "Default: sans-serif (e.g. Inter / Noto Sans)",
+        )
+    } else {
+        loc.pick(
+            "默认：sans-serif（例如 Microsoft YaHei / Noto Sans CJK SC）",
+            "Default: sans-serif (e.g. Inter / Noto Sans)",
+        )
+    }
 }
 
 pub(in crate::ui) const fn sub_border_copy(loc: UiLocale) -> (&'static str, &'static str) {

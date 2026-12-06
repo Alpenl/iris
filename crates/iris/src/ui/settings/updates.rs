@@ -3,7 +3,10 @@
 
 use std::time::Instant;
 
-use gpui::{AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
+use gpui::{
+    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled,
+};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
@@ -49,6 +52,10 @@ pub(super) fn render_update_section(
                 ButtonSize::Md,
                 t,
             )
+            .opacity(0.6)
+            .cursor_default()
+            .hover(|s| s.bg(t.panel).text_color(t.text_muted))
+            .active(|s| s.bg(t.panel))
             .into_any_element(),
         ),
         UpdaterState::UpToDate { .. } => (
@@ -87,11 +94,14 @@ pub(super) fn render_update_section(
                 )
             } else {
                 let url = info.html_url.clone();
+                let localized_reason = fallback_reason
+                    .as_ref()
+                    .map(|r| iris_app::updater::format_fallback_reason(loc, r));
                 (
                     s_str::update_available_fallback_desc(
                         loc,
                         &info.version,
-                        fallback_reason.as_deref(),
+                        localized_reason.as_deref(),
                     ),
                     button(
                         "upd-open-rel-btn",
@@ -118,6 +128,10 @@ pub(super) fn render_update_section(
                 ButtonSize::Md,
                 t,
             )
+            .opacity(0.6)
+            .cursor_default()
+            .hover(|s| s.bg(t.panel).text_color(t.text_muted))
+            .active(|s| s.bg(t.panel))
             .into_any_element(),
         ),
         UpdaterState::ReadyToRestart {
@@ -142,11 +156,14 @@ pub(super) fn render_update_section(
                     .into_any_element(),
                 )
             } else {
+                let localized_reason = fallback_reason
+                    .as_ref()
+                    .map(|r| iris_app::updater::format_fallback_reason(loc, r));
                 (
                     s_str::update_ready_fallback_desc(
                         loc,
                         &info.version,
-                        fallback_reason.as_deref(),
+                        localized_reason.as_deref(),
                     ),
                     button(
                         "upd-reveal-staged-btn",
@@ -163,13 +180,14 @@ pub(super) fn render_update_section(
             }
         }
         UpdaterState::Error {
+            kind,
             message,
             retry_info,
             ..
         } => {
             let has_retry = retry_info.is_some();
             (
-                message.clone(),
+                iris_app::updater::format_updater_error(loc, kind, message),
                 button(
                     "upd-retry-btn",
                     s_str::update_retry_btn(loc, has_retry),

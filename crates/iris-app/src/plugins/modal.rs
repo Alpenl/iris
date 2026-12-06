@@ -50,6 +50,10 @@ impl PluginModalState {
         self.error.as_deref()
     }
 
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     pub fn clear_feedback(&mut self) {
         self.submitting = None;
         self.error = None;
@@ -157,5 +161,58 @@ pub async fn run_view_timer<F: Future<Output = ()>>(
         if !tick() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use iris_api::PluginModal;
+
+    use super::PluginModalState;
+
+    fn sample_modal(id: &str) -> PluginModal {
+        PluginModal {
+            id: id.into(),
+            title: "Connect".into(),
+            subtitle: None,
+            submit_label: None,
+            cancel_label: None,
+            widgets: Vec::new(),
+            timer: None,
+        }
+    }
+
+    #[test]
+    fn clear_error_preserves_in_flight_submitting_lock() {
+        let mut state = PluginModalState::default();
+        let modal = sample_modal("login");
+        let values = BTreeMap::from([("host".into(), "https://example.com".into())]);
+        assert_eq!(
+            state.begin_submit("webdav", &modal, values.clone()),
+            Some(values.clone())
+        );
+        assert!(state.is_submitting("webdav", "login"));
+        // Duplicate submit while in flight is blocked.
+        assert_eq!(state.begin_submit("webdav", &modal, values.clone()), None);
+
+        state.set_error("invalid host");
+        assert_eq!(state.error(), Some("invalid host"));
+
+        // Editing a field clears only the inline error and keeps the single-flight lock intact.
+        state.clear_error();
+        assert_eq!(state.error(), None);
+        assert!(state.is_submitting("webdav", "login"));
+        assert_eq!(state.begin_submit("webdav", &modal, values), None);
+        assert!(state.clear_submitting_for("webdav"));
+        assert!(!state.is_submitting("webdav", "login"));
+
+        // Full reset clears both error and submitting.
+        let _ = state.begin_submit("webdav", &modal, BTreeMap::new());
+        state.set_error("failed");
+        state.clear_feedback();
+        assert_eq!(state.error(), None);
+        assert!(!state.is_submitting("webdav", "login"));
     }
 }

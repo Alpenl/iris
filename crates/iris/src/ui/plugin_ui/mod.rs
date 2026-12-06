@@ -281,8 +281,11 @@ pub(in crate::ui) fn render_plugin_modal(
 
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
+    let scrim_top = f32::from(m.modal_scrim_top(t));
     let modal_w = (f32::from(vp.width) - 24.).clamp(0., 460.);
-    let max_h = (f32::from(vp.height) - 24.).clamp(0., 540.);
+    let max_h = (f32::from(vp.height) - scrim_top - 24.).clamp(0., 540.);
+    let modal_key = format!("{}:{pid}:{}", pid.len(), modal.id);
+    let scroll_handle = m.text_inputs.modal_scroll_for(&modal_key);
 
     let is_submitting = m.plugins().modal().is_submitting(&pid, &modal.id);
     let modal_error = m
@@ -340,21 +343,17 @@ pub(in crate::ui) fn render_plugin_modal(
         });
     }
 
-    let body = div()
-        .id(SharedString::from(format!(
-            "plugin-modal-content:{}:{pid}:{}",
-            pid.len(),
-            modal.id
-        )))
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .when_some(modal.subtitle.filter(|s| !s.trim().is_empty()), |d, sub| {
-            d.child(div().text_size(t.text_sm).text_color(t.text_dim).child(sub))
-        })
-        .children(widget_nodes)
-        .into_any_element();
+    let mut body_children: Vec<AnyElement> = Vec::with_capacity(widget_nodes.len() + 1);
+    if let Some(sub) = modal.subtitle.filter(|s| !s.trim().is_empty()) {
+        body_children.push(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(sub)
+                .into_any_element(),
+        );
+    }
+    body_children.extend(widget_nodes);
 
     Some(modal_shell(
         model,
@@ -365,10 +364,13 @@ pub(in crate::ui) fn render_plugin_modal(
             max_h,
             cancel_label,
             submit_label,
-            body,
+            div().into_any_element(),
             cancel_cb,
             submit_cb,
         )
+        .with_body_scroll_key(modal_key)
+        .with_body_scroll_handle(scroll_handle)
+        .with_body_children(body_children, 12.)
         .with_error(modal_error)
         .with_submit_disabled(is_submitting),
         t,

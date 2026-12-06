@@ -115,6 +115,9 @@ impl WindowShell {
         self.text_inputs
             .form_fields
             .remove("settings:shortcut-filter");
+        self.text_inputs
+            .form_fields
+            .remove("settings:plugin-dir-search");
         self.focus.focus(window);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {

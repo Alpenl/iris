@@ -209,21 +209,25 @@ impl<S> AppModel<S> {
         mode: AutoUpdateMode,
         now: Instant,
     ) -> Option<WorkbenchDomainChanges> {
-        let changes = self.workbench.set_auto_update_mode(mode)?;
+        let mut changes = self.workbench.set_auto_update_mode(mode);
         match mode {
             AutoUpdateMode::AutoDownload => {
-                if !self.updater.download_available() {
+                if changes.is_some() && !self.updater.download_available() {
                     let _ = self.updater.check_for_updates(false, mode, now);
                 }
             }
             AutoUpdateMode::NotifyOnly => {
-                let _ = self.updater.check_for_updates(false, mode, now);
+                if changes.is_some() {
+                    let _ = self.updater.check_for_updates(false, mode, now);
+                }
             }
             AutoUpdateMode::Off => {
-                self.updater.shutdown();
+                if self.updater.cancel_and_reset() && changes.is_none() {
+                    changes = Some(WorkbenchDomainChanges::changed());
+                }
             }
         }
-        Some(changes)
+        changes
     }
 }
 
@@ -289,19 +293,21 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Atomically validates and restores selected configuration sections from a portable backup
-    /// bundle, reconciling playback settings, locale, catalog sort order, and plugin themes.
+    /// bundle, reconciling playback settings, locale, catalog sort order, plugin enablement,
+    /// auto-update policy, and plugin themes.
     pub fn import_profile_bundle_bytes(
         &mut self,
         bytes: &[u8],
         selection: BackupSelection,
-        _now: Instant,
+        now: Instant,
     ) -> Result<(BackupImportOutcome, PluginBatchOutcome), BackupError> {
+        let prev_auto_update = self.workbench.settings.auto_update;
         let mut outcome = self.workbench.import_profile_bundle_bytes(
             bytes,
             selection,
             self.catalog.locations_mut(),
         )?;
-        let plugin_outcome = PluginBatchOutcome::default();
+        let mut plugin_outcome = PluginBatchOutcome::default();
         if outcome.settings_changed {
             if outcome.workbench.locale_changed {
                 let tag = self.system_locale_tag.clone();
@@ -321,6 +327,55 @@ impl<S: SessionPort> AppModel<S> {
                     cur_uri.as_ref(),
                     cur_local,
                 );
+            }
+            // Reconcile live plugin enablement against restored `settings.disabled_plugins`.
+            let plugin_toggles: Vec<(String, bool)> = self
+                .plugins
+                .list()
+                .iter()
+                .filter_map(|p| {
+                    let want_enabled = !active_settings.disabled_plugins.iter().any(|d| d == &p.id);
+                    (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
+                })
+                .collect();
+            let toggled_plugins = !plugin_toggles.is_empty();
+            for (pid, want_enabled) in plugin_toggles {
+                let out = self.with_plugin_ctx(|ctrl, ctx| {
+                    ctrl.toggle_plugin_enabled(ctx, &pid, want_enabled, now)
+                });
+                plugin_outcome.merge(out);
+            }
+            if toggled_plugins {
+                self.reconcile_plugin_outcome(&mut plugin_outcome);
+                if plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed {
+                    outcome.workbench.theme_changed = true;
+                    outcome.workbench.layout_changed = true;
+                }
+            }
+            // Reconcile updater lifecycle against restored `settings.auto_update`.
+            match active_settings.auto_update {
+                AutoUpdateMode::Off => {
+                    if self.updater.cancel_and_reset() {
+                        outcome.workbench.changed = true;
+                    }
+                }
+                AutoUpdateMode::AutoDownload
+                    if prev_auto_update != AutoUpdateMode::AutoDownload =>
+                {
+                    if !self.updater.download_available() {
+                        let _ = self.updater.check_for_updates(
+                            false,
+                            AutoUpdateMode::AutoDownload,
+                            now,
+                        );
+                    }
+                }
+                AutoUpdateMode::NotifyOnly if prev_auto_update == AutoUpdateMode::Off => {
+                    let _ = self
+                        .updater
+                        .check_for_updates(false, AutoUpdateMode::NotifyOnly, now);
+                }
+                _ => {}
             }
             if self.reconcile_missing_plugin_theme() {
                 outcome.workbench.theme_changed = true;

@@ -10,10 +10,194 @@ use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 use iris_updater::{
-    UpdaterConfig, UpdaterEvent, UpdaterHandle, UpdaterState, spawn_in_place_relaunch,
+    FallbackReason, RelaunchError, UpdaterConfig, UpdaterErrorKind, UpdaterEvent, UpdaterHandle,
+    UpdaterState, spawn_in_place_relaunch,
+};
+pub use iris_updater::{
+    FallbackReason as UpdaterFallbackReason, RelaunchError as UpdaterRelaunchError,
+    UpdaterErrorKind as UpdaterFailureKind,
 };
 
 pub const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+
+/// Localizes a structured updater fallback reason for Settings descriptions and toasts.
+pub fn format_fallback_reason(loc: UiLocale, reason: &FallbackReason) -> String {
+    match reason {
+        FallbackReason::CannotLocateExecutable => loc
+            .pick(
+                "无法定位当前可执行文件路径",
+                "Cannot locate the current executable path",
+            )
+            .into(),
+        FallbackReason::NotMacAppBundle => loc
+            .pick(
+                "当前未从标准 .app 应用包启动，请手动下载安装包升级",
+                "Not launched from a standard .app bundle; download the update manually",
+            )
+            .into(),
+        FallbackReason::MacReadOnlyDiskImage => loc
+            .pick(
+                "当前正从只读磁盘映像 (.dmg) 运行，请先将 Iris 拖入「应用程序」文件夹",
+                "Running from a read-only disk image (.dmg); drag Iris into Applications first",
+            )
+            .into(),
+        FallbackReason::MacAppTranslocation => loc
+            .pick(
+                "当前处于系统应用隔离目录，请先将 Iris 移动至「应用程序」文件夹",
+                "Running under macOS App Translocation; move Iris into Applications first",
+            )
+            .into(),
+        FallbackReason::CannotResolveInstallDir => loc
+            .pick(
+                "无法解析当前应用安装目录",
+                "Cannot resolve the current installation directory",
+            )
+            .into(),
+        FallbackReason::InstallDirNotWritable => loc
+            .pick(
+                "当前安装目录无写入权限，无法自动覆盖更新",
+                "Installation directory is not writable for automatic replacement",
+            )
+            .into(),
+        FallbackReason::UnsupportedPlatform => loc
+            .pick(
+                "当前平台环境不支持原地替换可执行文件",
+                "In-place executable replacement is not supported on this platform",
+            )
+            .into(),
+        FallbackReason::UnsignedRelease => loc
+            .pick(
+                "此版本未提供经签名校验的自动更新包，请前往发布页下载",
+                "This release has no signed auto-update package; download it from the release page",
+            )
+            .into(),
+        FallbackReason::NoPlatformAsset => loc
+            .pick(
+                "当前平台未提供自动更新安装包，请前往发布页下载",
+                "No auto-update package is available for this platform; download from the release page",
+            )
+            .into(),
+        FallbackReason::Custom(text) => text.clone(),
+    }
+}
+
+/// Localizes a structured [`UpdaterState::Error`] for Settings and error toasts.
+pub fn format_updater_error(loc: UiLocale, kind: &UpdaterErrorKind, detail: &str) -> String {
+    match kind {
+        UpdaterErrorKind::SpawnCheckThread => match loc {
+            UiLocale::ZhHans => format!("无法启动后台更新线程：{detail}"),
+            UiLocale::En => format!("Failed to start update check thread: {detail}"),
+        },
+        UpdaterErrorKind::SpawnDownloadThread => match loc {
+            UiLocale::ZhHans => format!("无法启动更新下载线程：{detail}"),
+            UiLocale::En => format!("Failed to start update download thread: {detail}"),
+        },
+        UpdaterErrorKind::InvalidCurrentVersion => match loc {
+            UiLocale::ZhHans => format!("当前版本号格式无效：{detail}"),
+            UiLocale::En => format!("Invalid current version format: {detail}"),
+        },
+        UpdaterErrorKind::CheckFailed => match loc {
+            UiLocale::ZhHans => format!("检查更新失败：{detail}"),
+            UiLocale::En => format!("Update check failed: {detail}"),
+        },
+        UpdaterErrorKind::CacheDirUnavailable => loc
+            .pick(
+                "无法解析本地更新缓存目录",
+                "Failed to resolve the local update cache directory",
+            )
+            .into(),
+        UpdaterErrorKind::DownloadHttpStatus(code) => match loc {
+            UiLocale::ZhHans => format!("下载更新包失败：服务器返回 HTTP {code}"),
+            UiLocale::En => format!("Update download failed: server returned HTTP {code}"),
+        },
+        UpdaterErrorKind::ArchiveTooLarge => loc
+            .pick(
+                "下载更新包失败：更新包大小超过 256 MiB 安全上限",
+                "Update download failed: archive exceeds 256 MiB safety limit",
+            )
+            .into(),
+        UpdaterErrorKind::DownloadCancelled => loc
+            .pick("更新下载已取消", "Update download cancelled")
+            .into(),
+        UpdaterErrorKind::DownloadTimeout => loc
+            .pick(
+                "下载更新包超时，请稍后重试",
+                "Update download timed out; please try again later",
+            )
+            .into(),
+        UpdaterErrorKind::SizeMismatch => match loc {
+            UiLocale::ZhHans => format!("更新包字节数不完整：{detail}"),
+            UiLocale::En => format!("Update archive size mismatch: {detail}"),
+        },
+        UpdaterErrorKind::Sha256Mismatch => loc
+            .pick(
+                "更新包 SHA-256 校验失败，已丢弃文件",
+                "Update archive SHA-256 verification failed; file discarded",
+            )
+            .into(),
+        UpdaterErrorKind::InvalidArchive => match loc {
+            UiLocale::ZhHans => format!("更新包校验失败：{detail}"),
+            UiLocale::En => format!("Invalid update archive: {detail}"),
+        },
+        UpdaterErrorKind::CodeSignatureInvalid => loc
+            .pick(
+                "新版本 Iris.app 代码签名完整性校验未通过",
+                "Updated Iris.app code signature verification failed",
+            )
+            .into(),
+        UpdaterErrorKind::DownloadOrVerifyFailed => match loc {
+            UiLocale::ZhHans => format!("下载或校验更新包失败：{detail}"),
+            UiLocale::En => format!("Failed to download or verify update package: {detail}"),
+        },
+    }
+}
+
+/// Localizes a [`RelaunchError`] returned by [`spawn_in_place_relaunch`].
+pub fn format_relaunch_error(loc: UiLocale, err: &anyhow::Error) -> String {
+    if let Some(relaunch) = err.downcast_ref::<RelaunchError>() {
+        return match relaunch {
+            RelaunchError::MissingOrMismatchedMacPayload => loc
+                .pick(
+                    "macOS 更新暂存包不存在或类型不匹配",
+                    "Staged macOS update bundle is missing or mismatched",
+                )
+                .into(),
+            RelaunchError::MissingOrMismatchedWindowsSetupPayload => loc
+                .pick(
+                    "Windows 安装更新包不存在或类型不匹配",
+                    "Staged Windows installer is missing or mismatched",
+                )
+                .into(),
+            RelaunchError::MissingOrMismatchedWindowsPortablePayload => loc
+                .pick(
+                    "Windows 便携更新目录不存在或类型不匹配",
+                    "Staged Windows portable directory is missing or mismatched",
+                )
+                .into(),
+            RelaunchError::UnsupportedTarget(reason) => format_fallback_reason(loc, reason),
+            RelaunchError::SpawnMacHelperFailed(detail) => match loc {
+                UiLocale::ZhHans => format!("启动 macOS 原地替换后台进程失败：{detail}"),
+                UiLocale::En => format!("Failed to launch macOS in-place update helper: {detail}"),
+            },
+            RelaunchError::SpawnWindowsHelperFailed(detail) => match loc {
+                UiLocale::ZhHans => format!("启动 Windows 原地更新辅助进程失败：{detail}"),
+                UiLocale::En => {
+                    format!("Failed to launch Windows in-place update helper: {detail}")
+                }
+            },
+            RelaunchError::WindowsHelperOnlyOnWindows => loc
+                .pick(
+                    "Windows 更新辅助脚本仅在 Windows 平台可用",
+                    "Windows update swap helper is only available on Windows",
+                )
+                .into(),
+        };
+    }
+    match loc {
+        UiLocale::ZhHans => format!("启动原地更新失败：{err}"),
+        UiLocale::En => format!("Failed to start in-place update: {err}"),
+    }
+}
 
 /// Domain delta produced when an [`UpdaterEvent`] updates [`UpdaterController`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +224,7 @@ pub struct UpdaterController {
     rx: Option<UnboundedReceiver<UpdaterEvent>>,
     last_auto_check: Option<Instant>,
     locale: UiLocale,
+    ignore_events_until_started: bool,
 }
 
 impl UpdaterController {
@@ -51,6 +236,7 @@ impl UpdaterController {
             rx: None,
             last_auto_check: None,
             locale: UiLocale::default(),
+            ignore_events_until_started: false,
         }
     }
 
@@ -68,6 +254,7 @@ impl UpdaterController {
             rx: Some(rx),
             last_auto_check: None,
             locale: UiLocale::default(),
+            ignore_events_until_started: false,
         }
     }
 
@@ -109,8 +296,11 @@ impl UpdaterController {
         }
         let auto_download = mode == AutoUpdateMode::AutoDownload;
         let started = handle.start_check(manual, auto_download);
-        if started && !manual {
-            self.last_auto_check = Some(now);
+        if started {
+            self.ignore_events_until_started = false;
+            if !manual {
+                self.last_auto_check = Some(now);
+            }
         }
         started
     }
@@ -131,11 +321,18 @@ impl UpdaterController {
         let Some(info) = candidate else {
             return false;
         };
-        handle.start_download(info)
+        let started = handle.start_download(info);
+        if started {
+            self.ignore_events_until_started = false;
+        }
+        started
     }
 
     /// Applies an incoming worker event onto `self.state` and computes minimal UI invalidations.
     pub fn apply_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
+        if self.ignore_events_until_started {
+            return UpdaterTransition::default();
+        }
         let UpdaterEvent::StateChanged(next) = event;
         let state_changed = self.state != next;
         let titlebar_visible_changed =
@@ -206,10 +403,11 @@ impl UpdaterController {
                 Some((msg, false))
             }
             UpdaterState::Error {
+                kind,
                 message,
                 manual: true,
                 ..
-            } => Some((message.clone(), true)),
+            } => Some((format_updater_error(loc, kind, message), true)),
             _ => None,
         };
 
@@ -239,13 +437,16 @@ impl UpdaterController {
         if !can_replace_in_place {
             return UpdateApplyAction::RevealStaged {
                 path: staged.payload_path.clone(),
-                reason: fallback_reason.clone().unwrap_or_else(|| {
-                    loc.pick(
-                        "已定位下载完成的更新包，请手动完成替换",
-                        "Update package revealed; please replace the app manually",
-                    )
-                    .into()
-                }),
+                reason: fallback_reason
+                    .as_ref()
+                    .map(|r| format_fallback_reason(loc, r))
+                    .unwrap_or_else(|| {
+                        loc.pick(
+                            "已定位下载完成的更新包，请手动完成替换",
+                            "Update package revealed; please replace the app manually",
+                        )
+                        .into()
+                    }),
             };
         }
         let Some(ref handle) = self.handle else {
@@ -258,10 +459,7 @@ impl UpdaterController {
             Ok(()) => UpdateApplyAction::SpawnedInPlace {
                 version: info.version.clone(),
             },
-            Err(err) => UpdateApplyAction::Unavailable(match loc {
-                UiLocale::ZhHans => format!("启动原地更新失败：{err}"),
-                UiLocale::En => format!("Failed to start in-place update: {err}"),
-            }),
+            Err(err) => UpdateApplyAction::Unavailable(format_relaunch_error(loc, &err)),
         }
     }
 
@@ -269,6 +467,17 @@ impl UpdaterController {
         if let Some(ref handle) = self.handle {
             handle.shutdown();
         }
+    }
+
+    /// Cancels any active check/download worker and synchronously resets updater state to `Idle`,
+    /// ignoring any stale in-flight events already queued before cancellation. Returns whether the
+    /// visible updater state changed.
+    pub fn cancel_and_reset(&mut self) -> bool {
+        self.shutdown();
+        self.ignore_events_until_started = true;
+        let dirty = !matches!(self.state, UpdaterState::Idle);
+        self.state = UpdaterState::Idle;
+        dirty
     }
 }
 
@@ -284,7 +493,8 @@ fn shows_in_titlebar(state: &UpdaterState) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Instant;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use iris_core::settings::AutoUpdateMode;
     use iris_updater::{
@@ -294,8 +504,22 @@ mod tests {
 
     use super::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController};
 
+    static APP_UPDATER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_for_app_updater_idle() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater) > 0 {
+            assert!(Instant::now() < deadline, "AppUpdater thread did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn updater_controller_transitions_schedule_throttling_and_readonly_reveal_fallback() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wait_for_app_updater_idle();
         let mut ctrl = UpdaterController::with_config(UpdaterConfig {
             current_version: "0.0.4".into(),
             latest_json_url: String::new(),
@@ -360,5 +584,109 @@ mod tests {
                 reason: "只读测试目录".into(),
             }
         );
+        wait_for_app_updater_idle();
+    }
+
+    #[test]
+    fn cancel_and_reset_resets_busy_state_and_drops_stale_events() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wait_for_app_updater_idle();
+        let mut ctrl = UpdaterController::with_config(UpdaterConfig {
+            current_version: "0.0.4".into(),
+            latest_json_url: String::new(),
+            github_api_latest_url: String::new(),
+            updates_root: None,
+            install_target: InstallTargetKind::Unsupported {
+                reason: iris_updater::FallbackReason::UnsupportedPlatform,
+            },
+            platform_target: None,
+            allow_loopback_http: false,
+            manifest_keys: Vec::new(),
+        });
+        assert!(!ctrl.cancel_and_reset());
+        let t0 = Instant::now();
+        assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
+        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Downloading {
+            info: ReleaseUpdateInfo {
+                version: "0.0.5".into(),
+                tag: "v0.0.5".into(),
+                html_url: "https://example.invalid/v0.0.5".into(),
+                notes: String::new(),
+                published_at: None,
+                asset: None,
+            },
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+        }));
+        assert!(delta.state_changed);
+        assert!(delta.titlebar_visible_changed);
+
+        // Turning auto-update off cancels the active job and resets to Idle immediately.
+        assert!(ctrl.cancel_and_reset());
+        assert_eq!(*ctrl.state(), UpdaterState::Idle);
+        assert!(!ctrl.cancel_and_reset());
+
+        // Any stale progress event queued before cancellation is ignored until next check starts.
+        let stale = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
+            manual: true,
+        }));
+        assert!(!stale.state_changed);
+        assert_eq!(*ctrl.state(), UpdaterState::Idle);
+
+        // Wait for the cancelled singleton AppUpdater worker thread to unwind before re-checking.
+        wait_for_app_updater_idle();
+
+        // Starting a new manual check re-enables state transitions.
+        assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
+        let fresh = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
+            manual: true,
+        }));
+        assert!(fresh.state_changed);
+        assert!(matches!(
+            ctrl.state(),
+            UpdaterState::Checking { manual: true }
+        ));
+        ctrl.shutdown();
+        wait_for_app_updater_idle();
+    }
+
+    #[test]
+    fn localized_updater_messages_avoid_cjk_in_english() {
+        use iris_core::locale::UiLocale;
+        use iris_updater::{FallbackReason, RelaunchError, UpdaterErrorKind};
+
+        use super::{format_fallback_reason, format_relaunch_error, format_updater_error};
+
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        for reason in [
+            FallbackReason::CannotLocateExecutable,
+            FallbackReason::NotMacAppBundle,
+            FallbackReason::MacReadOnlyDiskImage,
+            FallbackReason::MacAppTranslocation,
+            FallbackReason::CannotResolveInstallDir,
+            FallbackReason::InstallDirNotWritable,
+            FallbackReason::UnsupportedPlatform,
+            FallbackReason::UnsignedRelease,
+            FallbackReason::NoPlatformAsset,
+        ] {
+            let en = format_fallback_reason(UiLocale::En, &reason);
+            let zh = format_fallback_reason(UiLocale::ZhHans, &reason);
+            assert!(!en.is_empty() && !has_cjk(&en), "unexpected CJK in: {en}");
+            assert!(has_cjk(&zh), "expected Chinese localization in: {zh}");
+        }
+
+        let err_en = format_updater_error(
+            UiLocale::En,
+            &UpdaterErrorKind::Sha256Mismatch,
+            "SHA-256 mismatch",
+        );
+        assert!(!has_cjk(&err_en));
+        let relaunch_err = anyhow::Error::new(RelaunchError::MissingOrMismatchedMacPayload);
+        let relaunch_en = format_relaunch_error(UiLocale::En, &relaunch_err);
+        assert!(!has_cjk(&relaunch_en));
+        let relaunch_zh = format_relaunch_error(UiLocale::ZhHans, &relaunch_err);
+        assert!(has_cjk(&relaunch_zh));
     }
 }

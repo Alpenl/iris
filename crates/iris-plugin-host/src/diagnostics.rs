@@ -26,11 +26,59 @@ pub enum DiagnosticSource {
 impl DiagnosticSource {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::GuestLog => "插件日志",
-            Self::HostError => "宿主错误",
-            Self::QuotaDenied => "配额受限",
-            Self::Lifecycle => "生命周期",
+            Self::GuestLog => "Plugin Log",
+            Self::HostError => "Host Error",
+            Self::QuotaDenied => "Quota Denied",
+            Self::Lifecycle => "Lifecycle",
         }
+    }
+}
+
+pub(crate) const fn error_code_display(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::InvalidArgument => "Invalid argument",
+        ErrorCode::Denied => "Permission denied",
+        ErrorCode::QuotaExceeded => "Quota exceeded",
+        ErrorCode::Backpressure => "Backpressure limit reached",
+        ErrorCode::Cancelled => "Cancelled",
+        ErrorCode::Timeout => "Timed out",
+        ErrorCode::StaleHandle => "Stale handle",
+        ErrorCode::Unsupported => "Unsupported operation",
+        ErrorCode::IoError => "I/O error",
+        ErrorCode::AuthFailed => "Authentication failed",
+        ErrorCode::RangeInvalid => "Invalid byte range",
+        ErrorCode::BadState => "Invalid state",
+        ErrorCode::Internal => "Internal error",
+        ErrorCode::OutOfWindow => "Out of window",
+    }
+}
+
+const fn quota_report_label(name: &'static str) -> &'static str {
+    match name.as_bytes() {
+        b"Wasm \xe5\x86\x85\xe5\xad\x98" => "Wasm Memory",
+        b"\xe5\xae\xbf\xe4\xb8\xbb\xe5\x86\x85\xe5\xad\x98" => "Host Memory",
+        b"\xe4\xb8\xb4\xe6\x97\xb6\xe7\xa3\x81\xe7\x9b\x98" => "Temp Disk",
+        b"\xe5\x8f\xa0\xe5\xb1\x82\xe5\x86\x85\xe5\xad\x98" => "Overlay Memory",
+        b"\xe6\x8e\xa7\xe5\x88\xb6\xe5\xae\x9e\xe4\xbe\x8b" => "Control Instances",
+        b"\xe6\xb5\x81\xe5\xae\x9e\xe4\xbe\x8b" => "Stream Instances",
+        b"\xe5\xbc\x82\xe6\xad\xa5\xe4\xbb\xbb\xe5\x8a\xa1" => "Async Tasks",
+        b"\xe6\xb4\xbb\xe8\xb7\x83\xe5\x8f\xa5\xe6\x9f\x84" => "Active Handles",
+        b"HTTP \xe8\xbf\x9e\xe6\x8e\xa5" => "HTTP Connections",
+        b"\xe6\x8e\xa7\xe5\x88\xb6 HTTP" => "Control HTTP",
+        b"WebSocket" => "WebSocket",
+        b"TCP \xe8\xbf\x9e\xe6\x8e\xa5" => "TCP Connections",
+        b"\xe6\xb5\x81\xe8\xaf\xbb\xe5\x8f\x96" => "Stream Reads",
+        b"\xe6\x96\x87\xe4\xbb\xb6\xe6\xa0\xa1\xe9\xaa\x8c" => "File Hashing",
+        b"DNS \xe8\xa7\xa3\xe6\x9e\x90" => "DNS Lookups",
+        b"\xe8\xae\xa4\xe8\xaf\x81\xe5\x9b\x9e\xe8\xb0\x83" => "Auth Callbacks",
+        b"\xe6\x92\xad\xe6\x94\xbe\xe4\xbc\x9a\xe8\xaf\x9d" => "Playback Sessions",
+        b"\xe6\xb5\x81\xe6\xb8\x85\xe5\x8d\x95\xe6\x9d\xa1\xe7\x9b\xae" => "Stream Entries",
+        b"\xe4\xb8\xad\xe7\xbb\xa7\xe7\xba\xbf\xe7\xa8\x8b" => "Relay Workers",
+        b"\xe5\xbc\xb9\xe5\xb9\x95/\xe5\x8f\xa0\xe5\xb1\x82\xe6\x9d\xa1\xe6\x95\xb0" => {
+            "Overlay Cues"
+        }
+        b"\xe5\xa4\x96\xe6\x8c\x82\xe8\xbd\xa8\xe9\x81\x93" => "Enhancement Tracks",
+        _ => name,
     }
 }
 
@@ -95,12 +143,12 @@ impl PluginDiagnosticsSnapshot {
         );
         let _ = writeln!(out, "status: {status_label}");
         if let Some(err) = &self.last_error {
-            let code = err
+            let code_prefix = err
                 .code
-                .map_or_else(|| "None".to_owned(), |c| format!("{c:?}"));
+                .map_or_else(String::new, |c| format!("[{}] ", error_code_display(c)));
             let _ = writeln!(
                 out,
-                "last_error: [{code}] ({}) {}",
+                "last_error: {code_prefix}({}) {}",
                 err.source.label(),
                 err.message
             );
@@ -111,7 +159,12 @@ impl PluginDiagnosticsSnapshot {
         if !self.quotas.is_empty() {
             let _ = writeln!(out, "\n[Quotas]");
             for q in &self.quotas {
-                let _ = writeln!(out, "- {}: {}", q.name, q.format_usage());
+                let _ = writeln!(
+                    out,
+                    "- {}: {}",
+                    quota_report_label(q.name),
+                    q.format_usage()
+                );
             }
         }
         let _ = writeln!(
@@ -121,7 +174,9 @@ impl PluginDiagnosticsSnapshot {
         );
         for entry in &self.entries {
             let lvl = log_level_tag(entry.level);
-            let code_suffix = entry.code.map_or_else(String::new, |c| format!(" [{c:?}]"));
+            let code_suffix = entry
+                .code
+                .map_or_else(String::new, |c| format!(" [{}]", error_code_display(c)));
             let _ = writeln!(
                 out,
                 "#{} [{}] [{}]{} {}",
@@ -515,11 +570,15 @@ mod tests {
                 .iter()
                 .any(|q| q.name == "HTTP 连接" && q.used == 3 && !q.is_bytes)
         );
-        let report = snap.format_report("异常：超出配额");
+        let report = snap.format_report("Failed (Quota exceeded)");
         assert!(report.contains("plugin_id: demo.net"));
         assert!(report.contains("installation_id: inst-42"));
-        assert!(report.contains("QuotaExceeded"));
-        assert!(report.contains("8.0 MiB"));
+        assert!(report.contains("[Quota exceeded]"));
+        assert!(report.contains("(Quota Denied)"));
+        assert!(report.contains("Host Memory: 8.0 MiB"));
+        assert!(report.contains("HTTP Connections: 3 /"));
+        assert!(!report.contains("QuotaExceeded"));
+        assert!(!report.contains("宿主内存"));
     }
 
     struct NoopExecutor;

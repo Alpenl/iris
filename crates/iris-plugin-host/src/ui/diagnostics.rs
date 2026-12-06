@@ -1,7 +1,10 @@
 //! Read-only per-plugin diagnostic snapshot, clear, and redacted report export
 //! methods on [`super::WindowSession`].
 use super::WindowSession;
-use crate::{diagnostics::PluginDiagnosticsSnapshot, hub::PluginStatus};
+use crate::{
+    diagnostics::{PluginDiagnosticsSnapshot, error_code_display},
+    hub::PluginStatus,
+};
 
 impl WindowSession {
     /// Returns a point-in-time snapshot of redacted logs, last error, and live
@@ -22,14 +25,14 @@ impl WindowSession {
             .iter()
             .find(|p| p.id == plugin_id)
             .map(|p| match p.status {
-                PluginStatus::Dormant => "等待窗口".to_owned(),
-                PluginStatus::Loading => "加载中".to_owned(),
-                PluginStatus::Ready => "运行中".to_owned(),
-                PluginStatus::Disabled => "已禁用".to_owned(),
-                PluginStatus::Stopping => "正在停止".to_owned(),
-                PluginStatus::Failed(code) => format!("异常 ({code:?})"),
+                PluginStatus::Dormant => "Dormant".to_owned(),
+                PluginStatus::Loading => "Loading".to_owned(),
+                PluginStatus::Ready => "Running".to_owned(),
+                PluginStatus::Disabled => "Disabled".to_owned(),
+                PluginStatus::Stopping => "Stopping".to_owned(),
+                PluginStatus::Failed(code) => format!("Failed ({})", error_code_display(code)),
             })
-            .unwrap_or_else(|| "未知".to_owned());
+            .unwrap_or_else(|| "Unknown".to_owned());
         self.plugin_diagnostics(plugin_id).format_report(&status)
     }
 }

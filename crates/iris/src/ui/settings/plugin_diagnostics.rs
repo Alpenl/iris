@@ -4,8 +4,8 @@
 
 use gpui::{
     AnyElement, App, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px, relative,
+    ParentElement, RenderOnce, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px, relative,
 };
 use iris_api::v2::LogLevel;
 use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label_for};
@@ -17,6 +17,41 @@ use super::super::kit::{badge_pill, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+#[derive(IntoElement)]
+struct DiagLogScroll {
+    plugin_id: String,
+    rows: Vec<AnyElement>,
+}
+
+impl RenderOnce for DiagLogScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_state = window.use_keyed_state(
+            SharedString::from(format!("pl-diag-log-scroll-state:{}", self.plugin_id)),
+            cx,
+            |_, _| ScrollHandle::new(),
+        );
+        let handle = scroll_state.read(cx).clone();
+        div()
+            .id(SharedString::from(format!(
+                "pl-diag-log-scroll:{}",
+                self.plugin_id
+            )))
+            .track_scroll(&handle)
+            .w_full()
+            .max_h(px(180.))
+            .overflow_y_scroll()
+            .on_scroll_wheel(move |_, _, cx| {
+                if handle.max_offset().height > px(0.) {
+                    cx.stop_propagation();
+                }
+            })
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .children(self.rows)
+    }
+}
 
 fn log_level_badge(level: LogLevel, t: ThemeTokens) -> (&'static str, Rgba) {
     match level {
@@ -317,16 +352,11 @@ pub(super) fn render_plugin_diagnostics_panel(
                         .child(s_ws::diag_empty_logs(loc))
                         .into_any_element()
                 } else {
-                    div()
-                        .id("pl-diag-log-scroll")
-                        .w_full()
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .children(log_rows)
-                        .into_any_element()
+                    DiagLogScroll {
+                        plugin_id: plugin_id.to_owned(),
+                        rows: log_rows,
+                    }
+                    .into_any_element()
                 }),
         )
         .into_any_element()
