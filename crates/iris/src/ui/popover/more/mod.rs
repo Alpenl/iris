@@ -18,8 +18,8 @@ use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
 use super::super::WindowShell;
 use super::super::actions::{
-    AddTimeMarker, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip, ToggleInfo, ToggleSlideshow,
-    ToggleVFlip,
+    AddTimeMarker, ClearAbLoop, CycleAbLoop, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip,
+    ToggleInfo, ToggleSlideshow, ToggleVFlip,
 };
 use super::super::controls::DockOverflowControl;
 use super::super::kit::form::segmented;
@@ -30,6 +30,7 @@ use super::super::views::model_listener;
 use super::popover_header;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
+pub(super) use sections::ab_loop_primary_label;
 use sections::{render_eq_section, render_overflow_rows};
 
 pub(super) struct MoreLayout {
@@ -304,6 +305,7 @@ pub(super) fn render_more_popover(
     let state = session.state();
     let aspect = state.aspect;
     let (hflip, vflip) = session.display_flips();
+    let (ab_start, ab_end) = (state.ab_start, state.ab_end);
     let (chapters, current_ch) = (state.chapters.clone(), state.current_chapter);
     let layout = compute_more_layout(m, window);
     let ss_active = m.catalog_ui.slideshow.is_active();
@@ -327,8 +329,15 @@ pub(super) fn render_more_popover(
     let mut scroll_children: Vec<AnyElement> = Vec::new();
 
     if layout.has_overflow_rows {
-        let ov_rows =
-            render_overflow_rows(model, &layout.overflow, focused_ix, &mut entry_ix, t, cx);
+        let ov_rows = render_overflow_rows(
+            model,
+            &layout.overflow,
+            focused_ix,
+            &mut entry_ix,
+            t,
+            window,
+            cx,
+        );
         if !ov_rows.is_empty() {
             scroll_children.push(
                 div()
@@ -468,7 +477,7 @@ pub(super) fn render_more_popover(
                         t,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
-                        this.overlays.popover = None;
+                        this.dismiss_popover(cx);
                         this.toggle_slideshow(&ToggleSlideshow, w, cx);
                     })),
                 )
@@ -575,7 +584,7 @@ pub(super) fn render_more_popover(
             &mut entry_ix,
         )
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.popover = None;
+            this.dismiss_popover(cx);
             this.jump_to_time(&JumpToTime, w, cx);
         }));
         scroll_children.push(wrap_action(jump_row));
@@ -587,11 +596,58 @@ pub(super) fn render_more_popover(
             &mut entry_ix,
         )
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.popover = None;
+            this.dismiss_popover(cx);
             this.add_time_marker(&AddTimeMarker, w, cx);
             this.notify_ui(cx);
         }));
         scroll_children.push(wrap_action(marker_row));
+        let ab_both = ab_start.is_some() && ab_end.is_some();
+        let ab_hint = if ab_both {
+            m.key_hint("clear_ab_loop")
+                .or_else(|| m.key_hint("cycle_ab_loop"))
+        } else {
+            m.key_hint("cycle_ab_loop")
+        };
+        let ab_kb = focused_ix == Some(entry_ix);
+        entry_ix += 1;
+        let ab_row = with_kb_focus_ring(
+            menu_row(
+                "more-ab-loop",
+                None,
+                ab_loop_primary_label(loc, ab_start, ab_end),
+                ab_hint,
+                ab_start.is_some(),
+                t,
+                cx,
+            ),
+            ab_kb,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.dismiss_popover(cx);
+            if ab_both {
+                this.clear_ab_loop(&ClearAbLoop, w, cx);
+            } else {
+                this.cycle_ab_loop(&CycleAbLoop, w, cx);
+            }
+            this.notify_ui(cx);
+        }));
+        scroll_children.push(wrap_action(ab_row));
+        if ab_start.is_some() && ab_end.is_none() {
+            let clear_ab_row = make_action(
+                "more-ab-clear",
+                super::super::strings::actions::action_title(loc, "clear_ab_loop"),
+                "clear_ab_loop",
+                false,
+                &mut entry_ix,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.dismiss_popover(cx);
+                this.clear_ab_loop(&ClearAbLoop, w, cx);
+                this.notify_ui(cx);
+            }));
+            scroll_children.push(wrap_action(clear_ab_row));
+        }
     }
     if layout.show_lower_shot {
         let row = make_action(
@@ -602,7 +658,7 @@ pub(super) fn render_more_popover(
             &mut entry_ix,
         )
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.popover = None;
+            this.dismiss_popover(cx);
             this.take_screenshot(&TakeScreenshot, w, cx);
             this.notify_ui(cx);
         }));
@@ -617,7 +673,7 @@ pub(super) fn render_more_popover(
             &mut entry_ix,
         )
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.overlays.popover = None;
+            this.dismiss_popover(cx);
             this.toggle_info(&ToggleInfo, w, cx);
             this.notify_ui(cx);
         }));
@@ -657,7 +713,7 @@ pub(super) fn render_more_popover(
                 .text_size(t.text_sm)
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     let out = this.app.playback_mut().select_chapter(i);
-                    this.overlays.popover = None;
+                    this.dismiss_popover(cx);
                     this.apply_playback_action(out, cx);
                     this.notify_ui(cx);
                 }))

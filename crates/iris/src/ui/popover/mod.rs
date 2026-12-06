@@ -9,11 +9,13 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::player::{SPEED_STEPS, TrackKind};
+use iris_core::settings::ResolvedChromeStyle;
 
 use super::WindowShell;
 use super::actions::{
-    AddTimeMarker, FitImage, JumpToTime, RotateCw, TakeScreenshot, ToggleFavorite, ToggleFilmstrip,
-    ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleLoop, ToggleMute, ToggleSlideshow, ToggleVFlip,
+    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, TakeScreenshot,
+    ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleLoop,
+    ToggleMute, ToggleSlideshow, ToggleVFlip,
 };
 use super::controls::{DockOverflowControl, MAX_VISIBLE_TOOLBAR_BUTTONS};
 use super::kit::list_row::{select_row, with_kb_focus_ring};
@@ -55,6 +57,8 @@ enum PopoverAction {
     ToggleVFlip,
     JumpToTime,
     AddTimeMarker,
+    CycleAbLoop,
+    ClearAbLoop,
     TakeScreenshot,
     ToggleInfo,
     SelectChapter(usize),
@@ -161,8 +165,15 @@ pub(super) fn render_popover(
         );
         (top, base_max_h.min((vh - top - 8.).max(96.)))
     } else {
+        let floating_offset = if m.floating_dock_active()
+            && m.app.effective_chrome_style() == ResolvedChromeStyle::Floating
+        {
+            8.
+        } else {
+            0.
+        };
         let bottom = anchor.map_or_else(
-            || m.effective_dock_height(t).max(f32::from(t.dock_h)) + 8.,
+            || m.effective_dock_height(t).max(f32::from(t.dock_h)) + floating_offset + 8.,
             |ab| (vh - f32::from(ab.origin.y) + 6.).max(8.),
         );
         (bottom, base_max_h.min((vh - bottom - 8.).max(96.)))
@@ -266,8 +277,7 @@ pub(super) fn render_popover(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, _, cx| {
-                this.overlays.popover = None;
-                this.overlays.popover_index = None;
+                this.dismiss_popover(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -275,8 +285,7 @@ pub(super) fn render_popover(
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, |this, _, _, cx| {
-                this.overlays.popover = None;
-                this.overlays.popover_index = None;
+                this.dismiss_popover(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -286,6 +295,12 @@ pub(super) fn render_popover(
 }
 
 impl WindowShell {
+    pub(super) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
+        self.overlays.popover = None;
+        self.overlays.popover_index = None;
+        self.bump_activity(cx);
+    }
+
     fn popover_entries(&self, kind: PopoverKind, window: &Window) -> Vec<PopoverEntry> {
         let loc = self.ui_locale();
         let mut out = Vec::new();
@@ -444,8 +459,9 @@ impl WindowShell {
                                 }
                             }
                             DockOverflowControl::Volume => {
+                                let silent = state.muted || state.volume <= 0.5;
                                 out.push(PopoverEntry {
-                                    label: if state.muted {
+                                    label: if silent {
                                         loc.pick("取消静音", "Unmute")
                                     } else {
                                         loc.pick("静音", "Mute")
@@ -623,6 +639,27 @@ impl WindowShell {
                         scroll_child: Some(child_ix),
                     });
                     child_ix += 1;
+                    let ab_both = state.ab_start.is_some() && state.ab_end.is_some();
+                    out.push(PopoverEntry {
+                        label: more::ab_loop_primary_label(loc, state.ab_start, state.ab_end)
+                            .into(),
+                        action: if ab_both {
+                            PopoverAction::ClearAbLoop
+                        } else {
+                            PopoverAction::CycleAbLoop
+                        },
+                        scroll_child: Some(child_ix),
+                    });
+                    child_ix += 1;
+                    if state.ab_start.is_some() && state.ab_end.is_none() {
+                        out.push(PopoverEntry {
+                            label: super::strings::actions::action_title(loc, "clear_ab_loop")
+                                .into(),
+                            action: PopoverAction::ClearAbLoop,
+                            scroll_child: Some(child_ix),
+                        });
+                        child_ix += 1;
+                    }
                 }
                 if layout.show_lower_shot {
                     out.push(PopoverEntry {
@@ -666,28 +703,24 @@ impl WindowShell {
         match action {
             PopoverAction::ToggleSubtitles => {
                 let out = self.app.playback_mut().toggle_subtitles();
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::SelectSubtitle(id) => {
                 let out = self.app.playback_mut().select_subtitle(id);
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::LoadExternalSubtitle => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.notify_ui(cx);
                 self.prompt_load_subtitles(cx);
             }
             PopoverAction::SelectAudioTrack(id) => {
                 let out = self.app.playback_mut().select_audio(id);
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
@@ -695,8 +728,7 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 let (out, wb) = self.app.set_audio_device(name);
                 self.apply_playback_action(out, cx);
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.show_osd(
                     format!("{} · {osd_label}", loc.pick("音频输出", "Audio Output")),
                     cx,
@@ -706,15 +738,13 @@ impl WindowShell {
             }
             PopoverAction::SetSpeed(speed) => {
                 let out = self.app.playback_mut().set_speed(speed);
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::SelectVariant { id, label } => {
                 let loc = self.ui_locale();
                 self.switch_stream_variant(&id, cx);
-                self.overlays.popover_index = None;
                 self.show_osd(format!("{} · {label}", loc.pick("清晰度", "Quality")), cx);
                 self.notify_ui(cx);
             }
@@ -722,8 +752,7 @@ impl WindowShell {
                 plugin_id,
                 action_id,
             } => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.invoke_plugin_action(&plugin_id, &action_id, window, cx);
             }
             PopoverAction::OpenPopover(target) => {
@@ -741,40 +770,44 @@ impl WindowShell {
             }
             PopoverAction::ToggleFilmstrip => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
             PopoverAction::ToggleSlideshow => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.toggle_slideshow(&ToggleSlideshow, window, cx);
             }
             PopoverAction::RotateCw => self.rotate_cw(&RotateCw, window, cx),
             PopoverAction::ToggleHFlip => self.toggle_hflip(&ToggleHFlip, window, cx),
             PopoverAction::ToggleVFlip => self.toggle_vflip(&ToggleVFlip, window, cx),
             PopoverAction::JumpToTime => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.jump_to_time(&JumpToTime, window, cx);
             }
             PopoverAction::AddTimeMarker => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.add_time_marker(&AddTimeMarker, window, cx);
                 self.notify_ui(cx);
             }
+            PopoverAction::CycleAbLoop => {
+                self.dismiss_popover(cx);
+                self.cycle_ab_loop(&CycleAbLoop, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::ClearAbLoop => {
+                self.dismiss_popover(cx);
+                self.clear_ab_loop(&ClearAbLoop, window, cx);
+                self.notify_ui(cx);
+            }
             PopoverAction::TakeScreenshot => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.take_screenshot(&TakeScreenshot, window, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::ToggleInfo => {
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.toggle_info(&ToggleInfo, window, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::SelectChapter(i) => {
                 let out = self.app.playback_mut().select_chapter(i);
-                self.overlays.popover = None;
-                self.overlays.popover_index = None;
+                self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
@@ -836,7 +869,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
     let loc = m.ui_locale();
     let current = m.playback_view().state().speed;
     let focused_ix = m.overlays.popover_index;
-    let speed_hint = m.key_hint("speed_up");
+    let speed_hint = m.paired_key_hint("speed_down", "speed_up");
     let rows = SPEED_STEPS.iter().copied().enumerate().map(|(i, speed)| {
         let active = (current - speed).abs() < 0.02;
         let kb_focus = focused_ix == Some(i);
@@ -852,8 +885,7 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             let out = this.app.playback_mut().set_speed(speed);
-            this.overlays.popover = None;
-            this.overlays.popover_index = None;
+            this.dismiss_popover(cx);
             this.apply_playback_action(out, cx);
             this.notify_ui(cx);
         }))
@@ -921,7 +953,6 @@ fn render_variants_popover(
         .on_click(model_listener(model, move |this, _, _, cx| {
             let loc = this.ui_locale();
             this.switch_stream_variant(&vid, cx);
-            this.overlays.popover_index = None;
             this.show_osd(format!("{} · {vlabel}", loc.pick("清晰度", "Quality")), cx);
             this.notify_ui(cx);
         }))
@@ -1008,8 +1039,7 @@ fn render_plugin_overflow_popover(
             t,
         )
         .on_click(model_listener(model, move |this, _, w, cx| {
-            this.overlays.popover = None;
-            this.overlays.popover_index = None;
+            this.dismiss_popover(cx);
             this.invoke_plugin_action(&pid, &act, w, cx);
         }))
     });

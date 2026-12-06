@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_app::playback::video_eq_profile_label_for;
 use iris_app::{EqChannel, UiLocale};
@@ -39,12 +39,34 @@ fn wrap_row(row: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+pub(in super::super) fn ab_loop_primary_label(
+    loc: UiLocale,
+    ab_start: Option<f64>,
+    ab_end: Option<f64>,
+) -> String {
+    match (ab_start, ab_end) {
+        (Some(a), Some(b)) => format!(
+            "{} · {}–{}",
+            loc.pick("清除 A-B 循环", "Clear A-B Loop"),
+            iris_core::player::format_time(a),
+            iris_core::player::format_time(b),
+        ),
+        (Some(a), None) => format!(
+            "{} · A {}",
+            loc.pick("设置 A-B 终点 (B)", "Set A-B Point B"),
+            iris_core::player::format_time(a),
+        ),
+        _ => loc.pick("设置 A-B 起点 (A)", "Set A-B Point A").to_string(),
+    }
+}
+
 pub(super) fn render_overflow_rows(
     model: &Entity<WindowShell>,
     overflow: &[DockOverflowControl],
     focused_ix: Option<usize>,
     entry_ix: &mut usize,
     t: ThemeTokens,
+    window: &Window,
     cx: &App,
 ) -> Vec<AnyElement> {
     if overflow.is_empty() {
@@ -123,7 +145,7 @@ pub(super) fn render_overflow_rows(
                             "ov-speed",
                             Some(Icon::Sliders),
                             lbl,
-                            m.key_hint("speed_up"),
+                            m.paired_key_hint("speed_down", "speed_up"),
                             (state.speed - 1.0).abs() > 0.001,
                             t,
                             cx,
@@ -164,6 +186,7 @@ pub(super) fn render_overflow_rows(
             DockOverflowControl::Volume => {
                 let kb = take_kb_focus(focused_ix, entry_ix);
                 let muted = state.muted;
+                let silent = muted || state.volume <= 0.5;
                 let disp = if muted {
                     loc.pick("静音", "Muted").to_string()
                 } else {
@@ -184,13 +207,13 @@ pub(super) fn render_overflow_rows(
                                 .text_size(t.text_sm)
                                 .text_color(t.text_muted)
                                 .child(icon(
-                                    if muted {
+                                    if silent {
                                         Icon::VolumeMute
                                     } else {
                                         Icon::Volume
                                     },
                                     13.,
-                                    if muted { t.accent } else { t.text_dim },
+                                    if silent { t.accent } else { t.text_dim },
                                 ))
                                 .child(
                                     div()
@@ -204,7 +227,7 @@ pub(super) fn render_overflow_rows(
                         .child(stepper_for(
                             "ov-vol",
                             disp,
-                            muted,
+                            silent,
                             loc,
                             t,
                             cx,
@@ -289,7 +312,7 @@ pub(super) fn render_overflow_rows(
                         t,
                     )
                     .on_click(model_listener(model, |this, _, w, cx| {
-                        this.overlays.popover = None;
+                        this.dismiss_popover(cx);
                         this.toggle_info(&ToggleInfo, w, cx);
                         this.notify_ui(cx);
                     })),
@@ -328,8 +351,7 @@ pub(super) fn render_overflow_rows(
                         .on_click(model_listener(
                             model,
                             move |this, _, w, cx| {
-                                this.overlays.popover = None;
-                                this.overlays.popover_index = None;
+                                this.dismiss_popover(cx);
                                 this.invoke_plugin_action(&pid, &act, w, cx);
                             },
                         )),
@@ -359,6 +381,12 @@ pub(super) fn render_overflow_rows(
             }
             DockOverflowControl::PhotoActualSize => {
                 let kb = take_kb_focus(focused_ix, entry_ix);
+                let scale_factor = window.scale_factor() as f64;
+                let (viewport, media) = m.image_geometry();
+                let is_actual =
+                    (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
+                        .then(|| m.active().image.pixel_scale(viewport, media, scale_factor))
+                        .is_some_and(|s| (s - 1.0).abs() < 0.02);
                 rows.push(wrap_row(
                     with_kb_focus_ring(
                         menu_row(
@@ -366,7 +394,7 @@ pub(super) fn render_overflow_rows(
                             None,
                             loc.pick("原始大小 (1:1)", "Actual Size (1:1)"),
                             m.key_hint("toggle_image_size"),
-                            false,
+                            is_actual,
                             t,
                             cx,
                         ),

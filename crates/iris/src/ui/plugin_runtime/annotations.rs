@@ -48,7 +48,34 @@ const fn color_label_name(locale: UiLocale, color: ColorLabel) -> &'static str {
     }
 }
 
+pub(in crate::ui) fn unique_quick_marker_id(
+    exists: impl Fn(&str) -> bool,
+    position_ms: u64,
+) -> String {
+    let base = format!("mark-{position_ms}");
+    if !exists(&base) {
+        return base;
+    }
+    for n in 2u64.. {
+        let candidate = format!("{base}-{n}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 impl WindowShell {
+    pub(in crate::ui) fn next_quick_marker_id(&self, position_ms: u64) -> String {
+        let existing = self
+            .annotation_uri()
+            .and_then(|u| self.catalog().store().annotations(&u));
+        unique_quick_marker_id(
+            |id| existing.is_some_and(|ann| ann.markers.contains_key(id)),
+            position_ms,
+        )
+    }
+
     pub(super) fn annotation_uri(&self) -> Option<MediaUri> {
         self.playback_view()
             .may_share_current_identity()
@@ -319,12 +346,14 @@ pub(in crate::ui) fn render_personal_annotations(
                         .on_click(model_listener(
                             model,
                             |this, _, _, cx| {
-                                let position =
-                                    (this.playback_view().state().time_pos.max(0.) * 1000.) as u64;
+                                let position = (this.playback_view().state().time_pos.max(0.)
+                                    * 1000.)
+                                    .round() as u64;
+                                let id = this.next_quick_marker_id(position);
                                 this.native_annotation(
                                     Some(StoreAnnotationEdit::UpsertMarker {
                                         marker: TimeMarker {
-                                            id: format!("mark-{position}"),
+                                            id,
                                             position_ms: position,
                                             label: iris_core::player::format_time(
                                                 position as f64 / 1000.,
@@ -395,4 +424,30 @@ pub(in crate::ui) fn render_personal_annotations(
             })
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::unique_quick_marker_id;
+
+    #[test]
+    fn quick_marker_id_adds_unique_suffix_when_position_already_marked() {
+        let mut ids = BTreeSet::new();
+        assert_eq!(
+            unique_quick_marker_id(|id| ids.contains(id), 12_500),
+            "mark-12500"
+        );
+        ids.insert("mark-12500".to_string());
+        assert_eq!(
+            unique_quick_marker_id(|id| ids.contains(id), 12_500),
+            "mark-12500-2"
+        );
+        ids.insert("mark-12500-2".to_string());
+        assert_eq!(
+            unique_quick_marker_id(|id| ids.contains(id), 12_500),
+            "mark-12500-3"
+        );
+    }
 }

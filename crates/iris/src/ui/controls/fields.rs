@@ -251,14 +251,17 @@ pub(super) fn speed_button(
     .whitespace_nowrap()
     .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
     .when((speed - 1.).abs() > 0.001, |d| d.text_color(t.text))
-    .tooltip(m.act_tip(tip_txt, "speed_up"))
+    .tooltip(tip(tip_txt, m.paired_key_hint("speed_down", "speed_up")))
     .on_click(model_listener(model, |this, _, w, cx| {
         this.toggle_popover(PopoverKind::Speed, w, cx);
     }))
     .on_mouse_down(
         MouseButton::Right,
         model_listener(model, |this, _, _, cx| {
-            this.overlays.popover = None;
+            if this.overlays.popover.take().is_some() {
+                this.overlays.popover_index = None;
+                this.bump_activity(cx);
+            }
             let out = this.app.playback_mut().reset_speed();
             this.apply_playback_action(out, cx);
             this.notify_ui(cx);

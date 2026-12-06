@@ -32,7 +32,16 @@ impl WindowShell {
         let _ = self.app.cancel_in_flight_media_loads();
     }
 
+    pub(in crate::ui) fn clear_search_on_navigation(&mut self) {
+        super::sidebar::clear_pending_remote_search_clear();
+        if !self.text_inputs.search_input.is_empty() || !self.catalog().search_query().is_empty() {
+            self.text_inputs.search_input.clear();
+            self.app.set_search_query(String::new());
+        }
+    }
+
     pub(super) fn browse_local_source(&mut self, cx: &mut Context<Self>) {
+        self.clear_search_on_navigation();
         self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
         self.reset_directory_scroll();
@@ -142,6 +151,10 @@ impl WindowShell {
     pub(super) fn open_catalog_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
         let variant = item.variants.first().map(|v| v.id.clone());
         match (item.kind, item.uri) {
+            (CatalogItemKind::Folder { .. }, MediaUri::Local(path)) => {
+                self.clear_search_on_navigation();
+                self.open_path(&path, cx);
+            }
             (_, MediaUri::Local(path)) => self.open_path(&path, cx),
             (_, MediaUri::HttpUrl(url)) => self.open_direct_stream_url(&url, Some(item.name), cx),
             (
@@ -183,6 +196,9 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let is_new_view = page.is_none();
+        if is_new_view && query.is_none() {
+            self.clear_search_on_navigation();
+        }
         let next_key = page.as_ref().map(|next_page| AutoLoadMoreKey {
             dir_generation: self.catalog().dir_generation(),
             plugin_id: plugin_id.to_owned(),
@@ -230,6 +246,7 @@ impl WindowShell {
             || ps.next_page.as_deref() != Some(next_page.as_str())
             || ps.loading
             || ps.error.is_some()
+            || ps.remote_search_query.is_some()
         {
             return;
         }
@@ -287,7 +304,7 @@ impl WindowShell {
     }
 
     pub(super) fn switch_stream_variant(&mut self, variant_id: &str, cx: &mut Context<Self>) {
-        self.overlays.popover = None;
+        self.dismiss_popover(cx);
         let Some(out) = self.app.switch_stream_variant(variant_id, Instant::now()) else {
             return;
         };
