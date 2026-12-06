@@ -6,6 +6,34 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.16] — 2026-12-07
+
+### Security & Hardening
+- **Inline SVG OOM & Asset-Cache Leak Prevention (PR #163, #164)**:
+  - Enforced strict intrinsic dimension & `viewBox` limits (`<= 1024px`) in `validate_safe_svg` and `is_safe_inline_svg`, and replaced unbounded `gpui::img(Arc<Image>)` inline SVG rendering with a bounded, plugin-owned raster cache (`<= 1024×1024`) evicted on plugin disable, uninstall, or reload.
+- **Fortified `ResetAppearance` Escape Net & RFC 6265bis Cookie Isolation (PR #163)**:
+  - Extended opaque-cover detection in `Slots::has_opaque_cover` and `WindowSession::opaque_overlay_plugin_ids` to cover filled `OverlayNode::Polyline`, multi-node tiled/stacked covers, and `TimedOverlay` vector cues.
+  - Blocked plaintext HTTP responses from overwriting or deleting HTTPS `Secure` subdomain cookies (RFC 6265bis §5.6) and expanded `is_public_suffix` with multi-label cloud/NAS shared suffixes (`s3.*.amazonaws.com`, `blob.core.windows.net`, `storage.googleapis.com`, `synology.me`, `myqnapcloud.com`, `quickconnect.to`).
+- **Release Packaging Secret & Corresponding-Source Hygiene (PR #161)**:
+  - Stripped `SIGNING_ENV` credentials before invoking `iris --check-plugin-runtime` during release packaging, and included all workspace member crates plus `scripts/build-official-plugins.py` in `iris-corresponding-source.tar.gz` so offline Cargo builds succeed from the published source archive.
+
+### Fixed
+- **Plugin Playback, SDK & Official WebDAV (PR #163, #164)**:
+  - Fixed `ResolvedMedia.chapters` being dropped on real `Session` instances during `Opening` by carrying initial chapters through `ScopedPlayback` into `Loaded`; emitted `HostEvent::MediaClosed` when `cleanup_playback_ref` stops playback.
+  - Fixed `iris.webdav` failing when clicking "Play Folder", added `StreamBuilder::byte_identity` for verified `fallback_url` streams, scoped `source_entry_for_plugin` by `plugin_id` to prevent cross-plugin metadata bleed in `FavoritesOnly`, and wired `source_v2` `breadcrumbs`, `badge`, and `description` into the Files sidebar.
+- **UI Interaction, Chrome Layout & Auto-Hide Reliability (PR #164)**:
+  - Fixed sidebar `Widget::Slider` continuous dragging being cleared on mouse-down when no modal is open; added missing user-driven `WorkspaceChanged` and `QueueChanged` broadcasts.
+  - Fixed Settings search/filter inputs failing to cancel active shortcut recording and leaking typed characters into rebinds; re-armed auto-hide across all 5 overlay-dismissal and Windows `< 2px` dock-exit paths.
+  - Unified floating dock capsule layout (`pres.floating_dock.capsule`), `margin_bottom` clearance (`viewport`, `pointer`, `popover`), Files sidebar & titlebar `hide_dividers`, and responsive `visible_toolbar_count` (`4/8/12`) in `debug_cmd.rs` & `plugin-ui-harness.py`.
+- **Fail-Closed Persistence, Windows Portable Updater & UTF-8 Font Truncation (PR #162)**:
+  - Persisted `keymap.json` and `locations.json` to disk before committing in-memory mutations during backup restore and keymap import, propagating `io::Error` instead of silently swallowing write failures.
+  - Moved Windows portable updater `$backupDir` under the writable `$env:IRIS_UPD_STAGE` parent and switched copy/rollback operations to `-LiteralPath` so install paths containing `[` / `]` succeed on PowerShell 5.1.
+  - Truncated `ui_font` and `mono_font` on UTF-8 byte boundaries (`<= 128` bytes) matching `settings.conf` persistence limits.
+- **CI, CLI Scaffold & Documentation Sync (PR #161)**:
+  - Fixed `scripts/iris-plugin.py` fallback SDK repository URL (`alpen-lin/iris` → `Alpenl/iris`), fixed `check.yml` `wasm-fixtures` cache restore prefix, aligned `cargo-deny --force` across workflows, wired `scripts/test_plugin_ui_harness.py` into `scripts/check-project.py`, and synced `docs/{ARCHITECTURE,TESTING,PLUGINS}.md`.
+
+---
+
 ## [v0.0.15] — 2026-12-07
 
 ### Fixed
