@@ -315,6 +315,20 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     rig.catalog.set_search_query("clip", Some(&current_pic_uri));
     assert_eq!(item_names(&rig.catalog), vec!["b_clip.mp4"]);
     assert_eq!(rig.catalog.current_playable_number(), None);
+    assert!(rig.catalog.photo_paths().is_empty());
+
+    // Filtering photos updates filmstrip photo_paths and filmstrip_index to match filtered items.
+    rig.catalog
+        .set_search_query("pic", Some(&MediaUri::Local(pic_z.clone())));
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[pic_m.clone(), pic_y.clone(), pic_z.clone()]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 2);
+    rig.catalog
+        .set_search_query("z_pic", Some(&MediaUri::Local(pic_z.clone())));
+    assert_eq!(rig.catalog.photo_paths(), std::slice::from_ref(&pic_z));
+    assert_eq!(rig.catalog.filmstrip_index(), 0);
 
     rig.catalog.clear_search_query(Some(&current_pic_uri));
     assert!(matches!(
@@ -322,6 +336,11 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
         Some(DirRow::Up { .. })
     ));
     assert_eq!(rig.catalog.current_playable_number(), Some(3));
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[pic_m.clone(), pic_y.clone(), pic_z.clone()]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 0);
 
     let cached = rig
         .catalog

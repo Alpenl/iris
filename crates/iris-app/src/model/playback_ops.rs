@@ -212,13 +212,8 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
-        let in_play_queue = !self.catalog.queue().is_empty()
-            && self
-                .playback
-                .session()
-                .current_media_uri()
-                .as_ref()
-                .is_some_and(|uri| self.catalog.queue().contains(uri));
+        let current_uri = self.playback.session().current_media_uri();
+        let in_play_queue = self.catalog.is_queue_active(current_uri.as_ref());
         let effective_on_eof = if in_play_queue {
             OnEof::Next
         } else {

@@ -353,6 +353,39 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     assert_eq!(final_store.recent_title(&placeholder_plugin), None);
     assert!(!final_store.recent().contains(&secret_http));
     assert!(!final_store.recent().contains(&private_plugin));
+
+    // Direct remote resume supports both Video and Audio (and skips Photo/live).
+    let remote_audio = MediaUri::HttpUrl("https://cdn.example.com/podcast.mp3".into());
+    assert!(rig.catalog.record_progress(
+        Some(PlayerProgress::Uri {
+            uri: remote_audio.to_uri_string(),
+            pos: 73.0,
+            dur: 300.0,
+            eof: false,
+        }),
+        true,
+        false,
+    ));
+    assert!(
+        (rig.catalog.resume_for_remote(
+            true,
+            false,
+            iris_core::library::Kind::Audio,
+            &remote_audio
+        ) - 73.0)
+            .abs()
+            < 0.01
+    );
+    assert_eq!(
+        rig.catalog
+            .resume_for_remote(true, true, iris_core::library::Kind::Audio, &remote_audio),
+        0.0
+    );
+    assert_eq!(
+        rig.catalog
+            .resume_for_remote(true, false, iris_core::library::Kind::Photo, &remote_audio),
+        0.0
+    );
 }
 
 #[test]

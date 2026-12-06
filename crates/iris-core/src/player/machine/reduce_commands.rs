@@ -109,11 +109,24 @@ impl PlayerMachine {
                     Some(Ok(vec![MpvOp::cmd_async(&["cycle", "pause"])]))
                 }
             }
-            Command::SeekRelative(s) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &s.to_string(),
-                "relative+exact",
-            ])])),
+            Command::SeekRelative(s) => {
+                if !s.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
+                if self.state.loaded && !self.state.is_live {
+                    let next = (self.state.time_pos + s).max(0.);
+                    self.state.time_pos = if self.state.duration > 0. {
+                        next.min(self.state.duration)
+                    } else {
+                        next
+                    };
+                }
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "seek",
+                    &s.to_string(),
+                    "relative+exact",
+                ])]))
+            }
             Command::SeekAbsolute(s) => Some(Ok(vec![MpvOp::cmd_async(&[
                 "seek",
                 &s.max(0.).to_string(),
@@ -133,10 +146,15 @@ impl PlayerMachine {
             Command::FrameBackStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-back-step"])])),
             Command::ToggleMute => Some(Ok(vec![MpvOp::cmd_async(&["cycle", "mute"])])),
             Command::SetVolume(volume) => {
+                if !volume.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
                 let max_vol = self.state.max_volume.max(DEFAULT_MAX_VOLUME);
                 let clamped = volume.clamp(0., max_vol);
+                self.state.volume = clamped;
                 let mut ops = Vec::new();
                 if clamped > 0. && self.state.muted {
+                    self.state.muted = false;
                     ops.push(MpvOp::cmd_async(&["set", "mute", "no"]));
                 }
                 ops.push(MpvOp::SetPropertyF64Async {
@@ -226,16 +244,29 @@ impl PlayerMachine {
             Command::SubSeekPrev => Some(Ok(vec![MpvOp::cmd_async(&["sub-seek", "-1"])])),
             Command::SubSeekNext => Some(Ok(vec![MpvOp::cmd_async(&["sub-seek", "1"])])),
             Command::SubDelayBy(delta) => {
-                let next = ((self.state.sub_delay + delta) * 100.).round() / 100.;
+                if !delta.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
+                let next =
+                    (((self.state.sub_delay + delta) * 100.).round() / 100.).clamp(-60., 60.);
+                self.state.sub_delay = next;
                 Some(Ok(vec![MpvOp::SetPropertyF64Async {
                     name: "sub-delay".into(),
-                    value: next.clamp(-60., 60.),
+                    value: next,
                 }]))
             }
-            Command::SetSubDelay(d) => Some(Ok(vec![MpvOp::SetPropertyF64Async {
-                name: "sub-delay".into(),
-                value: d.clamp(-60., 60.),
-            }])),
+            Command::SetSubDelay(d) => {
+                let next = if d.is_finite() {
+                    ((d * 100.).round() / 100.).clamp(-60., 60.)
+                } else {
+                    0.
+                };
+                self.state.sub_delay = next;
+                Some(Ok(vec![MpvOp::SetPropertyF64Async {
+                    name: "sub-delay".into(),
+                    value: next,
+                }]))
+            }
             Command::SetSubPos(pos) => {
                 let clamped = (*pos).clamp(MIN_SUB_POS, MAX_SUB_POS);
                 self.state.sub_pos = clamped;

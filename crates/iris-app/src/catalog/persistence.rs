@@ -337,7 +337,7 @@ impl CatalogController {
         kind: Kind,
         uri: &MediaUri,
     ) -> f64 {
-        if resume_playback && !is_live && kind == Kind::Video {
+        if resume_playback && !is_live && matches!(kind, Kind::Video | Kind::Audio) {
             self.store.resume(uri)
         } else {
             0.

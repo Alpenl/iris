@@ -9,6 +9,7 @@ use super::Session;
 use super::machine::{MediaIdentity, OpeningTransport};
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
+use crate::photo::Photo;
 use crate::settings::Settings;
 
 /// Demuxer profile admitted for an externally-scoped media stream.
@@ -61,6 +62,7 @@ pub struct ScopedPlayback {
     pub kind: Kind,
     pub title: String,
     pub is_live: bool,
+    pub photo: Option<Photo>,
     pub attachments: Vec<ScopedAttachment>,
     pub stream: Arc<dyn ScopedStream>,
 }
@@ -159,11 +161,14 @@ impl Session {
         self.reset_backend_for_load()?;
         self.machine.on_eof = settings.on_eof;
         let mut owned = options(playback.profile);
-        let apply_resume = (!user_open || settings.resume_playback)
+        if let Some(photo) = &playback.photo {
+            owned.extend(photo.mpv_options());
+        } else if (!user_open || settings.resume_playback)
             && !playback.is_live
+            && matches!(playback.kind, Kind::Video | Kind::Audio)
             && resume.is_finite()
-            && resume > 0.;
-        if apply_resume {
+            && resume > 0.
+        {
             owned.push(("start", format!("+{resume:.3}")));
         }
         owned.push((
@@ -193,6 +198,7 @@ impl Session {
         let kind = playback.kind;
         let is_live = playback.is_live;
         let title = playback.title.clone();
+        let photo = playback.photo.clone();
         self.prepare_enhancements_for_load();
         let ops = self.machine.begin_load(
             id,
@@ -202,7 +208,7 @@ impl Session {
                 title: Some(title),
                 private_identity: false,
                 kind,
-                photo: None,
+                photo,
             },
             is_live,
             OpeningTransport::PluginScoped {

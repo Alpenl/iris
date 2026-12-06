@@ -8,8 +8,8 @@ use std::time::Instant;
 use iris_core::locale::UiLocale;
 use iris_core::player::{AspectMode, Command, TrackKind, format_time, step_speed};
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DeinterlaceMode, MAX_SUB_POS, MIN_SUB_POS, Settings,
-    VideoEqProfile,
+    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, MAX_SUB_POS,
+    MIN_SUB_POS, Settings, VideoEqProfile,
 };
 
 use super::ports::{EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort};
@@ -77,11 +77,32 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn cycle_ab_loop(&mut self) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::CycleAbLoop, None)
+        let st = self.session.state();
+        let osd = match (st.ab_start, st.ab_end) {
+            (None, _) => {
+                let label = self.locale.pick("A-B 起点", "A-B Set A");
+                format!("{label} · {}", format_time(st.time_pos))
+            }
+            (Some(a), None) => {
+                let (start, end) = if a <= st.time_pos {
+                    (a, st.time_pos)
+                } else {
+                    (st.time_pos, a)
+                };
+                let label = self.locale.pick("A-B 循环", "A-B Loop");
+                format!("{label} · {} – {}", format_time(start), format_time(end))
+            }
+            (Some(_), Some(_)) => self
+                .locale
+                .pick("A-B 循环已清除", "A-B Loop Cleared")
+                .into(),
+        };
+        self.execute_with_osd(Command::CycleAbLoop, Some(osd))
     }
 
     pub fn clear_ab_loop(&mut self) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::ClearAbLoop, None)
+        let osd = self.locale.pick("A-B 循环已清除", "A-B Loop Cleared");
+        self.execute_with_osd(Command::ClearAbLoop, Some(osd.into()))
     }
 
     pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
@@ -97,6 +118,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn seek_relative_step(&mut self, step: f64, forward: bool) -> PlaybackActionOutcome {
         let st = self.session.state();
+        if !st.loaded || st.is_live {
+            return PlaybackActionOutcome::default();
+        }
         let (delta, prefix, target) = if forward {
             let target = if st.duration > 0. {
                 (st.time_pos + step).min(st.duration)
@@ -132,8 +156,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(cmd, Some(label.into()))
     }
 
+    fn remember_nonzero_volume(&mut self, volume: f64) {
+        if volume.is_finite() && volume > 0.5 {
+            self.last_nonzero_volume = volume;
+        }
+    }
+
     pub fn adjust_volume_by(&mut self, delta: f64, now: Instant) -> Result<(), anyhow::Error> {
+        let prev = self.session.state().volume;
+        self.remember_nonzero_volume(prev);
         self.session.execute(Command::VolumeBy(delta))?;
+        let next = self.session.state().volume;
+        self.remember_nonzero_volume(next);
         self.announce_volume = Some(now);
         Ok(())
     }
@@ -141,21 +175,40 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Absolute volume (e.g. the dock slider). Announces via the same
     /// deferred "音量 · N%" OSD as [`Self::adjust_volume_by`] once mpv reports it.
     pub fn set_volume(&mut self, volume: f64, now: Instant) -> PlaybackActionOutcome {
+        let prev = self.session.state().volume;
+        self.remember_nonzero_volume(prev);
         let out = self.execute_with_osd(Command::SetVolume(volume), None);
         if out.error.is_none() {
+            let next = self.session.state().volume;
+            self.remember_nonzero_volume(next);
             self.announce_volume = Some(now);
         }
         out
     }
 
     pub fn toggle_mute(&mut self) -> PlaybackActionOutcome {
-        let next = !self.session.state().muted;
-        let label = if next {
-            self.locale.pick("已静音", "Muted")
+        let st = self.session.state();
+        let effectively_muted = st.muted || st.volume <= 0.5;
+        if effectively_muted {
+            let label = self.locale.pick("已取消静音", "Unmuted");
+            if st.volume <= 0.5 {
+                let max_vol = st.max_volume.max(DEFAULT_MAX_VOLUME);
+                let restore =
+                    if self.last_nonzero_volume.is_finite() && self.last_nonzero_volume > 0.5 {
+                        self.last_nonzero_volume.clamp(1.0, max_vol)
+                    } else {
+                        50.0_f64.min(max_vol)
+                    };
+                self.execute_with_osd(Command::SetVolume(restore), Some(label.into()))
+            } else {
+                self.execute_with_osd(Command::ToggleMute, Some(label.into()))
+            }
         } else {
-            self.locale.pick("已取消静音", "Unmuted")
-        };
-        self.execute_with_osd(Command::ToggleMute, Some(label.into()))
+            let cur_vol = st.volume;
+            self.remember_nonzero_volume(cur_vol);
+            let label = self.locale.pick("已静音", "Muted");
+            self.execute_with_osd(Command::ToggleMute, Some(label.into()))
+        }
     }
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
@@ -181,7 +234,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn toggle_loop(&mut self) -> PlaybackActionOutcome {
-        let next = !self.session.state().loop_file;
+        let st = self.session.state();
+        if !st.loaded || st.is_live {
+            return PlaybackActionOutcome::default();
+        }
+        let next = !st.loop_file;
         let label = if next {
             self.locale.pick("单曲循环已开启", "Loop On")
         } else {
@@ -286,7 +343,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn adjust_sub_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {
-        let next = ((self.session.state().sub_delay + delta_sec) * 100.).round() / 100.;
+        let next =
+            (((self.session.state().sub_delay + delta_sec) * 100.).round() / 100.).clamp(-60., 60.);
         let prefix = self.locale.pick("字幕偏移", "Sub Delay");
         self.execute_with_osd(
             Command::SetSubDelay(next),
@@ -380,7 +438,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return PlaybackActionOutcome {
                 osd: Some(
                     self.locale
-                        .pick("当前视频没有其他音轨", "No other audio tracks")
+                        .pick("当前媒体没有其他音轨", "No other audio tracks")
                         .into(),
                 ),
                 ..Default::default()
@@ -393,7 +451,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
         if self.session.state().chapters.is_empty() {
             return PlaybackActionOutcome {
-                osd: Some(self.locale.pick("当前视频没有章节", "No chapters").into()),
+                osd: Some(self.locale.pick("当前媒体没有章节", "No chapters").into()),
                 ..Default::default()
             };
         }

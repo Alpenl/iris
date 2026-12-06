@@ -471,9 +471,21 @@ impl PlayQueue {
     fn place_in_shuffle_after(&mut self, current: Option<&MediaUri>, target_base: usize) {
         if let Some(old_slot) = self.shuffle_plan.iter().position(|&ix| ix == target_base) {
             self.shuffle_plan.remove(old_slot);
+            for (_, saved_slot) in &mut self.removed_shuffle {
+                if old_slot < *saved_slot {
+                    *saved_slot -= 1;
+                }
+            }
         }
         let dest_slot = self.shuffle_insert_slot_after(current);
         self.shuffle_plan.insert(dest_slot, target_base);
+        for (u, saved_slot) in &mut self.removed_shuffle {
+            if Some(&*u) == current {
+                *saved_slot = dest_slot;
+            } else if *saved_slot >= dest_slot {
+                *saved_slot += 1;
+            }
+        }
     }
 
     pub fn position_of(&self, uri: &MediaUri) -> Option<usize> {
@@ -482,6 +494,11 @@ impl PlayQueue {
 
     pub fn contains(&self, uri: &MediaUri) -> bool {
         self.position_of(uri).is_some()
+    }
+
+    /// Returns `true` when `uri` is present in the queue or anchored by a recent removal gap.
+    pub fn owns_or_anchored(&self, uri: &MediaUri) -> bool {
+        self.contains(uri) || self.removed.iter().any(|(u, _)| u == uri)
     }
 
     /// Appends `item` if its `uri` is not already in the queue. Returns `true` if inserted.
@@ -579,13 +596,28 @@ impl PlayQueue {
         self.removed.retain(|(u, _)| u != &item.uri);
         self.removed_shuffle.retain(|(u, _)| u != &item.uri);
         if let Some(existing) = self.position_of(&item.uri) {
-            let target_base = match current.and_then(|u| self.position_of(u)) {
-                Some(cur_ix) if cur_ix == existing => return cur_ix,
-                Some(cur_ix) => {
-                    if existing < cur_ix {
-                        cur_ix
+            let mut anchored_gap = false;
+            let target_base = match current {
+                Some(cur) => {
+                    if let Some(cur_ix) = self.position_of(cur) {
+                        if cur_ix == existing {
+                            return cur_ix;
+                        }
+                        if existing < cur_ix {
+                            cur_ix
+                        } else {
+                            cur_ix + 1
+                        }
+                    } else if let Some((_, gap)) = self.removed.iter().rfind(|(u, _)| u == cur) {
+                        anchored_gap = true;
+                        let clamped_gap = (*gap).min(self.items.len());
+                        if existing < clamped_gap {
+                            clamped_gap - 1
+                        } else {
+                            clamped_gap
+                        }
                     } else {
-                        cur_ix + 1
+                        0
                     }
                 }
                 None => 0,
@@ -593,6 +625,12 @@ impl PlayQueue {
             .min(self.items.len() - 1);
             if existing != target_base {
                 self.move_item(existing, target_base);
+            }
+            if anchored_gap
+                && let Some(cur) = current
+                && let Some((_, saved_ix)) = self.removed.iter_mut().rfind(|(u, _)| u == cur)
+            {
+                *saved_ix = target_base;
             }
             if self.order == QueueOrder::Shuffle {
                 self.ensure_shuffle_plan();
@@ -613,8 +651,10 @@ impl PlayQueue {
             None => 0,
         };
         self.items.insert(insert_base, item);
-        for (_, saved_ix) in &mut self.removed {
-            if *saved_ix >= insert_base {
+        for (u, saved_ix) in &mut self.removed {
+            if Some(&*u) == current {
+                *saved_ix = insert_base;
+            } else if *saved_ix >= insert_base {
                 *saved_ix += 1;
             }
         }
@@ -627,8 +667,10 @@ impl PlayQueue {
                 }
                 let insert_slot = self.shuffle_insert_slot_after(current);
                 self.shuffle_plan.insert(insert_slot, insert_base);
-                for (_, saved_slot) in &mut self.removed_shuffle {
-                    if *saved_slot >= insert_slot {
+                for (u, saved_slot) in &mut self.removed_shuffle {
+                    if Some(&*u) == current {
+                        *saved_slot = insert_slot;
+                    } else if *saved_slot >= insert_slot {
                         *saved_slot += 1;
                     }
                 }
@@ -987,5 +1029,107 @@ mod tests {
             q.step_with_order(&uri(99), 1, false).map(|i| &i.uri),
             Some(&forward[2])
         );
+    }
+
+    #[test]
+    fn play_queue_owns_or_anchored_and_insert_next_preserves_removed_anchors() {
+        let uri = |n: usize| MediaUri::Local(PathBuf::from(format!("/gap/{n}.mp4")));
+        let item = |n: usize| QueueItem::new(uri(n), format!("Track {n}"), Kind::Video);
+
+        let mut q = PlayQueue::new();
+        q.extend((1..=5).map(item)); // [1, 2, 3, 4, 5]
+        assert!(q.owns_or_anchored(&uri(2)));
+        assert!(!q.owns_or_anchored(&uri(99)));
+
+        // Remove active Track 2 (gap at index 1) -> [1, 3, 4, 5], removed = [(2, 1)].
+        assert!(q.remove(&uri(2)));
+        assert!(!q.contains(&uri(2)));
+        assert!(q.owns_or_anchored(&uri(2)));
+
+        // Play Next on existing item AFTER gap (Track 5 at index 3 -> index 1): [1, 5, 3, 4].
+        assert_eq!(q.insert_next(Some(&uri(2)), item(5)), 1);
+        assert_eq!(
+            q.step_with_order(&uri(2), 1, false).map(|i| &i.uri),
+            Some(&uri(5))
+        );
+        assert_eq!(
+            q.step_with_order(&uri(2), -1, false).map(|i| &i.uri),
+            Some(&uri(1))
+        );
+
+        // Play Next on existing item BEFORE gap (Track 1 at index 0, gap=1 -> stays at 0, anchor=0).
+        assert_eq!(q.insert_next(Some(&uri(2)), item(1)), 0);
+        assert_eq!(
+            q.step_with_order(&uri(2), 1, false).map(|i| &i.uri),
+            Some(&uri(1))
+        );
+
+        // New item inserted at removed anchor must be next, not skipped.
+        let mut q2 = PlayQueue::new();
+        q2.extend((1..=4).map(item)); // [1, 2, 3, 4]
+        assert!(q2.remove(&uri(3))); // [1, 2, 4], gap at index 2
+        assert_eq!(q2.insert_next(Some(&uri(3)), item(1)), 1); // [2, 1, 4], anchor=1
+        assert_eq!(
+            q2.step_with_order(&uri(3), 1, false).map(|i| &i.uri),
+            Some(&uri(1))
+        );
+        assert_eq!(
+            q2.step_with_order(&uri(3), -1, false).map(|i| &i.uri),
+            Some(&uri(2))
+        );
+        assert_eq!(q2.insert_next(Some(&uri(3)), item(9)), 1); // [2, 9, 1, 4], anchor=1
+        assert_eq!(
+            q2.step_with_order(&uri(3), 1, false).map(|i| &i.uri),
+            Some(&uri(9))
+        );
+        assert_eq!(
+            q2.step_with_order(&uri(3), -1, false).map(|i| &i.uri),
+            Some(&uri(2))
+        );
+
+        // Shuffle mode: moving existing item across removed_shuffle anchors preserves both anchors.
+        let mut sq = PlayQueue::new();
+        sq.extend((1..=5).map(item));
+        sq.set_order_with_seed(QueueOrder::Shuffle, 7);
+        let first = sq.first_for_step(1).unwrap().uri.clone();
+        let mut order = vec![first.clone()];
+        let mut cur = first;
+        while let Some(nxt) = sq.step_with_order(&cur, 1, false) {
+            order.push(nxt.uri.clone());
+            cur = nxt.uri.clone();
+        }
+        assert_eq!(order.len(), 5);
+        let removed_mid = order[2].clone();
+        let before_mid = order[0].clone();
+        let after_mid = order[4].clone();
+        assert!(sq.remove(&removed_mid));
+        assert!(sq.owns_or_anchored(&removed_mid));
+
+        // Move an item from AFTER the removed slot to Play Next after `removed_mid`.
+        let after_item = QueueItem::new(after_mid.clone(), "After", Kind::Video);
+        sq.insert_next(Some(&removed_mid), after_item);
+        assert_eq!(
+            sq.step_with_order(&removed_mid, 1, false).map(|i| &i.uri),
+            Some(&after_mid)
+        );
+        assert_eq!(
+            sq.step_with_order(&removed_mid, -1, false).map(|i| &i.uri),
+            Some(&order[1])
+        );
+
+        // Move an item from BEFORE the removed slot to Play Next after `removed_mid`.
+        let before_item = QueueItem::new(before_mid.clone(), "Before", Kind::Video);
+        sq.insert_next(Some(&removed_mid), before_item);
+        assert_eq!(
+            sq.step_with_order(&removed_mid, 1, false).map(|i| &i.uri),
+            Some(&before_mid)
+        );
+        assert_eq!(
+            sq.step_with_order(&removed_mid, -1, false).map(|i| &i.uri),
+            Some(&order[1])
+        );
+
+        sq.clear();
+        assert!(!sq.owns_or_anchored(&removed_mid));
     }
 }

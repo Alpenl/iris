@@ -137,8 +137,6 @@ pub fn parse_direct_stream_input_for(
             .map(str::to_owned)
             .unwrap_or_else(|| parsed.host_str().unwrap_or(fallback_title).to_owned())
     });
-    let low = name.to_ascii_lowercase();
-    let is_live = low.ends_with(".m3u8") || low.contains("live");
     let kind = library::kind_of(Path::new(&name)).unwrap_or(Kind::Video);
     DirectStreamTarget::Remote(Box::new(RemoteMediaRequest {
         uri: MediaUri::HttpUrl(clean_url.clone()),
@@ -146,7 +144,7 @@ pub fn parse_direct_stream_input_for(
         playback_url: clean_url,
         headers: BTreeMap::new(),
         kind,
-        is_live,
+        is_live: false,
         photo: None,
         subtitles: Vec::new(),
     }))
@@ -462,19 +460,25 @@ impl CatalogController {
         self.queue.cycle_order()
     }
 
+    /// Returns `true` when the persisted `PlayQueue` owns or anchors the active media item
+    /// (or when idle with a non-empty queue).
+    pub fn is_queue_active(&self, current: Option<&MediaUri>) -> bool {
+        !self.queue.is_empty() && current.is_none_or(|u| self.queue.owns_or_anchored(u))
+    }
+
     pub fn can_step_media(
         &self,
         plugins: &PluginController,
         current: Option<&MediaUri>,
         delta: isize,
     ) -> bool {
-        if !self.queue.is_empty() {
+        if self.is_queue_active(current) {
             return can_step_queue(&self.queue, current, delta);
         }
         self.playable_count > 1 || plugins.can_step_playlist(current, delta)
     }
 
-    /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when non-empty,
+    /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when active,
     /// then active plugin playlist, and finally playable `CatalogItem`s in the active view.
     #[allow(clippy::too_many_arguments)]
     pub fn step<P: SessionPort>(
@@ -487,7 +491,7 @@ impl CatalogController {
         wrap: bool,
         now: Instant,
     ) -> StepAction {
-        if !self.queue.is_empty() {
+        if self.is_queue_active(current) {
             let next_q = if let Some(u) = current {
                 self.queue.step_with_order(u, delta, wrap).cloned()
             } else {

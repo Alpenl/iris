@@ -1,7 +1,7 @@
 //! Shortcut recording normalization, reserved-chord protection, scope-aware
 //! conflict detection, scheme switching, and binding reset on [`super::WorkbenchController`].
 
-use iris_core::keymap::{self, ConflictTarget, KeymapScheme};
+use iris_core::keymap::{self, ConflictTarget, KeymapImportError, KeymapScheme};
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
@@ -55,12 +55,13 @@ impl WorkbenchController {
         modifiers_shift: bool,
         is_macos: bool,
     ) -> ShortcutRecordOutcome {
-        let Some(spec) = keymap::normalize_gpui_keystroke(
+        let Some(spec) = keymap::normalize_gpui_keystroke_for_os(
             key,
             modifiers_cmd,
             modifiers_ctrl,
             modifiers_alt,
             modifiers_shift,
+            is_macos,
         ) else {
             return ShortcutRecordOutcome::Ignored;
         };
@@ -83,6 +84,9 @@ impl WorkbenchController {
         }
         if keymap::reserved_shortcut(&canonical) == Some("reset_appearance") {
             return ShortcutRecordOutcome::PassThroughReserved("reset_appearance");
+        }
+        if let Some(os_id) = keymap::os_reserved_window_shortcut(&canonical, is_macos) {
+            return ShortcutRecordOutcome::PassThroughReserved(os_id);
         }
         let display = keymap::format_keystroke_display(&canonical, is_macos);
         if let Some(conflict) = self
@@ -131,7 +135,22 @@ impl WorkbenchController {
         &mut self,
         raw: &str,
     ) -> Result<(usize, WorkbenchDomainChanges), String> {
-        let count = self.keymap.import_json(raw)?;
+        let count = self.keymap.import_json(raw).map_err(|err| {
+            match err {
+                KeymapImportError::TooLarge => self.locale.pick(
+                    "快捷键 JSON 体积过大（上限 256 KiB）",
+                    "Keymap JSON is too large (256 KiB limit)",
+                ),
+                KeymapImportError::InvalidJson(_) => self
+                    .locale
+                    .pick("快捷键 JSON 格式无效", "Invalid keymap JSON format"),
+                KeymapImportError::WriteBlocked => self.locale.pick(
+                    "快捷键配置已写入保护（请先修复损坏的 keymap.json）",
+                    "Keymap config is write-blocked (repair corrupt keymap.json first)",
+                ),
+            }
+            .to_owned()
+        })?;
         Ok((count, Self::keymap_domain_changes()))
     }
 

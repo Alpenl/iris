@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
+use iris_core::locale::UiLocale;
 use iris_core::settings::{
     ChromeStylePreference, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, OsdAnchor, Settings, Side,
 };
@@ -427,4 +428,93 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     assert!(!wb.keymap().overrides.is_empty());
     wb.reset_all_shortcuts();
     assert!(wb.keymap().overrides.is_empty());
+
+    // 6. OS window-lifecycle chords pass through the recorder on their native OS.
+    for key in ["q", "w", "m", "h"] {
+        assert!(matches!(
+            wb.record_shortcut_keystroke(
+                "toggle_pause",
+                "Viewport",
+                key,
+                true,
+                false,
+                false,
+                false,
+                true
+            ),
+            ShortcutRecordOutcome::PassThroughReserved(_)
+        ));
+    }
+    assert_eq!(
+        wb.record_shortcut_keystroke(
+            "toggle_pause",
+            "Viewport",
+            "f4",
+            false,
+            false,
+            true,
+            false,
+            false
+        ),
+        ShortcutRecordOutcome::PassThroughReserved("os_close_window")
+    );
+    // Non-native combinations remain bindable (e.g. Ctrl+W on Windows).
+    assert!(matches!(
+        wb.record_shortcut_keystroke(
+            "toggle_favorite",
+            "Viewport",
+            "w",
+            false,
+            true,
+            false,
+            false,
+            false
+        ),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+
+    // 7. Keymap import errors are localized strictly by WorkbenchController locale.
+    let oversize = " ".repeat(256 * 1024 + 1);
+    wb.set_resolved_locale(UiLocale::ZhHans);
+    assert!(
+        wb.import_keymap_json(&oversize)
+            .unwrap_err()
+            .contains("体积过大")
+    );
+    assert!(
+        wb.import_keymap_json("{ invalid")
+            .unwrap_err()
+            .contains("格式无效")
+    );
+
+    wb.set_resolved_locale(UiLocale::En);
+    assert!(
+        wb.import_keymap_json(&oversize)
+            .unwrap_err()
+            .contains("too large")
+    );
+    assert!(
+        wb.import_keymap_json("{ invalid")
+            .unwrap_err()
+            .contains("Invalid keymap JSON")
+    );
+
+    let blocked_file = dir.join("blocked-keymap.json");
+    std::fs::write(&blocked_file, "{ broken").unwrap();
+    let mut blocked_wb =
+        WorkbenchController::new(Settings::default(), Keymap::load_from(&blocked_file));
+    blocked_wb.set_resolved_locale(UiLocale::ZhHans);
+    assert!(
+        blocked_wb
+            .import_keymap_json("{}")
+            .unwrap_err()
+            .contains("写入保护")
+    );
+    blocked_wb.set_resolved_locale(UiLocale::En);
+    assert!(
+        blocked_wb
+            .import_keymap_json("{}")
+            .unwrap_err()
+            .contains("write-blocked")
+    );
 }

@@ -29,6 +29,26 @@ pub enum ConflictTarget {
     Other(String),
 }
 
+/// Structured error returned when validating or applying an imported `keymap.json` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeymapImportError {
+    TooLarge,
+    InvalidJson(String),
+    WriteBlocked,
+}
+
+impl std::fmt::Display for KeymapImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("keymap JSON exceeds 256 KiB limit"),
+            Self::InvalidJson(detail) => write!(f, "invalid keymap JSON: {detail}"),
+            Self::WriteBlocked => f.write_str("keymap.json is write-blocked"),
+        }
+    }
+}
+
+impl std::error::Error for KeymapImportError {}
+
 /// Returns the user keymap JSON path (`IRIS_KEYMAP` override or `<data_dir>/keymap.json`).
 pub fn keymap_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("IRIS_KEYMAP") {
@@ -126,7 +146,25 @@ pub fn normalize_gpui_keystroke(
     modifiers_alt: bool,
     modifiers_shift: bool,
 ) -> Option<String> {
-    let is_macos = cfg!(target_os = "macos");
+    normalize_gpui_keystroke_for_os(
+        key,
+        modifiers_cmd,
+        modifiers_ctrl,
+        modifiers_alt,
+        modifiers_shift,
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Host-OS parameterized variant of [`normalize_gpui_keystroke`].
+pub fn normalize_gpui_keystroke_for_os(
+    key: &str,
+    modifiers_cmd: bool,
+    modifiers_ctrl: bool,
+    modifiers_alt: bool,
+    modifiers_shift: bool,
+    is_macos: bool,
+) -> Option<String> {
     let key = if key == " " { "space" } else { key };
     let mut spec = String::new();
     for (on, prefix) in [
@@ -167,6 +205,7 @@ fn normalize_key(raw: &str) -> Option<String> {
         "pgup" => "pageup".into(),
         "pgdn" => "pagedown".into(),
         "del" => "delete".into(),
+        "ins" => "insert".into(),
         "arrowleft" => "left".into(),
         "arrowright" => "right".into(),
         "arrowup" => "up".into(),
@@ -246,6 +285,26 @@ pub fn reserved_shortcut(keystroke: &str) -> Option<&'static str> {
     reserved_for_os(keystroke, cfg!(target_os = "macos"))
 }
 
+/// Whether a chord is an OS window/application lifecycle shortcut (`Cmd+Q/W/M/H` on macOS,
+/// `Alt+F4` on Windows) that must pass through instead of being captured by the shortcut recorder.
+pub fn os_reserved_window_shortcut(keystroke: &str, is_macos: bool) -> Option<&'static str> {
+    let chord = canonicalize_for_host(keystroke, is_macos)?;
+    if is_macos {
+        if chord.cmd && !chord.ctrl && !chord.alt && !chord.shift {
+            return match chord.key.as_str() {
+                "q" => Some("os_quit"),
+                "w" => Some("os_close_window"),
+                "m" => Some("os_minimize"),
+                "h" => Some("os_hide"),
+                _ => None,
+            };
+        }
+    } else if chord.alt && !chord.cmd && !chord.ctrl && !chord.shift && chord.key == "f4" {
+        return Some("os_close_window");
+    }
+    None
+}
+
 fn reserved_for_os(keystroke: &str, is_macos: bool) -> Option<&'static str> {
     let needle = canonicalize_for_host(keystroke, is_macos)?;
     RESERVED_SHORTCUTS.into_iter().find_map(|(key, id)| {
@@ -292,6 +351,7 @@ pub fn format_keystroke_display(spec: &str, is_macos: bool) -> String {
         "escape" | "esc" => "Esc".into(),
         "backspace" => if is_macos { "⌫" } else { "Backspace" }.into(),
         "delete" => if is_macos { "⌦" } else { "Del" }.into(),
+        "insert" => "Ins".into(),
         "tab" => "Tab".into(),
         "pageup" => "PgUp".into(),
         "pagedown" => "PgDn".into(),
@@ -570,13 +630,13 @@ impl Keymap {
     /// duplicate-key and nesting checks) without mutating any state.
     pub fn validate_import_json(
         raw: &str,
-    ) -> Result<(KeymapScheme, BTreeMap<String, String>), String> {
+    ) -> Result<(KeymapScheme, BTreeMap<String, String>), KeymapImportError> {
         const MAX_JSON_BYTES: usize = 256 * 1024;
         if raw.len() > MAX_JSON_BYTES {
-            return Err("快捷键 JSON 体积过大".into());
+            return Err(KeymapImportError::TooLarge);
         }
         let parsed: PersistedKeymap = crate::bounded_json::decode(raw.as_bytes(), MAX_JSON_BYTES)
-            .map_err(|e| format!("JSON 格式无效: {e}"))?;
+            .map_err(|e| KeymapImportError::InvalidJson(e.to_string()))?;
         let mut next = BTreeMap::new();
         for (k, v) in parsed.overrides {
             let k = k.trim();
@@ -602,9 +662,9 @@ impl Keymap {
         &mut self,
         scheme: KeymapScheme,
         overrides: BTreeMap<String, String>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, KeymapImportError> {
         if self.write_blocked {
-            return Err("keymap.json is write-blocked".into());
+            return Err(KeymapImportError::WriteBlocked);
         }
         let count = overrides.len();
         self.scheme = scheme;
@@ -613,7 +673,7 @@ impl Keymap {
         Ok(count)
     }
 
-    pub fn import_json(&mut self, raw: &str) -> Result<usize, String> {
+    pub fn import_json(&mut self, raw: &str) -> Result<usize, KeymapImportError> {
         let (scheme, overrides) = Self::validate_import_json(raw)?;
         self.apply_validated(scheme, overrides)
     }
@@ -704,9 +764,10 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIONS, ConflictTarget, Keymap, KeymapScheme, RESERVED_SHORTCUTS, canonical_binding,
-        canonicalize_for_host, effective_gpui_context, effective_gpui_context_for_os, find_action,
-        format_keystroke_display, normalize_gpui_keystroke, reserved_for_os, safe_while_typing,
+        ACTIONS, ConflictTarget, Keymap, KeymapImportError, KeymapScheme, RESERVED_SHORTCUTS,
+        canonical_binding, canonicalize_for_host, effective_gpui_context,
+        effective_gpui_context_for_os, find_action, format_keystroke_display,
+        normalize_gpui_keystroke, os_reserved_window_shortcut, reserved_for_os, safe_while_typing,
     };
     use crate::test_util::TestDir;
     use std::collections::BTreeMap;
@@ -857,11 +918,18 @@ mod tests {
                 );
             }
         }
+        let load_sub = find_action("load_subtitle").unwrap();
+        for &scheme in KeymapScheme::ALL {
+            let key = load_sub.key_for_scheme(scheme);
+            assert_eq!(load_sub.gpui_contexts(key), &["Viewport && media == video"]);
+        }
         for id in [
+            "cycle_audio",
+            "prev_chapter",
+            "next_chapter",
             "audio_delay_back",
             "audio_delay_forward",
             "audio_delay_reset",
-            "load_subtitle",
         ] {
             let action = find_action(id).unwrap();
             for &scheme in KeymapScheme::ALL {
@@ -886,6 +954,9 @@ mod tests {
             "Ctrl+Shift+O"
         );
         assert_eq!(format_keystroke_display("secondary-shift-o", true), "⇧⌘O");
+        assert_eq!(format_keystroke_display("insert", false), "Ins");
+        assert_eq!(format_keystroke_display("insert", true), "Ins");
+        assert_eq!(format_keystroke_display("ctrl-insert", false), "Ctrl+Ins");
         assert!(find_action("open_folder").is_some());
         assert_eq!(
             normalize_gpui_keystroke(" ", false, false, false, false),
@@ -999,5 +1070,46 @@ mod tests {
         assert_eq!(km2.scheme, KeymapScheme::Iina);
         assert_eq!(km2.effective_key("toggle_loop"), "m");
         assert_eq!(km2.effective_key("toggle_mute"), "");
+
+        // Structured KeymapImportError variants for oversize, invalid JSON, and write-blocked files.
+        let oversize = " ".repeat(256 * 1024 + 1);
+        assert_eq!(
+            Keymap::validate_import_json(&oversize),
+            Err(KeymapImportError::TooLarge)
+        );
+        assert!(matches!(
+            Keymap::validate_import_json("{ invalid"),
+            Err(KeymapImportError::InvalidJson(_))
+        ));
+        let corrupt_file = dir.join("keymap-blocked.json");
+        std::fs::write(&corrupt_file, "{ broken").unwrap();
+        let mut blocked_km = Keymap::load_from(&corrupt_file);
+        assert_eq!(
+            blocked_km.import_json(&exported),
+            Err(KeymapImportError::WriteBlocked)
+        );
+
+        // OS window-lifecycle reserved chords by host OS.
+        for chord in [
+            "cmd-q",
+            "cmd-w",
+            "cmd-m",
+            "cmd-h",
+            "secondary-q",
+            "secondary-w",
+        ] {
+            assert!(
+                os_reserved_window_shortcut(chord, true).is_some(),
+                "{chord}"
+            );
+        }
+        assert_eq!(os_reserved_window_shortcut("ctrl-q", true), None);
+        assert_eq!(os_reserved_window_shortcut("alt-f4", true), None);
+        assert_eq!(
+            os_reserved_window_shortcut("alt-f4", false),
+            Some("os_close_window")
+        );
+        assert_eq!(os_reserved_window_shortcut("secondary-q", false), None);
+        assert_eq!(os_reserved_window_shortcut("secondary-w", false), None);
     }
 }

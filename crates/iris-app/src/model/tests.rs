@@ -1289,6 +1289,15 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
         EofOutcome::SaveAndSettle
     );
 
+    // Removing the currently playing item from the queue preserves queue EOF stepping via gap anchor.
+    app.set_queue_order(QueueOrder::Sequential);
+    assert!(app.remove_queue_uri(&u2));
+    assert_eq!(fire_eof(&mut app, &t2, false), EofOutcome::SaveAndStepNext);
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == u3
+    ));
+
     // Empty queue obeys `settings.on_eof` (`Pause` vs `Next`).
     app.clear_queue();
     assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndSettle);

@@ -208,17 +208,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         for bytes in entries.chunks_exact(layout.entry_size()) {
             let e = layout.entry(bytes);
             match (e.tag, e.ty) {
-                (0x829a, 5) => {
-                    summary.exposure = e.rational(r).map(|s| {
-                        if s >= 1.0 {
-                            format!("{s:.1}s")
-                        } else if s > 0.0 {
-                            format!("1/{:.0}s", 1.0 / s)
-                        } else {
-                            "0s".into()
-                        }
-                    })
-                }
+                (0x829a, 5) => summary.exposure = e.rational(r).map(format_exposure),
                 (0x829d, 5) => summary.aperture = e.rational(r).map(|v| format!("f/{v:.1}")),
                 (0x8827, 3 | 4) => summary.iso = e.integer().and_then(|v| u32::try_from(v).ok()),
                 (0x9003, 2) => {
@@ -249,4 +239,41 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         h.colour = Some(ColourTag::Icc(profile));
     }
     Some(())
+}
+
+fn format_exposure(s: f64) -> String {
+    if !s.is_finite() || s <= 0.0 {
+        return "0s".into();
+    }
+    if s >= 1.0 {
+        return format!("{s:.1}s");
+    }
+    let recip = 1.0 / s;
+    let nearest = recip.round();
+    if s >= 0.4 && !(nearest >= 2.0 && (recip - nearest).abs() < 0.05) {
+        format!("{s:.1}s")
+    } else {
+        format!("1/{nearest:.0}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_exposure;
+
+    #[test]
+    fn shutter_speed_formats_sub_second_stops_accurately() {
+        assert_eq!(format_exposure(0.0), "0s");
+        assert_eq!(format_exposure(-0.5), "0s");
+        assert_eq!(format_exposure(f64::NAN), "0s");
+        assert_eq!(format_exposure(1.0 / 1000.0), "1/1000s");
+        assert_eq!(format_exposure(1.0 / 125.0), "1/125s");
+        assert_eq!(format_exposure(1.0 / 3.0), "1/3s");
+        assert_eq!(format_exposure(0.4), "0.4s");
+        assert_eq!(format_exposure(0.5), "1/2s");
+        assert_eq!(format_exposure(0.6), "0.6s");
+        assert_eq!(format_exposure(0.8), "0.8s");
+        assert_eq!(format_exposure(1.0), "1.0s");
+        assert_eq!(format_exposure(2.5), "2.5s");
+    }
 }

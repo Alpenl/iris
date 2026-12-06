@@ -108,7 +108,7 @@ impl WorkbenchController {
             let count = self
                 .keymap
                 .apply_validated(scheme, overrides)
-                .map_err(BackupError::InvalidKeymap)?;
+                .map_err(|e| BackupError::InvalidKeymap(e.to_string()))?;
             summary.keymap_override_count = Some(count);
             changes.changed = true;
             changes.keymap_changed = true;

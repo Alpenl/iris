@@ -40,6 +40,10 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.kind()
     }
 
+    pub fn is_failed(&self) -> bool {
+        self.session.is_failed()
+    }
+
     pub fn current(&self) -> Option<&'a Path> {
         self.session.current()
     }

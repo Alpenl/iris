@@ -385,11 +385,20 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     ));
     match parse_direct_stream_input("https://stream.example.com/live/index.m3u8", None) {
         DirectStreamTarget::Remote(req) => {
-            assert!(req.is_live);
+            assert!(!req.is_live);
             assert_eq!(req.kind, Kind::Video);
             assert_eq!(req.title, "index.m3u8");
         }
         other => panic!("expected Remote request, got {other:?}"),
+    }
+    for vod_url in [
+        "https://cdn.example.com/olive.mp4",
+        "https://cdn.example.com/deliver.mp4",
+    ] {
+        match parse_direct_stream_input(vod_url, None) {
+            DirectStreamTarget::Remote(req) => assert!(!req.is_live, "{vod_url}"),
+            other => panic!("expected Remote request for {vod_url}, got {other:?}"),
+        }
     }
 
     let mut standalone_q = PlayQueue::new();
@@ -502,7 +511,57 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         2,
         "folders skipped when extending queue from catalog"
     );
-    assert_eq!(rig.catalog.remove_queue_at(0).map(|q| q.uri), Some(u1));
+    assert_eq!(
+        rig.catalog.remove_queue_at(0).map(|q| q.uri),
+        Some(u1.clone())
+    );
+
+    // Non-empty PlayQueue must NOT hijack Prev/Next for unrelated local folders/photos.
+    let other_dir = rig.dir.0.join("PhotoTrip");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let photo_1 = other_dir.join("01.jpg");
+    let photo_2 = other_dir.join("02.jpg");
+    std::fs::write(&photo_1, b"jpg1").unwrap();
+    std::fs::write(&photo_2, b"jpg2").unwrap();
+    let photo_scan = library::scan_local_or_share(&other_dir);
+    let p1_uri = MediaUri::Local(photo_1.clone());
+    let p2_uri = MediaUri::Local(photo_2.clone());
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(other_dir),
+            entries: photo_scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&p1_uri),
+        Some(photo_1.as_path()),
+    );
+    assert!(!rig.catalog.queue().is_empty());
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&p1_uri), 1));
+    match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&p1_uri),
+        1,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),
+        other => panic!("expected local photo step to p2, got {other:?}"),
+    }
+    // Restore original media_dir listing before continuing plugin playlist test.
+    let scan_restore = library::scan_local_or_share(&media_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(media_dir.clone()),
+            entries: scan_restore.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&u1),
+        Some(local_a.as_path()),
+    );
 
     // Plugin playlist takes precedence over local catalog when queue is empty!
     rig.catalog.clear_queue();
