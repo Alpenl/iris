@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import zipfile
 import zlib
 
 sys.dont_write_bytecode = True
@@ -108,12 +109,15 @@ MAX_TRANSLUCENT_ALPHA = 0.99
 
 REQUIRED_UI_JSON_KEYS: tuple[str, ...] = (
     "theme_id",
+    "active_plugin_theme_loaded",
     "chrome_style_pref",
     "effective_chrome_style",
     "directory_open",
     "sidebar_tabs",
     "dock_visible",
     "chrome_visible",
+    "consent_open",
+    "installed_plugins",
     "renders",
     "window",
     "shell",
@@ -142,6 +146,19 @@ REQUIRED_COLOR_KEYS: tuple[str, ...] = (
     "text_dim",
     "accent",
     "danger",
+)
+UI_JSON_COLOR_KEYS: tuple[str, ...] = (
+    "window_bg",
+    "dock_bg",
+    "text",
+    "text_muted",
+    "text_dim",
+    "text_faint",
+    "accent",
+    "accent_text",
+    "danger",
+    "line",
+    "line_strong",
 )
 REQUIRED_PLUGIN_KEYS: tuple[str, ...] = (
     "toolbar_total",
@@ -187,6 +204,49 @@ def hex_to_rgba(value: str) -> tuple[float, float, float, float]:
     b = int(digits[4:6], 16) / 255.0
     a = int(digits[6:8], 16) / 255.0 if len(digits) == 8 else 1.0
     return (r, g, b, a)
+
+
+def normalize_hex_color(value: str, *, force_opaque: bool = False) -> str:
+    """Normalize ``#RRGGBB`` or ``#RRGGBBAA`` to Iris's ``rgba_to_hex`` canonical uppercase form."""
+    if not isinstance(value, str):
+        raise ValueError(f"hex color must be a string, got {type(value).__name__}")
+    trimmed = value.strip()
+    match = _HEX_COLOR_RE.match(trimmed)
+    if not match:
+        raise ValueError(f"invalid hex color {value!r}; expected #RRGGBB or #RRGGBBAA")
+    digits = match.group(1).upper()
+    if len(digits) == 6:
+        return f"#{digits}"
+    if force_opaque or digits[6:8] == "FF":
+        return f"#{digits[:6]}"
+    return f"#{digits}"
+
+
+def check_expected_colors(actual_colors: Any, expected_colors: dict[str, str]) -> list[str]:
+    """Verify every manifest-declared color token in ``expected_colors`` matches ``ui_json.colors``."""
+    if not expected_colors:
+        return []
+    if not isinstance(actual_colors, dict):
+        return [f"colors must be a dict, got {type(actual_colors).__name__}"]
+    errors: list[str] = []
+    for key, expected_raw in expected_colors.items():
+        try:
+            expected_norm = normalize_hex_color(expected_raw, force_opaque=(key == "window_bg"))
+        except ValueError as exc:
+            errors.append(f"invalid expected colors.{key}: {exc}")
+            continue
+        actual_raw = actual_colors.get(key)
+        if actual_raw is None:
+            errors.append(f"colors.{key} missing (expected {expected_norm!r})")
+            continue
+        try:
+            actual_norm = normalize_hex_color(actual_raw)
+        except ValueError as exc:
+            errors.append(f"invalid colors.{key}: {exc}")
+            continue
+        if actual_norm != expected_norm:
+            errors.append(f"colors.{key}={actual_norm!r} != expected {expected_norm!r}")
+    return errors
 
 
 def _linearize_srgb(channel: float) -> float:
@@ -312,6 +372,29 @@ def bounds_within_window(rect: Any, window: Any, *, tolerance: float = 0.0) -> b
     )
 
 
+def bounds_within_rect(inner: Any, outer: Any, *, tolerance: float = 0.0) -> bool:
+    """Return True iff positive-area ``inner`` lies inside positive-area ``outer``."""
+    if not _is_real_number(tolerance) or tolerance < 0.0:
+        raise ValueError(f"tolerance must be a non-negative finite number, got {tolerance!r}")
+    try:
+        a = normalize_rect(inner)
+        b = normalize_rect(outer)
+    except ValueError:
+        return False
+    if a is None or b is None:
+        return False
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+        return False
+    return (
+        ax >= (bx - tolerance)
+        and ay >= (by - tolerance)
+        and (ax + aw) <= (bx + bw + tolerance)
+        and (ay + ah) <= (by + bh + tolerance)
+    )
+
+
 def bounds_overlap(rect_a: Any, rect_b: Any) -> bool:
     """Return True iff two positive-area axis-aligned bounds strictly overlap."""
     try:
@@ -426,6 +509,8 @@ def validate_ui_snapshot(
     expect_empty_state: bool = False,
     expect_dock_visible: bool | None = None,
     expected_theme_id: str | None = None,
+    expect_active_plugin_theme_loaded: bool | None = None,
+    expected_colors: dict[str, str] | None = None,
     expected_chrome_style_pref: str | None = None,
     expected_effective_chrome_style: str | None = None,
     expect_directory_open: bool | None = None,
@@ -481,9 +566,30 @@ def validate_ui_snapshot(
             f"expected effective_chrome_style={expected_effective_chrome_style!r}, got {effective!r}"
         )
 
-    for bool_key in ("directory_open", "dock_visible", "chrome_visible"):
+    for bool_key in (
+        "active_plugin_theme_loaded",
+        "directory_open",
+        "dock_visible",
+        "chrome_visible",
+        "consent_open",
+    ):
         if not isinstance(snapshot[bool_key], bool):
             errors.append(f"{bool_key} must be a bool, got {snapshot[bool_key]!r}")
+
+    if (
+        expect_active_plugin_theme_loaded is not None
+        and snapshot["active_plugin_theme_loaded"] is not expect_active_plugin_theme_loaded
+    ):
+        errors.append(
+            f"expected active_plugin_theme_loaded={expect_active_plugin_theme_loaded!r}, "
+            f"got {snapshot['active_plugin_theme_loaded']!r}"
+        )
+
+    installed_plugins = snapshot["installed_plugins"]
+    if not isinstance(installed_plugins, list) or not all(
+        isinstance(pid, str) and bool(pid.strip()) for pid in installed_plugins
+    ):
+        errors.append(f"installed_plugins must be a list of non-empty strings, got {installed_plugins!r}")
 
     if not _is_non_negative_int(snapshot["renders"]):
         errors.append(f"renders must be a non-negative int, got {snapshot['renders']!r}")
@@ -679,6 +785,12 @@ def validate_ui_snapshot(
                 more_rect, window_size, tolerance=bounds_tolerance
             ):
                 errors.append(f"bounds.more_menu {more_rect!r} outside window {window_size!r}")
+            if dock_rect is not None and not bounds_within_rect(
+                more_rect, dock_rect, tolerance=bounds_tolerance
+            ):
+                errors.append(
+                    f"bounds.more_menu {more_rect!r} lies outside bounds.dock {dock_rect!r}"
+                )
             if settings_rect is not None and bounds_overlap(settings_rect, more_rect):
                 errors.append(
                     f"bounds.settings {settings_rect!r} overlaps bounds.more_menu {more_rect!r}"
@@ -767,6 +879,9 @@ def validate_ui_snapshot(
                             f"expected transparent borderless colors.line alpha == 0.0, got {line_alpha:.3f} ({line_raw!r})"
                         )
 
+        if expected_colors:
+            errors.extend(check_expected_colors(colors, expected_colors))
+
     # 4. Plugin UI slot counts & overlay recovery caps
     plugins = snapshot["plugins"]
     if not isinstance(plugins, dict):
@@ -828,6 +943,7 @@ def validate_reset_appearance_recovery(
         after_snapshot,
         expect_dock_visible=True,
         expected_theme_id="graphite",
+        expect_active_plugin_theme_loaded=False,
         expected_chrome_style_pref="auto",
         expected_effective_chrome_style="standard",
         expected_minimal=False,
@@ -1218,6 +1334,63 @@ def normalized_media_path(path: str | os.PathLike[str]) -> str:
     return text
 
 
+def read_plugin_manifest(artifact: Path) -> dict[str, Any]:
+    """Read ``plugin.json`` from a local plugin directory or ``.irisplugin`` zip archive."""
+    path = Path(artifact)
+    if path.is_dir():
+        manifest_path = path / "plugin.json"
+        if not manifest_path.is_file():
+            raise ValueError(f"plugin manifest not found: {manifest_path}")
+        raw = manifest_path.read_text(encoding="utf-8")
+    elif path.is_file():
+        with zipfile.ZipFile(path) as zf:
+            try:
+                raw = zf.read("plugin.json").decode("utf-8")
+            except KeyError as exc:
+                raise ValueError(f"plugin archive missing plugin.json: {path}") from exc
+    else:
+        raise ValueError(f"plugin artifact does not exist: {path}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid plugin.json in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"plugin.json in {path} must be a JSON object")
+    return data
+
+
+def expected_manifest_theme_colors(artifact: Path) -> dict[str, str]:
+    """Extract canonical expected ``ui_json.colors`` values declared by a theme plugin manifest."""
+    manifest = read_plugin_manifest(artifact)
+    theme = manifest.get("theme")
+    if not isinstance(theme, dict):
+        raise ValueError(f"theme plugin manifest missing 'theme' object: {artifact}")
+    expected: dict[str, str] = {}
+    for key in UI_JSON_COLOR_KEYS:
+        raw = theme.get(key)
+        if raw is not None:
+            expected[key] = normalize_hex_color(raw, force_opaque=(key == "window_bg"))
+    if "window_bg" not in expected:
+        raise ValueError(f"theme plugin manifest missing 'theme.window_bg': {artifact}")
+    return expected
+
+
+def _check_installed_record_file(record_path: Path, expected_plugin_id: str) -> tuple[bool, str]:
+    if not record_path.is_file():
+        return False, f"installed record missing at {record_path}"
+    try:
+        data = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"installed record unreadable at {record_path}: {exc}"
+    if not isinstance(data, dict) or data.get("plugin_id") != expected_plugin_id:
+        actual = repr(data.get("plugin_id")) if isinstance(data, dict) else type(data).__name__
+        return (
+            False,
+            f"installed record at {record_path} has unexpected plugin_id={actual}",
+        )
+    return True, ""
+
+
 def discover_plugin_artifact(
     repo_root: Path,
     dir_name: str,
@@ -1339,6 +1512,7 @@ class IrisHarnessSession:
             dir="/tmp" if sys.platform == "darwin" else None,
         )
         self.private_dir = Path(self.private.name)
+        self.plugins_v2_dir = self.private_dir / "plugins-v2"
         self.endpoint = (
             r"\\.\pipe\iris-" + self.private_dir.name
             if os.name == "nt"
@@ -1359,7 +1533,7 @@ class IrisHarnessSession:
                 IRIS_CONTROL=self.endpoint,
                 IRIS_SETTINGS=str(self.private_dir / "settings.conf"),
                 IRIS_LOG_DIR=str(self.private_dir / "logs"),
-                IRIS_PLUGINS_V2=str(self.private_dir / "plugins-v2"),
+                IRIS_PLUGINS_V2=str(self.plugins_v2_dir),
                 IRIS_TEST_VAULT=str(self.private_dir / "vault.json"),
             )
             for stale_var in (
@@ -1519,27 +1693,123 @@ class IrisHarnessSession:
             time.sleep(0.05)
         raise TimeoutError(f"media failed to load within timeout: {media_path}")
 
+    def _safe_ui_summary(self) -> str:
+        try:
+            self.send("ui")
+            _, line = self.wait_for("[iris/control] ui ", timeout=min(self.timeout, 1.5))
+            return line
+        except Exception as exc:  # noqa: BLE001
+            return f"<unavailable: {exc}>"
+
     def install_dev_plugin(
         self,
         artifact: Path,
         *,
+        expected_plugin_id: str | None = None,
         approve_timeout: float | None = None,
         settle_s: float = 0.25,
-    ) -> None:
+    ) -> str:
+        manifest = read_plugin_manifest(artifact)
+        manifest_id = manifest.get("id")
+        if not isinstance(manifest_id, str) or not manifest_id.strip():
+            raise ValueError(f"plugin manifest missing non-empty 'id': {artifact}")
+        if expected_plugin_id is not None and manifest_id != expected_plugin_id:
+            raise ValueError(
+                f"plugin artifact {artifact} declared id {manifest_id!r}, expected {expected_plugin_id!r}"
+            )
+        plugin_id = manifest_id
+        record_path = self.plugins_v2_dir / "installed" / f"{plugin_id}.json"
+
         self.send(f"plugin_dev_open {artifact}")
         _, line = self.wait_for("[iris/control] plugin_dev_open ")
-        if " failed:" in line:
-            raise RuntimeError(f"plugin_dev_open failed for {artifact}: {line}")
-        deadline = time.perf_counter() + (
-            min(self.timeout, 12.0) if approve_timeout is None else approve_timeout
-        )
+        if " failed:" in line or " ok " not in line:
+            raise RuntimeError(f"plugin_dev_open failed for {plugin_id} ({artifact}): {line}")
+
+        total_timeout = min(self.timeout, 12.0) if approve_timeout is None else approve_timeout
+        deadline = time.perf_counter() + total_timeout
+
+        # 1. Wait until HostConsent is visibly open before sending `key enter` so Enter can never
+        #    leak to background workspace shortcuts (e.g. `cycle_window_size`) and false-pass.
+        consent_opened = False
+        while time.perf_counter() < deadline:
+            snap = self.query_ui_json()
+            if snap.get("consent_open") is True:
+                consent_opened = True
+                break
+            remaining = deadline - time.perf_counter()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
+        if not consent_opened:
+            raise TimeoutError(
+                f"HostConsent review modal never opened (consent_open stayed False) for {plugin_id} "
+                f"({artifact}); last ui: {self._safe_ui_summary()}"
+            )
+
+        # 2. Approve the open consent sheet once, never sending Enter while consent is closed.
+        approved = False
         while time.perf_counter() < deadline:
             if self.send_key("enter"):
-                if settle_s > 0:
-                    time.sleep(settle_s)
-                return
-            time.sleep(0.1)
-        raise TimeoutError(f"HostConsent review modal never accepted 'enter' for {artifact}")
+                approved = True
+                break
+            snap = self.query_ui_json()
+            if snap.get("consent_open") is not True:
+                break
+            remaining = deadline - time.perf_counter()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
+
+        # 3. Wait until HostConsent closes (`consent_open == False`).
+        closed_snap: dict[str, Any] | None = None
+        while time.perf_counter() < deadline:
+            snap = self.query_ui_json()
+            if snap.get("consent_open") is False:
+                closed_snap = snap
+                break
+            remaining = deadline - time.perf_counter()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
+        if closed_snap is None:
+            if not approved:
+                raise TimeoutError(
+                    f"HostConsent review modal remained open and never accepted 'enter' for "
+                    f"{plugin_id} ({artifact}); last ui: {self._safe_ui_summary()}"
+                )
+            raise TimeoutError(
+                f"HostConsent review modal never closed (consent_open stayed True) after 'enter' "
+                f"for {plugin_id} ({artifact}); last ui: {self._safe_ui_summary()}"
+            )
+
+        # 4. Assert BOTH on-disk `plugins-v2/installed/<id>.json` AND `<id>` in `ui_json.installed_plugins`.
+        verify_deadline = min(deadline, time.perf_counter() + min(2.0, total_timeout))
+        snap = closed_snap
+        disk_ok, disk_detail = _check_installed_record_file(record_path, plugin_id)
+        installed_list = snap.get("installed_plugins")
+        host_ok = isinstance(installed_list, list) and plugin_id in installed_list
+        while not (disk_ok and host_ok) and time.perf_counter() < verify_deadline:
+            remaining = verify_deadline - time.perf_counter()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
+            snap = self.query_ui_json()
+            disk_ok, disk_detail = _check_installed_record_file(record_path, plugin_id)
+            installed_list = snap.get("installed_plugins")
+            host_ok = isinstance(installed_list, list) and plugin_id in installed_list
+
+        if not (disk_ok and host_ok):
+            reasons: list[str] = []
+            if not disk_ok:
+                reasons.append(f"disk record check failed ({disk_detail})")
+            if not host_ok:
+                reasons.append(
+                    f"{plugin_id!r} missing from ui_json.installed_plugins={installed_list!r}"
+                )
+            raise RuntimeError(
+                f"plugin install verification failed for {plugin_id} ({artifact}) after consent closed: "
+                f"{'; '.join(reasons)}; last ui: {self._safe_ui_summary()}"
+            )
+
+        if settle_s > 0:
+            time.sleep(settle_s)
+        return plugin_id
 
     def wait_for_toast_clear(self, max_wait: float = 4.0) -> None:
         deadline = time.perf_counter() + max_wait
@@ -1597,18 +1867,43 @@ def _select_theme_with_retry(
     *,
     timeout: float,
     settle_s: float,
+    expect_plugin_theme: bool | None = None,
+    expected_colors: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    is_plugin_theme = (
+        (theme_id not in BUILTIN_THEMES)
+        if expect_plugin_theme is None
+        else expect_plugin_theme
+    )
     deadline = time.perf_counter() + timeout
     last_reply = ""
+    last_mismatch = ""
     while time.perf_counter() < deadline:
         ok, reply = iris.set_theme(theme_id, settle_s=settle_s)
         last_reply = reply
         if ok:
             snap = iris.query_ui_json()
-            if snap.get("theme_id") == theme_id:
+            mismatches: list[str] = []
+            if snap.get("theme_id") != theme_id:
+                mismatches.append(f"theme_id={snap.get('theme_id')!r} != {theme_id!r}")
+            loaded = snap.get("active_plugin_theme_loaded")
+            if loaded is not is_plugin_theme:
+                mismatches.append(
+                    f"active_plugin_theme_loaded={loaded!r} (expected {is_plugin_theme!r})"
+                )
+            if expected_colors:
+                mismatches.extend(check_expected_colors(snap.get("colors"), expected_colors))
+            if not mismatches:
                 return snap
-        time.sleep(0.15)
-    raise RuntimeError(f"failed to activate theme {theme_id!r} within {timeout:.1f}s (last reply: {last_reply})")
+            last_mismatch = "; ".join(mismatches)
+        remaining = deadline - time.perf_counter()
+        if remaining > 0:
+            time.sleep(min(0.15, remaining))
+    detail = f"; last mismatch: {last_mismatch}" if last_mismatch else ""
+    raise RuntimeError(
+        f"failed to activate theme {theme_id!r} within {timeout:.1f}s "
+        f"(last reply: {last_reply}{detail})"
+    )
 
 
 def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1701,6 +1996,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 report["failures"].append("visual_recovery: failed to capture baseline graphite snapshot")
 
         loaded_example_themes: list[ExampleThemeSpec] = []
+        example_theme_colors: dict[str, dict[str, str]] = {}
         theme_load_results: dict[str, Any] = {}
         for spec in EXAMPLE_THEMES:
             artifact = discover_plugin_artifact(repo_root, spec.dir_name, spec.plugin_id, plugins_dir)
@@ -1710,9 +2006,22 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 report["failures"].append(f"example_theme_load: {msg}")
                 continue
             try:
-                iris.install_dev_plugin(artifact, settle_s=resize_settle_s)
-                _select_theme_with_retry(iris, spec.plugin_id, timeout=min(args.timeout, 10.0), settle_s=settle_s)
+                expected_colors = expected_manifest_theme_colors(artifact)
+                iris.install_dev_plugin(
+                    artifact,
+                    expected_plugin_id=spec.plugin_id,
+                    settle_s=resize_settle_s,
+                )
+                _select_theme_with_retry(
+                    iris,
+                    spec.plugin_id,
+                    timeout=min(args.timeout, 10.0),
+                    settle_s=settle_s,
+                    expect_plugin_theme=True,
+                    expected_colors=expected_colors,
+                )
                 loaded_example_themes.append(spec)
+                example_theme_colors[spec.plugin_id] = expected_colors
                 theme_load_results[spec.plugin_id] = {"ok": True, "artifact": str(artifact)}
             except Exception as exc:  # noqa: BLE001
                 theme_load_results[spec.plugin_id] = {"ok": False, "error": str(exc)}
@@ -1725,7 +2034,11 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         watch_stats_info: dict[str, Any] = {"loaded": False, "artifact": None}
         if watch_stats_artifact is not None:
             try:
-                iris.install_dev_plugin(watch_stats_artifact, settle_s=resize_settle_s)
+                iris.install_dev_plugin(
+                    watch_stats_artifact,
+                    expected_plugin_id=WATCH_STATS_PLUGIN_ID,
+                    settle_s=resize_settle_s,
+                )
                 watch_stats_loaded = True
                 watch_stats_info = {"loaded": True, "artifact": str(watch_stats_artifact)}
             except Exception as exc:  # noqa: BLE001
@@ -1756,9 +2069,16 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         for width, height in WINDOW_SIZES:
             iris.resize(width, height, settle_s=resize_settle_s)
             for theme_id, expect_translucent, expect_borderless in sweep_themes:
+                is_plugin_theme = theme_id not in BUILTIN_THEMES
+                expected_colors = example_theme_colors.get(theme_id)
                 try:
                     _select_theme_with_retry(
-                        iris, theme_id, timeout=min(args.timeout, 8.0), settle_s=settle_s
+                        iris,
+                        theme_id,
+                        timeout=min(args.timeout, 8.0),
+                        settle_s=settle_s,
+                        expect_plugin_theme=is_plugin_theme,
+                        expected_colors=expected_colors,
                     )
                 except Exception as exc:  # noqa: BLE001
                     sweep_total += len(CHROME_STYLES)
@@ -1796,6 +2116,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             snap,
                             expect_dock_visible=True,
                             expected_theme_id=theme_id,
+                            expect_active_plugin_theme_loaded=is_plugin_theme,
+                            expected_colors=expected_colors,
                             expected_chrome_style_pref=style,
                             expected_effective_chrome_style=expected_eff,
                             expect_translucent_dock=expect_translucent,
@@ -1849,8 +2171,16 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         slate_loaded = any(spec.plugin_id == "example.slate-minimal" for spec in loaded_example_themes)
         minimal_theme = "example.slate-minimal" if slate_loaded else "graphite"
         minimal_pref = "auto" if slate_loaded else "minimal"
+        minimal_expected_colors = example_theme_colors.get(minimal_theme)
         minimal_errors: list[str] = []
-        _select_theme_with_retry(iris, minimal_theme, timeout=args.timeout, settle_s=settle_s)
+        _select_theme_with_retry(
+            iris,
+            minimal_theme,
+            timeout=args.timeout,
+            settle_s=settle_s,
+            expect_plugin_theme=slate_loaded,
+            expected_colors=minimal_expected_colors,
+        )
         iris.set_chrome_style(minimal_pref, settle_s=settle_s)
         iris.move_mouse(708.0, 890.0)
         iris.move_mouse(720.0, 890.0)
@@ -1871,6 +2201,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 expect_dock_visible=True,
                 expect_directory_open=False,
                 expected_theme_id=minimal_theme,
+                expect_active_plugin_theme_loaded=slate_loaded,
+                expected_colors=minimal_expected_colors,
                 expected_chrome_style_pref=minimal_pref,
                 expected_effective_chrome_style="minimal",
                 expect_translucent_dock=slate_loaded,
@@ -1901,6 +2233,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 expect_dock_visible=True,
                 expect_directory_open=True,
                 expected_theme_id=minimal_theme,
+                expect_active_plugin_theme_loaded=slate_loaded,
+                expected_colors=minimal_expected_colors,
                 expected_chrome_style_pref=minimal_pref,
                 expected_effective_chrome_style="minimal",
                 expect_translucent_dock=slate_loaded,

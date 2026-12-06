@@ -146,6 +146,7 @@ fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
 
 struct UiJsonInput<'a> {
     theme_id: &'a str,
+    active_plugin_theme_loaded: bool,
     chrome_style_pref: ChromeStylePreference,
     effective_chrome_style: ResolvedChromeStyle,
     shell: EffectiveShellConfig,
@@ -157,6 +158,8 @@ struct UiJsonInput<'a> {
     sidebar_tabs: &'a [SidebarMode],
     dock_visible: bool,
     chrome_visible: bool,
+    consent_open: bool,
+    installed_plugins: &'a [String],
     renders: u64,
     window_w: f32,
     window_h: f32,
@@ -184,18 +187,28 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         .map(|tab| json_escape(sidebar_mode_str(*tab)))
         .collect::<Vec<_>>()
         .join(",");
+    let installed_plugins_json = input
+        .installed_plugins
+        .iter()
+        .map(String::as_str)
+        .map(json_escape)
+        .collect::<Vec<_>>()
+        .join(",");
     let t = input.tokens;
     let s = input.shell;
     let minimal = s.chrome_style == ResolvedChromeStyle::Minimal;
     format!(
-        "{{\"theme_id\":{},\"chrome_style_pref\":{},\"effective_chrome_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"minimal\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
+        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"chrome_style_pref\":{},\"effective_chrome_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"minimal\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
         json_escape(public_theme_id),
+        input.active_plugin_theme_loaded,
         json_escape(chrome_style_pref_str(input.chrome_style_pref)),
         json_escape(resolved_chrome_style_str(input.effective_chrome_style)),
         input.directory_open,
         tabs_json,
         input.dock_visible,
         input.chrome_visible,
+        input.consent_open,
+        installed_plugins_json,
         input.renders,
         input.window_w,
         input.window_h,
@@ -310,7 +323,7 @@ impl WindowShell {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
                 eprintln!(
-                    "[iris/control] ui style_pref={:?} style={:?} tb_mode={:?} dock_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} sources={} osd={:?} toast={:?}",
+                    "[iris/control] ui style_pref={:?} style={:?} tb_mode={:?} dock_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
                     snap.chrome_style_pref,
                     snap.effective_chrome_style,
                     shell.titlebar,
@@ -333,6 +346,7 @@ impl WindowShell {
                     self.chrome.titlebar_hover,
                     self.overlays.context_menu.is_some(),
                     snap.modal_open,
+                    snap.consent_open,
                     snap.sources_len,
                     self.chrome.osd,
                     self.chrome.toast,
@@ -368,6 +382,7 @@ impl WindowShell {
                 };
                 let json = format_ui_json(&UiJsonInput {
                     theme_id: snap.theme_id,
+                    active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
                     chrome_style_pref: snap.chrome_style_pref,
                     effective_chrome_style: snap.effective_chrome_style,
                     shell,
@@ -379,6 +394,8 @@ impl WindowShell {
                     sidebar_tabs: &snap.sidebar_tabs,
                     dock_visible,
                     chrome_visible: self.chrome_shown(),
+                    consent_open: snap.consent_open,
+                    installed_plugins: &snap.installed_plugins,
                     renders: self.chrome.render_count.get(),
                     window_w: f32::from(vp_size.width),
                     window_h: f32::from(vp_size.height),
@@ -528,6 +545,7 @@ mod tests {
     fn format_ui_json_emits_single_line_contract_payload_including_shell_state() {
         let json = format_ui_json(&UiJsonInput {
             theme_id: "plugin:example.cinema-ui",
+            active_plugin_theme_loaded: true,
             chrome_style_pref: ChromeStylePreference::Auto,
             effective_chrome_style: ResolvedChromeStyle::Floating,
             shell: EffectiveShellConfig::preset(ResolvedChromeStyle::Floating),
@@ -539,6 +557,8 @@ mod tests {
             sidebar_tabs: &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue],
             dock_visible: false,
             chrome_visible: true,
+            consent_open: true,
+            installed_plugins: &["example.cinema-ui".to_owned(), "iris.guides".to_owned()],
             renders: 7,
             window_w: 1440.0,
             window_h: 900.0,
@@ -562,9 +582,12 @@ mod tests {
         });
         assert!(!json.contains('\n'));
         assert!(json.contains("\"theme_id\":\"example.cinema-ui\""));
+        assert!(json.contains("\"active_plugin_theme_loaded\":true"));
         assert!(json.contains("\"chrome_style_pref\":\"auto\""));
         assert!(json.contains("\"effective_chrome_style\":\"floating\""));
         assert!(json.contains("\"sidebar_tabs\":[\"files\",\"sources\",\"queue\"]"));
+        assert!(json.contains("\"consent_open\":true"));
+        assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
         assert!(json.contains("\"toolbar_total\":6,\"toolbar_visible\":4"));
         assert!(json.contains("\"minimal\":false"));
@@ -573,6 +596,7 @@ mod tests {
 
         let min_json = format_ui_json(&UiJsonInput {
             theme_id: "graphite",
+            active_plugin_theme_loaded: false,
             chrome_style_pref: ChromeStylePreference::Minimal,
             effective_chrome_style: ResolvedChromeStyle::Minimal,
             shell: EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal),
@@ -584,6 +608,8 @@ mod tests {
             sidebar_tabs: &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue],
             dock_visible: false,
             chrome_visible: false,
+            consent_open: false,
+            installed_plugins: &[],
             renders: 9,
             window_w: 1280.0,
             window_h: 800.0,
@@ -603,6 +629,9 @@ mod tests {
             timed_cues: 0,
         });
         assert!(!min_json.contains('\n'));
+        assert!(min_json.contains("\"active_plugin_theme_loaded\":false"));
+        assert!(min_json.contains("\"consent_open\":false"));
+        assert!(min_json.contains("\"installed_plugins\":[]"));
         assert!(min_json.contains("\"effective_chrome_style\":\"minimal\""));
         assert!(min_json.contains("\"minimal\":true"));
         assert!(min_json.contains("\"titlebar_mode\":\"hidden\""));
