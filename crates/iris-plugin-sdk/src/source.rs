@@ -10,7 +10,9 @@ use iris_api::{
             BreadcrumbItem, EntryActionSpec, PlaylistEntry, ResolvedMedia, SourceEntry,
             SourceFilter, SourcePage,
         },
-        stream::{Attachment, ManifestFormat, StreamContext, StreamSource, StreamSpec},
+        stream::{
+            Attachment, ByteIdentity, ManifestFormat, StreamContext, StreamSource, StreamSpec,
+        },
     },
 };
 
@@ -378,9 +380,23 @@ impl StreamBuilder {
     }
 
     /// Appends a fallback URL when the stream uses `StreamSource::DirectHttp`.
+    ///
+    /// The host requires a verified [`ByteIdentity`] (set via [`Self::byte_identity`])
+    /// whenever `fallback_urls` is non-empty; otherwise `ResolveStream` is rejected
+    /// with [`ErrorCode::InvalidArgument`].
     pub fn fallback_url(mut self, resource: RemoteResource) -> Self {
         if let StreamSource::DirectHttp { fallback_urls, .. } = &mut self.media.stream.source {
             fallback_urls.push(resource);
+        }
+        self
+    }
+
+    /// Attaches a chunk-hash [`ByteIdentity`] when the stream uses `StreamSource::DirectHttp`.
+    ///
+    /// Required whenever one or more fallback URLs are configured via [`Self::fallback_url`].
+    pub fn byte_identity(mut self, identity: ByteIdentity) -> Self {
+        if let StreamSource::DirectHttp { identity: slot, .. } = &mut self.media.stream.source {
+            *slot = Some(identity);
         }
         self
     }
@@ -545,6 +561,11 @@ mod tests {
             headers: Vec::new(),
             origin_grant: None,
         })
+        .byte_identity(iris_api::v2::stream::ByteIdentity {
+            size: iris_api::v2::WireU64(65536),
+            chunk_bytes: 65536,
+            hashes: Id(11),
+        })
         .start_position(30.0)
         .chapters(vec![iris_api::v2::enhance::Chapter {
             start_ms: iris_api::v2::WireU64(0),
@@ -553,5 +574,17 @@ mod tests {
         .build();
         assert_eq!(direct.start_position_secs, Some(30.0));
         assert_eq!(direct.chapters.len(), 1);
+        assert!(matches!(
+            direct.stream.source,
+            iris_api::v2::stream::StreamSource::DirectHttp {
+                ref fallback_urls,
+                identity: Some(iris_api::v2::stream::ByteIdentity {
+                    size: iris_api::v2::WireU64(65536),
+                    chunk_bytes: 65536,
+                    hashes: Id(11),
+                }),
+                ..
+            } if fallback_urls.len() == 1
+        ));
     }
 }

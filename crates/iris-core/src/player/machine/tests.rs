@@ -66,6 +66,7 @@ fn scoped_playback(
         is_live: false,
         photo: None,
         attachments,
+        chapters: None,
         stream,
     })
 }
@@ -99,6 +100,7 @@ fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
                 default: true,
                 audio: false,
             }],
+            pending_chapters: None,
         },
         false,
     );
@@ -133,6 +135,7 @@ fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
         OpeningTransport::PluginScoped {
             playback: pb2,
             pending_tracks: tracks2,
+            pending_chapters: None,
         },
         false,
     );
@@ -333,6 +336,7 @@ fn deferred_local_subtitles_reject_non_unicode_synchronously_and_flush_after_las
         OpeningTransport::PluginScoped {
             playback: pb,
             pending_tracks: tracks,
+            pending_chapters: None,
         },
         false,
     );
@@ -412,6 +416,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
         OpeningTransport::PluginScoped {
             playback: pb,
             pending_tracks: Vec::new(),
+            pending_chapters: None,
         },
         false,
     );
@@ -902,6 +907,7 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
         is_live: true,
         photo: None,
         attachments: Vec::new(),
+        chapters: None,
         stream,
     });
     machine.begin_load(
@@ -911,6 +917,7 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
         OpeningTransport::PluginScoped {
             playback: pb,
             pending_tracks: Vec::new(),
+            pending_chapters: None,
         },
         false,
     );
@@ -1022,4 +1029,91 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     assert!(machine.source.is_failed());
     machine.transition_to_idle(false);
     assert!(!machine.source.is_failed());
+}
+
+#[test]
+fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_error() {
+    use crate::player::model::Chapter;
+
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let stream = Arc::new(FakeScopedStream::default());
+    let chapters = vec![
+        Chapter {
+            title: "Intro".into(),
+            time: 0.0,
+        },
+        Chapter {
+            title: "Main".into(),
+            time: 30.0,
+        },
+    ];
+    let pb = scoped_playback(stream, Vec::new());
+    machine.begin_load(
+        20,
+        identity("iris-plugin://p/s/ch", Kind::Video),
+        false,
+        OpeningTransport::PluginScoped {
+            playback: pb.clone(),
+            pending_tracks: Vec::new(),
+            pending_chapters: Some(("inst-a".into(), chapters.clone())),
+        },
+        false,
+    );
+    assert!(!machine.state.loaded);
+    assert!(machine.state.chapters.is_empty());
+
+    let (ops, _) = machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
+    assert!(machine.state.loaded);
+    assert_eq!(machine.state.chapters, chapters);
+    assert_eq!(machine.state.current_chapter, 0);
+    assert!(ops.contains(&MpvOp::InstallTimelineOwner("inst-a".into())));
+    // Initial deferred refresh skips RefreshChapters so native chapter-list cannot clobber them.
+    let refresh = machine.take_deferred_refresh_ops();
+    assert_eq!(refresh, vec![MpvOp::RefreshTracks]);
+
+    // Opening-state Error preserves pending_chapters inside FailedEnhancements.timeline.
+    machine.begin_load(
+        21,
+        identity("iris-plugin://p/s/ch2", Kind::Video),
+        false,
+        OpeningTransport::PluginScoped {
+            playback: pb.clone(),
+            pending_tracks: Vec::new(),
+            pending_chapters: Some(("inst-b".into(), chapters.clone())),
+        },
+        false,
+    );
+    machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());
+    machine.attach_failed_enhancements(Default::default());
+    assert!(matches!(
+        &machine.source,
+        MediaSourceState::Failed { enhancements, .. }
+            if enhancements.timeline.as_ref().is_some_and(|(o, c)| o == "inst-b" && c.len() == 2)
+    ));
+
+    // >1000 chapters are ignored defensively even if passed directly to PlayerMachine.
+    let too_many: Vec<Chapter> = (0..1001)
+        .map(|i| Chapter {
+            title: format!("Ch {i}"),
+            time: i as f64,
+        })
+        .collect();
+    machine.begin_load(
+        22,
+        identity("iris-plugin://p/s/ch3", Kind::Video),
+        false,
+        OpeningTransport::PluginScoped {
+            playback: pb,
+            pending_tracks: Vec::new(),
+            pending_chapters: Some(("inst-c".into(), too_many)),
+        },
+        false,
+    );
+    let (ops_over, _) = machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
+    assert!(machine.state.chapters.is_empty());
+    assert!(
+        !ops_over
+            .iter()
+            .any(|op| matches!(op, MpvOp::InstallTimelineOwner(_)))
+    );
 }

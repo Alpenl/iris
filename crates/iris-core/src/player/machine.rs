@@ -40,6 +40,7 @@ pub(in crate::player) enum MpvOp {
     QueryDurationIfMissing,
     RefreshTracks,
     RefreshChapters,
+    InstallTimelineOwner(String),
     LogLoaded,
     LogError(i32),
 }
@@ -83,6 +84,7 @@ pub(in crate::player) enum OpeningTransport {
     PluginScoped {
         playback: Arc<ScopedPlayback>,
         pending_tracks: Vec<ScopedAttachment>,
+        pending_chapters: Option<(String, Vec<Chapter>)>,
     },
 }
 
@@ -582,7 +584,11 @@ impl PlayerMachine {
                         eof_paused,
                     }
                 }
-                OpeningTransport::PluginScoped { playback, .. } => {
+                OpeningTransport::PluginScoped {
+                    playback,
+                    pending_chapters,
+                    ..
+                } => {
                     if playback.stream.is_cancelled() {
                         playback.stream.stop();
                         MediaSourceState::Idle { eof_paused }
@@ -590,7 +596,10 @@ impl PlayerMachine {
                         MediaSourceState::Failed {
                             identity,
                             transport: FailedTransport::PluginScoped { playback },
-                            enhancements,
+                            enhancements: FailedEnhancements {
+                                timeline: enhancements.timeline.or(pending_chapters),
+                                ..enhancements
+                            },
                             eof_paused,
                         }
                     }
@@ -648,7 +657,11 @@ impl PlayerMachine {
 
     pub fn attach_failed_enhancements(&mut self, next: FailedEnhancements) {
         if let MediaSourceState::Failed { enhancements, .. } = &mut self.source {
+            let preserved_timeline = enhancements.timeline.take();
             *enhancements = next;
+            if enhancements.timeline.is_none() {
+                enhancements.timeline = preserved_timeline;
+            }
         }
     }
 
@@ -657,6 +670,7 @@ impl PlayerMachine {
     pub fn promote_opening_to_loaded(&mut self) -> (Vec<MpvOp>, Vec<Arc<dyn ExternalTrack>>) {
         let mut ops = vec![MpvOp::SyncVideoParams, MpvOp::QueryDurationIfMissing];
         let mut reattach = Vec::new();
+        let mut installed_chapters = false;
 
         let prev = std::mem::take(&mut self.source);
         self.source = match prev {
@@ -683,6 +697,7 @@ impl PlayerMachine {
                     OpeningTransport::PluginScoped {
                         playback,
                         pending_tracks,
+                        pending_chapters,
                     } => {
                         let mut in_flight_adds = BTreeSet::new();
                         if !pending_tracks.is_empty() {
@@ -705,6 +720,19 @@ impl PlayerMachine {
                                 }
                             }
                         }
+                        if let Some((owner, chapters)) = pending_chapters
+                            && super::enhance::validate_plugin_chapters(&chapters).is_ok()
+                        {
+                            self.state.chapters = chapters;
+                            self.state.current_chapter = self
+                                .state
+                                .chapters
+                                .iter()
+                                .rposition(|c| c.time <= self.state.time_pos)
+                                .map_or(-1, |v| v as i64);
+                            installed_chapters = true;
+                            ops.push(MpvOp::InstallTimelineOwner(owner));
+                        }
                         LoadedTransport::PluginScoped {
                             playback,
                             in_flight_adds,
@@ -718,7 +746,7 @@ impl PlayerMachine {
                     deferred_local_subs: Vec::new(),
                     dirty: DirtyFlags {
                         tracks: true,
-                        chapters: true,
+                        chapters: !installed_chapters,
                     },
                     eof_paused,
                 }

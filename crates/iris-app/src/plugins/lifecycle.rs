@@ -282,7 +282,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if !enabled {
-            out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None));
+            out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None, now));
             push_reset_thumbnails(&mut out);
         }
         let snap = self.playback_snapshot(ctx.player, ctx.store);
@@ -310,7 +310,7 @@ impl PluginController {
             );
             return (true, out);
         }
-        out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None));
+        out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None, now));
         push_reset_thumbnails(&mut out);
         self.window.dismiss_modal(id);
         let report = self.window.uninstall(id, keep_data);
@@ -325,7 +325,7 @@ impl PluginController {
         disabled_plugins: &[String],
         now: Instant,
     ) -> (Vec<String>, PluginBatchOutcome) {
-        let mut out = self.cleanup_playback_ref(&mut ctx, None, None);
+        let mut out = self.cleanup_playback_ref(&mut ctx, None, None, now);
         push_reset_thumbnails(&mut out);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.reload_with_snapshot(disabled_plugins, snap);
@@ -356,7 +356,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if action == SourceManageAction::Remove {
-            out.merge(self.cleanup_playback_ref(&mut ctx, Some(plugin_id), Some(source_id)));
+            out.merge(self.cleanup_playback_ref(&mut ctx, Some(plugin_id), Some(source_id), now));
             if matches!(
                 &*ctx.active_source,
                 ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id && ps.source_id == source_id
@@ -421,7 +421,7 @@ impl PluginController {
                     settings,
                     active_source,
                 };
-                out.merge(self.cleanup_playback_ref(&mut ctx, Some(pid), None));
+                out.merge(self.cleanup_playback_ref(&mut ctx, Some(pid), None, now));
                 let snap = self.playback_snapshot(ctx.player, ctx.store);
                 let report = self.window.set_enabled_with_snapshot(pid, false, snap);
                 out.merge(self.apply_poll_report_ref(&mut ctx, report, now));

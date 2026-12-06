@@ -161,6 +161,11 @@ impl Session {
                     self.refresh_chapters();
                     Ok(())
                 }
+                MpvOp::InstallTimelineOwner(owner) => {
+                    self.enhancements.timeline_owner = Some(owner);
+                    self.update_plugin_chapter();
+                    Ok(())
+                }
                 MpvOp::LogLoaded => {
                     let video_codec = self
                         .mpv
@@ -358,6 +363,7 @@ impl Session {
                 }
             }
         }
+        self.update_plugin_chapter();
         let live_ops = self.machine.sync_queried_live_state(None, queried_seekable);
         let _ = self.run_ops(live_ops);
         let sub_ops = self.machine.drain_deferred_local_subs(

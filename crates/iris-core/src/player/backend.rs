@@ -469,12 +469,23 @@ impl Session {
             .monitor_lut
             .clone()
             .or_else(|| err_lut.and_then(|w| w.upgrade()));
+        let pending_opening_timeline = match &self.machine.source {
+            MediaSourceState::Opening {
+                transport:
+                    OpeningTransport::PluginScoped {
+                        pending_chapters, ..
+                    },
+                ..
+            } => pending_chapters.clone(),
+            _ => None,
+        };
         let saved_timeline = self
             .enhancements
             .timeline_owner
             .clone()
             .map(|owner| (owner, self.machine.state.chapters.clone()))
-            .or(err_timeline);
+            .or(err_timeline)
+            .or(pending_opening_timeline);
         let mut saved_plugin_tracks = self.enhancements.tracks.snapshot_wanted_live();
         if saved_plugin_tracks.is_empty() {
             saved_plugin_tracks = err_tracks

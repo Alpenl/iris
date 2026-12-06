@@ -9,7 +9,7 @@ use iris_api::StreamVariant;
 use iris_api::v2::{
     Capability, ErrorCode, Id,
     enhance::{HeatRange, SkipRange},
-    source::{PlaylistEntry, SourceEntry, SourceFilter},
+    source::{BreadcrumbItem, PlaylistEntry, SourceEntry, SourceFilter},
 };
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::media_uri::MediaUri;
@@ -34,6 +34,7 @@ pub struct PluginSourceView {
     pub folder_id: Option<String>,
     pub parent_id: Option<String>,
     pub title: String,
+    pub breadcrumbs: Vec<BreadcrumbItem>,
     pub next_page: Option<String>,
     pub authenticated: bool,
     pub auth_hint: Option<String>,

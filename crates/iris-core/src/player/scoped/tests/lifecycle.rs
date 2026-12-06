@@ -185,6 +185,7 @@ fn release_scoped_stops_plugin_stream_once_and_detaches_event_pump() {
         is_live: false,
         photo: None,
         attachments: Vec::new(),
+        chapters: None,
         stream: stream.clone(),
     });
     session
@@ -211,6 +212,7 @@ fn release_scoped_stops_plugin_stream_once_and_detaches_event_pump() {
                 default: true,
                 audio: false,
             }],
+            pending_chapters: None,
         },
         false,
     );
@@ -260,6 +262,7 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
         is_live: false,
         photo: None,
         attachments: Vec::new(),
+        chapters: None,
         stream,
     });
     let mut session = Session::new_headless(true).unwrap();
@@ -379,6 +382,7 @@ fn gpu_reset_reopen_of_plugin_scoped_does_not_advance_seek_and_clears_cancelled(
         is_live: false,
         photo: None,
         attachments: Vec::new(),
+        chapters: None,
         stream: stream.clone(),
     });
     let uri = MediaUri::Plugin {
@@ -537,6 +541,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
         is_live: false,
         photo: None,
         attachments: Vec::new(),
+        chapters: None,
         stream,
     });
     session
@@ -610,6 +615,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
             default: true,
             audio: false,
         }],
+        chapters: None,
         stream,
     });
 
@@ -752,6 +758,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         is_live: false,
         photo: None,
         attachments: Vec::new(),
+        chapters: None,
         stream: stream.clone(),
     });
     let uri = MediaUri::Plugin {
@@ -922,5 +929,105 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         );
         thread::sleep(Duration::from_millis(10));
     }
+    session.shutdown();
+}
+
+#[test]
+fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_loaded() {
+    let video = format!(
+        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+        "FRAME\nxxxxxx".repeat(40)
+    )
+    .into_bytes();
+    let video_server = LoopbackAssetServer::start(video);
+    let stream = Arc::new(TestStream::new(video_server.url.clone()));
+    let settings = Settings::default();
+    let uri = MediaUri::Plugin {
+        plugin_id: "stub".into(),
+        source_id: "src".into(),
+        entry_id: "ch".into(),
+    };
+    let mut session = Session::new_headless(true).unwrap();
+    let mut events = session.events().unwrap();
+
+    // >1000 chapters must be rejected up front before touching mpv.
+    let too_many: Vec<Chapter> = (0..1001)
+        .map(|i| Chapter {
+            title: format!("Ch {i}"),
+            time: i as f64,
+        })
+        .collect();
+    let oversized = Arc::new(ScopedPlayback {
+        url: video_server.url.clone(),
+        profile: None,
+        kind: Kind::Video,
+        title: "Too Many Chapters".into(),
+        is_live: false,
+        photo: None,
+        attachments: Vec::new(),
+        chapters: Some(("stub-inst".into(), too_many)),
+        stream: stream.clone(),
+    });
+    assert!(
+        session
+            .open_scoped(oversized, uri.clone(), &settings, 0.)
+            .is_err()
+    );
+
+    // Valid chapters survive open_scoped -> Loaded -> flush_deferred -> ChaptersChanged.
+    let valid = Arc::new(ScopedPlayback {
+        url: video_server.url.clone(),
+        profile: None,
+        kind: Kind::Video,
+        title: "Chaptered Scoped".into(),
+        is_live: false,
+        photo: None,
+        attachments: Vec::new(),
+        chapters: Some((
+            "stub-inst".into(),
+            vec![
+                Chapter {
+                    title: "Intro".into(),
+                    time: 0.,
+                },
+                Chapter {
+                    title: "Body".into(),
+                    time: 1.5,
+                },
+            ],
+        )),
+        stream,
+    });
+    session.open_scoped(valid, uri, &settings, 0.).unwrap();
+    assert!(!session.state().loaded);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !session.state().loaded {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "chaptered scoped video never loaded"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    session.flush_deferred();
+    session.apply(&SessionEvent::ChaptersChanged);
+    session.flush_deferred();
+    assert_eq!(
+        session.enhancements.timeline_owner.as_deref(),
+        Some("stub-inst")
+    );
+    assert_eq!(session.state().chapters.len(), 2);
+    assert_eq!(session.state().chapters[0].title, "Intro");
+    assert_eq!(session.state().chapters[1].title, "Body");
+    assert_eq!(session.state().current_chapter, 0);
+
+    // Revoking owner drops plugin timeline ownership and reloads native chapters on flush.
+    session.revoke_plugin_tracks("stub-inst");
+    session.flush_deferred();
+    assert!(session.enhancements.timeline_owner.is_none());
+    assert!(session.state().chapters.is_empty());
     session.shutdown();
 }

@@ -1,7 +1,7 @@
 use crate::actor::Update;
 use crate::hub::Binding;
 use iris_api::{
-    OverlayNode, PluginModal, SidebarPanel, StatusBadge, ToolbarButton, UiThemeSpec,
+    Color, OverlayNode, PluginModal, SidebarPanel, StatusBadge, ToolbarButton, UiThemeSpec,
     v2::{Capability, HostCommand},
 };
 use std::sync::Arc;
@@ -122,7 +122,7 @@ impl Slots {
         self.overlay.take().is_some()
     }
     pub(crate) fn has_opaque_cover(&self) -> bool {
-        self.overlay().iter().any(is_opaque_cover_node)
+        has_opaque_cover_nodes(self.overlay())
     }
     pub(crate) fn modal(&self) -> Option<&PluginModal> {
         match self.modal.as_ref()?.command() {
@@ -312,21 +312,416 @@ impl Slots {
     }
 }
 
-/// Detects an opaque viewport-covering overlay primitive (`w * h > 0.65 && fill && opacity > 0.75`)
-/// so the `ResetAppearance` escape net can disable hijacking overlay plugins without touching
-/// benign wireframe guides.
+const OPAQUE_COVER_AREA_THRESHOLD: f32 = 0.65;
+const OPAQUE_COVER_OPACITY_THRESHOLD: f32 = 0.75;
+const OPAQUE_COVER_GRID_N: usize = 32;
+
+fn effective_fill_alpha(color: &Color, opacity: f32) -> f32 {
+    if !opacity.is_finite() || opacity <= 0.0 {
+        return 0.0;
+    }
+    let color_alpha = match color {
+        Color::Hex(hex) if hex.len() == 9 => {
+            u8::from_str_radix(&hex[7..9], 16).map_or(1.0, |a| f32::from(a) / 255.0)
+        }
+        Color::Hex(hex) if hex.len() == 5 => {
+            u8::from_str_radix(&hex[4..5], 16).map_or(1.0, |a| f32::from(a * 17) / 255.0)
+        }
+        _ => 1.0,
+    };
+    (color_alpha * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn clamped_polygon_area(points: &[(f32, f32)]) -> f32 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..points.len() {
+        let (x1, y1) = points[i];
+        let (x2, y2) = points[(i + 1) % points.len()];
+        let x1 = f64::from(clamp01(x1));
+        let y1 = f64::from(clamp01(y1));
+        let x2 = f64::from(clamp01(x2));
+        let y2 = f64::from(clamp01(y2));
+        sum += x1 * y2 - x2 * y1;
+    }
+    (sum.abs() * 0.5) as f32
+}
+
+fn point_in_polygon(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut winding = 0i32;
+    for i in 0..n {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % n];
+        if y1 <= py {
+            if y2 > py && ((x2 - x1) * (py - y1) - (px - x1) * (y2 - y1)) > 0.0 {
+                winding += 1;
+            }
+        } else if y2 <= py && ((x2 - x1) * (py - y1) - (px - x1) * (y2 - y1)) < 0.0 {
+            winding -= 1;
+        }
+    }
+    winding != 0
+}
+
+fn composite_rect(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let keep = 1.0 - alpha;
+    let n = OPAQUE_COVER_GRID_N as f32;
+    for row in 0..OPAQUE_COVER_GRID_N {
+        let cy = (row as f32 + 0.5) / n;
+        if cy < y0 || cy > y1 {
+            continue;
+        }
+        let base = row * OPAQUE_COVER_GRID_N;
+        for col in 0..OPAQUE_COVER_GRID_N {
+            let cx = (col as f32 + 0.5) / n;
+            if cx >= x0 && cx <= x1 {
+                transmittance[base + col] *= keep;
+            }
+        }
+    }
+}
+
+/// Detects a single opaque viewport-covering overlay primitive (`area > 0.65 && opacity > 0.75`).
 pub(crate) fn is_opaque_cover_node(node: &OverlayNode) -> bool {
     match node {
         OverlayNode::Box {
+            x,
+            y,
             w,
             h,
-            fill,
+            fill: Some(fill),
             opacity,
             ..
-        } => fill.is_some() && (*w * *h) > 0.65 && *opacity > 0.75,
+        } => {
+            let x0 = clamp01(*x);
+            let y0 = clamp01(*y);
+            let x1 = clamp01(x0 + clamp01(*w));
+            let y1 = clamp01(y0 + clamp01(*h));
+            let area = (x1 - x0) * (y1 - y0);
+            area > OPAQUE_COVER_AREA_THRESHOLD
+                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
+        }
         OverlayNode::Circle {
-            r, fill, opacity, ..
-        } => fill.is_some() && (std::f32::consts::PI * *r * *r) > 0.65 && *opacity > 0.75,
+            x,
+            y,
+            r,
+            fill: Some(fill),
+            opacity,
+            ..
+        } => {
+            let cx = clamp01(*x);
+            let cy = clamp01(*y);
+            let rn = clamp01(*r);
+            cx - rn >= 0.0
+                && cx + rn <= 1.0
+                && cy - rn >= 0.0
+                && cy + rn <= 1.0
+                && (std::f32::consts::PI * rn * rn) > OPAQUE_COVER_AREA_THRESHOLD
+                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
+        }
+        OverlayNode::Polyline {
+            points,
+            fill: Some(fill),
+            opacity,
+            ..
+        } => {
+            points.len() >= 3
+                && clamped_polygon_area(points) > OPAQUE_COVER_AREA_THRESHOLD
+                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
+        }
         _ => false,
+    }
+}
+
+/// Detects aggregate/composited opaque viewport coverage (`effective_opacity > 0.75` over
+/// `> 65%` of `[0, 1] x [0, 1]`) across filled `Box`, `Circle`, `Polyline`, and `Bars`
+/// primitives so tiled, stacked, or polygon covers cannot bypass the `ResetAppearance` escape net.
+pub(crate) fn has_opaque_cover_nodes(nodes: &[OverlayNode]) -> bool {
+    has_opaque_cover_iter(nodes.iter())
+}
+
+pub(crate) fn has_opaque_cover_node_refs(nodes: &[&OverlayNode]) -> bool {
+    has_opaque_cover_iter(nodes.iter().copied())
+}
+
+fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clone) -> bool {
+    let mut has_filled = false;
+    for node in nodes.clone() {
+        if is_opaque_cover_node(node) {
+            return true;
+        }
+        has_filled |= match node {
+            OverlayNode::Box { fill: Some(_), .. }
+            | OverlayNode::Circle { fill: Some(_), .. }
+            | OverlayNode::Bars { .. } => true,
+            OverlayNode::Polyline {
+                fill: Some(_),
+                points,
+                ..
+            } => points.len() >= 3,
+            _ => false,
+        };
+    }
+    if !has_filled {
+        return false;
+    }
+
+    let mut transmittance = [1.0_f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N];
+    let n = OPAQUE_COVER_GRID_N as f32;
+    for node in nodes {
+        match node {
+            OverlayNode::Box {
+                x,
+                y,
+                w,
+                h,
+                fill: Some(fill),
+                opacity,
+                ..
+            } => {
+                let alpha = effective_fill_alpha(fill, *opacity);
+                let x0 = clamp01(*x);
+                let y0 = clamp01(*y);
+                let x1 = clamp01(x0 + clamp01(*w));
+                let y1 = clamp01(y0 + clamp01(*h));
+                composite_rect(&mut transmittance, x0, y0, x1, y1, alpha);
+            }
+            OverlayNode::Circle {
+                x,
+                y,
+                r,
+                fill: Some(fill),
+                opacity,
+                ..
+            } => {
+                let alpha = effective_fill_alpha(fill, *opacity);
+                let rn = clamp01(*r);
+                if alpha <= 0.0 || rn <= 0.0 {
+                    continue;
+                }
+                let cx0 = clamp01(*x);
+                let cy0 = clamp01(*y);
+                let r2 = rn * rn;
+                let keep = 1.0 - alpha;
+                for row in 0..OPAQUE_COVER_GRID_N {
+                    let cy = (row as f32 + 0.5) / n;
+                    let dy = cy - cy0;
+                    let dy2 = dy * dy;
+                    if dy2 > r2 {
+                        continue;
+                    }
+                    let base = row * OPAQUE_COVER_GRID_N;
+                    for col in 0..OPAQUE_COVER_GRID_N {
+                        let cx = (col as f32 + 0.5) / n;
+                        let dx = cx - cx0;
+                        if dx * dx + dy2 <= r2 {
+                            transmittance[base + col] *= keep;
+                        }
+                    }
+                }
+            }
+            OverlayNode::Polyline {
+                points,
+                fill: Some(fill),
+                opacity,
+                ..
+            } if points.len() >= 3 => {
+                let alpha = effective_fill_alpha(fill, *opacity);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let pts: Vec<(f32, f32)> = points
+                    .iter()
+                    .take(256)
+                    .map(|&(px, py)| (clamp01(px), clamp01(py)))
+                    .collect();
+                let (mut min_x, mut max_x, mut min_y, mut max_y) =
+                    (1.0_f32, 0.0_f32, 1.0_f32, 0.0_f32);
+                for &(px, py) in &pts {
+                    min_x = min_x.min(px);
+                    max_x = max_x.max(px);
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                }
+                let keep = 1.0 - alpha;
+                for row in 0..OPAQUE_COVER_GRID_N {
+                    let cy = (row as f32 + 0.5) / n;
+                    if cy < min_y || cy > max_y {
+                        continue;
+                    }
+                    let base = row * OPAQUE_COVER_GRID_N;
+                    for col in 0..OPAQUE_COVER_GRID_N {
+                        let cx = (col as f32 + 0.5) / n;
+                        if cx >= min_x && cx <= max_x && point_in_polygon(cx, cy, &pts) {
+                            transmittance[base + col] *= keep;
+                        }
+                    }
+                }
+            }
+            OverlayNode::Bars {
+                x,
+                y,
+                w,
+                h,
+                values,
+                color,
+                bg,
+                opacity,
+                ..
+            } => {
+                let x0 = clamp01(*x);
+                let y0 = clamp01(*y);
+                let x1 = clamp01(x0 + clamp01(*w));
+                let y1 = clamp01(y0 + clamp01(*h));
+                if let Some(bg_col) = bg {
+                    composite_rect(
+                        &mut transmittance,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        effective_fill_alpha(bg_col, *opacity),
+                    );
+                }
+                if !values.is_empty() && x1 > x0 && y1 > y0 {
+                    let bar_alpha = effective_fill_alpha(color, *opacity);
+                    if bar_alpha > 0.0 {
+                        let count = values.len().min(256);
+                        let span_x = x1 - x0;
+                        let span_y = y1 - y0;
+                        for (idx, &val) in values.iter().take(count).enumerate() {
+                            let ratio = clamp01(val);
+                            if ratio <= 0.0 {
+                                continue;
+                            }
+                            let bx0 = x0 + span_x * (idx as f32 / count as f32);
+                            let bx1 = x0 + span_x * ((idx + 1) as f32 / count as f32);
+                            let by0 = y1 - span_y * ratio;
+                            composite_rect(&mut transmittance, bx0, by0, bx1, y1, bar_alpha);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let opaque_cells = transmittance
+        .iter()
+        .filter(|&&t| (1.0 - t) > OPAQUE_COVER_OPACITY_THRESHOLD)
+        .count();
+    (opaque_cells as f32 / (OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N) as f32)
+        > OPAQUE_COVER_AREA_THRESHOLD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_opaque_cover_nodes;
+    use iris_api::{Color, OverlayNode};
+
+    fn filled_box(x: f32, y: f32, w: f32, h: f32, opacity: f32) -> OverlayNode {
+        OverlayNode::Box {
+            x,
+            y,
+            w,
+            h,
+            fill: Some(Color::Dark),
+            border: None,
+            border_width: 0.0,
+            radius: 0.0,
+            opacity,
+        }
+    }
+
+    #[test]
+    fn detects_filled_polyline_tiled_boxes_and_stacked_semitransparent_covers() {
+        // 1. Single filled Polyline covering viewport (even with closed: false) is detected.
+        let filled_poly = OverlayNode::Polyline {
+            points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            color: Color::Dark,
+            fill: Some(Color::Dark),
+            width: 1.0,
+            closed: false,
+            opacity: 1.0,
+        };
+        assert!(has_opaque_cover_nodes(&[filled_poly]));
+
+        // Unfilled Polyline outline is benign.
+        let outline_poly = OverlayNode::Polyline {
+            points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            color: Color::White,
+            fill: None,
+            width: 1.0,
+            closed: true,
+            opacity: 1.0,
+        };
+        assert!(!has_opaque_cover_nodes(&[outline_poly]));
+
+        // 2. Two tiled half-screen Boxes (each 0.50 <= 0.65) together cover 100%.
+        let tiled = [
+            filled_box(0.0, 0.0, 0.5, 1.0, 0.9),
+            filled_box(0.5, 0.0, 0.5, 1.0, 0.9),
+        ];
+        assert!(has_opaque_cover_nodes(&tiled));
+
+        // 3. Four stacked 0.74-opacity Boxes composite to 99.5% opacity > 0.75.
+        let stacked = [
+            filled_box(0.0, 0.0, 1.0, 1.0, 0.74),
+            filled_box(0.0, 0.0, 1.0, 1.0, 0.74),
+            filled_box(0.0, 0.0, 1.0, 1.0, 0.74),
+            filled_box(0.0, 0.0, 1.0, 1.0, 0.74),
+        ];
+        assert!(has_opaque_cover_nodes(&stacked));
+        // A single 0.74-opacity Box stays below the 0.75 threshold.
+        assert!(!has_opaque_cover_nodes(&[filled_box(
+            0.0, 0.0, 1.0, 1.0, 0.74
+        )]));
+
+        // 4. Transparent hex fill (#00000000) and benign guides are not flagged.
+        let transparent_box = OverlayNode::Box {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            fill: Some(Color::Hex("#00000000".into())),
+            border: None,
+            border_width: 0.0,
+            radius: 0.0,
+            opacity: 1.0,
+        };
+        assert!(!has_opaque_cover_nodes(&[transparent_box]));
+        assert!(!has_opaque_cover_nodes(&[OverlayNode::Grid {
+            cols: 3,
+            rows: 3,
+            color: Color::White,
+            opacity: 1.0,
+        }]));
+        assert!(!has_opaque_cover_nodes(&[filled_box(
+            0.05, 0.05, 0.25, 0.2, 0.95
+        )]));
     }
 }
