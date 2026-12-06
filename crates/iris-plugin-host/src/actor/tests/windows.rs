@@ -394,3 +394,93 @@ fn open_window_with_event_rolls_back_under_backpressure_without_queuing_window_c
     assert_eq!(shared.ledger.used(None, Resource::Handle), 0);
     assert_eq!(shared.ledger.used(None, Resource::HostBytes), 0);
 }
+
+#[test]
+fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiated_event() {
+    let shared = Mailbox::new(
+        "ctx-scope".into(),
+        Role::Control,
+        Generation::default(),
+        BTreeSet::new(),
+        Ledger::default(),
+        Arc::new(Reject),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_context = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+    shared.open_window(Id(1), gen0).unwrap();
+    let media_io = shared.io_context_scoped(None, Some(Id(1)), false).unwrap();
+    let ctx_io = shared.io_context_scoped(None, Some(Id(1)), true).unwrap();
+
+    // Media-only advance cancels media_io, preserves ctx_io.
+    shared.advance_window(Id(1), gen_next_media).unwrap();
+    assert!(media_io.cancel.is_cancelled());
+    assert!(!ctx_io.cancel.is_cancelled());
+    assert_eq!(
+        shared.current_context_generation(Some(Id(1)), gen0),
+        Some(gen_next_media)
+    );
+
+    // Context advance cancels ctx_io.
+    shared.advance_window(Id(1), gen_next_context).unwrap();
+    assert!(ctx_io.cancel.is_cancelled());
+    assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
+
+    // CopyToClipboard is allowed ONLY when user_initiated is true.
+    let copy_cmd = [HostCommand::CopyToClipboard {
+        text: "hello".into(),
+    }];
+    assert!(shared.validate_commands_detailed(&copy_cmd, true).is_ok());
+    assert_eq!(
+        shared
+            .validate_commands_detailed(&copy_cmd, false)
+            .unwrap_err()
+            .0,
+        ErrorCode::Denied
+    );
+    // Sending non-user-interactive event (Tick) with user_initiated=true still stamps false.
+    let tick = serde_json::to_vec(&iris_api::v2::HostEvent::<serde_json::Value>::Tick {
+        generation: gen_next_context,
+        position: 1.0,
+        duration: 10.0,
+        paused: false,
+    })
+    .unwrap();
+    shared
+        .send_window_user(Id(1), gen_next_context, tick, true)
+        .unwrap();
+    assert!(matches!(shared.next(), Some(Message::Sweep)));
+    assert!(matches!(
+        shared.next(),
+        Some(Message::Event {
+            user_initiated: false,
+            ..
+        })
+    ));
+    let cmd_evt = br#"{"event":"command","id":"copy","snapshot":null}"#.to_vec();
+    shared
+        .send_window_user(Id(1), gen_next_context, cmd_evt, true)
+        .unwrap();
+    assert!(matches!(
+        shared.next(),
+        Some(Message::Event {
+            user_initiated: true,
+            ..
+        })
+    ));
+    shared.stop();
+}

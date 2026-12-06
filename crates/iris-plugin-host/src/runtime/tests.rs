@@ -203,7 +203,7 @@ fn read_state_filter_never_leaks_local_snapshot_through_other_events() {
         id: "test".into(),
         snapshot: Some(snapshot.clone()),
     };
-    let Some(HostEvent::Command { snapshot, .. }) = events::filter(event, &caps, &[]).unwrap()
+    let Some(HostEvent::Command { snapshot, .. }) = events::filter(event, &caps, &[], &[]).unwrap()
     else {
         panic!();
     };
@@ -218,7 +218,8 @@ fn read_state_filter_never_leaks_local_snapshot_through_other_events() {
                 }
             },
             &caps,
-            &[]
+            &[],
+            &[],
         )
         .unwrap()
         .is_none()
@@ -232,7 +233,8 @@ fn read_state_filter_never_leaks_local_snapshot_through_other_events() {
                 paused: false
             },
             &caps,
-            &[]
+            &[],
+            &[],
         )
         .unwrap()
         .is_some()
@@ -248,9 +250,105 @@ fn read_state_filter_never_leaks_local_snapshot_through_other_events() {
                 filters: BTreeMap::new()
             },
             &BTreeSet::from([Capability::MediaSource]),
-            &[]
+            &[],
+            &[],
         )
         .is_err()
+    );
+}
+
+#[test]
+fn opt_in_events_require_manifest_subscription_and_source_entry_action_checks_source_ownership() {
+    let read_caps = BTreeSet::from([Capability::ReadState]);
+    let opt_in_cases = [
+        (
+            "media_closed",
+            HostEvent::MediaClosed {
+                generation: Generation::default(),
+            },
+        ),
+        (
+            "media_ended",
+            HostEvent::MediaEnded {
+                generation: Generation::default(),
+            },
+        ),
+        (
+            "seeked",
+            HostEvent::Seeked {
+                generation: Generation::default(),
+                position: 12.5,
+            },
+        ),
+        (
+            "workspace_changed",
+            HostEvent::WorkspaceChanged {
+                locale: "en".into(),
+                theme_mode: "dark".into(),
+                active_theme_id: "graphite".into(),
+                fullscreen: false,
+                always_on_top: false,
+                sidebar_open: true,
+                sidebar_mode: iris_api::v2::SidebarTab::Files,
+            },
+        ),
+        (
+            "queue_changed",
+            HostEvent::QueueChanged {
+                len: 3,
+                current_index: Some(1),
+                order: iris_api::v2::QueueOrder::Sequential,
+            },
+        ),
+    ];
+
+    for (name, ev) in opt_in_cases {
+        // Pre-existing v2 plugins with empty subscribe_events never receive additive events.
+        assert!(
+            events::filter(ev.clone(), &read_caps, &[], &[])
+                .unwrap()
+                .is_none(),
+            "{name} must stay suppressed without opt-in"
+        );
+        // Opted-in without ReadState still suppressed.
+        let sub = vec![name.to_owned()];
+        assert!(
+            events::filter(ev.clone(), &BTreeSet::new(), &[], &sub)
+                .unwrap()
+                .is_none(),
+            "{name} requires ReadState"
+        );
+        // Opted-in with ReadState delivered.
+        assert!(
+            events::filter(ev, &read_caps, &[], &sub).unwrap().is_some(),
+            "{name} should deliver when opted in"
+        );
+    }
+
+    let own_sources = vec![SourceDescriptor {
+        id: "own.src".into(),
+        name: "Own".into(),
+        ..Default::default()
+    }];
+    let action_event = |sid: &str| HostEvent::SourceEntryAction {
+        source_id: sid.into(),
+        folder_id: None,
+        entry_id: "item-1".into(),
+        action_id: "copy_url".into(),
+    };
+    let media_caps = BTreeSet::from([Capability::MediaSource]);
+    assert!(
+        events::filter(action_event("own.src"), &media_caps, &own_sources, &[])
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        events::filter(action_event("other.src"), &media_caps, &own_sources, &[]).err(),
+        Some(ErrorCode::StaleHandle)
+    );
+    assert_eq!(
+        events::filter(action_event("own.src"), &BTreeSet::new(), &own_sources, &[]).err(),
+        Some(ErrorCode::Denied)
     );
 }
 
@@ -277,7 +375,7 @@ fn origin_granted_filter_accepts_net_transport_without_ui_modal() {
         insecure_auth: false,
     };
     assert!(
-        events::filter(event(), &BTreeSet::from([Capability::NetTcp]), &[])
+        events::filter(event(), &BTreeSet::from([Capability::NetTcp]), &[], &[])
             .unwrap()
             .is_some()
     );
@@ -286,12 +384,13 @@ fn origin_granted_filter_accepts_net_transport_without_ui_modal() {
             event(),
             &BTreeSet::from([Capability::UiModal, Capability::NetTcp]),
             &[],
+            &[],
         )
         .unwrap()
         .is_some()
     );
     assert_eq!(
-        events::filter(event(), &BTreeSet::from([Capability::UiModal]), &[]).err(),
+        events::filter(event(), &BTreeSet::from([Capability::UiModal]), &[], &[]).err(),
         Some(ErrorCode::Denied)
     );
 }

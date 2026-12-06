@@ -7,8 +7,8 @@
 use std::fmt;
 use std::time::Instant;
 
-use iris_api::UiThemeSpec;
 use iris_api::v2::ErrorCode;
+use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode, UiThemeSpec};
 use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::player::Command;
@@ -37,6 +37,139 @@ impl fmt::Display for ThemeSelectError {
 }
 
 impl std::error::Error for ThemeSelectError {}
+
+/// Single authoritative resolved window-shell layout configuration:
+/// `explicit user ChromeStylePreference > Auto + active theme.shell > active theme.preferred_chrome_style > Standard`.
+///
+/// Session-only hints (`sidebar_width`) never mutate `settings.conf`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectiveShellConfig {
+    pub chrome_style: ResolvedChromeStyle,
+    pub titlebar: TitlebarMode,
+    pub dock: DockMode,
+    pub hide_dividers: bool,
+    pub sidebar_entries: SidebarEntryPlacement,
+    pub viewport_drag_window: bool,
+    /// Optional session-only sidebar width hint clamped to `160.0..=640.0`.
+    pub sidebar_width: Option<f32>,
+    /// Floating dock max width: `Some(0.0)` = full-width, `Some(420.0..=1600.0)` = custom cap, `None` = default.
+    pub floating_dock_max_width: Option<f32>,
+    /// Outer margin around floating/hover dock clamped to `0.0..=48.0`.
+    pub dock_margin: Option<f32>,
+}
+
+impl EffectiveShellConfig {
+    /// Returns the baseline shell layout for a concrete [`ResolvedChromeStyle`] preset.
+    pub const fn preset(chrome_style: ResolvedChromeStyle) -> Self {
+        match chrome_style {
+            ResolvedChromeStyle::Standard | ResolvedChromeStyle::DualRow => Self {
+                chrome_style,
+                titlebar: TitlebarMode::Docked,
+                dock: DockMode::Docked,
+                hide_dividers: false,
+                sidebar_entries: SidebarEntryPlacement::Auto,
+                viewport_drag_window: false,
+                sidebar_width: None,
+                floating_dock_max_width: None,
+                dock_margin: None,
+            },
+            ResolvedChromeStyle::Floating => Self {
+                chrome_style,
+                titlebar: TitlebarMode::OverlayHover,
+                dock: DockMode::FloatingAutoHide,
+                hide_dividers: false,
+                sidebar_entries: SidebarEntryPlacement::Auto,
+                viewport_drag_window: true,
+                sidebar_width: None,
+                floating_dock_max_width: None,
+                dock_margin: None,
+            },
+            ResolvedChromeStyle::Minimal => Self {
+                chrome_style,
+                titlebar: TitlebarMode::Hidden,
+                dock: DockMode::BottomHover,
+                hide_dividers: true,
+                sidebar_entries: SidebarEntryPlacement::Auto,
+                viewport_drag_window: true,
+                sidebar_width: None,
+                floating_dock_max_width: None,
+                dock_margin: None,
+            },
+        }
+    }
+
+    /// Resolves effective shell configuration with strict user-override precedence:
+    /// `explicit user ChromeStylePreference > Auto + theme.shell > theme.preferred_chrome_style > Standard`.
+    pub fn resolve(pref: ChromeStylePreference, theme: Option<&UiThemeSpec>) -> Self {
+        match pref {
+            ChromeStylePreference::Standard => Self::preset(ResolvedChromeStyle::Standard),
+            ChromeStylePreference::Floating => Self::preset(ResolvedChromeStyle::Floating),
+            ChromeStylePreference::DualRow => Self::preset(ResolvedChromeStyle::DualRow),
+            ChromeStylePreference::Minimal => Self::preset(ResolvedChromeStyle::Minimal),
+            ChromeStylePreference::Auto => {
+                let base_style = theme
+                    .and_then(|t| t.preferred_chrome_style)
+                    .map(api_to_resolved_chrome_style)
+                    .unwrap_or(ResolvedChromeStyle::Standard);
+                let mut cfg = Self::preset(base_style);
+                if let Some(shell) = theme.and_then(|t| t.shell.as_ref()) {
+                    if let Some(titlebar) = shell.titlebar {
+                        cfg.titlebar = titlebar;
+                    }
+                    if let Some(dock) = shell.dock {
+                        cfg.dock = dock;
+                    }
+                    if let Some(hide_dividers) = shell.hide_dividers {
+                        cfg.hide_dividers = hide_dividers;
+                    }
+                    if let Some(sidebar_entries) = shell.sidebar_entries {
+                        cfg.sidebar_entries = sidebar_entries;
+                    }
+                    if let Some(viewport_drag_window) = shell.viewport_drag_window {
+                        cfg.viewport_drag_window = viewport_drag_window;
+                    }
+                    cfg.sidebar_width = shell
+                        .sidebar_width
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.clamp(160.0, 640.0));
+                    cfg.floating_dock_max_width = shell
+                        .floating_dock_max_width
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| {
+                            if v == 0.0 {
+                                0.0
+                            } else {
+                                v.clamp(420.0, 1600.0)
+                            }
+                        });
+                    cfg.dock_margin = shell
+                        .dock_margin
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.clamp(0.0, 48.0));
+                }
+                cfg
+            }
+        }
+    }
+
+    pub const fn shows_sidebar_entries(&self) -> bool {
+        matches!(
+            self.sidebar_entries,
+            SidebarEntryPlacement::Top | SidebarEntryPlacement::Bottom
+        ) || (matches!(self.sidebar_entries, SidebarEntryPlacement::Auto)
+            && matches!(self.titlebar, TitlebarMode::Hidden))
+    }
+
+    pub const fn sidebar_entries_at_top(&self) -> bool {
+        matches!(self.sidebar_entries, SidebarEntryPlacement::Top)
+    }
+
+    pub const fn sidebar_entries_at_bottom(&self) -> bool {
+        matches!(self.sidebar_entries, SidebarEntryPlacement::Bottom)
+            || (matches!(self.sidebar_entries, SidebarEntryPlacement::Auto)
+                && matches!(self.titlebar, TitlebarMode::Hidden))
+    }
+}
 
 /// Combined outcome of the `ResetAppearance` emergency shortcut (`⌘⌥⇧R` / `Ctrl+Alt+Shift+R`).
 #[derive(Debug)]
@@ -78,6 +211,14 @@ impl<S> AppModel<S> {
                 .theme_preferred_chrome_style()
                 .unwrap_or(ResolvedChromeStyle::Standard),
         }
+    }
+
+    /// Single authoritative resolution of the active window shell layout configuration
+    /// combining user `chrome_style` preference, active plugin `theme.preferred_chrome_style`,
+    /// and declarative `theme.shell` overrides.
+    pub fn effective_shell_config(&self) -> EffectiveShellConfig {
+        let theme = self.active_plugin_theme();
+        EffectiveShellConfig::resolve(self.workbench.settings.chrome_style, theme.as_ref())
     }
 
     /// Returns the active OSD anchor directly from user settings (single source of truth).

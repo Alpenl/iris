@@ -98,7 +98,7 @@ pub enum ViewTimerSlot {
 }
 
 pub(super) fn clamp_timer_interval_ms(interval_ms: u32) -> u32 {
-    interval_ms.clamp(1_000, 300_000)
+    interval_ms.clamp(250, 300_000)
 }
 
 pub(super) fn resolve_modal_timer(

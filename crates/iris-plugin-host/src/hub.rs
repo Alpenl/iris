@@ -22,6 +22,7 @@ pub(crate) use client::Client;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostEvent, Id, Manifest,
+    enhance::{Chapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
 pub use origin::OriginSummary;
@@ -125,6 +126,10 @@ pub enum Notice {
         ticket: Arc<RequestTicket>,
         playback: Playback,
         playlist: Vec<PlaylistEntry>,
+        start_position_secs: Option<f64>,
+        chapters: Vec<Chapter>,
+        heat: Vec<HeatRange>,
+        skip: Vec<SkipRange>,
     },
     Error {
         plugin: Option<String>,
@@ -300,6 +305,7 @@ enum Command {
         event: HostEvent<serde_json::Value>,
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
+        user_initiated: bool,
     },
     Enabled {
         plugin: String,

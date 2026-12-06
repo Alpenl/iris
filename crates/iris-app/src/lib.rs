@@ -23,7 +23,9 @@ pub use catalog::{
     plan_open_paths, playlist_entries_to_queue_items, resolve_queue_paths,
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
-pub use model::{AppModel, MediaOpenCommit, ResetAppearanceOutcome, ThemeSelectError};
+pub use model::{
+    AppModel, EffectiveShellConfig, MediaOpenCommit, ResetAppearanceOutcome, ThemeSelectError,
+};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
 pub use playback::{

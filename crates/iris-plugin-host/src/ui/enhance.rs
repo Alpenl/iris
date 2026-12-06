@@ -426,6 +426,18 @@ impl WindowSession {
                 resource,
             } => {
                 check_media(media, generation)?;
+                let inline_blob = match &resource {
+                    iris_api::v2::enhance::EnhancementResource::Blob { blob } => Some(
+                        request
+                            .update
+                            .blobs
+                            .get(blob)
+                            .ok_or((ErrorCode::StaleHandle, false))?
+                            .data
+                            .clone(),
+                    ),
+                    _ => None,
+                };
                 self.submit_enhancement_job(request, access, format!("track:{id}"), move |access| {
                     let track = access.prepare_attachment_for(
                         generation,
@@ -435,6 +447,7 @@ impl WindowSession {
                             lang,
                             subtitle: Some(format),
                             resource,
+                            inline_blob,
                         },
                     )?;
                     Ok(WorkerPayload::Attachment(track))
@@ -451,6 +464,12 @@ impl WindowSession {
                 resource,
             } => {
                 check_media(media, generation)?;
+                if matches!(
+                    resource,
+                    iris_api::v2::enhance::EnhancementResource::Blob { .. }
+                ) {
+                    return Err((ErrorCode::Unsupported, false));
+                }
                 self.submit_enhancement_job(request, access, format!("track:{id}"), move |access| {
                     let track = access.prepare_attachment_for(
                         generation,
@@ -460,6 +479,7 @@ impl WindowSession {
                             lang,
                             subtitle: None,
                             resource,
+                            inline_blob: None,
                         },
                     )?;
                     Ok(WorkerPayload::Attachment(track))

@@ -32,7 +32,7 @@ use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchControlle
 pub use catalog_ops::MediaOpenCommit;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
-pub use workbench_ops::{ResetAppearanceOutcome, ThemeSelectError};
+pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
 
 /// Unified headless application model for a single player window.
 ///
@@ -329,10 +329,69 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
+    pub(super) fn sync_plugin_context_meta(&mut self) {
+        let locale = match self.active_locale {
+            UiLocale::ZhHans => "zh-hans",
+            UiLocale::En => "en",
+        };
+        let active_theme_id = self.workbench.settings.theme_id.clone();
+        let theme_mode = self
+            .plugins
+            .active_theme()
+            .and_then(|t| t.mode)
+            .map(|mode| match mode {
+                iris_api::ThemeMode::Light => "light",
+                iris_api::ThemeMode::Dark => "dark",
+            })
+            .unwrap_or_else(|| {
+                if matches!(active_theme_id.as_str(), "daylight" | "paper") {
+                    "light"
+                } else {
+                    "dark"
+                }
+            });
+        let queue_len = self.catalog.queue().len() as u32;
+        let queue_index = self
+            .playback
+            .session()
+            .current_media_uri()
+            .and_then(|u| self.catalog.queue().position_of(&u))
+            .map(|ix| ix as u32);
+        let queue_order = self.catalog.queue_order();
+        let (video_fps, video_codec, audio_codec) = self
+            .playback
+            .cached_stats()
+            .map(|s| {
+                (
+                    s.video_fps,
+                    (!s.video_codec.trim().is_empty()).then(|| s.video_codec.clone()),
+                    (!s.audio_codec.trim().is_empty()).then(|| s.audio_codec.clone()),
+                )
+            })
+            .unwrap_or((None, None, None));
+        self.plugins
+            .sync_workspace_meta(crate::plugins::WorkspaceSnapshotMeta {
+                locale: locale.to_owned(),
+                theme_mode: theme_mode.to_owned(),
+                active_theme_id,
+                fullscreen: self.plugins.window_fullscreen(),
+                always_on_top: self.workbench.settings.always_on_top,
+                sidebar_open: self.workbench.settings.directory_open,
+                sidebar_mode: self.catalog.sidebar_mode(),
+                queue_len,
+                queue_index,
+                queue_order,
+                video_fps,
+                video_codec,
+                audio_codec,
+            });
+    }
+
     pub(super) fn with_plugin_ctx<R>(
         &mut self,
         f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> R,
     ) -> R {
+        self.sync_plugin_context_meta();
         let plugins = &mut self.plugins;
         let player = self.playback.session_mut();
         let settings = &self.workbench.settings;

@@ -22,9 +22,10 @@ use std::{
     time::Duration,
 };
 
-const STATE_BYTES: usize = 256 << 10;
-const VALUE_BYTES: usize = 32 << 10;
-const STATE_KEYS: usize = 128;
+const STATE_BYTES: usize = 1 << 20;
+const VALUE_BYTES: usize = 48 << 10;
+const STATE_KEYS: usize = 512;
+const STATE_LIST_WIRE_BUDGET: usize = iris_api::v2::MESSAGE_LIMIT - 2048;
 const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
@@ -111,6 +112,36 @@ impl Storage {
         check(cancel)?;
         Ok((record.entries.get(key).cloned(), record.revision))
     }
+    pub(crate) fn list_state(
+        &self,
+        prefix: Option<&str>,
+        cancel: &HttpCancel,
+    ) -> Result<(Vec<String>, bool), ErrorCode> {
+        let prefix = prefix.unwrap_or("");
+        validate_prefix(prefix)?;
+        let _memory = self
+            .ledger
+            .reserve(&self.owner, &[(Resource::HostBytes, 4 << 20)])?;
+        check(cancel)?;
+        let record = self.read()?;
+        check(cancel)?;
+        let mut keys = Vec::new();
+        let mut truncated = false;
+        let mut used = 64usize;
+        for key in record.entries.keys() {
+            if !prefix.is_empty() && !key.starts_with(prefix) {
+                continue;
+            }
+            let entry_cost = key.len() + 3;
+            if used.saturating_add(entry_cost) > STATE_LIST_WIRE_BUDGET {
+                truncated = true;
+                break;
+            }
+            used += entry_cost;
+            keys.push(key.clone());
+        }
+        Ok((keys, truncated))
+    }
     pub(crate) fn write_state(
         &self,
         key: &str,
@@ -155,6 +186,18 @@ impl Storage {
         // The caller can read the current revision before retrying an edit.
         Ok(record.revision)
     }
+}
+fn validate_prefix(prefix: &str) -> Result<(), ErrorCode> {
+    if prefix.len() > 128 || prefix.contains("..") {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
 }
 fn validate_entry(key: &str, value: Option<&str>, max: usize) -> Result<(), ErrorCode> {
     if !iris_api::is_valid_id(key) || key.len() > 128 {

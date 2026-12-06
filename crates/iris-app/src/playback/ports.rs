@@ -382,6 +382,21 @@ impl PlaybackDomainChanges {
             || self.duration_changed
             || self.loaded_or_reconfigured
     }
+
+    /// Returns true when any non-position playback field changed and should trigger a deduped
+    /// plugin `StateChanged` snapshot diff.
+    pub const fn affects_plugin_state(&self) -> bool {
+        self.loaded_or_reconfigured
+            || self.ended_settled
+            || self.buffering_changed
+            || self.duration_changed
+            || self.pause_or_speed_changed
+            || self.seeked
+            || self.audio_track_changed
+            || self.subtitle_track_changed
+            || self.volume_changed
+            || self.other_session_changed
+    }
 }
 
 /// EOF transition decision emitted when playback newly reaches `Ended(true)`.

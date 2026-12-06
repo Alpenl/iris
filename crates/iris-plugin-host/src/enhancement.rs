@@ -83,6 +83,8 @@ pub(crate) struct AttachmentSpec {
     /// None means an audio track; subtitle formats must agree with parsed content.
     pub subtitle: Option<SubtitleFormat>,
     pub resource: EnhancementResource,
+    /// Detached inline blob for `EnhancementResource::Blob` subtitle attachments (<= 1 MiB).
+    pub inline_blob: Option<Arc<Blob>>,
 }
 pub(crate) struct AttachmentContext<'a> {
     pub owner: &'a str,
@@ -110,6 +112,7 @@ pub(crate) fn prepare_attachment(
             (Resource::HostBytes, 16384),
         ],
     )?;
+    const INLINE_SUBTITLE_LIMIT: usize = 1 << 20;
     let factory = RemoteFactory::new(ctx.network.clone(), ctx.ledger.clone())?;
     let mut reader: Arc<dyn Reader> = match &spec.resource {
         EnhancementResource::Remote { request } => factory.reader(request, None)?,
@@ -119,7 +122,19 @@ pub(crate) fn prepare_attachment(
                 .approved_artifact(ctx.owner, *handle, ctx.generation)?,
             ledger: ctx.ledger.clone(),
         }),
-        EnhancementResource::Blob { .. } => return Err(ErrorCode::Unsupported),
+        EnhancementResource::Blob { .. } => {
+            if spec.subtitle.is_none() {
+                return Err(ErrorCode::Unsupported);
+            }
+            let blob = spec.inline_blob.as_ref().ok_or(ErrorCode::StaleHandle)?;
+            if blob.owner != ctx.owner {
+                return Err(ErrorCode::Denied);
+            }
+            if blob.bytes.len() > INLINE_SUBTITLE_LIMIT {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            Arc::new(MemoryReader::new(Vec::new(), ctx.owner, ctx.ledger)?)
+        }
     };
     let extension = if let Some(format) = spec.subtitle {
         let _scratch = ctx
@@ -129,7 +144,13 @@ pub(crate) fn prepare_attachment(
             EnhancementResource::Remote { request } => {
                 factory.fetch(request, ctx.cancel, 10 << 20)?.bytes
             }
-            _ => read_document(&reader, ctx.cancel)?,
+            EnhancementResource::Blob { .. } => spec
+                .inline_blob
+                .as_ref()
+                .ok_or(ErrorCode::StaleHandle)?
+                .bytes
+                .clone(),
+            EnhancementResource::Artifact { .. } => read_document(&reader, ctx.cancel)?,
         };
         let extension = subtitle_format(&bytes)?;
         let expected = match format {

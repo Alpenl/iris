@@ -61,7 +61,15 @@ impl Control {
         window: Id,
         event: HostEvent<serde_json::Value>,
     ) -> Result<(), ErrorCode> {
-        self.send_scoped(window, event, None)
+        self.send_scoped(window, event, None, false)
+    }
+    pub(crate) fn send_user(
+        &self,
+        window: Id,
+        event: HostEvent<serde_json::Value>,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        self.send_scoped(window, event, None, user_initiated)
     }
     /// SourceRequests owns this cancellation token independently of playback.
     pub(crate) fn send_cancellable(
@@ -70,13 +78,14 @@ impl Control {
         event: HostEvent<serde_json::Value>,
         cancel: HttpCancel,
     ) -> Result<(), ErrorCode> {
-        self.send_scoped(window, event, Some(cancel))
+        self.send_scoped(window, event, Some(cancel), false)
     }
     fn send_scoped(
         &self,
         window: Id,
         event: HostEvent<serde_json::Value>,
         cancel: Option<HttpCancel>,
+        user_initiated: bool,
     ) -> Result<(), ErrorCode> {
         self.live()?;
         let (_, state) = self
@@ -88,7 +97,13 @@ impl Control {
         if stale {
             return Err(ErrorCode::StaleHandle);
         }
-        let Some(event) = events::filter(event, &self.installed.grants, &self.sources)? else {
+        let Some(event) = events::filter(
+            event,
+            &self.installed.grants,
+            &self.sources,
+            &self.manifest.subscribe_events,
+        )?
+        else {
             return Ok(());
         };
         let actor = self.actor.as_ref().ok_or(ErrorCode::Unsupported)?;
@@ -97,7 +112,7 @@ impl Control {
         if let Some(cancel) = cancel {
             actor.send_cancellable(window, state.generation, bytes, cancel)
         } else {
-            actor.send_window(window, state.generation, bytes)
+            actor.send_window_user(window, state.generation, bytes, user_initiated)
         }
     }
     pub(crate) fn status(&self) -> Status {
@@ -214,6 +229,9 @@ fn event_generation_stale(event: &HostEvent<serde_json::Value>, current: Generat
     match event {
         HostEvent::MediaOpened { generation, .. }
         | HostEvent::StateChanged { generation, .. }
+        | HostEvent::MediaClosed { generation, .. }
+        | HostEvent::MediaEnded { generation, .. }
+        | HostEvent::Seeked { generation, .. }
         | HostEvent::Tick { generation, .. }
         | HostEvent::StreamRefreshRequested { generation, .. } => *generation != current,
         // Timed overlays carry an independent inner seek generation so seeking

@@ -6,8 +6,9 @@ use std::ops::Range;
 use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, uniform_list,
+    prelude::FluentBuilder, px, svg, uniform_list,
 };
+use iris_api::v2::source::EntryActionSpec;
 use iris_app::{ActiveSource, DirRow, PluginSourceView, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
 use iris_core::library::Kind;
@@ -20,13 +21,15 @@ use super::super::kit::list_row::{
     MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{bordered_button, icon, icon_button, tab_strip, tab_strip_item, tip};
+use super::super::kit::{
+    bordered_button, hstack, icon, icon_button, tab_strip, tab_strip_item, tip,
+};
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
 use super::super::state::{AutoLoadMoreKey, ScrollbarTarget};
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
-use crate::assets::Icon;
+use crate::assets::{Icon, custom_icon_path, icon_path};
 use crate::theme::ThemeTokens;
 
 struct DirRowCtx<'a> {
@@ -39,13 +42,82 @@ struct DirRowCtx<'a> {
 }
 
 fn item_meta(item: &CatalogItem) -> Option<SharedString> {
-    if let Some(dur) = item.duration.filter(|d| *d > 0.) {
-        return Some(format_time(dur).into());
+    let sub = item
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dur = item
+        .duration
+        .filter(|d| d.is_finite() && *d > 0.)
+        .map(format_time);
+    match (sub, dur) {
+        (Some(sub), Some(dur)) => Some(format!("{sub} · {dur}").into()),
+        (Some(sub), None) => Some(sub.to_owned().into()),
+        (None, Some(dur)) => Some(dur.into()),
+        (None, None) => None,
     }
-    if let Some(sub) = item.subtitle.as_deref().filter(|s| !s.is_empty()) {
-        return Some(sub.to_string().into());
-    }
-    None
+}
+
+fn entry_action_buttons(
+    model: &Entity<WindowShell>,
+    id_prefix: &'static str,
+    ix: usize,
+    uri: &MediaUri,
+    folder_id: Option<String>,
+    actions: &[EntryActionSpec],
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    let MediaUri::Plugin {
+        plugin_id,
+        source_id,
+        entry_id,
+    } = uri
+    else {
+        return Vec::new();
+    };
+    actions
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(a_ix, action)| {
+            let pid = plugin_id.clone();
+            let sid = source_id.clone();
+            let eid = entry_id.clone();
+            let fid = folder_id.clone();
+            let aid = action.id.clone();
+            let svg_path = action
+                .icon
+                .as_deref()
+                .and_then(custom_icon_path)
+                .unwrap_or_else(|| icon_path(Icon::Command));
+            div()
+                .id((id_prefix, ix.saturating_mul(8).saturating_add(a_ix)))
+                .size(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(t.radius_sm)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.panel))
+                .tooltip(tip(action.label.clone(), None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.invoke_plugin_source_entry_action(
+                        &pid,
+                        &sid,
+                        fid.clone(),
+                        &eid,
+                        &aid,
+                        w,
+                        cx,
+                    );
+                }))
+                .child(svg().path(svg_path).size(px(12.)).text_color(t.text_dim))
+                .into_any_element()
+        })
+        .collect()
 }
 
 /// Banner over a plugin source listing: name, back-to-local, filters, load/error/auth state.
@@ -314,6 +386,7 @@ fn folder_item_row(
     ix: usize,
     item: CatalogItem,
     kb_focused: bool,
+    loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
@@ -323,8 +396,59 @@ fn folder_item_row(
         CatalogItemKind::Folder { folder_id } => folder_id.clone(),
         CatalogItemKind::Media(_) => None,
     };
+    let (playable_folder, actions, active_folder_id) = {
+        let m = model.read(cx);
+        let active_fid = match m.catalog().active_source() {
+            ActiveSource::Plugin(ps) => ps.folder_id.clone(),
+            ActiveSource::Local => None,
+        };
+        if let MediaUri::Plugin {
+            source_id,
+            entry_id,
+            ..
+        } = &item.uri
+            && let Some(entry) = m.plugins().source_entry(source_id, entry_id)
+        {
+            (entry.playable_folder, entry.actions.clone(), active_fid)
+        } else {
+            (false, Vec::new(), active_fid)
+        }
+    };
+    let play_btn = if playable_folder
+        && let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = &item.uri
+    {
+        let pid = plugin_id.clone();
+        let sid = source_id.clone();
+        let eid = entry_id.clone();
+        let play_title = title.clone();
+        Some(
+            row_action_icon(("dir-folder-play", ix), Icon::Play, false, true, t)
+                .tooltip(tip(loc.pick("播放文件夹", "Play Folder"), None))
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.resolve_plugin_entry(&pid, &sid, &eid, Some(play_title.clone()), None, cx);
+                }))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+    let action_btns = entry_action_buttons(
+        model,
+        "dir-folder-act",
+        ix,
+        &item.uri,
+        active_folder_id,
+        &actions,
+        t,
+    );
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
     folder_row(("dir-folder", ix), false, title, sub, kb_focused, t, cx)
+        .children(play_btn)
+        .children(action_btns)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_catalog_item(item.clone(), cx);
@@ -368,6 +492,23 @@ fn media_item_row(
     }
     let kind = item.media_kind().unwrap_or(Kind::Video);
     let store = m.catalog().store();
+    let (entry_watched, entry_actions, active_folder_id) = {
+        let active_fid = match m.catalog().active_source() {
+            ActiveSource::Plugin(ps) => ps.folder_id.clone(),
+            ActiveSource::Local => None,
+        };
+        if let MediaUri::Plugin {
+            source_id,
+            entry_id,
+            ..
+        } = &item.uri
+            && let Some(entry) = m.plugins().source_entry(source_id, entry_id)
+        {
+            (entry.watched_ratio, entry.actions.clone(), active_fid)
+        } else {
+            (None, Vec::new(), active_fid)
+        }
+    };
     let star_btn = favorite_star(
         model,
         ix,
@@ -375,6 +516,24 @@ fn media_item_row(
         store.is_favorite(&item.uri),
         ctx.t,
     );
+    let action_btns = entry_action_buttons(
+        model,
+        "dir-media-act",
+        ix,
+        &item.uri,
+        active_folder_id,
+        &entry_actions,
+        ctx.t,
+    );
+    let trailing = if action_btns.is_empty() {
+        star_btn
+    } else {
+        hstack(2.)
+            .flex_none()
+            .children(action_btns)
+            .child(star_btn)
+            .into_any_element()
+    };
     let spec = MediaRowSpec {
         thumbnail,
         kind,
@@ -383,8 +542,8 @@ fn media_item_row(
         is_current: ctx.cur_uri == Some(&item.uri),
         kb_focused: ctx.focused_ix == Some(ix),
         is_live: item.is_live,
-        progress: store.progress_ratio(&item.uri),
-        trailing: Some(star_btn),
+        progress: store.progress_ratio(&item.uri).or(entry_watched),
+        trailing: Some(trailing),
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
@@ -505,7 +664,7 @@ fn render_dir_row(
             with_kb_focus_ring(row, kb_focused, t).into_any_element()
         }
         DirRow::Item(item) if item.is_folder() => {
-            folder_item_row(model, ix, item, kb_focused, ctx.t, cx)
+            folder_item_row(model, ix, item, kb_focused, ctx.loc, ctx.t, cx)
         }
         DirRow::Item(item) => media_item_row(model, ix, item, ctx, missing_thumbs, cx),
     }
@@ -811,7 +970,11 @@ pub(super) fn render_sidebar_files(
 
 #[cfg(test)]
 mod tests {
-    use super::format_tab_count;
+    use iris_core::catalog::{CatalogItem, CatalogItemKind};
+    use iris_core::library::Kind;
+    use iris_core::media_uri::MediaUri;
+
+    use super::{format_tab_count, item_meta};
 
     #[test]
     fn format_tab_count_omits_zero_and_compacts_large_counts() {
@@ -822,5 +985,33 @@ mod tests {
         assert_eq!(format_tab_count(12_500), Some("12k+".into()));
         assert_eq!(format_tab_count(1_000_000), Some("1m+".into()));
         assert_eq!(format_tab_count(2_500_000), Some("2m+".into()));
+    }
+
+    #[test]
+    fn item_meta_formats_subtitle_and_duration_cleanly() {
+        let base = |subtitle: Option<&str>, duration: Option<f64>| CatalogItem {
+            uri: MediaUri::HttpUrl("https://example.com/a.mp4".into()),
+            name: "Demo".into(),
+            kind: CatalogItemKind::Media(Kind::Video),
+            size: 0,
+            modified_secs: 0,
+            duration,
+            subtitle: subtitle.map(str::to_owned),
+            is_live: false,
+            variants: Vec::new(),
+        };
+        assert_eq!(
+            item_meta(&base(Some("1080p"), Some(125.0))).as_deref(),
+            Some("1080p · 02:05")
+        );
+        assert_eq!(
+            item_meta(&base(Some("Author"), None)).as_deref(),
+            Some("Author")
+        );
+        assert_eq!(
+            item_meta(&base(None, Some(3661.0))).as_deref(),
+            Some("1:01:01")
+        );
+        assert_eq!(item_meta(&base(Some("  "), Some(0.0))), None);
     }
 }

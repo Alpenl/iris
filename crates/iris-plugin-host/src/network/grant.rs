@@ -18,6 +18,8 @@ use std::{
 };
 use url::{Host, Url};
 
+pub(super) const MAX_CONFIRMED_ORIGINS: usize = 64;
+
 struct ConfirmedOrigin {
     origin: Origin,
     ips: BTreeSet<IpAddr>,
@@ -148,7 +150,9 @@ impl NetworkGrant {
         )?);
         let mut origins = self.0.origins.lock().unwrap_or_else(|e| e.into_inner());
         origins.retain(|_, origin| origin.active.load(Ordering::Acquire));
-        if origins.len() >= 16 && !origins.values().any(|old| old.origin == origin) {
+        if origins.len() >= MAX_CONFIRMED_ORIGINS
+            && !origins.values().any(|old| old.origin == origin)
+        {
             return Err(ErrorCode::QuotaExceeded);
         }
         let id = next_id()?;
@@ -240,6 +244,76 @@ impl NetworkGrant {
         request.check_url(&url)?;
         Ok((request, url))
     }
+    pub(super) fn allows_public_cookie_domain(&self, domain: &str) -> bool {
+        if self.check_live().is_err() {
+            return false;
+        }
+        if !self.has_capability(Capability::NetHttp) && !self.has_capability(Capability::NetWs) {
+            return false;
+        }
+        if domain.parse::<IpAddr>().is_ok()
+            || domain == "localhost"
+            || domain.ends_with(".localhost")
+            || domain.ends_with(".local")
+        {
+            return false;
+        }
+        let declaration = &self.0.declaration;
+        if declaration.net_public {
+            return true;
+        }
+        declaration.net_hosts.iter().any(|rule| {
+            rule.host
+                .strip_prefix("*.")
+                .is_some_and(|base| domain == base || matches_host(&rule.host, domain))
+        })
+    }
+
+    pub(super) fn allows_public_url(&self, url: &Url) -> bool {
+        if self.check_live().is_err() {
+            return false;
+        }
+        let Ok(origin) = Origin::of(url) else {
+            return false;
+        };
+        let literal = match url.host() {
+            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+            _ => None,
+        };
+        if literal.is_some_and(|ip| address_kind(ip) != AddressKind::Public)
+            || origin.host == "localhost"
+            || origin.host.ends_with(".localhost")
+            || origin.host.ends_with(".local")
+        {
+            return false;
+        }
+        let http_origin = origin.http_equivalent();
+        let is_private_confirmed = self
+            .0
+            .origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|g| {
+                g.active.load(Ordering::Acquire)
+                    && g.origin == http_origin
+                    && g.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip))
+            });
+        if is_private_confirmed {
+            return false;
+        }
+        let declaration = &self.0.declaration;
+        let public = declaration.net_public
+            && (matches!(origin.port, 80 | 443) || declaration.public_ports.contains(&origin.port));
+        let host = declaration.net_hosts.iter().any(|rule| {
+            matches_host(&rule.host, &origin.host)
+                && rule.ports.contains(&origin.port)
+                && rule.schemes.contains(&origin.scheme)
+        });
+        public || host
+    }
+
     pub(crate) fn check_live(&self) -> Result<(), ErrorCode> {
         if self.0.active.load(Ordering::Acquire) {
             Ok(())

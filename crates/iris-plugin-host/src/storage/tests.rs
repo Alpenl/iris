@@ -133,7 +133,8 @@ fn state_updates_merge_latest_revision_and_reject_corruption_without_overwrite()
 fn state_limit_failures_preserve_prior_record_and_serialized_values_are_readable() {
     let f = Fixture::new(BTreeSet::new());
     let text = "x".repeat(VALUE_BYTES);
-    for i in 0..7 {
+    let max_chunks = STATE_BYTES / VALUE_BYTES;
+    for i in 0..max_chunks {
         f.storage
             .write_state(&format!("key.{i}"), Some(&text), &HttpCancel::default())
             .unwrap();
@@ -160,6 +161,112 @@ fn state_limit_failures_preserve_prior_record_and_serialized_values_are_readable
         .unwrap();
     assert_eq!(result["store_value"], text);
     assert!(iris_core::bounded_json::encode(&result, iris_api::v2::MESSAGE_LIMIT - 1024).is_ok());
+}
+
+#[test]
+fn state_list_filters_by_prefix_truncates_at_wire_budget_and_survives_media_switch() {
+    let f = Fixture::new(BTreeSet::new());
+    for key in ["alpha.1", "alpha.2", "beta.1"] {
+        f.run(Task::StateWrite {
+            key: key.into(),
+            value: Some("ok".into()),
+        })
+        .unwrap();
+    }
+    let all = f.run(Task::StateList { prefix: None }).unwrap();
+    assert_eq!(
+        all["keys"],
+        serde_json::json!(["alpha.1", "alpha.2", "beta.1"])
+    );
+    assert_eq!(all["truncated"], false);
+
+    let prefixed = f
+        .run(Task::StateList {
+            prefix: Some("alpha.".into()),
+        })
+        .unwrap();
+    assert_eq!(prefixed["keys"], serde_json::json!(["alpha.1", "alpha.2"]));
+    assert_eq!(prefixed["truncated"], false);
+
+    assert_eq!(
+        f.run(Task::StateList {
+            prefix: Some("bad..prefix".into()),
+        }),
+        Err(ErrorCode::InvalidArgument)
+    );
+    assert_eq!(
+        f.run(Task::StateList {
+            prefix: Some("bad/prefix".into()),
+        }),
+        Err(ErrorCode::InvalidArgument)
+    );
+
+    // Media-only generation advance keeps in-flight storage tasks alive; context change cancels.
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_ctx = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+    f.executor.window_changed(Id(1), Some(gen0));
+    let mut ctx = f.context();
+    ctx.generation = gen0;
+    let Operation::Blocking(work_media_switch) = f
+        .executor
+        .prepare(
+            Task::StateRead {
+                key: "alpha.1".into(),
+            },
+            &BTreeMap::new(),
+            ctx,
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    f.executor.window_changed(Id(1), Some(gen_next_media));
+    assert_eq!(work_media_switch().unwrap().value["store_value"], "ok");
+
+    let mut ctx2 = f.context();
+    ctx2.generation = gen_next_media;
+    let Operation::Blocking(work_ctx_switch) = f
+        .executor
+        .prepare(
+            Task::StateRead {
+                key: "alpha.1".into(),
+            },
+            &BTreeMap::new(),
+            ctx2,
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    f.executor.window_changed(Id(1), Some(gen_next_ctx));
+    assert!(matches!(work_ctx_switch(), Err(ErrorCode::Cancelled)));
+
+    // Wire-budget truncation when 512 long keys exceed MESSAGE_LIMIT - 2048.
+    let big = Fixture::new(BTreeSet::new());
+    let pad = "k".repeat(120);
+    for i in 0..512 {
+        big.storage
+            .write_state(&format!("{pad}.{i:03}"), Some("v"), &HttpCancel::default())
+            .unwrap();
+    }
+    let listed = big.run(Task::StateList { prefix: None }).unwrap();
+    assert_eq!(listed["truncated"], true);
+    let keys = listed["keys"].as_array().unwrap();
+    assert!(!keys.is_empty() && keys.len() < 512);
+    assert!(iris_core::bounded_json::encode(&listed, iris_api::v2::MESSAGE_LIMIT - 1024).is_ok());
 }
 
 #[test]

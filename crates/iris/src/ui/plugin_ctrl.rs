@@ -3,13 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Window};
+use gpui::{ClipboardItem, Context, Window};
 use iris_api::v2::Id;
 use iris_app::{PluginBatchOutcome, PluginSideEffect};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
 use super::actions::{TakeScreenshot, ToggleFullscreen};
+use super::chrome::DirectoryPopup;
 use super::views::should_repaint_plugin_outcome;
 
 impl WindowShell {
@@ -107,6 +108,8 @@ impl WindowShell {
         }
 
         let now = Instant::now();
+        let mut workspace_dirty = d.theme_changed;
+        let mut queue_dirty = false;
         for effect in outcome.effects {
             let (loading_gen, np_update) = self.app.apply_plugin_media_side_effect(&effect, now);
             if let Some(generation) = loading_gen {
@@ -122,6 +125,107 @@ impl WindowShell {
                     } else {
                         self.show_toast(message, cx);
                     }
+                    dirty = true;
+                }
+                PluginSideEffect::ShowOsd { message } => {
+                    self.show_osd(message, cx);
+                    dirty = true;
+                }
+                PluginSideEffect::FocusSidebar { open, mode } => {
+                    if let Some(mode) = mode {
+                        self.app.set_sidebar_mode(mode);
+                    }
+                    if open == Some(false) {
+                        if self.chrome.fullscreen {
+                            self.overlays.dir_popup = DirectoryPopup::Hidden;
+                        } else if let Some(wb) =
+                            self.app.workbench_mut().set_docked_directory_open(false)
+                        {
+                            self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
+                        }
+                    } else if open == Some(true) || mode.is_some() {
+                        if self.chrome.fullscreen {
+                            self.overlays.dir_popup = DirectoryPopup::Manual;
+                            self.wake_cursor(cx);
+                        } else if let Some(wb) =
+                            self.app.workbench_mut().set_docked_directory_open(true)
+                        {
+                            self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
+                        }
+                    }
+                    workspace_dirty = true;
+                    dirty = true;
+                }
+                PluginSideEffect::CopyToClipboard { text } => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                PluginSideEffect::SetAlwaysOnTop { enabled } => {
+                    if let Some(wb) = self.app.workbench_mut().set_always_on_top(enabled) {
+                        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
+                    }
+                    workspace_dirty = true;
+                    dirty = true;
+                }
+                PluginSideEffect::QueueRemove { index } => {
+                    if self.app.remove_queue_at(index as usize).is_some() {
+                        queue_dirty = true;
+                        dirty = true;
+                    }
+                }
+                PluginSideEffect::QueueClear => {
+                    self.app.clear_queue();
+                    queue_dirty = true;
+                    dirty = true;
+                }
+                PluginSideEffect::QueuePlayIndex { index } => {
+                    if let Some(item) = self.catalog().queue().get(index as usize).cloned() {
+                        self.open_media_uri(&item.uri, Some(item.title), cx);
+                        queue_dirty = true;
+                        dirty = true;
+                    }
+                }
+                PluginSideEffect::SetQueueOrder { order } => {
+                    self.app.set_queue_order(order);
+                    queue_dirty = true;
+                    dirty = true;
+                }
+                PluginSideEffect::QueueAdd { items, play_next } => {
+                    if play_next {
+                        for item in items.into_iter().rev() {
+                            let _ = self.app.insert_queue_next(item);
+                        }
+                    } else {
+                        for item in items {
+                            let _ = self.app.push_queue_item(item);
+                        }
+                    }
+                    queue_dirty = true;
+                    dirty = true;
+                }
+                PluginSideEffect::OpenSourceEntry {
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                    variant,
+                    title,
+                } => {
+                    self.resolve_plugin_entry(
+                        &plugin_id, &source_id, &entry_id, title, variant, cx,
+                    );
+                    dirty = true;
+                }
+                PluginSideEffect::OpenSourceFolder {
+                    plugin_id,
+                    source_id,
+                    folder_id,
+                } => {
+                    self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
+                    self.set_sidebar_mode(SidebarMode::Files, cx);
+                    workspace_dirty = true;
+                    dirty = true;
+                }
+                PluginSideEffect::SwitchVariant { variant_id } => {
+                    self.switch_stream_variant(&variant_id, cx);
                     dirty = true;
                 }
                 PluginSideEffect::StepMedia { delta, wrap } => {
@@ -221,6 +325,26 @@ impl WindowShell {
                 PluginSideEffect::ResetThumbnails => {
                     self.plugin_ui.thumbnails.reset();
                 }
+            }
+        }
+        if workspace_dirty {
+            let ws_out = self.app.broadcast_plugin_workspace_changed(now);
+            if ws_out.status_changed
+                || ws_out.dirty_slots != Default::default()
+                || ws_out.domain != Default::default()
+                || !ws_out.effects.is_empty()
+            {
+                self.apply_plugin_outcome(ws_out, window.as_deref_mut(), cx);
+            }
+        }
+        if queue_dirty {
+            let q_out = self.app.broadcast_plugin_queue_changed(now);
+            if q_out.status_changed
+                || q_out.dirty_slots != Default::default()
+                || q_out.domain != Default::default()
+                || !q_out.effects.is_empty()
+            {
+                self.apply_plugin_outcome(q_out, window.as_deref_mut(), cx);
             }
         }
 
@@ -349,6 +473,28 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.invoke_plugin_widget_action(plugin_id, action_id, None, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn invoke_plugin_source_entry_action(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<String>,
+        entry_id: &str,
+        action_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self.app.invoke_plugin_source_entry_action(
+            plugin_id,
+            source_id,
+            folder_id,
+            entry_id,
+            action_id,
+            Instant::now(),
+        );
+        self.apply_plugin_outcome(out, Some(window), cx);
     }
 
     pub(super) fn toggle_plugin_enabled(

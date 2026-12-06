@@ -20,15 +20,17 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, Id,
-    enhance::{HeatRange, SkipRange},
+    Capability, ErrorCode, Generation, Id, WireU64,
+    enhance::{Chapter as ApiChapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor, SourceEntry, SourceFilter},
 };
 use iris_api::{
     CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec, StatusBadge,
     ToolbarButton, UiThemeSpec,
 };
+use iris_core::catalog::{QueueOrder, SidebarMode};
 use iris_core::locale::UiLocale;
+use iris_core::player::AspectMode;
 use iris_core::store::Store;
 use iris_plugin_host::{
     OriginSummary, OverlayFrame, PluginHost, PluginInfo, ReviewSummary, WindowSession,
@@ -70,6 +72,43 @@ use sources::{BrowseState, StreamPlaybackState};
 
 const TICK_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Cached workspace, queue, and codec metadata mirrored into `PlaybackSnapshot` and
+/// opt-in `WorkspaceChanged` / `QueueChanged` plugin events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct WorkspaceSnapshotMeta {
+    pub locale: String,
+    pub theme_mode: String,
+    pub active_theme_id: String,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub sidebar_open: bool,
+    pub sidebar_mode: SidebarMode,
+    pub queue_len: u32,
+    pub queue_index: Option<u32>,
+    pub queue_order: QueueOrder,
+    pub video_fps: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkspaceEventDigest {
+    pub locale: String,
+    pub theme_mode: String,
+    pub active_theme_id: String,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub sidebar_open: bool,
+    pub sidebar_mode: SidebarMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QueueEventDigest {
+    pub len: u32,
+    pub current_index: Option<u32>,
+    pub order: QueueOrder,
+}
+
 /// Single authoritative owner of plugin orchestration state across an application window.
 pub struct PluginController {
     host: PluginHost,
@@ -84,7 +123,10 @@ pub struct PluginController {
     annotations: AnnotationJobState,
     github: GithubPluginOrchestrator,
     directory: PluginDirectoryState,
-    window_fullscreen: bool,
+    workspace_meta: WorkspaceSnapshotMeta,
+    last_state_snapshot: Option<PlaybackSnapshot>,
+    last_workspace_event: Option<WorkspaceEventDigest>,
+    last_queue_event: Option<QueueEventDigest>,
     locale: UiLocale,
 }
 
@@ -116,7 +158,15 @@ impl PluginController {
                 annotations: AnnotationJobState::default(),
                 github: GithubPluginOrchestrator::default(),
                 directory: PluginDirectoryState::default(),
-                window_fullscreen: false,
+                workspace_meta: WorkspaceSnapshotMeta {
+                    locale: "zh-hans".into(),
+                    theme_mode: "dark".into(),
+                    active_theme_id: theme_id.to_owned(),
+                    ..WorkspaceSnapshotMeta::default()
+                },
+                last_state_snapshot: None,
+                last_workspace_event: None,
+                last_queue_event: None,
                 locale: UiLocale::default(),
             },
             wake_rx,
@@ -294,6 +344,10 @@ impl PluginController {
         self.browse.entries(source_id)
     }
 
+    pub fn source_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
+        self.browse.entries(source_id).find(|e| e.id == entry_id)
+    }
+
     pub fn source_filters(&self) -> &[SourceFilter] {
         &self.browse.source_filters
     }
@@ -355,11 +409,24 @@ impl PluginController {
     }
 
     pub fn timeline_ranges(&self) -> Option<(&[HeatRange], &[SkipRange])> {
-        timeline_ranges_view(&self.window)
+        timeline_ranges_view(&self.window).or_else(|| {
+            let (binding, heat, skip) = self.stream.resolved_timeline.as_ref()?;
+            binding
+                .is_live()
+                .then_some((heat.as_slice(), skip.as_slice()))
+        })
     }
 
     pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
-        self.window_fullscreen = fullscreen;
+        self.workspace_meta.fullscreen = fullscreen;
+    }
+
+    pub(crate) fn window_fullscreen(&self) -> bool {
+        self.workspace_meta.fullscreen
+    }
+
+    pub(crate) fn sync_workspace_meta(&mut self, meta: WorkspaceSnapshotMeta) {
+        self.workspace_meta = meta;
     }
 
     pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
@@ -369,7 +436,41 @@ impl PluginController {
         let mut snap = self
             .window
             .playback_snapshot(&player.playback_snapshot_input(), fav);
-        snap.fullscreen = self.window_fullscreen;
+        let st = player.state();
+        snap.chapters = st
+            .chapters
+            .iter()
+            .map(|c| ApiChapter {
+                start_ms: WireU64((c.time.max(0.) * 1000.) as u64),
+                title: c.title.clone(),
+            })
+            .collect();
+        snap.loop_file = st.loop_file;
+        snap.aspect = Some(aspect_wire_name(st.aspect).to_owned());
+        snap.rotation = st.rotation as i32;
+        snap.hflip = st.hflip;
+        snap.vflip = st.vflip;
+        snap.audio_delay = st.audio_delay;
+        snap.sub_pos = st.sub_pos;
+        snap.secondary_subs_visible = st.secondary_subs_visible;
+        snap.secondary_sub_track = st.secondary_sub.parse::<i64>().ok();
+        snap.ended = st.ended;
+        snap.cache_duration = st.cache_duration;
+        snap.max_volume = st.max_volume;
+        snap.video_fps = self.workspace_meta.video_fps;
+        snap.video_codec = self.workspace_meta.video_codec.clone();
+        snap.audio_codec = self.workspace_meta.audio_codec.clone();
+        snap.fullscreen = self.workspace_meta.fullscreen;
+        snap.always_on_top = self.workspace_meta.always_on_top;
+        snap.sidebar_open = self.workspace_meta.sidebar_open;
+        snap.sidebar_mode = Some(sidebar_wire_name(self.workspace_meta.sidebar_mode).to_owned());
+        snap.locale =
+            (!self.workspace_meta.locale.is_empty()).then(|| self.workspace_meta.locale.clone());
+        snap.theme_mode = (!self.workspace_meta.theme_mode.is_empty())
+            .then(|| self.workspace_meta.theme_mode.clone());
+        snap.queue_len = self.workspace_meta.queue_len;
+        snap.queue_index = self.workspace_meta.queue_index;
+        snap.queue_order = Some(queue_order_wire_name(self.workspace_meta.queue_order).to_owned());
         snap
     }
 
@@ -430,6 +531,7 @@ impl PluginController {
             self.window.clear_active_stream();
             self.stream.stream_plugin = None;
             self.stream.clear_playlist();
+            self.stream.clear_resolved_timeline();
         }
     }
 
@@ -493,11 +595,11 @@ impl PluginController {
         out
     }
 
-    /// Advances the media generation, releasing any active `ScopedStream`, dismissing stale Origin
-    /// consent, and resetting timed overlays.
+    /// Advances the media generation, releasing any active `ScopedStream` and resetting
+    /// timed overlays while preserving context-scoped `Origin` consent prompts.
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
         self.annotations.cancel_in_flight();
-        let connected = self.window.is_connected();
+        self.last_state_snapshot = None;
         let mut out = PluginBatchOutcome::default();
         match self.window.advance_media() {
             Ok(()) => {
@@ -507,14 +609,8 @@ impl PluginController {
                     self.stream.scoped_released = true;
                 }
                 self.stream.stream_plugin = None;
-                let has_modal = self.window.active_modal().is_some();
-                if self
-                    .consent
-                    .clear_origin_on_media_advance(connected, has_modal, &mut self.modal)
-                {
-                    out.domain.consent_changed = true;
-                }
                 self.stream.clear_playlist();
+                self.stream.clear_resolved_timeline();
                 out.merge(self.reset_timed_overlays());
                 (true, out)
             }
@@ -701,6 +797,33 @@ impl PluginController {
         ));
         out.merge(self.flush_idle_github_updates_ref(ctx.player));
         out
+    }
+}
+
+fn aspect_wire_name(aspect: AspectMode) -> &'static str {
+    match aspect {
+        AspectMode::Original => "original",
+        AspectMode::Ratio16x9 => "ratio16x9",
+        AspectMode::Ratio4x3 => "ratio4x3",
+        AspectMode::Ratio21x9 => "ratio21x9",
+        AspectMode::FillCrop => "fill_crop",
+    }
+}
+
+fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
+    match mode {
+        SidebarMode::Files => "files",
+        SidebarMode::Sources => "sources",
+        SidebarMode::Queue => "queue",
+        SidebarMode::Plugins => "plugins",
+    }
+}
+
+fn queue_order_wire_name(order: QueueOrder) -> &'static str {
+    match order {
+        QueueOrder::Sequential => "sequential",
+        QueueOrder::RepeatAll => "repeat_all",
+        QueueOrder::Shuffle => "shuffle",
     }
 }
 

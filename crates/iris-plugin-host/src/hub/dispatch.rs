@@ -87,9 +87,17 @@ impl Worker {
                 event,
                 generation,
                 request,
+                user_initiated,
             } => {
                 let request_id = request.as_ref().map(|r| r.id);
-                let result = self.send(window, &plugin, event, generation, request.as_ref());
+                let result = self.send(
+                    window,
+                    &plugin,
+                    event,
+                    generation,
+                    request.as_ref(),
+                    user_initiated,
+                );
                 if let Err(error) = result {
                     let was_cancelled = request.as_ref().is_some_and(|r| r.cancel.is_cancelled());
                     if let Some(request) = request {
@@ -310,6 +318,7 @@ impl Worker {
         event: HostEvent<serde_json::Value>,
         generation: Generation,
         request: Option<&Arc<RequestTicket>>,
+        user_initiated: bool,
     ) -> Result<(), ErrorCode> {
         let state = self
             .active_window_mut(window)
@@ -341,7 +350,7 @@ impl Worker {
             }
             control.send_cancellable(window, event, request.cancel.clone())
         } else {
-            control.send(window, event)
+            control.send_user(window, event, user_initiated)
         }
     }
 
@@ -457,19 +466,13 @@ impl Worker {
         for (index, command) in update.commands.iter().enumerate() {
             let result = match command {
                 HostCommand::SetSources { .. } | HostCommand::Log { .. } => Ok(()), // shared catalog / host logging owns these commands
-                HostCommand::RequestOrigin { request_id, origin } => {
-                    if !same_media {
-                        Err(ErrorCode::StaleHandle)
-                    } else {
-                        self.request_origin(
-                            window,
-                            binding.clone(),
-                            update.generation,
-                            *request_id,
-                            origin,
-                        )
-                    }
-                }
+                HostCommand::RequestOrigin { request_id, origin } => self.request_origin(
+                    window,
+                    binding.clone(),
+                    update.generation,
+                    *request_id,
+                    origin,
+                ),
                 HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
                     window,
                     binding.clone(),
@@ -665,6 +668,10 @@ impl Worker {
                             ticket,
                             playback,
                             playlist: media.playlist,
+                            start_position_secs: media.start_position_secs,
+                            chapters: media.chapters,
+                            heat: media.heat,
+                            skip: media.skip,
                         }
                     }
                     Err(code) => Notice::Error {
@@ -701,6 +708,7 @@ pub(super) fn is_slot_command(command: &HostCommand) -> bool {
         command,
         HostCommand::SetSidebar { .. }
             | HostCommand::SetStatus { .. }
+            | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetOverlay { .. }
             | HostCommand::OpenModal { .. }

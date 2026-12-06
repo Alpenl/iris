@@ -1,6 +1,6 @@
 use super::{Mailbox, Message, WindowContext};
 use crate::ledger::Resource;
-use iris_api::v2::{ErrorCode, Generation, Id, MESSAGE_LIMIT, Role};
+use iris_api::v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role};
 use iris_base::net::http_client::HttpCancel;
 use std::collections::BTreeMap;
 
@@ -30,6 +30,41 @@ impl Mailbox {
             }),
             None => same(state.generation, generation),
         }
+    }
+    pub(crate) fn current_context_generation(
+        &self,
+        window: Option<Id>,
+        generation: Generation,
+    ) -> Option<Generation> {
+        let state = self.lock();
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        match window {
+            Some(id) => state
+                .window
+                .as_ref()
+                .filter(|(active, scope)| {
+                    *active == id && scope.ready && scope.generation.context == generation.context
+                })
+                .map(|(_, scope)| scope.generation),
+            None => (state.generation.context == generation.context).then_some(state.generation),
+        }
+    }
+    pub(crate) fn is_update_deliverable(
+        &self,
+        window: Option<Id>,
+        generation: Generation,
+        commands: &[HostCommand],
+    ) -> bool {
+        if self.is_current(window, generation) {
+            return true;
+        }
+        window.is_some()
+            && self
+                .current_context_generation(window, generation)
+                .is_some()
+            && commands.iter().any(is_context_deliverable_command)
     }
     pub(crate) fn is_session_current(&self, generation: Generation) -> Option<Generation> {
         let state = self.lock();
@@ -94,6 +129,7 @@ impl Mailbox {
                 WindowContext {
                     generation,
                     cancel: HttpCancel::default(),
+                    context_cancel: HttpCancel::default(),
                     ready: false,
                     _lease: lease,
                 },
@@ -119,6 +155,7 @@ impl Mailbox {
             drop(state);
             if let Some((_, scope)) = removed {
                 scope.cancel.cancel();
+                scope.context_cancel.cancel();
             }
             self.executor.window_changed(window, None);
             return Err(ErrorCode::Backpressure);
@@ -129,6 +166,7 @@ impl Mailbox {
         state.events.push_back(Message::Event {
             bytes,
             initialization: false,
+            user_initiated: false,
             request_cancel: None,
             generation,
             window: Some(window),
@@ -144,7 +182,7 @@ impl Mailbox {
         window: Id,
         generation: Generation,
     ) -> Result<(), ErrorCode> {
-        let cancel = {
+        let (cancel, context_cancel) = {
             let mut state = self.lock();
             if self.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
@@ -167,15 +205,26 @@ impl Mailbox {
             {
                 return Err(ErrorCode::StaleHandle);
             }
+            let context_changed = generation.context != old.context;
             scope.generation = generation;
             scope.ready = false;
             let cancel = std::mem::take(&mut scope.cancel);
+            let context_cancel = if context_changed {
+                Some(std::mem::take(&mut scope.context_cancel))
+            } else {
+                None
+            };
             state.events.retain(|m| m.window() != Some(window));
-            state.completions.retain(|m| m.window() != Some(window));
+            state.completions.retain(|m| {
+                m.window() != Some(window) || (!context_changed && m.is_context_scoped())
+            });
             state.sweep = true;
-            cancel
+            (cancel, context_cancel)
         };
         cancel.cancel();
+        if let Some(context_cancel) = context_cancel {
+            context_cancel.cancel();
+        }
         self.executor.window_changed(window, Some(generation));
         let mut state = self.lock();
         let Some((_, scope)) = state.window.as_mut().filter(|(id, _)| *id == window) else {
@@ -191,7 +240,7 @@ impl Mailbox {
         Ok(())
     }
     pub(crate) fn close_window(&self, window: Id) -> Result<(), ErrorCode> {
-        let cancel = {
+        let (cancel, context_cancel) = {
             let mut state = self.lock();
             if state.window.as_ref().is_none_or(|(id, _)| *id != window) {
                 return Err(ErrorCode::StaleHandle);
@@ -206,9 +255,10 @@ impl Mailbox {
                 window,
                 _lease: scope._lease,
             });
-            scope.cancel
+            (scope.cancel, scope.context_cancel)
         };
         cancel.cancel();
+        context_cancel.cancel();
         self.executor.window_changed(window, None);
         self.changed.notify_one();
         (self.wake)();
@@ -220,7 +270,16 @@ impl Mailbox {
         generation: Generation,
         bytes: Vec<u8>,
     ) -> Result<(), ErrorCode> {
-        self.send_cancellable(window, generation, bytes, None)
+        self.send_cancellable(window, generation, bytes, None, false)
+    }
+    pub(crate) fn send_window_user(
+        &self,
+        window: Id,
+        generation: Generation,
+        bytes: Vec<u8>,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        self.send_cancellable(window, generation, bytes, None, user_initiated)
     }
     pub(crate) fn send_cancellable(
         &self,
@@ -228,6 +287,7 @@ impl Mailbox {
         generation: Generation,
         bytes: Vec<u8>,
         request_cancel: Option<HttpCancel>,
+        user_initiated: bool,
     ) -> Result<(), ErrorCode> {
         if request_cancel
             .as_ref()
@@ -251,6 +311,14 @@ impl Mailbox {
         ) {
             return Err(ErrorCode::InvalidArgument);
         }
+        let user_initiated = user_initiated
+            && matches!(
+                body,
+                iris_api::v2::HostEvent::Command { .. }
+                    | iris_api::v2::HostEvent::Action { .. }
+                    | iris_api::v2::HostEvent::ModalSubmit { .. }
+                    | iris_api::v2::HostEvent::SourceEntryAction { .. }
+            );
         let mut state = self.lock();
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
@@ -269,6 +337,7 @@ impl Mailbox {
         state.events.push_back(Message::Event {
             bytes,
             initialization: false,
+            user_initiated,
             request_cancel,
             generation,
             window: Some(window),
@@ -279,6 +348,25 @@ impl Mailbox {
         self.changed.notify_one();
         Ok(())
     }
+}
+
+fn is_context_deliverable_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::RequestOrigin { .. }
+            | HostCommand::ProvideSourcePage { .. }
+            | HostCommand::SourceError { .. }
+            | HostCommand::SetSidebar { .. }
+            | HostCommand::SetStatus { .. }
+            | HostCommand::SetStatuses { .. }
+            | HostCommand::SetToolbar { .. }
+            | HostCommand::SetOverlay { .. }
+            | HostCommand::OpenModal { .. }
+            | HostCommand::CloseModal { .. }
+            | HostCommand::SetTheme { .. }
+            | HostCommand::SetSources { .. }
+            | HostCommand::Log { .. }
+    )
 }
 
 impl super::super::Actor {
@@ -330,6 +418,7 @@ mod tests {
                     WindowContext {
                         generation,
                         cancel: HttpCancel::default(),
+                        context_cancel: HttpCancel::default(),
                         ready: false,
                         _lease: lease,
                     },

@@ -1318,3 +1318,88 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
 
     app.shutdown_plugins();
 }
+
+#[test]
+fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
+    use iris_api::{
+        ChromeStyle, DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec,
+    };
+    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+
+    use crate::EffectiveShellConfig;
+
+    // 1. Default Auto + no theme -> Standard preset.
+    let default_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::Auto, None);
+    assert_eq!(default_cfg.chrome_style, ResolvedChromeStyle::Standard);
+    assert_eq!(default_cfg.titlebar, TitlebarMode::Docked);
+    assert_eq!(default_cfg.dock, DockMode::Docked);
+    assert!(!default_cfg.hide_dividers);
+    assert!(!default_cfg.viewport_drag_window);
+    assert!(!default_cfg.shows_sidebar_entries());
+
+    // 2. Auto + Minimal preset without shell block applies Minimal defaults.
+    let minimal_theme = UiThemeSpec {
+        preferred_chrome_style: Some(ChromeStyle::Minimal),
+        ..Default::default()
+    };
+    let minimal_cfg =
+        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&minimal_theme));
+    assert_eq!(minimal_cfg.chrome_style, ResolvedChromeStyle::Minimal);
+    assert_eq!(minimal_cfg.titlebar, TitlebarMode::Hidden);
+    assert_eq!(minimal_cfg.dock, DockMode::BottomHover);
+    assert!(minimal_cfg.hide_dividers);
+    assert!(minimal_cfg.viewport_drag_window);
+    assert!(minimal_cfg.shows_sidebar_entries());
+    assert!(minimal_cfg.sidebar_entries_at_bottom());
+
+    // 3. Auto + theme.shell overrides preset and clamps metrics cleanly.
+    let custom_shell_theme = UiThemeSpec {
+        preferred_chrome_style: Some(ChromeStyle::Floating),
+        shell: Some(UiShellSpec {
+            titlebar: Some(TitlebarMode::Hidden),
+            dock: Some(DockMode::Hidden),
+            hide_dividers: Some(true),
+            sidebar_entries: Some(SidebarEntryPlacement::Top),
+            viewport_drag_window: Some(true),
+            sidebar_width: Some(900.0),           // clamps to 640
+            floating_dock_max_width: Some(200.0), // clamps to 420
+            dock_margin: Some(99.0),              // clamps to 48
+        }),
+        ..Default::default()
+    };
+    let custom_cfg =
+        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&custom_shell_theme));
+    assert_eq!(custom_cfg.chrome_style, ResolvedChromeStyle::Floating);
+    assert_eq!(custom_cfg.titlebar, TitlebarMode::Hidden);
+    assert_eq!(custom_cfg.dock, DockMode::Hidden);
+    assert!(custom_cfg.hide_dividers);
+    assert!(custom_cfg.shows_sidebar_entries());
+    assert!(custom_cfg.sidebar_entries_at_top());
+    assert_eq!(custom_cfg.sidebar_width, Some(640.0));
+    assert_eq!(custom_cfg.floating_dock_max_width, Some(420.0));
+    assert_eq!(custom_cfg.dock_margin, Some(48.0));
+
+    // 4. `floating_dock_max_width: 0.0` is preserved as full-width; low bounds clamp cleanly; NaN ignored.
+    let zero_max_theme = UiThemeSpec {
+        shell: Some(UiShellSpec {
+            sidebar_width: Some(80.0),          // clamps to 160
+            floating_dock_max_width: Some(0.0), // stays 0.0 (full width)
+            dock_margin: Some(f32::NAN),        // dropped to None
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let zero_cfg =
+        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&zero_max_theme));
+    assert_eq!(zero_cfg.sidebar_width, Some(160.0));
+    assert_eq!(zero_cfg.floating_dock_max_width, Some(0.0));
+    assert_eq!(zero_cfg.dock_margin, None);
+
+    // 5. Explicit user ChromeStylePreference ALWAYS overrides active plugin `theme.shell`.
+    let user_override =
+        EffectiveShellConfig::resolve(ChromeStylePreference::Standard, Some(&custom_shell_theme));
+    assert_eq!(
+        user_override,
+        EffectiveShellConfig::preset(ResolvedChromeStyle::Standard)
+    );
+}

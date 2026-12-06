@@ -1,4 +1,4 @@
-use super::{Storage, VALUE_BYTES, check, validate_entry};
+use super::{Storage, VALUE_BYTES, check, validate_entry, validate_prefix};
 use crate::{
     actor::{Executor, IoOutcome, Operation, TaskContext},
     instance::Blob,
@@ -84,6 +84,10 @@ impl StorageExecutor {
                 let revision = store.write_state(&key, value.as_deref(), &context.cancel)?;
                 serde_json::json!({"stored":true,"revision":revision})
             }
+            Task::StateList { prefix } => {
+                let (keys, truncated) = store.list_state(prefix.as_deref(), &context.cancel)?;
+                serde_json::json!({"keys":keys,"truncated":truncated})
+            }
             Task::SecretRead { bucket, key } => {
                 let key = self.credential_key(&bucket, &key)?;
                 let value = store
@@ -149,6 +153,11 @@ impl Executor for StorageExecutor {
         match &task {
             Task::StateRead { key } => validate_entry(key, None, VALUE_BYTES)?,
             Task::StateWrite { key, value } => validate_entry(key, value.as_deref(), VALUE_BYTES)?,
+            Task::StateList { prefix } => {
+                if let Some(prefix) = prefix.as_deref() {
+                    validate_prefix(prefix)?;
+                }
+            }
             Task::SecretRead { bucket, key } => {
                 self.credential_key(bucket, key)?;
             }
@@ -172,17 +181,18 @@ impl Executor for StorageExecutor {
             None => {
                 if binding
                     .global_generation
-                    .is_some_and(|g| g != context.generation)
+                    .is_some_and(|g| g.context != context.generation.context)
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
                 binding.global_generation = Some(context.generation);
             }
-            Some(win) => match &binding.window {
+            Some(win) => match &mut binding.window {
                 Some((active, win_gen, cancel)) => {
-                    if *active != win || *win_gen != context.generation {
+                    if *active != win || win_gen.context != context.generation.context {
                         return Err(ErrorCode::StaleHandle);
                     }
+                    *win_gen = context.generation;
                     cancel
                         .link(&context.cancel)
                         .map_err(|_| ErrorCode::Cancelled)?;
@@ -239,10 +249,21 @@ impl Executor for StorageExecutor {
         let cancel = {
             let mut binding = self.0.binding.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(generation) = generation {
-                let prev = binding
-                    .window
-                    .replace((window, generation, HttpCancel::default()));
-                prev.map(|(_, _, c)| c)
+                match &mut binding.window {
+                    Some((active, old_gen, _))
+                        if *active == window && old_gen.context == generation.context =>
+                    {
+                        *old_gen = generation;
+                        None
+                    }
+                    _ => {
+                        let prev =
+                            binding
+                                .window
+                                .replace((window, generation, HttpCancel::default()));
+                        prev.map(|(_, _, c)| c)
+                    }
+                }
             } else if binding
                 .window
                 .as_ref()

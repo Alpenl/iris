@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use iris_api::v2::{ErrorCode, Id};
+use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Settings;
 use iris_core::store::Store;
@@ -86,6 +87,48 @@ pub enum PluginSideEffect {
     ShowToast {
         message: String,
         is_error: bool,
+    },
+    ShowOsd {
+        message: String,
+    },
+    FocusSidebar {
+        open: Option<bool>,
+        mode: Option<SidebarMode>,
+    },
+    CopyToClipboard {
+        text: String,
+    },
+    SetAlwaysOnTop {
+        enabled: bool,
+    },
+    QueueRemove {
+        index: u32,
+    },
+    QueueClear,
+    QueuePlayIndex {
+        index: u32,
+    },
+    SetQueueOrder {
+        order: QueueOrder,
+    },
+    QueueAdd {
+        items: Vec<QueueItem>,
+        play_next: bool,
+    },
+    OpenSourceEntry {
+        plugin_id: String,
+        source_id: String,
+        entry_id: String,
+        variant: Option<String>,
+        title: Option<String>,
+    },
+    OpenSourceFolder {
+        plugin_id: String,
+        source_id: String,
+        folder_id: Option<String>,
+    },
+    SwitchVariant {
+        variant_id: String,
     },
     StepMedia {
         delta: isize,
