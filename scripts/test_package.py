@@ -2365,5 +2365,474 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         fetch_media_sdk.validate_prebuilt_lock(lock)
 
 
+class ReleasePipelineSpeedupTests(unittest.TestCase):
+    def _make_fake_workspace(self, root: Path, *, version: str = "0.0.14") -> tuple[Path, dict]:
+        (root / "Cargo.toml").write_text(
+            f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8", newline="\n"
+        )
+        (root / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (root / "deny.toml").write_text("[licenses]\nallow = ['MIT']\n", encoding="utf-8", newline="\n")
+        (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.0"\n', encoding="utf-8", newline="\n")
+        (root / "LICENSE-MIT").write_text("MIT License\n", encoding="utf-8", newline="\n")
+        (root / "LICENSE-APACHE").write_text("Apache-2.0 License\n", encoding="utf-8", newline="\n")
+        (root / "crates/iris").mkdir(parents=True)
+        (root / "crates/iris/Cargo.toml").write_text('[package]\nname = "iris"\n', encoding="utf-8", newline="\n")
+        (root / "Resources/Fonts").mkdir(parents=True)
+        (root / "Resources/Fonts/Demo-OFL.txt").write_text("OFL\n", encoding="utf-8", newline="\n")
+        (root / "scripts/release").mkdir(parents=True)
+        (root / "scripts/release/package.py").write_text("# package recipe\n", encoding="utf-8", newline="\n")
+        real_lock_path = RELEASE_DIR / "sources.lock.json"
+        lock = json.loads(real_lock_path.read_text(encoding="utf-8"))
+        (root / "scripts/release/sources.lock.json").write_text(
+            json.dumps(lock, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        return root / "scripts/release/sources.lock.json", lock
+
+    def _make_fake_sdk(self, sdk_dir: Path, lock: dict, *, target: str = "macos-x86_64") -> Path:
+        prefix = sdk_dir / "prefix"
+        compliance = sdk_dir / "compliance"
+        (prefix / "lib").mkdir(parents=True)
+        compliance.mkdir(parents=True)
+        dylib = prefix / "lib/libmpv.2.dylib"
+        dylib.write_bytes(b"fake-mach-o-x86_64")
+        (compliance / "sources.lock.json").write_text(
+            json.dumps(lock, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        (compliance / "corresponding-source.tar.gz").write_bytes(b"fake-media-source")
+        manifest = {
+            "schema": 1,
+            "target": target,
+            "source_date_epoch": lock["source_date_epoch"],
+            "sources": {name: lock["sources"][name] for name in ("ffmpeg", "mpv")},
+            "ffmpeg": {"gpl": False, "version3": False, "nonfree": False, "chromaprint": False, "shared": True},
+            "mpv": {"gpl": False, "libmpv": True, "cplayer": False},
+            "files": {"lib/libmpv.2.dylib": package.sha(dylib)},
+        }
+        (compliance / "build-manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        return sdk_dir
+
+    @staticmethod
+    def _fake_cargo_subprocess(cmd, **_kwargs):
+        if cmd[:2] == ["cargo", "vendor"]:
+            vendor_dir = Path(cmd[-1])
+            crate_dir = vendor_dir / "demo-0.1.0"
+            (crate_dir / "src").mkdir(parents=True)
+            lib_rs = crate_dir / "src/lib.rs"
+            lic = crate_dir / "LICENSE-MIT"
+            lib_rs.write_text("pub fn ok() {}\n", encoding="utf-8", newline="\n")
+            lic.write_text("MIT\n", encoding="utf-8", newline="\n")
+            checksums = {
+                "files": {
+                    "src/lib.rs": package.sha(lib_rs),
+                    "LICENSE-MIT": package.sha(lic),
+                }
+            }
+            (crate_dir / ".cargo-checksum.json").write_text(
+                json.dumps(checksums) + "\n", encoding="utf-8", newline="\n"
+            )
+            config = f'[source.vendored-sources]\ndirectory = "{str(vendor_dir).replace(chr(92), chr(92) * 2)}"\n'
+            return subprocess.CompletedProcess(cmd, 0, stdout=config, stderr="")
+        if cmd[:2] == ["cargo", "metadata"]:
+            meta = {
+                "packages": [
+                    {
+                        "name": "demo",
+                        "version": "0.1.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "license": "MIT",
+                        "license_file": None,
+                    }
+                ]
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(meta), stderr="")
+        raise AssertionError(f"Unexpected subprocess.run command: {cmd}")
+
+    def test_prepare_rust_only_and_reuse_rust_happy_path_and_tamper_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            fake_root = tmp / "repo"
+            fake_root.mkdir()
+            lock_path, lock = self._make_fake_workspace(fake_root)
+            rust_out = tmp / "rust-source"
+            ran = []
+
+            def fake_run(args, cwd=None, env=None):
+                ran.append(list(map(str, args)))
+                return ""
+
+            with patch.object(package, "ROOT", fake_root), \
+                 patch.object(package._media, "LOCK", lock_path), \
+                 patch.object(package, "run", side_effect=fake_run), \
+                 patch.object(package.subprocess, "run", side_effect=self._fake_cargo_subprocess):
+                # Works without --sdk and without --mode.
+                with patch.object(sys, "argv", ["package.py", "--output", str(rust_out), "--version", "0.0.14", "--prepare-rust-only"]):
+                    package.main()
+                # Also accepts explicit --mode release with --prepare-rust-only.
+                rust_out_rel = tmp / "rust-source-rel"
+                with patch.object(sys, "argv", ["package.py", "--output", str(rust_out_rel), "--version", "0.0.14", "--mode", "release", "--prepare-rust-only"]):
+                    package.main()
+
+                # Reject invalid CLI combinations.
+                for bad_argv in (
+                    ["package.py", "--output", str(tmp / "bad1"), "--version", "0.0.14", "--prepare-rust-only", "--reuse-rust", str(rust_out)],
+                    ["package.py", "--output", str(tmp / "bad2"), "--version", "0.0.14", "--prepare-only"],
+                    ["package.py", "--sdk", str(tmp / "sdk"), "--output", str(tmp / "bad3"), "--version", "0.0.14", "--prepare-only"],
+                ):
+                    with patch.object(sys, "argv", bad_argv), contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            package.main()
+                        self.assertEqual(ctx.exception.code, 2)
+
+            self.assertIn(
+                ["cargo", "deny", "--locked", "check", "advisories", "licenses", "bans", "sources"],
+                ran,
+            )
+            self.assertFalse((rust_out / "unsigned/compliance/rust-vendor").exists())
+            archive = rust_out / "unsigned/source/rust-corresponding-source.tar.gz"
+            self.assertTrue(archive.is_file())
+            package.verify_vendor_archive(archive)
+            with tarfile.open(archive, "r:gz") as tf:
+                members = tf.getmembers()
+                self.assertTrue(members)
+                for member in members:
+                    self.assertEqual(member.mtime, lock["source_date_epoch"])
+                    self.assertEqual(member.uid, 0)
+                    self.assertEqual(member.gid, 0)
+
+            checkpoint = json.loads((rust_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+            self.assertTrue(checkpoint["license_gate"])
+            self.assertTrue(checkpoint["rust_notices"])
+            self.assertEqual(checkpoint["rust_source"], package.sha(archive))
+            self.assertEqual(checkpoint["prepared"], package.tree_hashes(rust_out / "unsigned"))
+            self.assertEqual(checkpoint["identity"]["source_date_epoch"], lock["source_date_epoch"])
+
+            # Happy-path reuse_rust.
+            with patch.object(package, "ROOT", fake_root):
+                app_hashes = package.application_inputs()
+            dest = tmp / "consumer"
+            notices = dest / "compliance"
+            archive_dir = dest / "source"
+            notices.mkdir(parents=True)
+            archive_dir.mkdir(parents=True)
+            state = {"identity": {"application": dict(app_hashes)}}
+            package.reuse_rust(rust_out, state, notices, archive_dir, source_date_epoch=lock["source_date_epoch"])
+            self.assertTrue(state["rust_notices"])
+            self.assertEqual(state["rust_source"], package.sha(archive))
+            self.assertTrue((archive_dir / "rust-corresponding-source.tar.gz").is_file())
+            self.assertTrue((notices / "rust-license-manifest.json").is_file())
+            self.assertTrue((notices / "cargo-vendor-config.toml").is_file())
+            self.assertTrue((notices / "rust-licenses/demo-0.1.0/LICENSE-MIT").is_file())
+
+            # Input mismatch rejections.
+            for mutated_key in (
+                "Cargo.lock",
+                "deny.toml",
+                "scripts/release/package.py",
+                "scripts/release/sources.lock.json",
+                "crates/iris/Cargo.toml",
+                "LICENSE-MIT",
+            ):
+                with self.subTest(mutated_key=mutated_key):
+                    bad_app = dict(app_hashes)
+                    bad_app[mutated_key] = "0" * 64
+                    with self.assertRaisesRegex(RuntimeError, "inputs changed"):
+                        package.reuse_rust(rust_out, {"identity": {"application": bad_app}}, notices, archive_dir)
+
+            extra_cargo_app = dict(app_hashes)
+            extra_cargo_app["crates/extra/Cargo.toml"] = "1" * 64
+            with self.assertRaisesRegex(RuntimeError, "inputs changed"):
+                package.reuse_rust(rust_out, {"identity": {"application": extra_cargo_app}}, notices, archive_dir)
+
+            with self.assertRaisesRegex(RuntimeError, "timestamp epoch missing or changed"):
+                package.reuse_rust(
+                    rust_out,
+                    {"identity": {"application": dict(app_hashes)}},
+                    notices,
+                    archive_dir,
+                    source_date_epoch=lock["source_date_epoch"] + 1,
+                )
+
+            # Stripping or corrupting source_date_epoch on a rust-source checkpoint must fail closed.
+            for label, mutate_epoch in (
+                ("missing", lambda ident: ident.pop("source_date_epoch", None)),
+                ("bool", lambda ident: ident.__setitem__("source_date_epoch", True)),
+            ):
+                with self.subTest(epoch_tamper=label):
+                    bad_epoch = tmp / f"bad-epoch-{label}"
+                    shutil.copytree(rust_out, bad_epoch)
+                    cp_e = json.loads((bad_epoch / "package-checkpoint.json").read_text(encoding="utf-8"))
+                    mutate_epoch(cp_e["identity"])
+                    (bad_epoch / "package-checkpoint.json").write_text(json.dumps(cp_e), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "timestamp epoch missing or changed"):
+                        package.reuse_rust(
+                            bad_epoch,
+                            {"identity": {"application": dict(app_hashes)}},
+                            notices,
+                            archive_dir,
+                            source_date_epoch=lock["source_date_epoch"],
+                        )
+
+            # Tampering prior artifacts or checkpoint must fail closed.
+            tampered_prior = tmp / "tampered-prior"
+            shutil.copytree(rust_out, tampered_prior)
+            (tampered_prior / "unsigned/compliance/rust-license-manifest.json").write_text("[]\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "valid preparation checkpoint"):
+                package.reuse_rust(tampered_prior, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+            # Tampering archive contents AND recomputing tree_hashes/rust_source still fails verify_vendor_archive.
+            tampered_tar = tmp / "tampered-tar"
+            shutil.copytree(rust_out, tampered_tar)
+            tar_path = tampered_tar / "unsigned/source/rust-corresponding-source.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                bad_src = b"pub fn tampered() {}\n"
+                good_ck = json.dumps({"files": {"src/lib.rs": "0" * 64}}).encode("utf-8")
+                for name, data in (("demo-0.1.0/src/lib.rs", bad_src), ("demo-0.1.0/.cargo-checksum.json", good_ck)):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            cp = json.loads((tampered_tar / "package-checkpoint.json").read_text(encoding="utf-8"))
+            cp["rust_source"] = package.sha(tar_path)
+            cp["prepared"] = package.tree_hashes(tampered_tar / "unsigned")
+            (tampered_tar / "package-checkpoint.json").write_text(json.dumps(cp), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                package.reuse_rust(tampered_tar, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+            # Missing license_gate or rust_notices in prior checkpoint must fail closed.
+            no_gate = tmp / "no-gate"
+            shutil.copytree(rust_out, no_gate)
+            cp2 = json.loads((no_gate / "package-checkpoint.json").read_text(encoding="utf-8"))
+            cp2["license_gate"] = False
+            (no_gate / "package-checkpoint.json").write_text(json.dumps(cp2), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "license gate"):
+                package.reuse_rust(no_gate, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+            no_notices = tmp / "no-notices"
+            shutil.copytree(rust_out, no_notices)
+            cp3 = json.loads((no_notices / "package-checkpoint.json").read_text(encoding="utf-8"))
+            cp3["rust_notices"] = False
+            (no_notices / "package-checkpoint.json").write_text(json.dumps(cp3), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "completed Rust notices"):
+                package.reuse_rust(no_notices, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+    def test_defer_media_verify_and_verify_media_only_fail_closed_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            fake_root = tmp / "repo"
+            fake_root.mkdir()
+            lock_path, lock = self._make_fake_workspace(fake_root)
+            sdk_dir = self._make_fake_sdk(tmp / "media-sdk", lock, target="macos-x86_64")
+            rust_out = tmp / "rust-source"
+            dist_out = tmp / "iris-dist"
+            cargo_target = tmp / "cargo-target"
+            commands = []
+            verify_envs = []
+
+            def fake_run(args, cwd=None, env=None):
+                str_args = list(map(str, args))
+                commands.append(str_args)
+                if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
+                    verify_envs.append(dict(env or {}))
+                    return '{"target": "macos-x86_64", "ffmpeg": {}, "mpv-version": "0.40"}\n'
+                if str_args[:2] == ["cargo", "build"]:
+                    target_idx = str_args.index("--target") + 1
+                    built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
+                    built.parent.mkdir(parents=True, exist_ok=True)
+                    built.write_bytes(b"fake-iris-x86_64")
+                return ""
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in package.SIGNING_ENV}
+            clean_env["CARGO_TARGET_DIR"] = str(cargo_target)
+
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(package, "ROOT", fake_root), \
+                 patch.object(package._media, "LOCK", lock_path), \
+                 patch.object(sys, "platform", "darwin"), \
+                 patch.object(package, "run", side_effect=fake_run), \
+                 patch.object(package, "verify_official_plugins"), \
+                 patch.object(package.subprocess, "run", side_effect=self._fake_cargo_subprocess):
+
+                def invoke(argv):
+                    with patch.object(sys, "argv", argv):
+                        package.main()
+
+                # 0. Reject --defer-media-verify without --prepare-only and --verify-media-only without --resume.
+                for bad_argv in (
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "b1"), "--version", "0.0.14", "--mode", "local", "--defer-media-verify"],
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "b2"), "--version", "0.0.14", "--mode", "release", "--resume", "--package-only", "--defer-media-verify"],
+                    ["package.py", "--output", str(tmp / "b3"), "--version", "0.0.14", "--prepare-rust-only", "--defer-media-verify"],
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "b4"), "--version", "0.0.14", "--mode", "release", "--verify-media-only"],
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "b5"), "--version", "0.0.14", "--mode", "release", "--resume", "--verify-media-only", "--reuse-rust", str(rust_out)],
+                ):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            invoke(bad_argv)
+                        self.assertEqual(ctx.exception.code, 2)
+
+                # 1. Prepare shared Rust source once; verify it cannot be misused as a --package-only checkpoint.
+                invoke(["package.py", "--output", str(rust_out), "--version", "0.0.14", "--mode", "release", "--prepare-rust-only"])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        invoke([
+                            "package.py", "--sdk", str(sdk_dir), "--output", str(rust_out),
+                            "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
+                        ])
+                    self.assertEqual(ctx.exception.code, 2)
+
+                # 2. Cross-compile macos-x86_64 with --prepare-only --reuse-rust --defer-media-verify.
+                commands.clear()
+                invoke([
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release",
+                    "--prepare-only", "--reuse-rust", str(rust_out), "--defer-media-verify",
+                ])
+                self.assertFalse(verify_envs, "verify-media.py must NOT run during --defer-media-verify")
+                self.assertFalse((dist_out / "media-runtime-verification.json").exists())
+                cp = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+                self.assertNotIn("runtime_verification", cp)
+                self.assertTrue(cp.get("prepared"))
+                self.assertTrue(cp.get("build"))
+                self.assertTrue(cp.get("license_gate"))
+                self.assertTrue(any(cmd[:2] == ["cargo", "build"] and "x86_64-apple-darwin" in cmd for cmd in commands))
+
+                # 3. Fail-closed: --package-only --resume MUST refuse before --verify-media-only runs.
+                pkg_argv = [
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
+                ]
+                with self.assertRaisesRegex(RuntimeError, "media runtime verification is missing"):
+                    invoke(pkg_argv)
+                # Planting an unrecorded evidence file still fails closed.
+                rogue_evidence = dist_out / "media-runtime-verification.json"
+                rogue_evidence.write_text('{"forged": true}\n', encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "media runtime verification is missing"):
+                    invoke(pkg_argv)
+                rogue_evidence.unlink()
+
+                # 4. Fail-closed: --verify-media-only MUST refuse if ANY signing credential is in env.
+                verify_argv = [
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release", "--resume", "--verify-media-only",
+                ]
+                with patch.dict(os.environ, {"IRIS_MAC_SIGN_IDENTITY": "Developer ID Application: Test"}):
+                    with self.assertRaisesRegex(RuntimeError, "signing credentials present"):
+                        invoke(verify_argv)
+                self.assertFalse(verify_envs)
+
+                # 5. Fail-closed: tampered unsigned binary is rejected before running verify-media.py.
+                built_bin = dist_out / "unsigned/iris"
+                orig_bin = built_bin.read_bytes()
+                built_bin.write_bytes(b"tampered")
+                with self.assertRaisesRegex(RuntimeError, "unsigned application changed"):
+                    invoke(verify_argv)
+                self.assertFalse(verify_envs)
+                built_bin.write_bytes(orig_bin)
+
+                # 6. Happy path: run --verify-media-only --resume with zero signing env.
+                commands.clear()
+                invoke(verify_argv)
+                self.assertEqual(len(verify_envs), 1)
+                for key in package.SIGNING_ENV:
+                    self.assertNotIn(key, verify_envs[0])
+                self.assertEqual(verify_envs[0]["DYLD_LIBRARY_PATH"], str(sdk_dir / "prefix/lib"))
+                self.assertFalse(any(cmd[:2] == ["cargo", "build"] for cmd in commands))
+                evidence_path = dist_out / "media-runtime-verification.json"
+                self.assertTrue(evidence_path.is_file())
+                cp_after = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+                self.assertEqual(cp_after["runtime_verification"], package.sha(evidence_path))
+
+                # 7. Idempotent re-run does not re-invoke verify-media.py; tampering fails closed in both phases.
+                invoke(verify_argv)
+                self.assertEqual(len(verify_envs), 1)
+                orig_evidence = evidence_path.read_bytes()
+                evidence_path.write_bytes(b'{"tampered": true}\n')
+                with self.assertRaisesRegex(RuntimeError, "media runtime verification changed"):
+                    invoke(verify_argv)
+                with self.assertRaisesRegex(RuntimeError, "media runtime verification changed"):
+                    invoke(pkg_argv)
+                evidence_path.write_bytes(orig_evidence)
+
+                # 8. With valid runtime_verification, --package-only passes verification gates and reaches signing env check.
+                with self.assertRaisesRegex(RuntimeError, "Signed release requires IRIS_MAC_SIGN_IDENTITY"):
+                    invoke(pkg_argv)
+
+    def test_release_build_workflow_speedup_and_security_policies(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        check_wf = (root / ".github/workflows/check.yml").read_text(encoding="utf-8")
+
+        def job_block(text: str, name: str) -> str:
+            match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:|\Z)", text)
+            self.assertIsNotNone(match, f"Missing job {name}")
+            return match.group(1)
+
+        # Top-level CARGO_INCREMENTAL: '0'.
+        header = workflow.split("jobs:\n", 1)[0]
+        self.assertRegex(header, r"(?m)^  CARGO_INCREMENTAL: '0'$")
+
+        # rust-source job policies.
+        rust_source = job_block(workflow, "rust-source")
+        self.assertIn("needs: resolve", rust_source)
+        self.assertIn("runs-on: ubuntu-24.04", rust_source)
+        self.assertIn("actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830", rust_source)
+        self.assertIn("~/.cargo/bin/cargo-deny*", rust_source)
+        self.assertIn("iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}", rust_source)
+        self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", rust_source)
+        self.assertIn("~/.cargo/registry/index", rust_source)
+        self.assertIn("~/.cargo/registry/cache", rust_source)
+        self.assertIn("~/.cargo/git/db", rust_source)
+        self.assertIn("--prepare-rust-only", rust_source)
+        self.assertIn("name: verified-rust-source", rust_source)
+        self.assertIn("compression-level: 0", rust_source)
+        self.assertNotIn("secrets.", rust_source)
+
+        # compile job policies: zero secrets, caches, workspace prune, cross-compile macos-x86_64 on macos-15.
+        compile_job = job_block(workflow, "compile")
+        self.assertIn("needs: [resolve, media, official-plugins, rust-source]", compile_job)
+        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", compile_job)
+        self.assertNotIn("secrets.", compile_job)
+        self.assertIn("~/.cargo/bin/cargo-deny*", compile_job)
+        self.assertIn("iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}", compile_job)
+        self.assertIn("env -u CARGO_TARGET_DIR cargo install --force cargo-deny --version 0.22.0 --locked", compile_job)
+        self.assertIn("Remove-Item Env:CARGO_TARGET_DIR", compile_job)
+        self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", compile_job)
+        self.assertIn("id: cargo-cache", compile_job)
+        self.assertIn("iris-release-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}", compile_job)
+        self.assertIn("target/${{ matrix.rust }}/release/deps", compile_job)
+        self.assertIn("target/wasm32-unknown-unknown/release/deps", compile_job)
+        self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", compile_job)
+        for token in ('"iris"', '"iris.exe"', '"iris.pdb"', '"iris-"', '"iris_"', '"iris."', '"libiris-"', '"libiris_"'):
+            self.assertIn(token, compile_job)
+        self.assertIn("--reuse-rust", compile_job)
+        self.assertIn("--defer-media-verify", compile_job)
+        self.assertRegex(
+            compile_job,
+            r"- target: macos-x86_64\s+runner: macos-15\s+rust: x86_64-apple-darwin\s+defer_media_verify: true",
+        )
+        self.assertNotIn("macos-15-intel", compile_job)
+
+        # media and package keep native macos-15-intel for macos-x86_64.
+        media_job = job_block(workflow, "media")
+        package_job = job_block(workflow, "package")
+        self.assertRegex(media_job, r"- target: macos-x86_64\s+runner: macos-15-intel")
+        self.assertRegex(package_job, r"- target: macos-x86_64\s+runner: macos-15-intel")
+
+        # Signing-isolation boundary: deferred --verify-media-only MUST run strictly BEFORE importing ANY credentials.
+        verify_idx = package_job.find("--verify-media-only")
+        win_import_idx = package_job.find("Import Windows release certificate")
+        mac_import_idx = package_job.find("Import macOS Developer ID and notarization credentials")
+        self.assertGreater(verify_idx, 0)
+        self.assertGreater(win_import_idx, verify_idx)
+        self.assertGreater(mac_import_idx, verify_idx)
+
+        # check.yml must retain macos-15-intel.
+        self.assertIn("macos-15-intel", check_wf)
+
+
 if __name__ == "__main__":
     unittest.main()

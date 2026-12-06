@@ -2,8 +2,12 @@
 """Build Iris against the verified media SDK and package without system media fallbacks.
 
 Use --mode local for unsigned distributions. For a signed release, run
---prepare-only before provisioning signing credentials. Run --resume
---package-only with the same inputs after provisioning credentials.
+--prepare-only before provisioning signing credentials (optionally reusing
+Rust source artifacts from --prepare-rust-only via --reuse-rust, and deferring
+media runtime verification on cross-architecture compile hosts via
+--defer-media-verify). Run --resume --verify-media-only on the native target
+host before provisioning credentials when media verification was deferred, then
+run --resume --package-only with the same inputs after provisioning credentials.
 Windows requires MSVC, the Windows SDK, and Inno Setup 6 (ISCC in PATH).
 Signing prefers PowerShell 7 and falls back to inbox Windows PowerShell.
 macOS bundles resolve relocated SDK dylibs through the verified manifest.
@@ -441,16 +445,44 @@ def record_file(state, checkpoint, file):
     save_checkpoint(checkpoint, state)
 
 
-def reuse_rust(prior, state, notices, archive_dir):
+def _rust_reuse_inputs(application):
+    return {
+        name: digest
+        for name, digest in application.items()
+        if name.endswith("Cargo.toml")
+        or name in (
+            "Cargo.lock",
+            "deny.toml",
+            "scripts/release/package.py",
+            "scripts/release/sources.lock.json",
+            "LICENSE-MIT",
+            "LICENSE-APACHE",
+        )
+    }
+
+
+def reuse_rust(prior, state, notices, archive_dir, *, source_date_epoch=None):
     previous = json.loads((prior / "package-checkpoint.json").read_text(encoding="utf-8"))
-    for name, digest in state["identity"]["application"].items():
-        if name.endswith("Cargo.toml") or name in ("Cargo.lock", "deny.toml", "scripts/release/package.py"):
-            if previous["identity"]["application"].get(name) != digest:
-                raise RuntimeError("Rust dependency or policy inputs changed; cannot reuse Rust artifacts")
+    prev_identity = previous.get("identity")
+    prev_app = prev_identity.get("application") if isinstance(prev_identity, dict) else None
+    if not isinstance(prev_app, dict) or _rust_reuse_inputs(prev_app) != _rust_reuse_inputs(state["identity"]["application"]):
+        raise RuntimeError("Rust dependency or policy inputs changed; cannot reuse Rust artifacts")
+    if source_date_epoch is not None and (
+        prev_identity.get("target") == "rust-source" or "source_date_epoch" in prev_identity
+    ):
+        prev_epoch = prev_identity.get("source_date_epoch")
+        if type(prev_epoch) is not int or prev_epoch != source_date_epoch:
+            raise RuntimeError("Rust source timestamp epoch missing or changed; cannot reuse Rust artifacts")
+    if not previous.get("license_gate"):
+        raise RuntimeError("Prior Rust artifacts lack a completed license gate")
+    if not previous.get("rust_notices"):
+        raise RuntimeError("Prior Rust artifacts lack completed Rust notices")
     unsigned = prior / "unsigned"
-    if not previous.get("prepared") or tree_hashes(unsigned) != previous["prepared"]:
+    if not previous.get("prepared") or not unsigned.is_dir() or tree_hashes(unsigned) != previous["prepared"]:
         raise RuntimeError("Prior Rust artifacts lack a valid preparation checkpoint")
     archive = unsigned / "source/rust-corresponding-source.tar.gz"
+    if not archive.is_file() or previous.get("rust_source") != sha(archive):
+        raise RuntimeError("Prior Rust corresponding source archive changed or disappeared")
     verify_vendor_archive(archive)
     shutil.copy2(archive, archive_dir / archive.name)
     old_notices = unsigned / "compliance"
@@ -458,6 +490,64 @@ def reuse_rust(prior, state, notices, archive_dir):
         shutil.copy2(old_notices / name, notices / name)
     shutil.copytree(old_notices / "rust-licenses", notices / "rust-licenses", dirs_exist_ok=True)
     state.update(rust_notices=True, rust_source=sha(archive))
+
+
+def prepare_rust_only(output, version, mode, resume, parser):
+    lock = json.loads(_media.LOCK.read_text(encoding="utf-8"))
+    _media.validate_lock(lock)
+    epoch = lock["source_date_epoch"]
+    if type(epoch) is not int:
+        raise RuntimeError("Invalid source_date_epoch in sources.lock.json")
+    if output.exists() and not resume:
+        parser.error("Use a fresh output directory or --resume")
+    checkpoint = output / "package-checkpoint.json"
+    identity = {
+        "application": application_inputs(),
+        "version": version,
+        "target": "rust-source",
+        "source_date_epoch": epoch,
+    }
+    if mode is not None:
+        identity["mode"] = mode
+    state = {"identity": identity}
+    if checkpoint.exists():
+        state = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if state.get("identity") != identity:
+            parser.error("Application, mode or version changed; refusing stale Rust preparation resume")
+    elif resume:
+        parser.error("No package checkpoint exists")
+    output.mkdir(parents=True, exist_ok=resume)
+    if not resume:
+        save_checkpoint(checkpoint, state)
+    env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
+    prepared = output / "unsigned"
+    notices = prepared / "compliance"
+    archive_dir = prepared / "source"
+    if not state.get("prepared"):
+        notices.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        if not state.get("license_gate"):
+            run(["cargo", "deny", "--locked", "check", "advisories", "licenses", "bans", "sources"], ROOT, env)
+            state["license_gate"] = True
+            save_checkpoint(checkpoint, state)
+        rust_notices(notices, env, checkpoint, state)
+        target_archive = archive_dir / "rust-corresponding-source.tar.gz"
+        vendor_dir = notices / "rust-vendor"
+        if not state.get("rust_source"):
+            if not vendor_dir.is_dir():
+                raise RuntimeError("Vendored Rust source directory missing")
+            _media.source_archive(vendor_dir, target_archive, epoch)
+            verify_vendor_archive(target_archive)
+            state["rust_source"] = sha(target_archive)
+            save_checkpoint(checkpoint, state)
+        elif not target_archive.is_file() or sha(target_archive) != state["rust_source"]:
+            raise RuntimeError("Completed corresponding source archive changed: rust-corresponding-source.tar.gz")
+        if vendor_dir.exists():
+            shutil.rmtree(vendor_dir)
+        state["prepared"] = tree_hashes(prepared)
+        save_checkpoint(checkpoint, state)
+    elif tree_hashes(prepared) != state["prepared"]:
+        raise RuntimeError("Completed unsigned Rust inputs changed or disappeared")
 
 
 MEDIA_EXTENSIONS = (
@@ -795,15 +885,18 @@ def media_source(compliance, manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--sdk", type=Path, help="Path to verified media SDK (required unless --prepare-rust-only)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True, help="Must match the authorized 0.0.x workspace version")
-    parser.add_argument("--mode", choices=["local", "release"], required=True)
+    parser.add_argument("--mode", choices=["local", "release"], help="Distribution signing mode (required unless --prepare-rust-only)")
     parser.add_argument("--resume", action="store_true", help="Resume only when application and SDK inputs are unchanged")
     phases = parser.add_mutually_exclusive_group()
+    phases.add_argument("--prepare-rust-only", action="store_true", help="Run cargo-deny and collect deterministic Rust notices/source archive without an SDK")
     phases.add_argument("--prepare-only", action="store_true", help="Compile and collect unsigned release inputs without signing credentials")
+    phases.add_argument("--verify-media-only", action="store_true", help="Execute deferred media SDK runtime verification on the native target host without signing credentials; requires --resume")
     phases.add_argument("--package-only", action="store_true", help="Package completed preparation without invoking Cargo; requires --resume")
     parser.add_argument("--reuse-rust", type=Path, help="Reuse verified Rust source/license artifacts from a prior package output")
+    parser.add_argument("--defer-media-verify", action="store_true", help="Defer media SDK runtime verification until --verify-media-only --resume (only allowed with --prepare-only)")
     parser.add_argument(
         "--source-mode",
         choices=["embedded", "sidecar"],
@@ -811,13 +904,39 @@ def main():
         help="sidecar (default) ships source archives alongside the installers; embedded includes them in compliance/"
     )
     args = parser.parse_args()
-    if args.mode == "release" and not (args.prepare_only or args.package_only):
+    if args.defer_media_verify and not args.prepare_only:
+        parser.error("--defer-media-verify is only allowed with --prepare-only")
+    if args.prepare_rust_only:
+        if args.reuse_rust is not None:
+            parser.error("--reuse-rust cannot be combined with --prepare-rust-only")
+    else:
+        if args.sdk is None:
+            parser.error("--sdk is required unless --prepare-rust-only is set")
+        if args.mode is None:
+            parser.error("--mode is required unless --prepare-rust-only is set")
+    if args.verify_media_only:
+        if not args.resume:
+            parser.error("--verify-media-only requires --resume")
+        if args.reuse_rust is not None:
+            parser.error("--reuse-rust cannot be combined with --verify-media-only")
+    if args.mode == "release" and not (args.prepare_only or args.package_only or args.prepare_rust_only or args.verify_media_only):
         parser.error("Release requires --prepare-only followed by --resume --package-only")
     with (ROOT / "Cargo.toml").open("rb") as file:
         workspace_version = tomllib.load(file)["workspace"]["package"]["version"]
     if not re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)", args.version) or args.version != workspace_version:
         parser.error(f"only the current 0.0.x workspace version ({workspace_version}) is authorized")
-    sdk, output = args.sdk.resolve(), args.output.resolve()
+    output = args.output.resolve()
+    if args.prepare_rust_only:
+        prepare_rust_only(output, args.version, args.mode, args.resume, parser)
+        return
+    if args.verify_media_only:
+        present_signing = [name for name in SIGNING_ENV if os.environ.get(name)]
+        if present_signing:
+            raise RuntimeError(
+                "Refusing to run media runtime verification with signing credentials present: "
+                + ", ".join(present_signing)
+            )
+    sdk = args.sdk.resolve()
     compliance = sdk / "compliance"
     manifest = json.loads((compliance / "build-manifest.json").read_text(encoding="utf-8"))
     media_archive = media_source(compliance, manifest)
@@ -836,12 +955,19 @@ def main():
     state = {"identity": identity}
     if checkpoint.exists():
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
-        if state["identity"] != identity:
+        if state.get("identity") != identity:
             parser.error("Application, SDK, mode or version changed; refusing stale package resume")
     elif args.resume:
         parser.error("No package checkpoint exists")
-    if args.package_only and not (state.get("prepared") and state.get("build") and state.get("license_gate")):
-        parser.error("--package-only requires --resume and completed preparation")
+    if args.verify_media_only and not (state.get("prepared") and state.get("build") and state.get("license_gate")):
+        parser.error("--verify-media-only requires --resume and completed preparation")
+    if args.package_only:
+        if not (state.get("prepared") and state.get("build") and state.get("license_gate")):
+            parser.error("--package-only requires --resume and completed preparation")
+        if not state.get("runtime_verification"):
+            raise RuntimeError(
+                "Completed media runtime verification is missing; run --verify-media-only --resume before packaging"
+            )
     # Verify the entire SDK before compiling, including import libraries and headers.
     verify_sdk_files(prefix, manifest["files"])
     if manifest["ffmpeg"] != {"gpl": False, "version3": False, "nonfree": False, "chromaprint": False, "shared": True}:
@@ -849,11 +975,24 @@ def main():
     for key, value in (("gpl", False), ("libmpv", True), ("cplayer", False)):
         if manifest["mpv"].get(key) != value:
             raise RuntimeError("mpv manifest license gate rejected")
+    built = output / "unsigned" / ("iris.exe" if windows else "iris")
+    prepared = output / "unsigned"
+    if args.verify_media_only:
+        if not built.is_file() or sha(built) != state["build"]:
+            raise RuntimeError("Completed unsigned application changed or disappeared")
+        if tree_hashes(prepared) != state["prepared"]:
+            raise RuntimeError("Completed unsigned package inputs changed or disappeared")
     output.mkdir(parents=True, exist_ok=args.resume)
     if not args.resume:
         save_checkpoint(checkpoint, state)
     runtime_evidence = output / "media-runtime-verification.json"
-    if not state.get("runtime_verification") and not args.package_only:
+    if args.defer_media_verify:
+        if state.get("runtime_verification"):
+            if not runtime_evidence.is_file() or sha(runtime_evidence) != state["runtime_verification"]:
+                raise RuntimeError("Completed media runtime verification changed or disappeared")
+        elif runtime_evidence.exists():
+            raise RuntimeError("Unexpected unrecorded media runtime verification file when --defer-media-verify is set")
+    elif not state.get("runtime_verification") and not args.package_only:
         verification_env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
         if not windows:
             verification_env["DYLD_LIBRARY_PATH"] = str(prefix / "lib")
@@ -861,8 +1000,10 @@ def main():
         runtime_evidence.write_text(verification, encoding="utf-8", newline="\n")
         state["runtime_verification"] = sha(runtime_evidence)
         save_checkpoint(checkpoint, state)
-    elif not runtime_evidence.is_file() or sha(runtime_evidence) != state.get("runtime_verification"):
+    elif not state.get("runtime_verification") or not runtime_evidence.is_file() or sha(runtime_evidence) != state["runtime_verification"]:
         raise RuntimeError("Completed media runtime verification changed or disappeared")
+    if args.verify_media_only:
+        return
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     env["MPV_LIB_DIR"] = str(prefix / "lib")
     env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
@@ -875,7 +1016,6 @@ def main():
         env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
     cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
     env["CARGO_TARGET_DIR"] = str(cargo_target)
-    built = output / "unsigned" / ("iris.exe" if windows else "iris")
     if not state.get("build"):
         verify_official_plugins(env, output)
         run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
@@ -885,7 +1025,6 @@ def main():
         save_checkpoint(checkpoint, state)
     elif not built.is_file() or sha(built) != state["build"]:
         raise RuntimeError("Completed unsigned application changed or disappeared")
-    prepared = output / "unsigned"
     notices = prepared / "compliance"
     archive_dir = prepared / "source"
     if not state.get("prepared"):
@@ -902,7 +1041,13 @@ def main():
             state["license_gate"] = True
             save_checkpoint(checkpoint, state)
         if args.reuse_rust and not state.get("rust_notices"):
-            reuse_rust(args.reuse_rust.resolve(), state, notices, archive_dir)
+            reuse_rust(
+                args.reuse_rust.resolve(),
+                state,
+                notices,
+                archive_dir,
+                source_date_epoch=manifest["source_date_epoch"],
+            )
             save_checkpoint(checkpoint, state)
         rust_notices(notices, env, checkpoint, state)
         if not state.get("iris_source"):
