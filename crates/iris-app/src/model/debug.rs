@@ -373,7 +373,7 @@ mod tests {
             r##"{
   "id": "example.debug-theme",
   "name": "Debug Theme",
-  "version": "0.0.14",
+  "version": "0.0.15",
   "protocol": 2,
   "abi": 2,
   "entry": null,

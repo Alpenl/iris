@@ -1,7 +1,7 @@
 {
   "id": "example.virtual-audio",
   "name": "虚拟音频数据源",
-  "version": "0.0.14",
+  "version": "0.0.15",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
