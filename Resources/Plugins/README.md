@@ -28,6 +28,9 @@ via Docker/Podman (or WSL2 `x86_64` on Windows), and normalizes workspace, Cargo
 registry, and `rust-src` paths to POSIX prefixes (`/cargo/deps/...`, `/rustc/<commit>/...`).
 CI rebuilds inside the pinned `linux/amd64` container and enforces byte-for-byte
 `--verify-embedded` archive equality across Linux, macOS, and Windows.
+Without a local container runtime, open the pull request anyway: when the bytes differ,
+the `official-plugins` job uploads its fresh canonical build as the
+`rebuilt-official-plugins` artifact; copy its files into this directory and push.
 
 `iris --check-plugin-runtime` compiles both embedded guests to `pulley64` bytecode,
 verifies an in-memory cache hit, instantiates them and executes a callback in the

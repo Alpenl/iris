@@ -95,6 +95,19 @@ jobs:
             ${{ runner.temp }}/official-plugins/*.irisplugin
           if-no-files-found: error
           retention-days: 3
+      # The script writes the fresh container build before comparing bytes. When
+      # Resources/Plugins is stale (e.g. a version bump made without a container runtime),
+      # publish that canonical build so it can be downloaded and committed.
+      - name: Upload rebuilt official plugins when Resources/Plugins is stale
+        if: failure() && needs.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rebuilt-official-plugins
+          path: |
+            ${{ runner.temp }}/official-plugins/index.json
+            ${{ runner.temp }}/official-plugins/*.irisplugin
+          if-no-files-found: ignore
+          retention-days: 3
   wasm-fixtures:
     needs: changes
     runs-on: ubuntu-24.04
