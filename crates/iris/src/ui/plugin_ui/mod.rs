@@ -330,8 +330,7 @@ impl InlineSvgCache {
 
 fn premul_rgba_to_straight_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
-        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
         if a == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
         } else if a == 255 {
