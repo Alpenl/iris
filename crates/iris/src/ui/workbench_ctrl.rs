@@ -44,7 +44,8 @@ impl WindowShell {
             self.chrome.shown_minimal_sidebar_hint = true;
             let loc = self.ui_locale();
             let key = self.key_hint("toggle_directory");
-            let msg = super::strings::chrome::minimal_sidebar_hint(loc, key.as_deref());
+            let msg =
+                super::strings::chrome::minimal_sidebar_hint(loc, key.as_ref().map(AsRef::as_ref));
             self.show_osd_for(msg, Duration::from_millis(4200), cx);
         }
     }
