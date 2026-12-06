@@ -410,7 +410,8 @@ mod tests {
             }])
             .expect_err("write-blocked store must reject replace_bookmarks");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(store.bookmarks.is_empty());
+        assert_eq!(store.bookmarks.len(), 1);
+        assert_eq!(store.bookmarks[0].id, "bm-new");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
     }
 
