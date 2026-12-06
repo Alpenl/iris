@@ -57,12 +57,13 @@ impl WindowShell {
         }
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
+            if self.auto_hide_chrome_active() {
+                self.reveal_dock(cx);
+            }
         }
         if changes.theme_changed || changes.layout_changed {
-            if self.auto_hide_chrome_active() {
-                self.bump_activity(cx);
-            } else if !self.chrome.chrome_visible {
-                self.chrome.chrome_visible = true;
+            if !self.auto_hide_chrome_active() {
+                self.chrome.chrome_visible = false;
             }
             self.sync_viewport_effects(cx);
         }
@@ -99,6 +100,9 @@ impl WindowShell {
     ) {
         let wb = self.app.set_chrome_style(pref);
         self.apply_workbench_changes(wb, window, cx);
+        if self.auto_hide_chrome_active() {
+            self.reveal_dock(cx);
+        }
     }
 
     /// Guardrail #3: One-click safety escape that disables `UiTheme` plugins, clears
@@ -141,7 +145,7 @@ impl WindowShell {
             }
         } else {
             self.overlays.dir_popup = DirectoryPopup::Manual;
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
         }
         self.sync_view_timer(cx);
         self.notify_ui(cx);

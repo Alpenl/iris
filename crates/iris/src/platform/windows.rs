@@ -19,11 +19,11 @@ use windows::Media::{
     SystemMediaTransportControlsDisplayUpdater, SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Win32::{
-    Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-            ScreenToClient,
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow, ScreenToClient,
         },
         Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
@@ -833,6 +833,110 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
     window.toggle_fullscreen();
 }
 
+pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
+    if !window.is_fullscreen() {
+        return;
+    }
+    if let Some(h) = hwnd(window) {
+        let key = h.0 as isize;
+        if let Some(st) = WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&key)
+        {
+            st.restore_maximized = false;
+        }
+    }
+    window.toggle_fullscreen();
+}
+
+/// Returns the active monitor's logical bounds matching GPUI's `Window::bounds()` coordinate space,
+/// plus any top-docked taskbar inset from `rcWork`.
+pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::DisplayWorkBounds> {
+    let hwnd = hwnd(window)?;
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return None;
+        }
+        let scale = window.scale_factor().max(0.5);
+        let mon = mi.rcMonitor;
+        let work = mi.rcWork;
+        Some(super::DisplayWorkBounds {
+            x: mon.left as f32 / scale,
+            y: mon.top as f32 / scale,
+            w: (mon.right - mon.left) as f32 / scale,
+            h: (mon.bottom - mon.top) as f32 / scale,
+            top_inset: ((work.top - mon.top).max(0) as f32) / scale,
+        })
+    }
+}
+
+/// Prepares a main-thread closure that unmaximizes (if needed) and moves/resizes the Win32
+/// window so its logical client area matches `(x, y, w, h)`. Run outside GPUI's `App`/`Window`
+/// borrow on `foreground_executor` so synchronous `WM_SIZE`/`WM_MOVE` callbacks never re-enter GPUI.
+pub(crate) fn prepare_set_window_bounds(
+    window: &gpui::Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<Box<dyn FnOnce()>> {
+    if window.is_fullscreen()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w < 480.
+        || h < 300.
+    {
+        return None;
+    }
+    let handle = hwnd(window)?.0 as isize;
+    let scale = window.scale_factor().max(0.5);
+    Some(Box::new(move || unsafe {
+        let hwnd = HWND(handle as *mut _);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let is_fs = WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&handle)
+            .is_some_and(|st| st.is_fullscreen);
+        if is_fs {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut win_rc = RECT::default();
+        let mut cli_rc = RECT::default();
+        let mut cli_origin = POINT { x: 0, y: 0 };
+        if GetWindowRect(hwnd, &mut win_rc).is_err()
+            || GetClientRect(hwnd, &mut cli_rc).is_err()
+            || !ClientToScreen(hwnd, &mut cli_origin).as_bool()
+        {
+            return;
+        }
+        let (wx, wy, ww, wh) = super::win32_outer_rect_for_client(
+            (x, y, w, h),
+            scale,
+            (win_rc.left, win_rc.top, win_rc.right, win_rc.bottom),
+            (cli_rc.left, cli_rc.top, cli_rc.right, cli_rc.bottom),
+            (cli_origin.x, cli_origin.y),
+        );
+        let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    }))
+}
+
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
     let Some(hwnd) = hwnd(window) else { return };
     let key = hwnd.0 as isize;
@@ -905,7 +1009,6 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
 /// window capture this also sees NOREDIRECTIONBITMAP composition surfaces.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Result<()> {
-    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::*;
     let hwnd = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing HWND"))?;
     unsafe {

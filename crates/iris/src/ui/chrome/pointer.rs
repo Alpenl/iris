@@ -46,9 +46,7 @@ pub(in crate::ui) fn render_top_pill(
         bottom_margin += 58.;
     }
     let anchor = m.app.effective_osd_anchor();
-    let fs_chip_visible = fullscreen
-        && m.chrome.chrome_visible
-        && (m.playback_view().current().is_some() || m.playback_view().current_title().is_some());
+    let fs_chip_visible = m.fullscreen_name_chip_visible();
     let fs_chip_side_matches = fs_chip_visible
         && matches!(
             (anchor, m.settings().directory_side),
@@ -312,9 +310,11 @@ impl WindowShell {
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.sync_view_timer(cx);
-            self.bump_activity(cx);
+            self.arm_chrome_hide(cx);
             dirty = true;
-        } else if self.auto_hide_chrome_active() && self.chrome.chrome_visible {
+        } else if (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
+            || (self.chrome.fullscreen && self.chrome.cursor_visible)
+        {
             self.arm_chrome_hide(cx);
         }
         if dirty {
@@ -343,11 +343,16 @@ impl WindowShell {
             && self.directory_hover_allowed(window)
         {
             let viewport = window.viewport_size();
+            let dock_excl = if self.chrome.chrome_visible {
+                self.effective_dock_height(t)
+            } else {
+                0.
+            };
             let zone = |position| {
                 DirectoryZone::at(
                     position,
                     viewport,
-                    px(self.effective_dock_height(t)),
+                    px(dock_excl),
                     self.settings().directory_side,
                     px(self.settings().directory_width),
                 )
@@ -362,16 +367,19 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
         }
-        let hot_h = f32::from(t.titlebar_h) + 8.;
-        let in_hot = !self.chrome.fullscreen
-            && !self.has_active_modal()
+        let hot_h = if self.chrome.fullscreen {
+            f32::from(t.control_h_md) + FLOAT_GAP + 12.
+        } else {
+            f32::from(t.titlebar_h) + 8.
+        };
+        let in_hot = !self.has_blocking_overlay()
             && ev.position.x >= px(0.)
             && ev.position.x < window.viewport_size().width
             && ev.position.y >= px(0.)
             && ev.position.y <= px(hot_h);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.frameless_titlebar_active() {
+            if self.frameless_titlebar_active() || self.chrome.fullscreen {
                 self.notify_ui(cx);
             }
         }
@@ -388,7 +396,7 @@ impl WindowShell {
                 self.chrome.resizing_dir = None;
                 let wb = self.app.workbench_mut().commit_directory_width();
                 self.apply_workbench_changes(wb, None, cx);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             return;
@@ -401,7 +409,7 @@ impl WindowShell {
                 self.set_volume_from_x(ev.position.x, cx);
             } else {
                 self.chrome.scrub.dragging_volume = false;
-                self.bump_activity(cx);
+                self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
             }
             return;
@@ -438,7 +446,7 @@ impl WindowShell {
                 self.chrome.scrub.click_seq += 1;
                 platform::begin_window_drag(window);
                 if self.auto_hide_chrome_active() {
-                    self.bump_activity(cx);
+                    self.wake_cursor(cx);
                 }
                 return;
             }
@@ -461,8 +469,14 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
         }
-        if self.auto_hide_chrome_active() && (wake_chrome || in_hot) {
-            self.bump_activity(cx);
+        if self.auto_hide_chrome_active() {
+            let in_dock_zone = !self.has_blocking_overlay()
+                && self.pointer_in_dock_reveal_zone(ev.position, window.viewport_size(), t);
+            if in_dock_zone && (wake_chrome || self.chrome.chrome_visible) {
+                self.reveal_dock(cx);
+            } else if wake_chrome || in_hot {
+                self.wake_cursor(cx);
+            }
         }
     }
 
@@ -504,17 +518,17 @@ impl WindowShell {
         if self.chrome.resizing_dir.take().is_some() {
             let wb = self.app.workbench_mut().commit_directory_width();
             self.apply_workbench_changes(wb, None, cx);
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
             self.notify_ui(cx);
         }
         if self.chrome.scrub.dragging_volume {
             self.chrome.scrub.dragging_volume = false;
-            self.bump_activity(cx);
+            self.touch_dock_if_visible(cx);
             self.notify_ui(cx);
         }
         self.finish_scrollbar_drag(cx);
         if self.active_mut().drag_origin.take().is_some() {
-            self.bump_activity(cx);
+            self.wake_cursor(cx);
             self.notify_ui(cx);
         }
         self.finish_seek(ev.position.x, cx);
@@ -541,7 +555,7 @@ impl WindowShell {
                 }
             });
         }));
-        self.bump_activity(cx);
+        self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
     }
 }

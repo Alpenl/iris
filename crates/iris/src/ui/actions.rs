@@ -35,6 +35,7 @@ actions!(
         ToggleSearch,
         RefreshDirectory,
         ToggleFullscreen,
+        CycleWindowSize,
         ExitFullscreen,
         OpenSettings,
         OpenCommandPalette,
@@ -125,6 +126,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "toggle_search" => KeyBinding::new(key, ToggleSearch, Some(ctx)),
         "refresh_directory" => KeyBinding::new(key, RefreshDirectory, Some(ctx)),
         "toggle_fullscreen" => KeyBinding::new(key, ToggleFullscreen, Some(ctx)),
+        "cycle_window_size" => KeyBinding::new(key, CycleWindowSize, Some(ctx)),
         "open_settings" => KeyBinding::new(key, OpenSettings, Some(ctx)),
         "open_palette" => KeyBinding::new(key, OpenCommandPalette, Some(ctx)),
         "toggle_always_on_top" => KeyBinding::new(key, ToggleAlwaysOnTop, Some(ctx)),
@@ -299,6 +301,7 @@ impl WindowShell {
             "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
             "cycle_aspect" => self.cycle_aspect(&CycleAspect, window, cx),
             "toggle_fullscreen" => self.toggle_fullscreen(&ToggleFullscreen, window, cx),
+            "cycle_window_size" => self.cycle_window_size(&CycleWindowSize, window, cx),
             "exit_fullscreen" => self.exit_fullscreen(&ExitFullscreen, window, cx),
             "toggle_subs" => self.toggle_subs(&ToggleSubs, window, cx),
             "cycle_sub" => self.cycle_sub(&CycleSub, window, cx),
@@ -413,6 +416,7 @@ pub(super) fn bind_window_actions(
                 this.toggle_fullscreen(act, w, cx);
             },
         ))
+        .on_action(model_listener(model, WindowShell::cycle_window_size))
         .on_action(model_listener(model, WindowShell::exit_fullscreen))
         .on_action(model_listener(model, WindowShell::toggle_subs))
         .on_action(model_listener(model, WindowShell::cycle_sub))

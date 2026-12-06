@@ -774,7 +774,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 63);
+        assert_eq!(ACTIONS.len(), 64);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -814,6 +814,8 @@ mod tests {
             "shift-g",
             "space",
             "tab",
+            "enter",
+            "alt-enter",
             "1",
             "-",
             "f13",

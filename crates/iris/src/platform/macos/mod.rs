@@ -10,7 +10,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cocoa::base::{BOOL, NO, YES, id, nil};
-use cocoa::foundation::{NSPoint, NSRect, NSString};
+use cocoa::foundation::{NSPoint, NSRect, NSSize, NSString};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel};
@@ -855,6 +855,94 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
         set_always_on_top(window, false);
     }
     window.toggle_fullscreen();
+}
+
+pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+    }
+}
+
+/// Returns the active display's dimensions in GPUI macOS screen-local coordinates `(0, 0, w, h)`
+/// plus the menu-bar top inset from `NSScreen.visibleFrame`.
+pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::DisplayWorkBounds> {
+    let win = ns_window(window)?;
+    unsafe {
+        let mut screen: id = msg_send![win, screen];
+        if screen == nil {
+            screen = msg_send![class!(NSScreen), mainScreen];
+        }
+        if screen == nil {
+            return None;
+        }
+        let frame: NSRect = msg_send![screen, frame];
+        let visible: NSRect = msg_send![screen, visibleFrame];
+        let top_inset = ((frame.origin.y + frame.size.height)
+            - (visible.origin.y + visible.size.height))
+            .max(0.0) as f32;
+        Some(super::DisplayWorkBounds {
+            x: 0.0,
+            y: 0.0,
+            w: frame.size.width as f32,
+            h: frame.size.height as f32,
+            top_inset,
+        })
+    }
+}
+
+/// Prepares a main-thread closure that repositions and resizes the `NSWindow` to GPUI's
+/// screen-local top-left `(x, y, w, h)`. Run outside GPUI's `App`/`Window` borrow on
+/// `foreground_executor` so synchronous `windowDidResize:` callbacks never re-enter GPUI.
+pub(crate) fn prepare_set_window_bounds(
+    window: &gpui::Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<Box<dyn FnOnce()>> {
+    if window.is_fullscreen()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w < 480.
+        || h < 300.
+    {
+        return None;
+    }
+    let retained_win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
+    Some(Box::new(move || {
+        objc::rc::autoreleasepool(|| unsafe {
+            const NS_FULL_SCREEN_WINDOW_MASK: usize = 1 << 14;
+            let win = *retained_win;
+            let visible: BOOL = msg_send![win, isVisible];
+            if visible == NO {
+                return;
+            }
+            let style_mask: usize = msg_send![win, styleMask];
+            if (style_mask & NS_FULL_SCREEN_WINDOW_MASK) != 0 {
+                return;
+            }
+            let mut screen: id = msg_send![win, screen];
+            if screen == nil {
+                screen = msg_send![class!(NSScreen), mainScreen];
+            }
+            if screen == nil {
+                return;
+            }
+            let screen_frame: NSRect = msg_send![screen, frame];
+            let (cx, cy, cw, ch) = super::macos_cocoa_frame(
+                (
+                    screen_frame.origin.x,
+                    screen_frame.origin.y,
+                    screen_frame.size.height,
+                ),
+                (x, y, w, h),
+            );
+            let rect = NSRect::new(NSPoint::new(cx, cy), NSSize::new(cw, ch));
+            let _: () = msg_send![win, setFrame: rect display: YES animate: NO];
+        });
+    }))
 }
 
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {

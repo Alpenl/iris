@@ -15,8 +15,9 @@ pub(crate) use file_associations::{
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, begin_window_drag, is_cursor_inside_window,
-    is_window_maximized, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
+    MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
+    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
+    prepare_set_window_bounds, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
     sync_traffic_lights, sync_window_appearance, titlebar_double_click, toggle_fullscreen,
     toggle_maximize,
 };
@@ -25,8 +26,9 @@ pub(crate) use macos::{
 pub(crate) use macos::{snapshot_window, synth_mouse};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, begin_window_drag, is_cursor_inside_window,
-    is_window_maximized, pipe, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
+    MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
+    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized, pipe,
+    prepare_set_window_bounds, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
     sync_traffic_lights, sync_window_appearance, titlebar_double_click, toggle_fullscreen,
     toggle_maximize,
 };
@@ -70,6 +72,67 @@ pub(crate) fn system_locale_tag() -> Option<String> {
         return Some(tag);
     }
     iris_core::locale::detect_env_locale_tag()
+}
+
+/// Active monitor geometry in the same logical coordinates as `gpui::Window::bounds()`,
+/// plus any top system-bar inset (`menu bar` on macOS, top-docked taskbar on Windows).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DisplayWorkBounds {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
+    pub(crate) top_inset: f32,
+}
+
+/// Converts GPUI macOS screen-local top-left `rect = (x, y, w, h)` into an AppKit global
+/// bottom-left `NSRect` tuple `(origin.x, origin.y, width, height)` for a screen whose
+/// `NSScreen.frame` has `(screen_x, screen_y, screen_h)`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn macos_cocoa_frame(
+    screen_frame: (f64, f64, f64),
+    rect: (f32, f32, f32, f32),
+) -> (f64, f64, f64, f64) {
+    let (screen_x, screen_y, screen_h) = screen_frame;
+    let (x, y, w, h) = rect;
+    (
+        screen_x + f64::from(x),
+        screen_y + screen_h - f64::from(y) - f64::from(h),
+        f64::from(w),
+        f64::from(h),
+    )
+}
+
+/// Converts a desired logical client-area rect `(x, y, w, h)` at DPI `scale` into the physical
+/// outer window `(x, y, w, h)` for `SetWindowPos`, preserving exact asymmetric DWM frame borders.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn win32_outer_rect_for_client(
+    rect: (f32, f32, f32, f32),
+    scale: f32,
+    win_rc: (i32, i32, i32, i32),
+    cli_rc: (i32, i32, i32, i32),
+    cli_origin: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = rect;
+    let s = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.0
+    };
+    let left_off = cli_origin.0 - win_rc.0;
+    let top_off = cli_origin.1 - win_rc.1;
+    let w_off = (win_rc.2 - win_rc.0) - (cli_rc.2 - cli_rc.0);
+    let h_off = (win_rc.3 - win_rc.1) - (cli_rc.3 - cli_rc.1);
+    let target_cli_x = (x * s).round() as i32;
+    let target_cli_y = (y * s).round() as i32;
+    let target_cli_w = (w * s).round() as i32;
+    let target_cli_h = (h * s).round() as i32;
+    (
+        target_cli_x - left_off,
+        target_cli_y - top_off,
+        (target_cli_w + w_off).max(1),
+        (target_cli_h + h_off).max(1),
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,7 +288,66 @@ pub(crate) fn apply_exif_orientation(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_remote_thumbnail;
+    use super::{decode_remote_thumbnail, macos_cocoa_frame, win32_outer_rect_for_client};
+
+    #[test]
+    fn macos_cocoa_frame_roundtrips_with_gpui_screen_local_bounds_across_displays() {
+        for (sx, sy, sh) in [
+            (0.0, 0.0, 900.0),
+            (1920.0, -300.0, 1440.0),
+            (-1440.0, 200.0, 900.0),
+        ] {
+            let desired = (320.0_f32, 140.0_f32, 1280.0_f32, 800.0_f32);
+            let (cx, cy, cw, ch) = macos_cocoa_frame((sx, sy, sh), desired);
+            // Exact inverse matching GPUI `MacWindow::bounds()`.
+            let flipped_y = sh - cy - ch;
+            let got = (
+                (cx - sx) as f32,
+                (flipped_y + sy) as f32,
+                cw as f32,
+                ch as f32,
+            );
+            assert!((got.0 - desired.0).abs() < 0.01);
+            assert!((got.1 - desired.1).abs() < 0.01);
+            assert!((got.2 - desired.2).abs() < 0.01);
+            assert!((got.3 - desired.3).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn win32_outer_rect_roundtrips_client_bounds_across_dpi_and_asymmetric_frames() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            // Custom-titlebar Win32 window: 0px top border, scaled left/right/bottom resize border.
+            let side = (8.0 * scale).round() as i32;
+            let bottom = (8.0 * scale).round() as i32;
+            let cur_cli = (100, 100);
+            let cur_w = (1000.0 * scale).round() as i32;
+            let cur_h = (700.0 * scale).round() as i32;
+            let win_rc = (
+                cur_cli.0 - side,
+                cur_cli.1,
+                cur_cli.0 + cur_w + side,
+                cur_cli.1 + cur_h + bottom,
+            );
+            let cli_rc = (0, 0, cur_w, cur_h);
+            for desired in [
+                (320.0_f32, 140.0_f32, 1280.0_f32, 800.0_f32),
+                (-1600.0_f32, 120.0_f32, 1280.0_f32, 800.0_f32),
+            ] {
+                let (wx, wy, ww, wh) =
+                    win32_outer_rect_for_client(desired, scale, win_rc, cli_rc, cur_cli);
+                let got_cli_x = (wx + side) as f32 / scale;
+                let got_cli_y = wy as f32 / scale;
+                let got_cli_w = (ww - side * 2) as f32 / scale;
+                let got_cli_h = (wh - bottom) as f32 / scale;
+                assert!((got_cli_x - desired.0).abs() <= 1.0, "scale={scale} x");
+                assert!((got_cli_y - desired.1).abs() <= 1.0, "scale={scale} y");
+                assert!((got_cli_w - desired.2).abs() <= 1.0, "scale={scale} w");
+                assert!((got_cli_h - desired.3).abs() <= 1.0, "scale={scale} h");
+            }
+        }
+    }
+
     #[test]
     fn network_thumbnail_decode_is_format_and_allocation_bounded() {
         let encode = |width, height| {

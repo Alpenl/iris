@@ -2,17 +2,17 @@
 //! chrome across all `ResolvedChromeStyle` modes and media kinds.
 //!
 //! macOS (`IS_MACOS`):
-//! - Left: ~70px native `NSWindow` traffic-light spacer → `SidebarToggle` (probed to
-//!   `anchor_sidebar_toggle`) → `IRIS` (responsive `vX.Y.Z`)
-//! - Middle: pointer-threshold drag area with filename-prioritized media breadcrumb
-//! - Right: `[UpdatePill?]` `[Pin]` `[Settings]` (probed to `anchor_settings`)
+//! - Left: ~70px native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)
+//! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
+//! - Right: `[UpdatePill?]` `[Pin]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
 //! Windows (`!IS_MACOS`):
-//! - Left: compact `☰` in-window App Menu → `SidebarToggle` (probed to `anchor_sidebar_toggle`)
+//! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[Settings]` `[Pin]` | uniform 46px Win11 OS caption trio
-//!   (`WindowControlArea::{Min, Max, Close}` with inactive dimming & `#C42B1C` Close hover)
+//! - Right: `[UpdatePill?]` `[Settings]` `[Pin]` (`[SidebarToggle]` when `Side::Right`) |
+//!   uniform 46px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with inactive
+//!   dimming & `#C42B1C` Close hover)
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -39,6 +39,23 @@ use crate::assets::Icon;
 use crate::platform;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RightToolKind {
+    Pin,
+    Settings,
+    SidebarToggle,
+}
+
+fn titlebar_right_tool_order(is_macos: bool, directory_side: Side) -> &'static [RightToolKind] {
+    use RightToolKind::{Pin, Settings, SidebarToggle};
+    match (is_macos, directory_side) {
+        (true, Side::Left) => &[Pin, Settings],
+        (true, Side::Right) => &[Pin, Settings, SidebarToggle],
+        (false, Side::Left) => &[Settings, Pin],
+        (false, Side::Right) => &[Settings, Pin, SidebarToggle],
+    }
+}
+
 pub(super) fn render_titlebar(
     model: &Entity<WindowShell>,
     overlay_mode: bool,
@@ -50,15 +67,16 @@ pub(super) fn render_titlebar(
     let t = ThemeTokens::of(cx);
     let modal_open = m.has_active_modal();
     let win_w = f32::from(window.viewport_size().width);
+    let dir_side = m.settings().directory_side;
 
     let breadcrumb = render_title_breadcrumb(m, win_w, t, cx);
     let has_breadcrumb = breadcrumb.is_some();
     let show_version = !has_breadcrumb && win_w >= 640.;
 
     let brand_version = render_brand_version(show_version, t, cx);
-    let sidebar_btn = render_sidebar_button(model, m, modal_open, t);
-    let settings_btn = render_settings_button(model, m, modal_open, t);
-    let pin_btn = render_pin_button(model, m, modal_open, t);
+    let mut sidebar_btn = Some(render_sidebar_button(model, m, modal_open, t).into_any_element());
+    let mut settings_btn = Some(render_settings_button(model, m, modal_open, t).into_any_element());
+    let mut pin_btn = Some(render_pin_button(model, m, modal_open, t).into_any_element());
     let update_pill = render_update_pill(model, m.app.updater_state(), modal_open, loc, t);
 
     let bar = div()
@@ -76,6 +94,16 @@ pub(super) fn render_titlebar(
         .border_b_1()
         .border_color(t.line);
 
+    let right_tool_elements: Vec<AnyElement> =
+        titlebar_right_tool_order(platform::IS_MACOS, dir_side)
+            .iter()
+            .filter_map(|tool| match tool {
+                RightToolKind::Pin => pin_btn.take(),
+                RightToolKind::Settings => settings_btn.take(),
+                RightToolKind::SidebarToggle => sidebar_btn.take(),
+            })
+            .collect();
+
     if platform::IS_MACOS {
         let right_tools = div()
             .flex_shrink()
@@ -85,11 +113,10 @@ pub(super) fn render_titlebar(
             .gap(px(4.))
             .pr(px(10.))
             .children(update_pill)
-            .child(pin_btn)
-            .child(settings_btn);
+            .children(right_tool_elements);
 
         bar.child(div().w(px(70.)).h_full().flex_none())
-            .child(sidebar_btn)
+            .children(sidebar_btn)
             .child(
                 mac_drag_region(model)
                     .gap(px(8.))
@@ -112,8 +139,7 @@ pub(super) fn render_titlebar(
             .gap(px(4.))
             .pr(px(4.))
             .children(update_pill)
-            .child(settings_btn)
-            .child(pin_btn);
+            .children(right_tool_elements);
 
         bar.child(
             div()
@@ -124,7 +150,7 @@ pub(super) fn render_titlebar(
                 .gap(px(4.))
                 .pl(px(6.))
                 .child(app_menu_btn)
-                .child(sidebar_btn),
+                .children(sidebar_btn),
         )
         .child(win_drag_region(
             window,
@@ -175,12 +201,12 @@ impl WindowShell {
         match action {
             AppMenuAction::OpenFile => {
                 self.open_file(&OpenFile, window, cx);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             AppMenuAction::OpenFolder => {
                 self.open_folder(&OpenFolder, window, cx);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             AppMenuAction::OpenUrl => {
@@ -194,7 +220,7 @@ impl WindowShell {
                 self.open_settings_tab(Some(SettingsTab::Shortcuts));
                 self.focus.focus(window);
                 self.reconcile_input_focus(window, cx);
-                self.bump_activity(cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             AppMenuAction::ResetAppearance => {
@@ -356,7 +382,7 @@ pub(super) fn render_app_menu(
             model_listener(model, |this, _, _, cx| {
                 this.close_app_menu();
                 cx.stop_propagation();
-                this.bump_activity(cx);
+                this.wake_cursor(cx);
                 this.notify_ui(cx);
             }),
         )
@@ -365,7 +391,7 @@ pub(super) fn render_app_menu(
             model_listener(model, |this, _, _, cx| {
                 this.close_app_menu();
                 cx.stop_propagation();
-                this.bump_activity(cx);
+                this.wake_cursor(cx);
                 this.notify_ui(cx);
             }),
         )
@@ -527,7 +553,7 @@ fn render_app_menu_button(
                     this.focus.focus(w);
                 }
                 this.reconcile_input_focus(w, cx);
-                this.bump_activity(cx);
+                this.wake_cursor(cx);
                 this.notify_ui(cx);
             }))
     }
@@ -548,11 +574,15 @@ fn render_sidebar_button(
     } else {
         Icon::PanelRight
     };
+    let dir_id = (
+        "tb-dir",
+        usize::from(dir_open) * 2 + usize::from(!left_side),
+    );
     let btn = if modal_open {
-        icon_button_disabled(("tb-dir", usize::from(dir_open)), glyph, dir_open, t)
+        icon_button_disabled(dir_id, glyph, dir_open, t)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     } else {
-        icon_button(("tb-dir", usize::from(dir_open)), glyph, dir_open, t)
+        icon_button(dir_id, glyph, dir_open, t)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(tip(
                 if dir_open {
@@ -998,4 +1028,32 @@ fn win_controls(m: &WindowShell, window: &Window, t: ThemeTokens) -> impl IntoEl
         .child(min_btn)
         .child(max_btn)
         .child(close_btn)
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::settings::Side;
+
+    use super::{RightToolKind, titlebar_right_tool_order};
+
+    #[test]
+    fn sidebar_toggle_moves_to_right_tool_edge_when_directory_is_on_right() {
+        use RightToolKind::{Pin, Settings, SidebarToggle};
+        assert_eq!(
+            titlebar_right_tool_order(true, Side::Left),
+            &[Pin, Settings]
+        );
+        assert_eq!(
+            titlebar_right_tool_order(true, Side::Right),
+            &[Pin, Settings, SidebarToggle]
+        );
+        assert_eq!(
+            titlebar_right_tool_order(false, Side::Left),
+            &[Settings, Pin]
+        );
+        assert_eq!(
+            titlebar_right_tool_order(false, Side::Right),
+            &[Settings, Pin, SidebarToggle]
+        );
+    }
 }

@@ -214,7 +214,7 @@ pub(super) fn render_info_overlay(
         ))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.overlays.info_open = false;
-            this.bump_activity(cx);
+            this.wake_cursor(cx);
             this.notify_ui(cx);
         }))
         .into_any_element();

@@ -542,7 +542,7 @@ pub(in crate::ui) fn render_viewport(
     let kind = session.kind();
     let fullscreen = m.chrome.fullscreen;
     let chrome_visible = m.chrome.chrome_visible;
-    let chrome_shown = m.chrome_shown();
+    let cursor_shown = m.cursor_shown();
     let style = m.app.effective_chrome_style();
     let floating_dock = m.floating_dock_active();
     let dock_h = m.effective_dock_height(t);
@@ -571,7 +571,8 @@ pub(in crate::ui) fn render_viewport(
         vp.image.zoomed(),
     );
 
-    let fs_chip_data = (fullscreen && chrome_visible)
+    let fs_chip_data = m
+        .fullscreen_name_chip_visible()
         .then(|| {
             let name = session
                 .current()
@@ -604,10 +605,10 @@ pub(in crate::ui) fn render_viewport(
         .w_full()
         .overflow_hidden()
         .when(!has_visual_surface, |d| d.bg(t.window_bg))
-        .when(chrome_shown && is_visual_zoomed && panning, |d| {
+        .when(cursor_shown && is_visual_zoomed && panning, |d| {
             d.cursor(CursorStyle::ClosedHand)
         })
-        .when(chrome_shown && is_visual_zoomed && !panning, |d| {
+        .when(cursor_shown && is_visual_zoomed && !panning, |d| {
             d.cursor(CursorStyle::OpenHand)
         })
         .child(probe)
@@ -670,7 +671,18 @@ pub(in crate::ui) fn render_viewport(
             ))
         })
         .when(fullscreen && dir_popup_open, |d| {
-            d.child(fullscreen_dir_popup(model, dir_side, dock_h, window, cx))
+            let popup_bottom = if floating_dock && chrome_visible {
+                dock_h
+            } else {
+                0.
+            };
+            d.child(fullscreen_dir_popup(
+                model,
+                dir_side,
+                popup_bottom,
+                window,
+                cx,
+            ))
         })
         .when(floating_dock && chrome_visible, |d| {
             d.child(floating_dock_bar(

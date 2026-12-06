@@ -18,9 +18,10 @@ use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Height of the timeline's hit area, which straddles the bar's top edge.
-const SEAM_HIT: f32 = 14.;
-/// How much of that hit area lies above the bar, over the picture.
-const SEAM_ABOVE: f32 = 6.;
+const SEAM_HIT: f32 = 12.;
+/// How much of that hit area lies above the bar, over the picture (leaving `4px` inside
+/// the dock top margin so `28px` control buttons in the `36px` dock are never overlapped).
+const SEAM_ABOVE: f32 = 8.;
 
 fn timeline_ratios(
     preview_ratio: Option<f32>,
@@ -337,8 +338,13 @@ fn render_timeline_impl(
     let is_inline = matches!(mode, TimelineRenderMode::Inline { .. });
     let is_pill = matches!(mode, TimelineRenderMode::Inline { pill: true });
     let seam_bottom = matches!(mode, TimelineRenderMode::Seam { bottom: true });
-    let track_top = if is_inline { 8. } else { SEAM_ABOVE };
-    let hit_h = if is_inline { 20. } else { SEAM_HIT };
+    let hit_h = if is_inline { 16. } else { SEAM_HIT };
+    let live_track_h = if is_pill { 4. } else { 2. };
+    let live_track_top = if is_inline {
+        ((hit_h - live_track_h) * 0.5).floor()
+    } else {
+        SEAM_ABOVE
+    };
 
     if state.is_live {
         let mut live_tint = t.accent;
@@ -376,30 +382,30 @@ fn render_timeline_impl(
             .child(
                 div()
                     .absolute()
-                    .top(px(track_top))
+                    .top(px(live_track_top))
                     .left_0()
                     .right_0()
-                    .h(px(if is_pill { 4. } else { 2. }))
+                    .h(px(live_track_h))
                     .when(is_pill, |d| d.rounded(px(99.)))
                     .bg(t.line),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(track_top))
+                    .top(px(live_track_top))
                     .left_0()
                     .right_0()
-                    .h(px(if is_pill { 4. } else { 2. }))
+                    .h(px(live_track_h))
                     .when(is_pill, |d| d.rounded(px(99.)))
                     .bg(live_tint),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(track_top))
+                    .top(px(live_track_top))
                     .right_0()
                     .w(px(8.))
-                    .h(px(if is_pill { 4. } else { 2. }))
+                    .h(px(live_track_h))
                     .when(is_pill, |d| d.rounded(px(99.)))
                     .bg(t.accent),
             )
@@ -421,6 +427,11 @@ fn render_timeline_impl(
         4.
     } else {
         2.
+    };
+    let track_top = if is_inline {
+        ((hit_h - track) * 0.5).floor()
+    } else {
+        SEAM_ABOVE
     };
 
     let track_w = m
@@ -674,6 +685,7 @@ fn render_timeline_impl(
                 this.chrome.scrub.seeking = true;
                 this.chrome.scrub.seek_dragged = false;
                 this.chrome.scrub.last_seek_drag = Instant::now();
+                this.reveal_dock(cx);
                 this.update_seek_preview(ev.position.x);
                 this.seek_to_x(ev.position.x, true);
                 cx.stop_propagation();

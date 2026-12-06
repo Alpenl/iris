@@ -542,7 +542,7 @@ impl WindowShell {
         !self.chrome.fullscreen
             && self.frameless_titlebar_active()
             && !self.has_active_modal()
-            && (self.chrome.titlebar_hover || self.chrome.chrome_visible || self.app_menu_visible())
+            && (self.chrome.titlebar_hover || self.app_menu_visible())
     }
 
     pub(in crate::ui) fn desired_window_title(&self) -> String {
@@ -653,14 +653,22 @@ impl WindowShell {
             return;
         }
         self.catalog_ui.store_flush.take();
-        let normal_size = self
-            .chrome
-            .pending_window_size
-            .is_none()
-            .then_some(self.chrome.last_window_size)
-            .flatten();
+        let (normal_origin, normal_size) =
+            if self.chrome.last_window_fullscreen || self.chrome.last_window_maximized {
+                match self.chrome.custom_window_bounds {
+                    Some(custom) => (
+                        custom.origin.or(self.chrome.last_window_origin),
+                        Some(custom.size),
+                    ),
+                    None => (self.chrome.last_window_origin, self.chrome.last_window_size),
+                }
+            } else if self.chrome.pending_window_bounds.is_none() {
+                (self.chrome.last_window_origin, self.chrome.last_window_size)
+            } else {
+                (self.chrome.last_window_origin, None)
+            };
         let window_state_to_save = Some(WindowStateSnapshot {
-            normal_origin: self.chrome.last_window_origin,
+            normal_origin,
             normal_size,
             maximized: self.chrome.last_window_maximized,
             fullscreen: self.chrome.last_window_fullscreen,
@@ -930,7 +938,7 @@ impl Render for IrisWindow {
             .text_color(t.text);
 
         let resizing = m.chrome.resizing_dir.is_some();
-        let hide_cursor = fullscreen && !m.chrome_shown() && !m.has_host_consent();
+        let hide_cursor = fullscreen && !m.cursor_shown() && !m.has_host_consent();
         let dir_open = m.settings().directory_open;
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
