@@ -327,7 +327,7 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     assert_eq!(rig.catalog.filmstrip_index(), 2);
     rig.catalog
         .set_search_query("z_pic", Some(&MediaUri::Local(pic_z.clone())));
-    assert_eq!(rig.catalog.photo_paths(), &[pic_z.clone()]);
+    assert_eq!(rig.catalog.photo_paths(), std::slice::from_ref(&pic_z));
     assert_eq!(rig.catalog.filmstrip_index(), 0);
 
     rig.catalog.clear_search_query(Some(&current_pic_uri));
