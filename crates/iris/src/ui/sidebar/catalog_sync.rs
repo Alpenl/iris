@@ -3,15 +3,41 @@
 //! `submit_directory_search`, `clear_directory_search`) delegating domain row &
 //! generation management to [`iris_app::AppModel`].
 
+use std::cell::Cell;
 use std::time::Instant;
 
-use gpui::{Context, PathPromptOptions, ScrollStrategy, point, px};
+use gpui::{Context, ScrollStrategy, point, px};
+use iris_app::ActiveSource;
 use iris_core::catalog::MediaFilter;
 
 use super::super::WindowShell;
 
+thread_local! {
+    static PENDING_REMOTE_SEARCH_CLEAR_GEN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn mark_pending_remote_search_clear(dir_gen: u64) {
+    PENDING_REMOTE_SEARCH_CLEAR_GEN.with(|slot| slot.set(Some(dir_gen)));
+}
+
+pub(in crate::ui) fn clear_pending_remote_search_clear() {
+    PENDING_REMOTE_SEARCH_CLEAR_GEN.with(|slot| slot.set(None));
+}
+
+pub(super) fn take_pending_remote_search_clear(current_gen: u64) -> bool {
+    PENDING_REMOTE_SEARCH_CLEAR_GEN.with(|slot| slot.take() == Some(current_gen))
+}
+
 impl WindowShell {
+    pub(in crate::ui) fn active_plugin_remote_search_active(&self) -> bool {
+        matches!(
+            self.catalog().active_source(),
+            ActiveSource::Plugin(ps) if ps.remote_search_query.is_some()
+        )
+    }
+
     pub(in crate::ui) fn submit_directory_search(&mut self, cx: &mut Context<Self>) {
+        clear_pending_remote_search_clear();
         let query = if self.text_inputs.search_open {
             self.text_inputs.search_input.text().to_owned()
         } else {
@@ -28,6 +54,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_directory_search(&mut self, cx: &mut Context<Self>) {
+        clear_pending_remote_search_clear();
         self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
         self.reset_directory_scroll();
@@ -42,25 +69,6 @@ impl WindowShell {
         let mut state = self.catalog_ui.dir_scroll.0.borrow_mut();
         state.deferred_scroll_to_item = None;
         state.base_handle.set_offset(point(px(0.), px(0.)));
-    }
-
-    pub(in crate::ui) fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
-        if self.has_active_modal() {
-            return;
-        }
-        let loc = self.ui_locale();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(loc.pick("打开文件夹", "Open Folder").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.open_paths(paths, cx));
-            }
-        })
-        .detach();
     }
 
     pub(in crate::ui) fn scroll_directory_to_current(&self) {
@@ -102,7 +110,36 @@ impl WindowShell {
         } else {
             String::new()
         };
+        let was_non_empty = !self.catalog().search_query().trim().is_empty();
+        let now_empty = query.trim().is_empty();
         self.reset_directory_scroll();
         self.app.set_search_query(query);
+        if was_non_empty && now_empty && self.active_plugin_remote_search_active() {
+            mark_pending_remote_search_clear(self.catalog().dir_generation());
+        } else if !now_empty {
+            clear_pending_remote_search_clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        clear_pending_remote_search_clear, mark_pending_remote_search_clear,
+        take_pending_remote_search_clear,
+    };
+
+    #[test]
+    fn pending_remote_search_clear_is_one_shot_and_generation_fenced() {
+        clear_pending_remote_search_clear();
+        assert!(!take_pending_remote_search_clear(7));
+
+        mark_pending_remote_search_clear(7);
+        assert!(take_pending_remote_search_clear(7));
+        assert!(!take_pending_remote_search_clear(7));
+
+        mark_pending_remote_search_clear(7);
+        assert!(!take_pending_remote_search_clear(8));
+        assert!(!take_pending_remote_search_clear(7));
     }
 }

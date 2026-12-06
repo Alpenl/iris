@@ -16,8 +16,9 @@ use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, OpenCommandPalette, OpenFile, OpenSettings, RotateCw,
-    TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleInfo, ToggleLoop, TogglePause,
+    ClearAbLoop, CycleAbLoop, CycleAspect, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
+    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleInfo, ToggleLoop,
+    TogglePause,
 };
 use super::kit::hstack;
 use super::kit::list_row::with_kb_focus_ring;
@@ -57,6 +58,7 @@ enum ContextAction {
     TakeScreenshot,
     ToggleInfo,
     OpenFile,
+    OpenFolder,
     OpenUrl,
     OpenCommandPalette,
     ToggleDirectory,
@@ -138,7 +140,7 @@ pub(super) fn render_context_menu(
     const MENU_W: f32 = 236.;
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let entries = build_context_entries(m, &menu.target);
+    let entries = build_context_entries(m, &menu.target, cx.can_select_mixed_files_and_dirs());
     let focused_ix = m
         .overlays
         .context_menu_index
@@ -199,8 +201,7 @@ pub(super) fn render_context_menu(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                this.overlays.context_menu_index = None;
+                this.dismiss_context_menu(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -208,8 +209,7 @@ pub(super) fn render_context_menu(
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, |this, _, _, cx| {
-                this.overlays.context_menu = None;
-                this.overlays.context_menu_index = None;
+                this.dismiss_context_menu(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -238,9 +238,13 @@ pub(super) fn render_context_menu(
         )
 }
 
-fn build_context_entries(m: &WindowShell, target: &ContextTarget) -> Vec<ContextEntry> {
+fn build_context_entries(
+    m: &WindowShell,
+    target: &ContextTarget,
+    can_select_mixed: bool,
+) -> Vec<ContextEntry> {
     let mut entries = match target {
-        ContextTarget::Viewport => viewport_context_entries(m),
+        ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed),
         ContextTarget::Media {
             uri,
             title,
@@ -305,7 +309,7 @@ fn build_context_entries(m: &WindowShell, target: &ContextTarget) -> Vec<Context
     entries
 }
 
-fn viewport_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
+fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let session = m.playback_view();
     let kind = session.kind();
@@ -415,6 +419,16 @@ fn viewport_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
         false,
         ContextAction::OpenFile,
     ));
+    if !can_select_mixed {
+        out.push(ContextEntry::item(
+            "cm-vp-open-folder",
+            Some(Icon::Folder),
+            super::strings::actions::action_title(loc, "open_folder"),
+            m.key_hint("open_folder"),
+            false,
+            ContextAction::OpenFolder,
+        ));
+    }
     out.push(ContextEntry::item(
         "cm-vp-url",
         Some(Icon::Globe),
@@ -593,16 +607,23 @@ fn media_context_entries(
 }
 
 impl WindowShell {
+    fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.overlays.context_menu = None;
+        self.overlays.context_menu_index = None;
+        self.bump_activity(cx);
+    }
+
     pub(in crate::ui) fn handle_context_menu_key(
         &mut self,
         key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let can_select_mixed = cx.can_select_mixed_files_and_dirs();
         let Some(menu) = self.overlays.context_menu.as_ref() else {
             return false;
         };
-        let entries = build_context_entries(self, &menu.target);
+        let entries = build_context_entries(self, &menu.target, can_select_mixed);
         let len = entries.len();
         match key {
             "up" | "down" => {
@@ -652,8 +673,7 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.overlays.context_menu = None;
-        self.overlays.context_menu_index = None;
+        self.dismiss_context_menu(cx);
         match action {
             ContextAction::TogglePause => {
                 self.notify_ui(cx);
@@ -691,6 +711,10 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.open_file(&OpenFile, w, cx);
             }
+            ContextAction::OpenFolder => {
+                self.notify_ui(cx);
+                self.open_folder(&OpenFolder, w, cx);
+            }
             ContextAction::OpenUrl => {
                 self.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
             }
@@ -698,6 +722,8 @@ impl WindowShell {
                 self.open_command_palette(&OpenCommandPalette, w, cx);
             }
             ContextAction::ToggleDirectory => {
+                self.catalog_ui.hovered_queue_row = None;
+                self.catalog_ui.hovered_recent_row = None;
                 self.toggle_directory(&ToggleDirectory, w, cx);
             }
             ContextAction::ToggleAlwaysOnTop => {
@@ -755,6 +781,7 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 if in_queue {
                     self.app.remove_queue_uri(&uri);
+                    self.catalog_ui.hovered_queue_row = None;
                     self.show_toast(loc.pick("已从播放队列移除", "Removed from queue"), cx);
                 } else {
                     self.app.push_queue_item(QueueItem::new(uri, title, kind));

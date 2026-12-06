@@ -547,9 +547,13 @@ pub(in crate::ui) fn render_viewport(
     let floating_dock = m.floating_dock_active();
     let dock_h = m.effective_dock_height(t);
     let has_media = session.current().is_some() || session.current_uri().is_some();
-    let has_visual_surface =
-        has_media && session.state().loaded && matches!(kind, Some(Kind::Video | Kind::Photo));
-    let is_visual_zoomed = matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
+    let media_failed = has_media && session.is_failed() && !m.media_load_pending();
+    let has_visual_surface = has_media
+        && !media_failed
+        && session.state().loaded
+        && matches!(kind, Some(Kind::Video | Kind::Photo));
+    let is_visual_zoomed =
+        !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
     let show_empty =
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
@@ -577,8 +581,20 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
-    let audio_card =
-        (kind == Some(Kind::Audio)).then(|| super::viewport_cards::render_audio_card(m, t, cx));
+    let mut card_bottom_clearance = if floating_dock && chrome_visible {
+        if style == ResolvedChromeStyle::Floating {
+            dock_h + 16.
+        } else {
+            dock_h + 8.
+        }
+    } else {
+        0.
+    };
+    if show_filmstrip {
+        card_bottom_clearance += 56.;
+    }
+    let audio_card = (kind == Some(Kind::Audio) && !media_failed)
+        .then(|| super::viewport_cards::render_audio_card(m, card_bottom_clearance, t, cx));
 
     div()
         .id("video")
@@ -622,8 +638,16 @@ pub(in crate::ui) fn render_viewport(
                 this.on_viewport_side_down(false, ev, w, cx);
             }),
         )
-        // Layer 0: media surface fallbacks (audio card / empty state)
+        // Layer 0: media surface fallbacks (audio card / error card / empty state)
         .children(audio_card)
+        .when(media_failed, |d| {
+            d.child(super::viewport_cards::render_media_error_card(
+                model,
+                card_bottom_clearance,
+                t,
+                cx,
+            ))
+        })
         .when(show_empty, |d| {
             d.child(super::viewport_cards::render_empty_state(model, t, cx))
         })

@@ -14,6 +14,7 @@ use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
+use super::super::actions::OpenFolder;
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
     MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
@@ -419,6 +420,7 @@ fn render_dir_row(
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             if let Some(p) = &parent_local {
+                this.clear_search_on_navigation();
                 this.open_path(p, cx);
             } else if let Some((pid, sid, fid)) = &parent_plugin {
                 this.browse_plugin_source(pid, sid, fid.clone(), None, None, cx);
@@ -516,6 +518,21 @@ pub(super) fn render_sidebar_files(
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
+    if super::catalog_sync::take_pending_remote_search_clear(m.catalog().dir_generation())
+        && m.catalog().search_query().trim().is_empty()
+        && m.active_plugin_remote_search_active()
+    {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.catalog().search_query().trim().is_empty()
+                    && this.active_plugin_remote_search_active()
+                {
+                    this.clear_directory_search(cx);
+                }
+            });
+        });
+    }
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let filter = m.catalog().filter();
@@ -628,6 +645,7 @@ pub(super) fn render_sidebar_files(
                 && let ActiveSource::Plugin(ps) = m.catalog().active_source()
                 && !ps.loading
                 && ps.error.is_none()
+                && ps.remote_search_query.is_none()
             {
                 let key = AutoLoadMoreKey {
                     dir_generation: m.catalog().dir_generation(),
@@ -740,8 +758,8 @@ pub(super) fn render_sidebar_files(
                         false,
                         t,
                     )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.prompt_open_folder(cx);
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.open_folder(&OpenFolder, w, cx);
                     }))
                     .into_any_element();
                     empty_list_box(

@@ -7,6 +7,8 @@ mod files;
 mod queue;
 mod sources;
 
+pub(in crate::ui) use catalog_sync::clear_pending_remote_search_clear;
+
 use gpui::{
     App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div,
@@ -17,7 +19,7 @@ use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
-use super::actions::OpenFile;
+use super::actions::{OpenFile, OpenFolder};
 use super::kit::{icon_button, tab_strip, tab_strip_item, tip};
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
@@ -67,6 +69,12 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
     let hint_search = m.key_hint("toggle_search");
     let hint_refresh = m.key_hint("refresh_directory");
     let hint_open = m.key_hint("open_file");
+    let split_open = !cx.can_select_mixed_files_and_dirs();
+    let hint_open_folder = if split_open {
+        m.key_hint("open_folder")
+    } else {
+        None
+    };
 
     div()
         .w_full()
@@ -141,7 +149,19 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
                         .on_click(model_listener(model, |this, _, w, cx| {
                             this.open_file(&OpenFile, w, cx);
                         })),
-                ),
+                )
+                .when(split_open, |d| {
+                    d.child(
+                        icon_button("sb-open-folder", Icon::Folder, false, t)
+                            .tooltip(tip(
+                                super::strings::actions::action_title(loc, "open_folder"),
+                                hint_open_folder,
+                            ))
+                            .on_click(model_listener(model, |this, _, w, cx| {
+                                this.open_folder(&OpenFolder, w, cx);
+                            })),
+                    )
+                }),
         )
 }
 

@@ -3,8 +3,8 @@
 
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img,
-    prelude::FluentBuilder, px,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    canvas, div, img, prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
@@ -13,8 +13,8 @@ use iris_core::player::format_time;
 use iris_core::settings::ResolvedChromeStyle;
 
 use super::WindowShell;
-use super::actions::{OpenCommandPalette, OpenFile};
-use super::kit::{badge_pill, hstack, icon};
+use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
+use super::kit::{badge_pill, bordered_button, hstack, icon};
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -22,6 +22,7 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(super) fn render_audio_card(
     m: &WindowShell,
+    bottom_clearance: f32,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -62,8 +63,10 @@ pub(super) fn render_audio_card(
         )
     };
     div()
+        .id("audio-card")
         .absolute()
         .inset_0()
+        .when(bottom_clearance > 0., |d| d.pb(px(bottom_clearance)))
         .bg(t.window_bg)
         .flex()
         .items_center()
@@ -116,6 +119,128 @@ pub(super) fn render_audio_card(
         )
 }
 
+pub(super) fn render_media_error_card(
+    model: &Entity<WindowShell>,
+    bottom_clearance: f32,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let session = m.playback_view();
+    let retry_uri = session.current_media_uri();
+    let retry_title = session.current_title().map(str::to_string);
+    let name = session
+        .current()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| retry_title.clone())
+        .or_else(|| retry_uri.as_ref().map(MediaUri::display_name))
+        .unwrap_or_else(|| loc.pick("当前媒体", "Current Media").into());
+
+    div()
+        .id("media-error-card")
+        .absolute()
+        .inset_0()
+        .when(bottom_clearance > 0., |d| d.pb(px(bottom_clearance)))
+        .bg(t.window_bg)
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(420.))
+                .max_w(gpui::relative(0.88))
+                .p(px(20.))
+                .rounded(t.radius_lg)
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line_strong)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .size(px(44.))
+                        .rounded(t.radius_md)
+                        .bg(t.window_bg)
+                        .border_1()
+                        .border_color(t.danger)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Info, 20., t.danger)),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_lg)
+                        .text_color(t.text)
+                        .text_center()
+                        .child(loc.pick("无法播放当前媒体", "Unable to play this media")),
+                )
+                .child(
+                    hstack(0.).w_full().child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_center()
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .text_size(t.text_md)
+                            .text_color(t.text_muted)
+                            .child(name),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(loc.pick(
+                            "文件可能已移动、格式不受支持，或网络流连接失败。",
+                            "The file may have moved, use an unsupported format, or the stream failed.",
+                        )),
+                )
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(8.))
+                        .when_some(retry_uri, |d, uri| {
+                            d.child(
+                                bordered_button(
+                                    "media-err-retry",
+                                    loc.pick("重试", "Retry"),
+                                    true,
+                                    t,
+                                )
+                                .on_click(model_listener(model, move |this, _, _, cx| {
+                                    this.open_media_uri(&uri, retry_title.clone(), cx);
+                                })),
+                            )
+                        })
+                        .child(
+                            bordered_button(
+                                "media-err-open",
+                                super::strings::actions::action_title(loc, "open_file"),
+                                false,
+                                t,
+                            )
+                            .on_click(model_listener(model, |this, _, w, cx| {
+                                this.open_file(&OpenFile, w, cx);
+                            })),
+                        ),
+                ),
+        )
+}
+
 pub(super) fn render_empty_state(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
@@ -134,7 +259,13 @@ pub(super) fn render_empty_state(
             (uri.clone(), stored_title, label)
         })
         .collect();
+    let split_open = !cx.can_select_mixed_files_and_dirs();
     let open_local_key = m.key_hint("open_file");
+    let open_folder_key = if split_open {
+        m.key_hint("open_folder")
+    } else {
+        None
+    };
     let open_url_key = m.key_hint("open_url");
     let palette_key = m.key_hint("open_palette");
     let confirm_recent = m.is_confirming("clear-recent");
@@ -231,6 +362,23 @@ pub(super) fn render_empty_state(
                                         this.open_file(&OpenFile, w, cx);
                                     })),
                                 )
+                                .when(split_open, |d| {
+                                    d.child(
+                                        cta_btn(
+                                            "open-folder",
+                                            Icon::Folder,
+                                            false,
+                                            super::strings::actions::action_title(
+                                                loc,
+                                                "open_folder",
+                                            ),
+                                            open_folder_key,
+                                        )
+                                        .on_click(model_listener(model, |this, _, w, cx| {
+                                            this.open_folder(&OpenFolder, w, cx);
+                                        })),
+                                    )
+                                })
                                 .child(
                                     cta_btn(
                                         "open-remote-stream",
@@ -274,6 +422,8 @@ pub(super) fn render_empty_state(
                                             "Manage WebDAV / Cloud / Plugin Sources →",
                                         ))
                                         .on_click(model_listener(model, |this, _, _, cx| {
+                                            this.catalog_ui.hovered_queue_row = None;
+                                            this.catalog_ui.hovered_recent_row = None;
                                             this.set_sidebar_mode(SidebarMode::Sources, cx);
                                         })),
                                 )
@@ -385,6 +535,8 @@ pub(super) fn render_empty_state(
                                                                 cx,
                                                             ) {
                                                                 this.app.clear_recent();
+                                                                this.catalog_ui.hovered_recent_row =
+                                                                    None;
                                                                 this.notify_ui(cx);
                                                                 let loc = this.ui_locale();
                                                                 this.show_toast(
@@ -538,7 +690,38 @@ pub(super) fn render_photo_filmstrip(
                     .border_1()
                     .border_color(t.line)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(model_listener(
+                        model,
+                        |this, ev: &ScrollWheelEvent, _, cx| {
+                            let delta = ev.delta.pixel_delta(px(20.));
+                            let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
+                            let raw = if dx.abs() > dy.abs() { dx } else { dy };
+                            let step: isize = if ev.delta.precise() {
+                                this.chrome.scrub.wheel_accum += raw;
+                                if this.chrome.scrub.wheel_accum.abs() >= 36. {
+                                    let dir = if this.chrome.scrub.wheel_accum < 0. {
+                                        1
+                                    } else {
+                                        -1
+                                    };
+                                    this.chrome.scrub.wheel_accum = 0.;
+                                    dir
+                                } else {
+                                    0
+                                }
+                            } else if raw < 0. {
+                                1
+                            } else if raw > 0. {
+                                -1
+                            } else {
+                                0
+                            };
+                            if step != 0 {
+                                this.step(step, true, cx);
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
                     .child(
                         canvas(move |b, _, _| strip_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()

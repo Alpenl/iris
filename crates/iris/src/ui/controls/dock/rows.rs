@@ -66,7 +66,7 @@ pub(super) fn build_av_tokens(
         step_button(model, "next", 1, t, cx).into_any_element(),
     ));
 
-    if dual_video {
+    if dual_video && !state.is_live {
         toks.push(DockToken::Item(
             text_button("frame-back", "-1f", t, cx)
                 .tooltip(m.act_tip(loc.pick("上一帧", "Previous Frame"), "frame_back"))
@@ -96,25 +96,51 @@ pub(super) fn build_av_tokens(
         )));
     }
 
-    if let Some(ab_start) = state.ab_start {
+    if !state.is_live
+        && vis.show_loop
+        && let Some(ab_start) = state.ab_start
+    {
         let a = format_time(ab_start);
-        let label = state.ab_end.map_or_else(
-            || format!("A {a}"),
-            |b| format!("A-B {a}–{}", format_time(b)),
-        );
-        toks.push(DockToken::Item(
-            text_button("native-ab", label, t, cx)
+        let ab_btn = if let Some(ab_end) = state.ab_end {
+            let b = format_time(ab_end);
+            let label = if vis.compact {
+                "A-B".to_string()
+            } else {
+                format!("A-B {a}–{b}")
+            };
+            text_button(("native-ab", 1usize), label, t, cx)
                 .text_color(t.accent)
-                .tooltip(tip(
-                    loc.pick("点击清除 A-B 循环", "Click to clear A-B loop"),
-                    None,
+                .tooltip(m.act_tip(
+                    format!(
+                        "A-B {a}–{b} · {}",
+                        loc.pick("点击清除 A-B 循环", "Click to clear A-B loop")
+                    ),
+                    "clear_ab_loop",
                 ))
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.clear_ab_loop(&ClearAbLoop, w, cx);
                 }))
-                .into_any_element(),
-        ));
-    } else if dual_video {
+        } else {
+            let label = if vis.compact {
+                "A".to_string()
+            } else {
+                format!("A {a}")
+            };
+            text_button(("native-ab", 0usize), label, t, cx)
+                .text_color(t.accent)
+                .tooltip(m.act_tip(
+                    format!(
+                        "A {a} · {}",
+                        loc.pick("点击设置 B 点", "Click to set B point")
+                    ),
+                    "cycle_ab_loop",
+                ))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.cycle_ab_loop(&CycleAbLoop, w, cx);
+                }))
+        };
+        toks.push(DockToken::Item(ab_btn.into_any_element()));
+    } else if !state.is_live && state.ab_start.is_none() && dual_video {
         toks.push(DockToken::Item(
             text_button("native-ab-set", "A-B", t, cx)
                 .text_color(t.text_dim)
@@ -313,9 +339,13 @@ pub(super) fn build_photo_tokens(
     let at_max_zoom = view.zoom >= 5.99;
     let scale_factor = window.scale_factor() as f64;
     let (viewport, media) = m.image_geometry();
-    let pct_str = (viewport[0] > 0. && state.video_size.0 > 0)
-        .then(|| view.pixel_scale(viewport, media, scale_factor) * 100.)
+    let pixel_scale =
+        (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
+            .then(|| view.pixel_scale(viewport, media, scale_factor));
+    let pct_str = pixel_scale
+        .map(|s| s * 100.)
         .map_or_else(|| "—".to_string(), |p| format!("{p:.0}%"));
+    let is_actual = pixel_scale.is_some_and(|s| (s - 1.0).abs() < 0.02);
     let zoom_out_btn = if at_min_zoom {
         icon_button_disabled("zoom-out", Icon::Minus, false, t).tooltip(tip(
             loc.pick("已达最小缩放比例", "Minimum zoom reached"),
@@ -387,8 +417,16 @@ pub(super) fn build_photo_tokens(
 
     if vis.show_photo_actual {
         toks.push(DockToken::Item(
-            text_button("actual", "1:1", t, cx)
-                .tooltip(m.act_tip(loc.pick("原始大小", "Actual Size"), "toggle_image_size"))
+            text_button(("actual", usize::from(is_actual)), "1:1", t, cx)
+                .when(is_actual, |d| d.bg(t.selected).text_color(t.accent))
+                .tooltip(m.act_tip(
+                    if is_actual {
+                        loc.pick("适应窗口 (当前 1:1)", "Fit to Window (at 1:1)")
+                    } else {
+                        loc.pick("原始大小 (1:1)", "Actual Size (1:1)")
+                    },
+                    "toggle_image_size",
+                ))
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.toggle_image_size(&ToggleImageSize, w, cx);
                 }))

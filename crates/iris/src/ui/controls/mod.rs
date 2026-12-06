@@ -60,6 +60,19 @@ impl WindowShell {
         tip(label, self.key_hint(action_id))
     }
 
+    pub(in crate::ui) fn paired_key_hint(
+        &self,
+        first_action: &str,
+        second_action: &str,
+    ) -> Option<gpui::SharedString> {
+        match (self.key_hint(first_action), self.key_hint(second_action)) {
+            (Some(a), Some(b)) => Some(format!("{a} / {b}").into()),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// Dock is completely hidden when no media is loaded (empty state).
     pub(in crate::ui) fn dock_is_visible(&self) -> bool {
         self.playback_view().kind().is_some()
@@ -244,6 +257,7 @@ pub(super) fn render_volume(
     let volume = state.volume;
     let max_vol = m.settings().max_volume();
     let muted = state.muted;
+    let silent = muted || volume <= 0.5;
     let boosted = !muted && volume > 100.5;
     let filled = if muted {
         0
@@ -252,7 +266,7 @@ pub(super) fn render_volume(
     };
     let vol_slot = m.chrome.probes.vol_bounds.clone();
     let mute_hint = m.key_hint("toggle_mute");
-    let vol_hint = m.key_hint("volume_up");
+    let vol_hint = m.paired_key_hint("volume_down", "volume_up");
     let mono_font = ThemeFonts::of(cx).mono;
     div()
         .id("volume")
@@ -274,17 +288,17 @@ pub(super) fn render_volume(
         ))
         .child(
             icon_button(
-                ("mute", usize::from(muted)),
-                if muted || volume <= 0.5 {
+                ("mute", usize::from(silent)),
+                if silent {
                     Icon::VolumeMute
                 } else {
                     Icon::Volume
                 },
-                muted,
+                silent,
                 t,
             )
             .tooltip(tip(
-                if muted {
+                if silent {
                     loc.pick("取消静音", "Unmute")
                 } else {
                     loc.pick("静音", "Mute")
@@ -326,6 +340,7 @@ pub(super) fn render_volume(
                     )
                     .children((0..10).map(|i| {
                         let on = i < filled;
+                        let bar_boosted = boosted && ((i + 1) as f64 / 10.) * max_vol > 100.5;
                         div()
                             .w(px(if compact { 5. } else { 6. }))
                             .h(t.control_h_md)
@@ -335,7 +350,8 @@ pub(super) fn render_volume(
                                 div()
                                     .w(px(if compact { 3. } else { 4. }))
                                     .h(px(10.))
-                                    .when(on, |d| {
+                                    .when(on && bar_boosted, |d| d.bg(t.accent))
+                                    .when(on && !bar_boosted, |d| {
                                         d.bg(t.text_dim)
                                             .group_hover("volume", move |s| s.bg(t.text))
                                     })

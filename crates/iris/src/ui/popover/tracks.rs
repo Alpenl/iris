@@ -83,7 +83,7 @@ pub(super) fn render_sub_popover(
                     )
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         let out = this.app.playback_mut().select_subtitle(id);
-                        this.overlays.popover = None;
+                        this.dismiss_popover(cx);
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     })),
@@ -165,7 +165,7 @@ pub(super) fn render_sub_popover(
             .on_click(model_listener(model, |this, _, _, cx| {
                 let out = this.app.playback_mut().toggle_subtitles();
                 this.apply_playback_action(out, cx);
-                this.overlays.popover = None;
+                this.dismiss_popover(cx);
                 this.notify_ui(cx);
             })),
         )
@@ -345,7 +345,7 @@ pub(super) fn render_sub_popover(
                 .text_color(t.accent)
                 .hover(|s| s.bg(t.hover))
                 .on_click(model_listener(model, |this, _, _, cx| {
-                    this.overlays.popover = None;
+                    this.dismiss_popover(cx);
                     this.notify_ui(cx);
                     this.prompt_load_subtitles(cx);
                 }))
@@ -390,7 +390,7 @@ pub(super) fn render_audio_popover(
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
             let out = this.app.playback_mut().select_audio(id);
-            this.overlays.popover = None;
+            this.dismiss_popover(cx);
             this.apply_playback_action(out, cx);
             this.notify_ui(cx);
         }))
@@ -448,7 +448,7 @@ pub(super) fn render_audio_popover(
                 let loc = this.ui_locale();
                 let (playback_out, wb) = this.app.set_audio_device(dev_name.clone());
                 this.apply_playback_action(playback_out, cx);
-                this.overlays.popover = None;
+                this.dismiss_popover(cx);
                 this.show_osd(
                     format!("{} · {osd_label}", loc.pick("音频输出", "Audio Output")),
                     cx,

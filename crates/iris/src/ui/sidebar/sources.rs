@@ -4,7 +4,8 @@
 
 use gpui::{
     App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px,
 };
 use iris_api::SourceManageAction;
 use iris_api::v2::source::SourceDescriptor;
@@ -15,7 +16,7 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
-use super::super::actions::OpenFile;
+use super::super::actions::{OpenFile, OpenFolder};
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::form::chip_button;
 use super::super::kit::list_row::row_action_icon;
@@ -36,6 +37,14 @@ pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> i
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
+        .on_scroll_wheel(model_listener(
+            model,
+            |this, _: &ScrollWheelEvent, _, cx| {
+                if this.catalog_ui.hovered_recent_row.take().is_some() {
+                    this.notify_ui(cx);
+                }
+            },
+        ))
         .p(px(10.))
         .flex()
         .flex_col()
@@ -104,6 +113,7 @@ fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
 fn quick_open_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    let can_select_mixed = cx.can_select_mixed_files_and_dirs();
     let providers = m.plugins().source_providers();
     let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
         let cmd = spec.add_command_id;
@@ -134,7 +144,11 @@ fn quick_open_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> 
                 .child(
                     bordered_button(
                         "src-open-local",
-                        loc.pick("本地文件 / 目录…", "Local File / Folder…"),
+                        if can_select_mixed {
+                            loc.pick("本地文件 / 目录…", "Local File / Folder…")
+                        } else {
+                            loc.pick("本地文件…", "Local File…")
+                        },
                         false,
                         t,
                     )
@@ -142,6 +156,22 @@ fn quick_open_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> 
                         this.open_file(&OpenFile, w, cx);
                     })),
                 )
+                .when(!can_select_mixed, |d| {
+                    d.child(
+                        bordered_button(
+                            "src-open-folder",
+                            loc.pick("本地文件夹…", "Local Folder…"),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            |this, _, w, cx| {
+                                this.open_folder(&OpenFolder, w, cx);
+                            },
+                        )),
+                    )
+                })
                 .child(
                     bordered_button(
                         "src-open-http",
@@ -319,7 +349,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     }
 
     let mono_font = ThemeFonts::of(cx).mono;
-    let hovered_ix = m.catalog_ui.hovered_recent_row;
+    let hovered_ix = m.catalog_ui.hovered_recent_row.filter(|&ix| ix < count);
     let rows = recents
         .into_iter()
         .enumerate()
@@ -396,7 +426,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                     .on_click(model_listener(model, move |this, _, _, cx| {
                                         let loc = this.ui_locale();
                                         if this.app.remove_recent(&uri_remove) {
-                                            this.catalog_ui.hovered_recent_row = None;
+                                            let remaining =
+                                                this.catalog().store().recent().len().min(20);
+                                            this.catalog_ui.hovered_recent_row =
+                                                (i < remaining).then_some(i);
                                             this.notify_ui(cx);
                                             this.show_toast(
                                                 loc.pick("已从最近播放移除", "Removed from recent"),
@@ -476,6 +509,14 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         this.notify_ui(cx);
                     }
                 }))
+                .on_scroll_wheel(model_listener(
+                    model,
+                    |this, _: &ScrollWheelEvent, _, cx| {
+                        if this.catalog_ui.hovered_recent_row.take().is_some() {
+                            this.notify_ui(cx);
+                        }
+                    },
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -522,7 +563,9 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     }),
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.catalog_ui.hovered_recent_row = None;
                     this.open_media_uri(&uri, stored_title.clone(), cx);
+                    this.notify_ui(cx);
                 }))
         });
 

@@ -81,6 +81,44 @@ fn nearest_time_marker_label<'a>(
         })
 }
 
+fn ab_tick_left_px(ratio: f32, track_w: f32) -> f32 {
+    if !ratio.is_finite() || !track_w.is_finite() || track_w <= 3. {
+        return 0.;
+    }
+    (ratio.clamp(0., 1.) * track_w - 1.5).clamp(0., track_w - 3.)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BubbleAlign {
+    Start,
+    Center,
+    End,
+}
+
+fn timeline_bubble_layout(x: f32, width: f32, max_box: f32) -> Option<(f32, f32, BubbleAlign)> {
+    if !x.is_finite() || !width.is_finite() || width <= 0. || !max_box.is_finite() || max_box <= 0.
+    {
+        return None;
+    }
+    let box_w = max_box.min((width - 8.).max(0.));
+    if box_w <= 0. {
+        return None;
+    }
+    let half = box_w * 0.5;
+    let clamped_x = x.clamp(0., width);
+    let left = (clamped_x - half).clamp(0., (width - box_w).max(0.));
+    let align = if width <= box_w + 1. {
+        BubbleAlign::Center
+    } else if clamped_x <= half {
+        BubbleAlign::Start
+    } else if clamped_x >= width - half {
+        BubbleAlign::End
+    } else {
+        BubbleAlign::Center
+    };
+    Some((left, box_w, align))
+}
+
 fn pick_adjacent_marker(
     markers: &[(f64, String)],
     cur_pos: f64,
@@ -139,9 +177,10 @@ impl WindowShell {
         let secs = time_pos.max(0.);
         let position_ms = (secs * 1000.).round() as u64;
         let label = format_time(secs);
+        let id = self.next_quick_marker_id(position_ms);
         let edit = AnnotationEdit::UpsertMarker {
             marker: TimeMarker {
-                id: format!("mark-{position_ms}"),
+                id,
                 position_ms,
                 label: label.clone(),
                 color: None,
@@ -375,7 +414,7 @@ fn render_timeline_impl(
         state.cache_duration,
         duration,
     );
-    let active = m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking;
+    let active = valid_dur && (m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking);
     let track = if is_pill {
         if active { 6. } else { 4. }
     } else if active {
@@ -384,19 +423,60 @@ fn render_timeline_impl(
         2.
     };
 
+    let track_w = m
+        .chrome
+        .probes
+        .progress_bounds
+        .get()
+        .map(|b| f32::from(b.size.width))
+        .filter(|w| w.is_finite() && *w > 3.);
+
+    let ab_range_fill: Option<AnyElement> = match (state.ab_start, state.ab_end) {
+        (Some(a), Some(b)) if valid_dur && a.is_finite() && b.is_finite() && a >= 0. && b >= 0. => {
+            let lo = (a.min(b) / duration).clamp(0., 1.) as f32;
+            let hi = (a.max(b) / duration).clamp(0., 1.) as f32;
+            (hi > lo).then(|| {
+                let mut fill = t.timeline_ab;
+                fill.a = 0.28;
+                div()
+                    .absolute()
+                    .top(px(track_top))
+                    .left(relative(lo))
+                    .w(relative(hi - lo))
+                    .h(px(track))
+                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .bg(fill)
+                    .into_any_element()
+            })
+        }
+        _ => None,
+    };
+
     let ab_marks: Vec<AnyElement> = [state.ab_start, state.ab_end]
         .into_iter()
         .flatten()
         .filter(|time| valid_dur && time.is_finite() && *time >= 0. && *time <= duration)
         .map(|time| {
-            div()
+            let ratio = (time / duration).clamp(0., 1.) as f32;
+            let tick = div()
                 .absolute()
                 .top(px(track_top - 3.))
-                .left(relative((time / duration) as f32))
                 .w(px(3.))
                 .h(px(track + 6.))
-                .bg(t.timeline_ab)
-                .into_any_element()
+                .bg(t.timeline_ab);
+            match track_w {
+                Some(w) => tick.left(px(ab_tick_left_px(ratio, w))).into_any_element(),
+                None => {
+                    let shift = if ratio <= 0.001 {
+                        0.
+                    } else if ratio >= 0.999 {
+                        -3.
+                    } else {
+                        -1.5
+                    };
+                    tick.left(relative(ratio)).ml(px(shift)).into_any_element()
+                }
+            }
         })
         .collect();
     let chapter_marks: Vec<AnyElement> = if valid_dur {
@@ -461,77 +541,76 @@ fn render_timeline_impl(
             let max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
                 (true, true) => 280.,
                 (true, false) | (false, true) => 220.,
-                (false, false) => 104.,
+                (false, false) => (72. * t.ui_scale).ceil().max(64.),
             };
-            let box_w = max_box.min((width - 8.).max(72.));
-            let left = (x - box_w / 2.).clamp(0., (width - box_w).max(0.));
+            let (left, box_w, align) = timeline_bubble_layout(x, width, max_box)?;
             let fonts = ThemeFonts::of(cx);
-            let bubble = div()
-                .absolute()
-                .left(px(left))
-                .w(px(box_w))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .min_h(t.control_h_sm)
-                        .max_w(px(box_w))
-                        .px(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .rounded(t.radius_md)
-                        .bg(t.panel)
-                        .border_1()
-                        .border_color(t.line_strong)
-                        .font_family(fonts.mono)
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .child(
+            let bubble_wrap = div().absolute().left(px(left)).w(px(box_w)).flex();
+            let bubble_wrap = match align {
+                BubbleAlign::Start => bubble_wrap.justify_start(),
+                BubbleAlign::Center => bubble_wrap.justify_center(),
+                BubbleAlign::End => bubble_wrap.justify_end(),
+            };
+            let bubble = bubble_wrap.child(
+                div()
+                    .min_h(t.control_h_sm)
+                    .max_w(px(box_w))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(t.radius_md)
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .font_family(fonts.mono)
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(format_time(hover_t)),
+                    )
+                    .when_some(marker_label, |d, lbl| {
+                        d.child(
                             div()
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .child(format_time(hover_t)),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .size(px(5.))
+                                        .flex_none()
+                                        .rounded(px(99.))
+                                        .bg(t.timeline_marker),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .font_family(fonts.ui.clone())
+                                        .text_size(t.text_xs)
+                                        .text_color(t.timeline_marker)
+                                        .child(lbl),
+                                ),
                         )
-                        .when_some(marker_label, |d, lbl| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .min_w(px(0.))
-                                    .child(
-                                        div()
-                                            .size(px(5.))
-                                            .flex_none()
-                                            .rounded(px(99.))
-                                            .bg(t.timeline_marker),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w(px(0.))
-                                            .line_clamp(1)
-                                            .text_ellipsis()
-                                            .font_family(fonts.ui.clone())
-                                            .text_size(t.text_xs)
-                                            .text_color(t.timeline_marker)
-                                            .child(lbl),
-                                    ),
-                            )
-                        })
-                        .when_some(chapter_title, |d, ch| {
-                            d.child(
-                                div()
-                                    .min_w(px(0.))
-                                    .line_clamp(1)
-                                    .text_ellipsis()
-                                    .font_family(fonts.ui)
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_dim)
-                                    .child(ch),
-                            )
-                        }),
-                );
+                    })
+                    .when_some(chapter_title, |d, ch| {
+                        d.child(
+                            div()
+                                .min_w(px(0.))
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .font_family(fonts.ui)
+                                .text_size(t.text_xs)
+                                .text_color(t.text_dim)
+                                .child(ch),
+                        )
+                    }),
+            );
             Some(if seam_bottom {
                 bubble.top(px(hit_h + 4.))
             } else {
@@ -545,6 +624,7 @@ fn render_timeline_impl(
         duration,
         track_top,
         track_top + track,
+        hit_h,
         t,
         cx,
     );
@@ -574,10 +654,14 @@ fn render_timeline_impl(
             .h(px(hit_h))
     };
 
-    root.cursor_pointer()
+    root.when(valid_dur, |d| d.cursor_pointer())
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
-            this.chrome.scrub.timeline_hover = *hovered;
-            this.notify_ui(cx);
+            let dur = this.playback_view().state().duration;
+            let next = *hovered && dur.is_finite() && dur > 0.;
+            if this.chrome.scrub.timeline_hover != next {
+                this.chrome.scrub.timeline_hover = next;
+                this.notify_ui(cx);
+            }
         }))
         .on_mouse_down(
             MouseButton::Left,
@@ -636,26 +720,29 @@ fn render_timeline_impl(
         .children(chapter_marks)
         .children(plugin_ranges)
         .children(annotation_marks)
+        .children(ab_range_fill)
         .children(ab_marks)
-        .child(if is_pill {
-            let sz = if active { 12. } else { 10. };
-            div()
-                .absolute()
-                .top(px(track_top + track * 0.5 - sz * 0.5))
-                .left(relative(pct))
-                .ml(px(-sz * 0.5))
-                .size(px(sz))
-                .rounded(px(99.))
-                .bg(t.timeline_fill)
-        } else {
-            div()
-                .absolute()
-                .top(px(track_top - 3.))
-                .left(relative(pct))
-                .ml(px(-1.))
-                .w(px(2.))
-                .h(px(track + 6.))
-                .bg(t.timeline_fill)
+        .when(valid_dur, |d| {
+            d.child(if is_pill {
+                let sz = if active { 12. } else { 10. };
+                div()
+                    .absolute()
+                    .top(px(track_top + track * 0.5 - sz * 0.5))
+                    .left(relative(pct))
+                    .ml(px(-sz * 0.5))
+                    .size(px(sz))
+                    .rounded(px(99.))
+                    .bg(t.timeline_fill)
+            } else {
+                div()
+                    .absolute()
+                    .top(px(track_top - 3.))
+                    .left(relative(pct))
+                    .ml(px(-1.))
+                    .w(px(2.))
+                    .h(px(track + 6.))
+                    .bg(t.timeline_fill)
+            })
         })
         .children(label)
         .into_any_element()
@@ -665,7 +752,34 @@ fn render_timeline_impl(
 mod tests {
     use iris_core::store::TimeMarker;
 
-    use super::{nearest_time_marker_label, pick_adjacent_marker, timeline_ratios};
+    use super::{
+        BubbleAlign, ab_tick_left_px, nearest_time_marker_label, pick_adjacent_marker,
+        timeline_bubble_layout, timeline_ratios,
+    };
+
+    #[test]
+    fn ab_ticks_and_bubble_layout_stay_centered_and_clamped_within_track_bounds() {
+        assert_eq!(ab_tick_left_px(0.0, 400.), 0.0);
+        assert_eq!(ab_tick_left_px(0.5, 400.), 198.5);
+        assert_eq!(ab_tick_left_px(1.0, 400.), 397.0);
+        assert_eq!(ab_tick_left_px(f32::NAN, 400.), 0.0);
+        assert_eq!(ab_tick_left_px(0.5, 2.0), 0.0);
+
+        // Narrow 64px timeline clamps box_w to width - 8 = 56px without overflowing.
+        let (left, box_w, align) = timeline_bubble_layout(32., 64., 72.).unwrap();
+        assert_eq!(box_w, 56.);
+        assert_eq!(left, 4.);
+        assert_eq!(align, BubbleAlign::Center);
+
+        // Wide timeline aligns near left/right edges so short timestamps aren't pushed inward.
+        let (l_edge, bw_edge, a_edge) = timeline_bubble_layout(4., 800., 72.).unwrap();
+        assert_eq!((l_edge, bw_edge, a_edge), (0., 72., BubbleAlign::Start));
+        let (r_edge, bw_r, a_r) = timeline_bubble_layout(796., 800., 72.).unwrap();
+        assert_eq!((r_edge, bw_r, a_r), (728., 72., BubbleAlign::End));
+        let (mid, bw_m, a_m) = timeline_bubble_layout(400., 800., 72.).unwrap();
+        assert_eq!((mid, bw_m, a_m), (364., 72., BubbleAlign::Center));
+        assert!(timeline_bubble_layout(10., 4., 72.).is_none());
+    }
 
     #[test]
     fn timeline_ratios_guard_non_finite_inputs_before_clamping() {

@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use gpui::{
     App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, PathPromptOptions, SharedString, Stateful,
+    MouseDownEvent, ParentElement, PathPromptOptions, ScrollWheelEvent, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use iris_app::{
@@ -26,6 +26,10 @@ use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
+
+fn sync_hovered_queue_row(ix: usize, new_len: usize) -> Option<usize> {
+    (ix < new_len).then_some(ix)
+}
 
 fn queue_order_meta(loc: UiLocale, order: QueueOrder) -> (&'static str, &'static str, bool) {
     match order {
@@ -518,6 +522,7 @@ pub(super) fn render_sidebar_queue(
         t,
         move |grab_offset, _, cx| {
             let _ = weak_scroll.update(cx, |this, cx| {
+                this.catalog_ui.hovered_queue_row = None;
                 this.begin_scrollbar_drag(ScrollbarTarget::Queue, grab_offset, cx);
             });
         },
@@ -564,7 +569,7 @@ pub(super) fn render_sidebar_queue(
                     let loc = m.ui_locale();
                     let cur_uri = m.playback_view().current_media_uri();
                     let total = m.catalog().queue().len();
-                    let hovered_ix = m.catalog_ui.hovered_queue_row;
+                    let hovered_ix = m.catalog_ui.hovered_queue_row.filter(|&ix| ix < total);
                     let t = ThemeTokens::of(cx);
                     range
                         .filter_map(|ix| {
@@ -589,7 +594,11 @@ pub(super) fn render_sidebar_queue(
                                             if let Some(q) = this.catalog().queue().get(ix).cloned()
                                             {
                                                 this.app.insert_queue_next(q);
-                                                this.catalog_ui.hovered_queue_row = None;
+                                                this.catalog_ui.hovered_queue_row =
+                                                    sync_hovered_queue_row(
+                                                        ix,
+                                                        this.catalog().queue().len(),
+                                                    );
                                                 this.show_toast(
                                                     loc.pick(
                                                         "已设为下一首播放",
@@ -607,7 +616,11 @@ pub(super) fn render_sidebar_queue(
                                         .tooltip(tip(loc.pick("上移一项", "Move Up"), None))
                                         .on_click(model_listener(&model, move |this, _, _, cx| {
                                             this.app.move_queue_item(ix, ix - 1);
-                                            this.catalog_ui.hovered_queue_row = None;
+                                            this.catalog_ui.hovered_queue_row =
+                                                sync_hovered_queue_row(
+                                                    ix,
+                                                    this.catalog().queue().len(),
+                                                );
                                             cx.stop_propagation();
                                             this.notify_ui(cx);
                                         }))
@@ -617,7 +630,11 @@ pub(super) fn render_sidebar_queue(
                                         .tooltip(tip(loc.pick("下移一项", "Move Down"), None))
                                         .on_click(model_listener(&model, move |this, _, _, cx| {
                                             this.app.move_queue_item(ix, ix + 1);
-                                            this.catalog_ui.hovered_queue_row = None;
+                                            this.catalog_ui.hovered_queue_row =
+                                                sync_hovered_queue_row(
+                                                    ix,
+                                                    this.catalog().queue().len(),
+                                                );
                                             cx.stop_propagation();
                                             this.notify_ui(cx);
                                         }))
@@ -632,7 +649,8 @@ pub(super) fn render_sidebar_queue(
                                 .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
                                 .on_click(model_listener(&model, move |this, _, _, cx| {
                                     this.app.remove_queue_at(ix);
-                                    this.catalog_ui.hovered_queue_row = None;
+                                    this.catalog_ui.hovered_queue_row =
+                                        sync_hovered_queue_row(ix, this.catalog().queue().len());
                                     cx.stop_propagation();
                                     this.notify_ui(cx);
                                 }));
@@ -672,6 +690,14 @@ pub(super) fn render_sidebar_queue(
                                             this.notify_ui(cx);
                                         } else if this.catalog_ui.hovered_queue_row == Some(ix) {
                                             this.catalog_ui.hovered_queue_row = None;
+                                            this.notify_ui(cx);
+                                        }
+                                    },
+                                ))
+                                .on_scroll_wheel(model_listener(
+                                    &model,
+                                    |this, _: &ScrollWheelEvent, _, cx| {
+                                        if this.catalog_ui.hovered_queue_row.take().is_some() {
                                             this.notify_ui(cx);
                                         }
                                     },
@@ -725,6 +751,14 @@ pub(super) fn render_sidebar_queue(
                 .relative()
                 .flex_1()
                 .min_h(px(0.))
+                .on_scroll_wheel(model_listener(
+                    model,
+                    |this, _: &ScrollWheelEvent, _, cx| {
+                        if this.catalog_ui.hovered_queue_row.take().is_some() {
+                            this.notify_ui(cx);
+                        }
+                    },
+                ))
                 .child(list)
                 .children(scrollbar)
                 .into_any_element()

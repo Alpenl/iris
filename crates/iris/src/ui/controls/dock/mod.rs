@@ -529,13 +529,19 @@ pub(super) fn render_more_button(
     let loc = m.ui_locale();
     let more_pop = m.overlays.popover == Some(PopoverKind::More);
     let slot = m.chrome.probes.anchor_more.clone();
-    let more_tip = if kind == Kind::Photo {
-        loc.pick("画面均衡器 / 镜像 / 详情", "Video EQ / Flip / Info")
-    } else {
-        loc.pick(
-            "更多控制 / 均衡器 / 旋转 / 截图 / 章节",
-            "More Controls / EQ / Rotate / Screenshot / Chapters",
-        )
+    let more_tip = match kind {
+        Kind::Photo => loc.pick(
+            "更多工具 / 幻灯片 / 色彩调整 / 镜像 / 详情",
+            "More Tools / Slideshow / Image EQ / Flip / Info",
+        ),
+        Kind::Audio => loc.pick(
+            "更多控制 / 跳转时间 / A-B 循环 / 标记 / 章节",
+            "More Controls / Jump to Time / A-B Loop / Markers / Chapters",
+        ),
+        Kind::Video => loc.pick(
+            "更多控制 / 画面比例 / 均衡器 / 旋转 / 截图 / 章节",
+            "More Controls / Aspect / EQ / Rotate / Screenshot / Chapters",
+        ),
     };
     let btn = icon_button(("more", usize::from(more_pop)), Icon::More, more_pop, t)
         .tooltip(tip(more_tip, None))
@@ -563,14 +569,14 @@ pub(super) fn render_fullscreen_button(
         t,
     )
     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    .tooltip(if fs {
-        tip(loc.pick("退出全屏", "Exit Fullscreen"), Some("Esc".into()))
-    } else {
-        tip(
-            loc.pick("全屏播放", "Fullscreen Playback"),
-            m.key_hint("toggle_fullscreen"),
-        )
-    })
+    .tooltip(tip(
+        if fs {
+            loc.pick("退出全屏", "Exit Fullscreen")
+        } else {
+            loc.pick("全屏播放", "Fullscreen Playback")
+        },
+        m.key_hint("toggle_fullscreen"),
+    ))
     .on_click(model_listener(model, |this, _, w, cx| {
         this.toggle_fullscreen(&ToggleFullscreen, w, cx);
     }))
