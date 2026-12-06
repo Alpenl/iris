@@ -80,6 +80,7 @@ pub(in crate::ui) fn render_overlay_nodes<'a>(
             OverlayNode::Crosshair { .. } => elements.extend(crosshair_node(node, t)),
             OverlayNode::Text { .. } => elements.extend(text_node(node, t, &fonts)),
             OverlayNode::Bars { .. } => elements.extend(bars_node(node, t)),
+            OverlayNode::Polyline { .. } | OverlayNode::Circle { .. } => {}
             OverlayNode::Button { .. } => elements.extend(button_node(model, idx, pid, node, t)),
         }
     }
@@ -270,6 +271,7 @@ fn text_node(node: &OverlayNode, t: ThemeTokens, fonts: &ThemeFonts) -> Option<A
         mono,
         align,
         opacity,
+        ..
     } = *node
     else {
         return None;
@@ -342,6 +344,7 @@ fn bars_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
         ref values,
         ref color,
         opacity,
+        ..
     } = *node
     else {
         return None;
@@ -378,6 +381,7 @@ fn button_node(
         icon: ref icon_name,
         accent: hi,
         ref action_id,
+        ..
     } = *node
     else {
         return None;

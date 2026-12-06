@@ -219,6 +219,7 @@ impl Executor for ControlServices {
         match &task {
             Task::StateRead { .. }
             | Task::StateWrite { .. }
+            | Task::StateList { .. }
             | Task::SecretRead { .. }
             | Task::SecretWrite { .. } => self.storage.prepare(task, blobs, context),
             Task::OriginLookup { .. }

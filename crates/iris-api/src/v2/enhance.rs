@@ -19,6 +19,10 @@ pub enum CueContent {
         color: Color,
         #[serde(default)]
         bold: bool,
+        #[serde(default)]
+        opacity: Option<f32>,
+        #[serde(default)]
+        bg: Option<Color>,
     },
     /// Only passive vector nodes are permitted; interactive Button is rejected.
     Vector { nodes: Vec<OverlayNode> },
@@ -83,6 +87,7 @@ pub struct AnnotationPage {
 pub enum EnhancementResource {
     Remote { request: RemoteResource },
     Artifact { handle: Id },
+    Blob { blob: Id },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -1,5 +1,6 @@
 use super::{
     Id, WireU64,
+    enhance::{Chapter, HeatRange, SkipRange},
     stream::{RemoteResource, StreamSpec},
 };
 use crate::{MediaKind, SelectOption, SourceEntryKind, StreamVariant};
@@ -58,6 +59,24 @@ impl SourceDescriptor {
     }
 }
 
+/// Custom right-click context action declared on a [`SourceEntry`] (dispatches `HostEvent::SourceEntryAction`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryActionSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// Optional folder breadcrumb entry returned on [`SourcePage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreadcrumbItem {
+    pub folder_id: Option<String>,
+    pub label: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceEntry {
@@ -71,6 +90,16 @@ pub struct SourceEntry {
     #[serde(default)]
     pub variants: Vec<StreamVariant>,
     pub thumbnail: Option<RemoteResource>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub watched_ratio: Option<f32>,
+    #[serde(default)]
+    pub actions: Vec<EntryActionSpec>,
+    #[serde(default)]
+    pub playable_folder: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +108,8 @@ pub struct SourceFilter {
     pub label: String,
     pub options: Vec<SelectOption>,
     pub selected: Option<String>,
+    #[serde(default)]
+    pub required: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +126,8 @@ pub struct SourcePage {
     pub auth_hint: Option<String>,
     #[serde(default)]
     pub filters: Vec<SourceFilter>,
+    #[serde(default)]
+    pub breadcrumbs: Vec<BreadcrumbItem>,
 }
 fn default_true() -> bool {
     true
@@ -146,6 +179,54 @@ pub struct PlaybackSnapshot {
     pub ab_start: Option<f64>,
     #[serde(default)]
     pub ab_end: Option<f64>,
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+    #[serde(default)]
+    pub loop_file: bool,
+    #[serde(default)]
+    pub aspect: Option<String>,
+    #[serde(default)]
+    pub rotation: i32,
+    #[serde(default)]
+    pub hflip: bool,
+    #[serde(default)]
+    pub vflip: bool,
+    #[serde(default)]
+    pub audio_delay: f64,
+    #[serde(default)]
+    pub sub_pos: i64,
+    #[serde(default)]
+    pub secondary_subs_visible: bool,
+    #[serde(default)]
+    pub secondary_sub_track: Option<i64>,
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default)]
+    pub cache_duration: f64,
+    #[serde(default)]
+    pub max_volume: f64,
+    #[serde(default)]
+    pub video_fps: Option<f64>,
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    #[serde(default)]
+    pub audio_codec: Option<String>,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub sidebar_open: bool,
+    #[serde(default)]
+    pub sidebar_mode: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub queue_len: u32,
+    #[serde(default)]
+    pub queue_index: Option<u32>,
+    #[serde(default)]
+    pub queue_order: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,13 +235,27 @@ pub struct ResolvedMedia {
     pub stream: StreamSpec,
     #[serde(default)]
     pub playlist: Vec<PlaylistEntry>,
+    #[serde(default)]
+    pub start_position_secs: Option<f64>,
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+    #[serde(default)]
+    pub heat: Vec<HeatRange>,
+    #[serde(default)]
+    pub skip: Vec<SkipRange>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaylistEntry {
     pub source_id: String,
     pub entry_id: String,
     pub title: String,
+    #[serde(default)]
+    pub kind: Option<SourceEntryKind>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
 }
 
 #[cfg(test)]
@@ -211,5 +306,167 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit_null.badge, None);
+    }
+
+    #[test]
+    fn source_v2_and_playback_snapshot_additive_fields_roundtrip_and_stay_backwards_compatible() {
+        use super::{
+            BreadcrumbItem, EntryActionSpec, PlaybackSnapshot, PlaylistEntry, ResolvedMedia,
+            SourceEntry, SourceFilter, SourcePage,
+        };
+        use crate::{
+            SourceEntryKind,
+            v2::{
+                WireU64,
+                enhance::{Chapter, HeatRange, SkipRange},
+                stream::{RemoteResource, StreamSource, StreamSpec},
+            },
+        };
+
+        // Legacy minimal SourceEntry / SourceFilter / SourcePage JSON still decodes.
+        let legacy_page: SourcePage = serde_json::from_str(
+            r#"{"source_id":"s","folder_id":null,"parent_id":null,"title":"Root","entries":[{"id":"f1","name":"Season 1","kind":"folder","size":null,"modified_secs":null,"duration":null,"subtitle":null,"thumbnail":null}],"next_page":null,"auth_hint":null,"filters":[{"id":"sort","label":"Sort","options":[],"selected":null}]}"#,
+        )
+        .unwrap();
+        assert!(!legacy_page.entries[0].playable_folder);
+        assert!(legacy_page.entries[0].actions.is_empty());
+        assert!(!legacy_page.filters[0].required);
+        assert!(legacy_page.breadcrumbs.is_empty());
+
+        // Rich v2 SourcePage round-trips cleanly.
+        let rich_page = SourcePage {
+            source_id: "bili".into(),
+            folder_id: Some("bangumi".into()),
+            parent_id: None,
+            title: "Bangumi".into(),
+            entries: vec![SourceEntry {
+                id: "s1".into(),
+                name: "Season 1".into(),
+                kind: SourceEntryKind::Folder,
+                size: None,
+                modified_secs: None,
+                duration: None,
+                subtitle: Some("12 eps".into()),
+                variants: Vec::new(),
+                thumbnail: None,
+                badge: Some("4K".into()),
+                description: Some("Full season".into()),
+                watched_ratio: Some(0.5),
+                actions: vec![EntryActionSpec {
+                    id: "copy_link".into(),
+                    label: "Copy Link".into(),
+                    icon: Some("link".into()),
+                }],
+                playable_folder: true,
+            }],
+            next_page: None,
+            authenticated: true,
+            auth_hint: None,
+            filters: vec![SourceFilter {
+                id: "sort".into(),
+                label: "Sort".into(),
+                options: Vec::new(),
+                selected: Some("hot".into()),
+                required: true,
+            }],
+            breadcrumbs: vec![BreadcrumbItem {
+                folder_id: None,
+                label: "Home".into(),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<SourcePage>(&serde_json::to_string(&rich_page).unwrap())
+                .unwrap(),
+            rich_page
+        );
+
+        // ResolvedMedia + PlaylistEntry additive fields round-trip cleanly.
+        let resolved = ResolvedMedia {
+            stream: StreamSpec {
+                source_id: Some("bili".into()),
+                entry_id: Some("ep1".into()),
+                title: Some("EP 1".into()),
+                kind: Some(SourceEntryKind::Video),
+                is_live: false,
+                source: StreamSource::DirectHttp {
+                    primary: RemoteResource {
+                        url: "https://cdn.example/video.mp4".into(),
+                        headers: Vec::new(),
+                        origin_grant: None,
+                    },
+                    fallback_urls: Vec::new(),
+                    identity: None,
+                },
+                variants: Vec::new(),
+                active_variant: None,
+                audio_tracks: Vec::new(),
+                subtitles: Vec::new(),
+            },
+            playlist: vec![PlaylistEntry {
+                source_id: "bili".into(),
+                entry_id: "ep2".into(),
+                title: "EP 2".into(),
+                kind: Some(SourceEntryKind::Video),
+                duration: Some(1440.0),
+                subtitle: Some("1080p".into()),
+            }],
+            start_position_secs: Some(42.5),
+            chapters: vec![Chapter {
+                start_ms: WireU64(0),
+                title: "OP".into(),
+            }],
+            heat: vec![HeatRange {
+                start_ms: WireU64(1000),
+                end_ms: WireU64(5000),
+                intensity: 80,
+            }],
+            skip: vec![SkipRange {
+                start_ms: WireU64(0),
+                end_ms: WireU64(90_000),
+                label: "OP".into(),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<ResolvedMedia>(&serde_json::to_string(&resolved).unwrap())
+                .unwrap(),
+            resolved
+        );
+
+        // Rich PlaybackSnapshot round-trips with all new additive fields.
+        let snap = PlaybackSnapshot {
+            chapters: vec![Chapter {
+                start_ms: WireU64(0),
+                title: "Intro".into(),
+            }],
+            loop_file: true,
+            aspect: Some("ratio16x9".into()),
+            rotation: 90,
+            hflip: true,
+            vflip: false,
+            audio_delay: 0.25,
+            sub_pos: 95,
+            secondary_subs_visible: true,
+            secondary_sub_track: Some(2),
+            ended: false,
+            cache_duration: 12.5,
+            max_volume: 150.0,
+            video_fps: Some(23.976),
+            video_codec: Some("hevc".into()),
+            audio_codec: Some("aac".into()),
+            always_on_top: true,
+            sidebar_open: true,
+            sidebar_mode: Some("plugins".into()),
+            locale: Some("en".into()),
+            theme_mode: Some("dark".into()),
+            queue_len: 10,
+            queue_index: Some(3),
+            queue_order: Some("shuffle".into()),
+            ..PlaybackSnapshot::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<PlaybackSnapshot>(&serde_json::to_string(&snap).unwrap())
+                .unwrap(),
+            snap
+        );
     }
 }

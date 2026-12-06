@@ -181,6 +181,9 @@ mod tests {
             cancel_label: None,
             widgets: Vec::new(),
             timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
         }
     }
 

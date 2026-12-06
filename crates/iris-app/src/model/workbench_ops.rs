@@ -73,6 +73,7 @@ impl<S> AppModel<S> {
             ChromeStylePreference::Standard => ResolvedChromeStyle::Standard,
             ChromeStylePreference::Floating => ResolvedChromeStyle::Floating,
             ChromeStylePreference::DualRow => ResolvedChromeStyle::DualRow,
+            ChromeStylePreference::Minimal => ResolvedChromeStyle::Minimal,
             ChromeStylePreference::Auto => self
                 .theme_preferred_chrome_style()
                 .unwrap_or(ResolvedChromeStyle::Standard),

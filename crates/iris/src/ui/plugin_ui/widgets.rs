@@ -435,23 +435,24 @@ pub(super) fn render_plugin_widget(
     };
 
     let content = match widget {
-        Widget::Label { text, muted, mono } => {
-            txt(text, t.text_sm, if muted { t.text_dim } else { t.text })
-                .font_family(if mono { fonts.mono } else { fonts.ui })
-                .when(is_modal, |d| {
-                    d.p(px(8.))
-                        .rounded(t.radius_md)
-                        .bg(t.window_bg)
-                        .border_1()
-                        .border_color(t.line)
-                })
-                .into_any_element()
-        }
+        Widget::Label {
+            text, muted, mono, ..
+        } => txt(text, t.text_sm, if muted { t.text_dim } else { t.text })
+            .font_family(if mono { fonts.mono } else { fonts.ui })
+            .when(is_modal, |d| {
+                d.p(px(8.))
+                    .rounded(t.radius_md)
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.line)
+            })
+            .into_any_element(),
 
         Widget::Stat {
             label,
             value,
             accent,
+            ..
         } => hbetween(8.)
             .w_full()
             .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
@@ -463,7 +464,7 @@ pub(super) fn render_plugin_widget(
             )
             .into_any_element(),
 
-        Widget::Progress { label, ratio } => {
+        Widget::Progress { label, ratio, .. } => {
             let pct = if ratio.is_finite() {
                 ratio.clamp(0., 1.)
             } else {
@@ -503,6 +504,7 @@ pub(super) fn render_plugin_widget(
             action_id,
             icon: icon_name,
             accent,
+            ..
         } => {
             let pid_owned = pid.to_string();
             icon_pill_button(
@@ -593,6 +595,7 @@ pub(super) fn render_plugin_widget(
             active,
             action_id,
             thumbnail,
+            ..
         } => {
             let has_thumbnail = thumbnail.is_some();
             let cached_image = thumbnail.as_ref().and_then(|res| {
@@ -651,6 +654,12 @@ pub(super) fn render_plugin_widget(
             url,
             button_text,
         } => ctx.link(label, url, button_text),
+
+        Widget::Row { .. }
+        | Widget::Column { .. }
+        | Widget::Card { .. }
+        | Widget::Badge { .. }
+        | Widget::Image { .. } => div().into_any_element(),
 
         Widget::Divider => div()
             .h(px(1.))

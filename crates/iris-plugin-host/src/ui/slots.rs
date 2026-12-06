@@ -220,8 +220,18 @@ impl Slots {
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.
             HostCommand::TogglePlayback
+            | HostCommand::SetPaused { .. }
+            | HostCommand::StopPlayback
             | HostCommand::SeekRelative { .. }
             | HostCommand::SeekAbsolute { .. }
+            | HostCommand::SeekPercent { .. }
+            | HostCommand::FrameStep
+            | HostCommand::FrameBackStep
+            | HostCommand::NextChapter
+            | HostCommand::PrevChapter
+            | HostCommand::SelectChapter { .. }
+            | HostCommand::SubSeekPrev
+            | HostCommand::SubSeekNext
             | HostCommand::SetSpeed { .. }
             | HostCommand::SetVolume { .. }
             | HostCommand::ToggleMute
@@ -231,13 +241,39 @@ impl Slots {
             | HostCommand::SetAbLoop { .. }
             | HostCommand::ClearAbLoop
             | HostCommand::SelectSubtitleTrack { .. }
+            | HostCommand::SelectSecondarySubtitleTrack { .. }
             | HostCommand::SelectAudioTrack { .. }
             | HostCommand::ToggleSubtitles
+            | HostCommand::ToggleSecondarySubtitles
             | HostCommand::SetSubtitleDelay { .. }
+            | HostCommand::SetSubtitlePosition { .. }
+            | HostCommand::SetAudioDelay { .. }
+            | HostCommand::SetAudioEqPreset { .. }
+            | HostCommand::SetAudioChannels { .. }
+            | HostCommand::SetLoop { .. }
             | HostCommand::CycleAspect
+            | HostCommand::SetAspect { .. }
+            | HostCommand::RotateMedia { .. }
+            | HostCommand::ToggleHFlip
+            | HostCommand::ToggleVFlip
+            | HostCommand::SetVideoEq { .. }
+            | HostCommand::ResetVideoEq
+            | HostCommand::SetDeinterlace { .. }
             | HostCommand::TakeScreenshot
             | HostCommand::ToggleFullscreen
+            | HostCommand::SetAlwaysOnTop { .. }
+            | HostCommand::QueueRemove { .. }
+            | HostCommand::QueueClear
+            | HostCommand::QueuePlayIndex { .. }
+            | HostCommand::SetQueueOrder { .. }
+            | HostCommand::OpenSourceEntry { .. }
+            | HostCommand::OpenSourceFolder { .. }
+            | HostCommand::QueueAdd { .. }
+            | HostCommand::SwitchVariant { .. }
             | HostCommand::ShowToast { .. }
+            | HostCommand::ShowOsd { .. }
+            | HostCommand::FocusSidebar { .. }
+            | HostCommand::SetStatuses { .. }
             | HostCommand::SetSources { .. }
             | HostCommand::RefreshSource { .. }
             | HostCommand::ProvideSourcePage { .. }
@@ -255,6 +291,7 @@ impl Slots {
             | HostCommand::EditAnnotation { .. }
             | HostCommand::ReadAnnotation { .. }
             | HostCommand::RequestOrigin { .. }
+            | HostCommand::CopyToClipboard { .. }
             | HostCommand::Log { .. } => return false,
         }
         true

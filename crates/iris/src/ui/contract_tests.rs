@@ -54,6 +54,9 @@ fn sample_plugin_modal() -> PluginModal {
                 action_id: None,
             },
         ],
+        width: None,
+        max_height: None,
+        hide_footer: false,
     }
 }
 

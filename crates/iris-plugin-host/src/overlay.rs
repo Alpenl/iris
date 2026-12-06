@@ -368,6 +368,13 @@ fn estimate_overlay_node_bytes(node: &iris_api::OverlayNode) -> usize {
         OverlayNode::Bars {
             values, color: c, ..
         } => 96 + color(c) + values.len().saturating_mul(12),
+        OverlayNode::Polyline {
+            points,
+            color: c,
+            fill,
+            ..
+        } => 96 + color(c) + opt_color(fill) + points.len().saturating_mul(16),
+        OverlayNode::Circle { fill, border, .. } => 112 + opt_color(fill) + opt_color(border),
         OverlayNode::Button {
             id,
             label,

@@ -66,6 +66,7 @@ pub enum ChromeStylePreference {
     Standard,
     Floating,
     DualRow,
+    Minimal,
 }
 
 /// Concrete host chrome layout style applied by the window shell.
@@ -76,6 +77,7 @@ pub enum ResolvedChromeStyle {
     Standard,
     Floating,
     DualRow,
+    Minimal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -498,6 +500,7 @@ impl ConfEnum for ChromeStylePreference {
         ("floating", ChromeStylePreference::Floating),
         ("dual_row", ChromeStylePreference::DualRow),
         ("dual-row", ChromeStylePreference::DualRow),
+        ("minimal", ChromeStylePreference::Minimal),
     ];
 }
 

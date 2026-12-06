@@ -119,6 +119,7 @@ pub(crate) fn prepare_attachment(
                 .approved_artifact(ctx.owner, *handle, ctx.generation)?,
             ledger: ctx.ledger.clone(),
         }),
+        EnhancementResource::Blob { .. } => return Err(ErrorCode::Unsupported),
     };
     let extension = if let Some(format) = spec.subtitle {
         let _scratch = ctx

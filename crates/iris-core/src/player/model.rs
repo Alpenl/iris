@@ -380,6 +380,7 @@ impl Default for PlaybackState {
 
 pub enum Command {
     TogglePlayback,
+    SetPaused(bool),
     SeekRelative(f64),
     SeekAbsolute(f64),
     SeekPercent(f64),

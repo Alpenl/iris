@@ -56,6 +56,10 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
                     subtitles: Vec::new(),
                 },
                 playlist: Vec::new(),
+                start_position_secs: None,
+                chapters: Vec::new(),
+                heat: Vec::new(),
+                skip: Vec::new(),
             }),
         }],
     })

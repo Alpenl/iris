@@ -109,6 +109,20 @@ impl PlayerMachine {
                     Some(Ok(vec![MpvOp::cmd_async(&["cycle", "pause"])]))
                 }
             }
+            Command::SetPaused(paused) => {
+                if !*paused && self.state.ended {
+                    Some(Ok(vec![
+                        MpvOp::cmd_async(&["seek", "0", "absolute+exact"]),
+                        MpvOp::cmd_async(&["set", "pause", "no"]),
+                    ]))
+                } else {
+                    Some(Ok(vec![MpvOp::cmd_async(&[
+                        "set",
+                        "pause",
+                        if *paused { "yes" } else { "no" },
+                    ])]))
+                }
+            }
             Command::SeekRelative(s) => {
                 if !s.is_finite() {
                     return Some(Ok(Vec::new()));

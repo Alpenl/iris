@@ -291,6 +291,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             caption: Some("Scan".into()),
             copy_text: None,
         }],
+        width: None,
+        max_height: None,
+        hide_footer: false,
     });
 
     let ok_fixture = WatFixture::new(
@@ -345,6 +348,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
                 interval_ms: 500,
             }),
             widgets: vec![],
+            width: None,
+            max_height: None,
+            hide_footer: false,
         }),
         encode_modal(PluginModal {
             id: "bad_slow".into(),
@@ -357,6 +363,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
                 interval_ms: 300_001,
             }),
             widgets: vec![],
+            width: None,
+            max_height: None,
+            hide_footer: false,
         }),
         encode_modal(PluginModal {
             id: "bad_jagged".into(),
@@ -371,6 +380,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
                 caption: None,
                 copy_text: None,
             }],
+            width: None,
+            max_height: None,
+            hide_footer: false,
         }),
         encode_modal(PluginModal {
             id: "bad_char".into(),
@@ -385,6 +397,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
                 caption: None,
                 copy_text: None,
             }],
+            width: None,
+            max_height: None,
+            hide_footer: false,
         }),
         encode_modal(PluginModal {
             id: "bad_wide".into(),
@@ -399,6 +414,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
                 caption: None,
                 copy_text: None,
             }],
+            width: None,
+            max_height: None,
+            hide_footer: false,
         }),
     ];
 

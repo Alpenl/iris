@@ -15,6 +15,16 @@ pub mod window;
 #[cfg(target_arch = "wasm32")]
 pub mod guest;
 
+/// Returns `true` when `event` (or a `HostEvent::Window` payload) decoded as
+/// [`iris_api::v2::HostEvent::Unknown`], allowing guests to ignore future host events cleanly.
+pub fn is_unknown_event<T>(event: &iris_api::v2::HostEvent<T>) -> bool {
+    match event {
+        iris_api::v2::HostEvent::Unknown => true,
+        iris_api::v2::HostEvent::Window { body, .. } => is_unknown_event(body),
+        _ => false,
+    }
+}
+
 /// Static wire error labels avoiding `core::fmt::Debug` table bloat in Wasm guests.
 pub const fn error_message(code: iris_api::v2::ErrorCode) -> &'static str {
     use iris_api::v2::ErrorCode;
@@ -119,6 +129,9 @@ macro_rules! export_typed_plugin {
             fn dispatch(
                 $event: $crate::api::v2::HostEvent<$crate::serde_json::Value>,
             ) -> Result<Vec<$crate::api::v2::HostCommand>, $crate::api::v2::ErrorCode> {
+                if $crate::is_unknown_event(&$event) {
+                    return Ok(Vec::new());
+                }
                 PLUGIN.with_borrow_mut(|$state| $body)
             }
             $crate::export_typed_plugin!(dispatch);
@@ -151,5 +164,15 @@ mod tests {
         let raw = br#"{"event":"window_closed","window":"42"}"#;
         let event: HostEvent<Value> = decode(raw, MESSAGE_LIMIT).unwrap();
         assert!(matches!(event, HostEvent::WindowClosed { window: Id(42) }));
+        assert!(!super::is_unknown_event(&event));
+
+        let future = br#"{"event":"future_v3_event","nested":{"x":1}}"#;
+        let unknown: HostEvent<Value> = decode(future, MESSAGE_LIMIT).unwrap();
+        assert!(matches!(unknown, HostEvent::Unknown));
+        assert!(super::is_unknown_event(&unknown));
+
+        let wrapped = br#"{"event":"window","window":"1","generation":{"media":"0","seek":"0","context":"0"},"body":{"event":"future_v3_event"}}"#;
+        let wrapped_unknown: HostEvent<Value> = decode(wrapped, MESSAGE_LIMIT).unwrap();
+        assert!(super::is_unknown_event(&wrapped_unknown));
     }
 }

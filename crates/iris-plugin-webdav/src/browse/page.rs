@@ -105,6 +105,7 @@ impl Cache {
                 match self {
                     Self::Folder(f) => SourceEntryBuilder::folder(&f.path, &f.name)
                         .modified_secs_nonzero(f.modified_secs)
+                        .playable_folder(true)
                         .build(),
                     Self::Entry(e) => SourceEntryBuilder::media(&e.path, &e.name, kind(e.kind))
                         .size(e.size)
@@ -206,6 +207,9 @@ impl Cache {
                 source_id: self.conn.id.clone(),
                 entry_id: item.path.clone(),
                 title: item.name.clone(),
+                kind: Some(kind(item.kind)),
+                duration: None,
+                subtitle: None,
             };
             if !stream.try_push_playlist_entry(entry, 56 * 1024)? {
                 break;

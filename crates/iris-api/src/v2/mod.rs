@@ -8,7 +8,10 @@ pub mod stream;
 pub mod task;
 pub mod task_result;
 pub mod wire;
-pub use wire::{HostCommand, HostEvent, LogLevel};
+pub use wire::{
+    AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HostCommand, HostEvent,
+    LogLevel, QueueOrder, SidebarTab,
+};
 
 pub use crate::integer::{Id, WireU64};
 pub use manifest::{Capability, HostRule, Manifest, NetworkDeclaration};

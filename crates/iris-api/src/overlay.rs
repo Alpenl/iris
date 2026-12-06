@@ -64,7 +64,7 @@ pub enum OverlayNode {
         #[serde(default = "default_opacity")]
         opacity: f32,
     },
-    /// Unified text node for timecodes, labels, subtitles, or danmaku (`size` in px `9..=64`).
+    /// Unified text node for timecodes, labels, subtitles, or danmaku (`size` in px `8..=160`).
     Text {
         x: f32,
         y: f32,
@@ -81,6 +81,16 @@ pub enum OverlayNode {
         align: TextAlign,
         #[serde(default = "default_text_opacity")]
         opacity: f32,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        border: Option<Color>,
+        #[serde(default)]
+        bg_radius: Option<f32>,
+        #[serde(default)]
+        padding: Option<f32>,
+        #[serde(default)]
+        max_width: Option<f32>,
     },
     /// Vertical bar series (`values` in `0.0..=1.0`) for spectrums, waveforms, or histograms.
     Bars {
@@ -91,6 +101,40 @@ pub enum OverlayNode {
         values: Vec<f32>,
         #[serde(default)]
         color: Color,
+        #[serde(default = "default_opacity")]
+        opacity: f32,
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        bg: Option<Color>,
+    },
+    /// Connected vector polyline or closed polygon (`<= 256` normalized `(x, y)` points).
+    Polyline {
+        points: Vec<(f32, f32)>,
+        #[serde(default)]
+        color: Color,
+        #[serde(default)]
+        fill: Option<Color>,
+        #[serde(default = "default_stroke")]
+        width: f32,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default = "default_opacity")]
+        opacity: f32,
+    },
+    /// Aspect-true circle centered at `(x, y)` with radius `r` relative to `min(viewport_w, viewport_h)`.
+    Circle {
+        x: f32,
+        y: f32,
+        r: f32,
+        #[serde(default)]
+        fill: Option<Color>,
+        #[serde(default)]
+        border: Option<Color>,
+        #[serde(default = "default_stroke")]
+        border_width: f32,
         #[serde(default = "default_opacity")]
         opacity: f32,
     },
@@ -105,6 +149,20 @@ pub enum OverlayNode {
         #[serde(default)]
         accent: bool,
         action_id: String,
+        #[serde(default)]
+        color: Option<Color>,
+        #[serde(default)]
+        bg: Option<Color>,
+        #[serde(default)]
+        border: Option<Color>,
+        #[serde(default)]
+        opacity: Option<f32>,
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        tooltip: Option<String>,
+        #[serde(default)]
+        align: TextAlign,
     },
 }
 
@@ -146,8 +204,46 @@ mod tests {
                 mono: false,
                 align: TextAlign::Center,
                 opacity: 0.92,
+                bold: false,
+                border: None,
+                bg_radius: None,
+                padding: None,
+                max_width: None,
             }
         );
+
+        let poly: OverlayNode = serde_json::from_str(
+            r#"{"kind":"polyline","points":[[0.1,0.5],[0.5,0.2],[0.9,0.5]],"closed":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(poly, OverlayNode::Polyline { closed: true, .. }));
+        assert_eq!(
+            serde_json::from_str::<OverlayNode>(&serde_json::to_string(&poly).unwrap()).unwrap(),
+            poly
+        );
+
+        let circle: OverlayNode = serde_json::from_str(
+            r##"{"kind":"circle","x":0.5,"y":0.5,"r":0.1,"fill":"#FF000080","border":"white"}"##,
+        )
+        .unwrap();
+        assert!(matches!(circle, OverlayNode::Circle { r, .. } if (r - 0.1).abs() < 1e-6));
+        assert_eq!(
+            serde_json::from_str::<OverlayNode>(&serde_json::to_string(&circle).unwrap()).unwrap(),
+            circle
+        );
+
+        let btn: OverlayNode = serde_json::from_str(
+            r#"{"kind":"button","id":"skip","x":0.85,"y":0.85,"label":"Skip","action_id":"skip_intro","align":"right","opacity":0.85}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            btn,
+            OverlayNode::Button {
+                align: TextAlign::Right,
+                opacity: Some(_),
+                ..
+            }
+        ));
 
         let bad_color = r##"{"kind":"grid","cols":3,"rows":3,"color":"#12345"}"##;
         assert!(serde_json::from_str::<OverlayNode>(bad_color).is_err());

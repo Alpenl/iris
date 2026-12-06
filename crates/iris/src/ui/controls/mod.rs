@@ -110,7 +110,7 @@ impl WindowShell {
                     base
                 }
             }
-            ResolvedChromeStyle::Floating => {
+            ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal => {
                 if has_timeline {
                     base + 20.
                 } else {

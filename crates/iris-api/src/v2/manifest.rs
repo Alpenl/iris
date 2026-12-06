@@ -75,6 +75,13 @@ pub struct Manifest {
     /// Plugin-specific secret/cookie/parameter names redacted by the host logger.
     #[serde(default)]
     pub sensitive_keys: Vec<String>,
+    /// Opt-in event names for additive host events (`media_closed`, `media_ended`,
+    /// `seeked`, `workspace_changed`, `queue_changed`). Existing v2 guests stay insulated.
+    #[serde(default)]
+    pub subscribe_events: Vec<String>,
+    /// Optional declared command ID surfaced as a "Settings" button in Settings → Plugins.
+    #[serde(default)]
+    pub settings_command_id: Option<String>,
 }
 
 impl Manifest {
@@ -107,11 +114,18 @@ impl Manifest {
         if self.commands.len() > 256
             || self.url_patterns.len() > 64
             || self.sensitive_keys.len() > 64
+            || self.subscribe_events.len() > 64
             || self.network.net_hosts.len() > 128
             || self.network.tcp_targets.len() > 32
             || self.network.public_ports.len() > 32
         {
             return Err("too many manifest contributions");
+        }
+        let mut subscribed = std::collections::BTreeSet::new();
+        for ev in &self.subscribe_events {
+            if !crate::is_valid_id(ev) || !subscribed.insert(ev.as_str()) {
+                return Err("invalid subscribe event");
+            }
         }
         let mut sensitive = std::collections::BTreeSet::new();
         for key in &self.sensitive_keys {
@@ -141,6 +155,11 @@ impl Manifest {
         }
         if self.commands.iter().filter(|v| v.context_menu).count() > 16 {
             return Err("too many context menu commands");
+        }
+        if let Some(cmd_id) = &self.settings_command_id
+            && (!crate::is_valid_id(cmd_id) || !commands.contains(cmd_id))
+        {
+            return Err("invalid settings command");
         }
         Ok(())
     }
@@ -227,5 +246,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn manifest_validates_subscribe_events_and_settings_command_id() {
+        let mut m = sample_manifest();
+        m.subscribe_events = vec!["workspace_changed".into(), "queue_changed".into()];
+        m.commands.push(crate::CommandSpec {
+            id: "open_settings".into(),
+            title: "Settings".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        });
+        m.settings_command_id = Some("open_settings".into());
+        assert!(m.validate().is_ok());
+
+        // Undeclared settings_command_id rejected.
+        m.settings_command_id = Some("missing_cmd".into());
+        assert!(m.validate().is_err());
+
+        // Duplicate or invalid subscribe_events rejected.
+        m.settings_command_id = Some("open_settings".into());
+        m.subscribe_events = vec!["seeked".into(), "seeked".into()];
+        assert!(m.validate().is_err());
+        m.subscribe_events = vec!["bad event".into()];
+        assert!(m.validate().is_err());
     }
 }

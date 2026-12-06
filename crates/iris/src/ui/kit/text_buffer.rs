@@ -1095,6 +1095,9 @@ mod tests {
                 secret: true,
                 action_id: None,
             }],
+            width: None,
+            max_height: None,
+            hide_footer: false,
         };
         let mut buffers = TextInputBuffers::default();
         assert!(buffers.sync_plugin_modal(Some(("plugin", &modal))));
@@ -1134,6 +1137,9 @@ mod tests {
             submit_label: None,
             cancel_label: None,
             timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
         };
         let input = |id: &str| Widget::Input {
             id: id.into(),
@@ -1175,6 +1181,9 @@ mod tests {
             text: "正在等待扫码确认…".into(),
             muted: false,
             mono: false,
+            color: None,
+            size: None,
+            bold: false,
         }]);
         assert!(!buffers.sync_plugin_modal(Some(("demo", &step3))));
         assert_eq!(buffers.active_form_key, None);
@@ -1352,6 +1361,9 @@ mod tests {
             submit_label: None,
             cancel_label: None,
             timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
         };
         let mut buffers = TextInputBuffers::default();
         let initial = make_modal(vec![

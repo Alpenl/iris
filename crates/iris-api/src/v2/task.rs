@@ -15,6 +15,10 @@ pub enum Task {
         key: String,
         value: Option<String>,
     },
+    StateList {
+        #[serde(default)]
+        prefix: Option<String>,
+    },
     SecretRead {
         bucket: CredentialBucket,
         key: String,
@@ -104,7 +108,9 @@ pub enum Task {
 impl Task {
     fn capability(&self) -> Option<Capability> {
         Some(match self {
-            Self::StateRead { .. } | Self::StateWrite { .. } => return None,
+            Self::StateRead { .. } | Self::StateWrite { .. } | Self::StateList { .. } => {
+                return None;
+            }
             Self::SecretRead { .. } | Self::SecretWrite { .. } => Capability::Secrets,
             Self::OriginLookup { .. }
             | Self::HttpStart { .. }
@@ -130,6 +136,8 @@ impl Task {
             grants.contains(&Capability::NetHttp)
                 || grants.contains(&Capability::NetWs)
                 || grants.contains(&Capability::NetTcp)
+        } else if matches!(self, Self::BeginAuth { .. } | Self::OpenAuth { .. }) {
+            grants.contains(&Capability::NetHttp) || grants.contains(&Capability::UiModal)
         } else {
             self.capability().is_none_or(|cap| grants.contains(&cap))
         }
@@ -210,5 +218,29 @@ mod tests {
         assert!(task.authorized(&BTreeSet::from([Capability::NetTcp])));
         assert!(!task.authorized(&BTreeSet::from([Capability::UiModal])));
         assert!(!task.allowed_in_stream());
+    }
+
+    #[test]
+    fn auth_tasks_allow_net_http_or_ui_modal_and_state_list_needs_no_capability() {
+        let begin = Task::BeginAuth {
+            callback_path: "/cb".into(),
+            issuer: None,
+        };
+        let open = Task::OpenAuth {
+            transaction: crate::v2::Id(1),
+            url: "https://auth.example/authorize".into(),
+            origin_grant: None,
+        };
+        for task in [&begin, &open] {
+            assert!(task.authorized(&BTreeSet::from([Capability::NetHttp])));
+            assert!(task.authorized(&BTreeSet::from([Capability::UiModal])));
+            assert!(!task.authorized(&BTreeSet::from([Capability::ReadState])));
+            assert!(!task.allowed_in_stream());
+        }
+
+        let list: Task = serde_json::from_str(r#"{"operation":"state_list"}"#).unwrap();
+        assert!(matches!(list, Task::StateList { prefix: None }));
+        assert!(list.authorized(&BTreeSet::new()));
+        assert!(!list.allowed_in_stream());
     }
 }

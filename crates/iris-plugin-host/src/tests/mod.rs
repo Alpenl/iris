@@ -23,6 +23,11 @@ fn catalog_item_maps_v2_source_entry_fields() {
             label: "HD".into(),
         }],
         thumbnail: None,
+        badge: None,
+        description: None,
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
     };
     let item = catalog_item_from_source_entry("iris.webdav", "nas", &entry);
     assert_eq!(

@@ -407,11 +407,17 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             subtitle: None,
             variants: Vec::new(),
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
         }],
         next_page: None,
         filters: Vec::new(),
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
 
     let filtered_page = page_json_with_req_echo(&SourcePage {
@@ -429,6 +435,11 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             subtitle: None,
             variants: Vec::new(),
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
         }],
         next_page: None,
         filters: vec![SourceFilter {
@@ -439,9 +450,11 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
                 value: "movie".into(),
                 label: "电影".into(),
             }],
+            required: false,
         }],
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
 
     let sub_page = page_json_with_req_echo(&SourcePage {
@@ -459,11 +472,17 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             subtitle: None,
             variants: Vec::new(),
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
         }],
         next_page: None,
         filters: Vec::new(),
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
 
     let page_two = page_json_with_req_echo(&SourcePage {
@@ -481,11 +500,17 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             subtitle: None,
             variants: Vec::new(),
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
         }],
         next_page: Some("token_p3".into()),
         filters: Vec::new(),
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
     let page_three = page_json_with_req_echo(&SourcePage {
         source_id: "drive".into(),
@@ -502,11 +527,17 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             subtitle: None,
             variants: Vec::new(),
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
         }],
         next_page: Some("token_p4".into()),
         filters: Vec::new(),
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
     let page_four = page_json_with_req_echo(&SourcePage {
         source_id: "drive".into(),
@@ -523,11 +554,17 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             subtitle: None,
             variants: Vec::new(),
             thumbnail: None,
+            badge: None,
+            description: None,
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
         }],
         next_page: None,
         filters: Vec::new(),
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
 
     let page_one = page_json_with_req_echo(&SourcePage {
@@ -546,6 +583,11 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
                 subtitle: Some("1 item".into()),
                 variants: Vec::new(),
                 thumbnail: None,
+                badge: None,
+                description: None,
+                watched_ratio: None,
+                actions: Vec::new(),
+                playable_folder: false,
             },
             SourceEntry {
                 id: "vid1".into(),
@@ -560,6 +602,11 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
                     label: "1080P".into(),
                 }],
                 thumbnail: None,
+                badge: None,
+                description: None,
+                watched_ratio: None,
+                actions: Vec::new(),
+                playable_folder: false,
             },
         ],
         next_page: Some("token_p2".into()),
@@ -571,9 +618,11 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
                 value: "movie".into(),
                 label: "电影".into(),
             }],
+            required: false,
         }],
         authenticated: true,
         auth_hint: None,
+        breadcrumbs: Vec::new(),
     });
 
     let wat = build_routed_wat(

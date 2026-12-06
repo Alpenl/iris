@@ -13,7 +13,12 @@
     "ui_sidebar",
     "notifications"
   ],
+  "settings_command_id": "settings",
   "commands": [
+    {
+      "id": "settings",
+      "title": "构图：打开设置面板"
+    },
     {
       "id": "cycle",
       "title": "构图：切换辅助线模式"

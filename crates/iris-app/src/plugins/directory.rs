@@ -18,6 +18,7 @@ pub const fn api_to_resolved_chrome_style(style: ChromeStyle) -> ResolvedChromeS
         ChromeStyle::Standard => ResolvedChromeStyle::Standard,
         ChromeStyle::Floating => ResolvedChromeStyle::Floating,
         ChromeStyle::DualRow => ResolvedChromeStyle::DualRow,
+        ChromeStyle::Minimal => ResolvedChromeStyle::Minimal,
     }
 }
 
