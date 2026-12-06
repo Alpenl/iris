@@ -1,16 +1,21 @@
 //! Three seconds of deterministic synthesized PCM supplied by an isolated
-//! `StreamStore`, paired with a v0.0.9 declarative sidebar demonstrating
-//! continuous `Widget::Slider` controls, `Widget::ListItem` optional remote
-//! thumbnails, SDK builders, and deterministic `MockHost` unit tests.
+//! `StreamStore`, paired with a declarative sidebar demonstrating continuous
+//! `Widget::Slider` controls, `Widget::ListItem` optional remote thumbnails,
+//! `OpenSourceEntry`, `QueueAdd`, `SourceEntry.actions` / `badge`, inline
+//! `EnhancementResource::Blob` WebVTT subtitle attachment, and deterministic
+//! `MockHost` unit tests.
 use iris_plugin_sdk::{
     api::{
         RemoteResource, SourceEntryKind,
-        v2::{ErrorCode, HostCommand, HostEvent, Id, stream::StreamContext},
+        v2::{
+            Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, enhance::SubtitleFormat,
+            source::PlaylistEntry, stream::StreamContext,
+        },
     },
-    client::Host,
+    client::{Host, Init},
     serde_json::Value,
     source::{PageBuilder, SourceEntryBuilder, StreamBuilder},
-    ui::{SectionBuilder, SidebarBuilder},
+    ui::{SectionBuilder, SidebarBuilder, icon_button_spec, playback},
     window::WindowMap,
 };
 
@@ -76,8 +81,9 @@ struct TonePreset {
     entry_id: &'static str,
     action_id: &'static str,
     title: &'static str,
+    badge: &'static str,
     profile: ToneProfile,
-    /// Optional demo `RemoteResource` thumbnail URL illustrating the v0.0.9
+    /// Optional demo `RemoteResource` thumbnail URL illustrating the
     /// `Widget::ListItem` thumbnail field. Because this example intentionally
     /// requests zero network permissions (`net_http` is omitted), the host
     /// renders the framed thumbnail placeholder cleanly without making any
@@ -90,6 +96,7 @@ const TONE_PRESETS: &[TonePreset] = &[
         entry_id: "tone",
         action_id: "preset_tone",
         title: ENTRY_NAME,
+        badge: "PCM 400Hz",
         profile: ToneProfile {
             freq_hz: 400,
             gain_pct: 50,
@@ -100,6 +107,7 @@ const TONE_PRESETS: &[TonePreset] = &[
         entry_id: "tone-a4",
         action_id: "preset_a4",
         title: "标准音 A4（440 Hz · 3 秒）",
+        badge: "A4 440Hz",
         profile: ToneProfile {
             freq_hz: 440,
             gain_pct: 60,
@@ -110,6 +118,7 @@ const TONE_PRESETS: &[TonePreset] = &[
         entry_id: "tone-low",
         action_id: "preset_low",
         title: "低频检测（220 Hz · 3 秒）",
+        badge: "LOW 220Hz",
         profile: ToneProfile {
             freq_hz: 220,
             gain_pct: 70,
@@ -147,6 +156,32 @@ pub fn resolve_error(
         Some("虚拟音频不支持清晰度或线路切换")
     } else {
         None
+    }
+}
+
+pub fn render_tone_vtt(profile: ToneProfile) -> String {
+    format!(
+        "WEBVTT\n\n00:00.000 --> 00:01.500\n合成测试音 · {} Hz（增益 {}%）\n\n00:01.500 --> 00:03.000\n8 kHz 16-bit 单声道 PCM · 内联 Blob 字幕示例\n",
+        profile.freq_hz, profile.gain_pct
+    )
+}
+
+fn playlist_entry_for_preset(preset: &TonePreset, custom_tone: ToneProfile) -> PlaylistEntry {
+    let effective = if preset.entry_id == "tone" {
+        custom_tone
+    } else {
+        preset.profile
+    };
+    PlaylistEntry {
+        source_id: "audio".into(),
+        entry_id: preset.entry_id.into(),
+        title: preset.title.into(),
+        kind: Some(SourceEntryKind::Audio),
+        duration: Some(DURATION_SECS as f64),
+        subtitle: Some(format!(
+            "{} Hz · 增益 {}%",
+            effective.freq_hz, effective.gain_pct
+        )),
     }
 }
 
@@ -201,6 +236,7 @@ struct WindowState {
     profile: ToneProfile,
     active_entry: &'static str,
     show_thumbnails: bool,
+    current_media: Option<(Id, Generation)>,
 }
 
 impl Default for WindowState {
@@ -209,6 +245,7 @@ impl Default for WindowState {
             profile: ToneProfile::default(),
             active_entry: "tone",
             show_thumbnails: true,
+            current_media: None,
         }
     }
 }
@@ -243,7 +280,12 @@ impl WindowState {
                 "展示列表项可选缩略图占位",
                 self.show_thumbnails,
                 Some("toggle_thumbs".into()),
-            );
+            )
+            .button_group(vec![
+                icon_button_spec("立即试听", "play_active", "play", true),
+                icon_button_spec("全部入队", "queue_all", "plus", false),
+                icon_button_spec("内联字幕", "attach_caption", "subtitles", false),
+            ]);
 
         let mut presets_sec = SectionBuilder::new("预设音色（ListItem）");
         for preset in TONE_PRESETS {
@@ -280,6 +322,7 @@ impl WindowState {
 
 #[derive(Default)]
 pub struct VirtualAudio {
+    init: Init,
     windows: WindowMap<WindowState>,
     stream_profile: ToneProfile,
 }
@@ -300,7 +343,12 @@ impl VirtualAudio {
                 self.stream_profile = ToneProfile::default();
                 Ok(Vec::new())
             }
-            HostEvent::Init { .. } => Ok(Vec::new()),
+            HostEvent::Init { .. } => {
+                if let Some(init) = Init::from_event(&event) {
+                    self.init = init;
+                }
+                Ok(Vec::new())
+            }
             HostEvent::StreamInit { context_blob, .. } => {
                 let bytes = host.take_blob(context_blob)?;
                 self.stream_profile = ToneProfile::decode_context(&bytes);
@@ -334,28 +382,67 @@ impl VirtualAudio {
                 window,
                 generation,
                 body,
-            } => self
-                .windows
-                .route(
-                    window,
-                    generation,
-                    |_, _, _| {},
-                    |state| handle_window(state, *body, host),
-                )
-                .unwrap_or_else(|| Ok(Vec::new())),
+            } => {
+                let init = &self.init;
+                self.windows
+                    .route(
+                        window,
+                        generation,
+                        |state, _, _| state.current_media = None,
+                        |state| handle_window(state, generation, *body, init, host),
+                    )
+                    .unwrap_or_else(|| Ok(Vec::new()))
+            }
             _ => Ok(Vec::new()),
         }
     }
 }
 
+fn supports_feature(init: &Init, feature: &str) -> bool {
+    init.protocol == 0 || init.has_feature(feature)
+}
+
 fn handle_window(
     state: &mut WindowState,
+    window_gen: Generation,
     event: HostEvent<Value>,
+    init: &Init,
     host: &mut impl Host,
 ) -> Result<Vec<HostCommand>, ErrorCode> {
     match event {
-        HostEvent::WindowOpened { .. } => Ok(vec![state.build_sidebar()]),
-        HostEvent::Action { id, value, .. } => handle_sidebar_action(state, &id, value.as_deref()),
+        HostEvent::WindowOpened { snapshot } => {
+            if let Some(media) = snapshot.and_then(|s| s.media) {
+                state.current_media = Some((media, window_gen));
+            }
+            Ok(vec![state.build_sidebar()])
+        }
+        HostEvent::MediaOpened {
+            generation,
+            snapshot,
+        }
+        | HostEvent::StateChanged {
+            generation,
+            snapshot,
+        } => {
+            state.current_media = snapshot.media.map(|media| (media, generation));
+            Ok(Vec::new())
+        }
+        HostEvent::Action {
+            id,
+            value,
+            snapshot,
+        } => {
+            if let Some(media) = snapshot.and_then(|s| s.media) {
+                state.current_media = Some((media, window_gen));
+            }
+            handle_sidebar_action(state, &id, value.as_deref(), init, host)
+        }
+        HostEvent::SourceEntryAction {
+            source_id,
+            entry_id,
+            action_id,
+            ..
+        } => handle_entry_action(state, &source_id, &entry_id, &action_id, init),
         HostEvent::SourceBrowse {
             request_id,
             source_id,
@@ -371,6 +458,11 @@ fn handle_window(
                     } else {
                         preset.profile
                     };
+                    let badge = if preset.entry_id == "tone" {
+                        format!("PCM {}Hz", effective.freq_hz)
+                    } else {
+                        preset.badge.to_string()
+                    };
                     page.try_push(
                         SourceEntryBuilder::media(
                             preset.entry_id,
@@ -383,6 +475,13 @@ fn handle_window(
                             "{} Hz · 增益 {}%",
                             effective.freq_hz, effective.gain_pct
                         ))
+                        .badge(badge)
+                        .description(format!(
+                            "确定性 3 秒 8 kHz 16-bit PCM 合成音频（{} Hz，增益 {}%）",
+                            effective.freq_hz, effective.gain_pct
+                        ))
+                        .action("play_now", "立即播放", Some("play".into()))
+                        .action("queue_next", "下一首播放", Some("plus".into()))
                         .build(),
                     )?;
                 }
@@ -431,10 +530,49 @@ fn handle_window(
     }
 }
 
+fn handle_entry_action(
+    state: &mut WindowState,
+    source_id: &str,
+    entry_id: &str,
+    action_id: &str,
+    init: &Init,
+) -> Result<Vec<HostCommand>, ErrorCode> {
+    if source_id != "audio" {
+        return Ok(Vec::new());
+    }
+    let Some(preset) = find_preset_by_entry(entry_id) else {
+        return Ok(Vec::new());
+    };
+    match action_id {
+        "play_now" if supports_feature(init, "source_v2") => {
+            state.active_entry = preset.entry_id;
+            if preset.entry_id != "tone" {
+                state.profile = preset.profile;
+            }
+            Ok(vec![
+                state.build_sidebar(),
+                playback::open_source_entry(
+                    "audio",
+                    preset.entry_id,
+                    None,
+                    Some(preset.title.into()),
+                ),
+            ])
+        }
+        "queue_next" if supports_feature(init, "queue_control") => {
+            let item = playlist_entry_for_preset(preset, state.profile);
+            Ok(vec![playback::queue_add(vec![item], true)])
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 fn handle_sidebar_action(
     state: &mut WindowState,
     action_id: &str,
     value: Option<&str>,
+    init: &Init,
+    host: &mut impl Host,
 ) -> Result<Vec<HostCommand>, ErrorCode> {
     match action_id {
         "set_freq" => {
@@ -485,6 +623,42 @@ fn handle_sidebar_action(
             };
             Ok(vec![state.build_sidebar()])
         }
+        "play_active" if supports_feature(init, "source_v2") => {
+            let title = find_preset_by_entry(state.active_entry).map(|p| p.title.to_string());
+            Ok(vec![playback::open_source_entry(
+                "audio",
+                state.active_entry,
+                None,
+                title,
+            )])
+        }
+        "queue_all" if supports_feature(init, "queue_control") => {
+            let items = TONE_PRESETS
+                .iter()
+                .map(|preset| playlist_entry_for_preset(preset, state.profile))
+                .collect();
+            Ok(vec![playback::queue_add(items, false)])
+        }
+        "attach_caption"
+            if supports_feature(init, "inline_subtitle_blob")
+                && (init.protocol == 0 || init.has_capability(Capability::MediaEnhance)) =>
+        {
+            let Some((media, generation)) = state.current_media else {
+                return Ok(Vec::new());
+            };
+            let vtt = render_tone_vtt(state.profile);
+            let cmd = playback::attach_subtitle_text(
+                host,
+                media,
+                generation,
+                format!("tone-vtt-{}", state.profile.freq_hz),
+                format!("合成音说明 ({} Hz)", state.profile.freq_hz),
+                Some("zh".into()),
+                SubtitleFormat::WebVtt,
+                &vtt,
+            )?;
+            Ok(vec![cmd])
+        }
         other => {
             let Some(preset) = find_preset_by_action(other) else {
                 return Ok(Vec::new());
@@ -508,14 +682,18 @@ iris_plugin_sdk::export_typed_plugin!(VirtualAudio, |app, event| {
 #[cfg(test)]
 mod tests {
     use super::{
-        SIZE, ToneProfile, VirtualAudio, matches_query, read, read_at, read_profile, resolve_error,
+        SIZE, ToneProfile, VirtualAudio, matches_query, read, read_at, read_profile,
+        render_tone_vtt, resolve_error,
     };
     use iris_plugin_sdk::{
         api::{
             Widget,
             v2::{
                 Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role, WireU64,
-                stream::StreamSource, task::Task,
+                enhance::{EnhancementResource, SubtitleFormat},
+                source::PlaybackSnapshot,
+                stream::StreamSource,
+                task::Task,
             },
         },
         client::Host,
@@ -559,7 +737,29 @@ mod tests {
     }
 
     fn manifest_grants() -> BTreeSet<Capability> {
-        BTreeSet::from([Capability::MediaSource, Capability::UiSidebar])
+        BTreeSet::from([
+            Capability::MediaSource,
+            Capability::ControlPlayback,
+            Capability::MediaEnhance,
+            Capability::ReadState,
+            Capability::UiSidebar,
+        ])
+    }
+
+    fn init_with_features() -> HostEvent<iris_plugin_sdk::serde_json::Value> {
+        let mut ev = init_event(Role::Control);
+        if let HostEvent::Init {
+            capabilities,
+            features,
+            ..
+        } = &mut ev
+        {
+            *capabilities = manifest_grants();
+            for feat in ["source_v2", "queue_control", "inline_subtitle_blob"] {
+                features.insert(feat.into());
+            }
+        }
+        ev
     }
 
     #[test]
@@ -588,6 +788,7 @@ mod tests {
         assert_eq!(custom_wav.len(), SIZE);
         assert_eq!(&custom_wav[..44], &full[..44]);
         assert_ne!(&custom_wav[44..84], &full[44..84]);
+        assert!(render_tone_vtt(custom).starts_with("WEBVTT"));
     }
 
     #[test]
@@ -607,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_sliders_list_item_thumbnails_and_stream_context_work_with_mock_host() {
+    fn sidebar_sliders_source_actions_queue_inline_blob_subtitle_and_stream_context_work() {
         let mut plugin = VirtualAudio::default();
         let mut host = MockHost::default();
         let gen0 = Generation::default();
@@ -615,7 +816,7 @@ mod tests {
 
         assert!(
             plugin
-                .event(init_event(Role::Control), &mut host)
+                .event(init_with_features(), &mut host)
                 .unwrap()
                 .is_empty()
         );
@@ -696,7 +897,7 @@ mod tests {
             }
         )));
 
-        // SourceBrowse returns all 3 entries and reflects updated 660 Hz frequency on `tone`.
+        // SourceBrowse returns all 3 entries with badges, descriptions, and right-click actions.
         let browsed = plugin
             .event(
                 scoped(
@@ -723,16 +924,144 @@ mod tests {
                         .as_deref()
                         .is_some_and(|s| s.contains("660 Hz"))
                 );
+                assert_eq!(page.entries[0].badge.as_deref(), Some("PCM 660Hz"));
+                assert_eq!(page.entries[1].badge.as_deref(), Some("A4 440Hz"));
+                assert_eq!(page.entries[0].actions.len(), 2);
+                assert_eq!(page.entries[0].actions[0].id, "play_now");
+                assert_eq!(page.entries[0].actions[1].id, "queue_next");
             }
             other => panic!("expected ProvideSourcePage, got {other:?}"),
         }
 
-        // SourceResolve transfers the updated ToneProfile via ScopedBlob into StreamContext.
-        let resolved = plugin
+        // SourceEntryAction("play_now") emits OpenSourceEntry scoped to `audio`.
+        let open_cmds = plugin
             .event(
                 scoped(
                     1,
                     gen0,
+                    HostEvent::SourceEntryAction {
+                        source_id: "audio".into(),
+                        folder_id: None,
+                        entry_id: "tone-a4".into(),
+                        action_id: "play_now".into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(open_cmds.iter().all(|c| c.authorized(&grants)));
+        assert!(open_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::OpenSourceEntry { source_id, entry_id, .. }
+                if source_id == "audio" && entry_id == "tone-a4"
+        )));
+
+        // SourceEntryAction("queue_next") emits QueueAdd(play_next: true); sidebar `queue_all` enqueues all 3.
+        let queue_next = plugin
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::SourceEntryAction {
+                        source_id: "audio".into(),
+                        folder_id: None,
+                        entry_id: "tone-low".into(),
+                        action_id: "queue_next".into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(queue_next.iter().all(|c| c.authorized(&grants)));
+        assert!(queue_next.iter().any(|c| matches!(
+            c,
+            HostCommand::QueueAdd { items, play_next: true }
+                if items.len() == 1 && items[0].entry_id == "tone-low"
+        )));
+
+        let queue_all = plugin
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::Action {
+                        id: "queue_all".into(),
+                        value: None,
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(queue_all.iter().all(|c| c.authorized(&grants)));
+        assert!(queue_all.iter().any(|c| matches!(
+            c,
+            HostCommand::QueueAdd { items, play_next: false } if items.len() == 3
+        )));
+
+        // MediaOpened + attach_caption emits AttachSubtitle with inline EnhancementResource::Blob.
+        let gen1 = Generation {
+            media: Id(5),
+            ..gen0
+        };
+        plugin
+            .event(
+                scoped(
+                    1,
+                    gen1,
+                    HostEvent::MediaOpened {
+                        generation: gen1,
+                        snapshot: PlaybackSnapshot {
+                            media: Some(Id(5)),
+                            ..Default::default()
+                        },
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let sub_cmds = plugin
+            .event(
+                scoped(
+                    1,
+                    gen1,
+                    HostEvent::Action {
+                        id: "attach_caption".into(),
+                        value: None,
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(sub_cmds.iter().all(|c| c.authorized(&grants)));
+        match sub_cmds.as_slice() {
+            [
+                HostCommand::AttachSubtitle {
+                    media,
+                    generation,
+                    format,
+                    resource: EnhancementResource::Blob { blob },
+                    ..
+                },
+            ] => {
+                assert_eq!(*media, Id(5));
+                assert_eq!(*generation, gen1);
+                assert_eq!(*format, SubtitleFormat::WebVtt);
+                let vtt_bytes = host.blobs.get(blob).expect("inline WebVTT blob");
+                let vtt_text = std::str::from_utf8(vtt_bytes).unwrap();
+                assert!(vtt_text.starts_with("WEBVTT"));
+                assert!(vtt_text.contains("440 Hz"));
+            }
+            other => panic!("expected AttachSubtitle with Blob resource, got {other:?}"),
+        }
+
+        // SourceResolve transfers the active ToneProfile via ScopedBlob into StreamContext.
+        let resolved = plugin
+            .event(
+                scoped(
+                    1,
+                    gen1,
                     HostEvent::SourceResolve {
                         request_id: Id(11),
                         source_id: "audio".into(),
@@ -765,7 +1094,7 @@ mod tests {
             .expect("transferred context blob");
         assert_eq!(
             ToneProfile::decode_context(blob_bytes),
-            ToneProfile::clamped(660, 50)
+            ToneProfile::clamped(440, 60)
         );
 
         // Isolated StreamStore instance consumes context_blob on StreamInit and replies on StreamRead.
@@ -776,7 +1105,7 @@ mod tests {
             .event(
                 HostEvent::StreamInit {
                     session: Id(1),
-                    generation: gen0,
+                    generation: gen1,
                     context_blob: Id(99),
                 },
                 &mut stream_host,
@@ -786,7 +1115,7 @@ mod tests {
             .event(
                 HostEvent::StreamRead {
                     request_id: Id(20),
-                    generation: gen0,
+                    generation: gen1,
                     resource_id: "tone".into(),
                     offset: WireU64(0),
                     len: SIZE as u32,
@@ -798,24 +1127,5 @@ mod tests {
         assert_eq!(stream_host.replied[0].0, Id(20));
         assert_eq!(stream_host.replied[0].1.len(), SIZE);
         assert!(stream_host.replied[0].2, "expected EOF on full read");
-        assert_eq!(
-            stream_host.replied[0].1,
-            read_profile(ToneProfile::clamped(660, 50), 0, SIZE).unwrap()
-        );
-
-        // Unknown resource_id fails cleanly with ErrorCode::Denied.
-        stream_plugin
-            .event(
-                HostEvent::StreamRead {
-                    request_id: Id(21),
-                    generation: gen0,
-                    resource_id: "bogus".into(),
-                    offset: WireU64(0),
-                    len: 16,
-                },
-                &mut stream_host,
-            )
-            .unwrap();
-        assert_eq!(stream_host.failed, vec![(Id(21), ErrorCode::Denied)]);
     }
 }

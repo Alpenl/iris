@@ -1,15 +1,20 @@
 //! Executable authoring examples are exercised as untrusted user packages
 //! strictly through the public [`PluginHost`] and [`WindowSession`] facade.
 use iris_api::{
-    ChromeStyle, MediaKind, ThemeMode, Widget,
+    ChromeStyle, DockMode, MediaKind, OverlayNode, SidebarEntryPlacement, ThemeMode, TitlebarMode,
+    Widget,
     v2::{
-        HostEvent, Id, Manifest,
+        Capability, HostEvent, Id, Manifest, SidebarTab,
         source::{PlaybackSnapshot, TrackSummary},
     },
 };
-use iris_core::vault::CredentialVault;
-use iris_plugin_host::{Notice, PluginHost, PluginStatus, WindowSession};
+use iris_core::{player::Command as PlayerCommand, store::AnnotationError, vault::CredentialVault};
+use iris_plugin_host::{
+    ActionKind, BrowseTarget, EnhancementOutcome, Notice, PluginHost, PluginStatus, ReadyEffect,
+    WindowSession,
+};
 use std::{
+    collections::BTreeMap,
     io::{Cursor, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
@@ -20,8 +25,13 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
-const DECLARATIVE_THEME_EXAMPLES: &[&str] =
-    &["cinema-ui", "daylight-studio", "nordic-glass", "pot-studio"];
+const DECLARATIVE_THEME_EXAMPLES: &[&str] = &[
+    "cinema-ui",
+    "daylight-studio",
+    "nordic-glass",
+    "pot-studio",
+    "slate-minimal",
+];
 
 const SVG_ICON_PACK_THEMES: &[&str] = &["daylight-studio", "nordic-glass", "pot-studio"];
 
@@ -30,6 +40,7 @@ const ALL_EXAMPLES: &[&str] = &[
     "daylight-studio",
     "nordic-glass",
     "pot-studio",
+    "slate-minimal",
     "watch-stats",
     "virtual-audio",
 ];
@@ -198,8 +209,48 @@ fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession
             assert_eq!(theme.danger.as_deref(), Some("#F87171"));
             assert!(theme.icons.len() >= 10);
         }
+        "slate-minimal" => {
+            assert_eq!(theme.mode, Some(ThemeMode::Dark));
+            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Minimal));
+            assert_eq!(theme.danger.as_deref(), Some("#F87171"));
+            assert_eq!(theme.line.as_deref(), Some("#00000000"));
+            assert_eq!(theme.line_strong.as_deref(), Some("#00000000"));
+            assert_eq!(theme.accent_text.as_deref(), Some("#0B0D10"));
+            assert_eq!(theme.dock_bg.as_deref(), Some("#101318E6"));
+            assert_eq!(theme.corner_radius, Some(0.0));
+            let shell = theme
+                .shell
+                .as_ref()
+                .expect("slate-minimal must declare UiShellSpec");
+            assert_eq!(shell.titlebar, Some(TitlebarMode::Hidden));
+            assert_eq!(shell.dock, Some(DockMode::BottomHover));
+            assert_eq!(shell.hide_dividers, Some(true));
+            assert_eq!(shell.sidebar_entries, Some(SidebarEntryPlacement::Bottom));
+            assert_eq!(shell.viewport_drag_window, Some(true));
+            assert_eq!(shell.dock_margin, Some(0.0));
+        }
         other => panic!("unexpected theme example {other}"),
     }
+}
+
+fn fetch_loopback_http(url_str: &str) -> Vec<u8> {
+    let url = url::Url::parse(url_str).unwrap();
+    let authority = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+    let mut socket = TcpStream::connect(&authority).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        socket,
+        "GET {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n",
+        url.path()
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    socket.take(1 << 20).read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 "));
+    let start = response.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
+    response[start..].to_vec()
 }
 
 #[test]
@@ -214,6 +265,26 @@ fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
             .validate()
             .unwrap_or_else(|e| panic!("manifest.validate() failed for {name}: {e}"));
         assert_eq!(manifest.id, format!("example.{name}"));
+        assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+        if *name == "watch-stats" {
+            assert_eq!(
+                manifest.settings_command_id.as_deref(),
+                Some("open_settings")
+            );
+            assert!(
+                manifest
+                    .subscribe_events
+                    .iter()
+                    .any(|ev| ev == "workspace_changed")
+            );
+            assert!(manifest.permissions.contains(&Capability::UiOverlay));
+            assert!(manifest.permissions.contains(&Capability::UiModal));
+        }
+        if *name == "virtual-audio" {
+            assert!(manifest.permissions.contains(&Capability::MediaSource));
+            assert!(manifest.permissions.contains(&Capability::ControlPlayback));
+            assert!(manifest.permissions.contains(&Capability::MediaEnhance));
+        }
         if SVG_ICON_PACK_THEMES.contains(name) {
             let theme = manifest.theme.as_ref().expect("theme spec");
             assert!(
@@ -237,8 +308,8 @@ fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
         }
     }
 
-    // Exercise all 4 zero-Wasm declarative themes through full host review & activation
-    // (runs Package::from_zip, validation::manifest, validate_safe_svg, and danger/style fields).
+    // Exercise all 5 zero-Wasm declarative themes through full host review & activation
+    // (runs Package::from_zip, validation::manifest, validate_safe_svg, UiShellSpec, and Minimal).
     for name in DECLARATIVE_THEME_EXAMPLES {
         let id = format!("example.{name}");
         let manifest_bytes = std::fs::read(root_dir.join(name).join("plugin.json")).unwrap();
@@ -320,12 +391,126 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                     .any(|(_, b)| b.text.contains("4K") && b.text.contains("A-B"))
             });
             assert!(manager.sidebar_panels().iter().any(|(_, panel)| {
-                panel.sections.iter().any(|sec| {
+                let has_res = panel.sections.iter().any(|sec| {
                     sec.widgets.iter().any(
                         |w| matches!(w, Widget::Stat { value, .. } if value.contains("3840×2160")),
                     )
-                })
+                });
+                let has_row_badge = panel.sections.iter().any(|sec| {
+                    sec.widgets.iter().any(|w| matches!(
+                        w,
+                        Widget::Row { children, .. }
+                            if children.iter().any(|c| matches!(c, Widget::Badge { text, .. } if text == "4K"))
+                    ))
+                });
+                has_res && has_row_badge
             }));
+
+            // Opt-in WorkspaceChanged event updates sidebar with active theme & locale.
+            let _ = manager.broadcast(&HostEvent::WorkspaceChanged {
+                locale: "zh-CN".into(),
+                theme_mode: "dark".into(),
+                active_theme_id: "example.slate-minimal".into(),
+                fullscreen: false,
+                always_on_top: true,
+                sidebar_open: true,
+                sidebar_mode: SidebarTab::Plugins,
+            });
+            wait(|| {
+                manager.poll();
+                manager.sidebar_panels().iter().any(|(_, panel)| {
+                    panel.sections.iter().any(|sec| {
+                        sec.widgets.iter().any(|w| matches!(
+                            w,
+                            Widget::Stat { label, value, .. }
+                                if label == "工作区状态" && value.contains("example.slate-minimal")
+                        ))
+                    })
+                })
+            });
+
+            // Toggle vector HUD overlay -> verifies OverlayNode::Circle & OverlayNode::Polyline.
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Command {
+                    id: "toggle_hud".into(),
+                    snapshot: None,
+                },
+            );
+            wait(|| {
+                manager.poll();
+                let mut has_circle = false;
+                let mut has_polyline = false;
+                for (_, node) in manager.overlay_nodes() {
+                    match node {
+                        OverlayNode::Circle { .. } => has_circle = true,
+                        OverlayNode::Polyline { .. } => has_polyline = true,
+                        _ => {}
+                    }
+                }
+                has_circle && has_polyline
+            });
+
+            // Pause toggle -> verifies SetPaused + ShowOsd actions.
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Action {
+                    id: "pause_toggle".into(),
+                    value: None,
+                    snapshot: None,
+                },
+            );
+            let (mut saw_set_paused, mut saw_osd) = (false, false);
+            wait(|| {
+                for act in manager.poll().actions {
+                    match act.kind {
+                        ActionKind::Player(PlayerCommand::SetPaused(true)) => {
+                            saw_set_paused = true;
+                        }
+                        ActionKind::ShowOsd { .. } => saw_osd = true,
+                        _ => {}
+                    }
+                }
+                saw_set_paused && saw_osd
+            });
+
+            // User-initiated copy_summary -> verifies CopyToClipboard gate passes.
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Command {
+                    id: "copy_summary".into(),
+                    snapshot: None,
+                },
+            );
+            let mut copied_text = None;
+            wait(|| {
+                for act in manager.poll().actions {
+                    if let ActionKind::CopyToClipboard { text } = act.kind {
+                        copied_text = Some(text);
+                    }
+                }
+                copied_text.is_some()
+            });
+            assert!(
+                copied_text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("example.slate-minimal"))
+            );
+
+            // settings_command_id -> opens sized settings modal.
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Command {
+                    id: "open_settings".into(),
+                    snapshot: None,
+                },
+            );
+            wait(|| {
+                manager.poll();
+                manager
+                    .active_modal()
+                    .is_some_and(|(_, m)| m.id == "watch_stats_settings" && m.width == Some(440.0))
+            });
         } else {
             wait(|| {
                 manager.poll();
@@ -350,6 +535,138 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 });
                 has_slider && has_thumb_item
             }));
+
+            // Browse verifies SourceEntry.badge and SourceEntry.actions.
+            let (_, browse_req) = manager
+                .browse(
+                    &id,
+                    BrowseTarget {
+                        source: "audio".into(),
+                        folder: None,
+                        query: None,
+                        filters: BTreeMap::new(),
+                    },
+                )
+                .unwrap();
+            let mut page = None;
+            wait(|| {
+                for notice in manager.poll().notices {
+                    if let Notice::Page {
+                        request, page: p, ..
+                    } = notice
+                        && request == browse_req
+                    {
+                        page = Some(p);
+                    }
+                }
+                page.is_some()
+            });
+            let page = page.unwrap();
+            assert_eq!(page.page.entries.len(), 3);
+            assert_eq!(page.page.entries[0].badge.as_deref(), Some("PCM 400Hz"));
+            assert_eq!(page.page.entries[0].actions.len(), 2);
+
+            // SourceEntryAction verifies OpenSourceEntry and QueueAdd.
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::SourceEntryAction {
+                    source_id: "audio".into(),
+                    folder_id: None,
+                    entry_id: "tone-a4".into(),
+                    action_id: "play_now".into(),
+                },
+            );
+            let mut saw_open_entry = false;
+            wait(|| {
+                for act in manager.poll().actions {
+                    if let ActionKind::OpenSourceEntry {
+                        source_id,
+                        entry_id,
+                        ..
+                    } = act.kind
+                        && source_id == "audio"
+                        && entry_id == "tone-a4"
+                    {
+                        saw_open_entry = true;
+                    }
+                }
+                saw_open_entry
+            });
+
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::SourceEntryAction {
+                    source_id: "audio".into(),
+                    folder_id: None,
+                    entry_id: "tone-low".into(),
+                    action_id: "queue_next".into(),
+                },
+            );
+            let mut saw_queue_add = false;
+            wait(|| {
+                for act in manager.poll().actions {
+                    if let ActionKind::QueueAdd { items, play_next } = act.kind
+                        && play_next
+                        && items.len() == 1
+                        && items[0].entry_id == "tone-low"
+                    {
+                        saw_queue_add = true;
+                    }
+                }
+                saw_queue_add
+            });
+
+            // Inline Blob subtitle attachment round-trip via WindowSession::execute_enhancement.
+            manager.advance_media().unwrap();
+            let media_gen = manager.generation();
+            let _ = manager.broadcast(&HostEvent::MediaOpened {
+                generation: media_gen,
+                snapshot: PlaybackSnapshot {
+                    media: Some(media_gen.media),
+                    kind: Some(MediaKind::Audio),
+                    ..Default::default()
+                },
+            });
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Action {
+                    id: "attach_caption".into(),
+                    value: None,
+                    snapshot: None,
+                },
+            );
+            let mut enhance_req = None;
+            wait(|| {
+                for act in manager.poll().actions {
+                    if let ActionKind::Enhancement(req) = act.kind {
+                        enhance_req = Some(req);
+                    }
+                }
+                enhance_req.is_some()
+            });
+            let outcome = manager.execute_enhancement(enhance_req.unwrap(), true, 0, || {
+                Err(AnnotationError::InvalidArgument)
+            });
+            assert!(matches!(outcome, EnhancementOutcome::Queued));
+            let mut ready_track = None;
+            wait(|| {
+                for effect in manager.poll().effects {
+                    if let ReadyEffect::Attachment(att) = effect {
+                        ready_track = Some(att.into_external_track());
+                    }
+                }
+                ready_track.is_some()
+            });
+            let track = ready_track.unwrap();
+            assert!(!track.is_audio());
+            assert_eq!(track.lang(), Some("zh"));
+            let vtt_bytes = fetch_loopback_http(track.url());
+            let vtt_text = std::str::from_utf8(&vtt_bytes).unwrap();
+            assert!(vtt_text.starts_with("WEBVTT"));
+            assert!(vtt_text.contains("440 Hz"));
+            drop(track);
+
+            // Real RandomAccess WAV PCM streaming through isolated StreamStore.
             let request = manager.resolve(&id, "audio", None, "tone", None).unwrap();
             let mut playback = None;
             wait(|| {
@@ -370,23 +687,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 playback.is_some()
             });
             let playback = playback.unwrap();
-            let url = url::Url::parse(&playback.url).unwrap();
-            let authority = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
-            let mut socket = TcpStream::connect(&authority).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(20)))
-                .unwrap();
-            write!(
-                socket,
-                "GET {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n",
-                url.path()
-            )
-            .unwrap();
-            let mut response = Vec::new();
-            socket.take(1 << 20).read_to_end(&mut response).unwrap();
-            assert!(response.starts_with(b"HTTP/1.1 200 "));
-            let start = response.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
-            let bytes = &response[start..];
+            let bytes = fetch_loopback_http(&playback.url);
             assert_eq!(bytes.len(), 48044);
             assert_eq!(&bytes[..4], b"RIFF");
             assert_eq!(&bytes[8..12], b"WAVE");

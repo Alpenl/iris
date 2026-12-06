@@ -697,6 +697,7 @@ mod tests {
             ("daylight-studio", false),
             ("nordic-glass", true),
             ("pot-studio", false),
+            ("slate-minimal", true),
         ] {
             let manifest_path = repo_root
                 .join("examples/plugins")
@@ -752,6 +753,28 @@ mod tests {
                     "{dir_name}: expected translucent dock_bg, got alpha {}",
                     t.dock_bg.a
                 );
+            }
+            if dir_name == "slate-minimal" {
+                assert_eq!(t.line, rgba(0x00000000));
+                assert_eq!(t.line_strong, rgba(0x00000000));
+                assert_eq!(t.radius_lg, px(0.0));
+                assert_eq!(t.radius_md, px(0.0));
+                assert_eq!(t.radius_sm, px(0.0));
+                assert_eq!(t.accent_text, rgb(0x0B0D10));
+                assert_eq!(
+                    spec.preferred_chrome_style,
+                    Some(iris_api::ChromeStyle::Minimal)
+                );
+                let shell = spec.shell.expect("slate-minimal UiShellSpec");
+                assert_eq!(shell.titlebar, Some(iris_api::TitlebarMode::Hidden));
+                assert_eq!(shell.dock, Some(iris_api::DockMode::BottomHover));
+                assert_eq!(shell.hide_dividers, Some(true));
+                assert_eq!(
+                    shell.sidebar_entries,
+                    Some(iris_api::SidebarEntryPlacement::Bottom)
+                );
+                assert_eq!(shell.viewport_drag_window, Some(true));
+                assert_eq!(shell.dock_margin, Some(0.0));
             }
         }
     }

@@ -47,6 +47,20 @@ def _make_snapshot(**overrides) -> dict:
         "chrome_visible": True,
         "renders": 14,
         "window": {"w": 1440.0, "h": 900.0},
+        "shell": {
+            "minimal": False,
+            "titlebar_mode": "docked",
+            "titlebar_hidden": False,
+            "titlebar_visible": True,
+            "dock_mode": "docked",
+            "hide_dividers": False,
+            "sidebar_entries": "auto",
+            "sidebar_entries_visible": False,
+            "viewport_drag_window": False,
+            "effective_sidebar_width": 280.0,
+            "floating_dock_max_width": None,
+            "dock_margin": None,
+        },
         "colors": {
             "window_bg": "#0E0F11",
             "dock_bg": "#0E0F11",
@@ -54,12 +68,15 @@ def _make_snapshot(**overrides) -> dict:
             "text_dim": "#8D939A",
             "accent": "#FF5B1F",
             "danger": "#F05252",
+            "line": "#2A2E33",
+            "line_strong": "#3A3F46",
         },
         "bounds": {
             "settings": {"x": 1404.0, "y": 4.0, "w": 28.0, "h": 28.0},
             "sidebar_toggle": {"x": 80.0, "y": 4.0, "w": 28.0, "h": 28.0},
             "dock": {"x": 0.0, "y": 856.0, "w": 1440.0, "h": 44.0},
             "more_menu": {"x": 1364.0, "y": 864.0, "w": 28.0, "h": 28.0},
+            "app_menu": None,
         },
         "plugins": {
             "toolbar_total": 0,
@@ -406,8 +423,155 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertEqual(harness.expected_effective_chrome_style("example.cinema-ui", "auto"), "floating")
         self.assertEqual(harness.expected_effective_chrome_style("example.pot-studio", "auto"), "dual_row")
         self.assertEqual(harness.expected_effective_chrome_style("example.daylight-studio", "auto"), "standard")
+        self.assertEqual(harness.expected_effective_chrome_style("example.slate-minimal", "auto"), "minimal")
         self.assertEqual(harness.expected_effective_chrome_style("example.cinema-ui", "standard"), "standard")
+        self.assertEqual(harness.expected_effective_chrome_style("example.slate-minimal", "standard"), "standard")
         self.assertEqual(harness.expected_effective_chrome_style("graphite", "dual_row"), "dual_row")
+        self.assertEqual(harness.expected_effective_chrome_style("graphite", "minimal"), "minimal")
+
+        slate_auto = harness.expected_shell_contract("example.slate-minimal", "auto")
+        self.assertTrue(slate_auto["minimal"])
+        self.assertEqual(slate_auto["titlebar_mode"], "hidden")
+        self.assertTrue(slate_auto["titlebar_hidden"])
+        self.assertEqual(slate_auto["dock_mode"], "bottom_hover")
+        self.assertTrue(slate_auto["hide_dividers"])
+        self.assertEqual(slate_auto["sidebar_entries"], "bottom")
+        self.assertTrue(slate_auto["viewport_drag_window"])
+        self.assertEqual(slate_auto["dock_margin"], 0.0)
+
+        # Explicit user preference overrides declarative `theme.shell`.
+        slate_standard = harness.expected_shell_contract("example.slate-minimal", "standard")
+        self.assertFalse(slate_standard["minimal"])
+        self.assertEqual(slate_standard["titlebar_mode"], "docked")
+        self.assertFalse(slate_standard["hide_dividers"])
+        self.assertIsNone(slate_standard["dock_margin"])
+
+    def test_minimal_slate_shell_probes_and_reset_appearance_overlay_clear(self):
+        slate_closed = _make_snapshot(
+            theme_id="example.slate-minimal",
+            chrome_style_pref="auto",
+            effective_chrome_style="minimal",
+            directory_open=False,
+            dock_visible=True,
+            shell={
+                "minimal": True,
+                "titlebar_mode": "hidden",
+                "titlebar_hidden": True,
+                "titlebar_visible": False,
+                "dock_mode": "bottom_hover",
+                "hide_dividers": True,
+                "sidebar_entries": "bottom",
+                "sidebar_entries_visible": False,
+                "viewport_drag_window": True,
+                "effective_sidebar_width": 280.0,
+                "floating_dock_max_width": None,
+                "dock_margin": 0.0,
+            },
+            colors={
+                "window_bg": "#0B0D10",
+                "dock_bg": "#101318E6",
+                "text": "#ECEFF4",
+                "text_dim": "#96A1B2",
+                "accent": "#60A5FA",
+                "danger": "#F87171",
+                "line": "#00000000",
+                "line_strong": "#00000000",
+            },
+            bounds={
+                "settings": None,
+                # Hosted inside bottom hover dock when titlebar is hidden.
+                "sidebar_toggle": {"x": 12.0, "y": 864.0, "w": 28.0, "h": 28.0},
+                "dock": {"x": 0.0, "y": 864.0, "w": 1440.0, "h": 36.0},
+                "more_menu": {"x": 1400.0, "y": 864.0, "w": 28.0, "h": 28.0},
+                "app_menu": None,
+            },
+            plugins={
+                "toolbar_total": 0,
+                "toolbar_visible": 0,
+                "status_total": 1,
+                "overlay_nodes": 4,
+                "timed_cues": 2,
+            },
+        )
+        self.assertEqual(
+            harness.validate_ui_snapshot(
+                slate_closed,
+                expect_dock_visible=True,
+                expect_directory_open=False,
+                expected_theme_id="example.slate-minimal",
+                expected_effective_chrome_style="minimal",
+                expect_translucent_dock=True,
+                expect_borderless_line=True,
+                expected_minimal=True,
+                expected_titlebar_mode="hidden",
+                expect_titlebar_hidden=True,
+                expected_dock_mode="bottom_hover",
+                expect_hide_dividers=True,
+                expected_sidebar_entries="bottom",
+                expect_sidebar_entries_visible=False,
+                expect_viewport_drag_window=True,
+                expected_dock_margin=0.0,
+            ),
+            [],
+        )
+
+        # Open sidebar exposes sidebar fallback entry strip with valid settings & app_menu bounds.
+        slate_open = copy.deepcopy(slate_closed)
+        slate_open["directory_open"] = True
+        slate_open["shell"]["sidebar_entries_visible"] = True
+        slate_open["bounds"]["settings"] = {"x": 244.0, "y": 864.0, "w": 28.0, "h": 28.0}
+        slate_open["bounds"]["app_menu"] = {"x": 6.0, "y": 864.0, "w": 28.0, "h": 28.0}
+        slate_open["bounds"]["dock"] = {"x": 280.0, "y": 864.0, "w": 1160.0, "h": 36.0}
+        slate_open["bounds"]["sidebar_toggle"] = {"x": 292.0, "y": 864.0, "w": 28.0, "h": 28.0}
+        self.assertEqual(
+            harness.validate_ui_snapshot(
+                slate_open,
+                expect_dock_visible=True,
+                expect_directory_open=True,
+                expected_minimal=True,
+                expect_titlebar_hidden=True,
+                expect_hide_dividers=True,
+                expect_sidebar_entries_visible=True,
+                expect_borderless_line=True,
+            ),
+            [],
+        )
+
+        # Missing settings anchor when sidebar entry strip is visible must fail.
+        missing_settings = copy.deepcopy(slate_open)
+        missing_settings["bounds"]["settings"] = None
+        errs_missing = harness.validate_ui_snapshot(
+            missing_settings,
+            expect_sidebar_entries_visible=True,
+        )
+        self.assertTrue(any("bounds.settings must be non-null" in e for e in errs_missing), msg=errs_missing)
+
+        # Non-transparent border fails borderless check; contradictory shell flags fail.
+        bad_border = copy.deepcopy(slate_closed)
+        bad_border["colors"]["line"] = "#2A2E33"
+        bad_border["shell"]["titlebar_visible"] = True
+        errs_bad = harness.validate_ui_snapshot(bad_border, expect_borderless_line=True)
+        self.assertTrue(any("transparent borderless colors.line" in e for e in errs_bad), msg=errs_bad)
+        self.assertTrue(any("contradicts" in e for e in errs_bad), msg=errs_bad)
+
+        # ResetAppearance recovery validates both shell reset and overlay/timed-cue clearing.
+        restored = _make_snapshot(
+            plugins={
+                "toolbar_total": 0,
+                "toolbar_visible": 0,
+                "status_total": 0,
+                "overlay_nodes": 0,
+                "timed_cues": 0,
+            }
+        )
+        self.assertEqual(harness.validate_reset_appearance_recovery(slate_closed, restored), [])
+
+        leaked_overlay = copy.deepcopy(restored)
+        leaked_overlay["plugins"]["overlay_nodes"] = 2
+        leaked_overlay["plugins"]["timed_cues"] = 1
+        errs_leaked = harness.validate_reset_appearance_recovery(slate_closed, leaked_overlay)
+        self.assertTrue(any("overlay_nodes" in e for e in errs_leaked), msg=errs_leaked)
+        self.assertTrue(any("timed_cues" in e for e in errs_leaked), msg=errs_leaked)
 
 
 class HiddenPanelRenderDeltaTests(unittest.TestCase):
@@ -594,16 +758,17 @@ import json, os, socket, struct, sys, zipfile, zlib
 from pathlib import Path
 
 THEMES = {{
-    "graphite": ("standard", {{"window_bg": "#0E0F11", "dock_bg": "#0E0F11", "text": "#E6E8EB", "text_dim": "#8D939A", "accent": "#FF5B1F", "danger": "#F05252"}}),
-    "oled": ("standard", {{"window_bg": "#000000", "dock_bg": "#000000", "text": "#E0E2E6", "text_dim": "#7A8088", "accent": "#FF5B1F", "danger": "#F05252"}}),
-    "studio": ("standard", {{"window_bg": "#141312", "dock_bg": "#141312", "text": "#EAE6E1", "text_dim": "#8F8981", "accent": "#E59934", "danger": "#F05252"}}),
-    "glacier": ("standard", {{"window_bg": "#0B0E14", "dock_bg": "#0B0E14", "text": "#ECF2FA", "text_dim": "#8695AB", "accent": "#38BDF8", "danger": "#F05252"}}),
-    "daylight": ("standard", {{"window_bg": "#F5F6F8", "dock_bg": "#FFFFFF", "text": "#16181D", "text_dim": "#5C6472", "accent": "#D9480F", "danger": "#DC2626"}}),
-    "paper": ("standard", {{"window_bg": "#EFECE6", "dock_bg": "#F8F6F1", "text": "#1E1B18", "text_dim": "#625C54", "accent": "#B45309", "danger": "#C81E1E"}}),
-    "example.cinema-ui": ("floating", {{"window_bg": "#161310", "dock_bg": "#1E1813EB", "text": "#F4EEE5", "text_dim": "#8D939A", "accent": "#E7AB55", "danger": "#F87171"}}),
-    "example.daylight-studio": ("standard", {{"window_bg": "#F7F8FA", "dock_bg": "#FFFFFF", "text": "#14181F", "text_dim": "#454F5E", "accent": "#B43B0A", "danger": "#DC2626"}}),
-    "example.nordic-glass": ("floating", {{"window_bg": "#0C1118", "dock_bg": "#131C28E6", "text": "#EDF4FC", "text_dim": "#A9C1DB", "accent": "#67D5FA", "danger": "#F87171"}}),
-    "example.pot-studio": ("dual_row", {{"window_bg": "#111315", "dock_bg": "#16191D", "text": "#ECEFF2", "text_dim": "#B0BAC5", "accent": "#34D399", "danger": "#F87171"}}),
+    "graphite": ("standard", {{"window_bg": "#0E0F11", "dock_bg": "#0E0F11", "text": "#E6E8EB", "text_dim": "#8D939A", "accent": "#FF5B1F", "danger": "#F05252", "line": "#2A2E33", "line_strong": "#3A3F46"}}),
+    "oled": ("standard", {{"window_bg": "#000000", "dock_bg": "#000000", "text": "#E0E2E6", "text_dim": "#7A8088", "accent": "#FF5B1F", "danger": "#F05252", "line": "#242830", "line_strong": "#343A45"}}),
+    "studio": ("standard", {{"window_bg": "#141312", "dock_bg": "#141312", "text": "#EAE6E1", "text_dim": "#8F8981", "accent": "#E59934", "danger": "#F05252", "line": "#36322E", "line_strong": "#4A453F"}}),
+    "glacier": ("standard", {{"window_bg": "#0B0E14", "dock_bg": "#0B0E14", "text": "#ECF2FA", "text_dim": "#8695AB", "accent": "#38BDF8", "danger": "#F05252", "line": "#263145", "line_strong": "#374661"}}),
+    "daylight": ("standard", {{"window_bg": "#F5F6F8", "dock_bg": "#FFFFFF", "text": "#16181D", "text_dim": "#5C6472", "accent": "#D9480F", "danger": "#DC2626", "line": "#D8DCE3", "line_strong": "#BFC6D1"}}),
+    "paper": ("standard", {{"window_bg": "#EFECE6", "dock_bg": "#F8F6F1", "text": "#1E1B18", "text_dim": "#625C54", "accent": "#B45309", "danger": "#C81E1E", "line": "#D0C9BD", "line_strong": "#B8B0A2"}}),
+    "example.cinema-ui": ("floating", {{"window_bg": "#161310", "dock_bg": "#1E1813EB", "text": "#F4EEE5", "text_dim": "#8D939A", "accent": "#E7AB55", "danger": "#F87171", "line": "#2E251E", "line_strong": "#473A2F"}}),
+    "example.daylight-studio": ("standard", {{"window_bg": "#F7F8FA", "dock_bg": "#FFFFFF", "text": "#14181F", "text_dim": "#454F5E", "accent": "#B43B0A", "danger": "#DC2626", "line": "#C4CCD8", "line_strong": "#9AA5B6"}}),
+    "example.nordic-glass": ("floating", {{"window_bg": "#0C1118", "dock_bg": "#131C28E6", "text": "#EDF4FC", "text_dim": "#A9C1DB", "accent": "#67D5FA", "danger": "#F87171", "line": "#2E4059", "line_strong": "#445C7E"}}),
+    "example.pot-studio": ("dual_row", {{"window_bg": "#111315", "dock_bg": "#16191D", "text": "#ECEFF2", "text_dim": "#B0BAC5", "accent": "#34D399", "danger": "#F87171", "line": "#383F48", "line_strong": "#525B67"}}),
+    "example.slate-minimal": ("minimal", {{"window_bg": "#0B0D10", "dock_bg": "#101318E6", "text": "#ECEFF4", "text_dim": "#96A1B2", "accent": "#60A5FA", "danger": "#F87171", "line": "#00000000", "line_strong": "#00000000"}}),
 }}
 
 def write_png(path, rgb_tuple):
@@ -637,13 +802,54 @@ state = {{
     "pending_review": None,
     "watch_stats": False,
     "hovered": False,
+    "bottom_hovered": False,
+    "overlay_nodes": 0,
+    "timed_cues": 0,
     "storm": os.environ.get("MOCK_IRIS_STORM") == "1",
+    "leak_overlay": os.environ.get("MOCK_IRIS_LEAK_OVERLAY") == "1",
 }}
 
 def effective_style():
     if state["pref"] != "auto":
         return state["pref"]
     return THEMES[state["theme_id"]][0]
+
+def effective_shell():
+    eff = effective_style()
+    if eff in ("standard", "dual_row"):
+        cfg = {{
+            "minimal": False,
+            "titlebar_mode": "docked",
+            "dock_mode": "docked",
+            "hide_dividers": False,
+            "sidebar_entries": "auto",
+            "viewport_drag_window": False,
+            "dock_margin": None,
+        }}
+    elif eff == "floating":
+        cfg = {{
+            "minimal": False,
+            "titlebar_mode": "overlay_hover",
+            "dock_mode": "floating_auto_hide",
+            "hide_dividers": False,
+            "sidebar_entries": "auto",
+            "viewport_drag_window": True,
+            "dock_margin": None,
+        }}
+    else:
+        cfg = {{
+            "minimal": True,
+            "titlebar_mode": "hidden",
+            "dock_mode": "bottom_hover",
+            "hide_dividers": True,
+            "sidebar_entries": "auto",
+            "viewport_drag_window": True,
+            "dock_margin": None,
+        }}
+    if state["pref"] == "auto" and state["theme_id"] == "example.slate-minimal":
+        cfg["sidebar_entries"] = "bottom"
+        cfg["dock_margin"] = 0.0
+    return cfg
 
 def emit(msg):
     sys.stderr.write(msg + "\\n")
@@ -697,11 +903,16 @@ while True:
                 state["installed"].add(pid)
                 if pid == "example.watch-stats":
                     state["watch_stats"] = True
+                    state["overlay_nodes"] = 3
+                    state["timed_cues"] = 1
                 state["renders"] += 1
                 emit("[iris/control] key enter handled=true")
             elif arg == "secondary-alt-shift-r":
                 state["theme_id"] = "graphite"
                 state["pref"] = "auto"
+                if not state["leak_overlay"]:
+                    state["overlay_nodes"] = 0
+                    state["timed_cues"] = 0
                 state["renders"] += 1
                 emit("[iris/control] key secondary-alt-shift-r handled=true")
             elif arg == "tab":
@@ -720,11 +931,13 @@ while True:
         elif cmd == "set_chrome_style":
             state["pref"] = arg
             state["hovered"] = False
+            state["bottom_hovered"] = False
             state["renders"] += 1
             emit(f"[iris/control] set_chrome_style {{arg}} ok")
         elif cmd == "move":
             x, y = [float(v) for v in arg.split()]
             state["hovered"] = y <= 44.0
+            state["bottom_hovered"] = y >= (state["h"] - 48.0)
             emit(f"[iris/control] move {{x}} {{y}}")
         elif cmd == "snap":
             bg = THEMES[state["theme_id"]][1]["window_bg"].lstrip("#")
@@ -737,12 +950,26 @@ while True:
             if state["storm"]:
                 state["renders"] += 1
             eff = effective_style()
-            dock_vis = state["media"] is not None
-            title_vis = eff != "floating" or state["hovered"] or state["dir_open"]
+            sh = effective_shell()
             w, h = state["w"], state["h"]
-            dock_h = 68.0 if eff == "dual_row" else 44.0
-            dock = {{"x": 0.0, "y": h - dock_h, "w": w, "h": dock_h}} if dock_vis else None
+            sb_w = 280.0
+            dock_vis = state["media"] is not None and (sh["dock_mode"] != "bottom_hover" or state["bottom_hovered"])
+            title_vis = (sh["titlebar_mode"] == "docked") or (sh["titlebar_mode"] == "overlay_hover" and (state["hovered"] or state["dir_open"]))
+            title_hidden = not title_vis
+            sb_entries_vis = state["dir_open"] and (sh["sidebar_entries"] in ("top", "bottom") or (sh["sidebar_entries"] == "auto" and sh["titlebar_mode"] == "hidden"))
+            dock_h = 68.0 if eff == "dual_row" else (36.0 if eff == "minimal" else 44.0)
+            dock_x = sb_w if state["dir_open"] else 0.0
+            dock_w = max(0.0, w - dock_x)
+            dock = {{"x": dock_x, "y": h - dock_h, "w": dock_w, "h": dock_h}} if dock_vis else None
             more = {{"x": w - 68.0, "y": h - 36.0, "w": 28.0, "h": 28.0}} if dock_vis else None
+            if title_vis:
+                settings_b = {{"x": w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0}}
+                sidebar_b = {{"x": 76.0, "y": 4.0, "w": 28.0, "h": 28.0}}
+                app_menu_b = None
+            else:
+                settings_b = ({{"x": sb_w - 34.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
+                sidebar_b = ({{"x": dock_x + 10.0, "y": h - dock_h + 4.0, "w": 28.0, "h": 28.0}} if dock_vis else None)
+                app_menu_b = ({{"x": 6.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
             payload = {{
                 "theme_id": state["theme_id"],
                 "chrome_style_pref": state["pref"],
@@ -753,19 +980,34 @@ while True:
                 "chrome_visible": True,
                 "renders": state["renders"],
                 "window": {{"w": w, "h": h}},
+                "shell": {{
+                    "minimal": sh["minimal"],
+                    "titlebar_mode": sh["titlebar_mode"],
+                    "titlebar_hidden": title_hidden,
+                    "titlebar_visible": title_vis,
+                    "dock_mode": sh["dock_mode"],
+                    "hide_dividers": sh["hide_dividers"],
+                    "sidebar_entries": sh["sidebar_entries"],
+                    "sidebar_entries_visible": sb_entries_vis,
+                    "viewport_drag_window": sh["viewport_drag_window"],
+                    "effective_sidebar_width": sb_w,
+                    "floating_dock_max_width": None,
+                    "dock_margin": sh["dock_margin"],
+                }},
                 "colors": THEMES[state["theme_id"]][1],
                 "bounds": {{
-                    "settings": ({{"x": w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0}} if title_vis else None),
-                    "sidebar_toggle": ({{"x": 76.0, "y": 4.0, "w": 28.0, "h": 28.0}} if title_vis else None),
+                    "settings": settings_b,
+                    "sidebar_toggle": sidebar_b,
                     "dock": dock,
                     "more_menu": more,
+                    "app_menu": app_menu_b,
                 }},
                 "plugins": {{
                     "toolbar_total": 2 if state["watch_stats"] else 0,
                     "toolbar_visible": 2 if state["watch_stats"] else 0,
                     "status_total": 1 if state["watch_stats"] else 0,
-                    "overlay_nodes": 0,
-                    "timed_cues": 0,
+                    "overlay_nodes": state["overlay_nodes"],
+                    "timed_cues": state["timed_cues"],
                 }},
             }}
             emit("[iris/control] ui_json " + json.dumps(payload, separators=(",", ":")))
@@ -825,13 +1067,53 @@ class EndToEndMockIpcTests(unittest.TestCase):
             data = json.loads(report_ok.read_text(encoding="utf-8"))
             self.assertEqual(code, 0, msg=f"unexpected failures: {data.get('failures')}")
             self.assertTrue(data["ok"])
-            self.assertEqual(data["stages"]["matrix_sweep"]["total"], 120)
-            self.assertEqual(data["stages"]["matrix_sweep"]["passed"], 120)
+            self.assertEqual(data["stages"]["matrix_sweep"]["total"], 165)
+            self.assertEqual(data["stages"]["matrix_sweep"]["passed"], 165)
+            self.assertTrue(data["stages"]["minimal_shell"]["ok"])
+            self.assertEqual(data["stages"]["minimal_shell"]["theme_id"], "example.slate-minimal")
             self.assertTrue(data["stages"]["reset_appearance"]["ok"])
             self.assertEqual(data["stages"]["reset_appearance"]["metrics"]["baseline_vs_restored_mad"], 0.0)
             self.assertGreater(data["stages"]["reset_appearance"]["metrics"]["baseline_vs_changed_mad"], 100.0)
             self.assertTrue(data["stages"]["plugins_and_idle"]["watch_stats_loaded"])
             self.assertEqual(data["stages"]["plugins_and_idle"]["renders_delta"], 0)
+
+            # Verify a leaked overlay after ResetAppearance causes exit code 1 with clear diagnostics.
+            report_leak = root / "report-leak.json"
+            old_leak = os.environ.get("MOCK_IRIS_LEAK_OVERLAY")
+            os.environ["MOCK_IRIS_LEAK_OVERLAY"] = "1"
+            try:
+                out_leak = io.StringIO()
+                with contextlib.redirect_stdout(out_leak):
+                    leak_code = harness.main(
+                        [
+                            "--bin",
+                            str(fake_bin),
+                            "--plugins-dir",
+                            str(plugins_dir),
+                            "--output-report",
+                            str(report_leak),
+                            "--skip-snap",
+                            "--idle-wait",
+                            "0.05",
+                            "--settle-ms",
+                            "0",
+                            "--timeout",
+                            "10",
+                        ]
+                    )
+            finally:
+                if old_leak is None:
+                    os.environ.pop("MOCK_IRIS_LEAK_OVERLAY", None)
+                else:
+                    os.environ["MOCK_IRIS_LEAK_OVERLAY"] = old_leak
+
+            leak_data = json.loads(report_leak.read_text(encoding="utf-8"))
+            self.assertEqual(leak_code, 1)
+            self.assertFalse(leak_data["ok"])
+            self.assertTrue(
+                any("overlay_nodes" in msg for msg in leak_data["failures"]),
+                msg=leak_data["failures"],
+            )
 
             # Verify a hidden-panel redraw storm causes exit code 1 with clear failure diagnostics.
             report_storm = root / "report-storm.json"
