@@ -13,8 +13,9 @@ use gpui::{
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
-use iris_core::settings::{ResolvedChromeStyle, Side};
+use iris_core::settings::Side;
 
+use super::chrome::FloatingDockGeometry;
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
@@ -317,7 +318,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chrome.fullscreen && (ev.modifiers.alt || ev.modifiers.secondary()) {
+        if !self.chrome.fullscreen
+            && !self.has_blocking_overlay()
+            && (ev.modifiers.alt || ev.modifiers.secondary())
+        {
             self.chrome.scrub.click_seq += 1;
             let vp = self.active_mut();
             vp.drag_origin = None;
@@ -337,11 +341,7 @@ impl WindowShell {
             }
             return;
         }
-        if !self.chrome.fullscreen
-            && self.frameless_titlebar_active()
-            && !ctx.zoomed
-            && !ctx.overlay
-        {
+        if self.viewport_drag_window_active() && !ctx.zoomed && !ctx.overlay {
             self.active_mut().pending_win_drag_origin = Some(ev.position);
         }
         if let Some(PointerCommand::CloseOverlay) =
@@ -472,37 +472,27 @@ fn fullscreen_name_chip(
     }
 }
 
-/// Floating dock bar overlaid on the media (centered pill in `Floating` style; full-width
-/// bottom bar in fullscreen `Standard`/`DualRow`).
-fn floating_dock_bar(style: ResolvedChromeStyle, dock_h: f32, dock: impl IntoElement) -> Div {
-    if style == ResolvedChromeStyle::Floating {
-        return div()
-            .absolute()
-            .left(px(12.))
-            .right(px(12.))
-            .bottom(px(8.))
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .max_w(px(super::controls::FLOATING_DOCK_MAX_W))
-                    .h(px(dock_h))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .child(dock),
-            );
-    }
-    div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
+/// Floating / bottom-hover dock bar overlaid on the media, honoring `dock_margin`
+/// (`0` = edge-flush) and `floating_dock_max_width` (`None` = full-width).
+fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoElement) -> Div {
+    let mut inner = div()
+        .relative()
+        .w_full()
         .h(px(dock_h))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(dock)
+        .child(dock);
+    if let Some(max_w) = geom.max_width {
+        inner = inner.max_w(px(max_w));
+    }
+    div()
+        .absolute()
+        .left(px(geom.margin_x))
+        .right(px(geom.margin_x))
+        .bottom(px(geom.margin_bottom))
+        .flex()
+        .justify_center()
+        .child(inner)
 }
 
 /// Fullscreen directory popup above the dock, on the configured side.
@@ -543,8 +533,9 @@ pub(in crate::ui) fn render_viewport(
     let fullscreen = m.chrome.fullscreen;
     let chrome_visible = m.chrome.chrome_visible;
     let cursor_shown = m.cursor_shown();
-    let style = m.app.effective_chrome_style();
-    let floating_dock = m.floating_dock_active();
+    let pres = m.shell_presentation();
+    let floating_dock = pres.dock_floating;
+    let floating_geom = pres.floating_dock;
     let dock_h = m.effective_dock_height(t);
     let has_media = session.current().is_some() || session.current_uri().is_some();
     let media_failed = has_media && session.is_failed() && !m.media_load_pending();
@@ -583,11 +574,7 @@ pub(in crate::ui) fn render_viewport(
         })
         .flatten();
     let mut card_bottom_clearance = if floating_dock && chrome_visible {
-        if style == ResolvedChromeStyle::Floating {
-            dock_h + 16.
-        } else {
-            dock_h + 8.
-        }
+        dock_h + floating_geom.margin_bottom + 8.
     } else {
         0.
     };
@@ -686,7 +673,7 @@ pub(in crate::ui) fn render_viewport(
         })
         .when(floating_dock && chrome_visible, |d| {
             d.child(floating_dock_bar(
-                style,
+                floating_geom,
                 dock_h,
                 super::controls::render_dock(model, true, window, cx),
             ))

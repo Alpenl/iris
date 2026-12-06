@@ -57,6 +57,7 @@ use gpui::{
     FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Point, Render,
     Styled, Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
 };
+use iris_api::TitlebarMode;
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome,
     PlaybackController, PlaybackView, PluginController, StartupWorkbench,
@@ -67,7 +68,7 @@ use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::player::Session;
-use iris_core::settings::{ResolvedChromeStyle, Settings, Side};
+use iris_core::settings::{Settings, Side};
 
 pub(crate) use actions::{HideApp, Quit, app_menus, rebind_keys};
 
@@ -174,7 +175,9 @@ impl WindowShell {
         let initial_tokens = ThemeTokens::of(cx);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
-            platform::sync_traffic_lights(window, true, f32::from(initial_tokens.titlebar_h));
+            let show_tl =
+                opening_fullscreen || app.effective_shell_config().titlebar != TitlebarMode::Hidden;
+            platform::sync_traffic_lights(window, show_tl, f32::from(initial_tokens.titlebar_h));
         }
         if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
             platform::set_always_on_top(window, true);
@@ -416,6 +419,10 @@ impl WindowShell {
         }
         self.sync_plugin_modal_focus(window);
         self.sync_theme_tokens(cx);
+        let init_shell = self.effective_shell_config();
+        self.chrome.last_titlebar_hidden = init_shell.titlebar == TitlebarMode::Hidden;
+        self.chrome.last_shell_sidebar_width = init_shell.sidebar_width;
+        self.chrome.startup_synced = true;
         self.app.rebuild_directory_rows();
         self.sync_favorite_scan_handle();
         self.open_paths_in(initial, Some(window), cx);
@@ -491,10 +498,10 @@ impl WindowShell {
             self.notify_ui(cx);
         }
         let t = ThemeTokens::of(cx);
-        let dock_floating = self.dock_is_visible() && self.floating_dock_active();
-        let inset = if dock_floating && self.chrome.chrome_visible {
-            let extra = if self.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-                14.
+        let pres = self.shell_presentation();
+        let inset = if pres.dock_floating && self.chrome.chrome_visible {
+            let extra = if pres.floating_dock.margin_bottom > 0. {
+                pres.floating_dock.margin_bottom + 6.
             } else {
                 8.
             };
@@ -513,7 +520,7 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn modal_scrim_top(&self, t: ThemeTokens) -> Pixels {
-        if !self.chrome.fullscreen && !self.frameless_titlebar_active() {
+        if self.shell_presentation().docked_titlebar {
             t.titlebar_h
         } else {
             px(0.)
@@ -536,11 +543,13 @@ impl WindowShell {
             && !self.has_active_modal()
             && self.overlays.popover.is_none()
             && self.overlays.context_menu.is_none()
+            && (!self.windowed_titlebar_hidden()
+                || (self.settings().directory_open
+                    && self.effective_shell_config().shows_sidebar_entries()))
     }
 
     pub(in crate::ui) fn show_overlay_titlebar(&self) -> bool {
-        !self.chrome.fullscreen
-            && self.frameless_titlebar_active()
+        self.overlay_titlebar_enabled()
             && !self.has_active_modal()
             && (self.chrome.titlebar_hover || self.app_menu_visible())
     }
@@ -580,9 +589,7 @@ impl WindowShell {
             return;
         }
         let t = ThemeTokens::of(cx);
-        let visible = self.chrome.fullscreen
-            || !self.frameless_titlebar_active()
-            || self.show_overlay_titlebar();
+        let visible = self.should_show_macos_traffic_lights();
         platform::sync_traffic_lights(window, visible, f32::from(t.titlebar_h));
     }
 
@@ -596,7 +603,15 @@ impl WindowShell {
         }
         // 1. Main-queue async turn (`dispatch_async_f` via ForegroundExecutor): runs strictly
         //    after AppKit's synchronous `windowDidResize:` calls GPUI's `move_traffic_light()`.
+        //    Follow up once after a short delay so `windowDidExitFullScreen:` cannot leave
+        //    traffic lights visible in hidden-titlebar (`Minimal`) windowed mode.
         self.chrome._traffic_lights_resync = Some(cx.spawn_in(window, async move |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sync_macos_traffic_lights(window, cx);
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.chrome._traffic_lights_resync = None;
                 this.sync_macos_traffic_lights(window, cx);
@@ -800,8 +815,7 @@ impl Render for IrisWindow {
         let t = ThemeTokens::of(cx);
         let (desired_title, show_traffic_lights, traffic_lights_epoch, needs_focus_reconcile) = {
             let m = self.model.read(cx);
-            let show_tl =
-                m.chrome.fullscreen || !m.frameless_titlebar_active() || m.show_overlay_titlebar();
+            let show_tl = m.should_show_macos_traffic_lights();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!m.has_host_consent() && m.plugins().modal().focus_pending())
                 || (m.has_host_consent() && m.text_inputs.is_any_focused(window));
@@ -884,10 +898,8 @@ impl Render for IrisWindow {
             .set(m.chrome.render_count.get().saturating_add(1));
 
         let fullscreen = m.chrome.fullscreen;
-        let frameless_tb = m.frameless_titlebar_active();
-        let dock_visible = m.dock_is_visible();
-        let floating_dock = m.floating_dock_active();
-        let dock_bottom_docked = !fullscreen && dock_visible && !floating_dock;
+        let pres = m.shell_presentation();
+        let dock_bottom_docked = !fullscreen && pres.dock_visible && !pres.dock_floating;
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
@@ -967,7 +979,7 @@ impl Render for IrisWindow {
                 .absolute()
                 .size(px(0.)),
             )
-            .when(!fullscreen && !frameless_tb, |d| {
+            .when(pres.docked_titlebar, |d| {
                 d.child(titlebar::render_titlebar(&self.model, false, window, cx))
             })
             .child({

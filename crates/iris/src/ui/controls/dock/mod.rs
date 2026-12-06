@@ -9,10 +9,10 @@ use gpui::{
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
-use iris_core::settings::ResolvedChromeStyle;
+use iris_core::settings::{ResolvedChromeStyle, Side};
 
 use super::super::WindowShell;
-use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
+use super::super::actions::{ToggleDirectory, ToggleFavorite, ToggleFullscreen, ToggleInfo};
 use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
@@ -549,6 +549,44 @@ pub(super) fn render_more_button(
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::More, w, cx);
         }));
+    anchor_wrap(slot, btn).into_any_element()
+}
+
+pub(super) fn render_dock_sidebar_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    t: ThemeTokens,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let dir_open = m.sidebar_is_visible();
+    let left_side = m.settings().directory_side == Side::Left;
+    let slot = m.chrome.probes.anchor_sidebar_toggle.clone();
+    let glyph = if left_side {
+        Icon::PanelLeft
+    } else {
+        Icon::PanelRight
+    };
+    let btn = icon_button(
+        (
+            "dock-dir",
+            usize::from(dir_open) * 2 + usize::from(!left_side),
+        ),
+        glyph,
+        dir_open,
+        t,
+    )
+    .tooltip(tip(
+        if dir_open {
+            loc.pick("收起侧栏", "Hide Sidebar")
+        } else {
+            loc.pick("展开侧栏", "Show Sidebar")
+        },
+        m.key_hint("toggle_directory"),
+    ))
+    .on_click(model_listener(model, |this, _, w, cx| {
+        this.close_app_menu();
+        this.toggle_directory(&ToggleDirectory, w, cx);
+    }));
     anchor_wrap(slot, btn).into_any_element()
 }
 

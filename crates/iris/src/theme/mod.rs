@@ -10,7 +10,7 @@ use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgba};
 use iris_api::{ControlDensity, ThemeMode, UiThemeSpec};
 use iris_core::locale::UiLocale;
 
-use self::contrast::{GuardedComponentSurfaces, guard_plugin_palette};
+use self::contrast::guard_plugin_palette;
 
 /// GPUI `Global` carrying the active resolved [`UiLocale`] for instant bilingual rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -322,6 +322,7 @@ pub(crate) struct ThemeTokens {
     pub(crate) text_dim: Rgba,
     pub(crate) text_faint: Rgba,
     pub(crate) accent: Rgba,
+    pub(crate) accent_text: Rgba,
     pub(crate) danger: Rgba,
     pub(crate) overlay: Rgba,
     pub(crate) scrim: Rgba,
@@ -377,8 +378,8 @@ impl ThemeTokens {
     }
 
     /// Resolves `base_id` merged with optional plugin [`UiThemeSpec`] overrides and
-    /// user `ui_font_scale` (`0.85`..=`1.35`), enforcing contrast floors and anti-clipping
-    /// container heights across all scale factors.
+    /// user `ui_font_scale` (`0.85`..=`1.35`), keeping `window_bg` opaque and enforcing
+    /// anti-clipping container bounds across all scale factors.
     pub(crate) fn resolve_scaled(
         base_id: &str,
         plugin_override: Option<&UiThemeSpec>,
@@ -404,7 +405,10 @@ impl ThemeTokens {
         let mut dk_h = DOCK_H;
         let mut rw_h = ROW_H;
         let mut radius = DEFAULT_CORNER_RADIUS;
+        let mut radius_md = 0.0_f32;
+        let mut radius_sm = 0.0_f32;
         let mut density_mul = 1.0_f32;
+        let mut accent_text = p.window_bg;
         let mut titlebar_bg = p.window_bg;
         let mut dock_bg = p.window_bg;
         let mut sidebar_bg = p.panel;
@@ -431,7 +435,10 @@ impl ThemeTokens {
             apply_hex_override(&mut p.overlay, spec.overlay.as_deref());
             apply_hex_override(&mut p.scrim, spec.scrim.as_deref());
 
+            guard_plugin_palette(&mut p);
+
             // Component colors default to updated base palette tokens before individual override.
+            accent_text = p.window_bg;
             titlebar_bg = p.window_bg;
             dock_bg = p.window_bg;
             sidebar_bg = p.panel;
@@ -442,6 +449,7 @@ impl ThemeTokens {
             timeline_ab = p.text;
             timeline_marker = p.accent;
 
+            apply_hex_override(&mut accent_text, spec.accent_text.as_deref());
             apply_hex_override(&mut titlebar_bg, spec.titlebar_bg.as_deref());
             apply_hex_override(&mut dock_bg, spec.dock_bg.as_deref());
             apply_hex_override(&mut sidebar_bg, spec.sidebar_bg.as_deref());
@@ -452,42 +460,20 @@ impl ThemeTokens {
             apply_hex_override(&mut timeline_ab, spec.timeline_ab.as_deref());
             apply_hex_override(&mut timeline_marker, spec.timeline_marker.as_deref());
 
-            apply_metric_override(&mut tb_h, spec.titlebar_height, 28.0, 52.0);
-            apply_metric_override(&mut dk_h, spec.dock_height, 32.0, 64.0);
-            apply_metric_override(&mut rw_h, spec.row_height, 22.0, 40.0);
-            apply_metric_override(&mut radius, spec.corner_radius, 0.0, 14.0);
+            apply_metric_override(&mut tb_h, spec.titlebar_height, 20.0, 96.0);
+            apply_metric_override(&mut dk_h, spec.dock_height, 28.0, 120.0);
+            apply_metric_override(&mut rw_h, spec.row_height, 18.0, 72.0);
+            apply_metric_override(&mut radius, spec.corner_radius, 0.0, 32.0);
+            radius_md = (radius * 0.65).round().clamp(0.0, 32.0);
+            radius_sm = (radius * 0.40).round().clamp(0.0, 32.0);
+            apply_metric_override(&mut radius_md, spec.corner_radius_md, 0.0, 32.0);
+            apply_metric_override(&mut radius_sm, spec.corner_radius_sm, 0.0, 32.0);
             if let Some(density) = spec.density {
                 density_mul = match density {
                     ControlDensity::Compact => 0.90,
                     ControlDensity::Standard => 1.0,
                     ControlDensity::Comfortable => 1.12,
                 };
-            }
-
-            guard_plugin_palette(
-                base_id,
-                &mut p,
-                GuardedComponentSurfaces {
-                    titlebar_bg: &mut titlebar_bg,
-                    dock_bg: &mut dock_bg,
-                    sidebar_bg: &mut sidebar_bg,
-                    card_bg: &mut card_bg,
-                },
-            );
-            if spec.timeline_track.is_none() {
-                timeline_track = p.line;
-            }
-            if spec.timeline_buffer.is_none() {
-                timeline_buffer = p.line_strong;
-            }
-            if spec.timeline_fill.is_none() {
-                timeline_fill = p.accent;
-            }
-            if spec.timeline_ab.is_none() {
-                timeline_ab = p.text;
-            }
-            if spec.timeline_marker.is_none() {
-                timeline_marker = p.accent;
             }
         }
 
@@ -497,19 +483,19 @@ impl ThemeTokens {
         let text_lg = px((13. * s).round());
         let control_h_sm = px((24. * s * density_mul).round().max(20.));
         let control_h_md = px((28. * s * density_mul).round().max(24.));
-        let min_line_h = (f32::from(text_md) * 1.8).ceil();
+        let text_md_f = f32::from(text_md);
         let tb_h = (tb_h * s * density_mul)
             .round()
-            .max(min_line_h + 6.)
-            .clamp(28., (52. * s * density_mul).ceil());
+            .max(text_md_f + 6.)
+            .clamp(20., (96. * s * density_mul).ceil().max(20.));
         let dk_h = (dk_h * s * density_mul)
             .round()
-            .max(min_line_h + 8.)
-            .clamp(32., (64. * s * density_mul).ceil());
+            .max(text_md_f + 10.)
+            .clamp(28., (120. * s * density_mul).ceil().max(28.));
         let rw_h = (rw_h * s * density_mul)
             .round()
-            .max(min_line_h)
-            .clamp(22., (40. * s * density_mul).ceil());
+            .max(text_md_f + 4.)
+            .clamp(18., (72. * s * density_mul).ceil().max(18.));
 
         Self {
             window_bg: rgba(p.window_bg),
@@ -523,6 +509,7 @@ impl ThemeTokens {
             text_dim: rgba(p.text_dim),
             text_faint: rgba(p.text_faint),
             accent: rgba(p.accent),
+            accent_text: rgba(accent_text),
             danger: rgba(p.danger),
             overlay: rgba(p.overlay),
             scrim: rgba(p.scrim),
@@ -535,9 +522,9 @@ impl ThemeTokens {
             timeline_fill: rgba(timeline_fill),
             timeline_ab: rgba(timeline_ab),
             timeline_marker: rgba(timeline_marker),
-            radius_lg: px(radius.clamp(0.0, 14.0)),
-            radius_md: px(radius.clamp(0.0, 6.0)),
-            radius_sm: px(radius.clamp(0.0, 3.0)),
+            radius_lg: px(radius.clamp(0.0, 32.0)),
+            radius_md: px(radius_md.clamp(0.0, 32.0)),
+            radius_sm: px(radius_sm.clamp(0.0, 32.0)),
             titlebar_h: px(tb_h),
             dock_h: px(dk_h),
             row_h: px(rw_h),
@@ -606,10 +593,7 @@ mod tests {
     use iris_api::UiThemeSpec;
     use iris_api::v2::Manifest;
 
-    use super::contrast::{
-        MIN_BRAND_CONTRAST, MIN_DIM_CONTRAST, MIN_FAINT_CONTRAST, MIN_TEXT_CONTRAST, contrast,
-        relative_luminance,
-    };
+    use super::contrast::{MIN_BRAND_CONTRAST, contrast, relative_luminance};
     use super::{
         BUILTIN_THEMES, DOCK_H, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens, parse_hex_rgba,
     };
@@ -660,6 +644,7 @@ mod tests {
         assert_eq!(g.text_dim, rgba(0x8D939AFF));
         assert_eq!(g.text_faint, rgba(0x676D75FF));
         assert_eq!(g.accent, rgba(0xFF5B1FFF));
+        assert_eq!(g.accent_text, g.window_bg);
         assert_eq!(g.danger, rgba(0xF05252FF));
         assert_eq!(g.overlay, rgba(0x15171AE6));
         assert_eq!(g.scrim, rgba(0x00000099));
@@ -772,10 +757,12 @@ mod tests {
     }
 
     #[test]
-    fn clamps_extreme_and_non_finite_metrics_table_driven() {
+    fn clamps_extreme_and_non_finite_metrics_with_proportional_and_override_radii() {
         let cases = [
-            (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 28.0, 32.0, 22.0),
-            (999.0, 999.0, 999.0, 999.0, 14.0, 6.0, 3.0, 52.0, 64.0, 40.0),
+            (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 20.0, 28.0, 18.0),
+            (
+                999.0, 999.0, 999.0, 999.0, 32.0, 21.0, 13.0, 96.0, 120.0, 72.0,
+            ),
             (
                 f32::NAN,
                 f32::NAN,
@@ -788,7 +775,8 @@ mod tests {
                 DOCK_H,
                 ROW_H,
             ),
-            (5.0, 40.0, 48.0, 30.0, 5.0, 5.0, 3.0, 40.0, 48.0, 30.0),
+            (12.0, 40.0, 48.0, 30.0, 12.0, 8.0, 5.0, 40.0, 48.0, 30.0),
+            (20.0, 24.0, 30.0, 20.0, 20.0, 13.0, 8.0, 24.0, 30.0, 20.0),
         ];
         for (r, tb, dk, rw, exp_lg, exp_md, exp_sm, exp_tb, exp_dk, exp_rw) in cases {
             let spec = UiThemeSpec {
@@ -808,50 +796,75 @@ mod tests {
             assert_eq!(t.dock_h, px(exp_dk));
             assert_eq!(t.row_h, px(exp_rw));
         }
+
+        // Explicit sub-radius overrides win over proportional derivation and clamp to 0..=32.
+        let explicit = UiThemeSpec {
+            corner_radius: Some(16.0),
+            corner_radius_md: Some(12.0),
+            corner_radius_sm: Some(6.0),
+            ..Default::default()
+        };
+        let t = ThemeTokens::resolve("graphite", Some(&explicit));
+        assert_eq!(t.radius_lg, px(16.0));
+        assert_eq!(t.radius_md, px(12.0));
+        assert_eq!(t.radius_sm, px(6.0));
+
+        // Non-finite sub-radius overrides fall back cleanly to proportional values.
+        let non_finite = UiThemeSpec {
+            corner_radius: Some(20.0),
+            corner_radius_md: Some(f32::NAN),
+            corner_radius_sm: Some(f32::INFINITY),
+            ..Default::default()
+        };
+        let t_nf = ThemeTokens::resolve("graphite", Some(&non_finite));
+        assert_eq!(t_nf.radius_lg, px(20.0));
+        assert_eq!(t_nf.radius_md, px(13.0));
+        assert_eq!(t_nf.radius_sm, px(8.0));
     }
 
     #[test]
-    fn conflicting_or_transparent_theme_colors_preserve_layered_contrast_and_red_danger() {
-        for (window, panel) in [("#00000000", "#FFFFFF"), ("#FFFFFF00", "#000000")] {
-            let spec = UiThemeSpec {
-                window_bg: Some(window.into()),
-                panel: Some(panel.into()),
-                hover: Some(panel.into()),
-                selected: Some(panel.into()),
-                overlay: Some("#00000000".into()),
-                dock_bg: Some("#11223320".into()),
-                text: Some("#FFFFFF00".into()),
-                text_muted: Some("#00000000".into()),
-                text_dim: Some("#FFFFFF00".into()),
-                text_faint: Some("#FFFFFF00".into()),
-                accent: Some("#FFFFFF00".into()),
-                danger: Some("#440000FF".into()),
-                ..Default::default()
-            };
-            let resolved = ThemeTokens::resolve("graphite", Some(&spec));
-            assert_eq!(resolved.window_bg.a, 1.);
-            assert!(resolved.dock_bg.a >= 0.78);
-            assert!(resolved.danger.r > resolved.danger.g && resolved.danger.r > resolved.danger.b);
-            for (fg, min_cr) in [
-                (resolved.text, MIN_TEXT_CONTRAST),
-                (resolved.text_muted, MIN_TEXT_CONTRAST),
-                (resolved.text_dim, MIN_DIM_CONTRAST),
-                (resolved.text_faint, MIN_FAINT_CONTRAST),
-                (resolved.accent, MIN_BRAND_CONTRAST),
-                (resolved.danger, MIN_BRAND_CONTRAST),
-            ] {
-                assert!(fg.a >= 0.9);
-                for bg in [
-                    resolved.window_bg,
-                    resolved.panel,
-                    resolved.hover,
-                    resolved.selected,
-                    resolved.overlay,
-                ] {
-                    assert!(contrast(fg, bg) >= min_cr);
-                }
-            }
-        }
+    fn plugin_palette_preserves_borderless_translucent_and_accent_text_with_opaque_window_bg() {
+        let spec = UiThemeSpec {
+            window_bg: Some("#10121600".into()),
+            panel: Some("#151820CC".into()),
+            line: Some("#00000000".into()),
+            line_strong: Some("#FFFFFF0D".into()),
+            dock_bg: Some("#10121640".into()),
+            overlay: Some("#10121666".into()),
+            scrim: Some("#00000018".into()),
+            accent: Some("#C7D2FE".into()),
+            accent_text: Some("#0B0C0E".into()),
+            danger: Some("#7F1D1D".into()),
+            text: Some("#D4D8E0".into()),
+            text_muted: Some("#9AA3B2".into()),
+            text_dim: Some("#6B7280".into()),
+            text_faint: Some("#4B5563".into()),
+            ..Default::default()
+        };
+        let resolved = ThemeTokens::resolve("graphite", Some(&spec));
+        // Hard crash/video-layer safety: window_bg alpha is always forced opaque.
+        assert_eq!(resolved.window_bg, rgba(0x101216FF));
+        assert_eq!(resolved.window_bg.a, 1.0);
+        // Zero aesthetic policing: borderless dividers, translucent surfaces, custom brand & accent_text stay verbatim.
+        assert_eq!(resolved.panel, rgba(0x151820CC));
+        assert_eq!(resolved.line, rgba(0x00000000));
+        assert_eq!(resolved.line_strong, rgba(0xFFFFFF0D));
+        assert_eq!(resolved.dock_bg, rgba(0x10121640));
+        assert_eq!(resolved.overlay, rgba(0x10121666));
+        assert_eq!(resolved.scrim, rgba(0x00000018));
+        assert_eq!(resolved.accent, rgba(0xC7D2FEFF));
+        assert_eq!(resolved.accent_text, rgba(0x0B0C0EFF));
+        assert_eq!(resolved.danger, rgba(0x7F1D1DFF));
+        assert_eq!(resolved.timeline_track, rgba(0x00000000));
+
+        // Omitting `accent_text` defaults cleanly to opaque `window_bg`.
+        let no_accent_text = UiThemeSpec {
+            window_bg: Some("#14161A00".into()),
+            ..Default::default()
+        };
+        let resolved_default = ThemeTokens::resolve("graphite", Some(&no_accent_text));
+        assert_eq!(resolved_default.window_bg, rgba(0x14161AFF));
+        assert_eq!(resolved_default.accent_text, rgba(0x14161AFF));
     }
 
     #[test]

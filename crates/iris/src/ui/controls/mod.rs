@@ -73,29 +73,20 @@ impl WindowShell {
         }
     }
 
-    /// Dock is completely hidden when no media is loaded (empty state).
+    /// Dock is hidden when no media is loaded (empty state) OR `DockMode::Hidden` is active.
     pub(in crate::ui) fn dock_is_visible(&self) -> bool {
-        self.playback_view().kind().is_some()
+        self.shell_presentation().dock_visible
     }
 
-    /// Floating dock overlay is active during fullscreen or `Floating` chrome style (when media exists).
+    /// Floating / bottom-hover dock overlay is active during fullscreen or `FloatingAutoHide` / `BottomHover`.
     pub(in crate::ui) fn floating_dock_active(&self) -> bool {
-        self.dock_is_visible()
-            && (self.chrome.fullscreen
-                || self.app.effective_chrome_style() == ResolvedChromeStyle::Floating)
-    }
-
-    /// Frameless hover-reveal titlebar is ONLY active in windowed `Floating` style while sidebar is
-    /// collapsed and media is playing — when `dir_open == true`, the titlebar docks in normal flow
-    /// so it never occludes sidebar tabs.
-    pub(in crate::ui) fn frameless_titlebar_active(&self) -> bool {
-        !self.chrome.fullscreen
-            && self.app.effective_chrome_style() == ResolvedChromeStyle::Floating
-            && !self.settings().directory_open
-            && self.dock_is_visible()
+        self.shell_presentation().dock_floating
     }
 
     pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
+        if !self.dock_is_visible() {
+            return 0.;
+        }
         let Some(kind) = self.playback_view().kind() else {
             return 0.;
         };
@@ -121,17 +112,15 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn dock_available_width(&self, window: &Window) -> f32 {
-        let total = f32::from(window.viewport_size().width);
-        let base = if !self.chrome.fullscreen && self.settings().directory_open {
-            (total - self.settings().directory_width).max(0.)
-        } else {
-            total
-        };
-        if self.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-            (base - 24.).clamp(0., FLOATING_DOCK_MAX_W)
-        } else {
-            base
-        }
+        let pres = self.shell_presentation();
+        super::chrome::compute_dock_available_width(
+            f32::from(window.viewport_size().width),
+            self.chrome.fullscreen,
+            self.settings().directory_open,
+            self.effective_sidebar_width(),
+            pres.dock_floating,
+            pres.floating_dock,
+        )
     }
 
     pub(in crate::ui) fn current_dock_visibility(&self, window: &Window) -> Option<DockVisibility> {
@@ -168,8 +157,10 @@ pub(in crate::ui) fn render_dock(
     } else {
         8.
     };
+    let pres = m.shell_presentation();
     let gap_x = if vis.compact { 2. } else { 4. };
-    let capsule = floating && style == ResolvedChromeStyle::Floating;
+    let capsule = floating && pres.floating_dock.capsule;
+    let hide_dividers = pres.hide_dividers;
     let dock_slot = m.chrome.probes.dock_bounds.clone();
 
     let controls_children = dock::render_dock_controls_row(model, kind, style, vis, window, cx);
@@ -198,7 +189,10 @@ pub(in crate::ui) fn render_dock(
                 .child(timeline::render_timeline_inline(model, false, t, cx))
                 .into_any_element(),
         )
-    } else if style == ResolvedChromeStyle::Floating {
+    } else if matches!(
+        style,
+        ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
+    ) {
         Some(dock::render_floating_timeline_row(model, t, cx))
     } else {
         None
@@ -222,16 +216,19 @@ pub(in crate::ui) fn render_dock(
         .when(capsule, |d| {
             d.rounded(t.radius_lg)
                 .bg(floating_bg)
-                .border_1()
-                .border_color(t.line_strong)
+                .when(!hide_dividers, |d| d.border_1().border_color(t.line_strong))
         })
         .when(floating && !capsule, |d| {
             d.bg(floating_bg)
-                .when(!show_seam_timeline, |d| d.border_t_1().border_color(t.line))
+                .when(!show_seam_timeline && !hide_dividers, |d| {
+                    d.border_t_1().border_color(t.line)
+                })
         })
         .when(!floating, |d| {
             d.bg(t.dock_bg)
-                .when(!show_seam_timeline, |d| d.border_t_1().border_color(t.line))
+                .when(!show_seam_timeline && !hide_dividers, |d| {
+                    d.border_t_1().border_color(t.line)
+                })
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(

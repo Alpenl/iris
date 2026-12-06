@@ -6,7 +6,7 @@ use gpui::{
 };
 use iris_core::library::Kind;
 use iris_core::player::{TrackKind, format_time};
-use iris_core::settings::ResolvedChromeStyle;
+use iris_core::settings::{ResolvedChromeStyle, Side};
 
 use super::super::super::WindowShell;
 use super::super::super::actions::{
@@ -24,8 +24,8 @@ use super::super::fields::{
 };
 use super::super::{anchor_wrap, render_volume};
 use super::{
-    DockToken, DockVisibility, render_favorite_button, render_fullscreen_button,
-    render_info_button, render_more_button, render_time_readout,
+    DockToken, DockVisibility, render_dock_sidebar_button, render_favorite_button,
+    render_fullscreen_button, render_info_button, render_more_button, render_time_readout,
 };
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -43,7 +43,14 @@ pub(super) fn build_av_tokens(
     let session = m.playback_view();
     let state = session.state();
     let dual_video = vis.show_dual_extras;
-    let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(22);
+    let show_dock_sidebar = m.windowed_titlebar_hidden();
+    let dir_side = m.settings().directory_side;
+    let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(24);
+
+    if show_dock_sidebar && dir_side == Side::Left {
+        toks.push(DockToken::Item(render_dock_sidebar_button(model, m, t)));
+        toks.push(DockToken::Separator);
+    }
 
     toks.push(DockToken::Item(
         step_button(model, "prev", -1, t, cx).into_any_element(),
@@ -85,7 +92,10 @@ pub(super) fn build_av_tokens(
         ));
     }
 
-    if style != ResolvedChromeStyle::Floating {
+    if !matches!(
+        style,
+        ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
+    ) {
         toks.push(DockToken::Item(render_time_readout(
             model,
             m,
@@ -283,6 +293,9 @@ pub(super) fn build_av_tokens(
 
     toks.push(DockToken::Separator);
     toks.push(DockToken::Item(render_more_button(model, m, kind, t)));
+    if show_dock_sidebar && dir_side == Side::Right {
+        toks.push(DockToken::Item(render_dock_sidebar_button(model, m, t)));
+    }
     toks.push(DockToken::Item(render_fullscreen_button(model, m, t)));
     toks
 }
@@ -299,7 +312,14 @@ pub(super) fn build_photo_tokens(
     let session = m.playback_view();
     let state = session.state();
     let cur_uri = session.current_media_uri();
-    let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(18);
+    let show_dock_sidebar = m.windowed_titlebar_hidden();
+    let dir_side = m.settings().directory_side;
+    let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(20);
+
+    if show_dock_sidebar && dir_side == Side::Left {
+        toks.push(DockToken::Item(render_dock_sidebar_button(model, m, t)));
+        toks.push(DockToken::Separator);
+    }
 
     toks.push(DockToken::Item(
         step_button(model, "prev", -1, t, cx).into_any_element(),
@@ -507,6 +527,9 @@ pub(super) fn build_photo_tokens(
         Kind::Photo,
         t,
     )));
+    if show_dock_sidebar && dir_side == Side::Right {
+        toks.push(DockToken::Item(render_dock_sidebar_button(model, m, t)));
+    }
     toks.push(DockToken::Item(render_fullscreen_button(model, m, t)));
     toks
 }

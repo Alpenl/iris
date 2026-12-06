@@ -9,6 +9,7 @@ use gpui::{
     ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
+use iris_api::DockMode;
 use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
@@ -27,7 +28,7 @@ use super::nav::ListCursor;
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::platform::reveal_in_file_manager_label;
+use crate::platform::{self, reveal_in_file_manager_label};
 use crate::theme::ThemeTokens;
 
 #[derive(Clone, Debug)]
@@ -70,6 +71,9 @@ enum ContextAction {
     },
     OpenSettings,
     ResetAppearance,
+    MinimizeWindow,
+    ToggleMaximize,
+    Quit,
     MediaOpen {
         uri: MediaUri,
         title: String,
@@ -140,7 +144,12 @@ pub(super) fn render_context_menu(
     const MENU_W: f32 = 236.;
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let entries = build_context_entries(m, &menu.target, cx.can_select_mixed_files_and_dirs());
+    let entries = build_context_entries(
+        m,
+        &menu.target,
+        cx.can_select_mixed_files_and_dirs(),
+        platform::is_window_maximized(window),
+    );
     let focused_ix = m
         .overlays
         .context_menu_index
@@ -242,6 +251,7 @@ fn build_context_entries(
     m: &WindowShell,
     target: &ContextTarget,
     can_select_mixed: bool,
+    window_maximized: bool,
 ) -> Vec<ContextEntry> {
     let mut entries = match target {
         ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed),
@@ -285,8 +295,13 @@ fn build_context_entries(
                 ));
             }
         }
-        // Escape guardrails: Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu.
+        // Escape guardrails: Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu;
+        // on Windows when titlebar is hidden, also expose window controls & Quit as escape entries.
         let loc = m.ui_locale();
+        let pres = m.shell_presentation();
+        let non_standard_shell = pres.windowed_titlebar_hidden
+            || pres.overlay_titlebar_enabled
+            || m.effective_shell_config().dock == DockMode::Hidden;
         entries.push(ContextEntry::Divider);
         entries.push(ContextEntry::item(
             "cm-vp-settings",
@@ -300,10 +315,45 @@ fn build_context_entries(
             "cm-vp-reset-ui",
             Some(Icon::Sliders),
             super::strings::chrome::reset_appearance_label(loc),
-            None,
-            m.frameless_titlebar_active(),
+            m.key_hint("reset_appearance"),
+            non_standard_shell,
             ContextAction::ResetAppearance,
         ));
+        if !platform::IS_MACOS && pres.windowed_titlebar_hidden {
+            entries.push(ContextEntry::Divider);
+            entries.push(ContextEntry::item(
+                "cm-vp-minimize",
+                Some(Icon::Minimize),
+                loc.pick("最小化", "Minimize"),
+                None,
+                false,
+                ContextAction::MinimizeWindow,
+            ));
+            entries.push(ContextEntry::item(
+                "cm-vp-maximize",
+                Some(if window_maximized {
+                    Icon::Restore
+                } else {
+                    Icon::Maximize
+                }),
+                if window_maximized {
+                    loc.pick("还原窗口", "Restore Window")
+                } else {
+                    loc.pick("最大化", "Maximize")
+                },
+                None,
+                false,
+                ContextAction::ToggleMaximize,
+            ));
+            entries.push(ContextEntry::item(
+                "cm-vp-quit",
+                Some(Icon::Close),
+                super::strings::actions::action_title(loc, "quit"),
+                m.key_hint("quit"),
+                false,
+                ContextAction::Quit,
+            ));
+        }
     }
 
     entries
@@ -623,7 +673,12 @@ impl WindowShell {
         let Some(menu) = self.overlays.context_menu.as_ref() else {
             return false;
         };
-        let entries = build_context_entries(self, &menu.target, can_select_mixed);
+        let entries = build_context_entries(
+            self,
+            &menu.target,
+            can_select_mixed,
+            platform::is_window_maximized(window),
+        );
         let len = entries.len();
         match key {
             "up" | "down" => {
@@ -745,6 +800,17 @@ impl WindowShell {
             }
             ContextAction::ResetAppearance => {
                 self.reset_appearance(w, cx);
+            }
+            ContextAction::MinimizeWindow => {
+                w.minimize_window();
+                self.notify_ui(cx);
+            }
+            ContextAction::ToggleMaximize => {
+                platform::toggle_maximize(w);
+                self.notify_ui(cx);
+            }
+            ContextAction::Quit => {
+                cx.quit();
             }
             ContextAction::MediaOpen {
                 uri,
