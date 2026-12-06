@@ -53,9 +53,9 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
-    App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
-    InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Point, Render, Styled,
-    Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
+    AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
+    FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Point, Render,
+    Styled, Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome,
@@ -84,6 +84,7 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
 pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) app: AppModel,
+    window_handle: AnyWindowHandle,
     focus: FocusHandle,
     viewport: Viewport,
     catalog_ui: CatalogUiState,
@@ -220,17 +221,6 @@ impl WindowShell {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_window_and_viewport(window, cx);
-                this.notify_ui(cx);
-            }),
-            cx.observe_window_appearance(window, |this, window, cx| {
-                if !platform::IS_MACOS {
-                    cx.spawn_in(window, async move |_, cx| {
-                        let _ = cx.update(|window, cx| {
-                            platform::sync_window_appearance(window, ThemeTokens::of(cx).is_dark());
-                        });
-                    })
-                    .detach();
-                }
                 this.notify_ui(cx);
             }),
             cx.on_focus_out(&text_inputs.form_focus, window, |this, _, window, cx| {
@@ -390,9 +380,11 @@ impl WindowShell {
         }
 
         let initial_scale = window.scale_factor() as f64;
+        let window_handle = window.window_handle();
 
         Self {
             app,
+            window_handle,
             focus,
             viewport: Viewport::new(video),
             catalog_ui: CatalogUiState::default(),
@@ -426,7 +418,7 @@ impl WindowShell {
         self.sync_theme_tokens(cx);
         self.app.rebuild_directory_rows();
         self.sync_favorite_scan_handle();
-        self.open_paths(initial, cx);
+        self.open_paths_in(initial, Some(window), cx);
         self.sync_view_timer(cx);
         self.sync_window_and_viewport(window, cx);
         self.start_updater_schedule(cx);
@@ -528,6 +520,15 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn close_app_menu(&mut self) {
+        self.app_menu_open = false;
+        self.overlays.app_menu_index = None;
+    }
+
+    fn has_stale_app_menu(&self) -> bool {
+        self.app_menu_open && !self.app_menu_visible()
+    }
+
     pub(in crate::ui) fn app_menu_visible(&self) -> bool {
         !platform::IS_MACOS
             && self.app_menu_open
@@ -541,7 +542,6 @@ impl WindowShell {
         !self.chrome.fullscreen
             && self.frameless_titlebar_active()
             && !self.has_active_modal()
-            && self.overlays.context_menu.is_none()
             && (self.chrome.titlebar_hover || self.chrome.chrome_visible || self.app_menu_visible())
     }
 
@@ -586,14 +586,39 @@ impl WindowShell {
         platform::sync_traffic_lights(window, visible, f32::from(t.titlebar_h));
     }
 
+    fn schedule_macos_traffic_lights_resync(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !platform::IS_MACOS {
+            return;
+        }
+        // 1. Main-queue async turn (`dispatch_async_f` via ForegroundExecutor): runs strictly
+        //    after AppKit's synchronous `windowDidResize:` calls GPUI's `move_traffic_light()`.
+        self.chrome._traffic_lights_resync = Some(cx.spawn_in(window, async move |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.chrome._traffic_lights_resync = None;
+                this.sync_macos_traffic_lights(window, cx);
+            });
+        }));
+        // 2. Next-frame safety net (e.g. if `NSFullScreenWindowMask` clears on the next frame).
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.sync_macos_traffic_lights(window, cx);
+            });
+        });
+    }
+
     pub(in crate::ui) fn sync_window_and_viewport(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.sync_fullscreen(window, cx);
-        if self.app_menu_open && !self.app_menu_visible() {
-            self.app_menu_open = false;
+        if self.has_stale_app_menu() {
+            self.close_app_menu();
         }
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
@@ -605,7 +630,11 @@ impl WindowShell {
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
             v.set_scale(scale);
         }
-        self.sync_macos_traffic_lights(window, cx);
+        if platform::IS_MACOS {
+            self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
+            self.sync_macos_traffic_lights(window, cx);
+            self.schedule_macos_traffic_lights_resync(window, cx);
+        }
         self.reconcile_input_focus(window, cx);
         self.sync_viewport_effects(cx);
     }
@@ -662,8 +691,9 @@ pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
     last_window_title: String,
     last_window_dark: Option<bool>,
-    last_macos_traffic_lights: Option<(bool, f32)>,
+    last_macos_traffic_lights: Option<(bool, bool, f32, u64)>,
     drag_exit_watch: Option<Task<()>>,
+    _appearance_subscription: Subscription,
 }
 
 impl IrisWindow {
@@ -681,17 +711,41 @@ impl IrisWindow {
             m.root_view = root_view;
             m.finish_startup(initial, window, cx);
         });
+        let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
+            this.last_window_dark = None;
+            if !platform::IS_MACOS {
+                // GPUI Windows calls `configure_dwm_dark_mode` right AFTER `appearance_changed`;
+                // defer invalidation + refresh onto the next loop turn so Iris re-applies its own
+                // theme polarity after GPUI's `ImmersiveColorSet` handler finishes.
+                cx.spawn_in(window, async move |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.last_window_dark = None;
+                        window.refresh();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            cx.notify();
+        });
         Self {
             model,
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
             last_macos_traffic_lights: None,
             drag_exit_watch: None,
+            _appearance_subscription: appearance_subscription,
         }
     }
 
-    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.open_paths(paths, cx));
+    pub(crate) fn open_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .update(cx, |m, cx| m.open_paths_in(paths, Some(window), cx));
     }
 }
 
@@ -718,13 +772,49 @@ pub(in crate::ui) fn build_root_key_context(
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !platform::IS_MACOS && !window.is_window_hovered() {
+            let needs_exit = {
+                let m = self.model.read(cx);
+                m.chrome.mouse_pos.is_some()
+                    || m.chrome.titlebar_hover
+                    || m.catalog_ui.hovered_queue_row.is_some()
+                    || m.catalog_ui.hovered_recent_row.is_some()
+            };
+            if needs_exit {
+                self.model
+                    .update(cx, |m, cx| m.on_window_pointer_exit(window, cx));
+            }
+        }
+        if self.model.read(cx).has_stale_app_menu() {
+            self.model.update(cx, |m, _| m.close_app_menu());
+        }
+
         let t = ThemeTokens::of(cx);
-        let (desired_title, show_traffic_lights) = {
+        let (desired_title, show_traffic_lights, traffic_lights_epoch, needs_focus_reconcile) = {
             let m = self.model.read(cx);
             let show_tl =
                 m.chrome.fullscreen || !m.frameless_titlebar_active() || m.show_overlay_titlebar();
-            (m.desired_window_title(), show_tl)
+            let reconcile = m.chrome.pending_focus_reconcile
+                || (!m.has_host_consent() && m.plugins().modal().focus_pending())
+                || (m.has_host_consent() && m.text_inputs.is_any_focused(window));
+            (
+                m.desired_window_title(),
+                show_tl,
+                m.chrome.traffic_lights_epoch,
+                reconcile,
+            )
         };
+        if needs_focus_reconcile {
+            let weak = self.model.downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.chrome.pending_focus_reconcile = false;
+                    this.sync_plugin_modal_focus(window);
+                    this.reconcile_input_focus(window, cx);
+                    this.notify_ui(cx);
+                });
+            });
+        }
         if self.last_window_title != desired_title {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
@@ -736,8 +826,14 @@ impl Render for IrisWindow {
             self.last_window_dark = Some(is_dark);
         }
         if platform::IS_MACOS {
+            platform::sync_app_menus();
             let tb_h = f32::from(t.titlebar_h);
-            let desired = (show_traffic_lights, tb_h);
+            let desired = (
+                show_traffic_lights,
+                window.is_fullscreen(),
+                tb_h,
+                traffic_lights_epoch,
+            );
             if self.last_macos_traffic_lights != Some(desired) {
                 platform::sync_traffic_lights(window, show_traffic_lights, tb_h);
                 self.last_macos_traffic_lights = Some(desired);
@@ -796,6 +892,7 @@ impl Render for IrisWindow {
 
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
+        let show_drop_overlay = has_active_drag && !m.has_active_modal();
         let drop_label = m
             .ui_locale()
             .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles");
@@ -844,8 +941,11 @@ impl Render for IrisWindow {
         actions::bind_window_actions(root, &self.model)
             .on_drop(model_listener(
                 &self.model,
-                |this, paths: &ExternalPaths, _, cx| {
-                    this.open_paths(paths.paths().to_vec(), cx);
+                |this, paths: &ExternalPaths, window, cx| {
+                    if this.has_active_modal() {
+                        return;
+                    }
+                    this.open_paths_in(paths.paths().to_vec(), Some(window), cx);
                 },
             ))
             .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
@@ -929,8 +1029,9 @@ impl Render for IrisWindow {
             .children(plugin_runtime::render_host_consent(&self.model, window, cx))
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
             .children(chrome::render_top_pill(&self.model, fullscreen, t, cx))
-            // Non-occluding drop-target affordance mounted only while a drag is active
-            .when(has_active_drag, |d| {
+            // Drop-target affordance & handler mounted above Layer 1.5 `.occlude()` overlay
+            // titlebar, suppressed whenever a modal/consent blocks drops.
+            .when(show_drop_overlay, |d| {
                 let mut tint = t.accent;
                 tint.a = 0.12;
                 d.child(
@@ -947,6 +1048,15 @@ impl Render for IrisWindow {
                         .bg(tint)
                         .opacity(0.)
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
+                        .on_drop(model_listener(
+                            &self.model,
+                            |this, paths: &ExternalPaths, window, cx| {
+                                if this.has_active_modal() {
+                                    return;
+                                }
+                                this.open_paths_in(paths.paths().to_vec(), Some(window), cx);
+                            },
+                        ))
                         .child(
                             div()
                                 .px(px(14.))

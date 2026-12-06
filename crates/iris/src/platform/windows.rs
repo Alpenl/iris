@@ -98,6 +98,12 @@ pub(super) fn known_screenshot_dir() -> Option<PathBuf> {
 
 pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
 
+pub(crate) fn sync_app_menus() {}
+
+pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
+    window.is_window_hovered()
+}
+
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmSetWindowAttribute(
@@ -131,6 +137,15 @@ pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
                 size,
             );
         }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -308,7 +323,13 @@ unsafe extern "system" fn pinch_wndproc(
                         {
                             let delta = (dist / prev_d).log2() * 1.4;
                             if delta.is_finite() && delta.abs() > 1e-4 {
-                                let scale = st.scale_factor.max(1.0);
+                                let dpi = GetDpiForWindow(hwnd);
+                                let scale = if dpi > 0 {
+                                    f64::from(dpi) / 96.0
+                                } else {
+                                    st.scale_factor
+                                }
+                                .max(1.0);
                                 let _ = st.tx.unbounded_send(PinchEvent {
                                     delta,
                                     position: [f64::from(pt.x) / scale, f64::from(pt.y) / scale],

@@ -26,6 +26,7 @@ impl WindowShell {
         self.has_active_modal()
             || self.overlays.context_menu.is_some()
             || self.overlays.popover.is_some()
+            || self.app_menu_visible()
     }
 
     pub(super) fn sidebar_is_visible(&self) -> bool {
@@ -81,7 +82,14 @@ impl WindowShell {
         );
 
         if d.close_overlays {
+            self.close_app_menu();
             self.overlays.close_all();
+        }
+        if self.has_host_consent() || self.plugins().active_modal().is_some() {
+            self.close_app_menu();
+        }
+        if self.plugins().active_modal().is_none() {
+            self.plugin_ui.active_slider_drag = None;
         }
         if d.stream_meta_cleared {
             self.overlays.close_variants_popover();
@@ -216,13 +224,25 @@ impl WindowShell {
             }
         }
 
+        let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
+        let needs_focus_reconcile = d.consent_changed || d.modal_changed || d.close_overlays;
         if let Some(window) = window {
-            if self.plugins().modal().focus_pending() || d.consent_changed {
+            self.chrome.pending_focus_reconcile = false;
+            if needs_modal_sync {
                 self.sync_plugin_modal_focus(window);
             }
-            if d.consent_changed || d.close_overlays {
+            if needs_focus_reconcile {
                 self.reconcile_input_focus(window, cx);
             }
+        } else if needs_modal_sync || needs_focus_reconcile {
+            self.chrome.pending_focus_reconcile = true;
+            dirty = true;
+        }
+        if (d.modal_changed || d.consent_changed || d.close_overlays)
+            && !self.has_blocking_overlay()
+            && self.auto_hide_chrome_active()
+        {
+            self.bump_activity(cx);
         }
         self.sync_view_timer(cx);
         if dirty {
@@ -232,6 +252,7 @@ impl WindowShell {
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
         if self.has_host_consent() {
+            self.close_app_menu();
             self.text_inputs.active_form_key = None;
             if !self.focus.is_focused(window) {
                 self.focus.focus(window);
@@ -241,10 +262,11 @@ impl WindowShell {
         if !self.app.take_plugin_modal_focus_pending() {
             return;
         }
-        let modal = self.app.plugins().active_modal();
-        if modal.is_some() {
+        if self.app.plugins().active_modal().is_some() {
+            self.close_app_menu();
             self.overlays.close_all();
         }
+        let modal = self.app.plugins().active_modal();
         let focus_input = self.text_inputs.sync_plugin_modal(modal);
         let current_modal_input = modal.is_some()
             && self
@@ -285,6 +307,7 @@ impl WindowShell {
         let Some(out) = self.app.cancel_active_plugin_modal(Instant::now()) else {
             return;
         };
+        self.plugin_ui.active_slider_drag = None;
         self.text_inputs.clear_modal_fields();
         self.apply_plugin_outcome(out, window, cx);
         self.bump_activity(cx);
@@ -444,9 +467,14 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn open_plugin_github_review(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_plugin_github_review(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let out = self.app.open_plugin_github_review(plugin_id);
-        self.apply_plugin_outcome(out, None, cx);
+        self.apply_plugin_outcome(out, Some(window), cx);
         self.notify_ui(cx);
     }
 }

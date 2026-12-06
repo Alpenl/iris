@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::Context;
+use gpui::{Context, Window};
 use iris_app::{
     EofOutcome, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
     StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
@@ -164,7 +164,7 @@ impl WindowShell {
                 iris_core::locale::UiLocale::ZhHans => format!("{msg}（错误 {code}）"),
                 iris_core::locale::UiLocale::En => format!("{msg} (code {code})"),
             };
-            self.show_toast(text, cx);
+            self.show_error_toast(text, cx);
         }
 
         if should_repaint_playback(
@@ -284,9 +284,18 @@ impl WindowShell {
     }
 
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.open_paths_in(paths, None, cx);
+    }
+
+    pub(crate) fn open_paths_in(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let plan = plan_open_paths(paths);
         if let Some(package) = plan.package_to_review {
-            self.review_plugin_path(package, cx);
+            self.review_plugin_path(package, window, cx);
         }
         match plan.media_action {
             OpenMediaBatchAction::None => {}
@@ -378,6 +387,7 @@ impl WindowShell {
         if !self.advance_plugin_media(cx) {
             return;
         }
+        self.close_app_menu();
         self.overlays.close_menus();
         let (generation, cached) = self.app.begin_local_path_open(path);
         let target_path = path.to_path_buf();
@@ -406,6 +416,7 @@ impl WindowShell {
         if !self.advance_plugin_media(cx) {
             return;
         }
+        self.close_app_menu();
         self.overlays.close_menus();
         let generation = self.app.begin_local_batch_open(paths.first().cloned());
         let task = cx

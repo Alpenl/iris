@@ -47,8 +47,8 @@ pub(super) fn render_plugin_github_row(
                     true,
                     t,
                 )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.open_plugin_github_review(&pid_review, cx);
+                .on_click(model_listener(model, move |this, _, window, cx| {
+                    this.open_plugin_github_review(&pid_review, window, cx);
                 })),
             );
         }

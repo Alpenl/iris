@@ -22,9 +22,14 @@ impl WindowShell {
         self.plugins().has_host_consent()
     }
 
-    pub(in crate::ui) fn review_plugin_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn review_plugin_path(
+        &mut self,
+        path: PathBuf,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let out = self.app.review_plugin_package(path);
-        self.apply_plugin_outcome(out, None, cx);
+        self.apply_plugin_outcome(out, window, cx);
     }
 
     pub(in crate::ui) fn choose_plugin_package(&mut self, cx: &mut Context<Self>) {
@@ -42,7 +47,7 @@ impl WindowShell {
             if let Ok(Ok(Some(paths))) = request.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |this, cx| this.review_plugin_path(path, cx));
+                let _ = this.update(cx, |this, cx| this.review_plugin_path(path, None, cx));
             }
         })
         .detach();
@@ -60,12 +65,18 @@ impl WindowShell {
         if !had_focus_pending && !focus_handled {
             self.focus.focus(window);
         }
+        self.bump_activity(cx);
         self.notify_ui(cx);
     }
 
-    pub(in crate::ui) fn approve_host_consent(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn approve_host_consent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let out = self.app.approve_host_consent();
-        self.apply_plugin_outcome(out, None, cx);
+        self.apply_plugin_outcome(out, Some(window), cx);
+        self.bump_activity(cx);
         self.notify_ui(cx);
     }
 }
@@ -371,9 +382,10 @@ pub(in crate::ui) fn render_host_consent(
         .is_some_and(|id| m.plugins().is_consent_busy(id));
     let cancel: ModalCallback<WindowShell> =
         Rc::new(|this, window, cx| this.cancel_host_consent(window, cx));
-    let submit: ModalCallback<WindowShell> = Rc::new(|this, _, cx| this.approve_host_consent(cx));
+    let submit: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.approve_host_consent(window, cx));
     let viewport = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(t));
+    let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
     Some(modal_shell(
         model,
         ModalShellSpec::dialog(

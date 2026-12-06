@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use futures::StreamExt;
 use gpui::{
-    App, AppContext as _, Application, Bounds, Pixels, Size, TitlebarOptions,
+    App, AppContext as _, Application, Bounds, DisplayId, Pixels, Size, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
 };
 use iris_app::{InitialWindowMode, InitialWindowState, StartupWorkbench};
@@ -225,46 +225,55 @@ fn display_matches_candidate(d: Bounds<Pixels>, candidate: Bounds<Pixels>) -> bo
     overlap_x >= px(120.) && candidate.top() >= top_min && candidate.top() <= top_max
 }
 
-fn resolve_window_bounds(
+fn resolve_window_placement<Id: Copy>(
     initial: InitialWindowState,
-    displays: &[Bounds<Pixels>],
-    primary: Option<Bounds<Pixels>>,
-) -> WindowBounds {
+    displays: &[(Id, Bounds<Pixels>)],
+    primary: Option<(Id, Bounds<Pixels>)>,
+) -> (WindowBounds, Option<Id>) {
     let desired = size(px(initial.size.0), px(initial.size.1));
     let fallback_display = primary.or_else(|| displays.first().copied());
-    let bounds = if let Some((x, y)) = initial.origin {
+    let (bounds, display_id) = if let Some((x, y)) = initial.origin {
         let candidate = Bounds::new(point(px(x), px(y)), desired);
         let center = candidate.center();
-        let matched = displays
-            .iter()
-            .copied()
-            .find(|d| d.contains(&center))
+        let matched = primary
+            .filter(|&(_, d)| d.contains(&center))
+            .or_else(|| displays.iter().copied().find(|&(_, d)| d.contains(&center)))
+            .or_else(|| primary.filter(|&(_, d)| display_matches_candidate(d, candidate)))
             .or_else(|| {
                 displays
                     .iter()
                     .copied()
-                    .find(|&d| display_matches_candidate(d, candidate))
-            })
-            .or_else(|| primary.filter(|&d| display_matches_candidate(d, candidate)));
-        if let Some(d) = matched {
+                    .find(|&(_, d)| display_matches_candidate(d, candidate))
+            });
+        if let Some((id, d)) = matched {
             let w = desired.width.clamp(px(480.), d.size.width.max(px(480.)));
             let h = desired.height.clamp(px(300.), d.size.height.max(px(300.)));
             let min_y = d.origin.y;
             let max_y = (d.origin.y + d.size.height - px(60.)).max(min_y);
             let clamped_y = candidate.origin.y.clamp(min_y, max_y);
-            Bounds::new(point(candidate.origin.x, clamped_y), size(w, h))
+            (
+                Bounds::new(point(candidate.origin.x, clamped_y), size(w, h)),
+                Some(id),
+            )
         } else {
-            centered_on_display(desired, fallback_display)
+            (
+                centered_on_display(desired, fallback_display.map(|(_, b)| b)),
+                fallback_display.map(|(id, _)| id),
+            )
         }
     } else {
-        centered_on_display(desired, fallback_display)
+        (
+            centered_on_display(desired, fallback_display.map(|(_, b)| b)),
+            fallback_display.map(|(id, _)| id),
+        )
     };
 
-    match initial.mode {
+    let window_bounds = match initial.mode {
         InitialWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
         InitialWindowMode::Maximized => WindowBounds::Maximized(bounds),
         InitialWindowMode::Windowed => WindowBounds::Windowed(bounds),
-    }
+    };
+    (window_bounds, display_id)
 }
 
 fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
@@ -305,6 +314,16 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             let _ = open_tx.unbounded_send(paths);
         }
     });
+    app.on_reopen(|cx| {
+        if let Some(window) = cx.windows().into_iter().next() {
+            let _ = window.update(cx, |_, window, cx| {
+                window.activate_window();
+                cx.activate(true);
+            });
+        } else {
+            cx.activate(true);
+        }
+    });
     app.run(move |cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(vec![
             Cow::Borrowed(include_bytes!(
@@ -327,6 +346,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         cx.set_global(theme::ActiveLocale(ui_locale));
         ui::rebind_keys(cx, startup.keymap());
         cx.set_menus(ui::app_menus(ui_locale));
+        platform::sync_app_menus();
         cx.on_action(|_: &ui::Quit, cx| cx.quit());
         cx.on_action(|_: &ui::HideApp, cx| cx.hide());
 
@@ -353,17 +373,23 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             None,
         ));
 
-        let displays: Vec<Bounds<Pixels>> = cx.displays().into_iter().map(|d| d.bounds()).collect();
-        let primary = cx.primary_display().map(|d| d.bounds());
-        let window_bounds =
-            resolve_window_bounds(startup.initial_window_state(), &displays, primary);
+        let displays: Vec<(DisplayId, Bounds<Pixels>)> = cx
+            .displays()
+            .into_iter()
+            .map(|d| (d.id(), d.bounds()))
+            .collect();
+        let primary = cx.primary_display().map(|d| (d.id(), d.bounds()));
+        let (window_bounds, display_id) =
+            resolve_window_placement(startup.initial_window_state(), &displays, primary);
 
         let traffic_light_position = platform::IS_MACOS.then(|| {
             let tb_h = f32::from(initial_tokens.titlebar_h);
-            point(px(12.), px(((tb_h - 16.) * 0.5).max(4.)))
+            let top_inset = ((tb_h - 16.) * 0.5).clamp(4., 12.);
+            point(px(12.), px(top_inset))
         });
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some("Iris".into()),
                 appears_transparent: true,
@@ -388,7 +414,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             while let Some(paths) = open_rx.next().await {
                 let opened = window.update(cx, |this, window, cx| {
                     window.activate_window();
-                    this.open_paths(paths, cx);
+                    this.open_paths(paths, window, cx);
                 });
                 if opened.is_err() {
                     break;
@@ -402,7 +428,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
                 let opened = window.update(cx, |this, window, cx| {
                     if request.ack.send(()).is_ok() {
                         window.activate_window();
-                        this.open_paths(request.paths, cx);
+                        this.open_paths(request.paths, window, cx);
                     }
                 });
                 if opened.is_err() {
@@ -433,7 +459,7 @@ mod tests {
     use iris_core::locale::UiLocale;
     use iris_core::media_uri::MediaUri;
 
-    use super::{Invocation, parse_args, resolve_window_bounds, ui};
+    use super::{Invocation, parse_args, resolve_window_placement, ui};
 
     #[test]
     fn cli_validates_all_options_and_preserves_literal_paths() {
@@ -523,13 +549,26 @@ mod tests {
     }
 
     #[test]
-    fn resolve_window_bounds_handles_centering_clamping_multimonitor_and_modes() {
-        let primary = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
-        let left_monitor = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
-        let small_laptop = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+    fn resolve_window_placement_handles_centering_clamping_multimonitor_display_id_and_modes() {
+        let primary = (
+            1u32,
+            Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))),
+        );
+        let left_monitor = (
+            2u32,
+            Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.))),
+        );
+        let right_monitor = (
+            3u32,
+            Bounds::new(point(px(1920.), px(0.)), size(px(2560.), px(1440.))),
+        );
+        let small_laptop = (
+            1u32,
+            Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))),
+        );
 
         // 1. Default centered on 1920x1080 primary display.
-        let centered = resolve_window_bounds(
+        let (centered, centered_id) = resolve_window_placement(
             InitialWindowState {
                 origin: None,
                 size: (1280., 800.),
@@ -538,6 +577,7 @@ mod tests {
             &[primary],
             Some(primary),
         );
+        assert_eq!(centered_id, Some(1));
         assert_eq!(
             centered,
             WindowBounds::Windowed(Bounds::new(
@@ -547,7 +587,7 @@ mod tests {
         );
 
         // 2. Small 1280x720 display clamps default 1280x800 size with safe margins.
-        let clamped_small = resolve_window_bounds(
+        let (clamped_small, clamped_id) = resolve_window_placement(
             InitialWindowState {
                 origin: None,
                 size: (1280., 800.),
@@ -556,6 +596,7 @@ mod tests {
             &[small_laptop],
             Some(small_laptop),
         );
+        assert_eq!(clamped_id, Some(1));
         assert_eq!(
             clamped_small,
             WindowBounds::Windowed(Bounds::new(
@@ -564,16 +605,17 @@ mod tests {
             ))
         );
 
-        // 3. Multi-monitor restore onto negative-x secondary monitor.
-        let restored_left = resolve_window_bounds(
+        // 3. Multi-monitor restore onto negative-x secondary monitor selects its DisplayId.
+        let (restored_left, left_id) = resolve_window_placement(
             InitialWindowState {
                 origin: Some((-1700., 120.)),
                 size: (1400., 860.),
                 mode: InitialWindowMode::Windowed,
             },
-            &[primary, left_monitor],
+            &[primary, left_monitor, right_monitor],
             Some(primary),
         );
+        assert_eq!(left_id, Some(2));
         assert_eq!(
             restored_left,
             WindowBounds::Windowed(Bounds::new(
@@ -582,8 +624,27 @@ mod tests {
             ))
         );
 
-        // 4. Disconnected external monitor falls back to centered on primary.
-        let disconnected = resolve_window_bounds(
+        // 3b. Positive-x secondary monitor also selects its DisplayId.
+        let (restored_right, right_id) = resolve_window_placement(
+            InitialWindowState {
+                origin: Some((2100., 160.)),
+                size: (1400., 860.),
+                mode: InitialWindowMode::Windowed,
+            },
+            &[primary, left_monitor, right_monitor],
+            Some(primary),
+        );
+        assert_eq!(right_id, Some(3));
+        assert_eq!(
+            restored_right,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(2100.), px(160.)),
+                size(px(1400.), px(860.))
+            ))
+        );
+
+        // 4. Disconnected external monitor falls back to centered on primary with primary DisplayId.
+        let (disconnected, disconnected_id) = resolve_window_placement(
             InitialWindowState {
                 origin: Some((-1700., 120.)),
                 size: (1400., 860.),
@@ -592,6 +653,7 @@ mod tests {
             &[primary],
             Some(primary),
         );
+        assert_eq!(disconnected_id, Some(1));
         assert_eq!(
             disconnected,
             WindowBounds::Windowed(Bounds::new(
@@ -602,7 +664,7 @@ mod tests {
 
         // 5. Maximized and Fullscreen preserve restore bounds inside matching WindowBounds variant,
         //    and clamp slightly-above-top origin so titlebar stays reachable.
-        let maximized = resolve_window_bounds(
+        let (maximized, max_id) = resolve_window_placement(
             InitialWindowState {
                 origin: Some((100., -6.)),
                 size: (1500., 900.),
@@ -611,6 +673,7 @@ mod tests {
             &[primary],
             Some(primary),
         );
+        assert_eq!(max_id, Some(1));
         assert_eq!(
             maximized,
             WindowBounds::Maximized(Bounds::new(
@@ -619,7 +682,7 @@ mod tests {
             ))
         );
 
-        let fullscreen = resolve_window_bounds(
+        let (fullscreen, fs_id) = resolve_window_placement(
             InitialWindowState {
                 origin: Some((200., 80.)),
                 size: (1400., 820.),
@@ -628,6 +691,7 @@ mod tests {
             &[primary],
             Some(primary),
         );
+        assert_eq!(fs_id, Some(1));
         assert_eq!(
             fullscreen,
             WindowBounds::Fullscreen(Bounds::new(

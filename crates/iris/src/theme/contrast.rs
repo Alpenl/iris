@@ -421,3 +421,101 @@ fn resolve_brand_color(
         extreme
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_TEXT_CONTRAST, contrast, relative_luminance};
+    use crate::theme::{BUILTIN_THEMES, ThemeTokens};
+
+    #[test]
+    fn builtin_palettes_meet_wcag_aa_legibility_and_oled_surface_separation() {
+        for info in BUILTIN_THEMES {
+            let t = ThemeTokens::resolve(info.id, None);
+            let surfaces = [t.window_bg, t.panel, t.hover, t.selected];
+
+            for bg in surfaces {
+                assert!(
+                    contrast(t.text, bg) >= MIN_TEXT_CONTRAST,
+                    "{}: text contrast {:.2} < 4.5",
+                    info.id,
+                    contrast(t.text, bg)
+                );
+                assert!(
+                    contrast(t.text_muted, bg) >= MIN_TEXT_CONTRAST,
+                    "{}: text_muted contrast {:.2} < 4.5",
+                    info.id,
+                    contrast(t.text_muted, bg)
+                );
+                assert!(
+                    contrast(t.text_dim, bg) >= MIN_TEXT_CONTRAST,
+                    "{}: text_dim contrast {:.2} < 4.5",
+                    info.id,
+                    contrast(t.text_dim, bg)
+                );
+            }
+
+            // Primary buttons draw `window_bg` text on `accent`; badges/active rows draw
+            // `accent` on `panel` / `selected`. All three must clear WCAG AA (4.5:1).
+            for bg in [t.window_bg, t.panel, t.selected] {
+                assert!(
+                    contrast(t.accent, bg) >= MIN_TEXT_CONTRAST,
+                    "{}: accent contrast {:.2} < 4.5",
+                    info.id,
+                    contrast(t.accent, bg)
+                );
+            }
+            for bg in [t.window_bg, t.panel] {
+                assert!(
+                    contrast(t.danger, bg) >= MIN_TEXT_CONTRAST,
+                    "{}: danger contrast {:.2} < 4.5",
+                    info.id,
+                    contrast(t.danger, bg)
+                );
+                assert!(
+                    contrast(t.text_faint, bg) >= 3.4,
+                    "{}: text_faint contrast {:.2} < 3.4",
+                    info.id,
+                    contrast(t.text_faint, bg)
+                );
+            }
+            assert!(
+                contrast(t.text_faint, t.selected) >= 2.5,
+                "{}: text_faint on selected {:.2} < 2.5",
+                info.id,
+                contrast(t.text_faint, t.selected)
+            );
+
+            let (l_text, l_muted, l_dim, l_faint) = (
+                relative_luminance(t.text),
+                relative_luminance(t.text_muted),
+                relative_luminance(t.text_dim),
+                relative_luminance(t.text_faint),
+            );
+            if t.is_dark() {
+                assert!(
+                    l_text > l_muted && l_muted > l_dim && l_dim > l_faint,
+                    "{}: dark text luminance tiers not strictly monotonic",
+                    info.id
+                );
+            } else {
+                assert!(
+                    l_text < l_muted && l_muted < l_dim && l_dim < l_faint,
+                    "{}: light text luminance tiers not strictly monotonic",
+                    info.id
+                );
+            }
+        }
+
+        let oled = ThemeTokens::resolve("oled", None);
+        assert!(
+            contrast(oled.selected, oled.panel) >= 1.25,
+            "oled selected/panel separation {:.2} < 1.25",
+            contrast(oled.selected, oled.panel)
+        );
+        assert!(
+            contrast(oled.hover, oled.panel) >= 1.12,
+            "oled hover/panel separation {:.2} < 1.12",
+            contrast(oled.hover, oled.panel)
+        );
+    }
+}

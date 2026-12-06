@@ -209,6 +209,12 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
         }
     }
 
+    if platform::IS_MACOS {
+        // Keep `⌘Q` unconditionally bound on macOS so schemes like `MpvClassic` (`q`) or
+        // unbound `quit` never break standard macOS application quit (including inside modals).
+        bindings.push(KeyBinding::new("cmd-q", Quit, Some("Workspace")));
+    }
+
     for (key, action) in keymap::RESERVED_SHORTCUTS {
         let context = match action {
             "exit_fullscreen" => "Workspace && !TextInput",
@@ -254,7 +260,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.app_menu_open = false;
+        self.close_app_menu();
         self.reset_appearance(window, cx);
     }
 
@@ -353,12 +359,6 @@ impl WindowShell {
     }
 }
 
-fn forward_menu_keystroke(spec: &'static str, window: &mut Window, cx: &mut App) {
-    if let Ok(keystroke) = gpui::Keystroke::parse(spec) {
-        window.dispatch_keystroke(keystroke, cx);
-    }
-}
-
 pub(super) fn bind_window_actions(
     root: Stateful<Div>,
     model: &Entity<WindowShell>,
@@ -382,23 +382,23 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(
             model,
             |this, act: &ToggleDirectory, w, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 this.toggle_directory(act, w, cx);
             },
         ))
         .on_action(model_listener(model, |this, act: &ToggleSearch, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.toggle_search(act, w, cx);
         }))
         .on_action(model_listener(model, WindowShell::refresh_directory))
         .on_action(model_listener(model, |this, act: &OpenSettings, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.open_settings(act, w, cx);
         }))
         .on_action(model_listener(
             model,
             |this, act: &OpenCommandPalette, w, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 this.open_command_palette(act, w, cx);
             },
         ))
@@ -409,25 +409,11 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(
             model,
             |this, act: &ToggleFullscreen, w, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 this.toggle_fullscreen(act, w, cx);
             },
         ))
-        .on_action(model_listener(
-            model,
-            |this, act: &ExitFullscreen, w, cx| {
-                if this.app_menu_open {
-                    let was_visible = this.app_menu_visible();
-                    this.app_menu_open = false;
-                    if was_visible {
-                        this.bump_activity(cx);
-                        this.notify_ui(cx);
-                        return;
-                    }
-                }
-                this.exit_fullscreen(act, w, cx);
-            },
-        ))
+        .on_action(model_listener(model, WindowShell::exit_fullscreen))
         .on_action(model_listener(model, WindowShell::toggle_subs))
         .on_action(model_listener(model, WindowShell::cycle_sub))
         .on_action(model_listener(model, WindowShell::sub_seek_prev))
@@ -443,11 +429,11 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::prev_chapter))
         .on_action(model_listener(model, WindowShell::next_chapter))
         .on_action(model_listener(model, |this, act: &JumpToTime, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.jump_to_time(act, w, cx);
         }))
         .on_action(model_listener(model, |this, act: &AddTimeMarker, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.add_time_marker(act, w, cx);
         }))
         .on_action(model_listener(model, WindowShell::prev_time_marker))
@@ -465,21 +451,21 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
         .on_action(model_listener(model, |this, act: &OpenFile, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.open_file(act, w, cx);
         }))
         .on_action(model_listener(model, |this, act: &OpenFolder, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.open_folder(act, w, cx);
         }))
         .on_action(model_listener(model, |this, act: &OpenStreamUrl, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.open_stream_url_action(act, w, cx);
         }))
         .on_action(model_listener(
             model,
             |this, act: &TriggerPluginCommand, w, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 this.trigger_plugin_command_action(act, w, cx);
             },
         ))
@@ -490,10 +476,6 @@ pub(super) fn bind_window_actions(
         }))
         .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
         .on_action(|_: &ZoomWindow, window, _| platform::toggle_maximize(window))
-        .on_action(|_: &OsCut, window, cx| forward_menu_keystroke("secondary-x", window, cx))
-        .on_action(|_: &OsCopy, window, cx| forward_menu_keystroke("secondary-c", window, cx))
-        .on_action(|_: &OsPaste, window, cx| forward_menu_keystroke("secondary-v", window, cx))
-        .on_action(|_: &OsSelectAll, window, cx| forward_menu_keystroke("secondary-a", window, cx))
 }
 
 /// Builds the localized native macOS/Windows application menu bar for `locale`.

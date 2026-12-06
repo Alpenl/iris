@@ -94,6 +94,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.close_app_menu();
         self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
     }
 
@@ -129,6 +130,7 @@ impl WindowShell {
             );
             return;
         }
+        self.close_app_menu();
         self.open_builtin_dialog(BuiltinDialog::JumpToTime, window, cx);
     }
 
@@ -370,6 +372,7 @@ impl WindowShell {
         {
             return;
         }
+        self.close_app_menu();
         self.toggle_settings_panel();
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
@@ -389,6 +392,7 @@ impl WindowShell {
         {
             return;
         }
+        self.close_app_menu();
         if self.overlays.toggle_palette() {
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
@@ -421,6 +425,15 @@ impl WindowShell {
 
     /// Single unified `Esc` dismissal pipeline across workspace, modals, menus, and text inputs.
     pub(in crate::ui) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_menu_open {
+            let was_visible = self.app_menu_visible();
+            self.close_app_menu();
+            if was_visible {
+                self.bump_activity(cx);
+                self.notify_ui(cx);
+                return;
+            }
+        }
         if self.has_host_consent() {
             self.cancel_host_consent(window, cx);
             return;
@@ -566,7 +579,7 @@ impl WindowShell {
         self.zoom_at(-0.25, None, cx);
     }
 
-    pub(super) fn open_file(&mut self, _: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
@@ -578,15 +591,22 @@ impl WindowShell {
             multiple: true,
             prompt: Some(loc.pick("打开", "Open").into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.open_paths(paths, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_paths_in(paths, Some(window), cx);
+                });
             }
         })
         .detach();
     }
 
-    pub(super) fn open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_folder(
+        &mut self,
+        _: &OpenFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_active_modal() {
             return;
         }
@@ -597,9 +617,11 @@ impl WindowShell {
             multiple: false,
             prompt: Some(loc.pick("打开文件夹", "Open Folder").into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.open_paths(paths, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_paths_in(paths, Some(window), cx);
+                });
             }
         })
         .detach();
