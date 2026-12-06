@@ -402,8 +402,9 @@ impl WindowShell {
             {
                 self.active_mut().pending_click_origin = None;
             }
+            let drag_threshold = if platform::IS_MACOS { 4. } else { 5. };
             if let Some(start) = self.active().pending_win_drag_origin
-                && pointer_distance(start, ev.position) > 5.
+                && pointer_distance(start, ev.position) > drag_threshold
             {
                 self.active_mut().pending_win_drag_origin = None;
                 self.active_mut().pending_click_origin = None;

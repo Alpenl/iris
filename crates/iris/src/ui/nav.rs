@@ -194,6 +194,19 @@ pub(in crate::ui) enum DirSearchEnterAction {
     SubmitOnly,
 }
 
+/// Returns whether `mods` matches the OS-native Settings tab-switch modifier:
+/// `⌘1..6` (`platform`) on macOS, `Ctrl+1..6` or `Alt+1..6` on Windows.
+pub(in crate::ui) fn is_settings_tab_shortcut_modifier(
+    mods: gpui::Modifiers,
+    is_macos: bool,
+) -> bool {
+    if is_macos {
+        mods.platform && !mods.control && !mods.alt && !mods.shift
+    } else {
+        (mods.control ^ mods.alt) && !mods.platform && !mods.shift
+    }
+}
+
 /// Pure decision for `Enter` in `Files` sidebar search: respects explicit `Up`/`Down`
 /// focus first, then remote plugin search, then opening the first filtered local row.
 pub(in crate::ui) fn resolve_dir_search_enter(
@@ -281,6 +294,22 @@ impl WindowShell {
     ) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
+        if self.app_menu_open
+            && key == "escape"
+            && !mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.shift
+        {
+            let was_visible = self.app_menu_visible();
+            self.app_menu_open = false;
+            if was_visible {
+                self.bump_activity(cx);
+                self.notify_ui(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         let layer = resolve_root_nav_layer(RootNavSnapshot {
             recording_shortcut: self.overlays.recording_shortcut.is_some(),
             text_input_focused: self.text_inputs.is_any_focused(window),
@@ -294,10 +323,7 @@ impl WindowShell {
         });
 
         if layer == RootNavLayer::Settings
-            && mods.alt
-            && !mods.control
-            && !mods.platform
-            && !mods.shift
+            && is_settings_tab_shortcut_modifier(mods, crate::platform::IS_MACOS)
         {
             if self.handle_settings_alt_digit(key, cx) {
                 cx.stop_propagation();
@@ -446,5 +472,46 @@ impl WindowShell {
                 self.open_catalog_item(item, cx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_settings_tab_shortcut_modifier;
+
+    #[test]
+    fn settings_tab_shortcut_modifier_matches_platform_conventions() {
+        let cmd = gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let shift_cmd = gpui::Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        assert!(is_settings_tab_shortcut_modifier(cmd, true));
+        assert!(!is_settings_tab_shortcut_modifier(alt, true));
+        assert!(!is_settings_tab_shortcut_modifier(ctrl, true));
+        assert!(!is_settings_tab_shortcut_modifier(shift_cmd, true));
+
+        assert!(is_settings_tab_shortcut_modifier(ctrl, false));
+        assert!(is_settings_tab_shortcut_modifier(alt, false));
+        assert!(!is_settings_tab_shortcut_modifier(cmd, false));
+        assert!(!is_settings_tab_shortcut_modifier(ctrl_alt, false));
     }
 }

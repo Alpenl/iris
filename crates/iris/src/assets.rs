@@ -153,6 +153,7 @@ icons! {
     Sliders => "sliders",
     Bookmark => "bookmark",
     Link => "link",
+    Menu => "menu",
 }
 
 pub(crate) struct Assets;
@@ -216,6 +217,7 @@ mod tests {
             ("pause", Icon::Pause),
             ("subtitles", Icon::Subtitles),
             ("audio", Icon::Audio),
+            ("menu", Icon::Menu),
         ];
 
         for (name, icon) in expected {

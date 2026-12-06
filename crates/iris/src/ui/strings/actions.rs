@@ -35,10 +35,19 @@ pub(in crate::ui) const fn keymap_scheme_description(
             "沿用 PotPlayer Z/X/C 倍速、D/F 逐帧、Enter 全屏与 F5 设置习惯",
             "PotPlayer layout: Z/X/C speed, D/F frame step, Enter fullscreen, F5 settings",
         ),
-        KeymapScheme::Iina => locale.pick(
-            "沿用 macOS IINA 风格：⌘←/→ 切集、⌘L 循环、⇧S 字幕轨与 B 收藏",
-            "macOS IINA layout: ⌘←/→ prev/next, ⌘L loop, ⇧S subtitles, B favorite",
-        ),
+        KeymapScheme::Iina => {
+            if crate::platform::IS_MACOS {
+                locale.pick(
+                    "沿用 macOS IINA 风格：⌘←/→ 切集、⌘L 循环、⇧S 字幕轨与 B 收藏",
+                    "macOS IINA layout: ⌘←/→ prev/next, ⌘L loop, ⇧S subtitles, B favorite",
+                )
+            } else {
+                locale.pick(
+                    "沿用 IINA 风格：Ctrl+←/→ 切集、Ctrl+L 循环、Shift+S 字幕轨与 B 收藏",
+                    "IINA layout: Ctrl+←/→ prev/next, Ctrl+L loop, Shift+S subtitles, B favorite",
+                )
+            }
+        }
     }
 }
 
@@ -114,7 +123,14 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_slideshow" => locale.pick("开始 / 暂停照片幻灯片", "Start / Pause Slideshow"),
         "open_prev" => locale.pick("上一个媒体", "Previous Media"),
         "open_next" => locale.pick("下一个媒体", "Next Media"),
-        "open_file" => locale.pick("打开文件或文件夹…", "Open File or Folder…"),
+        "open_file" => {
+            if crate::platform::IS_MACOS {
+                locale.pick("打开文件或文件夹…", "Open File or Folder…")
+            } else {
+                locale.pick("打开文件…", "Open File…")
+            }
+        }
+        "open_folder" => locale.pick("打开文件夹…", "Open Folder…"),
         "open_url" => open_stream_label(locale),
         "import_playlist" => locale.pick(
             "导入播放列表 (.m3u / .m3u8)…",
@@ -192,6 +208,7 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "open_prev" => "prev media item syg shangyige",
         "open_next" => "next media item xyg xiayige",
         "open_file" => "open file folder dk dakai wenjian",
+        "open_folder" => "open folder directory dir dk dakai wenjianjia mulu",
         "open_url" => "url stream network http hls wl wangluo",
         "import_playlist" => "playlist m3u m3u8 import queue dr daoru bofangliebiao duilie",
         "export_playlist" => "playlist m3u m3u8 export save queue dc daochu bofangliebiao duilie",

@@ -9,6 +9,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
+use super::super::WindowShell;
 use super::{bordered_button, icon, icon_button, panel_header, tip};
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
@@ -84,14 +85,17 @@ impl<V> ModalShellSpec<V> {
     }
 }
 
-/// Centered modal shell with scrim backdrop that stops click and wheel propagation.
-pub(in crate::ui) fn modal_shell<V: 'static>(
-    entity: &Entity<V>,
-    spec: ModalShellSpec<V>,
+/// Centered modal shell with scrim backdrop anchored below any docked titlebar
+/// that stops click/scroll propagation and blurs modal form focus on surface click-away.
+pub(in crate::ui) fn modal_shell(
+    entity: &Entity<WindowShell>,
+    spec: ModalShellSpec<WindowShell>,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let scrim_top = entity.read(cx).modal_scrim_top(t);
     let weak = entity.downgrade();
+    let weak_surface = weak.clone();
     let (cancel_bd, cancel_x, cancel_btn) = (
         spec.on_cancel.clone(),
         spec.on_cancel.clone(),
@@ -195,8 +199,12 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
     div()
         .id((spec.id_prefix, 0usize))
         .absolute()
-        .inset_0()
+        .top(scrim_top)
+        .left_0()
+        .right_0()
+        .bottom_0()
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
         .bg(t.scrim)
@@ -216,7 +224,7 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
                 .when_some(spec.fixed_height, |d, h| d.h(px(h)))
                 .when(spec.fixed_height.is_some(), |d| d.max_h(gpui::relative(1.)))
                 .when(spec.fixed_height.is_none(), |d| {
-                    d.max_h(px(spec.max_height))
+                    d.flex_shrink().min_h(px(0.)).max_h(px(spec.max_height))
                 })
                 .flex()
                 .flex_col()
@@ -229,7 +237,12 @@ pub(in crate::ui) fn modal_shell<V: 'static>(
                     t.line_strong
                 })
                 .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let _ = weak_surface.update(cx, |this, cx| {
+                        this.blur_modal_form_focus(window, cx);
+                    });
+                    cx.stop_propagation();
+                })
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(header)
                 .child(body_wrap)

@@ -10,10 +10,11 @@ use iris_core::library::Kind;
 
 use super::WindowShell;
 use super::actions::{
-    CycleAspect, ExitFullscreen, FitImage, JumpToTime, OpenCommandPalette, OpenFile, OpenSettings,
-    OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip,
-    ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
+    CycleAspect, ExitFullscreen, FitImage, JumpToTime, OpenCommandPalette, OpenFile, OpenFolder,
+    OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
+    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
+    ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip, TriggerPluginCommand,
+    ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
@@ -570,11 +571,31 @@ impl WindowShell {
             return;
         }
         let loc = self.ui_locale();
+        let mixed = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: true,
+            directories: mixed,
             multiple: true,
             prompt: Some(loc.pick("打开", "Open").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| this.open_paths(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
+        let loc = self.ui_locale();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(loc.pick("打开文件夹", "Open Folder").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {

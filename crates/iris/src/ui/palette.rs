@@ -674,15 +674,20 @@ pub(super) fn render_command_palette(
     let active_ix = palette_selected_index(m.overlays.palette_index, entries.len());
     let scroll_handle = m.overlays.palette_scroll.clone();
     let viewport = window.viewport_size();
+    let scrim_top = m.modal_scrim_top(t);
+    let avail_h = (f32::from(viewport.height) - f32::from(scrim_top)).max(0.);
     let margin = 12.;
-    let top = (f32::from(viewport.height) * 0.1).clamp(margin, 64.);
+    let top = (avail_h * 0.1).clamp(margin, 64.);
     let width = (f32::from(viewport.width) - 2. * margin).clamp(0., 540.);
-    let height = (f32::from(viewport.height) - top - margin).clamp(0., 420.);
+    let height = (avail_h - top - margin).clamp(0., 420.);
 
     div()
         .id("palette-backdrop")
         .absolute()
-        .inset_0()
+        .top(scrim_top)
+        .left_0()
+        .right_0()
+        .bottom_0()
         .flex()
         .justify_center()
         .pt(px(top))
