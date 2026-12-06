@@ -81,8 +81,8 @@ else
 fi
 "#;
 
-#[cfg(target_os = "windows")]
-const WINDOWS_SWAP_PS1: &str = r#"
+#[cfg(any(target_os = "windows", test))]
+pub(super) const WINDOWS_SWAP_PS1: &str = r#"
 $ErrorActionPreference = 'Stop'
 try {
   $targetPid = [int]$env:IRIS_UPD_PID
@@ -98,9 +98,13 @@ try {
   }
   Start-Sleep -Milliseconds 150
   if ($env:IRIS_UPD_MODE -eq 'inno') {
-    $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34))
+    $installerPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $installerPsi.FileName = $env:IRIS_UPD_SRC
+    $installerPsi.Arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34
+    $installerPsi.UseShellExecute = $true
+    $installerPsi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     [Console]::Out.WriteLine(('Running Inno installer: {0}' -f $env:IRIS_UPD_SRC))
-    $installer = Start-Process -FilePath $env:IRIS_UPD_SRC -ArgumentList $installerArgs -PassThru -WindowStyle Hidden
+    $installer = [System.Diagnostics.Process]::Start($installerPsi)
     if ($null -eq $installer) {
       [Console]::Error.WriteLine(('Inno installer failed to start (no process handle); staging directory preserved: {0}' -f $env:IRIS_UPD_STAGE))
       exit 3
@@ -115,29 +119,51 @@ try {
       exit 3
     }
   } else {
-    $backupDir = Join-Path (Split-Path -Parent $env:IRIS_UPD_DST) ('.iris-backup-' + $PID)
+    function Copy-TreeLiteral([string]$src, [string]$dst) {
+      if (-not (Test-Path -LiteralPath $dst)) {
+        [System.IO.Directory]::CreateDirectory($dst) | Out-Null
+      }
+      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
+        $target = [System.IO.Path]::Combine($dst, $_.Name)
+        if ($_.PSIsContainer) {
+          Copy-TreeLiteral $_.FullName $target
+        } else {
+          if ([System.IO.File]::Exists($target)) {
+            [System.IO.File]::SetAttributes($target, [System.IO.FileAttributes]::Normal)
+          }
+          [System.IO.File]::Copy($_.FullName, $target, $true)
+        }
+      }
+    }
+    $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
+    if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
+    $backupDir = [System.IO.Path]::Combine($backupRoot, ('.iris-backup-' + $PID))
     if (Test-Path -LiteralPath $backupDir) {
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
     $backedUp = $false
     try {
       if (Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-        Copy-Item -Path (Join-Path $env:IRIS_UPD_DST '*') -Destination $backupDir -Recurse -Force
+        Copy-TreeLiteral $env:IRIS_UPD_DST $backupDir
       }
       $backedUp = $true
       Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-      Copy-Item -Path (Join-Path $env:IRIS_UPD_SRC '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+      Copy-TreeLiteral $env:IRIS_UPD_SRC $env:IRIS_UPD_DST
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     } catch {
-      if ($backedUp -and (Test-Path -LiteralPath $backupDir)) {
-        try {
-          if (Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-            Copy-Item -Path (Join-Path $backupDir '*') -Destination $env:IRIS_UPD_DST -Recurse -Force
-          }
+      if (Test-Path -LiteralPath $backupDir) {
+        if ($backedUp) {
+          try {
+            if (Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
+              Copy-TreeLiteral $backupDir $env:IRIS_UPD_DST
+            }
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+          } catch { }
+        } else {
           Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch { }
+        }
       }
       throw
     }
@@ -146,7 +172,11 @@ try {
     Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
   }
   [Console]::Out.WriteLine(('Relaunching updated application: {0}' -f $env:IRIS_UPD_EXE))
-  Start-Process -FilePath $env:IRIS_UPD_EXE -WorkingDirectory $env:IRIS_UPD_DST
+  $relaunchPsi = New-Object System.Diagnostics.ProcessStartInfo
+  $relaunchPsi.FileName = $env:IRIS_UPD_EXE
+  $relaunchPsi.WorkingDirectory = $env:IRIS_UPD_DST
+  $relaunchPsi.UseShellExecute = $true
+  $null = [System.Diagnostics.Process]::Start($relaunchPsi)
 } catch {
   if ($env:IRIS_UPD_MODE -eq 'portable') {
     [Console]::Error.WriteLine(('Portable update failed: {0}; installation directory may be incomplete; staged package path: {1}; download the full package again from the release page.' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
@@ -1061,4 +1091,39 @@ fn spawn_windows_swap_helper(
     _staged: &StagedUpdate,
 ) -> Result<()> {
     Err(RelaunchError::WindowsHelperOnlyOnWindows.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WINDOWS_SWAP_PS1;
+
+    #[test]
+    fn windows_portable_swap_script_uses_stage_parent_backup_and_literal_paths() {
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("Split-Path -Parent $env:IRIS_UPD_DST"),
+            "backup directory must not rely on install target's parent directory"
+        );
+        assert!(
+            WINDOWS_SWAP_PS1.contains("Split-Path -Parent $env:IRIS_UPD_STAGE"),
+            "backup directory must be placed under the writable staging parent"
+        );
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("Copy-Item"),
+            "portable swap script must use literal .NET file copy rather than Copy-Item (-Path/-Destination)"
+        );
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("New-Item -ItemType Directory -Path"),
+            "portable swap script must not pass wildcard-sensitive -Path to New-Item"
+        );
+        assert!(
+            !WINDOWS_SWAP_PS1.contains("Start-Process"),
+            "swap script must use literal .NET ProcessStartInfo rather than wildcard-sensitive Start-Process"
+        );
+        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.File]::Copy"));
+        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::CreateDirectory"));
+        assert!(WINDOWS_SWAP_PS1.contains("System.Diagnostics.ProcessStartInfo"));
+        assert!(WINDOWS_SWAP_PS1.contains("[System.Diagnostics.Process]::Start"));
+        assert!(WINDOWS_SWAP_PS1.contains("Get-ChildItem -LiteralPath"));
+        assert!(WINDOWS_SWAP_PS1.contains("Remove-Item -LiteralPath"));
+    }
 }

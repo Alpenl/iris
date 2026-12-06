@@ -12,6 +12,22 @@ use iris_core::settings::{
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
+/// Matches `field!(ui_font/mono_font: opt_text max 128)` byte limit in `settings.conf`.
+const MAX_FONT_NAME_BYTES: usize = 128;
+
+fn sanitize_font_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let mut out = String::with_capacity(trimmed.len().min(MAX_FONT_NAME_BYTES));
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > MAX_FONT_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim_end().to_owned()
+}
+
 /// Resets appearance and chrome fields on `settings` back to the safe built-in Graphite defaults.
 pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
@@ -294,29 +310,13 @@ impl WorkbenchController {
     }
 
     pub fn set_ui_font(&mut self, font: &str) -> WorkbenchDomainChanges {
-        let clean: String = font
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .trim()
-            .chars()
-            .take(128)
-            .collect();
-        self.settings.ui_font = clean;
+        self.settings.ui_font = sanitize_font_name(font);
         self.save_settings();
         WorkbenchDomainChanges::theme()
     }
 
     pub fn set_mono_font(&mut self, font: &str) -> WorkbenchDomainChanges {
-        let clean: String = font
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .trim()
-            .chars()
-            .take(128)
-            .collect();
-        self.settings.mono_font = clean;
+        self.settings.mono_font = sanitize_font_name(font);
         self.save_settings();
         WorkbenchDomainChanges::theme()
     }

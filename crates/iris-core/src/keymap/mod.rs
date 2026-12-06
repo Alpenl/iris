@@ -30,11 +30,12 @@ pub enum ConflictTarget {
 }
 
 /// Structured error returned when validating or applying an imported `keymap.json` payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum KeymapImportError {
     TooLarge,
     InvalidJson(String),
     WriteBlocked,
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for KeymapImportError {
@@ -43,11 +44,19 @@ impl std::fmt::Display for KeymapImportError {
             Self::TooLarge => f.write_str("keymap JSON exceeds 256 KiB limit"),
             Self::InvalidJson(detail) => write!(f, "invalid keymap JSON: {detail}"),
             Self::WriteBlocked => f.write_str("keymap.json is write-blocked"),
+            Self::Io(err) => write!(f, "failed to save keymap.json: {err}"),
         }
     }
 }
 
-impl std::error::Error for KeymapImportError {}
+impl std::error::Error for KeymapImportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// Returns the user keymap JSON path (`IRIS_KEYMAP` override or `<data_dir>/keymap.json`).
 pub fn keymap_path() -> Option<PathBuf> {
@@ -657,7 +666,9 @@ impl Keymap {
         Ok((parsed.scheme, next))
     }
 
-    /// Applies pre-validated scheme and overrides, persisting to `keymap.json` unless write-blocked.
+    /// Applies pre-validated scheme and overrides, persisting to `keymap.json` BEFORE mutating
+    /// in-memory state. Returns `WriteBlocked` if the backing file failed to load, or `Io` if
+    /// persisting fails (leaving prior in-memory bindings untouched).
     pub fn apply_validated(
         &mut self,
         scheme: KeymapScheme,
@@ -666,10 +677,21 @@ impl Keymap {
         if self.write_blocked {
             return Err(KeymapImportError::WriteBlocked);
         }
-        let count = overrides.len();
-        self.scheme = scheme;
-        self.overrides = overrides;
-        self.save();
+        let next = Self {
+            scheme,
+            overrides,
+            backing_path: self.backing_path.clone(),
+            write_blocked: false,
+        };
+        if let Some(path) = next.backing_path.clone().or_else(keymap_path)
+            && let Err(err) = next.save_to(&path)
+        {
+            log::error!("saving keymap to {} failed: {err}", path.display());
+            return Err(KeymapImportError::Io(err));
+        }
+        let count = next.overrides.len();
+        self.scheme = next.scheme;
+        self.overrides = next.overrides;
         Ok(count)
     }
 
@@ -1075,10 +1097,10 @@ mod tests {
 
         // Structured KeymapImportError variants for oversize, invalid JSON, and write-blocked files.
         let oversize = " ".repeat(256 * 1024 + 1);
-        assert_eq!(
+        assert!(matches!(
             Keymap::validate_import_json(&oversize),
             Err(KeymapImportError::TooLarge)
-        );
+        ));
         assert!(matches!(
             Keymap::validate_import_json("{ invalid"),
             Err(KeymapImportError::InvalidJson(_))
@@ -1086,10 +1108,10 @@ mod tests {
         let corrupt_file = dir.join("keymap-blocked.json");
         std::fs::write(&corrupt_file, "{ broken").unwrap();
         let mut blocked_km = Keymap::load_from(&corrupt_file);
-        assert_eq!(
+        assert!(matches!(
             blocked_km.import_json(&exported),
             Err(KeymapImportError::WriteBlocked)
-        );
+        ));
 
         // OS window-lifecycle reserved chords by host OS.
         for chord in [
@@ -1113,5 +1135,28 @@ mod tests {
         );
         assert_eq!(os_reserved_window_shortcut("secondary-q", false), None);
         assert_eq!(os_reserved_window_shortcut("secondary-w", false), None);
+    }
+
+    #[test]
+    fn keymap_import_disk_write_failure_returns_io_error_and_preserves_memory() {
+        let dir = TestDir::new("keymap-write-fail");
+        let target = dir.join("keymap.json");
+        let mut km = Keymap::load_from(&target);
+        km.set_scheme(KeymapScheme::MpvClassic);
+        km.set_binding("toggle_favorite", "shift-f".into());
+        let prior_scheme = km.scheme;
+        let prior_overrides = km.overrides.clone();
+
+        // Replace backing file with a directory so atomic_write fails with an I/O error.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        let payload = r#"{"scheme":"iina","overrides":{"toggle_loop":"m"}}"#;
+        let err = km
+            .import_json(payload)
+            .expect_err("unwritable keymap target must fail closed");
+        assert!(matches!(err, KeymapImportError::Io(_)));
+        assert_eq!(km.scheme, prior_scheme);
+        assert_eq!(km.overrides, prior_overrides);
     }
 }

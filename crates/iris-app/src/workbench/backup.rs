@@ -9,6 +9,7 @@ use iris_core::backup::{
     serialize_profile_bundle,
 };
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
+use iris_core::keymap::{Keymap, KeymapImportError};
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
@@ -77,6 +78,69 @@ impl WorkbenchController {
             return Err(BackupError::WriteBlocked(blocked));
         }
 
+        let next_settings = parsed.settings.filter(|_| want_settings);
+        let next_keymap = parsed.keymap.filter(|_| want_keymap);
+        let next_bookmarks = parsed.bookmarks.filter(|_| want_bookmarks);
+
+        // Persist ALL targeted stores BEFORE committing any in-memory mutation.
+        // If a later write fails, roll back earlier writes best-effort so neither
+        // in-memory nor on-disk state ends up partially applied.
+        let mut settings_written = false;
+        if let Some(ref s) = next_settings
+            && let Some(ref path) = self.settings_path
+        {
+            s.save_to(path)
+                .map_err(|e| BackupError::Io(e.to_string()))?;
+            settings_written = true;
+        }
+
+        let mut staged_keymap: Option<(Keymap, usize)> = None;
+        if let Some((scheme, overrides)) = next_keymap {
+            let mut candidate = self.keymap.clone();
+            match candidate.apply_validated(scheme, overrides) {
+                Ok(count) => staged_keymap = Some((candidate, count)),
+                Err(err) => {
+                    if settings_written
+                        && let Some(ref path) = self.settings_path
+                        && let Err(rb_err) = self.settings.save_to(path)
+                    {
+                        log::warn!(
+                            "rolling back settings.conf after keymap write failure failed: {rb_err}"
+                        );
+                    }
+                    return Err(match err {
+                        KeymapImportError::WriteBlocked => {
+                            BackupError::WriteBlocked(vec!["keymap.json"])
+                        }
+                        KeymapImportError::Io(io_err) => BackupError::Io(io_err.to_string()),
+                        other => BackupError::InvalidKeymap(other.to_string()),
+                    });
+                }
+            }
+        }
+
+        let mut staged_locations: Option<(LocationStore, usize)> = None;
+        if let Some(bms) = next_bookmarks {
+            let mut candidate = locations.clone();
+            match candidate.replace_bookmarks(bms) {
+                Ok(count) => staged_locations = Some((candidate, count)),
+                Err(io_err) => {
+                    if settings_written
+                        && let Some(ref path) = self.settings_path
+                        && let Err(rb_err) = self.settings.save_to(path)
+                    {
+                        log::warn!(
+                            "rolling back settings.conf after bookmarks write failure failed: {rb_err}"
+                        );
+                    }
+                    if staged_keymap.is_some() {
+                        self.keymap.save();
+                    }
+                    return Err(BackupError::Io(io_err.to_string()));
+                }
+            }
+        }
+
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top;
         let mut changes = WorkbenchDomainChanges::empty();
@@ -84,13 +148,8 @@ impl WorkbenchController {
         let mut settings_changed = false;
         let mut bookmarks_changed = false;
 
-        if let Some(next_settings) = parsed.settings.filter(|_| want_settings) {
-            if let Some(ref path) = self.settings_path {
-                next_settings
-                    .save_to(path)
-                    .map_err(|e| BackupError::Io(e.to_string()))?;
-            }
-            self.settings = next_settings;
+        if let Some(s) = next_settings {
+            self.settings = s;
             summary.has_settings = true;
             settings_changed = true;
             changes.changed = true;
@@ -104,20 +163,15 @@ impl WorkbenchController {
             }
         }
 
-        if let Some((scheme, overrides)) = parsed.keymap.filter(|_| want_keymap) {
-            let count = self
-                .keymap
-                .apply_validated(scheme, overrides)
-                .map_err(|e| BackupError::InvalidKeymap(e.to_string()))?;
+        if let Some((km, count)) = staged_keymap {
+            self.keymap = km;
             summary.keymap_override_count = Some(count);
             changes.changed = true;
             changes.keymap_changed = true;
         }
 
-        if let Some(bms) = parsed.bookmarks.filter(|_| want_bookmarks) {
-            let count = locations
-                .replace_bookmarks(bms)
-                .map_err(BackupError::InvalidBookmarks)?;
+        if let Some((loc, count)) = staged_locations {
+            *locations = loc;
             summary.bookmark_count = Some(count);
             bookmarks_changed = true;
             changes.changed = true;
@@ -263,5 +317,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&blocked_dir);
         let _ = std::fs::remove_dir_all(&blocked_settings_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn backup_import_disk_write_failures_propagate_io_error_without_partial_memory_state() {
+        let src_dir = unique_dir("io-fail-src");
+        let mut src = StartupWorkbench::from_paths(
+            src_dir.join("settings.conf"),
+            src_dir.join("keymap.json"),
+        )
+        .workbench;
+        let _ = src.set_theme_id("daylight");
+        let _ = src.set_chrome_style(ChromeStylePreference::Floating);
+        let _ = src.set_keymap_scheme(KeymapScheme::Iina);
+        let incoming_bookmarks = vec![PinnedBookmark {
+            id: "bm-imported".into(),
+            name: "Imported".into(),
+            uri: MediaUri::Local(PathBuf::from("/imported")),
+            folder_id: None,
+        }];
+        let exported = src
+            .export_profile_bundle_json("0.0.15", BackupSelection::all(), &incoming_bookmarks)
+            .expect("export");
+
+        // 1. Keymap target becomes a directory after load -> BackupError::Io, settings/keymap/locations untouched.
+        let km_fail_dir = unique_dir("io-fail-keymap");
+        let km_fail_settings = km_fail_dir.join("settings.conf");
+        let km_fail_keymap = km_fail_dir.join("keymap.json");
+        let km_fail_locations = km_fail_dir.join("locations.json");
+        let mut wb_km =
+            StartupWorkbench::from_paths(km_fail_settings.clone(), km_fail_keymap.clone())
+                .workbench;
+        let _ = wb_km.set_theme_id("nord");
+        let _ = wb_km.set_keymap_scheme(KeymapScheme::MpvClassic);
+        let mut loc_km = LocationStore::load_from(&km_fail_locations);
+        let kept_bm = PinnedBookmark {
+            id: "bm-kept".into(),
+            name: "Kept".into(),
+            uri: MediaUri::Local(PathBuf::from("/kept")),
+            folder_id: None,
+        };
+        loc_km.add_bookmark(kept_bm.clone());
+
+        std::fs::remove_file(&km_fail_keymap).unwrap();
+        std::fs::create_dir_all(&km_fail_keymap).unwrap();
+
+        let err = wb_km
+            .import_profile_bundle_bytes(exported.as_bytes(), BackupSelection::all(), &mut loc_km)
+            .expect_err("keymap disk-write failure must return BackupError::Io");
+        assert!(matches!(err, BackupError::Io(_)));
+        assert_eq!(wb_km.settings().theme_id, "nord");
+        assert_eq!(wb_km.settings().chrome_style, ChromeStylePreference::Auto);
+        assert_eq!(wb_km.keymap().scheme, KeymapScheme::MpvClassic);
+        assert_eq!(loc_km.bookmarks, vec![kept_bm.clone()]);
+        // Rolled-back settings.conf on disk still matches prior settings.
+        assert_eq!(
+            iris_core::settings::Settings::load_from(&km_fail_settings).theme_id,
+            "nord"
+        );
+
+        // 2. Locations target becomes a directory after load -> BackupError::Io, settings/keymap/locations untouched.
+        let loc_fail_dir = unique_dir("io-fail-locations");
+        let loc_fail_settings = loc_fail_dir.join("settings.conf");
+        let loc_fail_keymap = loc_fail_dir.join("keymap.json");
+        let loc_fail_locations = loc_fail_dir.join("locations.json");
+        let mut wb_loc =
+            StartupWorkbench::from_paths(loc_fail_settings.clone(), loc_fail_keymap.clone())
+                .workbench;
+        let _ = wb_loc.set_theme_id("nord");
+        let _ = wb_loc.set_keymap_scheme(KeymapScheme::MpvClassic);
+        let mut loc_fail = LocationStore::load_from(&loc_fail_locations);
+        loc_fail.add_bookmark(kept_bm.clone());
+
+        std::fs::remove_file(&loc_fail_locations).unwrap();
+        std::fs::create_dir_all(&loc_fail_locations).unwrap();
+
+        let err = wb_loc
+            .import_profile_bundle_bytes(exported.as_bytes(), BackupSelection::all(), &mut loc_fail)
+            .expect_err("locations disk-write failure must return BackupError::Io");
+        assert!(matches!(err, BackupError::Io(_)));
+        assert_eq!(wb_loc.settings().theme_id, "nord");
+        assert_eq!(wb_loc.settings().chrome_style, ChromeStylePreference::Auto);
+        assert_eq!(wb_loc.keymap().scheme, KeymapScheme::MpvClassic);
+        assert_eq!(loc_fail.bookmarks, vec![kept_bm]);
+        // Earlier settings.conf and keymap.json disk writes are rolled back to prior values.
+        assert_eq!(
+            iris_core::settings::Settings::load_from(&loc_fail_settings).theme_id,
+            "nord"
+        );
+        assert_eq!(
+            iris_core::keymap::Keymap::load_from(&loc_fail_keymap).scheme,
+            KeymapScheme::MpvClassic
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&km_fail_dir);
+        let _ = std::fs::remove_dir_all(&loc_fail_dir);
     }
 }
