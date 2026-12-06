@@ -425,7 +425,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",
-        "permissions": [Capability::ReadState],
+        "permissions": [Capability::ReadState, Capability::Notifications],
         "subscribe_events": ["media_closed"],
     });
     let obs_zip = {
