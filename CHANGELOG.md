@@ -6,6 +6,33 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.14] — 2026-12-07
+
+### Added
+- **Plugin System Freedom Overhaul (`protocol: 2 / ABI: 2` Backward-Compatible, #145, #147, #149, #150, #151, Refs #141, #142)**:
+  - Codified Iris's two-layer philosophy: calm, restrained host default UI paired with maximum plugin capability freedom under strict host/OS security redlines and a fortified global `⌘⌥⇧R` / `Ctrl+Alt+Shift+R` escape net (clearing all static/timed overlays and disabling large opaque-cover plugins).
+  - Added `ChromeStyle::Minimal` and additive `UiThemeSpec.shell: Option<UiShellSpec>` (`titlebar`, `dock`, `hide_dividers`, `sidebar_entries`, `viewport_drag_window`, `sidebar_width`, `floating_dock_max_width`, `dock_margin`) with authoritative `EffectiveShellConfig` precedence (`User Explicit > Auto + theme.shell > theme.preferred_chrome_style > Standard`), sidebar fallback entry strip (`Pin` / `Settings` / `UpdatePill` / Windows `☰`), viewport/empty-state drag-to-move, and removed paternalistic plugin aesthetic/contrast/divider clamps (keeping opaque `window_bg` safety and built-in WCAG AA tests).
+  - Expanded plugin UI & runtime capabilities: width-responsive `UiStatus` (2–6 + clickable `+N` / `SetStatuses`) and `UiToolbar` (4/8/12); removed `OverlayNode::Box` opacity cap; added `OverlayNode::{Polyline, Circle}` vector paths, styled `Text`/`Bars`/`Button`/`TimedCue`, additive `Widget::{Row, Column, Card, Badge, Image}` with depth-4 recursive modal forms, collapsible `SidebarSection`, sized `PluginModal`, `settings_command_id` entry in Plugin Detail, 128 theme icons, `Task::StateList` + 1 MiB / 512-key state storage, inline subtitle `Blob`, public-jar RFC 6265 subdomain cookies (strict exact-origin isolation on private LAN), `user_initiated`-gated `CopyToClipboard`, 37 typed playback/queue/source/workspace `HostCommand`s, `Init.features` discovery, opt-in `subscribe_events`, `HostEvent::Unknown`, and anti-smuggling `decode_exact_with_open_keys` forward compatibility.
+  - Added declarative borderless showcase `examples/plugins/slate-minimal/plugin.json`, upgraded `watch-stats` & `virtual-audio` examples + integration tests, and expanded `scripts/plugin-ui-harness.py` regression probes.
+- **Default UI Ergonomics: Slimmer Bottom-Zone Dock, `Enter` 3-State Window Cycle & Dynamic Sidebar Toggle (#144)**:
+  - Decoupled cursor wake from bottom dock reveal in Fullscreen and `Floating` modes so moving the pointer mid-viewport or opening the sidebar (`Tab`) no longer pops up the bottom dock; slimmed default dock height (`44px → 36px`).
+  - Added `Enter` (`cycle_window_size`, `Alt+Enter` in PotPlayer) cycling `Default Centered → Last Custom Windowed → True Fullscreen` with automatic duplicate skipping and no Maximized state in the cycle (preserving existing top-right Maximize/Fullscreen buttons).
+  - `SidebarToggle` in the titlebar now follows `directory_side` automatically (moving to the right toolbar edge when the sidebar is docked on the right).
+- **Redesigned Settings → Plugins & Reorganized Settings IA (#128, #130, #135)**:
+  - Rebuilt **Settings → Plugins** into `Installed / Discover / Permissions` sub-tabs + per-plugin detail page, fixed community registry installs (`example-plugins-v1`), and reorganized Settings into cohesive sub-tabs (`General`: `Basic | Data & Backup`; `Appearance`: `Theme & Fonts | Layout & Overlays`; `Playback`: `Video | Gestures | Photo`; `Tracks`: `Subtitles | Audio`; `Shortcuts`: pinned banners + category/`Modified` filters).
+
+### Fixed
+- **Platform-Native macOS & Windows Chrome, Menus & Window Lifecycle (#129, #136, #139)**:
+  - Restored native macOS `NSWindow` traffic lights (clamped & resynced across font scaling, resize, Spaces, and fullscreen; hidden cleanly in `Minimal` / `Floating`), fixed 60Hz `synthetic_drag` loop after macOS window drag, added `Edit` (`OsAction` for `NSOpenPanel` `⌘C/V/X/A`) / `Window` / `⌘W` / `⌘M` / `⌘H` menus, `⌘Q` unconditional binding, `⌘1..6` Settings tabs, and Dock icon restore (`on_reopen`).
+  - Wired Windows native `WindowControlArea::{Drag, Min, Max, Close}` (Win11 Snap Layouts, uniform 46px captions, `#C42B1C` hover, 4px unmaximized top `HTTOP` resize strip, in-window `☰` App Menu with keyboard navigation), split Windows `Open File…` (`Ctrl+O`) vs `Open Folder…` (`Ctrl+Shift+O`) across all surfaces, fixed multi-monitor startup `display_id`, DWM dark-mode frame refresh, dynamic `WM_DPICHANGED` pinch scaling, OS window title sync, and drag-and-drop overlay isolation.
+  - Anchored Layer 3 modal scrims below the docked titlebar so window Close/Min/Max/Drag stay accessible, and fixed click-away / tab-switch / `HostConsent` / popover focus deadlocks.
+- **Playback Core, Queue, Remote Search, Dialogs, Text Editing & Accessibility (#131, #132, #133, #137, #138, #140, #143)**:
+  - Reset mpv `aid`/`sid` on media switch, fixed `PlayQueue` EOF auto-advance and non-queue folder hijack, replaced false-positive `is_live` URL heuristics with mpv `seekable` derivation, enabled EXIF/ICC/downscale probing for plugin-scoped photos, fixed direct remote Audio resume, and fixed `StateChanged` starvation & over-broad media-generation cancellation of OAuth/storage/origin ops.
+  - Fixed left-sidebar scrollbar vs resize handle overlap, `Files` filtered auto-load-more loop & unreset scroll, remote plugin search local-filter drop & feed restore, `Widget::Slider` drag capture, and added failed-media inline Retry card.
+  - Fixed Appearance `Apply Fonts` silent data loss, Update pill routing, Auto-Update `Off` UI deadlock, plugin modal single-flight lock, Backup live reconciliation / confirmation / dotted filenames, `TextField` OS word/line shortcuts, double/triple-click/drag selection, undo/redo & horizontal scroll, dark/light WCAG AA palette contrast, remaining GPUI `0.2.2` text ellipsis wrappers, nested popover scroll traps, and bilingual localization of updater/keymap/file-association errors.
+
+---
+
 ## [v0.0.13] — 2026-12-04
 
 ### Added
