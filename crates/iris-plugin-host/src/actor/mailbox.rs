@@ -222,6 +222,7 @@ impl Mailbox {
         read.delivered = true;
         true
     }
+    #[cfg(test)]
     pub(crate) fn io_context(
         &self,
         read: Option<Id>,

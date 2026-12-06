@@ -264,6 +264,7 @@ impl Mailbox {
         (self.wake)();
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn send_window(
         &self,
         window: Id,

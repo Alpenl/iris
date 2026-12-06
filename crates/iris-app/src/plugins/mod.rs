@@ -345,7 +345,12 @@ impl PluginController {
     }
 
     pub fn source_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
-        self.browse.entries(source_id).find(|e| e.id == entry_id)
+        self.browse
+            .pages
+            .iter()
+            .filter(|p| p.page.source_id == source_id)
+            .flat_map(|p| &p.page.entries)
+            .find(|e| e.id == entry_id)
     }
 
     pub fn source_filters(&self) -> &[SourceFilter] {
