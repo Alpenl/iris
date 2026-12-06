@@ -377,6 +377,7 @@ fn render_timeline_impl(
             .child(
                 canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
                     .absolute()
+                    .inset_0()
                     .size_full(),
             )
             .child(
@@ -695,6 +696,7 @@ fn render_timeline_impl(
         .child(
             canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()
+                .inset_0()
                 .size_full(),
         )
         .child(

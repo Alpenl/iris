@@ -39,12 +39,16 @@ pub(super) fn anchor_wrap(
     div().relative().flex_none().child(child).child(
         canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
             .absolute()
+            .inset_0()
             .size_full(),
     )
 }
 
-pub(super) fn dock_sep(compact: bool, t: ThemeTokens) -> Div {
-    if compact {
+pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
+    if hide_dividers {
+        let (h, mx) = if compact { (14., 3.) } else { (16., 6.) };
+        div().flex_none().w(px(1.)).h(px(h)).mx(px(mx))
+    } else if compact {
         div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(t.line)
     } else {
         separator(t)
@@ -163,7 +167,8 @@ pub(in crate::ui) fn render_dock(
     let hide_dividers = pres.hide_dividers;
     let dock_slot = m.chrome.probes.dock_bounds.clone();
 
-    let controls_children = dock::render_dock_controls_row(model, kind, style, vis, window, cx);
+    let controls_children =
+        dock::render_dock_controls_row(model, kind, style, vis, hide_dividers, window, cx);
     let controls_row = div()
         .id("dock-row-controls")
         .w_full()
@@ -234,6 +239,7 @@ pub(in crate::ui) fn render_dock(
         .child(
             canvas(move |b, _, _| dock_slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()
+                .inset_0()
                 .size_full(),
         )
         .children(top_timeline_row)
@@ -334,6 +340,7 @@ pub(super) fn render_volume(
                     .child(
                         canvas(move |b, _, _| vol_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()
+                            .inset_0()
                             .size_full(),
                     )
                     .children((0..10).map(|i| {

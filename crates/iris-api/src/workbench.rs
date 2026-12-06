@@ -171,6 +171,8 @@ pub struct UiShellSpec {
     pub titlebar: Option<TitlebarMode>,
     #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub dock: Option<DockMode>,
+    /// Hides structural divider lines across host chrome (titlebar/dock borders),
+    /// sidebar sections/edges, and dock control-group vertical separators while preserving spacing.
     pub hide_dividers: Option<bool>,
     #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub sidebar_entries: Option<SidebarEntryPlacement>,
