@@ -13,10 +13,11 @@ use iris_core::settings::Settings;
 use super::super::WindowShell;
 use super::super::actions::ToggleFilmstrip;
 use super::super::kit::form::{chip_button, segmented, setting_row, toggle};
-use super::super::kit::{hstack, tab_strip_item, vstack};
+use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
+use crate::platform::IS_MACOS;
 use crate::theme::ThemeTokens;
 
 const VIEWS: [PlaybackView; 3] = [
@@ -26,8 +27,15 @@ const VIEWS: [PlaybackView; 3] = [
 ];
 
 impl WindowShell {
-    pub(super) fn show_playback_view(&mut self, view: PlaybackView, cx: &mut Context<Self>) {
+    pub(super) fn show_playback_view(
+        &mut self,
+        view: PlaybackView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.playback_view = view;
+        self.text_inputs.active_form_key = None;
+        self.focus.focus(window);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
@@ -60,8 +68,8 @@ fn render_view_tabs(
             cx,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.show_playback_view(view, cx);
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.show_playback_view(view, w, cx);
         }))
     }))
 }
@@ -72,7 +80,7 @@ fn render_video_page(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let shot_dir_desc = s_media::screenshot_dir_desc(loc, &s.screenshot_dir);
+    let shot_dir_desc = s_media::screenshot_dir_desc(loc, &s.screenshot_dir, IS_MACOS);
     let has_custom_shot_dir = !s.screenshot_dir.is_empty();
     let (eof_t, eof_h) = s_media::on_eof_copy(loc);
     let (step_t, step_h) = s_media::seek_step_copy(loc);
@@ -85,6 +93,7 @@ fn render_video_page(
 
     vstack(14.)
         .w_full()
+        .child(section_label(s_media::video_playback_section(loc), t))
         .child(setting_row(
             eof_t,
             eof_h,
@@ -118,6 +127,33 @@ fn render_video_page(
             t,
         ))
         .child(setting_row(
+            res_t,
+            res_h,
+            toggle(
+                "set-resume",
+                s.resume_playback,
+                t,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_resume_playback()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            spd_t,
+            spd_h,
+            toggle(
+                "set-speed",
+                s.remember_speed,
+                t,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_remember_speed()
+                }),
+            ),
+            t,
+        ))
+        .child(section_label(s_media::video_decoding_section(loc), t))
+        .child(setting_row(
             hw_t,
             hw_h,
             segmented(
@@ -150,32 +186,7 @@ fn render_video_page(
             ),
             t,
         ))
-        .child(setting_row(
-            res_t,
-            res_h,
-            toggle(
-                "set-resume",
-                s.resume_playback,
-                t,
-                wb_listener(model, |this| {
-                    this.app.workbench_mut().toggle_resume_playback()
-                }),
-            ),
-            t,
-        ))
-        .child(setting_row(
-            spd_t,
-            spd_h,
-            toggle(
-                "set-speed",
-                s.remember_speed,
-                t,
-                wb_listener(model, |this| {
-                    this.app.workbench_mut().toggle_remember_speed()
-                }),
-            ),
-            t,
-        ))
+        .child(section_label(s_media::video_screenshots_section(loc), t))
         .child(setting_row(
             subs_t,
             subs_h,
@@ -246,7 +257,7 @@ fn render_gestures_page(
     let mouse_opts = s_media::mouse_action_options(loc);
     let (click_t, click_h) = s_media::single_click_pause_copy(loc);
     let (wheel_t, wheel_h) = s_media::video_wheel_copy(loc);
-    let (ctrl_t, ctrl_h) = s_media::ctrl_wheel_copy(loc);
+    let (ctrl_t, ctrl_h) = s_media::ctrl_wheel_copy(loc, IS_MACOS);
     let (shift_t, shift_h) = s_media::shift_wheel_copy(loc);
     let (dbl_t, dbl_h) = s_media::video_dbl_copy(loc);
     let (mid_t, mid_h) = s_media::middle_click_copy(loc);

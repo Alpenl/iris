@@ -63,8 +63,8 @@ pub(super) fn render_capability_audit(
                             entry.enabled && !entry.official,
                             t,
                         )
-                        .on_click(model_listener(model, move |this, _, _, cx| {
-                            this.open_plugin_detail(&pid, cx);
+                        .on_click(model_listener(model, move |this, _, w, cx| {
+                            this.open_plugin_detail(&pid, w, cx);
                         }))
                         .into_any_element()
                     })
@@ -296,6 +296,7 @@ pub(super) fn render_plugin_directory(
     let entry_cards = entries.into_iter().enumerate().map(|(ix, entry)| {
         let installed = installed_ids.contains(&entry.id);
         let compatible = entry.is_compatible_with_host(host_ver);
+        let entry_installing = m.plugins().is_github_spec_installing(&entry.github_spec);
         let entry_id = entry.id.clone();
         let title = entry.display_name(prefer_en).to_owned();
         let summary = entry.display_summary(prefer_en).to_owned();
@@ -313,13 +314,23 @@ pub(super) fn render_plugin_directory(
                 true,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.open_plugin_detail(&entry_id, cx);
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.open_plugin_detail(&entry_id, w, cx);
             }))
             .into_any_element()
         } else if !compatible {
             let req = min_ver.as_deref().unwrap_or("?");
             badge_pill(s_ws::plugin_dir_requires_version(loc, req), false, t, cx).into_any_element()
+        } else if entry_installing {
+            chip_button(
+                ("plugin-dir-install", ix),
+                s_ws::plugin_dir_fetching_btn(loc),
+                false,
+                t,
+            )
+            .opacity(0.6)
+            .cursor_default()
+            .into_any_element()
         } else {
             chip_button(
                 ("plugin-dir-install", ix),

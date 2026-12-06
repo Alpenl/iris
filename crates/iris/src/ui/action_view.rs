@@ -369,7 +369,7 @@ impl WindowShell {
         {
             return;
         }
-        self.overlays.toggle_settings();
+        self.toggle_settings_panel();
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
         self.bump_activity(cx);

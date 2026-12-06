@@ -645,7 +645,13 @@ impl WindowShell {
                 && !modal_visible
                 && !self.overlays.has_menu_or_modal()
         } else if key.starts_with("settings:") {
-            self.overlays.settings_open && !modal_visible && self.overlays.dialog.is_none()
+            self.overlays.settings_open
+                && !modal_visible
+                && self.overlays.dialog.is_none()
+                && self.overlays.is_settings_form_key_visible(
+                    key,
+                    !self.form_value("settings:global-search").trim().is_empty(),
+                )
         } else {
             self.overlays.dialog.is_some() && !modal_visible
         }

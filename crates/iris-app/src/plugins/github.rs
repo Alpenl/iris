@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use iris_api::v2::Capability;
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
-    GithubCheckTarget, GithubSourceRecord, PluginUpdaterConfig, PluginUpdaterEvent,
-    PluginUpdaterHandle, parse_github_plugin_spec,
+    GithubCheckTarget, GithubPluginSpec, GithubSourceRecord, PluginUpdaterConfig,
+    PluginUpdaterEvent, PluginUpdaterHandle, parse_github_plugin_spec,
 };
 
 use super::PluginController;
@@ -51,6 +51,7 @@ struct EscalatedGithubUpgrade {
 pub(super) struct GithubPluginOrchestrator {
     pub handle: PluginUpdaterHandle,
     pub installing_spec: Option<String>,
+    pub installing_parsed: Option<GithubPluginSpec>,
     pub checking_updates: bool,
     pub last_auto_check: Option<Instant>,
     deferred_idle: BTreeMap<String, StagedIdleUpdate>,
@@ -65,6 +66,7 @@ impl Default for GithubPluginOrchestrator {
         Self {
             handle: PluginUpdaterHandle::disabled(),
             installing_spec: None,
+            installing_parsed: None,
             checking_updates: false,
             last_auto_check: None,
             deferred_idle: BTreeMap::new(),
@@ -92,6 +94,18 @@ impl PluginController {
         self.github.installing_spec.as_deref()
     }
 
+    /// Returns `true` when `raw_spec` matches an install currently fetching or queued.
+    pub fn is_github_spec_installing(&self, raw_spec: &str) -> bool {
+        parse_github_plugin_spec(raw_spec).is_ok_and(|spec| {
+            self.github.handle.is_install_in_flight(&spec)
+                || self
+                    .github
+                    .installing_parsed
+                    .as_ref()
+                    .is_some_and(|cur| cur.matches_same_package(&spec))
+        })
+    }
+
     pub fn is_checking_github_updates(&self) -> bool {
         self.github.checking_updates
     }
@@ -115,8 +129,9 @@ impl PluginController {
     ) -> Result<PluginBatchOutcome, String> {
         let spec = parse_github_plugin_spec(raw_spec)?;
         let label = spec.display_spec();
-        self.github.handle.start_install(spec)?;
+        self.github.handle.start_install(spec.clone())?;
         self.github.installing_spec = Some(label.clone());
+        self.github.installing_parsed = Some(spec);
         let mut out = PluginBatchOutcome {
             status_changed: true,
             ..Default::default()
@@ -412,6 +427,7 @@ impl PluginController {
                 PluginUpdaterEvent::InstallFetched { spec_label, result } => {
                     if self.github.installing_spec.as_deref() == Some(spec_label.as_str()) {
                         self.github.installing_spec = None;
+                        self.github.installing_parsed = None;
                     }
                     out.status_changed = true;
                     match result {

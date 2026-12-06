@@ -1,6 +1,6 @@
 # 社区插件与主题目录规范（`registry.json`）
 
-Iris 在 **设置 → 插件** 内提供只读的社区插件与主题目录（**Community Plugin & Theme Directory**），用于发现纯声明式主题皮肤包和基于 `iris-plugin-sdk` 的社区 Wasm 插件，同时保持零新增下载信任边界。
+Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主题目录（**Community Directory**），用于发现纯声明式主题皮肤包和基于 `iris-plugin-sdk` 的社区 Wasm 插件，同时保持零新增下载信任边界。
 
 ---
 
@@ -55,16 +55,16 @@ Iris 在 **设置 → 插件** 内提供只读的社区插件与主题目录（*
 ```json
 {
   "schema_version": 1,
-  "updated_at": "2026-12-04",
+  "updated_at": "2026-12-05",
   "entries": [
     {
       "id": "example.daylight-studio",
       "name": "晴日工作室",
       "name_en": "Daylight Studio",
-      "summary": "纯声明式浅色 Theme v2、极简顶部/悬浮底栏布局与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
-      "summary_en": "Declarative light Theme v2, minimal top/floating dock layout, and hairline static SVG icon pack with zero Guest code.",
+      "summary": "纯声明式浅色视觉主题、标准停靠风格建议与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
+      "summary_en": "Declarative light visual theme with standard chrome style hint and hairline static SVG icon pack, zero Guest code.",
       "kind": "theme",
-      "github_spec": "https://github.com/Alpenl/iris/releases/latest/download/example.daylight-studio.irisplugin",
+      "github_spec": "https://github.com/Alpenl/iris/releases/download/example-plugins-v1/example.daylight-studio.irisplugin",
       "author": "Iris Examples",
       "tags": ["theme", "light", "svg-icons", "declarative"],
       "homepage": "https://github.com/Alpenl/iris",
@@ -79,12 +79,12 @@ Iris 在 **设置 → 插件** 内提供只读的社区插件与主题目录（*
 
 ## 3. 已安装插件权限审计总览
 
-**设置 → 插件** 顶部同时提供可折叠的 **权限审计总览（Capability Audit Summary）** 卡片，按 5 个高敏感能力桶聚合当前所有已安装插件（读取 `Installed.grants` 与 `NetworkDeclaration.net_public`）：
+**设置 → 插件 → 权限** 子页提供 **权限审计总览（Capability Audit Summary）** 视图，按 5 个高敏感能力桶聚合当前所有已安装插件（读取 `Installed.grants` 与 `NetworkDeclaration.net_public`），点击任意插件标签即可进入其详情页：
 
 1. **网络访问（Network）**：`net_http`、`net_ws`、`net_tcp` 或 `net_public = true`
 2. **播放控制（Playback Control）**：`control_playback`
 3. **标注写入（Annotations）**：`annotations`
-4. **外观与主题（Theme & Layout）**：`ui_theme`
+4. **外观与主题（Theme & Style）**：`ui_theme`
 5. **媒体数据源（Media Source）**：`media_source`
 
 ---
@@ -116,11 +116,11 @@ python3 -B scripts/test_iris_plugin_cli.py
 
 ### B. 实体机手工点验清单（macOS Apple Silicon/Intel + Windows 11）
 
-- [ ] **外观、布局与主题 v2**：在 **设置 → 工具栏与布局** 切换 `Iris` / `IINA 悬浮` / `PotPlayer 双行` / `极简` 模板并拖动/增删槽位，切换亮色主题（`Daylight` / `example.daylight-studio`）并确认安全确认弹窗保持原生高对比度主题。
-- [ ] **双语热切换**：在 **设置 → 外观与常规** 切换「跟随系统 / 简体中文 / English」，验证主窗口、设置弹窗、右键菜单与 macOS/Windows 原生应用菜单实时联动。
-- [ ] **专业音视频与字幕**：验证字幕自定义字体/描边/阴影/背景透明度、去隔行、声道混音、静态 `lavfi` 音频 EQ 预设、视频 EQ 一键方案，以及 HDR 视频在信息面板中的色域/峰值亮度摘要。
+- [ ] **外观、界面样式与主题 v2**：在 **设置 → 外观 → 主题与字体** 切换内置主题与已授权插件主题（如 `Daylight` / `example.daylight-studio`）、切换 `界面样式`（`跟随主题` / `标准停靠` / `悬浮沉浸` / `双行工作台`）并调整界面缩放与自定义字体（确认安全确认弹窗保持原生高对比度主题）；在 **设置 → 外观 → 布局与悬浮层** 调整侧栏方向/宽度、OSD 位置与自动隐藏延迟。
+- [ ] **双语热切换与基础设置**：在 **设置 → 常规 → 基础设置** 切换「跟随系统 / 简体中文 / English」，验证主窗口、设置弹窗、右键菜单与 macOS 原生应用菜单实时联动，同时验证启动窗口状态、自动更新与系统文件关联。
+- [ ] **专业音视频与字幕**：在 **设置 → 播放（视频播放 / 鼠标与手势 / 照片浏览）** 与 **设置 → 字幕与音频（字幕 / 音频）** 验证字幕自定义字体/描边/阴影/背景透明度、去隔行、声道混音、静态 `lavfi` 音频 EQ 预设、视频 EQ 一键方案，以及 HDR 视频在信息面板中的色域/峰值亮度摘要。
 - [ ] **队列、播放列表与标记快跳**：导入/导出 `.m3u8` 播放列表、重启验证 `queue.json` 持久化、在命令面板（`⌘P` / `Ctrl+P`）搜索并跳转当前视频章节与 `TimeMarker`。
-- [ ] **配置备份与历史清理**：导出便携配置备份 JSON（确认不包含 `screenshot_dir` / 凭据 / 历史），在干净数据目录一键还原；在损坏 `keymap.json` 时确认还原被 Fail-Closed 拦截且零写入；在侧栏「最近」逐条重置进度/移除条目并点击「清理失效」确认跳过离线 SMB/UNC 路径。
-- [ ] **社区插件目录与权限审计**：在 **设置 → 插件** 展开权限审计卡片；点击刷新社区目录、按分类与中英文关键词过滤，并触发条目「安装…」确认弹出宿主原生 SHA-256 + 权限审核弹窗。
+- [ ] **配置备份与历史清理**：在 **设置 → 常规 → 数据与备份** 导出便携配置备份 JSON（确认不包含 `screenshot_dir` / 凭据 / 历史），在干净数据目录一键还原；在损坏 `keymap.json` 时确认还原被 Fail-Closed 拦截且零写入；点击「清理失效」或「清除最近」并在侧栏「数据源 → 最近」确认逐条重置进度/移除条目且跳过离线 SMB/UNC 路径。
+- [ ] **社区插件目录、详情页与权限审计**：在 **设置 → 插件 → 发现** 刷新社区目录、按分类与中英文关键词过滤并触发条目「安装…」确认弹出宿主原生 SHA-256 + 权限审核弹窗；在 **设置 → 插件 → 已安装** 点击插件行进入详情页检查更新与诊断抽屉；在 **设置 → 插件 → 权限** 查看权限审计总览并点击跳转插件详情页。
 - [ ] **平台原生交互**：macOS 触控板捏合、媒体键、无边框顶缘悬停唤醒与 `⌘⌥⇧R` 逃生；Windows `WM_GESTURE` 捏合、文件关联默认应用设置与双屏 ICC 跟随。
 - [ ] **后续硬件门控轨道（Track 2A / 2B）**：原生色彩管理照片管线（`MacPhotoSurface` / `WinPhotoSurface` 消费 `PhotoViewportTransform` 与 `PhotoPrefetchPlan`，由 `scripts/photo-harness.py` + `scripts/icc-report.py` 验收）与真 HDR/EDR 输出，待实机专项推进。

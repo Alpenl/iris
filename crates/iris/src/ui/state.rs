@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{RenderImage, ScrollHandle, SharedString, UniformListScrollHandle};
-use iris_core::keymap::ConflictTarget;
+use iris_core::keymap::{ActionCategory, ConflictTarget};
 use iris_core::store::ColorLabel;
 
 use super::chrome::DirectoryPopup;
@@ -39,6 +39,20 @@ pub(crate) enum SettingsTab {
     Plugins,
 }
 
+/// Sub-page of Settings -> General.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GeneralView {
+    Basic,
+    DataBackup,
+}
+
+/// Sub-page of Settings -> Appearance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AppearanceView {
+    ThemeFonts,
+    LayoutOverlays,
+}
+
 /// Sub-page of Settings -> Playback.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PlaybackView {
@@ -63,9 +77,21 @@ pub(crate) enum PluginsView {
     Permissions,
 }
 
+/// Category / override filter chip active on Settings -> Shortcuts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ShortcutFilter {
+    #[default]
+    All,
+    Modified,
+    Category(ActionCategory),
+    Plugins,
+}
+
 /// Optional sub-view target paired with a [`SettingsTab`] for direct settings-search navigation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsSubView {
+    General(GeneralView),
+    Appearance(AppearanceView),
     Playback(PlaybackView),
     Tracks(TracksView),
     Plugins(PluginsView),
@@ -181,10 +207,13 @@ pub(super) struct OverlayState {
     pub(super) settings_search_index: Option<usize>,
     pub(super) settings_tab_kb_focused: bool,
     pub(super) settings_scroll: ScrollHandle,
+    pub(super) general_view: GeneralView,
+    pub(super) appearance_view: AppearanceView,
     pub(super) playback_view: PlaybackView,
     pub(super) tracks_view: TracksView,
     pub(super) plugins_view: PluginsView,
     pub(super) plugin_detail: Option<String>,
+    pub(super) shortcut_filter: ShortcutFilter,
     pub(super) info_open: bool,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
@@ -210,10 +239,13 @@ impl Default for OverlayState {
             settings_search_index: None,
             settings_tab_kb_focused: false,
             settings_scroll: ScrollHandle::new(),
+            general_view: GeneralView::Basic,
+            appearance_view: AppearanceView::ThemeFonts,
             playback_view: PlaybackView::Video,
             tracks_view: TracksView::Subtitles,
             plugins_view: PluginsView::Installed,
             plugin_detail: None,
+            shortcut_filter: ShortcutFilter::All,
             info_open: false,
             popover: None,
             popover_index: None,
@@ -286,19 +318,56 @@ impl OverlayState {
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
     }
 
+    pub(in crate::ui) fn is_settings_form_key_visible(
+        &self,
+        key: &str,
+        global_search_active: bool,
+    ) -> bool {
+        if key == "settings:global-search" {
+            return true;
+        }
+        if global_search_active {
+            return false;
+        }
+        match key {
+            "settings:ui-font" | "settings:mono-font" => {
+                self.settings_tab == SettingsTab::Appearance
+                    && self.appearance_view == AppearanceView::ThemeFonts
+            }
+            "settings:sub-font" => {
+                self.settings_tab == SettingsTab::Tracks
+                    && self.tracks_view == TracksView::Subtitles
+            }
+            "settings:shortcut-filter" => self.settings_tab == SettingsTab::Shortcuts,
+            "settings:plugin-dir-search" => {
+                self.settings_tab == SettingsTab::Plugins
+                    && self.plugins_view == PluginsView::Discover
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.settings_search_index = None;
+        self.settings_tab_kb_focused = false;
+        self.plugin_detail = None;
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        self.shortcut_filter = ShortcutFilter::All;
+        self.reset_settings_scroll();
+    }
+
     pub(super) fn close_all(&mut self) {
         self.dir_popup = DirectoryPopup::Hidden;
         self.popover = None;
         self.popover_index = None;
-        self.settings_open = false;
-        self.settings_search_index = None;
-        self.settings_tab_kb_focused = false;
+        self.close_settings();
         self.palette_open = false;
         self.context_menu = None;
         self.context_menu_index = None;
         self.dialog = None;
         self.dialog_error = None;
-        self.recording_shortcut = None;
         self.pending_confirm = None;
         self.file_association_status = None;
     }
@@ -314,10 +383,7 @@ impl OverlayState {
 
     pub(super) fn toggle_settings(&mut self) -> bool {
         if self.settings_open {
-            self.settings_open = false;
-            self.settings_search_index = None;
-            self.settings_tab_kb_focused = false;
-            self.recording_shortcut = None;
+            self.close_settings();
         } else {
             self.open_settings(None);
         }
@@ -345,10 +411,7 @@ impl OverlayState {
             self.popover = None;
         } else {
             self.popover = Some(kind);
-            self.settings_open = false;
-            self.settings_search_index = None;
-            self.settings_tab_kb_focused = false;
-            self.recording_shortcut = None;
+            self.close_settings();
         }
     }
 
@@ -356,12 +419,9 @@ impl OverlayState {
         self.popover = None;
         self.popover_index = None;
         self.palette_open = false;
-        self.settings_open = false;
-        self.settings_search_index = None;
-        self.settings_tab_kb_focused = false;
+        self.close_settings();
         self.dialog = None;
         self.dialog_error = None;
-        self.recording_shortcut = None;
         self.context_menu_index = None;
         self.context_menu = Some(menu);
     }
@@ -419,10 +479,19 @@ impl OverlayState {
                     st.clear();
                     if key == "settings:global-search" {
                         self.settings_search_index = None;
+                        self.reset_settings_scroll();
                     }
-                } else {
-                    buffers.active_form_key = None;
                 }
+                buffers.active_form_key = None;
+                EscapeStep::BlurSidebarForm
+            } else if buffers
+                .form_fields
+                .get("settings:global-search")
+                .is_some_and(|st| !st.text().trim().is_empty())
+            {
+                buffers.form_fields.remove("settings:global-search");
+                self.settings_search_index = None;
+                self.reset_settings_scroll();
                 EscapeStep::BlurSidebarForm
             } else if self.settings_tab == SettingsTab::Plugins
                 && self.plugins_view == PluginsView::Installed
@@ -431,9 +500,9 @@ impl OverlayState {
                 self.reset_settings_scroll();
                 EscapeStep::LeavePluginDetail
             } else {
-                self.settings_open = false;
-                self.settings_search_index = None;
-                self.settings_tab_kb_focused = false;
+                self.close_settings();
+                buffers.form_fields.remove("settings:global-search");
+                buffers.form_fields.remove("settings:shortcut-filter");
                 EscapeStep::CloseSettings
             }
         } else if self.context_menu.take().is_some() {

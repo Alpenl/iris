@@ -7,7 +7,7 @@ use gpui::Context;
 use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, UpdaterState};
 
 use super::WindowShell;
-use super::state::SettingsTab;
+use super::state::{GeneralView, SettingsTab};
 
 const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(3);
 
@@ -101,7 +101,8 @@ impl WindowShell {
     }
 
     pub(super) fn open_update_settings(&mut self, cx: &mut Context<Self>) {
-        self.overlays.open_settings(Some(SettingsTab::Appearance));
+        self.overlays.general_view = GeneralView::Basic;
+        self.open_settings_tab(Some(SettingsTab::General));
         self.notify_ui(cx);
     }
 }

@@ -1,4 +1,4 @@
-//! File associations & default player section of the appearance/general settings tab.
+//! File associations & default player section of the General -> Basic settings sub-tab.
 //!
 //! Renders platform-appropriate UI via `crate::platform` without OS-specific
 //! `#[cfg]` branches in the UI layer.
@@ -12,7 +12,8 @@ use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, hbetween, section_label, surface_card, vstack,
+    ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, section_label, surface_card,
+    vstack,
 };
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
@@ -156,15 +157,17 @@ pub(super) fn render_file_associations_section(
                 )
                 .when_some(other_path, |d, p| {
                     d.child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.))
-                            .font_family(mono_font)
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .line_clamp(1)
-                            .text_ellipsis()
-                            .child(p),
+                        hstack(0.).w_full().child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font_family(mono_font)
+                                .text_size(t.text_xs)
+                                .text_color(t.text_faint)
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .child(p),
+                        ),
                     )
                 })
                 .child(actions)
@@ -206,9 +209,6 @@ pub(super) fn render_file_associations_section(
 
     vstack(10.)
         .w_full()
-        .pb(px(12.))
-        .border_b_1()
-        .border_color(t.line)
         .child(section_label(s_str::file_assoc_section_title(loc), t))
         .child(body)
         .into_any_element()

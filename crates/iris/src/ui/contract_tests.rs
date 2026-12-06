@@ -1186,3 +1186,131 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         }
     }
 }
+
+#[test]
+fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadlocks() {
+    use iris_core::keymap::ActionCategory;
+    use iris_core::locale::UiLocale;
+
+    use super::settings::matching_settings_entries_for;
+    use super::state::{AppearanceView, PluginsView, ShortcutFilter, TracksView};
+
+    // 1. Per-tab & per-sub-view visibility validation prevents hidden settings:* inputs
+    //    from holding form_focus across tab/sub-tab switches or active global search.
+    let mut ov = OverlayState {
+        settings_open: true,
+        settings_tab: SettingsTab::Appearance,
+        appearance_view: AppearanceView::ThemeFonts,
+        tracks_view: TracksView::Subtitles,
+        plugins_view: PluginsView::Discover,
+        ..Default::default()
+    };
+    assert!(ov.is_settings_form_key_visible("settings:global-search", false));
+    assert!(ov.is_settings_form_key_visible("settings:global-search", true));
+    assert!(ov.is_settings_form_key_visible("settings:ui-font", false));
+    assert!(ov.is_settings_form_key_visible("settings:mono-font", false));
+    assert!(!ov.is_settings_form_key_visible("settings:ui-font", true));
+    assert!(!ov.is_settings_form_key_visible("settings:sub-font", false));
+    assert!(!ov.is_settings_form_key_visible("settings:shortcut-filter", false));
+    assert!(!ov.is_settings_form_key_visible("settings:plugin-dir-search", false));
+
+    ov.appearance_view = AppearanceView::LayoutOverlays;
+    assert!(!ov.is_settings_form_key_visible("settings:ui-font", false));
+    assert!(!ov.is_settings_form_key_visible("settings:mono-font", false));
+
+    ov.settings_tab = SettingsTab::Tracks;
+    assert!(ov.is_settings_form_key_visible("settings:sub-font", false));
+    ov.tracks_view = TracksView::Audio;
+    assert!(!ov.is_settings_form_key_visible("settings:sub-font", false));
+
+    ov.settings_tab = SettingsTab::Shortcuts;
+    assert!(ov.is_settings_form_key_visible("settings:shortcut-filter", false));
+    assert!(!ov.is_settings_form_key_visible("settings:shortcut-filter", true));
+
+    ov.settings_tab = SettingsTab::Plugins;
+    assert!(ov.is_settings_form_key_visible("settings:plugin-dir-search", false));
+    ov.plugins_view = PluginsView::Installed;
+    assert!(!ov.is_settings_form_key_visible("settings:plugin-dir-search", false));
+
+    // 2. Esc clears non-empty global search (even when blurred) BEFORE LeavePluginDetail
+    //    or CloseSettings, and closing Settings clears transient filters and plugin_detail.
+    let mut buf = TextInputBuffers::default();
+    ov.settings_tab = SettingsTab::Plugins;
+    ov.plugins_view = PluginsView::Installed;
+    ov.plugin_detail = Some("community.bilibili".into());
+    ov.shortcut_filter = ShortcutFilter::Category(ActionCategory::View);
+    buf.form_fields.insert(
+        "settings:global-search".into(),
+        TextInputState::with_text("字幕"),
+    );
+    buf.form_fields.insert(
+        "settings:shortcut-filter".into(),
+        TextInputState::with_text("zoom"),
+    );
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::BlurSidebarForm
+    );
+    assert!(!buf.form_fields.contains_key("settings:global-search"));
+    assert!(ov.settings_open && ov.plugin_detail.is_some());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::LeavePluginDetail
+    );
+    assert!(ov.settings_open && ov.plugin_detail.is_none());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::CloseSettings
+    );
+    assert!(!ov.settings_open);
+    assert!(!buf.form_fields.contains_key("settings:shortcut-filter"));
+    assert_eq!(ov.shortcut_filter, ShortcutFilter::All);
+
+    // Focused non-empty global search clears text AND blurs active_form_key in one Esc step.
+    ov.open_settings(Some(SettingsTab::General));
+    buf.active_form_key = Some("settings:global-search".into());
+    buf.form_fields.insert(
+        "settings:global-search".into(),
+        TextInputState::with_text("webp"),
+    );
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::BlurSidebarForm
+    );
+    assert!(buf.active_form_key.is_none());
+    assert!(buf.form_fields["settings:global-search"].is_empty());
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, false, false),
+        EscapeStep::CloseSettings
+    );
+
+    // 3. Global Settings Search shows `Tab › Sub-tab` badges, includes new keywords
+    //    (volume/150, png/jpeg/webp), routes Startup Window State to General -> Basic,
+    //    and excludes deleted live toggles.
+    let vol_hits = matching_settings_entries_for(UiLocale::En, "volume 150");
+    assert!(
+        vol_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Tracks
+                && badge == "Subtitles & Audio › Audio"),
+        "expected volume 150 hit in Subtitles & Audio › Audio: {vol_hits:?}"
+    );
+    let shot_hits = matching_settings_entries_for(UiLocale::En, "webp");
+    assert!(
+        shot_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
+        "expected webp hit in Playback › Video: {shot_hits:?}"
+    );
+    let startup_hits = matching_settings_entries_for(UiLocale::En, "startup");
+    assert!(
+        startup_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::General && badge == "General › Basic"),
+        "expected startup hit in General › Basic: {startup_hits:?}"
+    );
+    assert!(matching_settings_entries_for(UiLocale::En, "always on top").is_empty());
+}

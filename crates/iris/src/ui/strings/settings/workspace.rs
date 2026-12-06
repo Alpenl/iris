@@ -317,15 +317,8 @@ pub(in crate::ui) const fn plugin_gh_auto_update_btn(loc: UiLocale, enabled: boo
     }
 }
 
-pub(in crate::ui) fn plugin_gh_tag_label(loc: UiLocale, pinned: bool, tag: &str) -> String {
-    if pinned {
-        match loc {
-            UiLocale::ZhHans => format!("锁定 {tag}"),
-            UiLocale::En => format!("Pinned {tag}"),
-        }
-    } else {
-        format!("Release {tag}")
-    }
+pub(in crate::ui) fn plugin_gh_release_label(tag: &str) -> String {
+    format!("Release {tag}")
 }
 
 // ── Plugin Diagnostics drawer ─────────────────────────────────────────────────
@@ -569,6 +562,21 @@ pub(in crate::ui) const fn shortcut_filter_placeholder(
     }
 }
 
+pub(in crate::ui) const fn shortcut_filter_all(loc: UiLocale) -> &'static str {
+    loc.pick("全部", "All")
+}
+
+pub(in crate::ui) fn shortcut_filter_modified(loc: UiLocale, count: usize) -> String {
+    if count == 0 {
+        loc.pick("已修改", "Modified").to_owned()
+    } else {
+        match loc {
+            UiLocale::ZhHans => format!("已修改 ({count})"),
+            UiLocale::En => format!("Modified ({count})"),
+        }
+    }
+}
+
 pub(in crate::ui) const fn shortcut_no_matches(loc: UiLocale) -> &'static str {
     loc.pick("没有匹配的快捷键项", "No matching shortcuts")
 }
@@ -689,6 +697,10 @@ pub(in crate::ui) const fn plugin_dir_installed_btn(loc: UiLocale) -> &'static s
 
 pub(in crate::ui) const fn plugin_dir_install_btn(loc: UiLocale) -> &'static str {
     loc.pick("安装…", "Install…")
+}
+
+pub(in crate::ui) const fn plugin_dir_fetching_btn(loc: UiLocale) -> &'static str {
+    loc.pick("拉取中…", "Fetching…")
 }
 
 pub(in crate::ui) fn plugin_dir_requires_version(loc: UiLocale, min_ver: &str) -> String {

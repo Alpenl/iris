@@ -360,6 +360,15 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
         self.text_inputs
             .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
+        let detail_missing = self
+            .overlays
+            .plugin_detail
+            .as_deref()
+            .is_some_and(|id| !self.app.plugins().list().iter().any(|info| info.id == id));
+        if detail_missing {
+            self.overlays.plugin_detail = None;
+            self.overlays.reset_settings_scroll();
+        }
         self.sync_viewport_effects(cx);
         self.notify_ui(cx);
     }

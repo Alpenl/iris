@@ -109,6 +109,7 @@ struct SharedUpdaterQueue {
     jobs: VecDeque<PendingJob>,
     events: VecDeque<PluginUpdaterEvent>,
     worker_running: bool,
+    active_install: Option<GithubPluginSpec>,
 }
 
 /// Handle to the background GitHub plugin installer & update checker.
@@ -134,6 +135,7 @@ impl PluginUpdaterHandle {
                 jobs: VecDeque::new(),
                 events: VecDeque::new(),
                 worker_running: false,
+                active_install: None,
             })),
             waker: None,
         }
@@ -150,6 +152,7 @@ impl PluginUpdaterHandle {
                 jobs: VecDeque::new(),
                 events: VecDeque::new(),
                 worker_running: false,
+                active_install: None,
             })),
             waker,
         }
@@ -161,7 +164,18 @@ impl PluginUpdaterHandle {
 
     pub fn is_busy(&self) -> bool {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        q.worker_running || !q.jobs.is_empty()
+        q.worker_running || !q.jobs.is_empty() || q.active_install.is_some()
+    }
+
+    /// Returns `true` when an install job matching `spec` is currently executing or queued.
+    pub fn is_install_in_flight(&self, spec: &GithubPluginSpec) -> bool {
+        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.active_install
+            .as_ref()
+            .is_some_and(|active| active.matches_same_package(spec))
+            || q.jobs.iter().any(|job| {
+                matches!(job, PendingJob::Install(queued) if queued.matches_same_package(spec))
+            })
     }
 
     /// Drains up to `limit` queued events without blocking.
@@ -184,6 +198,16 @@ impl PluginUpdaterHandle {
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let already_in_flight = q
+                .active_install
+                .as_ref()
+                .is_some_and(|active| active.matches_same_package(&spec))
+                || q.jobs.iter().any(|job| {
+                    matches!(job, PendingJob::Install(queued) if queued.matches_same_package(&spec))
+                });
+            if already_in_flight {
+                return Err("该插件正在拉取中，请稍候…".into());
+            }
             if q.jobs.len() >= 8 {
                 return Err("后台插件安装队列繁忙，请稍候重试".into());
             }
@@ -266,6 +290,7 @@ impl PluginUpdaterHandle {
         self.cancel.cancel();
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.jobs.clear();
+        q.active_install = None;
     }
 
     fn ensure_worker_spawned(&self) -> Result<(), String> {
@@ -289,6 +314,7 @@ impl PluginUpdaterHandle {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             q.worker_running = false;
             q.jobs.clear();
+            q.active_install = None;
             return Err(format!("启动插件更新后台线程失败：{err}"));
         }
         Ok(())
@@ -328,6 +354,7 @@ fn run_worker_loop(
         if shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
             q.jobs.clear();
+            q.active_install = None;
             q.worker_running = false;
             return;
         }
@@ -335,8 +362,14 @@ fn run_worker_loop(
         let next_job = {
             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
             match q.jobs.pop_front() {
-                Some(job) => job,
+                Some(job) => {
+                    if let PendingJob::Install(ref spec) = job {
+                        q.active_install = Some(spec.clone());
+                    }
+                    job
+                }
                 None => {
+                    q.active_install = None;
                     q.worker_running = false;
                     return;
                 }
@@ -354,12 +387,17 @@ fn run_worker_loop(
                     },
                 );
                 let result = execute_install_fetch(&spec, &config, &cancel);
-                if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                    push_event(
-                        &queue,
-                        &waker,
-                        PluginUpdaterEvent::InstallFetched { spec_label, result },
-                    );
+                let should_emit = !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled();
+                {
+                    let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    q.active_install = None;
+                    if should_emit && q.events.len() < 128 {
+                        q.events
+                            .push_back(PluginUpdaterEvent::InstallFetched { spec_label, result });
+                    }
+                }
+                if should_emit && let Some(wake) = &waker {
+                    wake();
                 }
             }
             PendingJob::Check { manual, targets } => {
