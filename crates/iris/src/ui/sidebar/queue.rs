@@ -427,8 +427,9 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
         .items_center()
         .justify_between()
         .gap(px(4.))
-        .border_b_1()
-        .border_color(t.line)
+        .when(!m.hide_shell_dividers(), |d| {
+            d.border_b_1().border_color(t.line)
+        })
         .child(order_btn)
         .child(
             div()

@@ -140,9 +140,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
-        title_zh: "界面样式（跟随主题 / 标准停靠 / 悬浮沉浸 / 双行工作台）",
-        title_en: "Chrome Style (Auto / Standard / Floating / Dual Row)",
-        keywords: "样式 风格 标准 悬浮 双行 控制栏 标题栏 chrome style auto standard floating dual row dock",
+        title_zh: "界面样式（跟随主题 / 标准停靠 / 悬浮沉浸 / 双行工作台 / 极简）",
+        title_en: "Chrome Style (Auto / Standard / Floating / Dual Row / Minimal)",
+        keywords: "样式 风格 标准 悬浮 双行 极简 无框 无标题栏 控制栏 标题栏 chrome style auto standard floating dual row minimal frameless borderless dock",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -387,7 +387,7 @@ pub(in crate::ui) const fn chrome_style_section_hint(loc: UiLocale) -> &'static 
 
 pub(in crate::ui) const fn chrome_style_pref_options(
     loc: UiLocale,
-) -> [(&'static str, ChromeStylePreference); 4] {
+) -> [(&'static str, ChromeStylePreference); 5] {
     [
         (loc.pick("跟随主题", "Auto"), ChromeStylePreference::Auto),
         (
@@ -402,6 +402,7 @@ pub(in crate::ui) const fn chrome_style_pref_options(
             loc.pick("双行工作台", "Dual Row"),
             ChromeStylePreference::DualRow,
         ),
+        (loc.pick("极简", "Minimal"), ChromeStylePreference::Minimal),
     ]
 }
 
@@ -413,7 +414,7 @@ pub(in crate::ui) const fn resolved_chrome_style_label(
         ResolvedChromeStyle::Standard => loc.pick("标准停靠", "Standard"),
         ResolvedChromeStyle::Floating => loc.pick("悬浮沉浸", "Floating"),
         ResolvedChromeStyle::DualRow => loc.pick("双行工作台", "Dual Row"),
-        ResolvedChromeStyle::Minimal => loc.pick("极简无框", "Minimal"),
+        ResolvedChromeStyle::Minimal => loc.pick("极简", "Minimal"),
     }
 }
 
@@ -522,8 +523,8 @@ pub(in crate::ui) const fn fullscreen_hide_title(loc: UiLocale) -> &'static str 
 
 pub(in crate::ui) const fn fullscreen_hide_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "全屏或「悬浮沉浸」模式下，鼠标静止多久后自动隐藏控制栏与光标",
-        "Idle delay before auto-hiding controls and cursor in fullscreen or Floating style",
+        "全屏、「悬浮沉浸」或「极简」模式下，鼠标静止多久后自动隐藏控制栏与光标",
+        "Idle delay before auto-hiding controls and cursor in fullscreen, Floating, or Minimal style",
     )
 }
 
@@ -698,6 +699,16 @@ mod tests {
             SETTINGS_SEARCH_INDEX
                 .iter()
                 .any(|e| { e.keywords.contains("language") && e.keywords.contains("语言") })
+        );
+        assert!(
+            SETTINGS_SEARCH_INDEX
+                .iter()
+                .any(|e| { e.keywords.contains("minimal") && e.keywords.contains("极简") })
+        );
+        assert!(
+            chrome_style_pref_options(UiLocale::En)
+                .iter()
+                .any(|(_, pref)| *pref == iris_core::settings::ChromeStylePreference::Minimal)
         );
         for entry in SETTINGS_SEARCH_INDEX {
             assert!(!entry.title_zh.trim().is_empty());

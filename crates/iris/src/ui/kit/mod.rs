@@ -160,7 +160,7 @@ pub(in crate::ui) fn button(
             .bg(t.accent)
             .border_color(t.accent)
             .font_weight(FontWeight::MEDIUM)
-            .text_color(t.window_bg)
+            .text_color(t.accent_text)
             .hover(|s| s.opacity(0.9)),
         ButtonVariant::Secondary => base
             .border_1()

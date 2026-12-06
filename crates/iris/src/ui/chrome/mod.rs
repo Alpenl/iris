@@ -2,6 +2,7 @@
 //! fullscreen sidebar edge hover, and toast/OSD feedback timers.
 
 mod pointer;
+mod shell;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -10,9 +11,13 @@ use std::time::{Duration, Instant};
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{InitialWindowMode, InitialWindowState};
 use iris_core::library::Kind;
-use iris_core::settings::{DEFAULT_WINDOW_SIZE, ResolvedChromeStyle, Side};
+use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 pub(super) use self::pointer::render_top_pill;
+pub(in crate::ui) use self::shell::{
+    AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
+    compute_dock_available_width,
+};
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
 use crate::platform;
@@ -312,6 +317,8 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sidebar_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) anchor_titlebar_app_menu: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) anchor_sidebar_app_menu: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl LayoutProbes {
@@ -331,6 +338,8 @@ impl LayoutProbes {
         self.anchor_plugin_overflow.set(None);
         self.anchor_settings.set(None);
         self.anchor_sidebar_toggle.set(None);
+        self.anchor_titlebar_app_menu.set(None);
+        self.anchor_sidebar_app_menu.set(None);
     }
 
     pub(super) fn popover_anchor(&self, kind: PopoverKind) -> Option<Bounds<Pixels>> {
@@ -385,6 +394,12 @@ pub(super) struct WindowChromeState {
     pub(super) traffic_lights_epoch: u64,
     pub(super) _traffic_lights_resync: Option<gpui::Task<()>>,
     pub(super) pending_focus_reconcile: bool,
+    pub(in crate::ui) app_menu_from_sidebar: bool,
+    pub(super) last_shell_sidebar_width: Option<f32>,
+    pub(in crate::ui) sidebar_width_hint_overridden: bool,
+    pub(in crate::ui) startup_synced: bool,
+    pub(in crate::ui) last_titlebar_hidden: bool,
+    pub(in crate::ui) shown_minimal_sidebar_hint: bool,
 }
 
 impl WindowChromeState {
@@ -438,6 +453,12 @@ impl WindowChromeState {
             traffic_lights_epoch: 0,
             _traffic_lights_resync: None,
             pending_focus_reconcile: false,
+            app_menu_from_sidebar: false,
+            last_shell_sidebar_width: None,
+            sidebar_width_hint_overridden: false,
+            startup_synced: false,
+            last_titlebar_hidden: false,
+            shown_minimal_sidebar_hint: false,
         }
     }
 }
@@ -473,11 +494,9 @@ impl WindowShell {
     }
 
     /// True whenever playback chrome should auto-hide after idle: fullscreen OR windowed
-    /// `Floating` chrome style during active media playback.
+    /// `FloatingAutoHide` / `BottomHover` dock during active media playback.
     pub(in crate::ui) fn auto_hide_chrome_active(&self) -> bool {
-        self.chrome.fullscreen
-            || (self.app.effective_chrome_style() == ResolvedChromeStyle::Floating
-                && self.playback_view().kind().is_some())
+        self.shell_presentation().dock_auto_hide
     }
 
     pub(super) fn chrome_shown(&self) -> bool {
@@ -505,23 +524,27 @@ impl WindowShell {
         viewport: Size<Pixels>,
         t: ThemeTokens,
     ) -> bool {
+        let pres = self.shell_presentation();
+        if !pres.dock_visible {
+            return false;
+        }
+        let sidebar_w = self.effective_sidebar_width();
         let excluded_sidebar_w = if self.chrome.fullscreen {
             if self.overlays.dir_popup.is_open() {
-                self.settings().directory_width
+                sidebar_w
             } else {
                 0.
             }
         } else if self.settings().directory_open {
-            self.settings().directory_width
+            sidebar_w
         } else {
             0.
         };
-        let floating_bottom_gap =
-            if self.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-                8.
-            } else {
-                0.
-            };
+        let floating_bottom_gap = if pres.dock_floating {
+            pres.floating_dock.margin_bottom
+        } else {
+            0.
+        };
         pointer_in_dock_reveal_zone(DockRevealZoneInput {
             pos,
             viewport,
@@ -738,13 +761,17 @@ impl WindowShell {
         self.chrome.last_activity = now;
         self.chrome.last_cursor_activity = now;
         platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
+        if platform::IS_MACOS {
+            self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
+            self.sync_macos_traffic_lights(window, cx);
+        }
         if fs {
             self.arm_chrome_hide(cx);
         } else {
             if let Some(target) = self.chrome.pending_window_bounds.take() {
                 self.schedule_set_window_bounds(window, target, cx);
             }
-            if self.auto_hide_chrome_active() {
+            if self.auto_hide_chrome_active() && self.chrome.chrome_visible {
                 self.arm_chrome_hide(cx);
             }
         }
@@ -852,7 +879,7 @@ impl WindowShell {
                 (Some(p), Some(b)) => b.contains(&p),
                 _ => false,
             };
-        let over_frameless_tb = self.frameless_titlebar_active() && self.chrome.titlebar_hover;
+        let over_frameless_tb = self.overlay_titlebar_enabled() && self.chrome.titlebar_hover;
         let in_dock_zone = !self.has_blocking_overlay()
             && self
                 .chrome
@@ -988,13 +1015,20 @@ impl WindowShell {
     }
 
     pub(super) fn show_osd(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show_osd_for(msg, Duration::from_millis(1200), cx);
+    }
+
+    pub(super) fn show_osd_for(
+        &mut self,
+        msg: impl Into<SharedString>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.chrome.osd = Some(msg.into());
         self.chrome.osd_seq += 1;
         let seq = self.chrome.osd_seq;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1200))
-                .await;
+            cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |this, cx| {
                 if this.chrome.osd_seq == seq {
                     this.chrome.osd = None;

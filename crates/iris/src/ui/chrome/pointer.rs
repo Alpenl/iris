@@ -8,7 +8,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::settings::{OsdAnchor, ResolvedChromeStyle, Side};
+use iris_core::settings::{OsdAnchor, Side};
 
 use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome};
 use crate::platform;
@@ -31,16 +31,21 @@ pub(in crate::ui) fn render_top_pill(
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let mut out = Vec::new();
+    let pres = m.shell_presentation();
     let top_margin = if fullscreen {
         FLOAT_GAP
-    } else if m.frameless_titlebar_active() && !m.show_overlay_titlebar() {
-        12.
-    } else {
+    } else if pres.docked_titlebar || m.show_overlay_titlebar() {
         f32::from(t.titlebar_h) + 12.
+    } else {
+        12.
     };
-    let mut bottom_margin = m.effective_dock_height(t) + 16.;
-    if m.floating_dock_active() && m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-        bottom_margin += 8.;
+    let mut bottom_margin = if pres.dock_visible {
+        m.effective_dock_height(t) + 16.
+    } else {
+        16.
+    };
+    if pres.dock_floating {
+        bottom_margin += pres.floating_dock.margin_bottom;
     }
     if m.photo_filmstrip_visible() {
         bottom_margin += 58.;
@@ -354,7 +359,7 @@ impl WindowShell {
                     viewport,
                     px(dock_excl),
                     self.settings().directory_side,
-                    px(self.settings().directory_width),
+                    px(self.effective_sidebar_width()),
                 )
             };
             let next = self.overlays.dir_popup.on_pointer(
@@ -379,12 +384,13 @@ impl WindowShell {
             && ev.position.y <= px(hot_h);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.frameless_titlebar_active() || self.chrome.fullscreen {
+            if self.overlay_titlebar_enabled() || self.chrome.fullscreen {
                 self.notify_ui(cx);
             }
         }
         if let Some((start_x, start_w)) = self.chrome.resizing_dir {
             if ev.pressed_button == Some(MouseButton::Left) {
+                self.chrome.sidebar_width_hint_overridden = true;
                 let wb = self.app.workbench_mut().drag_sidebar_width(
                     f32::from(ev.position.x),
                     f32::from(window.viewport_size().width),
@@ -437,9 +443,10 @@ impl WindowShell {
             {
                 self.active_mut().pending_click_origin = None;
             }
-            let drag_threshold = if platform::IS_MACOS { 4. } else { 5. };
-            if let Some(start) = self.active().pending_win_drag_origin
-                && pointer_distance(start, ev.position) > drag_threshold
+            const WINDOW_DRAG_THRESHOLD: f32 = 4.0;
+            if self.plugin_ui.active_slider_drag.is_none()
+                && let Some(start) = self.active().pending_win_drag_origin
+                && pointer_distance(start, ev.position) > WINDOW_DRAG_THRESHOLD
             {
                 self.active_mut().pending_win_drag_origin = None;
                 self.active_mut().pending_click_origin = None;

@@ -10,7 +10,6 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
-use iris_core::settings::ResolvedChromeStyle;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
@@ -647,8 +646,9 @@ pub(super) fn render_photo_filmstrip(
     let current = m.playback_view().current();
     let cur_ix = m.catalog().filmstrip_index();
     let vp_w = f32::from(window.viewport_size().width);
+    let pres = m.shell_presentation();
     let sidebar_w = if !fullscreen && m.settings().directory_open {
-        m.settings().directory_width
+        m.effective_sidebar_width()
     } else {
         0.
     };
@@ -657,10 +657,9 @@ pub(super) fn render_photo_filmstrip(
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
     let slice = &photos[start..(start + window_len).min(photos.len())];
-    let floating_dock = m.floating_dock_active();
-    let bottom = if floating_dock && m.chrome.chrome_visible {
-        let extra = if m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-            16.
+    let bottom = if pres.dock_floating && m.chrome.chrome_visible {
+        let extra = if pres.floating_dock.margin_bottom > 0. {
+            pres.floating_dock.margin_bottom + 8.
         } else {
             12.
         };

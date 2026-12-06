@@ -434,12 +434,15 @@ fn render_layout_overlays_page(
                 t,
                 cx,
                 workbench_listener(model, |this| {
+                    this.chrome.sidebar_width_hint_overridden = true;
                     this.app.workbench_mut().step_directory_width(-20.)
                 }),
                 workbench_listener(model, |this| {
+                    this.chrome.sidebar_width_hint_overridden = true;
                     this.app.workbench_mut().step_directory_width(20.)
                 }),
                 workbench_listener(model, |this| {
+                    this.chrome.sidebar_width_hint_overridden = true;
                     this.app.workbench_mut().reset_directory_width()
                 }),
             ),

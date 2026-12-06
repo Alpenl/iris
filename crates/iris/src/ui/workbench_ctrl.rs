@@ -2,9 +2,10 @@
 //! `ThemeTokens`, `ThemeFonts`, `rebind_keys`, `always_on_top`, and UI repaint
 //! notifications, delegating all settings/theme/chrome-style logic to [`iris_app::AppModel`].
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
+use iris_api::TitlebarMode;
 use iris_app::WorkbenchDomainChanges;
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
@@ -29,6 +30,24 @@ impl WindowShell {
         );
         cx.set_global(tokens);
         cx.set_global(fonts);
+        if self.chrome.startup_synced {
+            self.sync_shell_transitions(cx);
+        }
+    }
+
+    pub(in crate::ui) fn sync_shell_transitions(&mut self, cx: &mut Context<Self>) {
+        self.sync_shell_sidebar_width_hint();
+        let now_hidden = self.effective_shell_config().titlebar == TitlebarMode::Hidden;
+        let entered_hidden = !self.chrome.last_titlebar_hidden && now_hidden;
+        self.chrome.last_titlebar_hidden = now_hidden;
+        if entered_hidden && !self.chrome.shown_minimal_sidebar_hint {
+            self.chrome.shown_minimal_sidebar_hint = true;
+            let loc = self.ui_locale();
+            let key = self.key_hint("toggle_directory");
+            let msg =
+                super::strings::chrome::minimal_sidebar_hint(loc, key.as_ref().map(AsRef::as_ref));
+            self.show_osd_for(msg, Duration::from_millis(4200), cx);
+        }
     }
 
     /// Applies pure headless [`WorkbenchDomainChanges`] onto GPUI globals, key bindings,
@@ -50,20 +69,29 @@ impl WindowShell {
             cx.set_menus(app_menus(self.ui_locale()));
         }
         if let Some(pinned) = changes.always_on_top_changed
-            && let Some(w) = window
+            && let Some(w) = window.as_deref()
             && !(platform::IS_MACOS && w.is_fullscreen())
         {
             platform::set_always_on_top(w, pinned);
         }
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
-            if self.auto_hide_chrome_active() {
+            if self.auto_hide_chrome_active() && self.dock_is_visible() {
                 self.reveal_dock(cx);
             }
         }
         if changes.theme_changed || changes.layout_changed {
-            if !self.auto_hide_chrome_active() {
+            if self.chrome.startup_synced {
+                self.sync_shell_transitions(cx);
+            }
+            if !self.auto_hide_chrome_active() || !self.dock_is_visible() {
                 self.chrome.chrome_visible = false;
+            }
+            if platform::IS_MACOS {
+                self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
+                if let Some(w) = window.as_deref() {
+                    self.sync_macos_traffic_lights(w, cx);
+                }
             }
             self.sync_viewport_effects(cx);
         }
@@ -100,7 +128,7 @@ impl WindowShell {
     ) {
         let wb = self.app.set_chrome_style(pref);
         self.apply_workbench_changes(wb, window, cx);
-        if self.auto_hide_chrome_active() {
+        if self.auto_hide_chrome_active() && self.dock_is_visible() {
             self.reveal_dock(cx);
         }
     }

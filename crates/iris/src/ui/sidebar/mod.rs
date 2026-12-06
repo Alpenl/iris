@@ -3,6 +3,7 @@
 //! per-mode action strip, and drag-resize handle.
 
 mod catalog_sync;
+mod entries;
 mod files;
 mod queue;
 mod sources;
@@ -19,8 +20,11 @@ use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
+use self::entries::{
+    SidebarEntriesPosition, render_sidebar_entries, resolve_sidebar_entries_position,
+};
 use super::actions::{OpenFile, OpenFolder};
-use super::kit::{icon_button, tab_strip, tab_strip_item, tip};
+use super::kit::{icon_button, tab_strip_item, tip};
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
@@ -28,7 +32,12 @@ use crate::theme::ThemeTokens;
 
 const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
 
-fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+fn files_action_bar(
+    model: &Entity<WindowShell>,
+    hide_dividers: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_sort = m.catalog().active_sort();
@@ -87,8 +96,7 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
         .items_center()
         .justify_between()
         .gap(px(6.))
-        .border_b_1()
-        .border_color(t.line)
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         .child(
             div()
                 .flex_1()
@@ -165,7 +173,12 @@ fn files_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Di
         )
 }
 
-fn plugins_action_bar(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens) -> Div {
+fn plugins_action_bar(
+    model: &Entity<WindowShell>,
+    hide_dividers: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Div {
     div()
         .w_full()
         .min_h(px(f32::from(t.control_h_sm) + 6.))
@@ -177,8 +190,7 @@ fn plugins_action_bar(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens
         .items_center()
         .justify_between()
         .gap(px(6.))
-        .border_b_1()
-        .border_color(t.line)
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         .child(
             div()
                 .flex_1()
@@ -207,6 +219,9 @@ pub(in crate::ui) fn render_sidebar(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
+    let shell = m.effective_shell_config();
+    let hide_dividers = shell.hide_dividers;
+    let entries_pos = resolve_sidebar_entries_position(shell);
     let mode = m.catalog().sidebar_mode();
     let vw = f32::from(window.viewport_size().width);
     let max_w = if floating {
@@ -214,15 +229,24 @@ pub(in crate::ui) fn render_sidebar(
     } else {
         (vw - 220.).max(180.)
     };
-    let width = m.settings().directory_width.min(max_w);
+    let width = m.effective_sidebar_width().min(max_w);
     let side = m.settings().directory_side;
     let queue_len = m.catalog().queue().len();
     let modes: Vec<SidebarMode> = m.app.effective_sidebar_tabs();
+    let strip_h = f32::from(t.titlebar_h).max(f32::from(t.control_h_sm) + 6.);
 
     let mode_strip = {
         let app: &App = cx;
-        tab_strip(t)
-            .h(t.titlebar_h)
+        div()
+            .min_h(px(f32::from(t.control_h_sm) + 6.))
+            .h(px(strip_h))
+            .flex_none()
+            .px(px(6.))
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
             .children(modes.into_iter().enumerate().map(|(i, target_mode)| {
                 let active = target_mode == mode;
                 let badge = (target_mode == SidebarMode::Queue && queue_len > 0)
@@ -254,10 +278,21 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let mode_actions = match mode {
-        SidebarMode::Files => Some(files_action_bar(model, t, cx)),
+        SidebarMode::Files => Some(files_action_bar(model, hide_dividers, t, cx)),
         SidebarMode::Queue => Some(queue::queue_action_bar(model, t, cx)),
-        SidebarMode::Plugins => Some(plugins_action_bar(model, loc, t)),
+        SidebarMode::Plugins => Some(plugins_action_bar(model, hide_dividers, loc, t)),
         SidebarMode::Sources => None,
+    };
+
+    let top_entries = if entries_pos == SidebarEntriesPosition::Top {
+        Some(render_sidebar_entries(model, true, floating, width, t, cx))
+    } else {
+        None
+    };
+    let bottom_entries = if entries_pos == SidebarEntriesPosition::Bottom {
+        Some(render_sidebar_entries(model, false, floating, width, t, cx))
+    } else {
+        None
     };
 
     let body = match mode {
@@ -273,6 +308,14 @@ pub(in crate::ui) fn render_sidebar(
         }
     };
 
+    let resize_hover_line = if t.line_strong.a >= 0.05 {
+        t.line_strong
+    } else {
+        let mut subtle = t.text_faint;
+        subtle.a = 0.35;
+        subtle
+    };
+
     div()
         .id("sidebar")
         .relative()
@@ -282,20 +325,41 @@ pub(in crate::ui) fn render_sidebar(
         .flex()
         .flex_col()
         .bg(if floating { t.overlay } else { t.sidebar_bg })
-        .when(side == Side::Left, |d| d.border_r_1().border_color(t.line))
-        .when(side == Side::Right, |d| d.border_l_1().border_color(t.line))
+        .when(!hide_dividers && side == Side::Left, |d| {
+            d.border_r_1().border_color(t.line)
+        })
+        .when(!hide_dividers && side == Side::Right, |d| {
+            d.border_l_1().border_color(t.line)
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(top_entries)
         .child(mode_strip)
         .children(mode_actions)
         .child(body)
+        .children(bottom_entries)
         .when(!floating, |d| {
             let handle = div()
                 .id("sidebar-resize-handle")
+                .group("sidebar-resize")
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .w(px(SIDEBAR_RESIZE_HANDLE_W))
                 .cursor(CursorStyle::ResizeLeftRight)
+                .when(hide_dividers, |h| {
+                    let h = h.flex();
+                    let h = if side == Side::Left {
+                        h.justify_end()
+                    } else {
+                        h.justify_start()
+                    };
+                    h.child(
+                        div()
+                            .w(px(1.))
+                            .h_full()
+                            .group_hover("sidebar-resize", move |s| s.bg(resize_hover_line)),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     model_listener(model, move |this, ev: &MouseDownEvent, _, cx| {

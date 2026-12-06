@@ -28,6 +28,7 @@ use super::actions::{
     OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, ToggleAlwaysOnTop,
     ToggleDirectory,
 };
+use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::kit::{icon, icon_button, icon_button_disabled, tip};
@@ -63,7 +64,6 @@ pub(super) fn render_titlebar(
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
-    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let modal_open = m.has_active_modal();
     let win_w = f32::from(window.viewport_size().width);
@@ -77,8 +77,9 @@ pub(super) fn render_titlebar(
     let mut sidebar_btn = Some(render_sidebar_button(model, m, modal_open, t).into_any_element());
     let mut settings_btn = Some(render_settings_button(model, m, modal_open, t).into_any_element());
     let mut pin_btn = Some(render_pin_button(model, m, modal_open, t).into_any_element());
-    let update_pill = render_update_pill(model, m.app.updater_state(), modal_open, loc, t);
+    let update_pill = render_update_pill(model, m, modal_open, t);
 
+    let hide_dividers = m.hide_shell_dividers();
     let bar = div()
         .h(t.titlebar_h)
         .w_full()
@@ -91,8 +92,7 @@ pub(super) fn render_titlebar(
         } else {
             t.titlebar_bg
         })
-        .border_b_1()
-        .border_color(t.line);
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line));
 
     let right_tool_elements: Vec<AnyElement> =
         titlebar_right_tool_order(platform::IS_MACOS, dir_side)
@@ -191,6 +191,28 @@ const APP_MENU_LAYOUT: &[Option<AppMenuAction>] = &[
 ];
 
 impl WindowShell {
+    pub(in crate::ui) fn toggle_app_menu(
+        &mut self,
+        from_sidebar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening =
+            !(self.app_menu_visible() && self.chrome.app_menu_from_sidebar == from_sidebar);
+        self.overlays.close_menus();
+        self.chrome.app_menu_from_sidebar = from_sidebar;
+        self.app_menu_open = opening;
+        self.overlays.app_menu_index = None;
+        if opening {
+            self.overlays.reset_menu_scroll();
+            self.text_inputs.active_form_key = None;
+            self.focus.focus(window);
+        }
+        self.reconcile_input_focus(window, cx);
+        self.wake_cursor(cx);
+        self.notify_ui(cx);
+    }
+
     fn execute_app_menu_action(
         &mut self,
         action: AppMenuAction,
@@ -286,7 +308,8 @@ impl WindowShell {
     }
 }
 
-/// Renders the anchored Windows in-window App Menu popup below the top-left `☰` button.
+/// Renders the anchored Windows in-window App Menu popup dynamically next to whichever
+/// `☰` button opened it (top-left titlebar or sidebar fallback entry strip).
 pub(super) fn render_app_menu(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -297,10 +320,27 @@ pub(super) fn render_app_menu(
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
     let vw = f32::from(vp.width);
-    let vh = f32::from(vp.height);
-    let top_y = f32::from(t.titlebar_h) + 2.;
-    let max_h = (vh - top_y - 8.).clamp(96., 420.);
     let menu_w = (264. * t.ui_scale).min((vw - 12.).max(180.));
+    let anchor = if m.chrome.app_menu_from_sidebar {
+        m.chrome
+            .probes
+            .anchor_sidebar_app_menu
+            .get()
+            .or_else(|| m.chrome.probes.anchor_titlebar_app_menu.get())
+    } else {
+        m.chrome
+            .probes
+            .anchor_titlebar_app_menu
+            .get()
+            .or_else(|| m.chrome.probes.anchor_sidebar_app_menu.get())
+    };
+    let placement = compute_app_menu_placement(
+        anchor,
+        vp,
+        menu_w,
+        f32::from(t.titlebar_h),
+        m.windowed_titlebar_hidden(),
+    );
     let focused_idx = m.overlays.app_menu_index;
 
     let rows: Vec<AnyElement> = APP_MENU_LAYOUT
@@ -396,14 +436,13 @@ pub(super) fn render_app_menu(
             }),
         )
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(
-            div()
+        .child({
+            let panel = div()
                 .id("app-menu")
                 .absolute()
-                .left(px(6.))
-                .top(px(top_y))
+                .left(px(placement.left))
                 .w(px(menu_w))
-                .max_h(px(max_h))
+                .max_h(px(placement.max_h))
                 .overflow_y_scroll()
                 .track_scroll(&m.overlays.menu_scroll)
                 .p(px(4.))
@@ -415,8 +454,12 @@ pub(super) fn render_app_menu(
                 .border_color(t.line_strong)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .children(rows),
-        )
+                .children(rows);
+            match placement.vertical {
+                AppMenuVerticalAnchor::Top(top) => panel.top(px(top)),
+                AppMenuVerticalAnchor::Bottom(bottom) => panel.bottom(px(bottom)),
+            }
+        })
 }
 
 fn mac_drag_region(model: &Entity<WindowShell>) -> Stateful<Div> {
@@ -534,8 +577,9 @@ fn render_app_menu_button(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let open = m.app_menu_visible();
-    if modal_open {
+    let open = m.app_menu_visible() && !m.chrome.app_menu_from_sidebar;
+    let menu_slot = m.chrome.probes.anchor_titlebar_app_menu.clone();
+    let btn = if modal_open {
         icon_button_disabled("tb-app-menu", Icon::Menu, false, t)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     } else {
@@ -543,20 +587,14 @@ fn render_app_menu_button(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(tip(loc.pick("应用菜单", "App Menu"), None))
             .on_click(model_listener(model, |this, _, w, cx| {
-                let opening = !this.app_menu_visible();
-                this.overlays.close_menus();
-                this.app_menu_open = opening;
-                this.overlays.app_menu_index = None;
-                if opening {
-                    this.overlays.reset_menu_scroll();
-                    this.text_inputs.active_form_key = None;
-                    this.focus.focus(w);
-                }
-                this.reconcile_input_focus(w, cx);
-                this.wake_cursor(cx);
-                this.notify_ui(cx);
+                this.toggle_app_menu(false, w, cx);
             }))
-    }
+    };
+    div().relative().flex_none().child(btn).child(
+        canvas(move |b, _, _| menu_slot.set(Some(b)), |_, _, _, _| {})
+            .absolute()
+            .size_full(),
+    )
 }
 
 fn render_sidebar_button(
@@ -754,11 +792,23 @@ fn render_title_breadcrumb(
 
 fn render_update_pill(
     model: &Entity<WindowShell>,
-    state: &UpdaterState,
+    m: &WindowShell,
     modal_open: bool,
-    loc: UiLocale,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
+    render_update_pill_for(model, m, modal_open, t, "win", 168.)
+}
+
+pub(in crate::ui) fn render_update_pill_for(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+    id_prefix: &'static str,
+    max_w: f32,
+) -> Option<AnyElement> {
+    let state = m.app.updater_state();
+    let loc = m.ui_locale();
     #[derive(Clone, Copy)]
     enum PillAction {
         Restart,
@@ -870,13 +920,13 @@ fn render_update_pill(
         _ => return None,
     };
 
+    let elem_id = gpui::SharedString::from(format!("{id_prefix}-{id}"));
     Some(
         div()
-            .id(id)
-            .group(id)
+            .id(elem_id)
             .flex_shrink()
             .min_w(px(0.))
-            .max_w(px(168.))
+            .max_w(px(max_w))
             .h(px((f32::from(t.control_h_sm) - 2.).max(22.)))
             .px(px(7.))
             .flex()

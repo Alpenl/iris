@@ -1,0 +1,494 @@
+//! Authoritative GPUI shell presentation predicates resolved from
+//! [`iris_app::EffectiveShellConfig`]: titlebar visibility, dock geometry/modes,
+//! macOS traffic-light visibility, session sidebar width hints, and dynamic
+//! Windows App Menu popup anchoring.
+
+use gpui::{Bounds, Pixels, Size};
+use iris_api::{DockMode, TitlebarMode};
+use iris_app::EffectiveShellConfig;
+
+use crate::ui::WindowShell;
+use crate::ui::controls::FLOATING_DOCK_MAX_W;
+
+/// Resolved outer geometry of a floating / hover playback dock overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct FloatingDockGeometry {
+    pub(in crate::ui) margin_bottom: f32,
+    pub(in crate::ui) margin_x: f32,
+    /// `None` means full viewport width (minus `2 * margin_x`).
+    pub(in crate::ui) max_width: Option<f32>,
+    /// True when the dock floats as a rounded inset capsule rather than an edge-flush bar.
+    pub(in crate::ui) capsule: bool,
+}
+
+/// Orthogonal runtime presentation flags derived from [`EffectiveShellConfig`] plus
+/// live window state (`fullscreen`, `has_media`, `directory_open`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct ShellPresentation {
+    pub(in crate::ui) docked_titlebar: bool,
+    pub(in crate::ui) overlay_titlebar_enabled: bool,
+    pub(in crate::ui) windowed_titlebar_hidden: bool,
+    pub(in crate::ui) dock_visible: bool,
+    pub(in crate::ui) dock_floating: bool,
+    pub(in crate::ui) dock_auto_hide: bool,
+    pub(in crate::ui) floating_dock: FloatingDockGeometry,
+    pub(in crate::ui) viewport_drag_window: bool,
+    pub(in crate::ui) hide_dividers: bool,
+}
+
+/// Vertical anchor edge for the Windows in-window App Menu popup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) enum AppMenuVerticalAnchor {
+    Top(f32),
+    Bottom(f32),
+}
+
+/// Computed screen placement for the Windows App Menu popup relative to its trigger button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct AppMenuPlacement {
+    pub(in crate::ui) left: f32,
+    pub(in crate::ui) vertical: AppMenuVerticalAnchor,
+    pub(in crate::ui) max_h: f32,
+}
+
+/// Resolves outer margin, max width, and capsule framing for floating/hover docks.
+pub(in crate::ui) fn resolve_floating_dock_geometry(
+    shell: EffectiveShellConfig,
+) -> FloatingDockGeometry {
+    let default_capsule = shell.dock == DockMode::FloatingAutoHide;
+    let (margin_bottom, margin_x) = match shell.dock_margin {
+        Some(m) if m.is_finite() => {
+            let clamped = m.clamp(0.0, 48.0);
+            (clamped, clamped)
+        }
+        _ if default_capsule => (8.0, 12.0),
+        _ => (0.0, 0.0),
+    };
+    let max_width = match shell.floating_dock_max_width {
+        Some(w) if w.is_finite() && w == 0.0 => None,
+        Some(w) if w.is_finite() && w > 0.0 => Some(w.clamp(420.0, 1600.0)),
+        _ if default_capsule => Some(FLOATING_DOCK_MAX_W),
+        _ => None,
+    };
+    let capsule = margin_bottom > 0.0 || margin_x > 0.0 || max_width.is_some();
+    FloatingDockGeometry {
+        margin_bottom,
+        margin_x,
+        max_width,
+        capsule,
+    }
+}
+
+/// Resolves orthogonal titlebar, dock, divider, and drag-window presentation flags.
+pub(in crate::ui) fn resolve_shell_presentation(
+    shell: EffectiveShellConfig,
+    fullscreen: bool,
+    has_media: bool,
+    directory_open: bool,
+) -> ShellPresentation {
+    let dock_visible = has_media && shell.dock != DockMode::Hidden;
+    let dock_floating = dock_visible
+        && (fullscreen
+            || matches!(
+                shell.dock,
+                DockMode::FloatingAutoHide | DockMode::BottomHover
+            ));
+    let dock_auto_hide = fullscreen
+        || (dock_visible
+            && matches!(
+                shell.dock,
+                DockMode::FloatingAutoHide | DockMode::BottomHover
+            ));
+    let (docked_titlebar, overlay_titlebar_enabled, windowed_titlebar_hidden) = if fullscreen {
+        (false, false, false)
+    } else {
+        match shell.titlebar {
+            TitlebarMode::Docked => (true, false, false),
+            TitlebarMode::OverlayHover => {
+                let overlay = !directory_open && has_media;
+                (!overlay, overlay, false)
+            }
+            TitlebarMode::Hidden => (false, false, true),
+        }
+    };
+    ShellPresentation {
+        docked_titlebar,
+        overlay_titlebar_enabled,
+        windowed_titlebar_hidden,
+        dock_visible,
+        dock_floating,
+        dock_auto_hide,
+        floating_dock: resolve_floating_dock_geometry(shell),
+        viewport_drag_window: !fullscreen && shell.viewport_drag_window,
+        hide_dividers: shell.hide_dividers,
+    }
+}
+
+/// Returns whether native macOS traffic lights should be shown for the current presentation.
+///
+/// Native fullscreen always keeps AppKit's fullscreen traffic-light ownership intact;
+/// windowed `TitlebarMode::Hidden` ALWAYS hides traffic lights (including after exiting fullscreen).
+pub(in crate::ui) fn should_show_macos_traffic_lights(
+    presentation: ShellPresentation,
+    fullscreen: bool,
+    overlay_titlebar_shown: bool,
+) -> bool {
+    if fullscreen {
+        true
+    } else if presentation.windowed_titlebar_hidden {
+        false
+    } else {
+        presentation.docked_titlebar || overlay_titlebar_shown
+    }
+}
+
+/// Computes the usable horizontal width available to the dock controls row.
+pub(in crate::ui) fn compute_dock_available_width(
+    viewport_w: f32,
+    fullscreen: bool,
+    directory_open: bool,
+    sidebar_w: f32,
+    dock_is_floating: bool,
+    floating_geom: FloatingDockGeometry,
+) -> f32 {
+    let base = if !fullscreen && directory_open {
+        (viewport_w - sidebar_w).max(0.0)
+    } else {
+        viewport_w.max(0.0)
+    };
+    if dock_is_floating {
+        let inner = (base - floating_geom.margin_x * 2.0).max(0.0);
+        match floating_geom.max_width {
+            Some(cap) => inner.min(cap),
+            None => inner,
+        }
+    } else {
+        base
+    }
+}
+
+/// Resolves the active session sidebar width from persisted `settings.directory_width`
+/// and an optional non-persistent plugin `shell.sidebar_width` hint.
+pub(in crate::ui) fn resolve_effective_sidebar_width(
+    persisted_width: f32,
+    shell_hint: Option<f32>,
+    hint_overridden: bool,
+) -> f32 {
+    if !hint_overridden && let Some(hint) = shell_hint.filter(|v| v.is_finite()) {
+        return hint.clamp(160.0, 640.0);
+    }
+    persisted_width
+}
+
+/// Computes dynamic placement for the Windows in-window App Menu popup anchored to
+/// either the titlebar `☰` button or the sidebar fallback `☰` button.
+pub(in crate::ui) fn compute_app_menu_placement(
+    anchor: Option<Bounds<Pixels>>,
+    viewport: Size<Pixels>,
+    menu_w: f32,
+    titlebar_h: f32,
+    titlebar_hidden: bool,
+) -> AppMenuPlacement {
+    let vw = f32::from(viewport.width).max(180.0);
+    let vh = f32::from(viewport.height).max(120.0);
+    let max_left = (vw - menu_w - 6.0).max(6.0);
+
+    let Some(bounds) = anchor else {
+        let top = if titlebar_hidden {
+            8.0
+        } else {
+            titlebar_h + 2.0
+        };
+        let max_h = (vh - top - 8.0).clamp(96.0, 420.0);
+        return AppMenuPlacement {
+            left: 6.0,
+            vertical: AppMenuVerticalAnchor::Top(top),
+            max_h,
+        };
+    };
+
+    let ax = f32::from(bounds.origin.x);
+    let ay = f32::from(bounds.origin.y);
+    let ah = f32::from(bounds.size.height);
+    let anchor_bottom = ay + ah;
+    let space_below = (vh - anchor_bottom - 10.0).max(0.0);
+    let space_above = (ay - 10.0).max(0.0);
+    let left = ax.clamp(6.0, max_left);
+
+    if space_below < 180.0 && space_above > space_below {
+        let bottom = (vh - ay + 4.0).clamp(6.0, (vh - 104.0).max(6.0));
+        let max_h = (vh - bottom - 8.0).clamp(96.0, 420.0);
+        AppMenuPlacement {
+            left,
+            vertical: AppMenuVerticalAnchor::Bottom(bottom),
+            max_h,
+        }
+    } else {
+        let top = (anchor_bottom + 4.0).clamp(6.0, (vh - 104.0).max(6.0));
+        let max_h = (vh - top - 8.0).clamp(96.0, 420.0);
+        AppMenuPlacement {
+            left,
+            vertical: AppMenuVerticalAnchor::Top(top),
+            max_h,
+        }
+    }
+}
+
+impl WindowShell {
+    #[inline]
+    pub(in crate::ui) fn effective_shell_config(&self) -> EffectiveShellConfig {
+        self.app.effective_shell_config()
+    }
+
+    pub(in crate::ui) fn shell_presentation(&self) -> ShellPresentation {
+        resolve_shell_presentation(
+            self.effective_shell_config(),
+            self.chrome.fullscreen,
+            self.playback_view().kind().is_some(),
+            self.settings().directory_open,
+        )
+    }
+
+    pub(in crate::ui) fn effective_sidebar_width(&self) -> f32 {
+        resolve_effective_sidebar_width(
+            self.settings().directory_width,
+            self.effective_shell_config().sidebar_width,
+            self.chrome.sidebar_width_hint_overridden,
+        )
+    }
+
+    pub(in crate::ui) fn sync_shell_sidebar_width_hint(&mut self) {
+        let next_hint = self.effective_shell_config().sidebar_width;
+        if next_hint != self.chrome.last_shell_sidebar_width {
+            self.chrome.last_shell_sidebar_width = next_hint;
+            self.chrome.sidebar_width_hint_overridden = false;
+        }
+    }
+
+    #[inline]
+    pub(in crate::ui) fn windowed_titlebar_hidden(&self) -> bool {
+        self.shell_presentation().windowed_titlebar_hidden
+    }
+
+    #[inline]
+    pub(in crate::ui) fn overlay_titlebar_enabled(&self) -> bool {
+        self.shell_presentation().overlay_titlebar_enabled
+    }
+
+    #[inline]
+    pub(in crate::ui) fn hide_shell_dividers(&self) -> bool {
+        self.effective_shell_config().hide_dividers
+    }
+
+    #[inline]
+    pub(in crate::ui) fn viewport_drag_window_active(&self) -> bool {
+        self.shell_presentation().viewport_drag_window
+    }
+
+    pub(in crate::ui) fn should_show_macos_traffic_lights(&self) -> bool {
+        should_show_macos_traffic_lights(
+            self.shell_presentation(),
+            self.chrome.fullscreen,
+            self.show_overlay_titlebar(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, point, px, size};
+    use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec};
+    use iris_app::EffectiveShellConfig;
+    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+
+    use super::{
+        AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
+        compute_dock_available_width, resolve_effective_sidebar_width,
+        resolve_floating_dock_geometry, resolve_shell_presentation,
+        should_show_macos_traffic_lights,
+    };
+    use crate::ui::controls::FLOATING_DOCK_MAX_W;
+
+    #[test]
+    fn minimal_shell_hides_titlebar_and_traffic_lights_in_every_windowed_state() {
+        let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
+        for (has_media, dir_open) in [(false, false), (false, true), (true, false), (true, true)] {
+            let pres = resolve_shell_presentation(minimal, false, has_media, dir_open);
+            assert!(!pres.docked_titlebar);
+            assert!(!pres.overlay_titlebar_enabled);
+            assert!(pres.windowed_titlebar_hidden);
+            assert!(pres.hide_dividers);
+            assert!(pres.viewport_drag_window);
+            assert_eq!(pres.dock_visible, has_media);
+            assert_eq!(pres.dock_floating, has_media);
+            assert_eq!(pres.dock_auto_hide, has_media);
+            assert!(!pres.floating_dock.capsule);
+            assert_eq!(pres.floating_dock.margin_bottom, 0.0);
+            assert_eq!(pres.floating_dock.max_width, None);
+            assert!(!should_show_macos_traffic_lights(pres, false, false));
+            // Even if an external state accidentally claimed overlay titlebar, Hidden wins.
+            assert!(!should_show_macos_traffic_lights(pres, false, true));
+        }
+
+        // Entering fullscreen keeps AppKit fullscreen traffic lights; exiting returns cleanly to hidden.
+        let fs_pres = resolve_shell_presentation(minimal, true, true, false);
+        assert!(!fs_pres.docked_titlebar);
+        assert!(!fs_pres.windowed_titlebar_hidden);
+        assert!(should_show_macos_traffic_lights(fs_pres, true, false));
+        let exited = resolve_shell_presentation(minimal, false, true, false);
+        assert!(exited.windowed_titlebar_hidden);
+        assert!(!should_show_macos_traffic_lights(exited, false, false));
+    }
+
+    #[test]
+    fn floating_and_dock_modes_respect_margins_max_width_and_hidden_dock() {
+        let floating = EffectiveShellConfig::preset(ResolvedChromeStyle::Floating);
+        let fg = resolve_floating_dock_geometry(floating);
+        assert_eq!(
+            fg,
+            FloatingDockGeometry {
+                margin_bottom: 8.0,
+                margin_x: 12.0,
+                max_width: Some(FLOATING_DOCK_MAX_W),
+                capsule: true,
+            }
+        );
+        assert_eq!(
+            compute_dock_available_width(1440.0, false, false, 280.0, true, fg),
+            FLOATING_DOCK_MAX_W
+        );
+        // Floating overlay titlebar stays docked when sidebar is open or empty state.
+        assert!(resolve_shell_presentation(floating, false, false, false).docked_titlebar);
+        assert!(resolve_shell_presentation(floating, false, true, true).docked_titlebar);
+        assert!(resolve_shell_presentation(floating, false, true, false).overlay_titlebar_enabled);
+
+        // Edge-flush full-width override (`floating_dock_max_width: 0`, `dock_margin: 0`).
+        let custom_spec = UiThemeSpec {
+            shell: Some(UiShellSpec {
+                titlebar: Some(TitlebarMode::Hidden),
+                dock: Some(DockMode::BottomHover),
+                hide_dividers: Some(true),
+                sidebar_entries: Some(SidebarEntryPlacement::Top),
+                viewport_drag_window: Some(true),
+                sidebar_width: Some(240.0),
+                floating_dock_max_width: Some(0.0),
+                dock_margin: Some(0.0),
+            }),
+            ..Default::default()
+        };
+        let custom = EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&custom_spec));
+        let cg = resolve_floating_dock_geometry(custom);
+        assert_eq!(
+            cg,
+            FloatingDockGeometry {
+                margin_bottom: 0.0,
+                margin_x: 0.0,
+                max_width: None,
+                capsule: false,
+            }
+        );
+        assert_eq!(
+            compute_dock_available_width(1200.0, false, true, 240.0, true, cg),
+            960.0
+        );
+
+        // Custom wide capsule (`max_width = 1100`, `margin = 20`).
+        let capsule_spec = UiThemeSpec {
+            shell: Some(UiShellSpec {
+                dock: Some(DockMode::BottomHover),
+                floating_dock_max_width: Some(1100.0),
+                dock_margin: Some(20.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cap_cfg =
+            EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&capsule_spec));
+        let cap_g = resolve_floating_dock_geometry(cap_cfg);
+        assert_eq!(cap_g.margin_bottom, 20.0);
+        assert_eq!(cap_g.margin_x, 20.0);
+        assert_eq!(cap_g.max_width, Some(1100.0));
+        assert!(cap_g.capsule);
+        assert_eq!(
+            compute_dock_available_width(1400.0, false, false, 280.0, true, cap_g),
+            1100.0
+        );
+
+        // `DockMode::Hidden` suppresses dock cleanly in both windowed and fullscreen.
+        let hidden_spec = UiThemeSpec {
+            shell: Some(UiShellSpec {
+                dock: Some(DockMode::Hidden),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hidden_cfg =
+            EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&hidden_spec));
+        for fs in [false, true] {
+            let p = resolve_shell_presentation(hidden_cfg, fs, true, false);
+            assert!(!p.dock_visible);
+            assert!(!p.dock_floating);
+        }
+    }
+
+    #[test]
+    fn sidebar_width_hint_is_session_only_and_yields_to_user_override() {
+        assert_eq!(resolve_effective_sidebar_width(280.0, None, false), 280.0);
+        assert_eq!(
+            resolve_effective_sidebar_width(280.0, Some(220.0), false),
+            220.0
+        );
+        assert_eq!(
+            resolve_effective_sidebar_width(280.0, Some(100.0), false),
+            160.0
+        );
+        assert_eq!(
+            resolve_effective_sidebar_width(280.0, Some(999.0), false),
+            640.0
+        );
+        assert_eq!(
+            resolve_effective_sidebar_width(310.0, Some(220.0), true),
+            310.0
+        );
+        assert_eq!(
+            resolve_effective_sidebar_width(280.0, Some(f32::NAN), false),
+            280.0
+        );
+    }
+
+    #[test]
+    fn app_menu_placement_anchors_dynamically_for_titlebar_and_sidebar_edges() {
+        let vp = size(px(1280.), px(800.));
+
+        // Classic top-left titlebar button opens below.
+        let tb_btn = Bounds::new(point(px(6.), px(4.)), size(px(28.), px(28.)));
+        let tb_place = compute_app_menu_placement(Some(tb_btn), vp, 264.0, 36.0, false);
+        assert_eq!(tb_place.left, 6.0);
+        assert_eq!(tb_place.vertical, AppMenuVerticalAnchor::Top(36.0));
+        assert_eq!(tb_place.max_h, 420.0);
+
+        // Bottom-left sidebar fallback button opens upwards above the button.
+        let sb_bot_left = Bounds::new(point(px(6.), px(764.)), size(px(28.), px(28.)));
+        let bot_place = compute_app_menu_placement(Some(sb_bot_left), vp, 264.0, 36.0, true);
+        assert_eq!(bot_place.left, 6.0);
+        assert_eq!(bot_place.vertical, AppMenuVerticalAnchor::Bottom(40.0));
+        assert_eq!(bot_place.max_h, 420.0);
+
+        // Bottom-right narrow sidebar button clamps horizontally inside viewport and opens upwards.
+        let sb_bot_right = Bounds::new(point(px(1070.), px(764.)), size(px(28.), px(28.)));
+        let right_place = compute_app_menu_placement(Some(sb_bot_right), vp, 264.0, 36.0, true);
+        assert_eq!(right_place.left, 1280.0 - 264.0 - 6.0);
+        assert_eq!(right_place.vertical, AppMenuVerticalAnchor::Bottom(40.0));
+
+        // Top-right sidebar button opens below and clamps inside viewport.
+        let sb_top_right = Bounds::new(point(px(1070.), px(4.)), size(px(28.), px(28.)));
+        let top_right = compute_app_menu_placement(Some(sb_top_right), vp, 264.0, 36.0, true);
+        assert_eq!(top_right.left, 1280.0 - 264.0 - 6.0);
+        assert_eq!(top_right.vertical, AppMenuVerticalAnchor::Top(36.0));
+
+        // Fallback without anchor respects hidden titlebar top inset.
+        let no_anchor_hidden = compute_app_menu_placement(None, vp, 264.0, 36.0, true);
+        assert_eq!(no_anchor_hidden.left, 6.0);
+        assert_eq!(no_anchor_hidden.vertical, AppMenuVerticalAnchor::Top(8.0));
+    }
+}

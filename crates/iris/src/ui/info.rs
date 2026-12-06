@@ -7,7 +7,7 @@ use gpui::{
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
-use iris_core::settings::{ResolvedChromeStyle, Side};
+use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::kit::{icon_button, panel_header, tip};
@@ -163,33 +163,28 @@ pub(super) fn render_info_overlay(
     }
 
     let vp = window.viewport_size();
+    let pres = m.shell_presentation();
     let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
     let sidebar_w = if !fullscreen && m.settings().directory_open {
-        m.settings().directory_width
+        m.effective_sidebar_width()
     } else {
         0.
     };
     let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
-    let docked_tb_h = if !fullscreen && !m.frameless_titlebar_active() {
+    let docked_tb_h = if pres.docked_titlebar {
         f32::from(t.titlebar_h)
     } else {
         0.
     };
     let dock_h = m.effective_dock_height(t);
-    let floating_dock = m.floating_dock_active();
-    let docked_dock_h = if !fullscreen && m.dock_is_visible() && !floating_dock {
+    let docked_dock_h = if !fullscreen && pres.dock_visible && !pres.dock_floating {
         dock_h
     } else {
         0.
     };
     let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
-    let mut bottom_reserve = if floating_dock {
-        dock_h
-            + if m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
-                8.
-            } else {
-                0.
-            }
+    let mut bottom_reserve = if pres.dock_floating {
+        dock_h + pres.floating_dock.margin_bottom
     } else {
         0.
     };

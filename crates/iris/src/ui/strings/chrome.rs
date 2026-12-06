@@ -33,6 +33,22 @@ pub(crate) const fn reset_appearance_label(locale: UiLocale) -> &'static str {
     locale.pick("恢复默认外观", "Reset Default Appearance")
 }
 
+/// One-time localized OSD hint shown when switching into hidden-titlebar / `Minimal` mode.
+pub(in crate::ui) fn minimal_sidebar_hint(locale: UiLocale, key: Option<&str>) -> String {
+    match key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => match locale {
+            UiLocale::ZhHans => format!("按 {k} 打开侧栏"),
+            UiLocale::En => format!("Press {k} to open sidebar"),
+        },
+        None => locale
+            .pick(
+                "右键画面可打开侧栏或设置",
+                "Right-click viewport for sidebar or settings",
+            )
+            .to_owned(),
+    }
+}
+
 pub(in crate::ui) fn audio_device_label(
     locale: UiLocale,
     dev: &AudioDevice,
@@ -88,5 +104,30 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
         Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
         Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
         Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::locale::UiLocale;
+
+    use super::minimal_sidebar_hint;
+
+    #[test]
+    fn minimal_sidebar_hint_formats_bound_key_and_unbound_fallback() {
+        assert_eq!(
+            minimal_sidebar_hint(UiLocale::ZhHans, Some("Tab")),
+            "按 Tab 打开侧栏"
+        );
+        assert_eq!(
+            minimal_sidebar_hint(UiLocale::En, Some("Tab")),
+            "Press Tab to open sidebar"
+        );
+        assert_eq!(
+            minimal_sidebar_hint(UiLocale::En, Some("  ⌘B  ")),
+            "Press ⌘B to open sidebar"
+        );
+        assert!(!minimal_sidebar_hint(UiLocale::ZhHans, None).is_empty());
+        assert!(!minimal_sidebar_hint(UiLocale::En, Some("")).is_empty());
     }
 }
