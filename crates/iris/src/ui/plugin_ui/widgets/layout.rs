@@ -1,24 +1,31 @@
 //! Renderers for container, chip, and media plugin widgets (`Row`, `Column`, `Card`,
 //! `Badge`, `Image`) with depth-bounded recursion and recursive remote thumbnail collection.
 
-use std::sync::Arc;
+use std::fmt::Write as _;
 
 use gpui::{
-    AnyElement, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div, img,
-    prelude::FluentBuilder, px,
+    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
 };
 use iris_api::{Color, RemoteResource, Widget};
 
 use super::super::super::views::model_listener;
-use super::super::custom_plugin_icon;
 use super::super::overlay::resolve_overlay_color;
+use super::super::{
+    InlineSvgCache, InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM,
+    custom_plugin_icon,
+};
 use super::{
     RowMode, WidgetCx, WidgetSurface, hstack, render_widget_node, trunc_txt, txt, vstack,
     widget_element_id,
 };
 
 const MAX_INLINE_SVG_BYTES: usize = 16 * 1024;
+const MAX_INLINE_SVG_INTRINSIC_DIM: f32 = 1024.0;
+const MAX_INLINE_SVG_TAG_COUNT: usize = 128;
+const ALLOWED_SVG_TAGS: &[&str] = &[
+    "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+];
 
 fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
     if value.is_finite() {
@@ -28,21 +35,153 @@ fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-/// Defense-in-depth check on inline `Widget::Image { svg }` payloads before feeding `resvg`.
-pub(super) fn is_safe_inline_svg(svg: &str) -> bool {
+struct SvgAttr<'a> {
+    name: &'a str,
+    value: &'a str,
+    abs_start: usize,
+    abs_end: usize,
+}
+
+struct ParsedInlineSvg {
+    open_tag_end: usize,
+    width: Option<f32>,
+    height: Option<f32>,
+    view_box: Option<(f32, f32, f32, f32)>,
+    width_span: Option<(usize, usize)>,
+    height_span: Option<(usize, usize)>,
+}
+
+impl ParsedInlineSvg {
+    fn intrinsic_size(&self) -> Option<(f32, f32)> {
+        match (self.width, self.height, self.view_box) {
+            (Some(w), Some(h), _) => Some((w, h)),
+            (Some(w), None, Some((_, _, _, vh))) => Some((w, vh)),
+            (None, Some(h), Some((_, _, vw, _))) => Some((vw, h)),
+            (None, None, Some((_, _, vw, vh))) => Some((vw, vh)),
+            _ => None,
+        }
+    }
+}
+
+struct PreparedInlineSvg {
+    trimmed_svg: String,
+    normalized_svg: String,
+    raster_w: u32,
+    raster_h: u32,
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    let num_str = s
+        .strip_suffix("px")
+        .or_else(|| s.strip_suffix("PX"))
+        .or_else(|| s.strip_suffix("Px"))
+        .or_else(|| s.strip_suffix("pX"))
+        .unwrap_or(s);
+    if num_str.is_empty() || num_str.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let val: f32 = num_str.parse().ok()?;
+    (val.is_finite() && val > 0.0 && val <= MAX_INLINE_SVG_INTRINSIC_DIM).then_some(val)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f32, f32, f32, f32)> {
+    let mut nums = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty());
+    let x: f32 = nums.next()?.parse().ok()?;
+    let y: f32 = nums.next()?.parse().ok()?;
+    let w: f32 = nums.next()?.parse().ok()?;
+    let h: f32 = nums.next()?.parse().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || w > MAX_INLINE_SVG_INTRINSIC_DIM
+        || h > MAX_INLINE_SVG_INTRINSIC_DIM
+    {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+fn parse_tag_attrs(src: &str, base_offset: usize) -> Option<Vec<SvgAttr<'_>>> {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let attr_start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && !matches!(bytes[pos], b'=' | b'/' | b'"' | b'\'')
+        {
+            pos += 1;
+        }
+        if pos == attr_start {
+            return None;
+        }
+        let name = &src[attr_start..pos];
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b'=') {
+            return None;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let quote = *bytes.get(pos)?;
+        if !matches!(quote, b'"' | b'\'') {
+            return None;
+        }
+        pos += 1;
+        let val_start = pos;
+        let rel_end = bytes[pos..].iter().position(|&b| b == quote)?;
+        let val_end = pos + rel_end;
+        let value = &src[val_start..val_end];
+        if value.contains('<') || value.contains('>') {
+            return None;
+        }
+        pos = val_end + 1;
+        if pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            return None;
+        }
+        out.push(SvgAttr {
+            name,
+            value,
+            abs_start: base_offset + attr_start,
+            abs_end: base_offset + pos,
+        });
+    }
+    Some(out)
+}
+
+fn parse_safe_inline_svg(svg: &str) -> Option<ParsedInlineSvg> {
     let trimmed = svg.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INLINE_SVG_BYTES {
-        return false;
+        return None;
     }
     if trimmed
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
     {
-        return false;
+        return None;
     }
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("<svg") || !lower.ends_with("</svg>") {
-        return false;
+        return None;
     }
     for forbidden in [
         "<!",
@@ -61,43 +200,202 @@ pub(super) fn is_safe_inline_svg(svg: &str) -> bool {
         "xmlns:xlink",
     ] {
         if lower.contains(forbidden) {
-            return false;
+            return None;
         }
     }
-    let bytes = lower.as_bytes();
+    let bytes = trimmed.as_bytes();
     let mut i = 0usize;
+    let mut tag_count = 0usize;
+    let mut root_open_end: Option<usize> = None;
+    let mut width: Option<f32> = None;
+    let mut height: Option<f32> = None;
+    let mut view_box: Option<(f32, f32, f32, f32)> = None;
+    let mut width_span: Option<(usize, usize)> = None;
+    let mut height_span: Option<(usize, usize)> = None;
+    let mut closed_root = false;
+
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
-                return false;
+            let rel_end = bytes[i + 1..].iter().position(|&b| b == b'>')?;
+            let gt_idx = i + 1 + rel_end;
+            let raw_inner = &trimmed[i + 1..gt_idx];
+            if raw_inner.contains('<') {
+                return None;
+            }
+            let leading_ws = raw_inner
+                .bytes()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            let trailing_ws = raw_inner
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            let inner_start = i + 1 + leading_ws;
+            let inner_end = gt_idx.saturating_sub(trailing_ws);
+            if inner_start >= inner_end {
+                return None;
+            }
+            let inner = &trimmed[inner_start..inner_end];
+            let is_closing = inner.starts_with('/');
+            let is_self_closing = !is_closing && inner.ends_with('/');
+            let body_start = if is_closing {
+                inner_start + 1
+            } else {
+                inner_start
             };
-            let inner = lower[i + 1..i + 1 + rel_end].trim();
-            if !inner.starts_with('/')
-                && let Some(attr_start) = inner.find(|c: char| c.is_ascii_whitespace())
-                && let Some((attrs, _)) = inner[attr_start..].rsplit_once('=')
-            {
-                for part in attrs.split('=') {
-                    let attr = part
-                        .split_ascii_whitespace()
-                        .next_back()
-                        .unwrap_or("")
-                        .trim();
-                    if attr.starts_with("on")
+            let body_end = if is_self_closing {
+                inner_end - 1
+            } else {
+                inner_end
+            };
+            let raw_body = &trimmed[body_start..body_end];
+            let body_lead = raw_body
+                .bytes()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            let body_trail = raw_body
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            let body_abs_start = body_start + body_lead;
+            let body_abs_end = body_end.saturating_sub(body_trail);
+            if body_abs_start >= body_abs_end {
+                return None;
+            }
+            let body = &trimmed[body_abs_start..body_abs_end];
+            let tag_end = body
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(body.len());
+            let tag_name = &body[..tag_end];
+            if !ALLOWED_SVG_TAGS.contains(&tag_name) {
+                return None;
+            }
+            tag_count += 1;
+            if tag_count > MAX_INLINE_SVG_TAG_COUNT {
+                return None;
+            }
+            if tag_count == 1 {
+                if is_closing || is_self_closing || tag_name != "svg" {
+                    return None;
+                }
+                root_open_end = Some(gt_idx);
+            } else if tag_name == "svg" {
+                if !is_closing || tag_end != body.len() || gt_idx + 1 != trimmed.len() {
+                    return None;
+                }
+                closed_root = true;
+            } else if is_closing && tag_end != body.len() {
+                return None;
+            }
+
+            if !is_closing && tag_end < body.len() {
+                let attrs = parse_tag_attrs(&body[tag_end..], body_abs_start + tag_end)?;
+                for attr in attrs {
+                    let attr_lower = attr.name.to_ascii_lowercase();
+                    if attr_lower.starts_with("on")
                         || matches!(
-                            attr,
+                            attr_lower.as_str(),
                             "href" | "style" | "filter" | "clip-path" | "mask" | "src"
                         )
                     {
-                        return false;
+                        return None;
+                    }
+                    if tag_count == 1 {
+                        if attr_lower == "width" {
+                            if attr.name != "width" || width.is_some() {
+                                return None;
+                            }
+                            width = Some(parse_svg_length_px(attr.value)?);
+                            width_span = Some((attr.abs_start, attr.abs_end));
+                        } else if attr_lower == "height" {
+                            if attr.name != "height" || height.is_some() {
+                                return None;
+                            }
+                            height = Some(parse_svg_length_px(attr.value)?);
+                            height_span = Some((attr.abs_start, attr.abs_end));
+                        } else if attr_lower == "viewbox" {
+                            if attr.name != "viewBox" || view_box.is_some() {
+                                return None;
+                            }
+                            view_box = Some(parse_svg_viewbox(attr.value)?);
+                        }
                     }
                 }
             }
-            i = i + 1 + rel_end + 1;
+            i = gt_idx + 1;
         } else {
             i += 1;
         }
     }
-    true
+    if tag_count < 2 || !closed_root {
+        return None;
+    }
+    let parsed = ParsedInlineSvg {
+        open_tag_end: root_open_end?,
+        width,
+        height,
+        view_box,
+        width_span,
+        height_span,
+    };
+    // Require explicit `viewBox` or both `width` and `height` so `usvg` never falls back to
+    // unclamped child bounding-box sizing (`calculate_svg_bbox`).
+    parsed.intrinsic_size()?;
+    Some(parsed)
+}
+
+/// Defense-in-depth check on inline `Widget::Image { svg }` payloads before feeding `resvg`.
+#[cfg(test)]
+pub(super) fn is_safe_inline_svg(svg: &str) -> bool {
+    parse_safe_inline_svg(svg).is_some()
+}
+
+/// Validates an inline SVG and rewrites its root `width`/`height` (plus `viewBox` if omitted)
+/// to resolved widget pixel dimensions (`1..=1024`), preventing unclamped `resvg` allocations.
+fn prepare_normalized_svg(
+    svg: &str,
+    target_box_w: u32,
+    target_box_h: u32,
+) -> Option<PreparedInlineSvg> {
+    let trimmed = svg.trim();
+    let parsed = parse_safe_inline_svg(trimmed)?;
+    let (intrinsic_w, intrinsic_h) = parsed.intrinsic_size()?;
+    let max_w = target_box_w.clamp(1, MAX_INLINE_SVG_RASTER_DIM) as f32;
+    let max_h = target_box_h.clamp(1, MAX_INLINE_SVG_RASTER_DIM) as f32;
+    let scale = (max_w / intrinsic_w).min(max_h / intrinsic_h);
+    let raster_w = (intrinsic_w * scale)
+        .round()
+        .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
+    let raster_h = (intrinsic_h * scale)
+        .round()
+        .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
+
+    let mut remove_spans: Vec<(usize, usize)> = [parsed.width_span, parsed.height_span]
+        .into_iter()
+        .flatten()
+        .collect();
+    remove_spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut normalized = String::with_capacity(trimmed.len() + 64);
+    let mut cursor = 0usize;
+    for (start, end) in remove_spans {
+        normalized.push_str(&trimmed[cursor..start]);
+        cursor = end;
+    }
+    normalized.push_str(&trimmed[cursor..parsed.open_tag_end]);
+    let _ = write!(normalized, " width=\"{raster_w}\" height=\"{raster_h}\"");
+    if parsed.view_box.is_none() {
+        let _ = write!(normalized, " viewBox=\"0 0 {intrinsic_w} {intrinsic_h}\"");
+    }
+    normalized.push_str(&trimmed[parsed.open_tag_end..]);
+
+    Some(PreparedInlineSvg {
+        trimmed_svg: trimmed.to_owned(),
+        normalized_svg: normalized,
+        raster_w,
+        raster_h,
+    })
 }
 
 /// Resolves optional `(width, height, aspect_ratio)` into `(Option<width_px>, height_px)`.
@@ -394,18 +692,60 @@ pub(super) fn render_image(
                 .object_fit(ObjectFit::Contain)
                 .into_any_element()
         })
-    } else if let Some(svg_doc) = spec.svg.filter(|s| is_safe_inline_svg(s)) {
-        let image = Arc::new(Image::from_bytes(
-            ImageFormat::Svg,
-            svg_doc.trim().as_bytes().to_vec(),
-        ));
-        Some(
-            img(image)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .with_fallback(|| div().into_any_element())
-                .into_any_element(),
-        )
+    } else if let Some(svg_doc) = spec.svg {
+        let window = match surface {
+            WidgetSurface::Sidebar { window, .. } | WidgetSurface::Modal { window, .. } => *window,
+        };
+        let scale = window.scale_factor();
+        let scale = if scale.is_finite() && scale > 0. {
+            scale.clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+        let target_w = (resolved_w.unwrap_or(default_w) * scale)
+            .ceil()
+            .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
+        let target_h = (resolved_h * scale)
+            .ceil()
+            .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
+        if let Some(prep) = prepare_normalized_svg(&svg_doc, target_w, target_h) {
+            let lookup = ctx.cx.try_global::<InlineSvgCache>().and_then(|cache| {
+                cache.lookup(ctx.pid, &prep.trimmed_svg, prep.raster_w, prep.raster_h)
+            });
+            match lookup {
+                Some(InlineSvgLookup::Ready(render_img)) => Some(
+                    img(render_img)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                ),
+                Some(InlineSvgLookup::Failed | InlineSvgLookup::InFlight) => None,
+                None => {
+                    let can_schedule = ctx
+                        .cx
+                        .try_global::<InlineSvgCache>()
+                        .is_none_or(|cache| cache.try_reserve_frame_slot(ctx.pid));
+                    if can_schedule {
+                        let weak = ctx.model.downgrade();
+                        let req = InlineSvgRequest {
+                            owner: ctx.pid.to_string(),
+                            svg: prep.trimmed_svg,
+                            normalized_svg: prep.normalized_svg,
+                            width: prep.raster_w,
+                            height: prep.raster_h,
+                        };
+                        window.on_next_frame(move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.schedule_inline_svg_raster(req, cx);
+                            });
+                        });
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -452,7 +792,7 @@ pub(super) fn render_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_inline_svg, resolve_image_dimensions};
+    use super::{is_safe_inline_svg, prepare_normalized_svg, resolve_image_dimensions};
 
     #[test]
     fn image_dimension_resolver_clamps_bounds_and_computes_aspect_ratios() {
@@ -487,20 +827,71 @@ mod tests {
     }
 
     #[test]
-    fn inline_svg_defense_accepts_static_vector_and_rejects_active_content() {
+    fn inline_svg_defense_accepts_static_vector_and_rejects_active_or_oversized_content() {
         assert!(is_safe_inline_svg(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#3B82F6"/></svg>"##
+        ));
+        assert!(is_safe_inline_svg(
+            r#"<svg width="24px" height="24px"><rect width="24" height="24"/></svg>"#
+        ));
+        assert!(is_safe_inline_svg(
+            r#"<svg width="1024" height="1024" viewBox="0 0 1024 1024"><path d="M0 0"/></svg>"#
         ));
         for bad in [
             "",
             "not svg",
             "<svg><script>alert(1)</script></svg>",
-            "<svg onload=\"evil()\"><path d=\"M0 0\"/></svg>",
-            "<svg><image href=\"https://evil.example/x.png\"/></svg>",
-            "<svg><path style=\"fill:url(http://evil)\" d=\"M0 0\"/></svg>",
-            "<!DOCTYPE svg><svg><path d=\"M0 0\"/></svg>",
+            "<svg viewBox=\"0 0 24 24\" onload=\"evil()\"><path d=\"M0 0\"/></svg>",
+            "<svg viewBox=\"0 0 24 24\"><image href=\"https://evil.example/x.png\"/></svg>",
+            "<svg viewBox=\"0 0 24 24\"><path style=\"fill:url(http://evil)\" d=\"M0 0\"/></svg>",
+            "<!DOCTYPE svg><svg viewBox=\"0 0 24 24\"><path d=\"M0 0\"/></svg>",
+            // OOM & unclamped dimension vectors
+            "<svg width=\"32768\" height=\"32768\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"1025\" height=\"16\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"16\" height=\"1025\"><path d=\"M0 0\"/></svg>",
+            "<svg viewBox=\"0 0 32768 32768\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"10in\" height=\"10in\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"100%\" height=\"100%\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"NaN\" height=\"24\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"inf\" height=\"24\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"0\" height=\"24\"><path d=\"M0 0\"/></svg>",
+            "<svg width=\"-16\" height=\"24\"><path d=\"M0 0\"/></svg>",
+            "<svg><rect width=\"32768\" height=\"32768\"/></svg>",
+            "<svg viewbox=\"0 0 24 24\"><rect width=\"32768\" height=\"32768\"/></svg>",
+            "<svg width=\"24\" width=\"32768\" height=\"24\"><path d=\"M0 0\"/></svg>",
+            "<svg viewBox=\"0 0 24 24\"><svg width=\"32768\" height=\"32768\"/></svg>",
         ] {
             assert!(!is_safe_inline_svg(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn prepare_normalized_svg_caps_target_pixels_and_synthesizes_viewbox() {
+        let prep = prepare_normalized_svg(
+            r#"<svg width="200" height="100"><rect width="200" height="100"/></svg>"#,
+            640,
+            640,
+        )
+        .expect("valid svg");
+        assert_eq!((prep.raster_w, prep.raster_h), (640, 320));
+        let (open_tag, _) = prep.normalized_svg.split_once('>').expect("open svg tag");
+        assert!(open_tag.contains("width=\"640\" height=\"320\""));
+        assert!(open_tag.contains("viewBox=\"0 0 200 100\""));
+        assert!(!open_tag.contains("width=\"200\""));
+        assert!(!open_tag.contains("height=\"100\""));
+
+        let capped = prepare_normalized_svg(
+            r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#,
+            2048,
+            2048,
+        )
+        .expect("valid svg");
+        assert_eq!((capped.raster_w, capped.raster_h), (1024, 1024));
+        assert!(
+            capped
+                .normalized_svg
+                .contains("width=\"1024\" height=\"1024\"")
+        );
+        assert!(capped.normalized_svg.contains("viewBox=\"0 0 24 24\""));
     }
 }

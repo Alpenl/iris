@@ -368,17 +368,6 @@ impl PluginController {
             .find(|e| e.id == entry_id)
     }
 
-    // Temporary unscoped wrapper kept until `crates/iris/src/ui/sidebar/files.rs` switches
-    // to `source_entry_for_plugin` in Batch D.
-    pub fn source_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
-        self.browse
-            .pages
-            .iter()
-            .filter(|p| p.page.source_id == source_id)
-            .flat_map(|p| &p.page.entries)
-            .find(|e| e.id == entry_id)
-    }
-
     pub fn source_filters(&self) -> &[SourceFilter] {
         &self.browse.source_filters
     }

@@ -95,6 +95,13 @@ impl WindowShell {
             }
             self.sync_viewport_effects(cx);
         }
+        if changes.locale_changed
+            || changes.theme_changed
+            || changes.always_on_top_changed.is_some()
+            || changes.layout_changed
+        {
+            self.broadcast_workspace_changed_now(window, cx);
+        }
         if changes.changed {
             self.notify_ui(cx);
         }
@@ -154,6 +161,7 @@ impl WindowShell {
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {
             self.text_inputs.clear_plugin_sidebar_fields(pid);
+            self.evict_plugin_inline_svgs(pid, Some(window), cx);
         }
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(outcome.workbench, Some(window), cx);
@@ -176,6 +184,7 @@ impl WindowShell {
             self.wake_cursor(cx);
         }
         self.sync_view_timer(cx);
+        self.broadcast_workspace_changed_now(None, cx);
         self.notify_ui(cx);
     }
 

@@ -732,6 +732,7 @@ impl WindowShell {
         self.app.set_window_fullscreen(fs);
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
+        self.broadcast_workspace_changed_now(Some(window), cx);
         self.overlays.dir_popup = DirectoryPopup::Hidden;
         self.sync_view_timer(cx);
         let pos = window.mouse_position();

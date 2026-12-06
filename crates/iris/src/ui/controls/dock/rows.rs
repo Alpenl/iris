@@ -92,9 +92,11 @@ pub(super) fn build_av_tokens(
         ));
     }
 
-    if !matches!(
+    let pres = m.shell_presentation();
+    if !super::super::dock_uses_floating_timeline(
         style,
-        ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
+        pres.dock_floating,
+        pres.floating_dock.capsule,
     ) {
         toks.push(DockToken::Item(render_time_readout(
             model,

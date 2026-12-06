@@ -219,6 +219,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
+                self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
             }
             BuiltinDialog::JumpToTime => {
@@ -253,6 +254,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
+                self.touch_dock_if_visible(cx);
                 let out = self.app.playback_mut().seek_absolute(target);
                 let ok = out.error.is_none();
                 self.apply_playback_action(out, cx);
@@ -309,6 +311,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
+                self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
                 self.native_annotation(Some(AnnotationEdit::UpsertMarker { marker }), cx);
             }
@@ -321,6 +324,7 @@ impl WindowShell {
                         self.text_inputs.active_form_key = None;
                         self.focus.focus(w);
                         self.apply_plugin_outcome(out, Some(w), cx);
+                        self.touch_dock_if_visible(cx);
                         self.notify_ui(cx);
                     }
                     Err(err) => {
@@ -338,6 +342,7 @@ impl WindowShell {
                 self.overlays.dialog_error = None;
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(w);
+                self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
                 self.uninstall_plugin(&plugin_id, keep_data, cx);
             }
@@ -693,6 +698,7 @@ pub(super) fn render_builtin_dialog(
         this.overlays.dialog_error = None;
         this.text_inputs.active_form_key = None;
         this.focus.focus(w);
+        this.touch_dock_if_visible(cx);
         this.notify_ui(cx);
     });
 

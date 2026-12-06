@@ -172,6 +172,8 @@ impl WindowShell {
                 .playback_mut()
                 .refresh_cached_stats(true, Instant::now());
             self.refresh_annotations(cx);
+        } else {
+            self.touch_dock_if_visible(cx);
         }
         self.notify_ui(cx);
     }
@@ -277,6 +279,7 @@ impl WindowShell {
             self.sync_view_timer(cx);
             self.reconcile_input_focus(window, cx);
             self.wake_cursor(cx);
+            self.broadcast_workspace_changed_now(Some(window), cx);
             self.notify_ui(cx);
             return;
         }
@@ -309,6 +312,7 @@ impl WindowShell {
         }
         self.app.set_sidebar_mode(SidebarMode::Files);
         self.sync_view_timer(cx);
+        self.broadcast_workspace_changed_now(Some(window), cx);
         self.text_inputs.search_open = !self.text_inputs.search_open;
         if self.text_inputs.search_open {
             self.text_inputs.search_focus.focus(window);

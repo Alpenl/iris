@@ -11,7 +11,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
 
 use super::WindowShell;
-use super::controls::visible_toolbar_count;
+use super::controls::visible_toolbar_count_for_width;
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
@@ -406,7 +406,10 @@ impl WindowShell {
                     bounds_more_menu: probes.anchor_more.get(),
                     bounds_app_menu,
                     toolbar_total,
-                    toolbar_visible: visible_toolbar_count(toolbar_total),
+                    toolbar_visible: visible_toolbar_count_for_width(
+                        toolbar_total,
+                        self.plugin_slot_norm_width(Some(window)),
+                    ),
                     status_total,
                     overlay_nodes,
                     timed_cues,
@@ -485,8 +488,9 @@ impl WindowShell {
                 if plugin_id.is_empty() {
                     eprintln!("[iris/control] plugin_reload failed: missing plugin_id");
                 } else {
+                    self.evict_plugin_inline_svgs(plugin_id, Some(window), cx);
                     let (res, out) = self.app.debug_dev_reload_plugin(plugin_id, path);
-                    self.apply_plugin_outcome(out, None, cx);
+                    self.apply_plugin_outcome(out, Some(window), cx);
                     match res {
                         Ok(()) => eprintln!("[iris/control] plugin_reload {plugin_id} ok"),
                         Err(e) => {

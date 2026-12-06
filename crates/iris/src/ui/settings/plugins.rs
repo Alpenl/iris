@@ -634,8 +634,10 @@ fn render_detail_header(
                     t,
                 )
                 .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.overlays.settings_open = false;
+                    this.close_settings_panel();
+                    this.focus.focus(w);
                     this.invoke_plugin_command(&pid, &cmd_id, w, cx);
+                    this.touch_dock_if_visible(cx);
                     this.notify_ui(cx);
                 }))
                 .into_any_element()
@@ -843,6 +845,7 @@ fn render_contributions(
                 this.close_settings_panel();
                 this.set_sidebar_mode(SidebarMode::Sources, cx);
                 this.focus.focus(w);
+                this.touch_dock_if_visible(cx);
                 this.notify_ui(cx);
             }))
             .into_any_element()
@@ -1248,9 +1251,10 @@ fn dev_reload_chip(
             true,
             t,
         )
-        .on_click(model_listener(model, move |this, _, _, cx| {
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.evict_plugin_inline_svgs(&pid_dev, Some(w), cx);
             let (_, out) = this.app.debug_dev_reload_plugin(&pid_dev, None);
-            this.apply_plugin_outcome(out, None, cx);
+            this.apply_plugin_outcome(out, Some(w), cx);
         }))
         .into_any_element(),
     )

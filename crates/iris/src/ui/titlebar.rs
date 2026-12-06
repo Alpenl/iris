@@ -124,7 +124,7 @@ pub(super) fn render_titlebar(
                     .pr(px(8.))
                     .child(brand_version)
                     .when_some(breadcrumb, |d, bc| {
-                        d.child(titlebar_divider(t, 0.)).child(bc)
+                        d.child(titlebar_divider(hide_dividers, t, 0.)).child(bc)
                     })
                     .when(!has_breadcrumb, |d| d.child(div().flex_1())),
             )
@@ -157,10 +157,11 @@ pub(super) fn render_titlebar(
             brand_version,
             breadcrumb,
             has_breadcrumb,
+            hide_dividers,
             t,
         ))
         .child(right_tools)
-        .child(titlebar_divider(t, 4.))
+        .child(titlebar_divider(hide_dividers, t, 4.))
         .child(win_controls(m, window, t))
     }
 }
@@ -489,6 +490,7 @@ fn win_drag_region(
     brand_version: Div,
     breadcrumb: Option<AnyElement>,
     has_breadcrumb: bool,
+    hide_dividers: bool,
     t: ThemeTokens,
 ) -> Div {
     let maximized = platform::is_window_maximized(window);
@@ -521,19 +523,19 @@ fn win_drag_region(
                 .px(px(6.))
                 .child(brand_version)
                 .when_some(breadcrumb, |d, bc| {
-                    d.child(titlebar_divider(t, 0.)).child(bc)
+                    d.child(titlebar_divider(hide_dividers, t, 0.)).child(bc)
                 })
                 .when(!has_breadcrumb, |d| d.child(div().flex_1())),
         )
 }
 
-fn titlebar_divider(t: ThemeTokens, margin_x: f32) -> Div {
+fn titlebar_divider(hide_dividers: bool, t: ThemeTokens, margin_x: f32) -> Div {
     div()
         .flex_none()
         .w(px(1.))
         .h(px(14.))
         .mx(px(margin_x))
-        .bg(t.line)
+        .when(!hide_dividers, |d| d.bg(t.line))
 }
 
 fn render_brand_version(show_version: bool, t: ThemeTokens, cx: &App) -> Div {
