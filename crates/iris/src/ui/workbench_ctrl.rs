@@ -45,10 +45,13 @@ impl WindowShell {
         if changes.locale_changed {
             let loc = self.app.active_ui_locale();
             cx.set_global(ActiveLocale(loc));
-            cx.set_menus(app_menus(loc));
+        }
+        if changes.keymap_changed || changes.locale_changed {
+            cx.set_menus(app_menus(self.ui_locale()));
         }
         if let Some(pinned) = changes.always_on_top_changed
             && let Some(w) = window
+            && !(platform::IS_MACOS && w.is_fullscreen())
         {
             platform::set_always_on_top(w, pinned);
         }

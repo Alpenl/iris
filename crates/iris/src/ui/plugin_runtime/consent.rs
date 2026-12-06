@@ -279,13 +279,14 @@ pub(in crate::ui) fn render_host_consent(
         Rc::new(|this, window, cx| this.cancel_host_consent(window, cx));
     let submit: ModalCallback<WindowShell> = Rc::new(|this, _, cx| this.approve_host_consent(cx));
     let viewport = window.viewport_size();
+    let scrim_top = f32::from(m.modal_scrim_top(t));
     Some(modal_shell(
         model,
         ModalShellSpec::dialog(
             "host-plugin-consent",
             title,
             (f32::from(viewport.width) - 24.).clamp(0., 620.),
-            (f32::from(viewport.height) - 24.).clamp(0., 620.),
+            (f32::from(viewport.height) - scrim_top - 24.).clamp(0., 620.),
             loc.pick("取消", "Cancel"),
             if busy {
                 loc.pick("正在提交…", "Submitting…")

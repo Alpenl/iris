@@ -2,8 +2,8 @@
 //! dynamic `key_hint` lookup, and `#root` action listener registration.
 
 use gpui::{
-    Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem,
-    SharedString, Stateful, Window, actions,
+    Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem, OsAction,
+    SharedString, Stateful, SystemMenuType, Window, actions,
 };
 use iris_core::keymap::{self, Keymap};
 use iris_core::locale::UiLocale;
@@ -73,9 +73,18 @@ actions!(
         OpenNextMedia,
         OpenPreviousMedia,
         OpenFile,
+        OpenFolder,
         OpenStreamUrl,
         ResetAppearance,
         ToggleFavorite,
+        HideApp,
+        CloseWindow,
+        MinimizeWindow,
+        ZoomWindow,
+        OsCut,
+        OsCopy,
+        OsPaste,
+        OsSelectAll,
         Quit
     ]
 );
@@ -153,6 +162,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "toggle_filmstrip" => KeyBinding::new(key, ToggleFilmstrip, Some(ctx)),
         "toggle_slideshow" => KeyBinding::new(key, ToggleSlideshow, Some(ctx)),
         "open_file" => KeyBinding::new(key, OpenFile, Some(ctx)),
+        "open_folder" => KeyBinding::new(key, OpenFolder, Some(ctx)),
         "open_url" => KeyBinding::new(key, OpenStreamUrl, Some(ctx)),
         "toggle_favorite" => KeyBinding::new(key, ToggleFavorite, Some(ctx)),
         "quit" => KeyBinding::new(key, Quit, Some(ctx)),
@@ -170,7 +180,21 @@ pub(crate) fn rebind_keys(cx: &mut App, keymap: &Keymap) {
 }
 
 pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
-    let mut bindings = Vec::with_capacity(96);
+    let mut bindings = Vec::with_capacity(104);
+
+    if platform::IS_MACOS {
+        bindings.extend([
+            KeyBinding::new("cmd-h", HideApp, Some("Workspace")),
+            KeyBinding::new("cmd-w", CloseWindow, Some("Workspace")),
+            KeyBinding::new("cmd-m", MinimizeWindow, Some("Workspace")),
+            // Populate macOS `Edit` NSMenu key equivalents for native panels (`NSOpenPanel`)
+            // without intercepting Iris's own `TextField` key-down handlers.
+            KeyBinding::new("cmd-x", OsCut, Some("OsMenuOnly")),
+            KeyBinding::new("cmd-c", OsCopy, Some("OsMenuOnly")),
+            KeyBinding::new("cmd-v", OsPaste, Some("OsMenuOnly")),
+            KeyBinding::new("cmd-a", OsSelectAll, Some("OsMenuOnly")),
+        ]);
+    }
 
     for entry in keymap::actions() {
         let key = keymap.effective_key(entry.id);
@@ -230,6 +254,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.app_menu_open = false;
         self.reset_appearance(window, cx);
     }
 
@@ -300,6 +325,7 @@ impl WindowShell {
             "photo_prev" | "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
             "photo_next" | "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
+            "open_folder" => self.open_folder(&OpenFolder, window, cx),
             "open_url" | "open_stream_url" => {
                 self.open_stream_url_action(&OpenStreamUrl, window, cx)
             }
@@ -327,6 +353,12 @@ impl WindowShell {
     }
 }
 
+fn forward_menu_keystroke(spec: &'static str, window: &mut Window, cx: &mut App) {
+    if let Ok(keystroke) = gpui::Keystroke::parse(spec) {
+        window.dispatch_keystroke(keystroke, cx);
+    }
+}
+
 pub(super) fn bind_window_actions(
     root: Stateful<Div>,
     model: &Entity<WindowShell>,
@@ -347,17 +379,55 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_loop))
         .on_action(model_listener(model, WindowShell::cycle_ab_loop))
         .on_action(model_listener(model, WindowShell::clear_ab_loop))
-        .on_action(model_listener(model, WindowShell::toggle_directory))
-        .on_action(model_listener(model, WindowShell::toggle_search))
+        .on_action(model_listener(
+            model,
+            |this, act: &ToggleDirectory, w, cx| {
+                this.app_menu_open = false;
+                this.toggle_directory(act, w, cx);
+            },
+        ))
+        .on_action(model_listener(model, |this, act: &ToggleSearch, w, cx| {
+            this.app_menu_open = false;
+            this.toggle_search(act, w, cx);
+        }))
         .on_action(model_listener(model, WindowShell::refresh_directory))
-        .on_action(model_listener(model, WindowShell::open_settings))
-        .on_action(model_listener(model, WindowShell::open_command_palette))
+        .on_action(model_listener(model, |this, act: &OpenSettings, w, cx| {
+            this.app_menu_open = false;
+            this.open_settings(act, w, cx);
+        }))
+        .on_action(model_listener(
+            model,
+            |this, act: &OpenCommandPalette, w, cx| {
+                this.app_menu_open = false;
+                this.open_command_palette(act, w, cx);
+            },
+        ))
         .on_action(model_listener(model, WindowShell::toggle_always_on_top))
         .on_action(model_listener(model, WindowShell::toggle_info))
         .on_action(model_listener(model, WindowShell::take_screenshot))
         .on_action(model_listener(model, WindowShell::cycle_aspect))
-        .on_action(model_listener(model, WindowShell::toggle_fullscreen))
-        .on_action(model_listener(model, WindowShell::exit_fullscreen))
+        .on_action(model_listener(
+            model,
+            |this, act: &ToggleFullscreen, w, cx| {
+                this.app_menu_open = false;
+                this.toggle_fullscreen(act, w, cx);
+            },
+        ))
+        .on_action(model_listener(
+            model,
+            |this, act: &ExitFullscreen, w, cx| {
+                if this.app_menu_open {
+                    let was_visible = this.app_menu_visible();
+                    this.app_menu_open = false;
+                    if was_visible {
+                        this.bump_activity(cx);
+                        this.notify_ui(cx);
+                        return;
+                    }
+                }
+                this.exit_fullscreen(act, w, cx);
+            },
+        ))
         .on_action(model_listener(model, WindowShell::toggle_subs))
         .on_action(model_listener(model, WindowShell::cycle_sub))
         .on_action(model_listener(model, WindowShell::sub_seek_prev))
@@ -372,8 +442,14 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::load_subtitle))
         .on_action(model_listener(model, WindowShell::prev_chapter))
         .on_action(model_listener(model, WindowShell::next_chapter))
-        .on_action(model_listener(model, WindowShell::jump_to_time))
-        .on_action(model_listener(model, WindowShell::add_time_marker))
+        .on_action(model_listener(model, |this, act: &JumpToTime, w, cx| {
+            this.app_menu_open = false;
+            this.jump_to_time(act, w, cx);
+        }))
+        .on_action(model_listener(model, |this, act: &AddTimeMarker, w, cx| {
+            this.app_menu_open = false;
+            this.add_time_marker(act, w, cx);
+        }))
         .on_action(model_listener(model, WindowShell::prev_time_marker))
         .on_action(model_listener(model, WindowShell::next_time_marker))
         .on_action(model_listener(model, WindowShell::toggle_image_size))
@@ -388,70 +464,173 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_slideshow))
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
-        .on_action(model_listener(model, WindowShell::open_file))
-        .on_action(model_listener(model, WindowShell::open_stream_url_action))
+        .on_action(model_listener(model, |this, act: &OpenFile, w, cx| {
+            this.app_menu_open = false;
+            this.open_file(act, w, cx);
+        }))
+        .on_action(model_listener(model, |this, act: &OpenFolder, w, cx| {
+            this.app_menu_open = false;
+            this.open_folder(act, w, cx);
+        }))
+        .on_action(model_listener(model, |this, act: &OpenStreamUrl, w, cx| {
+            this.app_menu_open = false;
+            this.open_stream_url_action(act, w, cx);
+        }))
         .on_action(model_listener(
             model,
-            WindowShell::trigger_plugin_command_action,
+            |this, act: &TriggerPluginCommand, w, cx| {
+                this.app_menu_open = false;
+                this.trigger_plugin_command_action(act, w, cx);
+            },
         ))
         .on_action(model_listener(model, WindowShell::reset_appearance_action))
         .on_action(model_listener(model, WindowShell::toggle_favorite))
+        .on_action(model_listener(model, |this, _: &CloseWindow, window, _| {
+            this.close_window(window);
+        }))
+        .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+        .on_action(|_: &ZoomWindow, window, _| platform::toggle_maximize(window))
+        .on_action(|_: &OsCut, window, cx| forward_menu_keystroke("secondary-x", window, cx))
+        .on_action(|_: &OsCopy, window, cx| forward_menu_keystroke("secondary-c", window, cx))
+        .on_action(|_: &OsPaste, window, cx| forward_menu_keystroke("secondary-v", window, cx))
+        .on_action(|_: &OsSelectAll, window, cx| forward_menu_keystroke("secondary-a", window, cx))
 }
 
 /// Builds the localized native macOS/Windows application menu bar for `locale`.
 pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
     use super::strings::{actions::action_title, chrome};
-    vec![
+
+    let mut app_items = vec![
+        MenuItem::action(action_title(locale, "open_settings"), OpenSettings),
+        MenuItem::separator(),
+    ];
+    if platform::IS_MACOS {
+        app_items.push(MenuItem::os_submenu(
+            locale.pick("服务", "Services"),
+            SystemMenuType::Services,
+        ));
+        app_items.push(MenuItem::separator());
+        app_items.push(MenuItem::action(
+            locale.pick("隐藏 Iris", "Hide Iris"),
+            HideApp,
+        ));
+        app_items.push(MenuItem::separator());
+    }
+    app_items.push(MenuItem::action(action_title(locale, "quit"), Quit));
+
+    let mut file_items = vec![MenuItem::action(
+        action_title(locale, "open_file"),
+        OpenFile,
+    )];
+    if !platform::IS_MACOS {
+        file_items.push(MenuItem::action(
+            action_title(locale, "open_folder"),
+            OpenFolder,
+        ));
+    }
+    file_items.extend([
+        MenuItem::action(chrome::open_stream_label(locale), OpenStreamUrl),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "toggle_search"), ToggleSearch),
+        MenuItem::action(action_title(locale, "refresh_directory"), RefreshDirectory),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "take_screenshot"), TakeScreenshot),
+    ]);
+    if platform::IS_MACOS {
+        file_items.push(MenuItem::separator());
+        file_items.push(MenuItem::action(
+            locale.pick("关闭窗口", "Close Window"),
+            CloseWindow,
+        ));
+    }
+
+    let mut menus = vec![
         Menu {
             name: "Iris".into(),
-            items: vec![
-                MenuItem::action(action_title(locale, "open_settings"), OpenSettings),
-                MenuItem::separator(),
-                MenuItem::action(action_title(locale, "quit"), Quit),
-            ],
+            items: app_items,
         },
         Menu {
             name: locale.pick("文件", "File").into(),
-            items: vec![
-                MenuItem::action(action_title(locale, "open_file"), OpenFile),
-                MenuItem::action(chrome::open_stream_label(locale), OpenStreamUrl),
-                MenuItem::separator(),
-                MenuItem::action(action_title(locale, "toggle_search"), ToggleSearch),
-                MenuItem::action(action_title(locale, "refresh_directory"), RefreshDirectory),
-                MenuItem::separator(),
-                MenuItem::action(action_title(locale, "take_screenshot"), TakeScreenshot),
-            ],
+            items: file_items,
         },
-        Menu {
-            name: locale.pick("播放", "Playback").into(),
+    ];
+
+    if platform::IS_MACOS {
+        menus.push(Menu {
+            name: locale.pick("编辑", "Edit").into(),
             items: vec![
-                MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
-                MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
-                MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
+                MenuItem::os_action(locale.pick("剪切", "Cut"), OsCut, OsAction::Cut),
+                MenuItem::os_action(locale.pick("拷贝", "Copy"), OsCopy, OsAction::Copy),
+                MenuItem::os_action(locale.pick("粘贴", "Paste"), OsPaste, OsAction::Paste),
                 MenuItem::separator(),
-                MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
-                MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
-                MenuItem::separator(),
-                MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
-                MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
+                MenuItem::os_action(
+                    locale.pick("全选", "Select All"),
+                    OsSelectAll,
+                    OsAction::SelectAll,
+                ),
             ],
-        },
-        Menu {
-            name: locale.pick("视图", "View").into(),
+        });
+    }
+
+    menus.push(Menu {
+        name: locale.pick("播放", "Playback").into(),
+        items: vec![
+            MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
+            MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
+            MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
+            MenuItem::separator(),
+            MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
+            MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
+            MenuItem::separator(),
+            MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
+            MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
+        ],
+    });
+
+    let mut view_items = vec![
+        MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
+        MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),
+        MenuItem::action(chrome::media_info_label(locale), ToggleInfo),
+    ];
+    if !platform::IS_MACOS {
+        view_items.push(MenuItem::action(
+            action_title(locale, "toggle_always_on_top"),
+            ToggleAlwaysOnTop,
+        ));
+    }
+    view_items.push(MenuItem::action(
+        action_title(locale, "cycle_aspect"),
+        CycleAspect,
+    ));
+    if !platform::IS_MACOS {
+        view_items.push(MenuItem::separator());
+        view_items.push(MenuItem::action(
+            action_title(locale, "toggle_fullscreen"),
+            ToggleFullscreen,
+        ));
+    }
+    menus.push(Menu {
+        name: locale.pick("视图", "View").into(),
+        items: view_items,
+    });
+
+    if platform::IS_MACOS {
+        menus.push(Menu {
+            name: locale.pick("窗口", "Window").into(),
             items: vec![
-                MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
-                MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
+                MenuItem::action(locale.pick("最小化", "Minimize"), MinimizeWindow),
+                MenuItem::action(locale.pick("缩放", "Zoom"), ZoomWindow),
                 MenuItem::separator(),
-                MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),
-                MenuItem::action(chrome::media_info_label(locale), ToggleInfo),
                 MenuItem::action(
                     action_title(locale, "toggle_always_on_top"),
                     ToggleAlwaysOnTop,
                 ),
-                MenuItem::action(action_title(locale, "cycle_aspect"), CycleAspect),
-                MenuItem::separator(),
                 MenuItem::action(action_title(locale, "toggle_fullscreen"), ToggleFullscreen),
             ],
-        },
-    ]
+        });
+    }
+
+    menus
 }

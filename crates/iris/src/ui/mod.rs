@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::{
     App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
-    InteractiveElement, IntoElement, KeyContext, ParentElement, Point, Render, Styled,
+    InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Point, Render, Styled,
     Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use iris_app::{
@@ -69,7 +69,7 @@ use iris_core::locale::UiLocale;
 use iris_core::player::Session;
 use iris_core::settings::{ResolvedChromeStyle, Settings, Side};
 
-pub(crate) use actions::{Quit, app_menus, rebind_keys};
+pub(crate) use actions::{HideApp, Quit, app_menus, rebind_keys};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
@@ -95,6 +95,7 @@ pub(in crate::ui) struct WindowShell {
     sleep_preventer: SleepPreventer,
     _pinch_monitor: Option<PinchMonitor>,
     media_keys: Option<MediaKeyBridge>,
+    pub(in crate::ui) app_menu_open: bool,
     root_view: Option<WeakEntity<IrisWindow>>,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
@@ -169,7 +170,11 @@ impl WindowShell {
             })
             .detach();
         }
-        platform::hide_traffic_lights(window);
+        let initial_tokens = ThemeTokens::of(cx);
+        platform::sync_window_appearance(window, initial_tokens.is_dark());
+        if platform::IS_MACOS {
+            platform::sync_traffic_lights(window, true, f32::from(initial_tokens.titlebar_h));
+        }
         if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
             platform::set_always_on_top(window, true);
         }
@@ -215,6 +220,18 @@ impl WindowShell {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_window_and_viewport(window, cx);
+                this.notify_ui(cx);
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if !platform::IS_MACOS {
+                    cx.spawn_in(window, async move |_, cx| {
+                        let _ = cx.update(|window, cx| {
+                            platform::sync_window_appearance(window, ThemeTokens::of(cx).is_dark());
+                        });
+                    })
+                    .detach();
+                }
+                this.notify_ui(cx);
             }),
             cx.on_focus_out(&text_inputs.form_focus, window, |this, _, window, cx| {
                 this.reconcile_input_focus(window, cx);
@@ -387,6 +404,7 @@ impl WindowShell {
             sleep_preventer: SleepPreventer::new(),
             _pinch_monitor: pinch_monitor,
             media_keys,
+            app_menu_open: false,
             root_view: None,
             _subscriptions: subscriptions,
             _events: events,
@@ -501,12 +519,82 @@ impl WindowShell {
         self.app.playback_mut().set_subtitle_inset(inset, height);
     }
 
+    #[inline]
+    pub(in crate::ui) fn modal_scrim_top(&self, t: ThemeTokens) -> Pixels {
+        if !self.chrome.fullscreen && !self.frameless_titlebar_active() {
+            t.titlebar_h
+        } else {
+            px(0.)
+        }
+    }
+
+    pub(in crate::ui) fn app_menu_visible(&self) -> bool {
+        !platform::IS_MACOS
+            && self.app_menu_open
+            && !self.chrome.fullscreen
+            && !self.has_active_modal()
+            && self.overlays.popover.is_none()
+            && self.overlays.context_menu.is_none()
+    }
+
+    pub(in crate::ui) fn show_overlay_titlebar(&self) -> bool {
+        !self.chrome.fullscreen
+            && self.frameless_titlebar_active()
+            && !self.has_active_modal()
+            && self.overlays.context_menu.is_none()
+            && (self.chrome.titlebar_hover || self.chrome.chrome_visible || self.app_menu_visible())
+    }
+
+    pub(in crate::ui) fn desired_window_title(&self) -> String {
+        let session = self.playback_view();
+        let title = session
+            .current()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| session.current_title().map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        match title {
+            Some(name) => format!("{name} — Iris"),
+            None => "Iris".to_string(),
+        }
+    }
+
+    pub(in crate::ui) fn blur_modal_form_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlays.recording_shortcut.is_some() {
+            return;
+        }
+        let cleared = self.text_inputs.active_form_key.take().is_some();
+        let was_form_focused = self.text_inputs.form_focus.is_focused(window);
+        if cleared || was_form_focused {
+            self.focus.focus(window);
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn sync_macos_traffic_lights(&self, window: &Window, cx: &App) {
+        if !platform::IS_MACOS {
+            return;
+        }
+        let t = ThemeTokens::of(cx);
+        let visible = self.chrome.fullscreen
+            || !self.frameless_titlebar_active()
+            || self.show_overlay_titlebar();
+        platform::sync_traffic_lights(window, visible, f32::from(t.titlebar_h));
+    }
+
     pub(in crate::ui) fn sync_window_and_viewport(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.sync_fullscreen(window, cx);
+        if self.app_menu_open && !self.app_menu_visible() {
+            self.app_menu_open = false;
+        }
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
@@ -517,6 +605,7 @@ impl WindowShell {
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
             v.set_scale(scale);
         }
+        self.sync_macos_traffic_lights(window, cx);
         self.reconcile_input_focus(window, cx);
         self.sync_viewport_effects(cx);
     }
@@ -571,6 +660,10 @@ impl Drop for WindowShell {
 
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
+    last_window_title: String,
+    last_window_dark: Option<bool>,
+    last_macos_traffic_lights: Option<(bool, f32)>,
+    drag_exit_watch: Option<Task<()>>,
 }
 
 impl IrisWindow {
@@ -588,7 +681,13 @@ impl IrisWindow {
             m.root_view = root_view;
             m.finish_startup(initial, window, cx);
         });
-        Self { model }
+        Self {
+            model,
+            last_window_title: "Iris".to_string(),
+            last_window_dark: None,
+            last_macos_traffic_lights: None,
+            drag_exit_watch: None,
+        }
     }
 
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -619,12 +718,67 @@ pub(in crate::ui) fn build_root_key_context(
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = ThemeTokens::of(cx);
+        let (desired_title, show_traffic_lights) = {
+            let m = self.model.read(cx);
+            let show_tl =
+                m.chrome.fullscreen || !m.frameless_titlebar_active() || m.show_overlay_titlebar();
+            (m.desired_window_title(), show_tl)
+        };
+        if self.last_window_title != desired_title {
+            window.set_window_title(&desired_title);
+            self.last_window_title = desired_title;
+            self.last_macos_traffic_lights = None;
+        }
+        let is_dark = t.is_dark();
+        if self.last_window_dark != Some(is_dark) {
+            platform::sync_window_appearance(window, is_dark);
+            self.last_window_dark = Some(is_dark);
+        }
+        if platform::IS_MACOS {
+            let tb_h = f32::from(t.titlebar_h);
+            let desired = (show_traffic_lights, tb_h);
+            if self.last_macos_traffic_lights != Some(desired) {
+                platform::sync_traffic_lights(window, show_traffic_lights, tb_h);
+                self.last_macos_traffic_lights = Some(desired);
+            }
+        }
+
+        let has_active_drag = cx.has_active_drag();
+        if !has_active_drag {
+            self.drag_exit_watch = None;
+        } else if self.drag_exit_watch.is_none() {
+            // GPUI 0.2.2 clears `cx.active_drag` on `FileDropEvent::Exited` without calling
+            // `window.refresh()`; poll briefly while a drag is active so exiting clears the overlay.
+            self.drag_exit_watch = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let still_active = this
+                        .update_in(cx, |this, window, cx| {
+                            if cx.has_active_drag() {
+                                true
+                            } else {
+                                this.drag_exit_watch = None;
+                                cx.notify();
+                                window.refresh();
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !still_active {
+                        break;
+                    }
+                }
+            }));
+        }
+
         let m = self.model.read(cx);
         m.chrome
             .render_count
             .set(m.chrome.render_count.get().saturating_add(1));
 
-        let t = ThemeTokens::of(cx);
         let fullscreen = m.chrome.fullscreen;
         let frameless_tb = m.frameless_titlebar_active();
         let dock_visible = m.dock_is_visible();
@@ -640,11 +794,11 @@ impl Render for IrisWindow {
             m.text_inputs.is_any_focused(window),
         );
 
-        let show_overlay_tb = !fullscreen
-            && frameless_tb
-            && !m.has_active_modal()
-            && m.overlays.context_menu.is_none()
-            && (m.chrome.titlebar_hover || m.chrome.chrome_visible);
+        let show_overlay_tb = m.show_overlay_titlebar();
+        let show_app_menu = m.app_menu_visible();
+        let drop_label = m
+            .ui_locale()
+            .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles");
 
         let root = div()
             .id("root")
@@ -659,8 +813,11 @@ impl Render for IrisWindow {
                 |this, ev: &gpui::MouseDownEvent, window, cx| {
                     if this.overlays.recording_shortcut.is_some()
                         || ev.button != gpui::MouseButton::Left
-                        || this.has_active_modal()
                     {
+                        return;
+                    }
+                    if this.has_active_modal() {
+                        this.blur_modal_form_focus(window, cx);
                         return;
                     }
                     if this.text_inputs.active_form_key.take().is_some() {
@@ -739,7 +896,7 @@ impl Render for IrisWindow {
                         .child(titlebar::render_titlebar(&self.model, true, window, cx)),
                 )
             })
-            // Layer 2: anchored overlays (Popover & ContextMenu) on #root
+            // Layer 2: anchored overlays (Popover, ContextMenu & Windows App Menu) on #root
             .when_some(popover, |d, pop| {
                 d.child(popover::render_popover(
                     &self.model,
@@ -757,7 +914,10 @@ impl Render for IrisWindow {
                     cx,
                 ))
             })
-            // Layer 3: modal shells
+            .when(show_app_menu, |d| {
+                d.child(titlebar::render_app_menu(&self.model, window, cx))
+            })
+            // Layer 3: modal shells (scrims anchored below docked titlebar)
             .when(settings_open, |d| {
                 d.child(settings::render_settings(&self.model, window, cx))
             })
@@ -769,6 +929,38 @@ impl Render for IrisWindow {
             .children(plugin_runtime::render_host_consent(&self.model, window, cx))
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
             .children(chrome::render_top_pill(&self.model, fullscreen, t, cx))
+            // Non-occluding drop-target affordance mounted only while a drag is active
+            .when(has_active_drag, |d| {
+                let mut tint = t.accent;
+                tint.a = 0.12;
+                d.child(
+                    div()
+                        .id("drop-target-overlay")
+                        .group("drop-target-overlay")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .border_color(t.accent)
+                        .bg(tint)
+                        .opacity(0.)
+                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(8.))
+                                .rounded(t.radius_lg)
+                                .bg(t.overlay)
+                                .border_1()
+                                .border_color(t.accent)
+                                .text_size(t.text_md)
+                                .text_color(t.text)
+                                .child(drop_label),
+                        ),
+                )
+            })
     }
 }
 

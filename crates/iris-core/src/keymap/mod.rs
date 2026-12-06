@@ -288,7 +288,7 @@ pub fn format_keystroke_display(spec: &str, is_macos: bool) -> String {
         "right" => "→".into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
-        "enter" | "return" => "Enter".into(),
+        "enter" | "return" => if is_macos { "↩" } else { "Enter" }.into(),
         "escape" | "esc" => "Esc".into(),
         "backspace" => if is_macos { "⌫" } else { "Backspace" }.into(),
         "delete" => if is_macos { "⌦" } else { "Del" }.into(),
@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 62);
+        assert_eq!(ACTIONS.len(), 63);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -878,6 +878,15 @@ mod tests {
     fn keymap_display_overrides_photo_navigation_and_persistence() {
         assert_eq!(format_keystroke_display("secondary-p", true), "⌘P");
         assert_eq!(format_keystroke_display("secondary-p", false), "Ctrl+P");
+        assert_eq!(format_keystroke_display("enter", true), "↩");
+        assert_eq!(format_keystroke_display("return", true), "↩");
+        assert_eq!(format_keystroke_display("enter", false), "Enter");
+        assert_eq!(
+            format_keystroke_display("secondary-shift-o", false),
+            "Ctrl+Shift+O"
+        );
+        assert_eq!(format_keystroke_display("secondary-shift-o", true), "⇧⌘O");
+        assert!(find_action("open_folder").is_some());
         assert_eq!(
             normalize_gpui_keystroke(" ", false, false, false, false),
             Some("space".into())

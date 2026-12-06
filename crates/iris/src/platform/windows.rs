@@ -96,7 +96,43 @@ pub(super) fn known_screenshot_dir() -> Option<PathBuf> {
         })
 }
 
-pub(crate) fn hide_traffic_lights(_window: &gpui::Window) {}
+pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity
+/// (preserving opaque DirectComposition window backing).
+pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    let Some(hwnd) = hwnd(window) else { return };
+    let enabled: i32 = i32::from(dark);
+    let size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const enabled).cast(),
+            size,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const enabled).cast(),
+                size,
+            );
+        }
+    }
+}
 
 pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
     if let Some(hwnd) = hwnd(window) {

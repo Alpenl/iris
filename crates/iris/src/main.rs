@@ -328,6 +328,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         ui::rebind_keys(cx, startup.keymap());
         cx.set_menus(ui::app_menus(ui_locale));
         cx.on_action(|_: &ui::Quit, cx| cx.quit());
+        cx.on_action(|_: &ui::HideApp, cx| cx.hide());
 
         let session = match Session::new() {
             Ok(m) => m,
@@ -340,11 +341,12 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
 
         let plugin_host =
             iris_plugin_host::PluginHost::open_default(&startup.settings().disabled_plugins);
-        cx.set_global(theme::ThemeTokens::resolve_scaled(
+        let initial_tokens = theme::ThemeTokens::resolve_scaled(
             &startup.settings().theme_id,
             None,
             startup.settings().ui_font_scale,
-        ));
+        );
+        cx.set_global(initial_tokens);
         cx.set_global(theme::ThemeFonts::resolve(
             &startup.settings().ui_font,
             &startup.settings().mono_font,
@@ -356,12 +358,16 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         let window_bounds =
             resolve_window_bounds(startup.initial_window_state(), &displays, primary);
 
+        let traffic_light_position = platform::IS_MACOS.then(|| {
+            let tb_h = f32::from(initial_tokens.titlebar_h);
+            point(px(12.), px(((tb_h - 16.) * 0.5).max(4.)))
+        });
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             titlebar: Some(TitlebarOptions {
                 title: Some("Iris".into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position,
             }),
             window_min_size: Some(size(px(480.), px(300.))),
             window_background: WindowBackgroundAppearance::Opaque,
@@ -460,7 +466,9 @@ mod tests {
     #[test]
     fn app_menus_match_canonical_action_titles() {
         for locale in [UiLocale::ZhHans, UiLocale::En] {
-            let labels: Vec<String> = ui::app_menus(locale)
+            let menus = ui::app_menus(locale);
+            let menu_names: Vec<String> = menus.iter().map(|m| m.name.to_string()).collect();
+            let labels: Vec<String> = menus
                 .into_iter()
                 .flat_map(|menu| menu.items)
                 .filter_map(|item| match item {
@@ -480,6 +488,35 @@ mod tests {
                 assert!(
                     labels.iter().any(|l| l == expected),
                     "missing canonical menu label {expected:?} for {locale:?}"
+                );
+            }
+            if crate::platform::IS_MACOS {
+                assert!(menu_names.iter().any(|n| n == locale.pick("编辑", "Edit")));
+                assert!(
+                    menu_names
+                        .iter()
+                        .any(|n| n == locale.pick("窗口", "Window"))
+                );
+                for expected in [
+                    locale.pick("隐藏 Iris", "Hide Iris"),
+                    locale.pick("关闭窗口", "Close Window"),
+                    locale.pick("剪切", "Cut"),
+                    locale.pick("拷贝", "Copy"),
+                    locale.pick("粘贴", "Paste"),
+                    locale.pick("全选", "Select All"),
+                    locale.pick("最小化", "Minimize"),
+                    locale.pick("缩放", "Zoom"),
+                ] {
+                    assert!(
+                        labels.iter().any(|l| l == expected),
+                        "missing macOS menu item {expected:?} for {locale:?}"
+                    );
+                }
+            } else {
+                let open_folder = ui::strings::actions::action_title(locale, "open_folder");
+                assert!(
+                    labels.iter().any(|l| l == open_folder),
+                    "missing Windows Open Folder menu item for {locale:?}"
                 );
             }
         }

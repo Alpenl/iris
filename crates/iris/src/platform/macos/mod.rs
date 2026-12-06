@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cocoa::base::{NO, YES, id, nil};
+use cocoa::base::{BOOL, NO, YES, id, nil};
 use cocoa::foundation::{NSPoint, NSRect, NSString};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use objc::declare::ClassDecl;
@@ -74,17 +74,84 @@ fn ns_window(window: &gpui::Window) -> Option<id> {
     (win != nil).then_some(win)
 }
 
-/// Hides the system close/minimise/zoom buttons; Iris draws its own.
-pub(crate) fn hide_traffic_lights(window: &gpui::Window) {
-    let Some(win) = ns_window(window) else { return };
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSAppearanceNameAqua: id;
+    static NSAppearanceNameDarkAqua: id;
+}
+
+fn set_traffic_lights_hidden(win: id, hidden: bool) {
+    let want: BOOL = if hidden { YES } else { NO };
     for kind in 0u64..3 {
         unsafe {
             let button: id = msg_send![win, standardWindowButton: kind];
             if button != nil {
-                let _: () = msg_send![button, setHidden: YES];
+                let current: BOOL = msg_send![button, isHidden];
+                if current != want {
+                    let _: () = msg_send![button, setHidden: want];
+                }
             }
         }
     }
+}
+
+/// Shows or hides native macOS traffic-light buttons and vertically centers them
+/// within `titlebar_h` when windowed (never repositioning inside native fullscreen).
+pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar_h: f32) {
+    let Some(win) = ns_window(window) else { return };
+    let fullscreen = window.is_fullscreen();
+    set_traffic_lights_hidden(win, !visible && !fullscreen);
+    if fullscreen || !visible {
+        return;
+    }
+    unsafe {
+        let frame: NSRect = msg_send![win, frame];
+        let content_layout: NSRect = msg_send![win, contentLayoutRect];
+        let native_tb_h = frame.size.height - content_layout.size.height;
+        if !native_tb_h.is_finite() || native_tb_h <= 0.0 {
+            return;
+        }
+        let close_btn: id = msg_send![win, standardWindowButton: 0u64];
+        let min_btn: id = msg_send![win, standardWindowButton: 1u64];
+        let zoom_btn: id = msg_send![win, standardWindowButton: 2u64];
+        if close_btn == nil || min_btn == nil || zoom_btn == nil {
+            return;
+        }
+        let mut close_f: NSRect = msg_send![close_btn, frame];
+        let mut min_f: NSRect = msg_send![min_btn, frame];
+        let mut zoom_f: NSRect = msg_send![zoom_btn, frame];
+        let spacing = (min_f.origin.x - close_f.origin.x).max(16.0);
+        let top_inset = ((f64::from(titlebar_h) - close_f.size.height) * 0.5).max(4.0);
+        let y = native_tb_h - top_inset - close_f.size.height;
+        let x0 = 12.0;
+        if (close_f.origin.x - x0).abs() > 0.5 || (close_f.origin.y - y).abs() > 0.5 {
+            close_f.origin = NSPoint::new(x0, y);
+            min_f.origin = NSPoint::new(x0 + spacing, y);
+            zoom_f.origin = NSPoint::new(x0 + spacing * 2.0, y);
+            let _: () = msg_send![close_btn, setFrame: close_f];
+            let _: () = msg_send![min_btn, setFrame: min_f];
+            let _: () = msg_send![zoom_btn, setFrame: zoom_f];
+        }
+    }
+}
+
+/// Syncs `NSWindow.appearance` to the active Iris theme polarity (keeping opaque window backing).
+pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
+    let Some(win) = ns_window(window) else { return };
+    objc::rc::autoreleasepool(|| unsafe {
+        let name = if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        };
+        let target: id = msg_send![class!(NSAppearance), appearanceNamed: name];
+        if target != nil {
+            let current: id = msg_send![win, appearance];
+            if current != target {
+                let _: () = msg_send![win, setAppearance: target];
+            }
+        }
+    });
 }
 
 unsafe extern "C" {
@@ -619,11 +686,12 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
 }
 
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
-    if !fullscreen {
-        hide_traffic_lights(window);
-        if always_on_top {
-            set_always_on_top(window, true);
+    if fullscreen {
+        if let Some(win) = ns_window(window) {
+            set_traffic_lights_hidden(win, false);
         }
+    } else if always_on_top {
+        set_always_on_top(window, true);
     }
 }
 

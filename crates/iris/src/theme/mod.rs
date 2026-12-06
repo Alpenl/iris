@@ -365,6 +365,12 @@ impl ThemeTokens {
         cx.try_global::<Self>().copied().unwrap_or_default()
     }
 
+    /// Whether this theme uses a dark window surface (`window_bg` luminance < 0.5).
+    #[inline]
+    pub(crate) fn is_dark(self) -> bool {
+        contrast::relative_luminance(self.window_bg) < 0.5
+    }
+
     /// Resolves `base_id` merged with optional plugin [`UiThemeSpec`] overrides at `1.0` scale.
     pub(crate) fn resolve(base_id: &str, plugin_override: Option<&UiThemeSpec>) -> Self {
         Self::resolve_scaled(base_id, plugin_override, 1.0)
@@ -672,6 +678,12 @@ mod tests {
             rgb(0xF5F6F8)
         );
         assert_eq!(ThemeTokens::resolve("paper", None).window_bg, rgb(0xEFECE6));
+        assert!(g.is_dark());
+        assert!(ThemeTokens::resolve("oled", None).is_dark());
+        assert!(ThemeTokens::resolve("studio", None).is_dark());
+        assert!(ThemeTokens::resolve("glacier", None).is_dark());
+        assert!(!ThemeTokens::resolve("daylight", None).is_dark());
+        assert!(!ThemeTokens::resolve("paper", None).is_dark());
     }
 
     #[test]

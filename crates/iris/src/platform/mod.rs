@@ -15,18 +15,18 @@ pub(crate) use file_associations::{
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, begin_window_drag, hide_traffic_lights,
-    is_window_maximized, set_always_on_top, sync_fullscreen_shell, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    MediaKeyBridge, PinchMonitor, SleepPreventer, begin_window_drag, is_window_maximized,
+    set_always_on_top, sync_fullscreen_shell, sync_traffic_lights, sync_window_appearance,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{snapshot_window, synth_mouse};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, begin_window_drag, hide_traffic_lights,
-    is_window_maximized, pipe, set_always_on_top, sync_fullscreen_shell, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    MediaKeyBridge, PinchMonitor, SleepPreventer, begin_window_drag, is_window_maximized, pipe,
+    set_always_on_top, sync_fullscreen_shell, sync_traffic_lights, sync_window_appearance,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
