@@ -219,6 +219,7 @@ pub(super) struct OverlayState {
     pub(super) popover_index: Option<usize>,
     pub(super) context_menu: Option<ContextMenu>,
     pub(super) context_menu_index: Option<usize>,
+    pub(super) app_menu_index: Option<usize>,
     pub(super) palette_open: bool,
     pub(super) palette_index: usize,
     pub(super) palette_scroll: ScrollHandle,
@@ -252,6 +253,7 @@ impl Default for OverlayState {
             popover_index: None,
             context_menu: None,
             context_menu_index: None,
+            app_menu_index: None,
             palette_open: false,
             palette_index: 0,
             palette_scroll: ScrollHandle::new(),
@@ -284,6 +286,7 @@ impl OverlayState {
         self.popover_index = None;
         self.context_menu = None;
         self.context_menu_index = None;
+        self.app_menu_index = None;
     }
 
     pub(super) fn close_variants_popover(&mut self) {
@@ -368,6 +371,7 @@ impl OverlayState {
         self.palette_open = false;
         self.context_menu = None;
         self.context_menu_index = None;
+        self.app_menu_index = None;
         self.dialog = None;
         self.dialog_error = None;
         self.pending_confirm = None;
@@ -412,6 +416,7 @@ impl OverlayState {
     pub(super) fn toggle_popover(&mut self, kind: PopoverKind) {
         self.context_menu = None;
         self.context_menu_index = None;
+        self.app_menu_index = None;
         self.palette_open = false;
         self.dialog = None;
         self.dialog_error = None;
@@ -433,6 +438,7 @@ impl OverlayState {
         self.dialog = None;
         self.dialog_error = None;
         self.context_menu_index = None;
+        self.app_menu_index = None;
         self.reset_menu_scroll();
         self.context_menu = Some(menu);
     }
@@ -448,6 +454,7 @@ impl OverlayState {
         self.popover_index = None;
         self.context_menu = None;
         self.context_menu_index = None;
+        self.app_menu_index = None;
         self.palette_open = false;
         self.recording_shortcut = None;
         self.dialog_error = None;
@@ -514,6 +521,7 @@ impl OverlayState {
                 self.close_settings();
                 buffers.form_fields.remove("settings:global-search");
                 buffers.form_fields.remove("settings:shortcut-filter");
+                buffers.form_fields.remove("settings:plugin-dir-search");
                 EscapeStep::CloseSettings
             }
         } else if self.context_menu.take().is_some() {

@@ -8,7 +8,7 @@ use iris_app::{ActiveSource, DirRow};
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
 use super::kit::text_field::TextFieldKind;
-use super::state::{ScrollbarDrag, ScrollbarTarget};
+use super::state::{BuiltinDialog, ScrollbarDrag, ScrollbarTarget};
 
 /// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
 pub(in crate::ui) struct ListCursor;
@@ -133,6 +133,7 @@ pub(in crate::ui) enum RootNavLayer {
     Settings,
     ContextMenu,
     Popover,
+    AppMenu,
     Workspace,
 }
 
@@ -148,6 +149,7 @@ pub(in crate::ui) struct RootNavSnapshot {
     pub(in crate::ui) settings_open: bool,
     pub(in crate::ui) has_context_menu: bool,
     pub(in crate::ui) has_popover: bool,
+    pub(in crate::ui) has_app_menu: bool,
 }
 
 /// Resolves which surface owns `#root` key navigation in strict reverse Z-order.
@@ -168,6 +170,8 @@ pub(in crate::ui) fn resolve_root_nav_layer(s: RootNavSnapshot) -> RootNavLayer 
         RootNavLayer::ContextMenu
     } else if s.has_popover {
         RootNavLayer::Popover
+    } else if s.has_app_menu {
+        RootNavLayer::AppMenu
     } else {
         RootNavLayer::Workspace
     }
@@ -251,6 +255,7 @@ impl WindowShell {
         };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.chrome.scrub.scrollbar_drag = None;
+            self.bump_activity(cx);
             self.notify_ui(cx);
             return true;
         }
@@ -281,6 +286,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn finish_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
         if self.chrome.scrub.scrollbar_drag.take().is_some() {
+            self.bump_activity(cx);
             self.notify_ui(cx);
         }
     }
@@ -302,7 +308,7 @@ impl WindowShell {
             && !mods.shift
         {
             let was_visible = self.app_menu_visible();
-            self.app_menu_open = false;
+            self.close_app_menu();
             if was_visible {
                 self.bump_activity(cx);
                 self.notify_ui(cx);
@@ -320,6 +326,7 @@ impl WindowShell {
             settings_open: self.overlays.settings_open,
             has_context_menu: self.overlays.context_menu.is_some(),
             has_popover: self.overlays.popover.is_some(),
+            has_app_menu: self.app_menu_visible(),
         });
 
         if layer == RootNavLayer::Settings
@@ -331,6 +338,17 @@ impl WindowShell {
             return;
         }
 
+        if matches!(layer, RootNavLayer::PluginModal | RootNavLayer::Settings)
+            && key == "tab"
+            && !mods.alt
+            && !mods.control
+            && !mods.platform
+        {
+            self.cycle_form_field(mods.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if mods.alt || mods.control || mods.platform || mods.shift {
             return;
         }
@@ -338,20 +356,42 @@ impl WindowShell {
         let handled = match layer {
             RootNavLayer::Blocked | RootNavLayer::Palette | RootNavLayer::Workspace => false,
             RootNavLayer::HostConsent if key == "enter" => {
-                self.approve_host_consent(cx);
+                self.approve_host_consent(window, cx);
                 true
             }
             RootNavLayer::PluginModal if key == "enter" => {
                 self.submit_active_plugin_modal(window, cx);
                 true
             }
-            RootNavLayer::BuiltinDialog if key == "enter" => {
-                self.submit_builtin_dialog(window, cx);
-                true
-            }
+            RootNavLayer::BuiltinDialog => match key {
+                "enter" => {
+                    if matches!(
+                        self.overlays.dialog,
+                        Some(BuiltinDialog::ConfirmUninstallPlugin { .. })
+                    ) {
+                        true
+                    } else {
+                        self.submit_builtin_dialog(window, cx);
+                        true
+                    }
+                }
+                "space" => {
+                    if let Some(BuiltinDialog::ConfirmUninstallPlugin { keep_data, .. }) =
+                        self.overlays.dialog.as_mut()
+                    {
+                        *keep_data = !*keep_data;
+                        self.notify_ui(cx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
             RootNavLayer::Settings => self.handle_settings_key(key, window, cx),
             RootNavLayer::ContextMenu => self.handle_context_menu_key(key, window, cx),
             RootNavLayer::Popover => self.handle_popover_key(key, window, cx),
+            RootNavLayer::AppMenu => self.handle_app_menu_key(key, window, cx),
             _ => false,
         };
         if handled {
@@ -477,7 +517,36 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use super::is_settings_tab_shortcut_modifier;
+    use super::{
+        RootNavLayer, RootNavSnapshot, is_settings_tab_shortcut_modifier, resolve_root_nav_layer,
+    };
+
+    #[test]
+    fn app_menu_root_nav_layer_sits_below_modals_and_above_workspace() {
+        assert_eq!(
+            resolve_root_nav_layer(RootNavSnapshot {
+                has_app_menu: true,
+                ..Default::default()
+            }),
+            RootNavLayer::AppMenu
+        );
+        assert_eq!(
+            resolve_root_nav_layer(RootNavSnapshot {
+                has_popover: true,
+                has_app_menu: true,
+                ..Default::default()
+            }),
+            RootNavLayer::Popover
+        );
+        assert_eq!(
+            resolve_root_nav_layer(RootNavSnapshot {
+                text_input_focused: true,
+                has_app_menu: true,
+                ..Default::default()
+            }),
+            RootNavLayer::Blocked
+        );
+    }
 
     #[test]
     fn settings_tab_shortcut_modifier_matches_platform_conventions() {

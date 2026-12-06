@@ -85,6 +85,7 @@ pub(super) struct LayoutProbes {
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) filmstrip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -103,6 +104,7 @@ impl LayoutProbes {
         self.vol_bounds.set(None);
         self.dock_bounds.set(None);
         self.filmstrip_bounds.set(None);
+        self.info_bounds.set(None);
         self.anchor_sub.set(None);
         self.anchor_audio.set(None);
         self.anchor_speed.set(None);
@@ -158,6 +160,9 @@ pub(super) struct WindowChromeState {
     pub(super) last_bar_tick: Instant,
     pub(super) last_scale: f64,
     pub(super) render_count: Cell<u64>,
+    pub(super) traffic_lights_epoch: u64,
+    pub(super) _traffic_lights_resync: Option<gpui::Task<()>>,
+    pub(super) pending_focus_reconcile: bool,
 }
 
 impl WindowChromeState {
@@ -201,6 +206,9 @@ impl WindowChromeState {
             last_bar_tick: now,
             last_scale: initial_scale,
             render_count: Cell::new(0),
+            traffic_lights_epoch: 0,
+            _traffic_lights_resync: None,
+            pending_focus_reconcile: false,
         }
     }
 }
@@ -216,7 +224,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.app_menu_open = false;
+        self.close_app_menu();
         self.overlays.toggle_popover(kind);
         self.reconcile_input_focus(window, cx);
         self.bump_activity(cx);
@@ -224,6 +232,7 @@ impl WindowShell {
     }
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        self.close_app_menu();
         self.overlays.close_all();
         self.sync_view_timer(cx);
         self.bump_activity(cx);
@@ -332,6 +341,7 @@ impl WindowShell {
         if !self.sidebar_is_visible() && self.text_inputs.search_focus.is_focused(window) {
             self.focus.focus(window);
         }
+        self.close_app_menu();
         self.overlays.close_menus();
         self.chrome.chrome_visible = true;
         platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
@@ -362,8 +372,20 @@ impl WindowShell {
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
         if self.auto_hide_chrome_active() && !self.chrome.hide_armed {
             self.chrome.hide_armed = true;
+            let window_handle = self.window_handle;
             cx.spawn(async move |this, cx| {
-                while let Ok(Some(wait)) = this.update(cx, |this, cx| this.hide_check(cx)) {
+                loop {
+                    let wait = window_handle
+                        .update(cx, |_, window, app| {
+                            this.update(app, |this, cx| this.hide_check(window, cx))
+                                .ok()
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(wait) = wait else {
+                        break;
+                    };
                     cx.background_executor().timer(wait).await;
                 }
             })
@@ -371,7 +393,16 @@ impl WindowShell {
         }
     }
 
-    fn hide_check(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+    fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
+        if platform::IS_MACOS
+            && (self.chrome.mouse_pos.is_some()
+                || self.chrome.titlebar_hover
+                || self.catalog_ui.hovered_queue_row.is_some()
+                || self.catalog_ui.hovered_recent_row.is_some())
+            && !platform::is_cursor_inside_window(window)
+        {
+            self.on_window_pointer_exit(window, cx);
+        }
         let over_dock = match (self.chrome.mouse_pos, self.chrome.probes.dock_bounds.get()) {
             (Some(p), Some(b)) => b.contains(&p),
             _ => false,
@@ -383,19 +414,35 @@ impl WindowShell {
             (Some(p), Some(b)) => b.contains(&p),
             _ => false,
         };
+        let over_info = self.overlays.info_open
+            && match (self.chrome.mouse_pos, self.chrome.probes.info_bounds.get()) {
+                (Some(p), Some(b)) => b.contains(&p),
+                _ => false,
+            };
         let over_frameless_tb = self.frameless_titlebar_active() && self.chrome.titlebar_hover;
-        if self.auto_hide_chrome_active()
-            && self.chrome.chrome_visible
-            && !self.has_blocking_overlay()
-            && !self.overlays.dir_popup.is_open()
-            && self.chrome.resizing_dir.is_none()
-            && !self.chrome.scrub.seeking
-            && !self.chrome.scrub.dragging_volume
-            && self.chrome.scrub.scrollbar_drag.is_none()
-            && !over_dock
-            && !over_filmstrip
-            && !over_frameless_tb
-        {
+        if self.auto_hide_chrome_active() && self.chrome.chrome_visible {
+            if self.has_blocking_overlay()
+                || self.overlays.dir_popup.is_open()
+                || self.chrome.resizing_dir.is_some()
+                || self.chrome.scrub.seeking
+                || self.chrome.scrub.dragging_volume
+                || self.chrome.scrub.scrollbar_drag.is_some()
+            {
+                self.chrome.hide_armed = false;
+                return None;
+            }
+            if self.plugin_ui.active_slider_drag.is_some()
+                || over_dock
+                || over_filmstrip
+                || over_info
+                || over_frameless_tb
+            {
+                if platform::IS_MACOS || self.plugin_ui.active_slider_drag.is_some() {
+                    return Some(Duration::from_millis(250));
+                }
+                self.chrome.hide_armed = false;
+                return None;
+            }
             let hide_ms = self.settings().fullscreen_hide_ms;
             debug_assert!(
                 (iris_core::settings::MIN_FULLSCREEN_HIDE_MS

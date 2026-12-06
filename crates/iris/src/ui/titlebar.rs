@@ -15,7 +15,7 @@
 //!   (`WindowControlArea::{Min, Max, Close}` with inactive dimming & `#C42B1C` Close hover)
 
 use gpui::{
-    AnyElement, App, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Rgba, Stateful, StatefulInteractiveElement, Styled,
     Window, WindowControlArea, canvas, div, prelude::FluentBuilder, px, rgb,
 };
@@ -28,8 +28,10 @@ use super::actions::{
     OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, ToggleAlwaysOnTop,
     ToggleDirectory,
 };
+use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::kit::{icon, icon_button, icon_button_disabled, tip};
+use super::nav::ListCursor;
 use super::state::SettingsTab;
 use super::strings::{actions::action_title, chrome};
 use super::views::model_listener;
@@ -137,6 +139,127 @@ pub(super) fn render_titlebar(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppMenuAction {
+    OpenFile,
+    OpenFolder,
+    OpenUrl,
+    Palette,
+    Shortcuts,
+    ResetAppearance,
+    Settings,
+    Quit,
+}
+
+const APP_MENU_LAYOUT: &[Option<AppMenuAction>] = &[
+    Some(AppMenuAction::OpenFile),
+    Some(AppMenuAction::OpenFolder),
+    Some(AppMenuAction::OpenUrl),
+    None,
+    Some(AppMenuAction::Palette),
+    Some(AppMenuAction::Shortcuts),
+    Some(AppMenuAction::ResetAppearance),
+    None,
+    Some(AppMenuAction::Settings),
+    Some(AppMenuAction::Quit),
+];
+
+impl WindowShell {
+    fn execute_app_menu_action(
+        &mut self,
+        action: AppMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_app_menu();
+        match action {
+            AppMenuAction::OpenFile => {
+                self.open_file(&OpenFile, window, cx);
+                self.bump_activity(cx);
+                self.notify_ui(cx);
+            }
+            AppMenuAction::OpenFolder => {
+                self.open_folder(&OpenFolder, window, cx);
+                self.bump_activity(cx);
+                self.notify_ui(cx);
+            }
+            AppMenuAction::OpenUrl => {
+                self.open_stream_url_action(&OpenStreamUrl, window, cx);
+                self.notify_ui(cx);
+            }
+            AppMenuAction::Palette => {
+                self.open_command_palette(&OpenCommandPalette, window, cx);
+            }
+            AppMenuAction::Shortcuts => {
+                self.open_settings_tab(Some(SettingsTab::Shortcuts));
+                self.focus.focus(window);
+                self.reconcile_input_focus(window, cx);
+                self.bump_activity(cx);
+                self.notify_ui(cx);
+            }
+            AppMenuAction::ResetAppearance => {
+                self.reset_appearance(window, cx);
+            }
+            AppMenuAction::Settings => {
+                self.open_settings(&OpenSettings, window, cx);
+            }
+            AppMenuAction::Quit => {
+                cx.quit();
+            }
+        }
+    }
+
+    pub(in crate::ui) fn handle_app_menu_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.app_menu_visible() {
+            return false;
+        }
+        let len = APP_MENU_LAYOUT.len();
+        match key {
+            "up" | "down" => {
+                let delta = if key == "down" { 1 } else { -1 };
+                if let Some(idx) =
+                    ListCursor::skip_non_selectable(self.overlays.app_menu_index, delta, len, |i| {
+                        APP_MENU_LAYOUT[i].is_some()
+                    })
+                {
+                    self.overlays.app_menu_index = Some(idx);
+                    self.overlays.menu_scroll.scroll_to_item(idx);
+                    self.notify_ui(cx);
+                    return true;
+                }
+                false
+            }
+            "home" | "end" => {
+                if let Some(idx) =
+                    ListCursor::edge_selectable(key == "end", len, |i| APP_MENU_LAYOUT[i].is_some())
+                {
+                    self.overlays.app_menu_index = Some(idx);
+                    self.overlays.menu_scroll.scroll_to_item(idx);
+                    self.notify_ui(cx);
+                    return true;
+                }
+                false
+            }
+            "enter" | "space" => {
+                let Some(idx) = self.overlays.app_menu_index else {
+                    return key == "space";
+                };
+                if let Some(Some(action)) = APP_MENU_LAYOUT.get(idx).copied() {
+                    self.execute_app_menu_action(action, window, cx);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Renders the anchored Windows in-window App Menu popup below the top-left `☰` button.
 pub(super) fn render_app_menu(
     model: &Entity<WindowShell>,
@@ -146,128 +269,83 @@ pub(super) fn render_app_menu(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
-    let vh = f32::from(window.viewport_size().height);
+    let vp = window.viewport_size();
+    let vw = f32::from(vp.width);
+    let vh = f32::from(vp.height);
     let top_y = f32::from(t.titlebar_h) + 2.;
     let max_h = (vh - top_y - 8.).clamp(96., 420.);
+    let menu_w = (264. * t.ui_scale).min((vw - 12.).max(180.));
+    let focused_idx = m.overlays.app_menu_index;
 
-    let open_file_row = menu_row(
-        "app-menu-open-file",
-        Some(Icon::FolderOpen),
-        action_title(loc, "open_file"),
-        m.key_hint("open_file"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.open_file(&OpenFile, w, cx);
-        this.notify_ui(cx);
-    }));
-
-    let open_folder_row = menu_row(
-        "app-menu-open-folder",
-        Some(Icon::Folder),
-        action_title(loc, "open_folder"),
-        m.key_hint("open_folder"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.open_folder(&OpenFolder, w, cx);
-        this.notify_ui(cx);
-    }));
-
-    let open_url_row = menu_row(
-        "app-menu-open-url",
-        Some(Icon::Globe),
-        chrome::open_stream_label(loc),
-        m.key_hint("open_url"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.open_stream_url_action(&OpenStreamUrl, w, cx);
-        this.notify_ui(cx);
-    }));
-
-    let palette_row = menu_row(
-        "app-menu-palette",
-        Some(Icon::Command),
-        action_title(loc, "open_palette"),
-        m.key_hint("open_palette"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.open_command_palette(&OpenCommandPalette, w, cx);
-    }));
-
-    let shortcuts_row = menu_row(
-        "app-menu-shortcuts",
-        Some(Icon::Sliders),
-        loc.pick("快捷键设置…", "Keyboard Shortcuts…"),
-        None,
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.open_settings_tab(Some(SettingsTab::Shortcuts));
-        this.focus.focus(w);
-        this.reconcile_input_focus(w, cx);
-        this.bump_activity(cx);
-        this.notify_ui(cx);
-    }));
-
-    let reset_row = menu_row(
-        "app-menu-reset-appearance",
-        Some(Icon::Refresh),
-        chrome::reset_appearance_label(loc),
-        m.key_hint("reset_appearance"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.reset_appearance(w, cx);
-    }));
-
-    let settings_row = menu_row(
-        "app-menu-settings",
-        Some(Icon::Settings),
-        action_title(loc, "open_settings"),
-        m.key_hint("open_settings"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.app_menu_open = false;
-        this.open_settings(&OpenSettings, w, cx);
-    }));
-
-    let quit_row = menu_row(
-        "app-menu-quit",
-        Some(Icon::Close),
-        action_title(loc, "quit"),
-        m.key_hint("quit"),
-        false,
-        t,
-        cx,
-    )
-    .on_click(model_listener(model, |this, _, _, cx| {
-        this.app_menu_open = false;
-        cx.quit();
-    }));
+    let rows: Vec<AnyElement> = APP_MENU_LAYOUT
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let Some(action) = entry else {
+                return menu_divider(t).into_any_element();
+            };
+            let (id, glyph, label, shortcut) = match action {
+                AppMenuAction::OpenFile => (
+                    "app-menu-open-file",
+                    Icon::FolderOpen,
+                    action_title(loc, "open_file"),
+                    m.key_hint("open_file"),
+                ),
+                AppMenuAction::OpenFolder => (
+                    "app-menu-open-folder",
+                    Icon::Folder,
+                    action_title(loc, "open_folder"),
+                    m.key_hint("open_folder"),
+                ),
+                AppMenuAction::OpenUrl => (
+                    "app-menu-open-url",
+                    Icon::Globe,
+                    chrome::open_stream_label(loc),
+                    m.key_hint("open_url"),
+                ),
+                AppMenuAction::Palette => (
+                    "app-menu-palette",
+                    Icon::Command,
+                    action_title(loc, "open_palette"),
+                    m.key_hint("open_palette"),
+                ),
+                AppMenuAction::Shortcuts => (
+                    "app-menu-shortcuts",
+                    Icon::Sliders,
+                    loc.pick("快捷键设置…", "Keyboard Shortcuts…"),
+                    None,
+                ),
+                AppMenuAction::ResetAppearance => (
+                    "app-menu-reset-appearance",
+                    Icon::Refresh,
+                    chrome::reset_appearance_label(loc),
+                    m.key_hint("reset_appearance"),
+                ),
+                AppMenuAction::Settings => (
+                    "app-menu-settings",
+                    Icon::Settings,
+                    action_title(loc, "open_settings"),
+                    m.key_hint("open_settings"),
+                ),
+                AppMenuAction::Quit => (
+                    "app-menu-quit",
+                    Icon::Close,
+                    action_title(loc, "quit"),
+                    m.key_hint("quit"),
+                ),
+            };
+            with_kb_focus_ring(
+                menu_row(id, Some(glyph), label, shortcut, false, t, cx),
+                focused_idx == Some(idx),
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.execute_app_menu_action(action, w, cx);
+            }))
+            .into_any_element()
+        })
+        .collect();
 
     div()
         .id("app-menu-backdrop")
@@ -276,16 +354,18 @@ pub(super) fn render_app_menu(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, _, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 cx.stop_propagation();
+                this.bump_activity(cx);
                 this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, |this, _, _, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 cx.stop_propagation();
+                this.bump_activity(cx);
                 this.notify_ui(cx);
             }),
         )
@@ -296,9 +376,10 @@ pub(super) fn render_app_menu(
                 .absolute()
                 .left(px(6.))
                 .top(px(top_y))
-                .w(px(236.))
+                .w(px(menu_w))
                 .max_h(px(max_h))
                 .overflow_y_scroll()
+                .track_scroll(&m.overlays.menu_scroll)
                 .p(px(4.))
                 .flex()
                 .flex_col()
@@ -308,16 +389,7 @@ pub(super) fn render_app_menu(
                 .border_color(t.line_strong)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(open_file_row)
-                .child(open_folder_row)
-                .child(open_url_row)
-                .child(menu_divider(t))
-                .child(palette_row)
-                .child(shortcuts_row)
-                .child(reset_row)
-                .child(menu_divider(t))
-                .child(settings_row)
-                .child(quit_row),
+                .children(rows),
         )
 }
 
@@ -436,7 +508,7 @@ fn render_app_menu_button(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let open = m.app_menu_open;
+    let open = m.app_menu_visible();
     if modal_open {
         icon_button_disabled("tb-app-menu", Icon::Menu, false, t)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -444,9 +516,17 @@ fn render_app_menu_button(
         icon_button(("tb-app-menu", usize::from(open)), Icon::Menu, open, t)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(tip(loc.pick("应用菜单", "App Menu"), None))
-            .on_click(model_listener(model, |this, _, _, cx| {
+            .on_click(model_listener(model, |this, _, w, cx| {
+                let opening = !this.app_menu_visible();
                 this.overlays.close_menus();
-                this.app_menu_open = !this.app_menu_open;
+                this.app_menu_open = opening;
+                this.overlays.app_menu_index = None;
+                if opening {
+                    this.overlays.reset_menu_scroll();
+                    this.text_inputs.active_form_key = None;
+                    this.focus.focus(w);
+                }
+                this.reconcile_input_focus(w, cx);
                 this.bump_activity(cx);
                 this.notify_ui(cx);
             }))
@@ -483,7 +563,7 @@ fn render_sidebar_button(
                 m.key_hint("toggle_directory"),
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.app_menu_open = false;
+                this.close_app_menu();
                 this.toggle_directory(&ToggleDirectory, w, cx);
             }))
     };
@@ -524,7 +604,7 @@ fn render_settings_button(
             m.key_hint("open_settings"),
         ))
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.app_menu_open = false;
+            this.close_app_menu();
             this.open_settings(&OpenSettings, w, cx);
         }))
     };
@@ -576,7 +656,7 @@ fn render_pin_button(
                 })
                 .active(move |s| s.bg(t.selected))
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    this.app_menu_open = false;
+                    this.close_app_menu();
                     this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
                 }))
         })
@@ -783,7 +863,7 @@ fn render_update_pill(
                 d.cursor_pointer()
                     .hover(|s| s.bg(t.hover).border_color(t.accent))
                     .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.app_menu_open = false;
+                        this.close_app_menu();
                         match action {
                             PillAction::Restart => this.apply_ready_update_and_restart(cx),
                             PillAction::Download => this.trigger_update_download(cx),
@@ -811,6 +891,7 @@ struct WinCaptionStyle {
     hover_fg: Rgba,
     hover_bg: Rgba,
     active_bg: Rgba,
+    maximized: bool,
 }
 
 fn win_caption_btn(
@@ -823,19 +904,30 @@ fn win_caption_btn(
 ) -> Stateful<Div> {
     // Do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC handlers
     // dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
+    // Inset the `WindowControlArea` top by 4px when unmaximized so Win32 `HTTOP`/`HTTOPRIGHT`
+    // top-edge resize works over the caption strip while keeping maximized `(max_x, 0)` flush.
     div()
         .id(id)
         .group(group)
+        .relative()
         .w(px(46.))
         .h_full()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .window_control_area(area)
         .hover(move |s| s.bg(style.hover_bg))
         .active(move |s| s.bg(style.active_bg))
         .when_some(tooltip_label, |d, label| d.tooltip(tip(label, None)))
+        .child(
+            div()
+                .absolute()
+                .top(if style.maximized { px(0.) } else { px(4.) })
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .window_control_area(area),
+        )
         .child(
             icon(glyph, 11., style.rest_fg)
                 .group_hover(group, move |s| s.text_color(style.hover_fg)),
@@ -857,12 +949,14 @@ fn win_controls(m: &WindowShell, window: &Window, t: ThemeTokens) -> impl IntoEl
         hover_fg: t.text,
         hover_bg: t.hover,
         active_bg: t.selected,
+        maximized,
     };
     let close_style = WinCaptionStyle {
         rest_fg,
         hover_fg: rgb(0xFFFFFF),
         hover_bg: rgb(0xC42B1C),
         active_bg: rgb(0xB32719),
+        maximized,
     };
 
     let min_btn = win_caption_btn(

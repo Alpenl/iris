@@ -92,15 +92,15 @@ pub(crate) const BUILTIN_THEMES: &[BuiltinThemeInfo] = &[
         id: "daylight",
         name: "明亮日间审片",
         name_en: "Daylight Studio",
-        description: "清透浅灰 #F5F6F8 与深橙强调色 #D9480F，适合日间环境",
-        description_en: "Clean light grey #F5F6F8 with burnt orange #D9480F for bright rooms",
+        description: "清透浅灰 #F5F6F8 与深橙强调色 #B83B0B，适合日间环境",
+        description_en: "Clean light grey #F5F6F8 with burnt orange #B83B0B for bright rooms",
     },
     BuiltinThemeInfo {
         id: "paper",
         name: "柔纸浅灰",
         name_en: "Warm Paper",
-        description: "低眩光暖白纸感 #EFECE6 与暖琥珀强调色 #B45309",
-        description_en: "Low-glare warm paper #EFECE6 with amber #B45309 accents",
+        description: "低眩光暖白纸感 #EFECE6 与暖琥珀强调色 #9A4406",
+        description_en: "Low-glare warm paper #EFECE6 with amber #9A4406 accents",
     },
 ];
 
@@ -134,7 +134,7 @@ pub(super) const GRAPHITE_PALETTE: ThemePalette = ThemePalette {
     text: 0xE6E8EBFF,
     text_muted: 0xB4B9BFFF,
     text_dim: 0x8D939AFF,
-    text_faint: 0x5C6168FF,
+    text_faint: 0x676D75FF,
     accent: 0xFF5B1FFF,
     danger: DANGER_DEFAULT,
     overlay: 0x15171AE6,
@@ -144,14 +144,14 @@ pub(super) const GRAPHITE_PALETTE: ThemePalette = ThemePalette {
 const OLED_PALETTE: ThemePalette = ThemePalette {
     window_bg: 0x000000FF,
     panel: 0x08090BFF,
-    hover: 0x121418FF,
-    selected: 0x1A1D23FF,
-    line: 0x1E2127FF,
-    line_strong: 0x2E333BFF,
+    hover: 0x171A20FF,
+    selected: 0x22262EFF,
+    line: 0x242830FF,
+    line_strong: 0x343A45FF,
     text: 0xE0E2E6FF,
     text_muted: 0xA6ABB3FF,
-    text_dim: 0x7A8088FF,
-    text_faint: 0x4E535AFF,
+    text_dim: 0x8A9099FF,
+    text_faint: 0x646A73FF,
     accent: 0xFF5B1FFF,
     danger: DANGER_DEFAULT,
     overlay: 0x08090BEB,
@@ -167,8 +167,8 @@ const STUDIO_PALETTE: ThemePalette = ThemePalette {
     line_strong: 0x4A453FFF,
     text: 0xEAE6E1FF,
     text_muted: 0xB8B2AAFF,
-    text_dim: 0x8F8981FF,
-    text_faint: 0x635E58FF,
+    text_dim: 0x9B948BFF,
+    text_faint: 0x746E67FF,
     accent: 0xE59934FF,
     danger: DANGER_DEFAULT,
     overlay: 0x1C1A18E6,
@@ -185,7 +185,7 @@ const GLACIER_PALETTE: ThemePalette = ThemePalette {
     text: 0xECF2FAFF,
     text_muted: 0xB6C2D4FF,
     text_dim: 0x8695ABFF,
-    text_faint: 0x556378FF,
+    text_faint: 0x64738AFF,
     accent: 0x38BDF8FF,
     danger: DANGER_DEFAULT,
     overlay: 0x111620E6,
@@ -203,8 +203,8 @@ pub(super) const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
     text_muted: 0x3D434FFF,
     text_dim: 0x5C6472FF,
     text_faint: 0x7A8290FF,
-    accent: 0xD9480FFF,
-    danger: 0xDC2626FF,
+    accent: 0xB83B0BFF,
+    danger: 0xC81E1EFF,
     overlay: 0xFFFFFFEB,
     scrim: 0x0F172A66,
 };
@@ -220,7 +220,7 @@ pub(super) const PAPER_PALETTE: ThemePalette = ThemePalette {
     text_muted: 0x45403AFF,
     text_dim: 0x625C54FF,
     text_faint: 0x80796FFF,
-    accent: 0xB45309FF,
+    accent: 0x9A4406FF,
     danger: 0xC81E1EFF,
     overlay: 0xF8F6F1EB,
     scrim: 0x1E1B1866,
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(g.text, rgba(0xE6E8EBFF));
         assert_eq!(g.text_muted, rgba(0xB4B9BFFF));
         assert_eq!(g.text_dim, rgba(0x8D939AFF));
-        assert_eq!(g.text_faint, rgba(0x5C6168FF));
+        assert_eq!(g.text_faint, rgba(0x676D75FF));
         assert_eq!(g.accent, rgba(0xFF5B1FFF));
         assert_eq!(g.danger, rgba(0xF05252FF));
         assert_eq!(g.overlay, rgba(0x15171AE6));

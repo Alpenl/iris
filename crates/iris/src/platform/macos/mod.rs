@@ -34,6 +34,21 @@ pub(super) fn system_locale_tag() -> Option<String> {
     }
 }
 
+unsafe fn nsstring_to_string(ns: id) -> Option<String> {
+    if ns == nil {
+        return None;
+    }
+    let utf8: *const c_char = unsafe { msg_send![ns, UTF8String] };
+    if utf8.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(utf8) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 fn read_preferred_language() -> Option<String> {
     unsafe {
         let langs: id = msg_send![class!(NSLocale), preferredLanguages];
@@ -45,17 +60,7 @@ fn read_preferred_language() -> Option<String> {
             return None;
         }
         let first: id = msg_send![langs, objectAtIndex: 0usize];
-        if first == nil {
-            return None;
-        }
-        let utf8: *const c_char = msg_send![first, UTF8String];
-        if utf8.is_null() {
-            return None;
-        }
-        let value = std::ffi::CStr::from_ptr(utf8)
-            .to_string_lossy()
-            .trim()
-            .to_owned();
+        let value = nsstring_to_string(first)?.trim().to_owned();
         (!value.is_empty()).then_some(value)
     }
 }
@@ -95,6 +100,12 @@ fn set_traffic_lights_hidden(win: id, hidden: bool) {
     }
 }
 
+fn traffic_light_y(native_tb_h: f64, btn_h: f64, titlebar_h: f32) -> f64 {
+    let max_y = (native_tb_h - btn_h).max(0.0);
+    let top_inset = ((f64::from(titlebar_h) - btn_h) * 0.5).max(4.0);
+    (native_tb_h - top_inset - btn_h).clamp(0.0, max_y)
+}
+
 /// Shows or hides native macOS traffic-light buttons and vertically centers them
 /// within `titlebar_h` when windowed (never repositioning inside native fullscreen).
 pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar_h: f32) {
@@ -121,8 +132,7 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar
         let mut min_f: NSRect = msg_send![min_btn, frame];
         let mut zoom_f: NSRect = msg_send![zoom_btn, frame];
         let spacing = (min_f.origin.x - close_f.origin.x).max(16.0);
-        let top_inset = ((f64::from(titlebar_h) - close_f.size.height) * 0.5).max(4.0);
-        let y = native_tb_h - top_inset - close_f.size.height;
+        let y = traffic_light_y(native_tb_h, close_f.size.height, titlebar_h);
         let x0 = 12.0;
         if (close_f.origin.x - x0).abs() > 0.5 || (close_f.origin.y - y).abs() > 0.5 {
             close_f.origin = NSPoint::new(x0, y);
@@ -133,6 +143,138 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar
             let _: () = msg_send![zoom_btn, setFrame: zoom_f];
         }
     }
+}
+
+/// Returns whether the global cursor (`[NSEvent mouseLocation]`) currently lies
+/// within `window`'s screen frame (AppKit bottom-left screen coordinates).
+pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
+    let Some(win) = ns_window(window) else {
+        return false;
+    };
+    unsafe {
+        let visible: BOOL = msg_send![win, isVisible];
+        if visible == NO {
+            return false;
+        }
+        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let frame: NSRect = msg_send![win, frame];
+        mouse.x >= frame.origin.x
+            && mouse.x <= frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y <= frame.origin.y + frame.size.height
+    }
+}
+
+fn should_strip_menu_key_equivalent(key_equiv: &str, modifier_mask: usize) -> bool {
+    if key_equiv.is_empty() {
+        return false;
+    }
+    modifier_mask == 0
+        || key_equiv.eq_ignore_ascii_case("tab")
+        || key_equiv.eq_ignore_ascii_case("enter")
+        || key_equiv.chars().count() > 1
+}
+
+unsafe fn sanitize_menu_key_equivalents(menu: id, empty: id, services_menu: id) {
+    if menu == nil || menu == services_menu {
+        return;
+    }
+    let count: isize = unsafe { msg_send![menu, numberOfItems] };
+    for i in 0..count {
+        let item: id = unsafe { msg_send![menu, itemAtIndex: i] };
+        if item == nil {
+            continue;
+        }
+        let is_sep: BOOL = unsafe { msg_send![item, isSeparatorItem] };
+        if is_sep == YES {
+            continue;
+        }
+        let submenu: id = unsafe { msg_send![item, submenu] };
+        if submenu != nil {
+            unsafe { sanitize_menu_key_equivalents(submenu, empty, services_menu) };
+            continue;
+        }
+        let key_equiv: id = unsafe { msg_send![item, keyEquivalent] };
+        let mask: usize = unsafe { msg_send![item, keyEquivalentModifierMask] };
+        if let Some(text) = unsafe { nsstring_to_string(key_equiv) }
+            && should_strip_menu_key_equivalent(&text, mask)
+            && empty != nil
+        {
+            let _: () = unsafe { msg_send![item, setKeyEquivalent: empty] };
+            let _: () = unsafe { msg_send![item, setKeyEquivalentModifierMask: 0usize] };
+        }
+    }
+}
+
+/// Polishes `[NSApp mainMenu]` after GPUI `set_menus`: registers the localized `"窗口"`/`"Window"`
+/// menu with AppKit (`setWindowsMenu:`), strips unmodified (`modifierMask == 0`) and literal
+/// multi-char (`"tab"`/`"enter"`) `keyEquivalent`s set by GPUI `0.2.2`, and keeps `⌘Q` on Quit.
+pub(crate) fn sync_app_menus() {
+    static POLISHED_KEY: u8 = 0;
+    const RETAIN_NONATOMIC: usize = 1;
+    const NS_COMMAND_KEY_MASK: usize = 1 << 20;
+
+    objc::rc::autoreleasepool(|| unsafe {
+        let app: id = msg_send![class!(NSApplication), sharedApplication];
+        if app == nil {
+            return;
+        }
+        let main_menu: id = msg_send![app, mainMenu];
+        if main_menu == nil {
+            return;
+        }
+        let key = (&raw const POLISHED_KEY).cast();
+        if objc_getAssociatedObject(main_menu, key) != nil {
+            return;
+        }
+        let marker: id = msg_send![class!(NSNumber), numberWithBool: YES];
+        objc_setAssociatedObject(main_menu, key, marker, RETAIN_NONATOMIC);
+
+        let services_menu: id = msg_send![app, servicesMenu];
+        let empty = NSString::alloc(nil).init_str("");
+        let count: isize = msg_send![main_menu, numberOfItems];
+        for i in 0..count {
+            let top_item: id = msg_send![main_menu, itemAtIndex: i];
+            if top_item == nil {
+                continue;
+            }
+            let submenu: id = msg_send![top_item, submenu];
+            if submenu == nil {
+                continue;
+            }
+            let title_id: id = msg_send![submenu, title];
+            if let Some(title) = nsstring_to_string(title_id)
+                && (title == "Window" || title == "窗口")
+            {
+                let _: () = msg_send![app, setWindowsMenu: submenu];
+            }
+            sanitize_menu_key_equivalents(submenu, empty, services_menu);
+
+            if i == 0 {
+                let item_count: isize = msg_send![submenu, numberOfItems];
+                if item_count > 0 {
+                    let quit_item: id = msg_send![submenu, itemAtIndex: item_count - 1];
+                    if quit_item != nil {
+                        let ke: id = msg_send![quit_item, keyEquivalent];
+                        if nsstring_to_string(ke).is_none_or(|s| s.is_empty()) {
+                            let q = NSString::alloc(nil).init_str("q");
+                            if q != nil {
+                                let _: () = msg_send![quit_item, setKeyEquivalent: q];
+                                let _: () = msg_send![
+                                    quit_item,
+                                    setKeyEquivalentModifierMask: NS_COMMAND_KEY_MASK
+                                ];
+                                let _: () = msg_send![q, release];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if empty != nil {
+            let _: () = msg_send![empty, release];
+        }
+    });
 }
 
 /// Syncs `NSWindow.appearance` to the active Iris theme polarity (keeping opaque window backing).
@@ -652,7 +794,11 @@ impl Drop for MediaKeyBridge {
 
 /// Starts a native window drag from the current mouse-down / mouse-dragged event.
 pub(crate) fn begin_window_drag(window: &gpui::Window) {
-    let Some(win) = ns_window(window) else { return };
+    let Some(view) = ns_view(window) else { return };
+    let win: id = unsafe { msg_send![view, window] };
+    if win == nil {
+        return;
+    }
     unsafe {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         let event: id = msg_send![app, currentEvent];
@@ -661,6 +807,32 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
             let source_window: id = msg_send![event, window];
             if matches!(event_type, 1 | 6) && source_window == win {
                 let _: () = msg_send![win, performWindowDragWithEvent: event];
+                // AppKit's modal `performWindowDragWithEvent:` consumes the terminating
+                // `NSLeftMouseUp`, leaving GPUI's 60Hz `synthetic_drag` timer running forever.
+                // Dispatch a synthetic off-window `NSLeftMouseUp` (`(-1, -1)`) to `GPUIView` so
+                // GPUI increments `synthetic_drag_counter` without hovering any hitbox or clicking.
+                objc::rc::autoreleasepool(|| {
+                    let current_win: id = msg_send![view, window];
+                    if current_win != win {
+                        return;
+                    }
+                    let number: isize = msg_send![win, windowNumber];
+                    let synthetic_up: id = msg_send![
+                        class!(NSEvent),
+                        mouseEventWithType: 2u64
+                        location: NSPoint::new(-1.0, -1.0)
+                        modifierFlags: 0u64
+                        timestamp: 0.0f64
+                        windowNumber: number
+                        context: nil
+                        eventNumber: 0isize
+                        clickCount: 0isize
+                        pressure: 0.0f32
+                    ];
+                    if synthetic_up != nil {
+                        let _: () = msg_send![view, mouseUp: synthetic_up];
+                    }
+                });
             }
         }
     }
@@ -735,7 +907,7 @@ pub(crate) fn synth_mouse(
 
 #[cfg(test)]
 mod tests {
-    use super::floating_collection_behavior;
+    use super::{floating_collection_behavior, should_strip_menu_key_equivalent, traffic_light_y};
 
     #[test]
     fn floating_preserves_unrelated_space_flags_and_excludes_conflicting_roles() {
@@ -747,5 +919,31 @@ mod tests {
             assert_eq!(floating, stationary | 1 | (1 << 8));
             assert_eq!(floating_collection_behavior(floating), floating);
         }
+    }
+
+    #[test]
+    fn traffic_light_y_clamps_within_native_titlebar_at_high_scales() {
+        assert!((traffic_light_y(28.0, 16.0, 36.0) - 2.0).abs() < 1e-6);
+        assert!((traffic_light_y(28.0, 16.0, 31.0) - 4.5).abs() < 1e-6);
+        assert_eq!(traffic_light_y(28.0, 16.0, 41.0), 0.0);
+        assert_eq!(traffic_light_y(28.0, 16.0, 49.0), 0.0);
+        assert_eq!(traffic_light_y(28.0, 16.0, 79.0), 0.0);
+        assert_eq!(traffic_light_y(28.0, 16.0, 20.0), 8.0);
+        assert_eq!(traffic_light_y(14.0, 16.0, 36.0), 0.0);
+    }
+
+    #[test]
+    fn menu_key_equivalent_filter_strips_unmodified_and_literal_names_while_preserving_chords() {
+        const CMD: usize = 1 << 20;
+        assert!(!should_strip_menu_key_equivalent("", 0));
+        assert!(should_strip_menu_key_equivalent(" ", 0));
+        assert!(should_strip_menu_key_equivalent("q", 0));
+        assert!(should_strip_menu_key_equivalent("\u{f702}", 0));
+        assert!(should_strip_menu_key_equivalent("tab", 0));
+        assert!(should_strip_menu_key_equivalent("tab", CMD));
+        assert!(should_strip_menu_key_equivalent("enter", CMD));
+        assert!(!should_strip_menu_key_equivalent("q", CMD));
+        assert!(!should_strip_menu_key_equivalent(",", CMD));
+        assert!(!should_strip_menu_key_equivalent("o", CMD));
     }
 }

@@ -3,7 +3,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
@@ -40,7 +40,10 @@ pub(super) fn render_info_overlay(
     if !stats.file_format.is_empty() {
         rows.push((loc.pick("容器", "Container"), stats.file_format));
     }
-    let (w, h) = m.playback_view().display_size();
+    let (w, h) = stats
+        .resolution
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or_else(|| m.playback_view().display_size());
     if w > 0 && h > 0 && kind != Some(Kind::Audio) {
         rows.push((loc.pick("分辨率", "Resolution"), format!("{w} × {h}")));
     }
@@ -180,7 +183,7 @@ pub(super) fn render_info_overlay(
         0.
     };
     let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
-    let floating_bottom_reserve = if floating_dock {
+    let mut bottom_reserve = if floating_dock {
         dock_h
             + if m.app.effective_chrome_style() == ResolvedChromeStyle::Floating {
                 8.
@@ -190,6 +193,9 @@ pub(super) fn render_info_overlay(
     } else {
         0.
     };
+    if m.photo_filmstrip_visible() {
+        bottom_reserve += 52.;
+    }
     let top = if fullscreen {
         FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
     } else if m.show_overlay_titlebar() {
@@ -199,7 +205,8 @@ pub(super) fn render_info_overlay(
     };
     let panel_w = (video_w - side_margin * 2.).clamp(140., 330.).min(video_w);
     let upper_h = (video_h - top - 4.).max(80.);
-    let max_h = (video_h - top - floating_bottom_reserve - 12.).clamp(80., upper_h);
+    let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
+    let info_slot = m.chrome.probes.info_bounds.clone();
     let close_btn = icon_button("info-close", Icon::Close, false, t)
         .tooltip(tip(
             loc.pick("关闭详情", "Close Info"),
@@ -207,6 +214,7 @@ pub(super) fn render_info_overlay(
         ))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.overlays.info_open = false;
+            this.bump_activity(cx);
             this.notify_ui(cx);
         }))
         .into_any_element();
@@ -286,6 +294,11 @@ pub(super) fn render_info_overlay(
                     super::plugin_runtime::annotations::render_personal_annotations(model, t, cx),
                     |view, annotations| view.child(annotations),
                 ),
+        )
+        .child(
+            canvas(move |b, _, _| info_slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
         );
 
     if place_left {

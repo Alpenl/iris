@@ -305,7 +305,9 @@ impl WindowShell {
         self.chrome.mouse_pos = None;
         let tb_changed = std::mem::take(&mut self.chrome.titlebar_hover);
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
-        let mut dirty = tb_changed || tl_changed;
+        let queue_hover_changed = self.catalog_ui.hovered_queue_row.take().is_some();
+        let recent_hover_changed = self.catalog_ui.hovered_recent_row.take().is_some();
+        let mut dirty = tb_changed || tl_changed || queue_hover_changed || recent_hover_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
@@ -363,7 +365,6 @@ impl WindowShell {
         let hot_h = f32::from(t.titlebar_h) + 8.;
         let in_hot = !self.chrome.fullscreen
             && !self.has_active_modal()
-            && self.overlays.context_menu.is_none()
             && ev.position.x >= px(0.)
             && ev.position.x < window.viewport_size().width
             && ev.position.y >= px(0.)
@@ -387,6 +388,7 @@ impl WindowShell {
                 self.chrome.resizing_dir = None;
                 let wb = self.app.workbench_mut().commit_directory_width();
                 self.apply_workbench_changes(wb, None, cx);
+                self.bump_activity(cx);
                 self.notify_ui(cx);
             }
             return;
@@ -399,6 +401,7 @@ impl WindowShell {
                 self.set_volume_from_x(ev.position.x, cx);
             } else {
                 self.chrome.scrub.dragging_volume = false;
+                self.bump_activity(cx);
                 self.notify_ui(cx);
             }
             return;
@@ -434,6 +437,9 @@ impl WindowShell {
                 self.active_mut().pending_click_origin = None;
                 self.chrome.scrub.click_seq += 1;
                 platform::begin_window_drag(window);
+                if self.auto_hide_chrome_active() {
+                    self.bump_activity(cx);
+                }
                 return;
             }
             if let Some(origin) = self.active().drag_origin
@@ -498,14 +504,17 @@ impl WindowShell {
         if self.chrome.resizing_dir.take().is_some() {
             let wb = self.app.workbench_mut().commit_directory_width();
             self.apply_workbench_changes(wb, None, cx);
+            self.bump_activity(cx);
             self.notify_ui(cx);
         }
         if self.chrome.scrub.dragging_volume {
             self.chrome.scrub.dragging_volume = false;
+            self.bump_activity(cx);
             self.notify_ui(cx);
         }
         self.finish_scrollbar_drag(cx);
         if self.active_mut().drag_origin.take().is_some() {
+            self.bump_activity(cx);
             self.notify_ui(cx);
         }
         self.finish_seek(ev.position.x, cx);
@@ -532,6 +541,7 @@ impl WindowShell {
                 }
             });
         }));
+        self.bump_activity(cx);
         self.notify_ui(cx);
     }
 }
