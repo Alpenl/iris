@@ -593,6 +593,7 @@ fn render_app_menu_button(
     div().relative().flex_none().child(btn).child(
         canvas(move |b, _, _| menu_slot.set(Some(b)), |_, _, _, _| {})
             .absolute()
+            .inset_0()
             .size_full(),
     )
 }
@@ -638,6 +639,7 @@ fn render_sidebar_button(
     div().relative().flex_none().child(btn).child(
         canvas(move |b, _, _| sidebar_slot.set(Some(b)), |_, _, _, _| {})
             .absolute()
+            .inset_0()
             .size_full(),
     )
 }
@@ -679,6 +681,7 @@ fn render_settings_button(
     div().relative().flex_none().child(btn).child(
         canvas(move |b, _, _| settings_slot.set(Some(b)), |_, _, _, _| {})
             .absolute()
+            .inset_0()
             .size_full(),
     )
 }

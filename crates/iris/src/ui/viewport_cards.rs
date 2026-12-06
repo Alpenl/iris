@@ -724,6 +724,7 @@ pub(super) fn render_photo_filmstrip(
                     .child(
                         canvas(move |b, _, _| strip_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()
+                            .inset_0()
                             .size_full(),
                     )
                     .children(slice.iter().enumerate().map(|(offset, path)| {

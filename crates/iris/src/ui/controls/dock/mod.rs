@@ -276,13 +276,14 @@ pub(in crate::ui) fn collapse_dock_tokens<T>(tokens: Vec<DockToken<T>>) -> Vec<D
 fn materialize_tokens(
     tokens: Vec<DockToken<AnyElement>>,
     compact: bool,
+    hide_dividers: bool,
     t: ThemeTokens,
 ) -> Vec<AnyElement> {
     collapse_dock_tokens(tokens)
         .into_iter()
         .map(|tok| match tok {
             DockToken::Item(el) => el,
-            DockToken::Separator => dock_sep(compact, t).into_any_element(),
+            DockToken::Separator => dock_sep(compact, hide_dividers, t).into_any_element(),
             DockToken::Spacer => div().flex_1().min_w(px(4.)).into_any_element(),
         })
         .collect()
@@ -378,6 +379,7 @@ pub(super) fn render_dock_controls_row(
     kind: Kind,
     style: ResolvedChromeStyle,
     vis: DockVisibility,
+    hide_dividers: bool,
     window: &Window,
     cx: &App,
 ) -> Vec<AnyElement> {
@@ -386,7 +388,7 @@ pub(super) fn render_dock_controls_row(
         Kind::Video | Kind::Audio => rows::build_av_tokens(model, kind, style, vis, t, cx),
         Kind::Photo => rows::build_photo_tokens(model, vis, t, window, cx),
     };
-    materialize_tokens(tokens, vis.compact, t)
+    materialize_tokens(tokens, vis.compact, hide_dividers, t)
 }
 
 pub(super) fn render_time_readout(

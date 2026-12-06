@@ -78,6 +78,7 @@ pub(super) fn render_sidebar_entries(
         div().relative().flex_none().child(btn).child(
             canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()
+                .inset_0()
                 .size_full(),
         )
     });
@@ -170,6 +171,7 @@ pub(super) fn render_sidebar_entries(
                 |_, _, _, _| {},
             )
             .absolute()
+            .inset_0()
             .size_full(),
         )
     };

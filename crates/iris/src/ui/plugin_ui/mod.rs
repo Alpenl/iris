@@ -294,6 +294,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
                     div().relative().flex_none().child(btn).child(
                         canvas(move |b, _, _| anchor_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()
+                            .inset_0()
                             .size_full(),
                     ),
                 )

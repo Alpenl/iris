@@ -293,6 +293,7 @@ pub(super) fn render_info_overlay(
         .child(
             canvas(move |b, _, _| info_slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()
+                .inset_0()
                 .size_full(),
         );
 
