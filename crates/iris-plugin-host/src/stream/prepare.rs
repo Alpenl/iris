@@ -60,7 +60,7 @@ pub struct Playback {
     pub source_id: Option<String>,
     pub entry_id: Option<String>,
     pub is_live: bool,
-    pub photo: Option<Photo>,
+    pub photo: Option<Box<Photo>>,
     pub attachments: Vec<AttachmentView>,
     pub variants: Vec<iris_api::StreamVariant>,
     pub active_variant: Option<String>,
@@ -113,7 +113,7 @@ impl Playback {
             kind: self.kind,
             title: self.title.clone(),
             is_live: self.is_live,
-            photo: self.photo.clone(),
+            photo: self.photo.as_deref().cloned(),
             attachments,
             stream: self,
         })
@@ -192,7 +192,7 @@ impl Preparation {
             _ => Kind::Video,
         };
         let mut is_live = spec.is_live;
-        let mut photo: Option<Photo> = None;
+        let mut photo: Option<Box<Photo>> = None;
         match &spec.source {
             StreamSource::DirectHttp {
                 primary,
@@ -236,7 +236,7 @@ impl Preparation {
                             .as_deref()
                             .filter(|t| !t.is_empty())
                             .or(Some(primary.url.as_str()));
-                        photo = Some(iris_core::photo::probe_bytes(&prefix, hint));
+                        photo = Some(Box::new(iris_core::photo::probe_bytes(&prefix, hint)));
                     }
                     session.commit(session.prepare_reader(reader)?)?;
                 }
@@ -254,10 +254,10 @@ impl Preparation {
                 if kind == Kind::Photo {
                     match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
                         Ok((bytes, _)) => {
-                            photo = Some(iris_core::photo::probe_bytes(
+                            photo = Some(Box::new(iris_core::photo::probe_bytes(
                                 &bytes,
                                 spec.title.as_deref().filter(|t| !t.is_empty()),
-                            ));
+                            )));
                         }
                         Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
                         Err(err) => {
