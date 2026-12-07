@@ -46,16 +46,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: verified-official-plugins
-          path: ${{ runner.temp }}/verified-official-plugins
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
         if: runner.os == 'Windows'
         with:
           arch: x64
-      # package.py rebuilds the official plugins and compares them byte for byte with
-      # Resources/Plugins on every release target (Windows, macOS ARM64, macOS Intel).
+      # Official Wasm plugins are rebuilt and verified in the pinned linux/amd64 container
+      # (`official-plugins` job) and byte-checked in `release-package.yml` before signing.
       - name: Install Rust toolchain (macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -63,7 +59,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          rustup target add '${{ inputs.rust }}' wasm32-unknown-unknown
+          rustup target add '${{ inputs.rust }}'
       - name: Install Rust toolchain (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -72,7 +68,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default 1.100.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup target add ${{ inputs.rust }} wasm32-unknown-unknown
+          rustup target add ${{ inputs.rust }}
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Restore Cargo release dependencies and build artifacts
         id: cargo-cache
@@ -88,9 +84,6 @@ jobs:
             target/${{ inputs.rust }}/release/deps
             target/${{ inputs.rust }}/release/build
             target/${{ inputs.rust }}/release/.fingerprint
-            target/wasm32-unknown-unknown/release/deps
-            target/wasm32-unknown-unknown/release/build
-            target/wasm32-unknown-unknown/release/.fingerprint
           key: iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}
           restore-keys: |
             iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-
@@ -113,7 +106,6 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           DEFER_MEDIA_VERIFY: ${{ inputs.defer_media_verify }}
         run: |
           set -euo pipefail
@@ -125,6 +117,7 @@ jobs:
             --mode "$IRIS_PACKAGE_MODE"
             --prepare-only
             --defer-rust-source
+            --defer-official-plugins
           )
           if [[ "$DEFER_MEDIA_VERIFY" == "true" ]]; then
             args+=(--defer-media-verify)
@@ -138,12 +131,8 @@ jobs:
       - name: Compile Iris and collect release inputs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
         run: |
-          cargo metadata --locked --format-version 1 > $null
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only --defer-rust-source
+          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only --defer-rust-source --defer-official-plugins
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -164,7 +153,6 @@ jobs:
           roots = (
               target_root / "release",
               target_root / os.environ["TARGET_RUST"] / "release",
-              target_root / "wasm32-unknown-unknown/release",
           )
           for root in roots:
               for sub in ("deps", "build", ".fingerprint"):
@@ -193,9 +181,6 @@ jobs:
             target/${{ inputs.rust }}/release/deps
             target/${{ inputs.rust }}/release/build
             target/${{ inputs.rust }}/release/.fingerprint
-            target/wasm32-unknown-unknown/release/deps
-            target/wasm32-unknown-unknown/release/build
-            target/wasm32-unknown-unknown/release/.fingerprint
           key: iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

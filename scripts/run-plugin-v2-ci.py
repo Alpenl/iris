@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pinned CI fixture setup and real Rust/C/official/example Wasm execution."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -330,11 +331,33 @@ def resolve_workspace_test_executables(env: dict[str, str]) -> dict[str, Path]:
     return parse_workspace_test_executables(result.stdout)
 
 
+def _run_buffered_command(
+    label: str,
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[str, list[str], subprocess.CompletedProcess[str]]:
+    completed = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return label, cmd, completed
+
+
 def run_workspace_v2_tests(
     base_env: dict[str, str],
     c_guest: Path,
     rust_guest: Path,
     examples_dir: Path,
+    *,
+    build_iris_binary: bool = False,
 ):
     bins = resolve_workspace_test_executables(base_env)
     guides = ROOT / "target/plugin-v2/official/iris.guides.irisplugin"
@@ -348,14 +371,34 @@ def run_workspace_v2_tests(
     official_env = dict(common_env, IRIS_V2_GUIDES_PACKAGE=str(guides), IRIS_V2_WEBDAV_PACKAGE=str(webdav))
     examples_env = dict(common_env, IRIS_V2_EXAMPLES=str(examples_dir))
 
-    for exe, args, run_env in [
-        (bins["lib"], ["tests::guest_contracts::", "--ignored", "--nocapture"], contract_env),
-        (bins["plugin_v2_contracts"], ["--include-ignored", "--test-threads=1", "--nocapture"], contract_env),
-        (bins["plugin_v2_read_memory"], ["--include-ignored", "--test-threads=1", "--nocapture"], contract_env),
-        (bins["plugin_v2_official"], ["--ignored", "--test-threads=1", "--nocapture"], official_env),
-        (bins["plugin_v2_examples"], ["--ignored", "--nocapture"], examples_env),
-    ]:
-        subprocess.run([str(exe), *args], cwd=host_dir, env=run_env, check=True)
+    tasks: list[tuple[str, list[str], Path, dict[str, str]]] = []
+    if build_iris_binary:
+        # Overlap building the non-test `iris` binary with the 5 already-compiled
+        # test binaries (which never invoke Cargo and use isolated PID dirs & :0 ports).
+        tasks.append(("cargo build -p iris", ["cargo", "build", "--locked", "-p", "iris"], ROOT, base_env))
+    tasks.extend([
+        ("lib::guest_contracts", [str(bins["lib"]), "tests::guest_contracts::", "--ignored", "--nocapture"], host_dir, contract_env),
+        ("plugin_v2_contracts", [str(bins["plugin_v2_contracts"]), "--include-ignored", "--test-threads=1", "--nocapture"], host_dir, contract_env),
+        ("plugin_v2_read_memory", [str(bins["plugin_v2_read_memory"]), "--include-ignored", "--test-threads=1", "--nocapture"], host_dir, contract_env),
+        ("plugin_v2_official", [str(bins["plugin_v2_official"]), "--ignored", "--test-threads=1", "--nocapture"], host_dir, official_env),
+        ("plugin_v2_examples", [str(bins["plugin_v2_examples"]), "--ignored", "--nocapture"], host_dir, examples_env),
+    ])
+
+    workers = min(len(tasks), max(2, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_buffered_command, label, cmd, cwd, run_env) for label, cmd, cwd, run_env in tasks]
+        results = [fut.result() for fut in futures]
+
+    failed: tuple[list[str], subprocess.CompletedProcess[str]] | None = None
+    for label, cmd, completed in results:
+        print(f"=== {label} (exit={completed.returncode}) ===", flush=True)
+        if completed.stdout:
+            print(completed.stdout, end="" if completed.stdout.endswith("\n") else "\n", flush=True)
+        if completed.returncode != 0 and failed is None:
+            failed = (cmd, completed)
+    if failed is not None:
+        cmd, completed = failed
+        raise subprocess.CalledProcessError(completed.returncode, cmd, output=completed.stdout)
 
 
 def main(argv: list[str] | None = None):
@@ -383,6 +426,7 @@ def main(argv: list[str] | None = None):
         check=True,
     )
 
+    iris_built = False
     if prebuilt_raw:
         prebuilt = Path(prebuilt_raw)
         examples_dir = prebuilt / "examples"
@@ -392,7 +436,8 @@ def main(argv: list[str] | None = None):
             raise SystemExit(f"Prebuilt example fixtures missing in {examples_dir}")
         if not c_guest.is_file() or not rust_guest.is_file():
             raise SystemExit(f"Prebuilt contract Wasm fixtures missing in {prebuilt / 'contracts'}")
-        run_workspace_v2_tests(env, c_guest, rust_guest, examples_dir)
+        run_workspace_v2_tests(env, c_guest, rust_guest, examples_dir, build_iris_binary=True)
+        iris_built = True
     elif reuse_workspace_tests:
         zig = ensure_zig(directory, host_zig_target())
         subprocess.run(
@@ -401,7 +446,8 @@ def main(argv: list[str] | None = None):
             check=True,
         )
         c_guest, rust_guest = build_contract_guests(zig, ROOT / "target/v2-contracts")
-        run_workspace_v2_tests(env, c_guest, rust_guest, ROOT / "target/plugin-v2/examples")
+        run_workspace_v2_tests(env, c_guest, rust_guest, ROOT / "target/plugin-v2/examples", build_iris_binary=True)
+        iris_built = True
     else:
         zig = ensure_zig(directory, host_zig_target())
         for script, script_args in [
@@ -412,7 +458,8 @@ def main(argv: list[str] | None = None):
         ]:
             subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *script_args], cwd=ROOT, check=True)
 
-    subprocess.run(["cargo", "build", "--locked", "-p", "iris"], cwd=ROOT, env=env, check=True)
+    if not iris_built:
+        subprocess.run(["cargo", "build", "--locked", "-p", "iris"], cwd=ROOT, env=env, check=True)
     executable = cargo_target_dir(env) / "debug" / ("iris.exe" if os.name == "nt" else "iris")
     result = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=180)
     receipt = json.loads(result.stdout)

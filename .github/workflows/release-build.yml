@@ -237,7 +237,7 @@ jobs:
       target: macos-x86_64
       runner: macos-15-intel
   compile-windows-x86_64:
-    needs: [resolve, official-plugins, media-windows-x86_64]
+    needs: [resolve, media-windows-x86_64]
     uses: ./.github/workflows/release-compile.yml
     with:
       target: windows-x86_64
@@ -249,7 +249,7 @@ jobs:
       deps_hash: ${{ needs.resolve.outputs.deps_hash }}
       save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
   compile-macos-arm64:
-    needs: [resolve, official-plugins, media-macos-arm64]
+    needs: [resolve, media-macos-arm64]
     uses: ./.github/workflows/release-compile.yml
     with:
       target: macos-arm64
@@ -261,7 +261,7 @@ jobs:
       deps_hash: ${{ needs.resolve.outputs.deps_hash }}
       save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
   compile-macos-x86_64:
-    needs: [resolve, official-plugins, media-macos-x86_64]
+    needs: [resolve, media-macos-x86_64]
     uses: ./.github/workflows/release-compile.yml
     with:
       target: macos-x86_64
@@ -273,7 +273,7 @@ jobs:
       deps_hash: ${{ needs.resolve.outputs.deps_hash }}
       save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
   package-windows-x86_64:
-    needs: [resolve, rust-source, media-windows-x86_64, compile-windows-x86_64]
+    needs: [resolve, official-plugins, rust-source, media-windows-x86_64, compile-windows-x86_64]
     uses: ./.github/workflows/release-package.yml
     with:
       target: windows-x86_64
@@ -285,7 +285,7 @@ jobs:
       IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
       IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
   package-macos-arm64:
-    needs: [resolve, rust-source, media-macos-arm64, compile-macos-arm64]
+    needs: [resolve, official-plugins, rust-source, media-macos-arm64, compile-macos-arm64]
     uses: ./.github/workflows/release-package.yml
     with:
       target: macos-arm64
@@ -301,7 +301,7 @@ jobs:
       IRIS_APPLE_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
       IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
   package-macos-x86_64:
-    needs: [resolve, rust-source, media-macos-x86_64, compile-macos-x86_64]
+    needs: [resolve, official-plugins, rust-source, media-macos-x86_64, compile-macos-x86_64]
     uses: ./.github/workflows/release-package.yml
     with:
       target: macos-x86_64

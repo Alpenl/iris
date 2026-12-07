@@ -17,11 +17,12 @@ import tempfile
 sys.dont_write_bytecode = True
 
 
-def stage_relocated_mac_sdk(prefix, manifest, stage_dir):
+def stage_relocated_mac_sdk(prefix, manifest, stage_dir, *, bind_mpv_abs_id=False):
     spec = spec_from_file_location("iris_package", Path(__file__).with_name("package.py"))
     pkg = module_from_spec(spec)
     spec.loader.exec_module(pkg)
     arch = manifest["target"].removeprefix("macos-")
+    stage_dir.mkdir(parents=True, exist_ok=True)
     for name in ("mpv", "avcodec", "avfilter", "avformat", "avutil", "swresample", "swscale"):
         alias_name = f"lib{name}.dylib"
         source = (prefix / "lib" / alias_name).resolve(strict=True)
@@ -32,6 +33,9 @@ def stage_relocated_mac_sdk(prefix, manifest, stage_dir):
         alias = stage_dir / alias_name
         if not alias.exists():
             alias.symlink_to(source.name)
+    if bind_mpv_abs_id:
+        mpv_real = (stage_dir / "libmpv.dylib").resolve(strict=True)
+        pkg.run(["install_name_tool", "-id", str(mpv_real), mpv_real])
     for dylib in sorted(stage_dir.glob("*.dylib")):
         if not dylib.is_symlink():
             pkg.run(["codesign", "--force", "--sign", "-", dylib])
@@ -104,6 +108,12 @@ def verify_directory(directory, manifest, windows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument(
+        "--stage-test-dir",
+        type=Path,
+        default=None,
+        help="macOS only: relocate LGPL SDK dylibs into this directory with an absolute libmpv install_name for cargo test",
+    )
     args = parser.parse_args()
     sdk = args.sdk.resolve()
     manifest = json.loads((sdk / "compliance/build-manifest.json").read_text(encoding="utf-8"))
@@ -111,6 +121,16 @@ def main():
     if windows != (os.name == "nt"):
         parser.error("Execute this check on the target operating system")
     prefix = sdk / "prefix"
+    if args.stage_test_dir is not None:
+        if windows:
+            parser.error("--stage-test-dir is only supported on macOS")
+        target_dir = args.stage_test_dir.resolve()
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        staged = stage_relocated_mac_sdk(prefix, manifest, target_dir, bind_mpv_abs_id=True)
+        result = verify_directory(staged, manifest, False)
+        print(json.dumps(result, indent=2))
+        return
     directory = prefix / ("bin" if windows else "lib")
     cookie = os.add_dll_directory(str(directory)) if windows else None
     try:

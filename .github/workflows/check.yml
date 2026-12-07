@@ -226,15 +226,54 @@ jobs:
           restore-keys: |
             iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      # Homebrew's libmpv is a GPL build; it only runs the tests and is never shipped.
-      - name: Cache Homebrew bottles for test libmpv
+      # Reuse the checksum-pinned prebuilt LGPL media SDK for macOS tests (exact parity
+      # with release builds, ~3s cached vs ~70-90s Homebrew bottle pouring); fall back to
+      # Homebrew only when a PR edits sources.lock.json or build-media.py.
+      - name: Cache relocated LGPL test libmpv
+        id: mac-test-mpv-cache
         if: needs.changes.outputs.docs_only != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ~/Library/Caches/Homebrew
-          key: iris-brew-mpv-v1-${{ runner.os }}-${{ runner.arch }}
-      - name: Install test libmpv via Homebrew
-        if: needs.changes.outputs.docs_only != 'true'
+          path: ${{ runner.temp }}/mac-test-mpv
+          key: iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/media-sdk-prebuilt.lock.json', 'scripts/release/sources.lock.json', 'scripts/release/build-media.py') }}
+      - name: Prepare LGPL test libmpv from prebuilt media SDK
+        id: mac-prebuilt-mpv
+        if: needs.changes.outputs.docs_only != 'true' && steps.mac-test-mpv-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="macos-arm64"
+          if [[ "${{ runner.arch }}" == "X64" ]]; then
+            TARGET="macos-x86_64"
+          fi
+          python3 -B scripts/release/fetch-media-sdk.py fetch \
+            --target "$TARGET" \
+            --output "$RUNNER_TEMP/media-sdk.tar.gz" \
+            --github-output "$GITHUB_OUTPUT"
+          if [[ -f "$RUNNER_TEMP/media-sdk.tar.gz" ]]; then
+            rm -rf "$RUNNER_TEMP/media-sdk"
+            tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-sdk.tar.gz" \
+              media-sdk/prefix/lib media-sdk/compliance/build-manifest.json
+            python3 -B scripts/release/verify-media.py \
+              --sdk "$RUNNER_TEMP/media-sdk" \
+              --stage-test-dir "$RUNNER_TEMP/mac-test-mpv"
+            rm -rf "$RUNNER_TEMP/media-sdk" "$RUNNER_TEMP/media-sdk.tar.gz"
+          fi
+      - name: Activate cached LGPL test libmpv
+        if: needs.changes.outputs.docs_only != 'true' && (steps.mac-test-mpv-cache.outputs.cache-hit == 'true' || steps.mac-prebuilt-mpv.outputs.reused == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/mac-test-mpv"
+          MPV_REAL="$(python3 -B -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$STAGE/libmpv.dylib")"
+          CURRENT_ID="$(otool -D "$MPV_REAL" | tail -n 1 | tr -d '[:space:]')"
+          if [[ "$CURRENT_ID" != "$MPV_REAL" ]]; then
+            install_name_tool -id "$MPV_REAL" "$MPV_REAL"
+            codesign --force --sign - "$MPV_REAL"
+          fi
+          echo "MPV_LIB_DIR=$STAGE" >> "$GITHUB_ENV"
+      - name: Fallback to Homebrew test libmpv when prebuilt SDK lock is stale
+        if: needs.changes.outputs.docs_only != 'true' && steps.mac-test-mpv-cache.outputs.cache-hit != 'true' && steps.mac-prebuilt-mpv.outputs.reused != 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
