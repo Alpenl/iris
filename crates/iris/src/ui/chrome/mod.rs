@@ -693,6 +693,14 @@ impl WindowShell {
         effective_video_display_size(st.video_size, st.rotation)
     }
 
+    fn fit_video_key(&self, (vw, vh): (f32, f32)) -> (u64, u32, u32) {
+        (
+            self.playback().load_generation(),
+            vw.round().max(1.0) as u32,
+            vh.round().max(1.0) as u32,
+        )
+    }
+
     fn fit_chrome_insets(&self, cx: &App) -> (f32, f32) {
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
@@ -820,11 +828,7 @@ impl WindowShell {
         let Some((vw, vh)) = video else {
             return;
         };
-        let video_key = (
-            self.playback().load_generation(),
-            vw.round().max(1.0) as u32,
-            vh.round().max(1.0) as u32,
-        );
+        let video_key = self.fit_video_key((vw, vh));
         let turned_on = !self.chrome.fit.last_enabled;
         let video_changed = self.chrome.fit.fitted_video != Some(video_key);
         let sidebar_changed = (chrome_w - self.chrome.fit.applied_sidebar_w).abs() > 0.5;
@@ -1256,7 +1260,19 @@ impl WindowShell {
                 let target = match pending {
                     PendingWindowBounds::DefaultCentered => {
                         let display = self.effective_windowed_display(window, cx, true);
-                        self.default_centered_rect_for_display(display, cx)
+                        let target = self.default_centered_rect_for_display(display, cx);
+                        // Stale video or fullscreen insets would make the later sync_window_fit
+                        // in this sync_window_and_viewport overwrite centering with a KeepCenter
+                        // refit anchored to AppKit's restored pre-fullscreen frame.
+                        self.chrome.fit.fitted_video = self
+                            .active_video_display_size()
+                            .map(|video| self.fit_video_key(video));
+                        let (chrome_w, chrome_h) = self.fit_chrome_insets(cx);
+                        self.chrome.fit.applied_sidebar_w = chrome_w;
+                        self.chrome.fit.applied_chrome_h = chrome_h;
+                        self.chrome.fit.last_enabled =
+                            self.effective_shell_config().fit_window_to_video;
+                        target
                     }
                     PendingWindowBounds::Exact(rect) => rect,
                 };
