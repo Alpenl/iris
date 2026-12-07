@@ -39,8 +39,7 @@ const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_VIEWPORT: u32 = 0x0BA2;
 const RTLD_LAZY: c_int = 1;
 const NS_WINDOW_BELOW: isize = -1;
-const NS_VIEW_WIDTH_SIZABLE: usize = 2;
-const NS_VIEW_HEIGHT_SIZABLE: usize = 16;
+const NS_VIEW_NOT_SIZABLE: usize = 0;
 
 #[link(name = "OpenGL", kind = "framework")]
 unsafe extern "C" {
@@ -550,7 +549,11 @@ impl VideoSurfaceBackend for MacVideoSurface {
             let view: id = msg_send![view, initWithFrame: frame];
             let _: () = msg_send![view, setLayer: layer];
             let _: () = msg_send![view, setWantsLayer: YES];
-            let _: () = msg_send![view, setAutoresizingMask: NS_VIEW_WIDTH_SIZABLE | NS_VIEW_HEIGHT_SIZABLE];
+            // Placement is driven exclusively by GPUI's `bounds_probe` -> `set_frame`.
+            // AppKit autoresizing would otherwise mutate the video view by window-size
+            // deltas (e.g. ±sidebar width when fit-to-video widens or narrows the window),
+            // briefly stretching or stranding the surface at the wrong width.
+            let _: () = msg_send![view, setAutoresizingMask: NS_VIEW_NOT_SIZABLE];
             let _: () = msg_send![content, addSubview: view positioned: NS_WINDOW_BELOW relativeTo: gpui_view];
 
             state.drawable.store(

@@ -454,6 +454,33 @@ pub(super) struct FitWindowState {
     pub(super) last_enabled: bool,
     pub(super) last_aspect_lock: Option<platform::WindowAspectLock>,
     pub(super) settle_task: Option<gpui::Task<()>>,
+    /// Target bounds of an in-flight async `schedule_set_window_bounds` call that has not yet
+    /// executed `apply()`. Rapid toggles (e.g. double-Tab) derive from this target and cancel
+    /// superseded tasks instead of computing from stale pre-resize `window.bounds()`.
+    pub(super) pending_bounds_target: Option<WindowRect>,
+    pub(super) bounds_apply_seq: u64,
+    pub(super) bounds_apply_task: Option<gpui::Task<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowBoundsApplyAction {
+    Schedule(WindowRect),
+    CancelPending,
+    Keep,
+}
+
+fn resolve_window_bounds_apply(
+    actual_current: WindowRect,
+    target: Option<WindowRect>,
+    has_pending_bounds: bool,
+) -> WindowBoundsApplyAction {
+    match target {
+        Some(target) if !actual_current.approx_eq_within(target, 1.0) => {
+            WindowBoundsApplyAction::Schedule(target)
+        }
+        Some(_) if has_pending_bounds => WindowBoundsApplyAction::CancelPending,
+        _ => WindowBoundsApplyAction::Keep,
+    }
 }
 
 /// Window chrome state: fullscreen & Floating visibility, hover hotzones, scrub state, OSD/Toast.
@@ -835,16 +862,21 @@ impl WindowShell {
         let chrome_h_changed = (chrome_h - self.chrome.fit.applied_chrome_h).abs() > 0.5;
 
         let b = window.bounds();
-        let current = WindowRect {
+        let actual_current = WindowRect {
             x: f32::from(b.origin.x),
             y: f32::from(b.origin.y),
             w: f32::from(b.size.width),
             h: f32::from(b.size.height),
         };
-        if !current.has_positive_geometry() {
+        if !actual_current.has_positive_geometry() {
             return;
         }
-        let below_min = !current.is_valid();
+        let effective_current = self
+            .chrome
+            .fit
+            .pending_bounds_target
+            .unwrap_or(actual_current);
+        let below_min = !effective_current.is_valid();
         let display = self.effective_windowed_display(window, cx, false);
         let work = display.usable_work_rect();
 
@@ -860,11 +892,11 @@ impl WindowShell {
                 (chrome_w, chrome_h),
                 work,
                 MIN_WINDOW_SIZE,
-                WindowFitAnchor::KeepCenter(current.to_fit()),
+                WindowFitAnchor::KeepCenter(effective_current.to_fit()),
             )))
         } else if sidebar_changed {
             Some(WindowRect::from_fit(compute_sidebar_adjusted_window_rect(
-                current.to_fit(),
+                effective_current.to_fit(),
                 (vw, vh),
                 self.chrome.fit.applied_sidebar_w,
                 chrome_w,
@@ -882,21 +914,37 @@ impl WindowShell {
         self.chrome.fit.applied_sidebar_w = chrome_w;
         self.chrome.fit.applied_chrome_h = chrome_h;
 
-        if let Some(target) = target
-            && !current.approx_eq_within(target, 1.0)
-        {
-            self.chrome.fit.settle_task = None;
-            // Clear aspect lock before resizing so AppKit never distorts `setFrame:` (e.g.
-            // narrowing 480×846 to 476×846 on 9:16); `schedule_set_window_bounds` re-syncs the
-            // lock immediately after `setFrame:` completes.
-            if self.chrome.fit.last_aspect_lock.is_some() {
-                platform::sync_window_aspect_lock(window, None);
-                self.chrome.fit.last_aspect_lock = None;
+        match resolve_window_bounds_apply(
+            actual_current,
+            target,
+            self.chrome.fit.pending_bounds_target.is_some(),
+        ) {
+            WindowBoundsApplyAction::Schedule(target) => {
+                self.chrome.fit.settle_task = None;
+                // Clear aspect lock before resizing so AppKit never distorts `setFrame:` (e.g.
+                // narrowing 480×846 to 476×846 on 9:16); `schedule_set_window_bounds` re-syncs the
+                // lock immediately after `setFrame:` completes.
+                if self.chrome.fit.last_aspect_lock.is_some() {
+                    platform::sync_window_aspect_lock(window, None);
+                    self.chrome.fit.last_aspect_lock = None;
+                }
+                self.schedule_set_window_bounds(window, target, cx);
             }
-            self.schedule_set_window_bounds(window, target, cx);
-        } else if desired_lock != self.chrome.fit.last_aspect_lock {
-            platform::sync_window_aspect_lock(window, desired_lock);
-            self.chrome.fit.last_aspect_lock = desired_lock;
+            WindowBoundsApplyAction::CancelPending => {
+                self.cancel_pending_window_bounds_apply();
+                if desired_lock != self.chrome.fit.last_aspect_lock {
+                    platform::sync_window_aspect_lock(window, desired_lock);
+                    self.chrome.fit.last_aspect_lock = desired_lock;
+                }
+            }
+            WindowBoundsApplyAction::Keep => {
+                if self.chrome.fit.pending_bounds_target.is_none()
+                    && desired_lock != self.chrome.fit.last_aspect_lock
+                {
+                    platform::sync_window_aspect_lock(window, desired_lock);
+                    self.chrome.fit.last_aspect_lock = desired_lock;
+                }
+            }
         }
     }
 
@@ -975,6 +1023,12 @@ impl WindowShell {
         }));
     }
 
+    pub(super) fn cancel_pending_window_bounds_apply(&mut self) {
+        self.chrome.fit.bounds_apply_seq = self.chrome.fit.bounds_apply_seq.wrapping_add(1);
+        self.chrome.fit.pending_bounds_target = None;
+        self.chrome.fit.bounds_apply_task = None;
+    }
+
     pub(super) fn schedule_set_window_bounds(
         &mut self,
         window: &Window,
@@ -991,20 +1045,39 @@ impl WindowShell {
             platform::sync_window_aspect_lock(window, None);
             self.chrome.fit.last_aspect_lock = None;
         }
-        if let Some(apply) =
+        let Some(apply) =
             platform::prepare_set_window_bounds(window, target.x, target.y, target.w, target.h)
-        {
-            let window_handle = self.window_handle;
-            cx.spawn(async move |this, cx| {
-                apply();
-                let _ = window_handle.update(cx, |_, window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        this.sync_window_fit(window, cx);
-                    });
+        else {
+            self.cancel_pending_window_bounds_apply();
+            return;
+        };
+        let seq = self.chrome.fit.bounds_apply_seq.wrapping_add(1);
+        self.chrome.fit.bounds_apply_seq = seq;
+        self.chrome.fit.pending_bounds_target = Some(target);
+        let window_handle = self.window_handle;
+        self.chrome.fit.bounds_apply_task = Some(cx.spawn(async move |this, cx| {
+            let should_apply = this
+                .update(cx, |this, _| {
+                    if this.chrome.fit.bounds_apply_seq != seq {
+                        return false;
+                    }
+                    this.chrome.fit.pending_bounds_target = None;
+                    true
+                })
+                .unwrap_or(false);
+            if !should_apply {
+                return;
+            }
+            apply();
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    if this.chrome.fit.bounds_apply_seq == seq {
+                        this.chrome.fit.bounds_apply_task = None;
+                    }
+                    this.sync_window_fit(window, cx);
                 });
-            })
-            .detach();
-        }
+            });
+        }));
     }
 
     /// Executes the `Enter` 3-state window cycle (`DefaultCentered -> LastCustom -> Fullscreen`,
@@ -1097,6 +1170,7 @@ impl WindowShell {
             WindowCycleTarget::Fullscreen => {
                 self.chrome.pending_initial_fullscreen = false;
                 self.chrome.pending_window_bounds = None;
+                self.cancel_pending_window_bounds_apply();
                 self.chrome.ignore_custom_bounds_until =
                     Some(Instant::now() + Duration::from_millis(600));
                 self.chrome.fit.last_aspect_lock = None;
@@ -1245,6 +1319,7 @@ impl WindowShell {
         }
         if fs {
             self.chrome.fullscreen_exit_grace_until = None;
+            self.cancel_pending_window_bounds_apply();
             self.arm_chrome_hide(cx);
             self.sync_window_fit(window, cx);
         } else {
@@ -1604,14 +1679,17 @@ fn should_wake_chrome(last: Option<Point<Pixels>>, current: Point<Pixels>, press
 mod tests {
     use super::{
         CurrentWindowPresentation, CustomWindowBounds, DOCK_REVEAL_MARGIN, DirectoryPopup,
-        DirectoryZone, DockRevealZoneInput, WindowCycleTarget, WindowRect,
+        DirectoryZone, DockRevealZoneInput, WindowBoundsApplyAction, WindowCycleTarget, WindowRect,
         centered_rect_in_display, next_window_cycle_target, pointer_in_dock_reveal_zone,
-        resolve_custom_rect, resolve_custom_rect_for_fit, resolve_windowed_display_bounds,
-        should_wake_chrome,
+        resolve_custom_rect, resolve_custom_rect_for_fit, resolve_window_bounds_apply,
+        resolve_windowed_display_bounds, should_wake_chrome,
     };
     use crate::platform::DisplayWorkBounds;
     use gpui::{Bounds, px};
-    use iris_app::{MIN_WINDOW_SIZE, WindowFitAnchor, compute_fitted_window_rect};
+    use iris_app::{
+        MIN_WINDOW_SIZE, WindowFitAnchor, compute_fitted_window_rect,
+        compute_sidebar_adjusted_window_rect,
+    };
     use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
     #[test]
@@ -2016,5 +2094,82 @@ mod tests {
         ));
         assert!((restored_landscape.w - 1000.).abs() <= 1.0);
         assert!((restored_landscape.h - 563.).abs() <= 1.0);
+    }
+
+    #[test]
+    fn rapid_sidebar_double_toggle_cancels_pending_bounds_instead_of_shrinking_or_drifting() {
+        let desktop = DisplayWorkBounds {
+            x: 0.,
+            y: 0.,
+            w: 1470.,
+            h: 956.,
+            top_inset: 34.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 76.,
+        };
+        let work = desktop.usable_work_rect();
+
+        // Issue #176 repro geometry: 852×480 video with 420pt sidebar on right and left.
+        for (sidebar_on_left, start_x) in [(false, 100.), (true, 500.)] {
+            let actual = WindowRect {
+                x: start_x,
+                y: 120.,
+                w: 852.,
+                h: 480.,
+            };
+
+            // First Tab (open sidebar): schedules widening by +420pt.
+            let opened = WindowRect::from_fit(compute_sidebar_adjusted_window_rect(
+                actual.to_fit(),
+                (852., 480.),
+                0.,
+                420.,
+                sidebar_on_left,
+                0.,
+                work,
+                MIN_WINDOW_SIZE,
+            ));
+            assert_eq!(opened.w, 1272.);
+            assert_eq!(opened.h, 480.);
+            assert_eq!(
+                resolve_window_bounds_apply(actual, Some(opened), false),
+                WindowBoundsApplyAction::Schedule(opened)
+            );
+
+            // Second Tab (close sidebar) before first async resize applies: using the pending
+            // target (`opened`) as effective current recovers `actual` and cancels the pending task.
+            let closed = WindowRect::from_fit(compute_sidebar_adjusted_window_rect(
+                opened.to_fit(),
+                (852., 480.),
+                420.,
+                0.,
+                sidebar_on_left,
+                0.,
+                work,
+                MIN_WINDOW_SIZE,
+            ));
+            assert_eq!(closed, actual);
+            assert_eq!(
+                resolve_window_bounds_apply(actual, Some(closed), true),
+                WindowBoundsApplyAction::CancelPending
+            );
+        }
+
+        // Unrelated sync (`target == None`) must keep an in-flight resize intact.
+        let actual = WindowRect {
+            x: 100.,
+            y: 120.,
+            w: 852.,
+            h: 480.,
+        };
+        assert_eq!(
+            resolve_window_bounds_apply(actual, None, true),
+            WindowBoundsApplyAction::Keep
+        );
+        assert_eq!(
+            resolve_window_bounds_apply(actual, Some(actual), false),
+            WindowBoundsApplyAction::Keep
+        );
     }
 }
