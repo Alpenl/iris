@@ -630,13 +630,20 @@ def stage_payload(payload, built, windows, version):
         executable = payload / "iris.exe"
         frameworks = payload
     else:
+        icon = ROOT / "Resources/AppIcon.icns"
+        if not icon.is_file():
+            raise RuntimeError(f"macOS application icon missing: {icon}")
         contents = payload / "Contents"
         (contents / "MacOS").mkdir(parents=True)
+        resources = contents / "Resources"
+        resources.mkdir()
+        shutil.copy2(icon, resources / "AppIcon.icns")
         frameworks = contents / "Frameworks"
         frameworks.mkdir()
         executable = contents / "MacOS/iris"
         with (contents / "Info.plist").open("wb") as file:
-            plistlib.dump({"CFBundleExecutable": "iris", "CFBundleIdentifier": "io.github.alpenl.iris",
+            plistlib.dump({"CFBundleExecutable": "iris", "CFBundleIconFile": "AppIcon",
+                           "CFBundleIdentifier": "io.github.alpenl.iris",
                            "CFBundleName": "Iris", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
                            "CFBundleVersion": version, "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
                            "LSApplicationCategoryType": "public.app-category.video",
