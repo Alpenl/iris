@@ -21,6 +21,18 @@ pub const VOLUME_ANNOUNCE_WINDOW: Duration = Duration::from_secs(1);
 /// Concrete window playback controller backed by [`iris_core::player::Session`].
 pub type PlaybackController = PlaybackOrchestrator<Session>;
 
+/// Tracks held speed-shortcut repeat state so a single tap nudges playback speed
+/// by `±0.01×`, while holding the shortcut smoothly accelerates across
+/// `[MIN_SPEED, MAX_SPEED]` regardless of OS key-repeat rate.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SpeedShortcutRamp {
+    pub(super) direction: i8,
+    pub(super) repeat_started_at: Option<Instant>,
+    pub(super) last_event_at: Instant,
+    pub(super) carry: f64,
+    pub(super) target_speed: f64,
+}
+
 /// Subtitle selections follow the load generation that owns them, including across folder scans.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingSubtitles {
@@ -134,6 +146,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) announce_volume: Option<Instant>,
     pub(super) announce_sub: bool,
     pub(super) last_nonzero_volume: f64,
+    pub(super) speed_ramp: Option<SpeedShortcutRamp>,
     pub(super) last_now_playing: Instant,
     pub(super) locale: UiLocale,
 }
@@ -181,6 +194,7 @@ impl<S> PlaybackOrchestrator<S> {
             announce_volume: None,
             announce_sub: false,
             last_nonzero_volume: 50.0,
+            speed_ramp: None,
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             locale: UiLocale::default(),
         }

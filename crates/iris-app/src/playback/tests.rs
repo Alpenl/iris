@@ -1302,3 +1302,87 @@ fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
     assert!(ctrl.toggle_loop().osd.is_none());
     assert!(ctrl.session().commands.is_empty());
 }
+
+#[test]
+fn speed_shortcut_taps_step_by_0_01_and_holding_accelerates_smoothly() {
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    // 1. Repeated single taps with key-up reset always advance by exact 0.01x.
+    let tap1 = ctrl.step_speed_shortcut(1, t0);
+    assert_eq!(tap1.osd.as_deref(), Some("倍速 · 1.01×"));
+    assert_eq!(ctrl.session().state().speed, 1.01);
+    ctrl.reset_speed_shortcut_ramp();
+
+    let tap2 = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(80));
+    assert_eq!(tap2.osd.as_deref(), Some("倍速 · 1.02×"));
+    assert_eq!(ctrl.session().state().speed, 1.02);
+    ctrl.reset_speed_shortcut_ramp();
+
+    let down_tap = ctrl.step_speed_shortcut(-1, t0 + Duration::from_millis(160));
+    assert_eq!(down_tap.osd.as_deref(), Some("倍速 · 1.01×"));
+    assert_eq!(ctrl.session().state().speed, 1.01);
+    ctrl.reset_speed_shortcut_ramp();
+
+    // Non-keyboard fine step also moves by exact 0.01x without arming a hold ramp.
+    let fine = ctrl.step_speed_fine(-1);
+    assert_eq!(fine.osd.as_deref(), Some("倍速 · 1.00×"));
+    assert_eq!(ctrl.session().state().speed, 1.0);
+
+    // 2. Holding SpeedUp (450ms OS repeat delay, then 30ms ticks) accelerates
+    // smoothly across all three phases to 4.00x even if a stale mpv Speed event lags.
+    let hold_start = t0 + Duration::from_secs(2);
+    assert_eq!(
+        ctrl.step_speed_shortcut(1, hold_start).osd.as_deref(),
+        Some("倍速 · 1.01×")
+    );
+    let repeat0 = hold_start + Duration::from_millis(450);
+    assert_eq!(
+        ctrl.step_speed_shortcut(1, repeat0).osd.as_deref(),
+        Some("倍速 · 1.03×")
+    );
+
+    // Simulate a lagged mpv Speed(1.01) echo mid-hold; the ramp must not regress backwards.
+    ctrl.session_mut().state.speed = 1.01;
+    let tick1 = ctrl.step_speed_shortcut(1, repeat0 + Duration::from_millis(30));
+    assert_eq!(tick1.osd.as_deref(), Some("倍速 · 1.05×"));
+    assert_eq!(ctrl.session().state().speed, 1.05);
+
+    let mut now = repeat0 + Duration::from_millis(30);
+    let mut prev = ctrl.session().state().speed;
+    let mut max_step = 0.0_f64;
+    for _ in 0..60 {
+        now += Duration::from_millis(30);
+        let _ = ctrl.step_speed_shortcut(1, now);
+        let cur = ctrl.session().state().speed;
+        assert!(cur >= prev, "held speed must be monotonic");
+        max_step = max_step.max(cur - prev);
+        prev = cur;
+    }
+    assert_eq!(ctrl.session().state().speed, 4.0);
+    assert!(
+        max_step >= 0.08,
+        "held shortcut should accelerate past phase 1/2 (max per-30ms step was {max_step:.3})"
+    );
+
+    // 3. Reversing direction without a key-up resets back to an exact -0.01x tap.
+    let rev_t = now + Duration::from_millis(30);
+    let rev = ctrl.step_speed_shortcut(-1, rev_t);
+    assert_eq!(rev.osd.as_deref(), Some("倍速 · 3.99×"));
+    assert_eq!(ctrl.session().state().speed, 3.99);
+
+    // 4. A stale gap (>1200ms after initial press) resets to a fresh 0.01x tap.
+    let stale_t = rev_t + Duration::from_millis(1300);
+    let stale = ctrl.step_speed_shortcut(-1, stale_t);
+    assert_eq!(stale.osd.as_deref(), Some("倍速 · 3.98×"));
+    assert_eq!(ctrl.session().state().speed, 3.98);
+
+    // 5. Holding SpeedDown clamps cleanly at 0.25x.
+    let mut down_t = stale_t + Duration::from_millis(450);
+    let _ = ctrl.step_speed_shortcut(-1, down_t);
+    for _ in 0..80 {
+        down_t += Duration::from_millis(30);
+        let _ = ctrl.step_speed_shortcut(-1, down_t);
+    }
+    assert_eq!(ctrl.session().state().speed, 0.25);
+}

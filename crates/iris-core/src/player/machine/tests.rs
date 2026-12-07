@@ -953,6 +953,33 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             .is_empty()
     );
 
+    // 4b. Command::SetSpeed optimistically updates state, clamps [0.25, 4.0], and rejects NaN.
+    let set_speed_ops = machine
+        .reduce_pure_command(&Command::SetSpeed(1.01))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.speed, 1.01);
+    assert_eq!(
+        set_speed_ops,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "speed".into(),
+            value: 1.01,
+        }]
+    );
+    let _ = machine
+        .reduce_pure_command(&Command::SetSpeed(9.5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.speed, 4.0);
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SetSpeed(f64::NAN))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(machine.state.speed, 4.0);
+
     // 5. Command::SubDelayBy & SetSubDelay synchronously update, clamp [-60, 60], and reject NaN.
     let sub_ops_1 = machine
         .reduce_pure_command(&Command::SubDelayBy(0.1))

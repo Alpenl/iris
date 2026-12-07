@@ -445,8 +445,10 @@ impl LayoutProbes {
 #[derive(Default)]
 pub(super) struct FitWindowState {
     pub(super) fitted_video: Option<(u64, u32, u32)>,
-    pub(super) user_resized: bool,
-    pub(super) user_moved: bool,
+    /// Unclamped user-chosen video viewport size (from manual drag resize or `LastCustom`),
+    /// preserved across video switches so clamping a tall portrait video never shrinks
+    /// subsequent landscape videos.
+    pub(super) user_desired_video_size: Option<(f32, f32)>,
     pub(super) applied_sidebar_w: f32,
     pub(super) applied_chrome_h: f32,
     pub(super) last_enabled: bool,
@@ -468,6 +470,7 @@ pub(super) struct WindowChromeState {
     pub(super) last_window_origin: Option<(f32, f32)>,
     pub(super) last_window_size: Option<(f32, f32)>,
     pub(super) last_windowed_display: Option<platform::DisplayWorkBounds>,
+    pub(super) fullscreen_exit_grace_until: Option<Instant>,
     pub(super) custom_window_bounds: Option<CustomWindowBounds>,
     pub(super) last_window_maximized: bool,
     pub(super) last_window_fullscreen: bool,
@@ -526,6 +529,7 @@ impl WindowChromeState {
             last_window_origin: initial_window.origin,
             last_window_size: has_saved_size.then_some(initial_window.size),
             last_windowed_display: None,
+            fullscreen_exit_grace_until: None,
             custom_window_bounds: has_saved_size.then_some(CustomWindowBounds {
                 origin: initial_window.origin,
                 size: initial_window.size,
@@ -740,8 +744,30 @@ impl WindowShell {
         .detach();
     }
 
+    fn in_fullscreen_exit_grace(&self) -> bool {
+        self.chrome
+            .fullscreen_exit_grace_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn effective_windowed_display(
+        &mut self,
+        window: &Window,
+        cx: &App,
+        fs: bool,
+    ) -> platform::DisplayWorkBounds {
+        let raw = active_display_work_bounds(window, cx);
+        let in_transition = fs || self.in_fullscreen_exit_grace();
+        let resolved =
+            resolve_windowed_display_bounds(raw, self.chrome.last_windowed_display, in_transition);
+        if !in_transition {
+            self.chrome.last_windowed_display = Some(raw);
+        }
+        resolved
+    }
+
     pub(super) fn record_windowed_display(&mut self, window: &Window, cx: &App) {
-        if !window.is_fullscreen() {
+        if !window.is_fullscreen() && !self.in_fullscreen_exit_grace() {
             self.chrome.last_windowed_display = Some(active_display_work_bounds(window, cx));
         }
     }
@@ -815,16 +841,12 @@ impl WindowShell {
             return;
         }
         let below_min = !current.is_valid();
-        let display = active_display_work_bounds(window, cx);
-        self.chrome.last_windowed_display = Some(display);
+        let display = self.effective_windowed_display(window, cx, false);
         let work = display.usable_work_rect();
 
         let target = if video_changed || turned_on || chrome_h_changed || below_min {
-            let desired_video = if self.chrome.fit.user_resized && !turned_on && !below_min {
-                Some((
-                    (current.w - self.chrome.fit.applied_sidebar_w).max(1.0),
-                    (current.h - self.chrome.fit.applied_chrome_h).max(1.0),
-                ))
+            let desired_video = if !turned_on && !below_min {
+                self.chrome.fit.user_desired_video_size
             } else {
                 None
             };
@@ -928,7 +950,9 @@ impl WindowShell {
                     if !current.has_positive_geometry() {
                         return;
                     }
-                    let work = active_display_work_bounds(window, cx).usable_work_rect();
+                    let work = this
+                        .effective_windowed_display(window, cx, false)
+                        .usable_work_rect();
                     let cur_vw = (current.w - cw).max(1.0);
                     let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
                     let target = WindowRect::from_fit(compute_fitted_window_rect(
@@ -953,7 +977,12 @@ impl WindowShell {
         target: WindowRect,
         cx: &mut Context<Self>,
     ) {
-        self.chrome.ignore_custom_bounds_until = Some(Instant::now() + Duration::from_millis(450));
+        let next_deadline = Instant::now() + Duration::from_millis(450);
+        self.chrome.ignore_custom_bounds_until = Some(
+            self.chrome
+                .ignore_custom_bounds_until
+                .map_or(next_deadline, |prev| prev.max(next_deadline)),
+        );
         if platform::IS_MACOS && self.chrome.fit.last_aspect_lock.is_some() {
             platform::sync_window_aspect_lock(window, None);
             self.chrome.fit.last_aspect_lock = None;
@@ -988,16 +1017,10 @@ impl WindowShell {
         if fs && self.chrome.pending_window_bounds.is_some() {
             return;
         }
-        let raw_display = active_display_work_bounds(window, cx);
-        let display =
-            resolve_windowed_display_bounds(raw_display, self.chrome.last_windowed_display, fs);
-        if !fs {
-            self.chrome.last_windowed_display = Some(raw_display);
-        }
+        let display = self.effective_windowed_display(window, cx, fs);
         let default_centered = self.default_centered_rect_for_display(display, cx);
-        let fit_video = self
-            .effective_shell_config()
-            .fit_window_to_video
+        let fit_enabled = self.effective_shell_config().fit_window_to_video;
+        let fit_video = fit_enabled
             .then(|| {
                 self.active_video_display_size()
                     .map(|video| (video, self.fit_chrome_insets(cx)))
@@ -1016,10 +1039,10 @@ impl WindowShell {
                 w: f32::from(b.size.width),
                 h: f32::from(b.size.height),
             };
-            let user_adjusted = !self.effective_shell_config().fit_window_to_video
-                || self.chrome.fit.user_resized
-                || self.chrome.fit.user_moved;
-            if user_adjusted && rect.is_valid() && !rect.approx_eq(default_centered) {
+            // When fit-to-video is enabled, `snapshot_window_state` already records genuine user
+            // moves/resizes into `custom_window_bounds`; never overwrite that with an auto-fitted
+            // or screen-height-clamped portrait rectangle.
+            if !fit_enabled && rect.is_valid() && !rect.approx_eq(default_centered) {
                 self.chrome.custom_window_bounds = Some(CustomWindowBounds::from_rect(rect));
             }
             CurrentWindowPresentation::Windowed(rect)
@@ -1034,8 +1057,7 @@ impl WindowShell {
             WindowCycleTarget::DefaultCentered(target) => {
                 self.chrome.pending_initial_fullscreen = false;
                 self.chrome.pending_initial_maximized = false;
-                self.chrome.fit.user_resized = false;
-                self.chrome.fit.user_moved = false;
+                self.chrome.fit.user_desired_video_size = None;
                 let (cw, ch) = self.fit_chrome_insets(cx);
                 self.chrome.fit.applied_sidebar_w = cw;
                 self.chrome.fit.applied_chrome_h = ch;
@@ -1051,8 +1073,12 @@ impl WindowShell {
             WindowCycleTarget::LastCustom(target) => {
                 self.chrome.pending_initial_fullscreen = false;
                 self.chrome.pending_initial_maximized = false;
-                self.chrome.fit.user_resized = true;
                 let (cw, ch) = self.fit_chrome_insets(cx);
+                self.chrome.fit.user_desired_video_size = self
+                    .chrome
+                    .custom_window_bounds
+                    .map(|c| ((c.size.0 - cw).max(1.0), (c.size.1 - ch).max(1.0)))
+                    .or(Some(((target.w - cw).max(1.0), (target.h - ch).max(1.0))));
                 self.chrome.fit.applied_sidebar_w = cw;
                 self.chrome.fit.applied_chrome_h = ch;
                 if fs {
@@ -1094,8 +1120,7 @@ impl WindowShell {
             && !self.chrome.pending_initial_fullscreen
             && !self.chrome.pending_initial_maximized
         {
-            let display = active_display_work_bounds(window, cx);
-            self.chrome.last_windowed_display = Some(display);
+            let display = self.effective_windowed_display(window, cx, false);
             let default_centered = self.default_centered_rect_for_display(display, cx);
             let b = window.bounds();
             let rect = WindowRect {
@@ -1110,6 +1135,7 @@ impl WindowShell {
                 self.chrome.last_window_size = Some((rect.w, rect.h));
                 self.chrome.last_window_origin = Some((rect.x, rect.y));
                 let programmatic = self.chrome.pending_window_bounds.is_some()
+                    || self.in_fullscreen_exit_grace()
                     || self
                         .chrome
                         .ignore_custom_bounds_until
@@ -1122,15 +1148,14 @@ impl WindowShell {
                         (px - rect.x).abs() > 2.0 || (py - rect.y).abs() > 2.0
                     });
                     if size_changed {
-                        self.chrome.fit.user_resized = true;
+                        let (cw, ch) = self.fit_chrome_insets(cx);
+                        self.chrome.fit.user_desired_video_size =
+                            Some(((rect.w - cw).max(1.0), (rect.h - ch).max(1.0)));
                         user_resized_now = true;
                     }
-                    if origin_changed {
-                        self.chrome.fit.user_moved = true;
-                    }
                     let user_adjusted = !self.effective_shell_config().fit_window_to_video
-                        || self.chrome.fit.user_resized
-                        || self.chrome.fit.user_moved;
+                        || size_changed
+                        || origin_changed;
                     if user_adjusted && !rect.approx_eq(default_centered) {
                         self.chrome.custom_window_bounds =
                             Some(CustomWindowBounds::from_rect(rect));
@@ -1215,9 +1240,14 @@ impl WindowShell {
             self.sync_macos_traffic_lights(window, cx);
         }
         if fs {
+            self.chrome.fullscreen_exit_grace_until = None;
             self.arm_chrome_hide(cx);
             self.sync_window_fit(window, cx);
         } else {
+            // Keep pre-fullscreen desktop work bounds authoritative across macOS Space exit
+            // frames where `NSScreen.visibleFrame` still briefly omits the Dock.
+            self.chrome.fullscreen_exit_grace_until =
+                Some(Instant::now() + Duration::from_millis(800));
             let pending = self.chrome.pending_window_bounds.take();
             if self.auto_hide_chrome_active() && self.chrome.chrome_visible {
                 self.arm_chrome_hide(cx);
@@ -1225,8 +1255,7 @@ impl WindowShell {
             if let Some(pending) = pending {
                 let target = match pending {
                     PendingWindowBounds::DefaultCentered => {
-                        let display = active_display_work_bounds(window, cx);
-                        self.chrome.last_windowed_display = Some(display);
+                        let display = self.effective_windowed_display(window, cx, true);
                         self.default_centered_rect_for_display(display, cx)
                     }
                     PendingWindowBounds::Exact(rect) => rect,
@@ -1939,5 +1968,37 @@ mod tests {
         assert!(recovered.is_valid());
         assert_eq!(recovered.w, 1280.);
         assert_eq!(recovered.h, 720.);
+
+        // 4. Portrait LastCustom height-clamping must NOT shrink subsequent landscape videos
+        //    when the unclamped user_desired_video_size (1000×563) is preserved across switches.
+        let desired_custom = (1000., 563.);
+        let portrait_clamped = WindowRect::from_fit(compute_fitted_window_rect(
+            (720., 1280.),
+            Some(desired_custom),
+            (0., 0.),
+            desktop.usable_work_rect(),
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::KeepCenter(
+                WindowRect {
+                    x: 79.,
+                    y: 118.,
+                    w: 1000.,
+                    h: 563.,
+                }
+                .to_fit(),
+            ),
+        ));
+        assert_eq!((portrait_clamped.w, portrait_clamped.h), (480., 846.));
+        // Switching back to 16:9 reuses unclamped `desired_custom` (1000×563), NOT clamped 480×846!
+        let restored_landscape = WindowRect::from_fit(compute_fitted_window_rect(
+            (1280., 720.),
+            Some(desired_custom),
+            (0., 0.),
+            desktop.usable_work_rect(),
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::KeepCenter(portrait_clamped.to_fit()),
+        ));
+        assert!((restored_landscape.w - 1000.).abs() <= 1.0);
+        assert!((restored_landscape.h - 563.).abs() <= 1.0);
     }
 }

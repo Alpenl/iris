@@ -147,12 +147,23 @@ impl WindowShell {
     }
 
     pub(super) fn speed_down(&mut self, _: &SpeedDown, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_speed(-1);
+        let out = self
+            .app
+            .playback_mut()
+            .step_speed_shortcut(-1, Instant::now());
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn speed_up(&mut self, _: &SpeedUp, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_speed(1);
+        let out = self
+            .app
+            .playback_mut()
+            .step_speed_shortcut(1, Instant::now());
+        self.apply_playback_action(out, cx);
+    }
+
+    pub(super) fn step_speed_fine(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let out = self.app.playback_mut().step_speed_fine(direction);
         self.apply_playback_action(out, cx);
     }
 
