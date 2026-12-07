@@ -1,0 +1,82 @@
+{
+  "id": "community.gdrive",
+  "name": "Google Drive",
+  "version": "0.0.20",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Community",
+  "description": "支持多账号同时登录的 Google Drive 云端媒体源（桌面一键 PKCE、手动回调粘贴、TV 设备验证码、Refresh/rclone/Access Token 导入，支持共享云端硬盘、远程搜索、外挂字幕与 Range 直连串流）。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "media_source",
+    "net_http",
+    "secrets",
+    "ui_modal",
+    "notifications"
+  ],
+  "network": {
+    "net_public": false,
+    "net_hosts": [
+      {
+        "host": "accounts.google.com",
+        "schemes": ["https"],
+        "ports": [443]
+      },
+      {
+        "host": "oauth2.googleapis.com",
+        "schemes": ["https"],
+        "ports": [443]
+      },
+      {
+        "host": "www.googleapis.com",
+        "schemes": ["https"],
+        "ports": [443]
+      },
+      {
+        "host": "*.googleusercontent.com",
+        "schemes": ["https"],
+        "ports": [443]
+      },
+      {
+        "host": "drive.usercontent.google.com",
+        "schemes": ["https"],
+        "ports": [443]
+      },
+      {
+        "host": "www.google.com",
+        "schemes": ["https"],
+        "ports": [443]
+      }
+    ],
+    "public_ports": [],
+    "tcp_targets": []
+  },
+  "settings_command_id": "manage_accounts",
+  "source_provider": {
+    "label": "Google Drive",
+    "add_command_id": "add_account"
+  },
+  "commands": [
+    {
+      "id": "add_account",
+      "title": "添加 Google Drive 账号…",
+      "subtitle": "通过浏览器一键 PKCE、回调粘贴、设备验证码或令牌导入登录 Google Drive"
+    },
+    {
+      "id": "manage_accounts",
+      "title": "管理 Google Drive 账号…",
+      "subtitle": "查看、切换、重新授权或移除已登录的 Google Drive 账号"
+    }
+  ],
+  "sources": [],
+  "url_patterns": [],
+  "sensitive_keys": [
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "code_verifier",
+    "device_code",
+    "authorization"
+  ],
+  "subscribe_events": []
+}
