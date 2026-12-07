@@ -6,6 +6,22 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.17] — 2026-12-07
+
+### Added
+- **Fit Window to Video & Interactive Aspect-Ratio Lock (#155, PR #166)**:
+  - Resizes windowed video playback to match the active video's display dimensions (`1:1` logical pixels, swapping width/height on `90°` / `270°` rotation, clamped within usable display work area including macOS menu bar/Dock and Windows taskbar and above `480×300` min size) with `<= 1pt` aspect accuracy and zero letterbox bars.
+  - Added native interactive resize aspect-ratio locking on macOS (`NSWindow.contentAspectRatio` when chrome-free + gentle post-drag settle when docked chrome is open) and Windows (`WM_SIZING` across all 8 resize edges accounting for DWM frame borders and non-video chrome).
+  - Added Option-A sidebar width coordination (widening/narrowing the window by sidebar width to keep the video viewport anchored and bar-free), user-resized area preservation across video switches, and video-fitted `Enter` Default Centered sizing.
+  - Added `Settings.fit_window_to_video` (`auto` / `on` / `off`, under **Settings → Appearance → Layout & Overlays**) and `UiShellSpec.fit_window_to_video` (enabled by default in `Minimal` and `example.slate-minimal`), with deterministic rebuild of official Wasm plugins.
+
+### Performance & CI
+- **Phase-2 Release & Checks Pipeline Speedup (PR #165)**:
+  - Switched Cargo cache keys to external-dependency-only hashes (`scripts/ci-deps-hash.py`) and read-only tag caches (`actions/cache/restore` + `refs/heads/main`-only `actions/cache/save`) to eliminate 10 GiB cache eviction thrashing across version bumps.
+  - Parallelized `rust-source` with per-target `compile-*` jobs (`package.py --defer-rust-source` + pre-signing fail-closed `--finalize-unsigned --resume --reuse-rust`), removed `cargo-deny` from compile runners, split the 3-platform `compile -> package` barrier into per-target OS-scoped reusable workflows (`release-compile.yml`, `release-package.yml`), and deduplicated `rust-corresponding-source.tar.gz` artifact uploads while retaining full `SHA256SUMS` verification.
+
+---
+
 ## [v0.0.16] — 2026-12-07
 
 ### Security & Hardening
