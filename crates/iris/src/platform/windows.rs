@@ -100,8 +100,42 @@ pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _title
 
 pub(crate) fn sync_app_menus() {}
 
+/// Returns whether the live Win32 cursor currently lies within `window`'s visible client
+/// bounds (covering the GPUI viewport, `WindowControlArea` caption buttons, and 4px `HTTOP`
+/// edge without invisible DWM shadow margins) and is not obscured by another window.
 pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
-    window.is_window_hovered()
+    let Some(hwnd) = hwnd(window) else {
+        return window.is_window_hovered();
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return window.is_window_hovered();
+        }
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return window.is_window_hovered();
+        }
+        let mut tl = POINT {
+            x: client.left,
+            y: client.top,
+        };
+        let mut br = POINT {
+            x: client.right,
+            y: client.bottom,
+        };
+        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
+            return window.is_window_hovered();
+        }
+        if cursor.x < tl.x || cursor.x >= br.x || cursor.y < tl.y || cursor.y >= br.y {
+            return false;
+        }
+        let hit = WindowFromPoint(cursor);
+        hit == hwnd || (!hit.0.is_null() && GetAncestor(hit, GA_ROOT) == hwnd)
+    }
 }
 
 #[link(name = "dwmapi")]

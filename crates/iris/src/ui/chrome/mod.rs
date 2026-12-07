@@ -17,7 +17,7 @@ use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 pub(super) use self::pointer::render_top_pill;
-use self::shell::should_poll_macos_titlebar_hover;
+use self::shell::should_poll_titlebar_hover;
 pub(in crate::ui) use self::shell::{
     AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
     compute_dock_available_width,
@@ -1275,7 +1275,10 @@ impl WindowShell {
     pub(super) fn sync_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fs = window.is_fullscreen();
         if fs == self.chrome.fullscreen {
-            if !platform::IS_MACOS && !window.is_window_hovered() {
+            if !platform::IS_MACOS
+                && !window.is_window_hovered()
+                && !platform::is_cursor_inside_window(window)
+            {
                 self.on_window_pointer_exit(window, cx);
             }
             return;
@@ -1408,18 +1411,14 @@ impl WindowShell {
         self.wake_cursor(cx);
     }
 
-    pub(in crate::ui) fn macos_titlebar_hover_poll_active(&self) -> bool {
-        should_poll_macos_titlebar_hover(
-            platform::IS_MACOS,
-            self.shell_presentation(),
-            self.chrome.titlebar_hover,
-        )
+    pub(in crate::ui) fn titlebar_hover_poll_active(&self) -> bool {
+        should_poll_titlebar_hover(self.shell_presentation(), self.chrome.titlebar_hover)
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
         let needs_timer = (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
             || (self.chrome.fullscreen && self.chrome.cursor_visible)
-            || self.macos_titlebar_hover_poll_active();
+            || self.titlebar_hover_poll_active();
         if needs_timer && !self.chrome.hide_armed {
             self.chrome.hide_armed = true;
             let window_handle = self.window_handle;
@@ -1444,11 +1443,10 @@ impl WindowShell {
     }
 
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
-        if platform::IS_MACOS
-            && (self.chrome.mouse_pos.is_some()
-                || self.chrome.titlebar_hover
-                || self.catalog_ui.hovered_queue_row.is_some()
-                || self.catalog_ui.hovered_recent_row.is_some())
+        if (self.chrome.mouse_pos.is_some()
+            || self.chrome.titlebar_hover
+            || self.catalog_ui.hovered_queue_row.is_some()
+            || self.catalog_ui.hovered_recent_row.is_some())
             && !platform::is_cursor_inside_window(window)
         {
             self.on_window_pointer_exit(window, cx);
@@ -1556,7 +1554,7 @@ impl WindowShell {
             }
         }
 
-        if self.macos_titlebar_hover_poll_active() {
+        if self.titlebar_hover_poll_active() {
             schedule(Duration::from_millis(120));
         }
 
