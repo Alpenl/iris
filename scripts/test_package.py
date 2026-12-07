@@ -1721,6 +1721,16 @@ class GuestPolicyDriftTests(unittest.TestCase):
             payload = root / "Iris.app"
             package.stage_payload(payload, built, False, "0.0.6")
             plist = plistlib.loads((payload / "Contents/Info.plist").read_bytes())
+            self.assertEqual(plist["CFBundleIconFile"], "AppIcon")
+            bundled_icon = payload / "Contents/Resources/AppIcon.icns"
+            self.assertTrue(bundled_icon.is_file())
+            self.assertEqual(bundled_icon.read_bytes(), (package.ROOT / "Resources/AppIcon.icns").read_bytes())
+            # Compliance tree must copy cleanly beside AppIcon.icns inside Contents/Resources/.
+            notices = root / "notices"
+            notices.mkdir()
+            (notices / "LICENSE-MIT").write_text("mit\n", encoding="utf-8")
+            shutil.copytree(notices, payload / "Contents/Resources/compliance")
+            self.assertTrue((payload / "Contents/Resources/compliance/LICENSE-MIT").is_file())
             doc_types = plist["CFBundleDocumentTypes"]
             utis = [u for entry in doc_types for u in entry.get("LSItemContentTypes", [])]
             exts = [e for entry in doc_types for e in entry.get("CFBundleTypeExtensions", [])]
@@ -1729,6 +1739,170 @@ class GuestPolicyDriftTests(unittest.TestCase):
             self.assertIn("mkv", exts)
             self.assertIn("heic", exts)
             self.assertIn("flac", exts)
+
+    def test_macos_stage_payload_fails_closed_when_app_icon_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            built = root / "iris-bin"
+            built.write_bytes(b"mach-o")
+            payload = root / "Iris.app"
+            with patch.object(package, "ROOT", root):
+                with self.assertRaisesRegex(RuntimeError, "macOS application icon missing"):
+                    package.stage_payload(payload, built, False, "0.0.6")
+
+    def test_app_icons_are_valid_transparent_rgba_multi_resolution_assets(self):
+        import struct
+
+        inputs = package.application_inputs()
+        self.assertIn("Resources/AppIcon.icns", inputs)
+        self.assertIn("crates/iris/app.ico", inputs)
+
+        def parse_png_ihdr(data):
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            ihdr_len, ihdr_tag = struct.unpack_from(">I4s", data, 8)
+            self.assertEqual((ihdr_len, ihdr_tag), (13, b"IHDR"))
+            width, height, bit_depth, color_type = struct.unpack_from(">IIBB", data, 16)
+            return width, height, bit_depth, color_type
+
+        # Verify macOS Resources/AppIcon.icns binary structure, TOC, and 16..1024 RGBA PNGs.
+        icns_path = package.ROOT / "Resources/AppIcon.icns"
+        raw = icns_path.read_bytes()
+        magic, total_len = struct.unpack_from(">4sI", raw, 0)
+        self.assertEqual(magic, b"icns")
+        self.assertEqual(total_len, len(raw))
+        pos = 8
+        toc_entries = None
+        seen_chunks = []
+        chunk_sizes = {}
+        while pos < len(raw):
+            tag, clen = struct.unpack_from(">4sI", raw, pos)
+            self.assertGreaterEqual(clen, 8)
+            self.assertLessEqual(pos + clen, len(raw))
+            body = raw[pos + 8:pos + clen]
+            if tag == b"TOC ":
+                self.assertEqual(len(body) % 8, 0)
+                toc_entries = [
+                    struct.unpack_from(">4sI", body, off)
+                    for off in range(0, len(body), 8)
+                ]
+            else:
+                seen_chunks.append((tag, clen))
+                w, h, bit_depth, color_type = parse_png_ihdr(body)
+                self.assertEqual((w, h, bit_depth, color_type), (w, w, 8, 6))
+                chunk_sizes[tag] = w
+            pos += clen
+        self.assertEqual(pos, len(raw))
+        self.assertEqual(toc_entries, seen_chunks)
+        expected_icns = {
+            b"icp4": 16,
+            b"ic11": 32,
+            b"icp5": 32,
+            b"ic12": 64,
+            b"ic07": 128,
+            b"ic13": 256,
+            b"ic08": 256,
+            b"ic14": 512,
+            b"ic09": 512,
+            b"ic10": 1024,
+        }
+        self.assertEqual(chunk_sizes, expected_icns)
+
+        if sys.platform == "darwin":
+            with tempfile.TemporaryDirectory() as directory:
+                iconset = Path(directory) / "AppIcon.iconset"
+                subprocess.run(
+                    ["/usr/bin/iconutil", "-c", "iconset", str(icns_path), "-o", str(iconset)],
+                    check=True,
+                    capture_output=True,
+                )
+                extracted = sorted(p.name for p in iconset.glob("*.png"))
+                self.assertIn("icon_16x16.png", extracted)
+                self.assertIn("icon_512x512@2x.png", extracted)
+
+        # Verify Windows crates/iris/app.ico binary structure and 16..256 RGBA PNGs.
+        ico_raw = (package.ROOT / "crates/iris/app.ico").read_bytes()
+        reserved, ico_type, count = struct.unpack_from("<HHH", ico_raw, 0)
+        self.assertEqual((reserved, ico_type), (0, 1))
+        ico_sizes = []
+        for idx in range(count):
+            w_b, h_b, _pal, _res, _planes, bpp, sz, off = struct.unpack_from("<BBBBHHII", ico_raw, 6 + idx * 16)
+            dim = 256 if w_b == 0 else w_b
+            self.assertEqual(w_b, h_b)
+            self.assertEqual(bpp, 32)
+            chunk = ico_raw[off:off + sz]
+            w, h, bit_depth, color_type = parse_png_ihdr(chunk)
+            self.assertEqual((w, h, bit_depth, color_type), (dim, dim, 8, 6))
+            ico_sizes.append(dim)
+        self.assertEqual(ico_sizes, [16, 24, 32, 48, 64, 128, 256])
+
+    def test_macos_delta_upgrade_adds_app_icon_and_updates_info_plist(self):
+        import plistlib
+
+        delta_spec = spec_from_file_location("build_delta_icon_test", RELEASE_DIR / "build-delta.py")
+        delta_mod = module_from_spec(delta_spec)
+        delta_spec.loader.exec_module(delta_mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Include an incompressible unchanged dylib (like real libmpv/FFmpeg) so delta is smaller than full.
+            unchanged_dylib = hashlib.sha512(b"fake-dylib-seed").digest()
+            dylib_chunks = bytearray()
+            block = unchanged_dylib
+            while len(dylib_chunks) < 1_500_000:
+                block = hashlib.sha512(block).digest()
+                dylib_chunks.extend(block)
+            dylib_bytes = bytes(dylib_chunks)
+
+            # Construct a v0.0.19-like macOS bundle without AppIcon.icns or CFBundleIconFile.
+            old_stage = root / "old"
+            old_app = old_stage / "Iris.app"
+            (old_app / "Contents/MacOS").mkdir(parents=True)
+            (old_app / "Contents/Frameworks").mkdir(parents=True)
+            (old_app / "Contents/Resources/compliance").mkdir(parents=True)
+            (old_app / "Contents/MacOS/iris").write_bytes(b"mach-o-binary-" * 8000)
+            (old_app / "Contents/Frameworks/libmpv.2.dylib").write_bytes(dylib_bytes)
+            (old_app / "Contents/Resources/compliance/LICENSE-MIT").write_text("mit\n", encoding="utf-8")
+            with (old_app / "Contents/Info.plist").open("wb") as fh:
+                plistlib.dump({"CFBundleExecutable": "iris", "CFBundleShortVersionString": "0.0.19"}, fh)
+
+            # Construct the new bundle via stage_payload().
+            new_stage = root / "new"
+            new_app = new_stage / "Iris.app"
+            built = root / "iris-new"
+            built.write_bytes(b"mach-o-binary-" * 8000 + b"v20")
+            package.stage_payload(new_app, built, False, "0.0.20")
+            (new_app / "Contents/Frameworks/libmpv.2.dylib").write_bytes(dylib_bytes)
+            (new_app / "Contents/Resources/compliance").mkdir()
+            (new_app / "Contents/Resources/compliance/LICENSE-MIT").write_text("mit\n", encoding="utf-8")
+
+            def pack_zip(stage_dir, zip_path):
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for item in sorted(stage_dir.rglob("*")):
+                        if item.is_file():
+                            zf.write(item, item.relative_to(stage_dir))
+
+            old_zip = root / "Iris-0.0.19-macos-arm64.zip"
+            new_zip = root / "Iris-0.0.20-macos-arm64.zip"
+            delta_zip = root / "Iris-0.0.20-macos-arm64-from-0.0.19.delta.zip"
+            pack_zip(old_stage, old_zip)
+            pack_zip(new_stage, new_zip)
+
+            meta = delta_mod.build_delta_archive(
+                old_zip,
+                new_zip,
+                delta_zip,
+                "0.0.19",
+                "0.0.20",
+                "macos-arm64",
+                max_ratio=1.0,
+            )
+            self.assertIsNotNone(meta)
+            with zipfile.ZipFile(delta_zip, "r") as zf:
+                manifest = json.loads(zf.read("delta-manifest.json").decode("utf-8"))
+            by_path = {entry["path"]: entry for entry in manifest["entries"]}
+            self.assertEqual(by_path["Contents/Resources/AppIcon.icns"]["op"], "replace")
+            self.assertEqual(by_path["Contents/Info.plist"]["op"], "replace")
+            self.assertEqual(by_path["Contents/Resources/compliance/LICENSE-MIT"]["op"], "copy")
 
 
 class MediaFixtureScriptTests(unittest.TestCase):
