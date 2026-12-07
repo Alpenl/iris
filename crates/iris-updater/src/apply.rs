@@ -2,9 +2,9 @@
 //! and staging, quarantine clearing, and detached in-place self-replacement.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -14,15 +14,19 @@ use iris_base::rt::CancelToken;
 use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 
+use super::delta::{
+    DeltaReconstructExpectation, reconstruct_from_delta_zip, sanitize_delete_rel_path,
+};
 use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
+#[cfg(unix)]
+use super::validate_relative_symlink_target;
 use super::{
-    FallbackReason, ReleaseAssetSpec, ReleaseUpdateInfo, StagedUpdate, TargetAssetKind,
-    UpdaterErrorKind, parse_semver,
+    DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, ReleaseAssetSpec,
+    ReleaseDeltaSpec, ReleaseUpdateInfo, StageError, StagedUpdate, TargetAssetKind,
+    UpdaterErrorKind, parse_semver, probe_dir_writable, validate_relative_zip_path,
 };
 
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ZIP_ENTRIES: usize = 4096;
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 const MACOS_WAIT_TICKS: u32 = 150; // 150 x 100 ms = 15 seconds.
@@ -148,9 +152,36 @@ try {
         Copy-TreeLiteral $env:IRIS_UPD_DST $backupDir
       }
       $backedUp = $true
-      Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+      if ($env:IRIS_UPD_MODE -eq 'dir_delta') {
+        if ($env:IRIS_UPD_DELETE_LIST -and (Test-Path -LiteralPath $env:IRIS_UPD_DELETE_LIST)) {
+          $dstFull = [System.IO.Path]::GetFullPath($env:IRIS_UPD_DST).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+          Get-Content -LiteralPath $env:IRIS_UPD_DELETE_LIST -Encoding UTF8 | ForEach-Object {
+            $rel = $_.Trim()
+            if (-not $rel) { return }
+            $norm = $rel.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+            $lc = $norm.ToLowerInvariant()
+            if ($lc -eq 'unins000.exe' -or $lc -eq 'unins000.dat' -or $lc -eq 'unins001.exe' -or $lc -eq 'unins001.dat') { return }
+            $cand = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($env:IRIS_UPD_DST, $norm))
+            if ($cand.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+              [System.IO.File]::SetAttributes($cand, [System.IO.FileAttributes]::Normal)
+              Remove-Item -LiteralPath $cand -Force
+            }
+          }
+        }
+      } else {
+        Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
+          ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+      }
       Copy-TreeLiteral $env:IRIS_UPD_SRC $env:IRIS_UPD_DST
+      if ($env:IRIS_UPD_MODE -eq 'dir_delta' -and $env:IRIS_UPD_VERSION) {
+        try {
+          $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1'
+          if (Test-Path -LiteralPath $uninstKey) {
+            Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayVersion' -Value $env:IRIS_UPD_VERSION
+            Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayName' -Value ('Iris version ' + $env:IRIS_UPD_VERSION)
+          }
+        } catch { }
+      }
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     } catch {
       if (Test-Path -LiteralPath $backupDir) {
@@ -228,43 +259,6 @@ impl std::fmt::Display for RelaunchError {
 
 impl std::error::Error for RelaunchError {}
 
-#[derive(Debug)]
-enum StageError {
-    HttpStatus(u16),
-    ArchiveTooLarge,
-    Cancelled,
-    Timeout,
-    SizeMismatch { expected: u64, actual: u64 },
-    Sha256Mismatch { expected: String, actual: String },
-    InvalidArchive(String),
-    CodeSignatureInvalid,
-}
-
-impl std::fmt::Display for StageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::HttpStatus(code) => write!(f, "download returned HTTP {code}"),
-            Self::ArchiveTooLarge => f.write_str("update archive exceeds 256 MiB safety limit"),
-            Self::Cancelled => f.write_str("download cancelled"),
-            Self::Timeout => f.write_str("update download timed out"),
-            Self::SizeMismatch { expected, actual } => write!(
-                f,
-                "update archive size mismatch (expected {expected} B, got {actual} B)"
-            ),
-            Self::Sha256Mismatch { expected, actual } => write!(
-                f,
-                "update archive SHA-256 mismatch (expected {expected}, got {actual})"
-            ),
-            Self::InvalidArchive(detail) => f.write_str(detail),
-            Self::CodeSignatureInvalid => {
-                f.write_str("updated Iris.app code signature verification failed")
-            }
-        }
-    }
-}
-
-impl std::error::Error for StageError {}
-
 pub(super) fn classify_download_error(err: &anyhow::Error) -> UpdaterErrorKind {
     if let Some(stage) = err.downcast_ref::<StageError>() {
         return match stage {
@@ -307,6 +301,10 @@ struct ReadyMarker {
     sha256: String,
     kind: TargetAssetKind,
     payload_rel: String,
+    #[serde(default)]
+    used_delta: bool,
+    #[serde(default)]
+    deleted_rel_paths: Vec<String>,
 }
 
 /// Inspects `std::env::current_exe()` to determine whether Iris can replace itself in place.
@@ -395,18 +393,6 @@ pub(super) fn find_enclosing_mac_app_bundle(exe: &Path) -> Option<PathBuf> {
     Some(bundle.to_path_buf())
 }
 
-fn probe_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".iris-upd-probe-{}", std::process::id()));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 /// Removes stale `<updates_root>/v*` directories whose version is `<= current_version`
 /// (along with any partial downloads staged inside them).
 pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
@@ -462,6 +448,8 @@ pub(super) fn download_and_stage_update(
                 kind: asset.kind,
                 staging_dir: stage_dir,
                 payload_path: existing_payload,
+                used_delta: marker.used_delta,
+                deleted_rel_paths: marker.deleted_rel_paths,
             });
         }
     }
@@ -503,7 +491,7 @@ pub(super) fn download_and_stage_update(
             let _ = fs::remove_file(&archive_path);
             "extracted/Iris.app".to_owned()
         }
-        TargetAssetKind::WindowsPortableZip => {
+        TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta => {
             let extract_dir = stage_dir.join("extracted");
             fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
             let rel = stage_windows_portable_zip(&archive_path, &extract_dir)?;
@@ -517,6 +505,8 @@ pub(super) fn download_and_stage_update(
         sha256: expected_sha,
         kind: asset.kind,
         payload_rel: payload_rel.clone(),
+        used_delta: false,
+        deleted_rel_paths: Vec::new(),
     };
     iris_base::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
         .context("failed to write update ready marker")?;
@@ -529,6 +519,181 @@ pub(super) fn download_and_stage_update(
         kind: asset.kind,
         staging_dir: stage_dir,
         payload_path,
+        used_delta: false,
+        deleted_rel_paths: Vec::new(),
+    })
+}
+
+/// Downloads a signed `.delta.zip`, verifies its SHA-256, reconstructs the full target app tree
+/// against `install_target`'s existing files, verifies every file's SHA-256, canonical tree digest,
+/// and platform executable/code-signature invariants, and writes `ready.json`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn download_and_stage_delta_update(
+    updates_root: &Path,
+    install_target: &InstallTargetKind,
+    current_version: &str,
+    info: &ReleaseUpdateInfo,
+    delta: &ReleaseDeltaSpec,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<StagedUpdate> {
+    let expected_delta_sha = normalize_sha256_hex(&delta.sha256).ok_or_else(|| {
+        StageError::InvalidArchive("delta update missing valid SHA-256 digest".into())
+    })?;
+    let expected_tree_sha = normalize_sha256_hex(&delta.target_tree_sha256).ok_or_else(|| {
+        StageError::InvalidArchive("delta update missing valid target tree SHA-256 digest".into())
+    })?;
+    if !is_safe_single_filename(&delta.name) {
+        return Err(StageError::InvalidArchive("invalid delta update filename".into()).into());
+    }
+    let (base_dir, root_dir, staged_kind, payload_rel) = match (install_target, delta.target_kind) {
+        (InstallTargetKind::MacAppBundle { app_bundle }, DeltaTargetKind::MacAppZip) => (
+            app_bundle.as_path(),
+            "Iris.app",
+            TargetAssetKind::MacAppZip,
+            "extracted/Iris.app",
+        ),
+        (
+            InstallTargetKind::WindowsPortableDir { app_dir, .. }
+            | InstallTargetKind::WindowsInnoInstaller { app_dir, .. },
+            DeltaTargetKind::WindowsDir,
+        ) => (
+            app_dir.as_path(),
+            "Iris",
+            TargetAssetKind::WindowsDirDelta,
+            "extracted/Iris",
+        ),
+        _ => {
+            return Err(StageError::InvalidArchive(
+                "delta target kind does not match local installation layout".into(),
+            )
+            .into());
+        }
+    };
+
+    let stage_dir = updates_root.join(format!("v{}", info.version));
+    let marker_path = stage_dir.join("ready.json");
+    if let Ok(marker_bytes) = fs::read(&marker_path)
+        && let Ok(marker) = serde_json::from_slice::<ReadyMarker>(&marker_bytes)
+        && marker.version == info.version
+        && marker.sha256 == expected_tree_sha
+        && marker.kind == staged_kind
+        && marker.used_delta
+    {
+        let existing_payload = stage_dir.join(&marker.payload_rel);
+        if existing_payload.exists() {
+            return Ok(StagedUpdate {
+                version: info.version.clone(),
+                tag: info.tag.clone(),
+                html_url: info.html_url.clone(),
+                kind: staged_kind,
+                staging_dir: stage_dir,
+                payload_path: existing_payload,
+                used_delta: true,
+                deleted_rel_paths: marker.deleted_rel_paths,
+            });
+        }
+    }
+
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    fs::create_dir_all(&stage_dir).context("failed to create delta update staging directory")?;
+
+    let archive_path = stage_dir.join(&delta.name);
+    let part_path = stage_dir.join(format!("{}.part", delta.name));
+    let _ = fs::remove_file(&part_path);
+
+    let download_res = stream_download_verified(
+        &delta.url,
+        &part_path,
+        &expected_delta_sha,
+        Some(delta.size),
+        allow_loopback_http,
+        cancel,
+        on_progress,
+    );
+    if let Err(err) = download_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+    iris_base::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
+        .context("failed to rename verified delta update package")?;
+
+    let extract_dir = stage_dir.join("extracted");
+    fs::create_dir_all(&extract_dir).context("failed to create delta extraction directory")?;
+    let deleted_rel_paths = reconstruct_from_delta_zip(
+        &archive_path,
+        base_dir,
+        &extract_dir,
+        &DeltaReconstructExpectation {
+            from_version: current_version,
+            to_version: &info.version,
+            platform: &delta.platform,
+            root_dir,
+            target_tree_sha256: &expected_tree_sha,
+        },
+    )?;
+    let _ = fs::remove_file(&archive_path);
+
+    let payload_path = stage_dir.join(payload_rel);
+    match staged_kind {
+        TargetAssetKind::MacAppZip => {
+            verify_staged_macos_bundle(&payload_path)?;
+        }
+        TargetAssetKind::WindowsDirDelta => {
+            let exe = payload_path.join("iris.exe");
+            if !exe.is_file() {
+                return Err(StageError::InvalidArchive(
+                    "reconstructed Windows delta directory is missing iris.exe".into(),
+                )
+                .into());
+            }
+            verify_pe_executable_magic(&exe)?;
+            // Persist sanitized delete list for the detached PowerShell swapper.
+            let mut sanitized = Vec::with_capacity(deleted_rel_paths.len());
+            for rel in &deleted_rel_paths {
+                if sanitize_delete_rel_path(rel).is_none() {
+                    return Err(StageError::InvalidArchive(format!(
+                        "invalid delete path in staged delta: {rel}"
+                    ))
+                    .into());
+                }
+                sanitized.push(rel.as_str());
+            }
+            if !sanitized.is_empty() {
+                let delete_list_path = stage_dir.join("delete-list.txt");
+                iris_base::fs_util::atomic_write(
+                    &delete_list_path,
+                    format!("{}\n", sanitized.join("\n")).into_bytes(),
+                )
+                .context("failed to write delta delete list")?;
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let marker = ReadyMarker {
+        version: info.version.clone(),
+        sha256: expected_tree_sha,
+        kind: staged_kind,
+        payload_rel: payload_rel.to_owned(),
+        used_delta: true,
+        deleted_rel_paths: deleted_rel_paths.clone(),
+    };
+    iris_base::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
+        .context("failed to write delta update ready marker")?;
+
+    Ok(StagedUpdate {
+        version: info.version.clone(),
+        tag: info.tag.clone(),
+        html_url: info.html_url.clone(),
+        kind: staged_kind,
+        staging_dir: stage_dir,
+        payload_path,
+        used_delta: true,
+        deleted_rel_paths,
     })
 }
 
@@ -721,6 +886,10 @@ fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     }
 
     let app_bundle = extract_dir.join("Iris.app");
+    verify_staged_macos_bundle(&app_bundle)
+}
+
+fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     let macos_bin = app_bundle.join("Contents/MacOS/iris");
     if !macos_bin.is_file() {
         return Err(StageError::InvalidArchive(
@@ -733,14 +902,14 @@ fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     if cfg!(target_os = "macos") {
         let _ = Command::new("/usr/bin/xattr")
             .arg("-cr")
-            .arg(&app_bundle)
+            .arg(app_bundle)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         let verify = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
-            .arg(&app_bundle)
+            .arg(app_bundle)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -825,69 +994,6 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
     Ok(())
 }
 
-fn validate_relative_zip_path(raw: &str) -> Result<PathBuf> {
-    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
-        return Err(StageError::InvalidArchive(format!("unsafe ZIP entry path: {raw}")).into());
-    }
-    let mut clean = PathBuf::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::Normal(seg) => {
-                if seg.is_empty() {
-                    return Err(StageError::InvalidArchive(format!(
-                        "empty ZIP path segment: {raw}"
-                    ))
-                    .into());
-                }
-                clean.push(seg);
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(StageError::InvalidArchive(format!(
-                    "out-of-bounds ZIP entry path: {raw}"
-                ))
-                .into());
-            }
-        }
-    }
-    Ok(clean)
-}
-
-#[cfg(unix)]
-fn validate_relative_symlink_target(entry_rel: &Path, raw_target: &str) -> Result<PathBuf> {
-    if raw_target.is_empty()
-        || raw_target.contains('\0')
-        || raw_target.contains('\\')
-        || Path::new(raw_target).is_absolute()
-    {
-        return Err(
-            StageError::InvalidArchive(format!("unsafe symlink target: {raw_target}")).into(),
-        );
-    }
-    let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
-    for comp in Path::new(raw_target).components() {
-        match comp {
-            Component::Normal(seg) => resolved.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !resolved.pop() {
-                    return Err(StageError::InvalidArchive(format!(
-                        "symlink escapes extraction root: {raw_target}"
-                    ))
-                    .into());
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(StageError::InvalidArchive(format!(
-                    "invalid symlink target prefix: {raw_target}"
-                ))
-                .into());
-            }
-        }
-    }
-    Ok(PathBuf::from(raw_target))
-}
-
 fn is_safe_single_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 160
@@ -916,18 +1022,24 @@ pub fn spawn_in_place_relaunch(
                 true,
             )
         }
-        InstallTargetKind::WindowsInnoInstaller { app_dir, exe_path } => {
-            if staged.kind != TargetAssetKind::WindowsSetupExe || !staged.payload_path.is_file() {
-                return Err(RelaunchError::MissingOrMismatchedWindowsSetupPayload.into());
+        InstallTargetKind::WindowsInnoInstaller { app_dir, exe_path } => match staged.kind {
+            TargetAssetKind::WindowsSetupExe if staged.payload_path.is_file() => {
+                spawn_windows_swap_helper("inno", app_dir, exe_path, staged)
             }
-            spawn_windows_swap_helper("inno", app_dir, exe_path, staged)
-        }
-        InstallTargetKind::WindowsPortableDir { app_dir, exe_path } => {
-            if staged.kind != TargetAssetKind::WindowsPortableZip || !staged.payload_path.is_dir() {
-                return Err(RelaunchError::MissingOrMismatchedWindowsPortablePayload.into());
+            TargetAssetKind::WindowsDirDelta if staged.payload_path.is_dir() => {
+                spawn_windows_swap_helper("dir_delta", app_dir, exe_path, staged)
             }
-            spawn_windows_swap_helper("portable", app_dir, exe_path, staged)
-        }
+            _ => Err(RelaunchError::MissingOrMismatchedWindowsSetupPayload.into()),
+        },
+        InstallTargetKind::WindowsPortableDir { app_dir, exe_path } => match staged.kind {
+            TargetAssetKind::WindowsPortableZip if staged.payload_path.is_dir() => {
+                spawn_windows_swap_helper("portable", app_dir, exe_path, staged)
+            }
+            TargetAssetKind::WindowsDirDelta if staged.payload_path.is_dir() => {
+                spawn_windows_swap_helper("dir_delta", app_dir, exe_path, staged)
+            }
+            _ => Err(RelaunchError::MissingOrMismatchedWindowsPortablePayload.into()),
+        },
         InstallTargetKind::Unsupported { reason } => {
             Err(RelaunchError::UnsupportedTarget(reason.clone()).into())
         }
@@ -1079,7 +1191,12 @@ pub(super) fn windows_swap_command(
     .env("IRIS_UPD_SRC", &staged.payload_path)
     .env("IRIS_UPD_DST", app_dir)
     .env("IRIS_UPD_EXE", exe_path)
-    .env("IRIS_UPD_STAGE", &staged.staging_dir);
+    .env("IRIS_UPD_STAGE", &staged.staging_dir)
+    .env("IRIS_UPD_VERSION", &staged.version)
+    .env(
+        "IRIS_UPD_DELETE_LIST",
+        staged.staging_dir.join("delete-list.txt"),
+    );
     cmd
 }
 
@@ -1125,5 +1242,8 @@ mod tests {
         assert!(WINDOWS_SWAP_PS1.contains("[System.Diagnostics.Process]::Start"));
         assert!(WINDOWS_SWAP_PS1.contains("Get-ChildItem -LiteralPath"));
         assert!(WINDOWS_SWAP_PS1.contains("Remove-Item -LiteralPath"));
+        assert!(WINDOWS_SWAP_PS1.contains("$env:IRIS_UPD_MODE -eq 'dir_delta'"));
+        assert!(WINDOWS_SWAP_PS1.contains("unins000.exe"));
+        assert!(WINDOWS_SWAP_PS1.contains("DisplayVersion"));
     }
 }

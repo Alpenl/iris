@@ -5,11 +5,13 @@
 //! [`UpdaterHandle`] and translates [`UpdaterEvent`]s into pure domain changes.
 
 mod apply;
+mod delta;
 mod manifest;
 mod signature;
 
+use std::fs::OpenOptions;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,10 +24,14 @@ pub use apply::{
     InstallTargetKind, RelaunchError, cleanup_stale_updates, inspect_current_install_target,
     spawn_in_place_relaunch,
 };
+pub use delta::{
+    DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, apply_binary_patch,
+    compute_canonical_tree_sha256,
+};
 pub use iris_base::semver::{SemVer, parse_semver};
 pub use manifest::{
     DEFAULT_GITHUB_API_LATEST_URL, DEFAULT_LATEST_JSON_URL, PlatformTarget,
-    current_platform_target, select_asset_for_target,
+    current_platform_target, select_asset_for_target, select_delta_for_target,
 };
 pub use signature::{
     MANIFEST_SIGNATURE_CONTEXT, embedded_manifest_keys, parse_public_keys,
@@ -39,6 +45,32 @@ pub enum TargetAssetKind {
     MacAppZip,
     WindowsSetupExe,
     WindowsPortableZip,
+    WindowsDirDelta,
+}
+
+/// Target payload tree kind reconstructed by a signed incremental (`.delta.zip`) update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaTargetKind {
+    MacAppZip,
+    WindowsDir,
+}
+
+/// Verified remote incremental update patch metadata from signed `latest.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseDeltaSpec {
+    pub from_version: String,
+    pub platform: String,
+    pub target_kind: DeltaTargetKind,
+    #[serde(default)]
+    pub inno_compatible: bool,
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub full_size: Option<u64>,
+    pub target_tree_sha256: String,
 }
 
 /// Verified remote distribution asset metadata for the current host target.
@@ -61,6 +93,8 @@ pub struct ReleaseUpdateInfo {
     pub notes: String,
     pub published_at: Option<String>,
     pub asset: Option<ReleaseAssetSpec>,
+    #[serde(default)]
+    pub delta: Option<ReleaseDeltaSpec>,
 }
 
 /// Downloaded, SHA-256-verified, and pre-extracted update payload ready to swap on restart.
@@ -71,8 +105,12 @@ pub struct StagedUpdate {
     pub html_url: String,
     pub kind: TargetAssetKind,
     pub staging_dir: PathBuf,
-    /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable), or verified `*-setup.exe`.
+    /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable/delta), or verified `*-setup.exe`.
     pub payload_path: PathBuf,
+    /// True when this payload was reconstructed from a signed incremental `.delta.zip`.
+    pub used_delta: bool,
+    /// Validated relative POSIX paths to remove during Windows in-place directory delta swaps.
+    pub deleted_rel_paths: Vec<String>,
 }
 
 /// Structured reason explaining why in-place update replacement is unavailable.
@@ -173,6 +211,7 @@ pub enum UpdaterState {
         info: ReleaseUpdateInfo,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
+        is_delta: bool,
     },
     ReadyToRestart {
         info: ReleaseUpdateInfo,
@@ -357,11 +396,17 @@ impl UpdaterHandle {
 
     /// Starts downloading & staging an already-discovered [`ReleaseUpdateInfo`].
     pub fn start_download(&self, info: ReleaseUpdateInfo) -> bool {
-        let total_bytes = info.asset.as_ref().and_then(|a| a.size);
+        let is_delta = info.delta.is_some();
+        let total_bytes = info
+            .delta
+            .as_ref()
+            .map(|d| d.size)
+            .or_else(|| info.asset.as_ref().and_then(|a| a.size));
         let initial = UpdaterState::Downloading {
             info: info.clone(),
             downloaded_bytes: 0,
             total_bytes,
+            is_delta,
         };
         self.start_job(
             initial,
@@ -460,11 +505,17 @@ fn run_check_and_optional_download(
         };
     }
     if auto_download && can_replace {
-        let total_bytes = discovered.asset.as_ref().and_then(|a| a.size);
+        let is_delta = discovered.delta.is_some();
+        let total_bytes = discovered
+            .delta
+            .as_ref()
+            .map(|d| d.size)
+            .or_else(|| discovered.asset.as_ref().and_then(|a| a.size));
         emitter.emit(UpdaterState::Downloading {
             info: discovered.clone(),
             downloaded_bytes: 0,
             total_bytes,
+            is_delta,
         });
         return run_download_job(config, discovered, manual, cancel, emitter);
     }
@@ -500,6 +551,71 @@ fn run_download_job(
         };
     };
 
+    if let Some(ref delta) = info.delta {
+        let mut last_emit = Instant::now();
+        let progress_info = info.clone();
+        let progress_emitter = emitter.clone();
+        let mut on_delta_progress = |downloaded: u64, total: Option<u64>| {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let now = Instant::now();
+            if now.duration_since(last_emit) >= Duration::from_millis(120)
+                || total.is_some_and(|t| downloaded >= t)
+            {
+                last_emit = now;
+                progress_emitter.emit(UpdaterState::Downloading {
+                    info: progress_info.clone(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    is_delta: true,
+                });
+            }
+        };
+        match apply::download_and_stage_delta_update(
+            updates_root,
+            &config.install_target,
+            &config.current_version,
+            &info,
+            delta,
+            config.allow_loopback_http,
+            cancel,
+            &mut on_delta_progress,
+        ) {
+            Ok(staged) => {
+                let (can_replace, fallback_reason) = config.install_target.replacement_capability();
+                return UpdaterState::ReadyToRestart {
+                    info,
+                    staged,
+                    can_replace_in_place: can_replace,
+                    fallback_reason,
+                };
+            }
+            Err(err) => {
+                let kind = apply::classify_download_error(&err);
+                if cancel.is_cancelled() || kind == UpdaterErrorKind::DownloadCancelled {
+                    return UpdaterState::Error {
+                        kind: UpdaterErrorKind::DownloadCancelled,
+                        message: err.to_string(),
+                        retry_info: Some(info),
+                        manual,
+                    };
+                }
+                log::warn!(
+                    "incremental update v{} -> v{} failed; falling back to full package: {err:#}",
+                    config.current_version,
+                    info.version
+                );
+                emitter.emit(UpdaterState::Downloading {
+                    info: info.clone(),
+                    downloaded_bytes: 0,
+                    total_bytes: asset.size,
+                    is_delta: false,
+                });
+            }
+        }
+    }
+
     let mut last_emit = Instant::now();
     let progress_info = info.clone();
     let progress_emitter = emitter.clone();
@@ -516,6 +632,7 @@ fn run_download_job(
                 info: progress_info.clone(),
                 downloaded_bytes: downloaded,
                 total_bytes: total,
+                is_delta: false,
             });
         }
     };
@@ -548,6 +665,124 @@ fn run_download_job(
             }
         }
     }
+}
+
+pub(crate) const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
+
+#[derive(Debug)]
+pub(crate) enum StageError {
+    HttpStatus(u16),
+    ArchiveTooLarge,
+    Cancelled,
+    Timeout,
+    SizeMismatch { expected: u64, actual: u64 },
+    Sha256Mismatch { expected: String, actual: String },
+    InvalidArchive(String),
+    CodeSignatureInvalid,
+}
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus(code) => write!(f, "download returned HTTP {code}"),
+            Self::ArchiveTooLarge => f.write_str("update archive exceeds 256 MiB safety limit"),
+            Self::Cancelled => f.write_str("download cancelled"),
+            Self::Timeout => f.write_str("update download timed out"),
+            Self::SizeMismatch { expected, actual } => write!(
+                f,
+                "update archive size mismatch (expected {expected} B, got {actual} B)"
+            ),
+            Self::Sha256Mismatch { expected, actual } => write!(
+                f,
+                "update archive SHA-256 mismatch (expected {expected}, got {actual})"
+            ),
+            Self::InvalidArchive(detail) => f.write_str(detail),
+            Self::CodeSignatureInvalid => {
+                f.write_str("updated Iris.app code signature verification failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StageError {}
+
+pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".iris-upd-probe-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
+        return Err(StageError::InvalidArchive(format!("unsafe ZIP entry path: {raw}")).into());
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(StageError::InvalidArchive(format!(
+                        "empty ZIP path segment: {raw}"
+                    ))
+                    .into());
+                }
+                clean.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(StageError::InvalidArchive(format!(
+                    "out-of-bounds ZIP entry path: {raw}"
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_relative_symlink_target(
+    entry_rel: &Path,
+    raw_target: &str,
+) -> anyhow::Result<PathBuf> {
+    if raw_target.is_empty()
+        || raw_target.contains('\0')
+        || raw_target.contains('\\')
+        || Path::new(raw_target).is_absolute()
+    {
+        return Err(
+            StageError::InvalidArchive(format!("unsafe symlink target: {raw_target}")).into(),
+        );
+    }
+    let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    for comp in Path::new(raw_target).components() {
+        match comp {
+            Component::Normal(seg) => resolved.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return Err(StageError::InvalidArchive(format!(
+                        "symlink escapes extraction root: {raw_target}"
+                    ))
+                    .into());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(StageError::InvalidArchive(format!(
+                    "invalid symlink target prefix: {raw_target}"
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(PathBuf::from(raw_target))
 }
 
 #[cfg(test)]

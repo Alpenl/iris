@@ -412,11 +412,12 @@ impl WindowShell {
         &mut self,
         _: &ToggleFullscreen,
         window: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         self.chrome.pending_initial_fullscreen = false;
         self.chrome.pending_window_bounds = None;
         if !window.is_fullscreen() {
+            self.record_windowed_display(window, cx);
             self.chrome.fit.last_aspect_lock = None;
             platform::sync_window_aspect_lock(window, None);
         }

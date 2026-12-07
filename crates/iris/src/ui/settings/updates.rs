@@ -75,7 +75,15 @@ pub(super) fn render_update_section(
         } => {
             if *can_replace_in_place && info.asset.is_some() {
                 (
-                    s_str::update_available_download_desc(loc, &info.version),
+                    s_str::update_available_download_desc(
+                        loc,
+                        &info.version,
+                        info.delta.as_ref().map(|d| d.size),
+                        info.delta
+                            .as_ref()
+                            .and_then(|d| d.full_size)
+                            .or_else(|| info.asset.as_ref().and_then(|a| a.size)),
+                    ),
                     button(
                         "upd-download-btn",
                         s_str::update_download_btn(loc),
@@ -115,8 +123,15 @@ pub(super) fn render_update_section(
             info,
             downloaded_bytes,
             total_bytes,
+            is_delta,
         } => (
-            s_str::update_downloading_desc(loc, &info.version, *downloaded_bytes, *total_bytes),
+            s_str::update_downloading_desc(
+                loc,
+                &info.version,
+                *downloaded_bytes,
+                *total_bytes,
+                *is_delta,
+            ),
             button_disabled(
                 "upd-downloading-btn",
                 s_str::update_downloading_btn(loc),
@@ -129,13 +144,13 @@ pub(super) fn render_update_section(
         ),
         UpdaterState::ReadyToRestart {
             info,
+            staged,
             can_replace_in_place,
             fallback_reason,
-            ..
         } => {
             if *can_replace_in_place {
                 (
-                    s_str::update_ready_restart_desc(loc, &info.version),
+                    s_str::update_ready_restart_desc(loc, &info.version, staged.used_delta),
                     button(
                         "upd-restart-btn",
                         s_str::update_restart_btn(loc),

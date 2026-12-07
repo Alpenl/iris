@@ -44,11 +44,44 @@ def _openssl(openssl: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([openssl, *args], capture_output=True, check=False)
 
 
-def sign_manifest(manifest: Path, private_key_pem: str, public_keys: list[bytes], openssl: str = "openssl") -> bytes:
+def verify_manifest_signature(
+    manifest_bytes: bytes,
+    signature_file_bytes: bytes,
+    public_keys: list[bytes],
+    openssl: str = "openssl",
+) -> bool:
+    if not public_keys or len(signature_file_bytes) > 1024:
+        return False
+    try:
+        signature = base64.b64decode(signature_file_bytes.decode("utf-8").strip(), validate=True)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if len(signature) != 64:
+        return False
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         message = tmp / "message.bin"
-        message.write_bytes(MANIFEST_SIGNATURE_CONTEXT + manifest.read_bytes())
+        message.write_bytes(MANIFEST_SIGNATURE_CONTEXT + manifest_bytes)
+        sig_file = tmp / "message.sig"
+        sig_file.write_bytes(signature)
+        for index, key in enumerate(public_keys):
+            pub_file = tmp / f"pub{index}.der"
+            pub_file.write_bytes(ED25519_SPKI_PREFIX + key)
+            verified = _openssl(
+                openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                "-inkey", str(pub_file), "-in", str(message), "-sigfile", str(sig_file),
+            )
+            if verified.returncode == 0:
+                return True
+    return False
+
+
+def sign_manifest(manifest: Path, private_key_pem: str, public_keys: list[bytes], openssl: str = "openssl") -> bytes:
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        manifest_bytes = manifest.read_bytes()
+        message = tmp / "message.bin"
+        message.write_bytes(MANIFEST_SIGNATURE_CONTEXT + manifest_bytes)
         key_file = tmp / "signing.pem"
         fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -61,16 +94,9 @@ def sign_manifest(manifest: Path, private_key_pem: str, public_keys: list[bytes]
         signature = sig_file.read_bytes()
         if len(signature) != 64:
             raise RuntimeError(f"unexpected Ed25519 signature length {len(signature)}")
-
-        for index, key in enumerate(public_keys):
-            pub_file = tmp / f"pub{index}.der"
-            pub_file.write_bytes(ED25519_SPKI_PREFIX + key)
-            verified = _openssl(
-                openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
-                "-inkey", str(pub_file), "-in", str(message), "-sigfile", str(sig_file),
-            )
-            if verified.returncode == 0:
-                return base64.b64encode(signature) + b"\n"
+        encoded = base64.b64encode(signature) + b"\n"
+        if verify_manifest_signature(manifest_bytes, encoded, public_keys, openssl):
+            return encoded
     raise RuntimeError("signing key does not match any public key in update-signing.pub")
 
 

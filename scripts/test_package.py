@@ -1866,6 +1866,7 @@ class LatestManifestScriptTests(unittest.TestCase):
             "Iris-${IRIS_VERSION}-macos-x86_64.dmg",
             "Iris-${IRIS_VERSION}-macos-x86_64.zip",
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe",
+            "Iris-${IRIS_VERSION}-windows-x86_64.zip",
             "latest.json",
             "latest.json.sig",
         }
@@ -1957,6 +1958,99 @@ class SignLatestManifestScriptTests(unittest.TestCase):
             self.assertEqual(len(base64.b64decode(sig.strip())), 64)
             with self.assertRaisesRegex(RuntimeError, "does not match"):
                 mod.sign_manifest(manifest, other_pem, [good_pub], openssl)
+
+
+class DeltaUpdateScriptTests(unittest.TestCase):
+    @staticmethod
+    def _load(name: str):
+        script_path = RELEASE_DIR / name
+        spec = spec_from_file_location(name.replace("-", "_").replace(".py", ""), script_path)
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_build_delta_archive_roundtrip_self_verifies_and_integrates_with_latest_manifest(self):
+        delta_mod = self._load("build-delta.py")
+        manifest_mod = self._load("build-latest-manifest.py")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_zip = root / "Iris-0.0.17-windows-x86_64.zip"
+            new_zip = root / "Iris-0.0.18-windows-x86_64.zip"
+            delta_zip = root / "Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip"
+
+            import random
+            rng = random.Random(42)
+            unchanged_dll = rng.randbytes(128 * 1024)
+            old_exe = b"MZ\x90\x00" + rng.randbytes(96 * 1024)
+            new_exe_buf = bytearray(old_exe)
+            new_exe_buf[128:136] = b"\xAA\xBB\xCC\xDD\xEE\xFF\x11\x22"
+            new_exe_buf[4096:4100] = b"\x01\x02\x03\x04"
+            new_exe = bytes(new_exe_buf) + b"-v0.0.18-suffix"
+
+            with zipfile.ZipFile(old_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", old_exe)
+                zf.writestr("Iris/libmpv-2.dll", unchanged_dll)
+                zf.writestr("Iris/obsolete.dll", b"old-removed-dll")
+                zf.writestr("Iris/compliance/notice.txt", b"v0.0.17")
+
+            with zipfile.ZipFile(new_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", new_exe)
+                zf.writestr("Iris/libmpv-2.dll", unchanged_dll)
+                zf.writestr("Iris/compliance/notice.txt", b"v0.0.18")
+
+            meta = delta_mod.build_delta_archive(
+                old_zip,
+                new_zip,
+                delta_zip,
+                "0.0.17",
+                "0.0.18",
+                "windows-x86_64",
+                inno_compatible=True,
+            )
+            self.assertIsNotNone(meta)
+            self.assertTrue(delta_zip.is_file())
+            self.assertLess(meta["size"], new_zip.stat().st_size // 4)
+            self.assertTrue(meta["inno_compatible"])
+            self.assertEqual(meta["target_kind"], "windows_dir")
+
+            with zipfile.ZipFile(delta_zip, "r") as zf:
+                dm = json.loads(zf.read("delta-manifest.json").decode("utf-8"))
+                ops = {e["path"]: e["op"] for e in dm["entries"]}
+                self.assertEqual(ops["libmpv-2.dll"], "copy")
+                self.assertEqual(ops["iris.exe"], "patch")
+                self.assertEqual(ops["compliance/notice.txt"], "replace")
+                self.assertEqual(dm["deleted"], ["obsolete.dll"])
+
+            sums_file = root / "SHA256SUMS.txt"
+            sums_file.write_text(
+                f"{hashlib.sha256(new_zip.read_bytes()).hexdigest()}  {new_zip.name}\n"
+                f"{meta['sha256']}  {delta_zip.name}\n",
+                encoding="utf-8",
+            )
+            doc = manifest_mod.build_latest_manifest(
+                assets_dir=root,
+                sums_file=sums_file,
+                repo="Alpenl/iris",
+                version="0.0.18",
+                deltas=[meta],
+            )
+            self.assertEqual(doc["schema"], 1)
+            self.assertEqual([a["name"] for a in doc["assets"]], [new_zip.name])
+            self.assertEqual(len(doc["deltas"]), 1)
+            self.assertEqual(doc["deltas"][0]["name"], delta_zip.name)
+            self.assertEqual(doc["deltas"][0]["target_tree_sha256"], meta["target_tree_sha256"])
+
+            # Tampering delta file on disk must fail closed in build_latest_manifest.
+            delta_zip.write_bytes(b"corrupted-delta")
+            with self.assertRaisesRegex(ValueError, "Delta SHA-256 mismatch"):
+                manifest_mod.build_latest_manifest(
+                    assets_dir=root,
+                    sums_file=sums_file,
+                    repo="Alpenl/iris",
+                    version="0.0.18",
+                    deltas=[meta],
+                )
 
 
 class ReleaseGateScriptTests(unittest.TestCase):

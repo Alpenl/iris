@@ -475,9 +475,12 @@ pub(super) fn bind_window_actions(
         ))
         .on_action(model_listener(model, WindowShell::reset_appearance_action))
         .on_action(model_listener(model, WindowShell::toggle_favorite))
-        .on_action(model_listener(model, |this, _: &CloseWindow, window, _| {
-            this.close_window(window);
-        }))
+        .on_action(model_listener(
+            model,
+            |this, _: &CloseWindow, window, cx| {
+                this.close_window(window, cx);
+            },
+        ))
         .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
         .on_action(|_: &ZoomWindow, window, _| platform::toggle_maximize(window))
 }

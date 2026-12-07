@@ -978,6 +978,10 @@ pub(crate) fn prepare_set_window_bounds(
                 (x, y, w, h),
             );
             let rect = NSRect::new(NSPoint::new(cx, cy), NSSize::new(cw, ch));
+            // Ensure any prior `contentAspectRatio` lock cannot shrink or distort programmatic
+            // `setFrame:` targets below `MIN_WINDOW_SIZE`; `WindowShell::sync_window_fit`
+            // immediately re-applies the active lock once `setFrame:` completes.
+            let _: () = msg_send![win, setResizeIncrements: NSSize::new(1.0, 1.0)];
             let _: () = msg_send![win, setFrame: rect display: YES animate: NO];
         });
     }))
