@@ -417,6 +417,9 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Record the desktop work area before GPUI's async initial `toggleFullScreen:`, so a
+        // fullscreen launch's first exit has Dock-aware bounds.
+        self.record_windowed_display(window, cx);
         if self.plugins().active_modal().is_some() {
             self.app.mark_plugin_modal_focus_pending();
         }
