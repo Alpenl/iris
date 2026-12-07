@@ -655,6 +655,78 @@ mod tests {
         assert_eq!(overflow.w, 1440.0);
         assert_eq!(overflow.h, 648.0);
         assert_aspect_within_1pt(overflow.w - 288.0, overflow.h, (1920.0, 1080.0));
+
+        // Issue #176 geometry (1470pt screen, 420pt right sidebar):
+        // - 852x480 has room to widen to 1272x480 (video rect stays 852x480 on open & close).
+        // - 1280x720 overflows on open (shrinks to 1050x591 video inside 1470x591 window),
+        //   then narrows to 1051x591 (closest 16:9 rounding) when closing.
+        let mbp = WorkRect {
+            x: 0.0,
+            y: 34.0,
+            w: 1470.0,
+            h: 846.0,
+        };
+        let small = FitWindowRect {
+            x: 100.0,
+            y: 120.0,
+            w: 852.0,
+            h: 480.0,
+        };
+        let small_open = compute_sidebar_adjusted_window_rect(
+            small,
+            (852.0, 480.0),
+            0.0,
+            420.0,
+            false,
+            0.0,
+            mbp,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!(
+            (small_open.x, small_open.w, small_open.h),
+            (100.0, 1272.0, 480.0)
+        );
+        let small_close = compute_sidebar_adjusted_window_rect(
+            small_open,
+            (852.0, 480.0),
+            420.0,
+            0.0,
+            false,
+            0.0,
+            mbp,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!(small_close, small);
+
+        let large = FitWindowRect {
+            x: 95.0,
+            y: 97.0,
+            w: 1280.0,
+            h: 720.0,
+        };
+        let large_open = compute_sidebar_adjusted_window_rect(
+            large,
+            (1920.0, 1080.0),
+            0.0,
+            420.0,
+            false,
+            0.0,
+            mbp,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!((large_open.w, large_open.h), (1470.0, 591.0));
+        let large_close = compute_sidebar_adjusted_window_rect(
+            large_open,
+            (1920.0, 1080.0),
+            420.0,
+            0.0,
+            false,
+            0.0,
+            mbp,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!((large_close.w, large_close.h), (1051.0, 591.0));
+        assert_aspect_within_1pt(large_close.w, large_close.h, (1920.0, 1080.0));
     }
 
     #[test]

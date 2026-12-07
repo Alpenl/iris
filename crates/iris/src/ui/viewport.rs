@@ -26,6 +26,70 @@ use crate::video::VideoSurface;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct VideoRect(pub(super) [f64; 4]);
 
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct SurfaceProbeState {
+    rect: Option<VideoRect>,
+    window_size: Option<[f64; 2]>,
+    scale: Option<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SurfaceProbeDelta {
+    rect_changed: bool,
+    window_size_changed: bool,
+    scale_changed: bool,
+}
+
+impl SurfaceProbeDelta {
+    const fn frame_changed(self) -> bool {
+        self.rect_changed || self.window_size_changed
+    }
+
+    const fn any(self) -> bool {
+        self.frame_changed() || self.scale_changed
+    }
+}
+
+/// Computes whether the native video surface needs a scale or frame update.
+///
+/// Tracks `window_size` alongside `VideoRect` so a window resize that leaves
+/// GPUI's video rect unchanged (e.g. toggling a right-docked sidebar with
+/// `fit_window_to_video` enabled, or changing bottom-bar height in non-flipped
+/// AppKit coordinates) still re-applies `VideoSurface::set_frame`.
+fn probe_surface_delta(
+    prev: SurfaceProbeState,
+    rect: VideoRect,
+    window_size: [f64; 2],
+    scale: f64,
+) -> (SurfaceProbeState, SurfaceProbeDelta) {
+    let rect_changed = prev.rect != Some(rect);
+    let window_size_changed = window_size[0].is_finite()
+        && window_size[1].is_finite()
+        && prev.window_size != Some(window_size);
+    let scale_changed = scale.is_finite() && scale > 0. && prev.scale != Some(scale);
+    let next = SurfaceProbeState {
+        rect: if rect_changed { Some(rect) } else { prev.rect },
+        window_size: if window_size_changed {
+            Some(window_size)
+        } else {
+            prev.window_size
+        },
+        scale: if scale_changed {
+            Some(scale)
+        } else {
+            prev.scale
+        },
+    };
+    (
+        next,
+        SurfaceProbeDelta {
+            rect_changed,
+            window_size_changed,
+            scale_changed,
+        },
+    )
+}
+
 pub(in crate::ui) fn build_viewport_key_context(
     has_blocking_overlay: bool,
     dir_popup_open: bool,
@@ -62,6 +126,7 @@ pub(in crate::ui) fn build_viewport_key_context(
 pub(in crate::ui) struct Viewport {
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
     pub(super) rect: Rc<Cell<Option<VideoRect>>>,
+    pub(super) window_size: Rc<Cell<Option<[f64; 2]>>>,
     pub(super) scale: Rc<Cell<Option<f64>>>,
     pub(super) image: ImageView,
     pub(super) drag_origin: Option<Point<Pixels>>,
@@ -74,6 +139,7 @@ impl Viewport {
         Self {
             video: Rc::new(RefCell::new(video)),
             rect: Rc::new(Cell::new(None)),
+            window_size: Rc::new(Cell::new(None)),
             scale: Rc::new(Cell::new(None)),
             image: ImageView::default(),
             drag_origin: None,
@@ -367,6 +433,7 @@ impl WindowShell {
 /// surface and installs the window-level capture listeners for pointer drags.
 fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
+    let last_window_size = vp.window_size.clone();
     let last_scale = vp.scale.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
@@ -383,23 +450,35 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 f32::from(bounds.size.width) as f64,
                 f32::from(bounds.size.height) as f64,
             ]);
+            let vp_size = window.viewport_size();
+            let win_size = [
+                f32::from(vp_size.width) as f64,
+                f32::from(vp_size.height) as f64,
+            ];
             let scale = window.scale_factor() as f64;
-            let rect_changed = last_rect.get() != Some(r);
-            let scale_changed = scale.is_finite() && scale > 0. && last_scale.get() != Some(scale);
-            if !rect_changed && !scale_changed {
+            let prev = SurfaceProbeState {
+                rect: last_rect.get(),
+                window_size: last_window_size.get(),
+                scale: last_scale.get(),
+            };
+            let (next, delta) = probe_surface_delta(prev, r, win_size, scale);
+            if !delta.any() {
                 return;
             }
-            if rect_changed {
-                last_rect.set(Some(r));
+            if delta.rect_changed {
+                last_rect.set(next.rect);
             }
-            if scale_changed {
-                last_scale.set(Some(scale));
+            if delta.window_size_changed {
+                last_window_size.set(next.window_size);
+            }
+            if delta.scale_changed {
+                last_scale.set(next.scale);
             }
             if let Some(v) = video.borrow_mut().as_mut() {
-                if scale_changed {
+                if delta.scale_changed {
                     v.set_scale(scale);
                 }
-                if rect_changed {
+                if delta.frame_changed() {
                     let [x, y, w, h] = r.0;
                     v.set_frame(x, y, w, h);
                 }
@@ -695,4 +774,63 @@ pub(in crate::ui) fn render_viewport(
                 super::controls::render_dock(model, true, window, cx),
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SurfaceProbeState, VideoRect, probe_surface_delta};
+
+    #[test]
+    fn bounds_probe_reapplies_frame_on_window_size_change_and_deduplicates_steady_frames() {
+        let video_rect = VideoRect([0., 0., 852., 480.]);
+
+        // Initial layout reports both scale and frame.
+        let (state, first) =
+            probe_surface_delta(SurfaceProbeState::default(), video_rect, [852., 480.], 2.0);
+        assert!(first.scale_changed);
+        assert!(first.frame_changed());
+        assert!(first.any());
+
+        // Steady-state repaint with unchanged rect, window size, and scale deduplicates cleanly.
+        let (state, steady) = probe_surface_delta(state, video_rect, [852., 480.], 2.0);
+        assert!(!steady.any());
+        assert!(!steady.frame_changed());
+        assert!(!steady.scale_changed);
+
+        // Opening a 420pt right sidebar with fit-to-video widens the window to 1272x480 while
+        // keeping the video rect at [0, 0, 852, 480]: frame sync must still fire.
+        let (state, opened) = probe_surface_delta(state, video_rect, [1272., 480.], 2.0);
+        assert!(!opened.rect_changed);
+        assert!(opened.window_size_changed);
+        assert!(opened.frame_changed());
+        assert!(!opened.scale_changed);
+
+        // Closing the right sidebar narrows the window back to 852x480 with the same video rect:
+        // frame sync must fire again so the native surface never stays at 852 - 420 = 432.
+        let (state, closed) = probe_surface_delta(state, video_rect, [852., 480.], 2.0);
+        assert!(!closed.rect_changed);
+        assert!(closed.window_size_changed);
+        assert!(closed.frame_changed());
+        assert!(!closed.scale_changed);
+
+        // Changing bottom chrome height while keeping (x, y, w, h) identical still changes
+        // non-flipped AppKit `ay = bounds.height - (y + h)`, so window height changes must sync.
+        let docked_rect = VideoRect([0., 36., 852., 480.]);
+        let (state, _) = probe_surface_delta(state, docked_rect, [852., 560.], 2.0);
+        let (state, dock_hidden) = probe_surface_delta(state, docked_rect, [852., 516.], 2.0);
+        assert!(!dock_hidden.rect_changed);
+        assert!(dock_hidden.window_size_changed);
+        assert!(dock_hidden.frame_changed());
+
+        // Display scale change alone updates scale without calling set_frame.
+        let (state, dpi) = probe_surface_delta(state, docked_rect, [852., 516.], 1.0);
+        assert!(dpi.scale_changed);
+        assert!(!dpi.frame_changed());
+
+        // Non-finite scale or window size never churns or overwrites cached geometry.
+        let (next, invalid) =
+            probe_surface_delta(state, docked_rect, [f64::NAN, 516.], f64::INFINITY);
+        assert!(!invalid.any());
+        assert_eq!(next, state);
+    }
 }

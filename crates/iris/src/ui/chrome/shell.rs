@@ -6,6 +6,7 @@
 use gpui::{Bounds, Pixels, Size};
 use iris_api::{DockMode, TitlebarMode};
 use iris_app::EffectiveShellConfig;
+use iris_core::settings::Side;
 
 use crate::ui::WindowShell;
 use crate::ui::controls::FLOATING_DOCK_MAX_W;
@@ -126,20 +127,37 @@ pub(in crate::ui) fn resolve_shell_presentation(
 
 /// Returns whether native macOS traffic lights should be shown for the current presentation.
 ///
-/// Native fullscreen always keeps AppKit's fullscreen traffic-light ownership intact;
-/// windowed `TitlebarMode::Hidden` ALWAYS hides traffic lights (including after exiting fullscreen).
+/// Native fullscreen always keeps AppKit's fullscreen traffic-light ownership intact.
+/// Windowed `TitlebarMode::Hidden` (`Minimal`) keeps traffic lights hidden by default so the
+/// window stays frameless, revealing them in the standard top-left position on top-hotzone hover
+/// or while the docked sidebar is open on the left (where the sidebar reserves top-left clearance).
 pub(in crate::ui) fn should_show_macos_traffic_lights(
     presentation: ShellPresentation,
     fullscreen: bool,
     overlay_titlebar_shown: bool,
+    minimal_hover_shown: bool,
+    left_sidebar_open: bool,
 ) -> bool {
     if fullscreen {
         true
     } else if presentation.windowed_titlebar_hidden {
-        false
+        left_sidebar_open || minimal_hover_shown
     } else {
         presentation.docked_titlebar || overlay_titlebar_shown
     }
+}
+
+/// Returns whether macOS needs `hide_check` to keep polling `is_cursor_inside_window` while
+/// `titlebar_hover` is active (GPUI 0.2.2 normal `NSWindow` has no `NSTrackingArea` for
+/// `mouseExited:`, so exiting through the top edge relies on this poll).
+pub(super) fn should_poll_macos_titlebar_hover(
+    is_macos: bool,
+    presentation: ShellPresentation,
+    titlebar_hover: bool,
+) -> bool {
+    is_macos
+        && titlebar_hover
+        && (presentation.windowed_titlebar_hidden || presentation.overlay_titlebar_enabled)
 }
 
 /// Computes the usable horizontal width available to the dock controls row.
@@ -290,6 +308,8 @@ impl WindowShell {
             self.shell_presentation(),
             self.chrome.fullscreen,
             self.show_overlay_titlebar(),
+            self.chrome.titlebar_hover && !self.has_blocking_overlay(),
+            self.settings().directory_open && self.settings().directory_side == Side::Left,
         )
     }
 }
@@ -305,12 +325,13 @@ mod tests {
         AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
         compute_dock_available_width, resolve_effective_sidebar_width,
         resolve_floating_dock_geometry, resolve_shell_presentation,
-        should_show_macos_traffic_lights,
+        should_poll_macos_titlebar_hover, should_show_macos_traffic_lights,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
 
     #[test]
-    fn minimal_shell_hides_titlebar_and_traffic_lights_in_every_windowed_state() {
+    fn minimal_shell_keeps_frameless_titlebar_and_reveals_traffic_lights_on_hover_or_left_sidebar()
+    {
         let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
         for (has_media, dir_open) in [(false, false), (false, true), (true, false), (true, true)] {
             let pres = resolve_shell_presentation(minimal, false, has_media, dir_open);
@@ -325,19 +346,70 @@ mod tests {
             assert!(!pres.floating_dock.capsule);
             assert_eq!(pres.floating_dock.margin_bottom, 0.0);
             assert_eq!(pres.floating_dock.max_width, None);
-            assert!(!should_show_macos_traffic_lights(pres, false, false));
-            // Even if an external state accidentally claimed overlay titlebar, Hidden wins.
-            assert!(!should_show_macos_traffic_lights(pres, false, true));
+
+            // Default (pointer outside top hotzone, left sidebar closed or on right): hidden.
+            assert!(!should_show_macos_traffic_lights(
+                pres, false, false, false, false
+            ));
+            // External overlay_titlebar_shown flag alone does not unhide Minimal traffic lights.
+            assert!(!should_show_macos_traffic_lights(
+                pres, false, true, false, false
+            ));
+            // Top-hotzone hover reveals native traffic lights without adding a titlebar.
+            assert!(should_show_macos_traffic_lights(
+                pres, false, false, true, false
+            ));
+            // Left-docked open sidebar keeps traffic lights visible in its reserved top-left inset.
+            assert!(should_show_macos_traffic_lights(
+                pres, false, false, false, true
+            ));
+            assert!(should_show_macos_traffic_lights(
+                pres, false, false, true, true
+            ));
+            // macOS polls pointer exit while titlebar_hover is true (even when empty/dock hidden);
+            // Windows never polls.
+            assert!(!should_poll_macos_titlebar_hover(true, pres, false));
+            assert!(should_poll_macos_titlebar_hover(true, pres, true));
+            assert!(!should_poll_macos_titlebar_hover(false, pres, true));
         }
 
-        // Entering fullscreen keeps AppKit fullscreen traffic lights; exiting returns cleanly to hidden.
+        // Entering fullscreen keeps AppKit fullscreen traffic lights; exiting returns cleanly to
+        // hover/left-sidebar rules (hidden when idle without left sidebar, shown with left sidebar).
         let fs_pres = resolve_shell_presentation(minimal, true, true, false);
         assert!(!fs_pres.docked_titlebar);
         assert!(!fs_pres.windowed_titlebar_hidden);
-        assert!(should_show_macos_traffic_lights(fs_pres, true, false));
+        assert!(should_show_macos_traffic_lights(
+            fs_pres, true, false, false, false
+        ));
+        assert!(!should_poll_macos_titlebar_hover(true, fs_pres, true));
+
         let exited = resolve_shell_presentation(minimal, false, true, false);
         assert!(exited.windowed_titlebar_hidden);
-        assert!(!should_show_macos_traffic_lights(exited, false, false));
+        assert!(!should_show_macos_traffic_lights(
+            exited, false, false, false, false
+        ));
+        assert!(should_show_macos_traffic_lights(
+            exited, false, false, true, false
+        ));
+        assert!(should_show_macos_traffic_lights(
+            exited, false, false, false, true
+        ));
+
+        // Non-hidden modes remain unaffected (Standard never polls; Floating polls only when
+        // overlay_titlebar_enabled is active).
+        let standard = EffectiveShellConfig::preset(ResolvedChromeStyle::Standard);
+        let std_pres = resolve_shell_presentation(standard, false, true, false);
+        assert!(should_show_macos_traffic_lights(
+            std_pres, false, false, false, false
+        ));
+        assert!(!should_poll_macos_titlebar_hover(true, std_pres, true));
+
+        let floating = EffectiveShellConfig::preset(ResolvedChromeStyle::Floating);
+        let flt_overlay = resolve_shell_presentation(floating, false, true, false);
+        assert!(should_poll_macos_titlebar_hover(true, flt_overlay, true));
+        assert!(!should_poll_macos_titlebar_hover(false, flt_overlay, true));
+        let flt_docked = resolve_shell_presentation(floating, false, true, true);
+        assert!(!should_poll_macos_titlebar_hover(true, flt_docked, true));
     }
 
     #[test]

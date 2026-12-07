@@ -175,8 +175,9 @@ impl WindowShell {
         let initial_tokens = ThemeTokens::of(cx);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
-            let show_tl =
-                opening_fullscreen || app.effective_shell_config().titlebar != TitlebarMode::Hidden;
+            let show_tl = opening_fullscreen
+                || app.effective_shell_config().titlebar != TitlebarMode::Hidden
+                || (app.settings().directory_open && app.settings().directory_side == Side::Left);
             platform::sync_traffic_lights(window, show_tl, f32::from(initial_tokens.titlebar_h));
         }
         if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
