@@ -3,17 +3,26 @@
 //! visibility/track/cue/delay, audio track, chapter step, aspect, rotate, and flip.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iris_core::locale::UiLocale;
-use iris_core::player::{AspectMode, Command, TrackKind, format_time, step_speed};
+use iris_core::player::{
+    AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
+};
 use iris_core::settings::{
     AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, MAX_SUB_POS,
     MIN_SUB_POS, Settings, VideoEqProfile,
 };
 
 use super::ports::{EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort};
-use super::state::PlaybackOrchestrator;
+use super::state::{PlaybackOrchestrator, SpeedShortcutRamp};
+
+/// Maximum gap between an initial key press and the first OS key repeat
+/// (covers macOS & Windows "Long" 1000ms repeat-delay settings without false resets).
+const SPEED_INITIAL_REPEAT_MAX_GAP: Duration = Duration::from_millis(1200);
+/// Maximum gap between subsequent OS key repeats (covers Windows slowest 2.5Hz
+/// repeat interval while expiring stale ramps if a key-up event is ever missed).
+const SPEED_REPEAT_CONTINUE_MAX_GAP: Duration = Duration::from_millis(600);
 
 /// Localized display label for a [`VideoEqProfile`].
 pub const fn video_eq_profile_label(profile: VideoEqProfile) -> &'static str {
@@ -212,6 +221,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
+        self.speed_ramp = None;
         let next = step_speed(self.session.state().speed, direction);
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
@@ -220,7 +230,121 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         )
     }
 
+    /// Nudges playback speed by a single fine `±0.01×` step and resets any held
+    /// shortcut ramp (for Command Palette, custom toolbar buttons, or mouse triggers).
+    pub fn step_speed_fine(&mut self, direction: isize) -> PlaybackActionOutcome {
+        self.speed_ramp = None;
+        let delta = match direction.cmp(&0) {
+            std::cmp::Ordering::Greater => 1,
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
+        };
+        let next = step_speed_by_cents(self.session.state().speed, delta);
+        let prefix = self.locale.pick("倍速", "Speed");
+        self.execute_with_osd(
+            Command::SetSpeed(next),
+            Some(format!("{prefix} · {next:.2}×")),
+        )
+    }
+
+    /// Keyboard speed-shortcut handler (`SpeedUp` / `SpeedDown`):
+    /// - Single tap adjusts speed by exact `±0.01×`.
+    /// - Holding the shortcut smoothly accelerates across three time-normalized
+    ///   phases (`0.70×/s` → `1.60×/s` → `3.20×/s`), matching PotPlayer feel
+    ///   across differing macOS and Windows OS key-repeat rates.
+    /// - Releasing the key (via [`Self::reset_speed_shortcut_ramp`]) immediately
+    ///   returns the next press to an exact `±0.01×` tap.
+    pub fn step_speed_shortcut(&mut self, direction: isize, now: Instant) -> PlaybackActionOutcome {
+        let dir = match direction.cmp(&0) {
+            std::cmp::Ordering::Greater => 1_i8,
+            std::cmp::Ordering::Less => -1_i8,
+            std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
+        };
+
+        let continuing = self.speed_ramp.filter(|ramp| {
+            let max_gap = if ramp.repeat_started_at.is_some() {
+                SPEED_REPEAT_CONTINUE_MAX_GAP
+            } else {
+                SPEED_INITIAL_REPEAT_MAX_GAP
+            };
+            ramp.direction == dir
+                && now
+                    .checked_duration_since(ramp.last_event_at)
+                    .is_some_and(|gap| gap <= max_gap)
+        });
+
+        let (delta_cents, next_ramp) = match continuing {
+            None => {
+                let delta = i32::from(dir);
+                let next = step_speed_by_cents(self.session.state().speed, delta);
+                (
+                    delta,
+                    SpeedShortcutRamp {
+                        direction: dir,
+                        repeat_started_at: None,
+                        last_event_at: now,
+                        carry: 0.0,
+                        target_speed: next,
+                    },
+                )
+            }
+            Some(mut ramp) => {
+                let delta = if let Some(repeat_start) = ramp.repeat_started_at {
+                    let dt = now
+                        .saturating_duration_since(ramp.last_event_at)
+                        .as_secs_f64()
+                        .clamp(0.005, 0.40);
+                    let held = now.saturating_duration_since(repeat_start).as_secs_f64();
+                    let rate_cents_per_sec = if held < 0.35 {
+                        70.0
+                    } else if held < 0.85 {
+                        160.0
+                    } else {
+                        320.0
+                    };
+                    let total = ramp.carry + rate_cents_per_sec * dt;
+                    let whole = total.floor() as i32;
+                    ramp.carry = total - f64::from(whole);
+                    i32::from(dir) * whole
+                } else {
+                    // First OS repeat event: ramp in cleanly without multiplying
+                    // the OS initial repeat delay (~250-1000ms).
+                    ramp.repeat_started_at = Some(now);
+                    ramp.carry = 0.0;
+                    i32::from(dir) * 2
+                };
+                ramp.last_event_at = now;
+                ramp.target_speed = step_speed_by_cents(ramp.target_speed, delta);
+                (delta, ramp)
+            }
+        };
+
+        if delta_cents == 0 {
+            self.speed_ramp = Some(next_ramp);
+            return PlaybackActionOutcome::default();
+        }
+
+        let next = next_ramp.target_speed;
+        let prefix = self.locale.pick("倍速", "Speed");
+        let out = self.execute_with_osd(
+            Command::SetSpeed(next),
+            Some(format!("{prefix} · {next:.2}×")),
+        );
+        if out.error.is_none() {
+            self.speed_ramp = Some(next_ramp);
+        } else {
+            self.speed_ramp = None;
+        }
+        out
+    }
+
+    /// Ends any active held speed-shortcut ramp (called on key release or window blur).
+    pub fn reset_speed_shortcut_ramp(&mut self) {
+        self.speed_ramp = None;
+    }
+
     pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
+        self.speed_ramp = None;
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
             Command::SetSpeed(speed),
@@ -229,6 +353,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
+        self.speed_ramp = None;
         let osd = self.locale.pick("倍速 · 1.00×", "Speed · 1.00×");
         self.execute_with_osd(Command::SetSpeed(1.), Some(osd.into()))
     }

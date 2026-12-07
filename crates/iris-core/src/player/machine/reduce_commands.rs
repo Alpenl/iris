@@ -216,10 +216,17 @@ impl PlayerMachine {
                 }
                 Some(Ok(ops))
             }
-            Command::SetSpeed(s) => Some(Ok(vec![MpvOp::SetPropertyF64Async {
-                name: "speed".into(),
-                value: s.clamp(MIN_SPEED, MAX_SPEED),
-            }])),
+            Command::SetSpeed(s) => {
+                if !s.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
+                let clamped = s.clamp(MIN_SPEED, MAX_SPEED);
+                self.state.speed = clamped;
+                Some(Ok(vec![MpvOp::SetPropertyF64Async {
+                    name: "speed".into(),
+                    value: clamped,
+                }]))
+            }
             Command::ToggleSubtitles => {
                 Some(Ok(vec![MpvOp::cmd_async(&["cycle", "sub-visibility"])]))
             }

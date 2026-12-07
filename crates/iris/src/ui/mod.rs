@@ -223,6 +223,9 @@ impl WindowShell {
                 this.sync_window_and_viewport(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.app.playback_mut().reset_speed_shortcut_ramp();
+                }
                 this.sync_window_and_viewport(window, cx);
                 this.notify_ui(cx);
             }),
@@ -928,6 +931,12 @@ impl Render for IrisWindow {
             .on_key_down(model_listener(
                 &self.model,
                 WindowShell::handle_root_key_down,
+            ))
+            .on_key_up(model_listener(
+                &self.model,
+                |this, _: &gpui::KeyUpEvent, _, _| {
+                    this.app.playback_mut().reset_speed_shortcut_ramp();
+                },
             ))
             .on_any_mouse_down(model_listener(
                 &self.model,

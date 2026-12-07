@@ -37,6 +37,24 @@ pub fn step_speed(current: f64, dir: isize) -> f64 {
     }
 }
 
+/// Adjusts `current` playback speed by `delta_cents` hundredths (`±0.01×`),
+/// clamped to `[MIN_SPEED, MAX_SPEED]` with exact centesimal rounding so
+/// repeated fine steps never accumulate floating-point drift.
+pub fn step_speed_by_cents(current: f64, delta_cents: i32) -> f64 {
+    let min_cents = (MIN_SPEED * 100.0).round() as i32;
+    let max_cents = (MAX_SPEED * 100.0).round() as i32;
+    let base = if current.is_finite() {
+        current.clamp(MIN_SPEED, MAX_SPEED)
+    } else {
+        1.0
+    };
+    let current_cents = (base * 100.0).round() as i32;
+    let next_cents = current_cents
+        .saturating_add(delta_cents)
+        .clamp(min_cents, max_cents);
+    f64::from(next_cents) / 100.0
+}
+
 pub fn format_time(t: f64) -> String {
     let total = t.max(0.) as u64;
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);

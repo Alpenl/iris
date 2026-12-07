@@ -41,7 +41,7 @@ pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MediaStats, PlaybackState,
     PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS, SessionEvent,
-    SessionUpdate, Track, TrackKind, format_time, step_speed,
+    SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 pub use prepare::{Prepared, PreparedQueue, prepare, prepare_queue};
 pub use recovery::{ActiveVideoTrack, VideoRecoveryHandle};

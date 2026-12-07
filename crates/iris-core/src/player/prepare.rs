@@ -149,7 +149,7 @@ mod tests {
     use crate::media_uri::MediaUri;
     use crate::player::{
         Command, RemoteMediaRequest, RemoteSubtitle, Session, SessionEvent, Track, TrackKind,
-        step_speed,
+        step_speed, step_speed_by_cents,
     };
     use crate::settings::Settings;
     use crate::test_util::TestDir;
@@ -215,6 +215,17 @@ mod tests {
         assert_eq!(step_speed(3.0, 1), 4.0);
         assert_eq!(step_speed(4.0, 1), 4.0);
         assert_eq!(step_speed(0.25, -1), 0.25);
+
+        assert_eq!(step_speed_by_cents(1.0, 1), 1.01);
+        assert_eq!(step_speed_by_cents(1.0, -1), 0.99);
+        assert_eq!(step_speed_by_cents(4.0, 1), 4.0);
+        assert_eq!(step_speed_by_cents(0.25, -1), 0.25);
+        assert_eq!(step_speed_by_cents(f64::NAN, 1), 1.01);
+        let mut s = 1.0;
+        for _ in 0..100 {
+            s = step_speed_by_cents(s, 1);
+        }
+        assert_eq!(s, 2.0);
 
         let mut session = Session::new().unwrap();
         let _render = session.render_handle();
