@@ -12,9 +12,9 @@ use gpui::{
 use iris_app::EffectiveShellConfig;
 
 use super::super::WindowShell;
-use super::super::actions::{OpenSettings, ToggleAlwaysOnTop};
-use super::super::kit::{icon, icon_button, icon_button_disabled, tip};
-use super::super::titlebar::render_update_pill_for;
+use super::super::actions::OpenSettings;
+use super::super::kit::{icon_button, icon_button_disabled, tip};
+use super::super::titlebar::{render_pin_button, render_update_pill_for};
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform;
@@ -39,18 +39,12 @@ pub(super) fn resolve_sidebar_entries_position(
     }
 }
 
-/// Computes the maximum width budget for the conditional update pill so narrow `220px`
-/// sidebars always keep `Pin`, `Settings`, and Windows `☰` App Menu unclipped (including
-/// when `left_inset` reserves `70px` for macOS traffic lights in top-entries `Minimal` mode).
-fn update_pill_width_budget(
-    sidebar_w: f32,
-    show_app_menu: bool,
-    control_h_md: f32,
-    left_inset: f32,
-) -> f32 {
+/// Computes the maximum width budget for the conditional update pill so narrow `160px..220px`
+/// sidebars always keep `Pin`, `Settings`, and Windows `☰` App Menu unclipped.
+fn update_pill_width_budget(sidebar_w: f32, show_app_menu: bool, control_h_md: f32) -> f32 {
     let btn_count = if show_app_menu { 3.0 } else { 2.0 };
-    let reserved = left_inset + 6.0 + btn_count * control_h_md + (btn_count + 1.0) * 4.0;
-    (sidebar_w - reserved).clamp(52.0, 168.0)
+    let reserved = 12.0 + btn_count * control_h_md + (btn_count + 1.0) * 4.0;
+    (sidebar_w - reserved).clamp(44.0, 168.0)
 }
 
 pub(super) fn render_sidebar_entries(
@@ -58,7 +52,6 @@ pub(super) fn render_sidebar_entries(
     at_top: bool,
     floating: bool,
     sidebar_w: f32,
-    left_inset: f32,
     cx: &App,
 ) -> Stateful<Div> {
     let m = model.read(cx);
@@ -90,60 +83,10 @@ pub(super) fn render_sidebar_entries(
         )
     });
 
-    let pill_max_w = update_pill_width_budget(
-        sidebar_w,
-        show_app_menu,
-        f32::from(t.control_h_md),
-        left_inset,
-    );
+    let pill_max_w = update_pill_width_budget(sidebar_w, show_app_menu, f32::from(t.control_h_md));
     let update_pill = render_update_pill_for(model, m, modal_open, t, "sb", pill_max_w);
 
-    let pin_btn = {
-        let pinned = m.settings().always_on_top;
-        let pin_hint = m.key_hint("toggle_always_on_top");
-        let tip_label = if pinned {
-            loc.pick("取消窗口置顶", "Disable Always on Top")
-        } else {
-            loc.pick("窗口置顶", "Always on Top")
-        };
-        div()
-            .id(("sb-win-pin", usize::from(pinned)))
-            .group("sb-win-pin")
-            .h(t.control_h_md)
-            .min_w(t.control_h_md)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(t.radius_sm)
-            .when(pinned, |d| {
-                d.bg(t.selected).border_1().border_color(t.accent)
-            })
-            .tooltip(tip(tip_label, pin_hint))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(modal_open, |d| d.opacity(0.45).cursor_default())
-            .when(!modal_open, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| {
-                        if pinned {
-                            s.bg(t.hover).border_color(t.accent)
-                        } else {
-                            s.bg(t.hover)
-                        }
-                    })
-                    .active(move |s| s.bg(t.selected))
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.close_app_menu();
-                        this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-                    }))
-            })
-            .child(
-                icon(Icon::Pin, 14., if pinned { t.accent } else { t.text_dim })
-                    .when(!modal_open, |ic| {
-                        ic.group_hover("sb-win-pin", move |s| s.text_color(t.text))
-                    }),
-            )
-    };
+    let pin_btn = render_pin_button(model, m, "sb-win-pin", modal_open, false, t);
 
     let settings_btn = {
         let settings_slot = m.chrome.probes.anchor_settings.clone();
@@ -188,12 +131,7 @@ pub(super) fn render_sidebar_entries(
         )
     };
 
-    let align_titlebar = at_top && left_inset > 6.;
-    let row_h = if align_titlebar {
-        f32::from(t.titlebar_h).max(f32::from(t.control_h_md) + 6.)
-    } else {
-        f32::from(t.control_h_md) + 6.
-    };
+    let row_h = f32::from(t.control_h_md) + 6.;
 
     div()
         .id(if at_top {
@@ -203,10 +141,8 @@ pub(super) fn render_sidebar_entries(
         })
         .w_full()
         .min_h(px(row_h))
-        .when(align_titlebar, |d| d.h(px(row_h)))
         .flex_none()
-        .pl(px(left_inset))
-        .pr(px(6.))
+        .px(px(6.))
         .py(px(3.))
         .flex()
         .items_center()
@@ -291,16 +227,15 @@ mod tests {
     }
 
     #[test]
-    fn update_pill_budget_fits_narrow_220px_sidebar_on_both_platforms() {
-        let mac_w = update_pill_width_budget(220.0, false, 28.0, 6.0);
-        let mac_tl_w = update_pill_width_budget(220.0, false, 28.0, 70.0);
-        let win_w = update_pill_width_budget(220.0, true, 28.0, 6.0);
-        assert!((52.0..=168.0).contains(&mac_w));
-        assert!((52.0..=168.0).contains(&mac_tl_w));
-        assert!((52.0..=168.0).contains(&win_w));
-        assert!(mac_w > win_w);
-        assert!(mac_w > mac_tl_w);
-        assert!(mac_tl_w + 76.0 + 2.0 * 28.0 + 12.0 <= 220.0 + 0.01);
-        assert!(win_w + 12.0 + 3.0 * 28.0 + 16.0 <= 220.0 + 0.01);
+    fn update_pill_budget_fits_narrow_160px_and_220px_sidebars_on_both_platforms() {
+        for width in [160.0_f32, 220.0] {
+            let mac_w = update_pill_width_budget(width, false, 28.0);
+            let win_w = update_pill_width_budget(width, true, 28.0);
+            assert!((44.0..=168.0).contains(&mac_w));
+            assert!((44.0..=168.0).contains(&win_w));
+            assert!(mac_w > win_w);
+            assert!(mac_w + 12.0 + 2.0 * 28.0 + 12.0 <= width + 0.01);
+            assert!(win_w + 12.0 + 3.0 * 28.0 + 16.0 <= width + 0.01);
+        }
     }
 }

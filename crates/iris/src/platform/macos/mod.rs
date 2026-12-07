@@ -277,6 +277,8 @@ pub(crate) fn sync_app_menus() {
     });
 }
 
+pub(crate) fn sync_window_icon(_window: &gpui::Window) {}
+
 /// Syncs `NSWindow.appearance` to the active Iris theme polarity (keeping opaque window backing).
 pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
     let Some(win) = ns_window(window) else { return };

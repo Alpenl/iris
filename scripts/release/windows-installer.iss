@@ -8,6 +8,9 @@
 #ifndef Payload
   #error Payload is required
 #endif
+#ifndef AppIcon
+  #error AppIcon is required
+#endif
 [Setup]
 AppId={{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}
 AppName=Iris
@@ -23,6 +26,7 @@ OutputBaseFilename={#Artifact}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile={#AppIcon}
 UninstallDisplayIcon={app}\iris.exe
 #ifdef SignedRelease
 SignTool=iris
@@ -54,9 +58,100 @@ Root: HKCU; Subkey: "Software\Iris\Capabilities\FileAssociations"; ValueType: st
 #endsub
 #for {0; Len(Extensions) > 0; Extensions = Copy(Extensions, Pos(" ", Extensions) + 1, Len(Extensions))} RegisterExtension
 [Icons]
-Name: "{group}\Iris"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\Iris"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Iris"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"; IconFilename: "{app}\iris.exe"; IconIndex: 0
+Name: "{userdesktop}\Iris"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"; IconFilename: "{app}\iris.exe"; IconIndex: 0; Tasks: desktopicon
+Name: "{userdesktop}\Iris"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"; IconFilename: "{app}\iris.exe"; IconIndex: 0; Check: ShouldRefreshExistingDesktopShortcut
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Run]
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait skipifdoesntexist
 Filename: "{app}\iris.exe"; Description: "Launch Iris"; Flags: nowait postinstall skipifsilent
+[Code]
+const
+  SHCNE_UPDATEITEM = $00002000;
+  SHCNE_ASSOCCHANGED = $08000000;
+  SHCNF_IDLIST = $0000;
+  SHCNF_PATHW = $0005;
+  SHCNF_FLUSH = $1000;
+  FILE_WRITE_ATTRIBUTES = $0100;
+  FILE_SHARE_ALL = $00000007;
+  OPEN_EXISTING = 3;
+  INVALID_HANDLE_VALUE = -1;
+
+procedure SHChangeNotifyPath(wEventId: LongInt; uFlags: UINT; dwItem1: String; dwItem2: INT_PTR);
+  external 'SHChangeNotify@shell32.dll stdcall delayload';
+procedure SHChangeNotifyIdList(wEventId: LongInt; uFlags: UINT; dwItem1, dwItem2: INT_PTR);
+  external 'SHChangeNotify@shell32.dll stdcall delayload';
+function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: DWORD;
+  lpSecurityAttributes: INT_PTR; dwCreationDisposition, dwFlagsAndAttributes: DWORD;
+  hTemplateFile: INT_PTR): INT_PTR;
+  external 'CreateFileW@kernel32.dll stdcall delayload';
+procedure GetSystemTimeAsFileTime(var lpSystemTimeAsFileTime: TFileTime);
+  external 'GetSystemTimeAsFileTime@kernel32.dll stdcall delayload';
+function SetFileLastWriteTime(hFile: INT_PTR; lpCreationTime, lpLastAccessTime: INT_PTR;
+  var lpLastWriteTime: TFileTime): BOOL;
+  external 'SetFileTime@kernel32.dll stdcall delayload';
+function CloseHandle(hObject: INT_PTR): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall delayload';
+
+function ShouldRefreshExistingDesktopShortcut: Boolean;
+begin
+  Result := (not WizardIsTaskSelected('desktopicon'))
+    and FileExists(ExpandConstant('{userdesktop}\Iris.lnk'));
+end;
+
+procedure TouchShortcutFile(const FileName: String);
+var
+  FileHandle: INT_PTR;
+  NowTime: TFileTime;
+begin
+  FileHandle := CreateFileW(
+    FileName,
+    FILE_WRITE_ATTRIBUTES,
+    FILE_SHARE_ALL,
+    0,
+    OPEN_EXISTING,
+    0,
+    0
+  );
+  if (FileHandle <> 0) and (FileHandle <> INVALID_HANDLE_VALUE) then
+  begin
+    try
+      GetSystemTimeAsFileTime(NowTime);
+      SetFileLastWriteTime(FileHandle, 0, 0, NowTime);
+    finally
+      CloseHandle(FileHandle);
+    end;
+  end;
+end;
+
+procedure RefreshShortcutIcon(const FileName: String);
+begin
+  if FileExists(FileName) then
+  begin
+    TouchShortcutFile(FileName);
+    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, FileName, 0);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ExePath: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    try
+      ExePath := ExpandConstant('{app}\iris.exe');
+      if FileExists(ExePath) then
+        SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, ExePath, 0);
+      if not WizardNoIcons then
+        RefreshShortcutIcon(ExpandConstant('{group}\Iris.lnk'));
+      RefreshShortcutIcon(ExpandConstant('{userdesktop}\Iris.lnk'));
+      RefreshShortcutIcon(
+        ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Iris.lnk')
+      );
+      SHChangeNotifyIdList(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSH, 0, 0);
+    except
+    end;
+  end;
+end;

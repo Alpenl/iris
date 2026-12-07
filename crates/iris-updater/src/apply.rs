@@ -72,6 +72,13 @@ if mv "$STAGE_LOCAL" "$TARGET_APP"; then
   if [ -x /usr/bin/xattr ]; then
     /usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
   fi
+  if [ -x /usr/bin/touch ]; then
+    /usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
   if [ "$RELAUNCH_MODE" = "open" ] && [ -x /usr/bin/open ]; then
     /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
   fi
@@ -198,6 +205,65 @@ try {
       }
       throw
     }
+    $existingLnks = @()
+    try {
+      $lnkCandidates = @()
+      $programsDir = [Environment]::GetFolderPath('Programs')
+      if ($programsDir) {
+        $lnkCandidates += [System.IO.Path]::Combine($programsDir, 'Iris\Iris.lnk')
+      }
+      $desktopDir = [Environment]::GetFolderPath('DesktopDirectory')
+      if ($desktopDir) {
+        $lnkCandidates += [System.IO.Path]::Combine($desktopDir, 'Iris.lnk')
+      }
+      $appDataDir = [Environment]::GetFolderPath('ApplicationData')
+      if ($appDataDir) {
+        $lnkCandidates += [System.IO.Path]::Combine($appDataDir, 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Iris.lnk')
+      }
+      $nowUtc = [DateTime]::UtcNow
+      foreach ($lnk in $lnkCandidates) {
+        if ($lnk -and [System.IO.File]::Exists($lnk)) {
+          $existingLnks += $lnk
+          try {
+            [System.IO.File]::SetLastWriteTimeUtc($lnk, $nowUtc)
+          } catch { }
+        }
+      }
+    } catch { }
+    try {
+      $q = [char]34
+      $memberDef = ('[System.Runtime.InteropServices.DllImport({0}shell32.dll{0}, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, System.IntPtr dwItem2); [System.Runtime.InteropServices.DllImport({0}shell32.dll{0}, EntryPoint = {0}SHChangeNotify{0})] public static extern void SHChangeNotifyNull(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -f $q)
+      $shellType = Add-Type -Name 'IrisShellNotify' -Namespace 'IrisUpdater' -PassThru -MemberDefinition $memberDef
+      $shcneUpdateItem = 0x00002000
+      $shcneAssocChanged = 0x08000000
+      $shcnfPathWFlush = [uint32]0x1005
+      $shcnfIdListFlush = [uint32]0x1000
+      if ($env:IRIS_UPD_EXE -and [System.IO.File]::Exists($env:IRIS_UPD_EXE)) {
+        $shellType::SHChangeNotify($shcneUpdateItem, $shcnfPathWFlush, $env:IRIS_UPD_EXE, [System.IntPtr]::Zero)
+      }
+      foreach ($lnk in $existingLnks) {
+        $shellType::SHChangeNotify($shcneUpdateItem, $shcnfPathWFlush, $lnk, [System.IntPtr]::Zero)
+      }
+      $shellType::SHChangeNotifyNull($shcneAssocChanged, $shcnfIdListFlush, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+    } catch { }
+    try {
+      $ie4 = if ($env:SystemRoot) { [System.IO.Path]::Combine($env:SystemRoot, 'System32\ie4uinit.exe') } else { $null }
+      if ($ie4 -and [System.IO.File]::Exists($ie4)) {
+        $iePsi = New-Object System.Diagnostics.ProcessStartInfo
+        $iePsi.FileName = $ie4
+        $iePsi.Arguments = '-show'
+        $iePsi.UseShellExecute = $false
+        $iePsi.CreateNoWindow = $true
+        $ieProc = [System.Diagnostics.Process]::Start($iePsi)
+        if ($null -ne $ieProc) {
+          try {
+            $null = $ieProc.WaitForExit(3000)
+          } finally {
+            $ieProc.Dispose()
+          }
+        }
+      }
+    } catch { }
   }
   if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
     Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
@@ -1245,5 +1311,13 @@ mod tests {
         assert!(WINDOWS_SWAP_PS1.contains("$env:IRIS_UPD_MODE -eq 'dir_delta'"));
         assert!(WINDOWS_SWAP_PS1.contains("unins000.exe"));
         assert!(WINDOWS_SWAP_PS1.contains("DisplayVersion"));
+        assert!(
+            !WINDOWS_SWAP_PS1.contains('"'),
+            "swap script passed via powershell.exe -Command must not contain literal double quotes"
+        );
+        assert!(WINDOWS_SWAP_PS1.contains("SHChangeNotify"));
+        assert!(WINDOWS_SWAP_PS1.contains("SetLastWriteTimeUtc"));
+        assert!(WINDOWS_SWAP_PS1.contains("ie4uinit.exe"));
+        assert!(WINDOWS_SWAP_PS1.contains("User Pinned\\TaskBar\\Iris.lnk"));
     }
 }

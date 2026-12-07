@@ -525,6 +525,7 @@ class WindowsSigningTests(unittest.TestCase):
                         direct,
                         [expected.resolve(), *options.split(), script, "-SignTool", sdk_signtool.resolve(), "-File", executable],
                     )
+                    self.assertIn("/DAppIcon=" + str(package.ROOT / "crates/iris/app.ico"), installer)
                     signtool = next(arg for arg in installer if str(arg).startswith("/Siris="))
                     quoted = re.sub(r"\$(\$|q|f)", lambda m: {"$": "$", "q": '"', "f": f'"{executable}"'}[m[1]],
                                     signtool.removeprefix("/Siris="))
@@ -1819,21 +1820,72 @@ class GuestPolicyDriftTests(unittest.TestCase):
                 self.assertIn("icon_16x16.png", extracted)
                 self.assertIn("icon_512x512@2x.png", extracted)
 
-        # Verify Windows crates/iris/app.ico binary structure and 16..256 RGBA PNGs.
+        # Verify Windows crates/iris/app.ico hybrid binary structure:
+        # 16..128 as standard 32-bit BGRA BMP/DIB (with 1-bit AND mask) and 256 as 32-bit RGBA PNG.
         ico_raw = (package.ROOT / "crates/iris/app.ico").read_bytes()
         reserved, ico_type, count = struct.unpack_from("<HHH", ico_raw, 0)
         self.assertEqual((reserved, ico_type), (0, 1))
         ico_sizes = []
         for idx in range(count):
-            w_b, h_b, _pal, _res, _planes, bpp, sz, off = struct.unpack_from("<BBBBHHII", ico_raw, 6 + idx * 16)
+            w_b, h_b, pal, res, planes, bpp, sz, off = struct.unpack_from("<BBBBHHII", ico_raw, 6 + idx * 16)
             dim = 256 if w_b == 0 else w_b
-            self.assertEqual(w_b, h_b)
-            self.assertEqual(bpp, 32)
+            self.assertEqual((w_b, pal, res, planes, bpp), (h_b, 0, 0, 1, 32))
+            self.assertLessEqual(off + sz, len(ico_raw))
             chunk = ico_raw[off:off + sz]
-            w, h, bit_depth, color_type = parse_png_ihdr(chunk)
-            self.assertEqual((w, h, bit_depth, color_type), (dim, dim, 8, 6))
+            if dim == 256:
+                w, h, bit_depth, color_type = parse_png_ihdr(chunk)
+                self.assertEqual((w, h, bit_depth, color_type), (256, 256, 8, 6))
+            else:
+                bi_size, bi_w, bi_h, bi_planes, bi_bpp, bi_comp, bi_img = struct.unpack_from("<IiiHHII", chunk, 0)
+                xor_len = dim * dim * 4
+                and_stride = ((dim + 31) // 32) * 4
+                and_len = and_stride * dim
+                self.assertEqual((bi_size, bi_w, bi_h, bi_planes, bi_bpp, bi_comp), (40, dim, dim * 2, 1, 32, 0))
+                self.assertEqual(len(chunk), 40 + xor_len + and_len)
+                self.assertIn(bi_img, (0, xor_len, xor_len + and_len))
+                xor_data = chunk[40:40 + xor_len]
+                and_data = chunk[40 + xor_len:]
+                alphas = xor_data[3::4]
+                self.assertEqual(min(alphas), 0)
+                self.assertEqual(max(alphas), 255)
+                # Verify AND mask bit matches (alpha == 0) on every pixel and padding bits are zero.
+                for row in range(dim):
+                    mask_row = and_data[row * and_stride:(row + 1) * and_stride]
+                    for col in range(dim):
+                        alpha = xor_data[(row * dim + col) * 4 + 3]
+                        mask_bit = (mask_row[col >> 3] >> (7 - (col & 7))) & 1
+                        self.assertEqual(mask_bit, 1 if alpha == 0 else 0)
+                    for pad_bit in range(dim, and_stride * 8):
+                        self.assertEqual((mask_row[pad_bit >> 3] >> (7 - (pad_bit & 7))) & 1, 0)
             ico_sizes.append(dim)
         self.assertEqual(ico_sizes, [16, 24, 32, 48, 64, 128, 256])
+
+    def test_windows_installer_script_configures_setup_icon_and_shell_icon_refresh(self):
+        iss_raw = (package.ROOT / "scripts/release/windows-installer.iss").read_bytes()
+        self.assertNotIn(b"\n", iss_raw.replace(b"\r\n", b""), "windows-installer.iss must keep CRLF line endings")
+        iss = iss_raw.decode("utf-8")
+        self.assertIn("#ifndef AppIcon", iss)
+        self.assertIn("SetupIconFile={#AppIcon}", iss)
+        self.assertIn('Name: "{group}\\Iris"; Filename: "{app}\\iris.exe"; WorkingDir: "{app}"; IconFilename: "{app}\\iris.exe"; IconIndex: 0', iss)
+        self.assertIn('Name: "{userdesktop}\\Iris"; Filename: "{app}\\iris.exe"; WorkingDir: "{app}"; IconFilename: "{app}\\iris.exe"; IconIndex: 0; Tasks: desktopicon', iss)
+        self.assertIn('Name: "{userdesktop}\\Iris"; Filename: "{app}\\iris.exe"; WorkingDir: "{app}"; IconFilename: "{app}\\iris.exe"; IconIndex: 0; Check: ShouldRefreshExistingDesktopShortcut', iss)
+        ie4_line = next(line for line in iss.splitlines() if "ie4uinit.exe" in line)
+        self.assertIn("-show", ie4_line)
+        self.assertIn("runhidden", ie4_line)
+        self.assertNotIn("skipifsilent", ie4_line)
+        self.assertIn("SHChangeNotify@shell32.dll", iss)
+        self.assertIn("SHCNE_UPDATEITEM = $00002000", iss)
+        self.assertIn("SHCNE_ASSOCCHANGED = $08000000", iss)
+        self.assertIn("WizardNoIcons", iss)
+        self.assertIn("User Pinned\\TaskBar\\Iris.lnk", iss)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            iscc = root / "ISCC.exe"
+            iscc.write_bytes(b"MZ")
+            with patch.object(package, "ROOT", root), \
+                 patch.object(package, "_which_trusted", return_value=iscc):
+                with self.assertRaisesRegex(RuntimeError, "Windows application icon missing"):
+                    package.build_installer(root / "payload", root / "out", "iris", "0.0.1", False)
 
     def test_macos_delta_upgrade_adds_app_icon_and_updates_info_plist(self):
         import plistlib

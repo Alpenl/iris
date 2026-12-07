@@ -173,11 +173,12 @@ impl WindowShell {
             .detach();
         }
         let initial_tokens = ThemeTokens::of(cx);
+        platform::sync_window_icon(window);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
             let show_tl = opening_fullscreen
                 || app.effective_shell_config().titlebar != TitlebarMode::Hidden
-                || (app.settings().directory_open && app.settings().directory_side == Side::Left);
+                || app.settings().directory_open;
             platform::sync_traffic_lights(window, show_tl, f32::from(initial_tokens.titlebar_h));
         }
         if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
@@ -806,7 +807,10 @@ pub(in crate::ui) fn build_root_key_context(
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !platform::IS_MACOS && !window.is_window_hovered() {
+        if !platform::IS_MACOS
+            && !window.is_window_hovered()
+            && !platform::is_cursor_inside_window(window)
+        {
             let needs_exit = {
                 let m = self.model.read(cx);
                 m.chrome.mouse_pos.is_some()
@@ -1021,7 +1025,8 @@ impl Render for IrisWindow {
                     row.child(player).children(sidebar)
                 }
             })
-            // Layer 1.5: frameless overlay titlebar (always below anchored overlays & modals)
+            // Layer 1.5: frameless overlay titlebar or Minimal-mode corner window controls
+            // (always below anchored overlays & modals)
             .when(show_overlay_tb, |d| {
                 d.child(
                     div()
@@ -1032,6 +1037,13 @@ impl Render for IrisWindow {
                         .occlude()
                         .child(titlebar::render_titlebar(&self.model, true, window, cx)),
                 )
+            })
+            .when(self.model.read(cx).show_minimal_window_controls(), |d| {
+                d.child(titlebar::render_minimal_window_controls(
+                    &self.model,
+                    window,
+                    cx,
+                ))
             })
             // Layer 2: anchored overlays (Popover, ContextMenu & Windows App Menu) on #root
             .when_some(popover, |d, pop| {

@@ -18,6 +18,19 @@ use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
 
+/// Returns whether a Minimal-mode top-corner OSD/toast pill sits on the same corner as the
+/// visible Minimal window controls (top-left on macOS, top-right on Windows) and must shift
+/// below `titlebar_h + 12`.
+fn should_shift_minimal_osd_below_controls(
+    is_macos: bool,
+    anchor: OsdAnchor,
+    minimal_controls_visible: bool,
+) -> bool {
+    minimal_controls_visible
+        && ((is_macos && anchor == OsdAnchor::TopLeft)
+            || (!is_macos && anchor == OsdAnchor::TopRight))
+}
+
 /// Renders independent feedback layers:
 /// 1) Persistent status pill (`缓冲中…` / `加载中…`) that never gets clobbered by transient OSD.
 /// 2) Transient OSD / Toast banner anchored according to `OsdAnchor`, with error-toast click-to-copy.
@@ -59,12 +72,11 @@ pub(in crate::ui) fn render_top_pill(
         );
     let pill_top = if fs_chip_side_matches {
         top_margin + f32::from(t.control_h_md) + 8.
-    } else if !fullscreen
-        && platform::IS_MACOS
-        && anchor == OsdAnchor::TopLeft
-        && pres.windowed_titlebar_hidden
-        && m.should_show_macos_traffic_lights()
-    {
+    } else if should_shift_minimal_osd_below_controls(
+        platform::IS_MACOS,
+        anchor,
+        m.show_minimal_window_controls(),
+    ) {
         f32::from(t.titlebar_h) + 12.
     } else {
         top_margin
@@ -398,13 +410,13 @@ impl WindowShell {
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
             if self.overlay_titlebar_enabled()
-                || (platform::IS_MACOS && self.windowed_titlebar_hidden())
+                || self.windowed_titlebar_hidden()
                 || self.chrome.fullscreen
             {
                 self.notify_ui(cx);
             }
         }
-        if self.macos_titlebar_hover_poll_active() && !self.chrome.hide_armed {
+        if self.titlebar_hover_poll_active() && !self.chrome.hide_armed {
             self.arm_chrome_hide(cx);
         }
         if let Some((start_x, start_w)) = self.chrome.resizing_dir {
@@ -590,5 +602,72 @@ impl WindowShell {
         }));
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::settings::OsdAnchor;
+
+    use super::should_shift_minimal_osd_below_controls;
+
+    #[test]
+    fn minimal_osd_shifts_below_visible_platform_corner_controls_only() {
+        // Hidden controls never shift OSD.
+        for is_macos in [true, false] {
+            for anchor in [
+                OsdAnchor::TopCenter,
+                OsdAnchor::TopLeft,
+                OsdAnchor::TopRight,
+                OsdAnchor::BottomCenter,
+            ] {
+                assert!(!should_shift_minimal_osd_below_controls(
+                    is_macos, anchor, false
+                ));
+            }
+        }
+
+        // macOS shifts TopLeft only; Windows shifts TopRight only.
+        assert!(should_shift_minimal_osd_below_controls(
+            true,
+            OsdAnchor::TopLeft,
+            true
+        ));
+        assert!(!should_shift_minimal_osd_below_controls(
+            true,
+            OsdAnchor::TopRight,
+            true
+        ));
+        assert!(!should_shift_minimal_osd_below_controls(
+            true,
+            OsdAnchor::TopCenter,
+            true
+        ));
+        assert!(!should_shift_minimal_osd_below_controls(
+            true,
+            OsdAnchor::BottomCenter,
+            true
+        ));
+
+        assert!(should_shift_minimal_osd_below_controls(
+            false,
+            OsdAnchor::TopRight,
+            true
+        ));
+        assert!(!should_shift_minimal_osd_below_controls(
+            false,
+            OsdAnchor::TopLeft,
+            true
+        ));
+        assert!(!should_shift_minimal_osd_below_controls(
+            false,
+            OsdAnchor::TopCenter,
+            true
+        ));
+        assert!(!should_shift_minimal_osd_below_controls(
+            false,
+            OsdAnchor::BottomCenter,
+            true
+        ));
     }
 }

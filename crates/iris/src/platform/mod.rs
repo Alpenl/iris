@@ -18,8 +18,8 @@ pub(crate) use macos::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
     prepare_set_window_bounds, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
-    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
@@ -29,8 +29,8 @@ pub(crate) use windows::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized, pipe,
     prepare_set_window_bounds, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
-    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
