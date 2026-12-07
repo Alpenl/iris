@@ -21,13 +21,17 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
+      deps_hash: ${{ steps.deps.outputs.deps_hash }}
+      wasm_deps_hash: ${{ steps.deps.outputs.wasm_deps_hash }}
     steps:
-      - name: Checkout PR merge commit
-        if: github.event_name == 'pull_request'
+      - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
       - name: Classify changed files
         id: detect
         shell: bash
@@ -65,6 +69,11 @@ jobs:
           done
           echo "All ${#changed[@]} changed file(s) are Markdown docs: docs_only=true"
           echo "docs_only=true" >> "$GITHUB_OUTPUT"
+      - name: Compute external dependency cache hashes
+        id: deps
+        if: steps.detect.outputs.docs_only != 'true'
+        shell: bash
+        run: python3 -B scripts/ci-deps-hash.py --github-output "$GITHUB_OUTPUT"
   official-plugins:
     needs: changes
     runs-on: ubuntu-24.04
@@ -141,8 +150,9 @@ jobs:
             target/v2-contracts/rust/wasm32-unknown-unknown/release/deps
             target/v2-contracts/rust/wasm32-unknown-unknown/release/build
             target/v2-contracts/rust/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/iris-api/Cargo.toml', 'crates/iris-plugin-sdk/Cargo.toml', 'examples/plugins/*/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml', 'crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock') }}
+          key: iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}
           restore-keys: |
+            iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Build platform-independent Wasm example and contract fixtures once
         if: needs.changes.outputs.docs_only != 'true'
@@ -212,8 +222,9 @@ jobs:
             target/wasm32-unknown-unknown/release/deps
             target/wasm32-unknown-unknown/release/build
             target/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}
+          key: iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
+            iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       # Homebrew's libmpv is a GPL build; it only runs the tests and is never shipped.
       - name: Cache Homebrew bottles for test libmpv
@@ -352,8 +363,9 @@ jobs:
             target/wasm32-unknown-unknown/release/deps
             target/wasm32-unknown-unknown/release/build
             target/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}
+          key: iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
+            iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
