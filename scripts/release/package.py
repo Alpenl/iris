@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import zipfile
 
@@ -42,6 +43,32 @@ run = _media.run
 
 SIGNING_ENV = ("IRIS_WINDOWS_PFX", "IRIS_WINDOWS_PFX_PASSWORD", "IRIS_TIMESTAMP_URL",
                "IRIS_MAC_SIGN_IDENTITY", "IRIS_NOTARY_PROFILE", "IRIS_NOTARY_KEYCHAIN")
+DMG_CREATE_RETRY_DELAYS = (2.0, 5.0, 10.0)
+
+
+def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
+    """Create a UDZO .dmg, retrying transient macOS Spotlight/diskimages 'Resource busy' errors."""
+    exec_run = run if runner is None else runner
+    sleep_fn = time.sleep if sleeper is None else sleeper
+    cmd = ["hdiutil", "create", "-volname", "Iris", "-srcfolder", stage, "-ov", "-format", "UDZO", dmg_path]
+    attempts = len(DMG_CREATE_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            exec_run(cmd)
+            return
+        except subprocess.CalledProcessError as err:
+            output = f"{err.output or ''}\n{err.stderr or ''}".lower()
+            is_busy = "resource busy" in output or "temporarily unavailable" in output
+            if not is_busy or attempt >= attempts:
+                raise
+            dmg_path.unlink(missing_ok=True)
+            delay = DMG_CREATE_RETRY_DELAYS[attempt - 1]
+            print(
+                f"hdiutil create hit transient busy error (attempt {attempt}/{attempts}); retrying in {delay:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep_fn(delay)
 
 # Crates verified to ship an SPDX declaration in Cargo.toml without a standalone
 # notice file. Match by crate name and resolve locked versions from Cargo.lock
@@ -1244,7 +1271,7 @@ def main():
         if windows:
             build_installer(payload, output, artifact, args.version, release)
         else:
-            run(["hdiutil", "create", "-volname", "Iris", "-srcfolder", stage, "-ov", "-format", "UDZO", setup])
+            create_macos_dmg(stage, setup)
             if release:
                 run(["codesign", "--sign", os.environ["IRIS_MAC_SIGN_IDENTITY"], "--timestamp", setup])
                 run(["codesign", "--verify", "--strict", setup])
