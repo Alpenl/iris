@@ -59,6 +59,13 @@ pub(in crate::ui) fn render_top_pill(
         );
     let pill_top = if fs_chip_side_matches {
         top_margin + f32::from(t.control_h_md) + 8.
+    } else if !fullscreen
+        && platform::IS_MACOS
+        && anchor == OsdAnchor::TopLeft
+        && pres.windowed_titlebar_hidden
+        && m.should_show_macos_traffic_lights()
+    {
+        f32::from(t.titlebar_h) + 12.
     } else {
         top_margin
     };
@@ -390,9 +397,15 @@ impl WindowShell {
             && ev.position.y <= px(hot_h);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.overlay_titlebar_enabled() || self.chrome.fullscreen {
+            if self.overlay_titlebar_enabled()
+                || (platform::IS_MACOS && self.windowed_titlebar_hidden())
+                || self.chrome.fullscreen
+            {
                 self.notify_ui(cx);
             }
+        }
+        if self.macos_titlebar_hover_poll_active() && !self.chrome.hide_armed {
+            self.arm_chrome_hide(cx);
         }
         if let Some((start_x, start_w)) = self.chrome.resizing_dir {
             if ev.pressed_button == Some(MouseButton::Left) {

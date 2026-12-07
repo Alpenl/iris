@@ -40,10 +40,16 @@ pub(super) fn resolve_sidebar_entries_position(
 }
 
 /// Computes the maximum width budget for the conditional update pill so narrow `220px`
-/// sidebars always keep `Pin`, `Settings`, and Windows `☰` App Menu unclipped.
-fn update_pill_width_budget(sidebar_w: f32, show_app_menu: bool, control_h_md: f32) -> f32 {
+/// sidebars always keep `Pin`, `Settings`, and Windows `☰` App Menu unclipped (including
+/// when `left_inset` reserves `70px` for macOS traffic lights in top-entries `Minimal` mode).
+fn update_pill_width_budget(
+    sidebar_w: f32,
+    show_app_menu: bool,
+    control_h_md: f32,
+    left_inset: f32,
+) -> f32 {
     let btn_count = if show_app_menu { 3.0 } else { 2.0 };
-    let reserved = 12.0 + btn_count * control_h_md + (btn_count + 1.0) * 4.0;
+    let reserved = left_inset + 6.0 + btn_count * control_h_md + (btn_count + 1.0) * 4.0;
     (sidebar_w - reserved).clamp(52.0, 168.0)
 }
 
@@ -52,10 +58,11 @@ pub(super) fn render_sidebar_entries(
     at_top: bool,
     floating: bool,
     sidebar_w: f32,
-    t: ThemeTokens,
+    left_inset: f32,
     cx: &App,
 ) -> Stateful<Div> {
     let m = model.read(cx);
+    let t = ThemeTokens::of(cx);
     let loc = m.ui_locale();
     let hide_dividers = m.hide_shell_dividers();
     let modal_open = m.has_active_modal();
@@ -83,7 +90,12 @@ pub(super) fn render_sidebar_entries(
         )
     });
 
-    let pill_max_w = update_pill_width_budget(sidebar_w, show_app_menu, f32::from(t.control_h_md));
+    let pill_max_w = update_pill_width_budget(
+        sidebar_w,
+        show_app_menu,
+        f32::from(t.control_h_md),
+        left_inset,
+    );
     let update_pill = render_update_pill_for(model, m, modal_open, t, "sb", pill_max_w);
 
     let pin_btn = {
@@ -176,6 +188,13 @@ pub(super) fn render_sidebar_entries(
         )
     };
 
+    let align_titlebar = at_top && left_inset > 6.;
+    let row_h = if align_titlebar {
+        f32::from(t.titlebar_h).max(f32::from(t.control_h_md) + 6.)
+    } else {
+        f32::from(t.control_h_md) + 6.
+    };
+
     div()
         .id(if at_top {
             "sidebar-entries-top"
@@ -183,9 +202,11 @@ pub(super) fn render_sidebar_entries(
             "sidebar-entries-bottom"
         })
         .w_full()
-        .min_h(px(f32::from(t.control_h_md) + 6.))
+        .min_h(px(row_h))
+        .when(align_titlebar, |d| d.h(px(row_h)))
         .flex_none()
-        .px(px(6.))
+        .pl(px(left_inset))
+        .pr(px(6.))
         .py(px(3.))
         .flex()
         .items_center()
@@ -271,11 +292,15 @@ mod tests {
 
     #[test]
     fn update_pill_budget_fits_narrow_220px_sidebar_on_both_platforms() {
-        let mac_w = update_pill_width_budget(220.0, false, 28.0);
-        let win_w = update_pill_width_budget(220.0, true, 28.0);
+        let mac_w = update_pill_width_budget(220.0, false, 28.0, 6.0);
+        let mac_tl_w = update_pill_width_budget(220.0, false, 28.0, 70.0);
+        let win_w = update_pill_width_budget(220.0, true, 28.0, 6.0);
         assert!((52.0..=168.0).contains(&mac_w));
+        assert!((52.0..=168.0).contains(&mac_tl_w));
         assert!((52.0..=168.0).contains(&win_w));
         assert!(mac_w > win_w);
+        assert!(mac_w > mac_tl_w);
+        assert!(mac_tl_w + 76.0 + 2.0 * 28.0 + 12.0 <= 220.0 + 0.01);
         assert!(win_w + 12.0 + 3.0 * 28.0 + 16.0 <= 220.0 + 0.01);
     }
 }

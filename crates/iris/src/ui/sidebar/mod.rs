@@ -28,9 +28,38 @@ use super::kit::{icon_button, tab_strip_item, tip};
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
+use crate::platform;
 use crate::theme::ThemeTokens;
 
 const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
+/// Horizontal inset reserved for native macOS traffic lights (`x = 12` + 3 buttons)
+/// in the docked left sidebar's top strip when the host titlebar is hidden (`Minimal`).
+/// Matches the `70px` traffic-light spacer in [`super::titlebar`].
+const MACOS_TRAFFIC_LIGHT_INSET: f32 = 70.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarTrafficLightClearance {
+    None,
+    TopEntries,
+    ModeStrip,
+}
+
+fn resolve_sidebar_traffic_light_clearance(
+    is_macos: bool,
+    windowed_titlebar_hidden: bool,
+    floating: bool,
+    side: Side,
+    entries_pos: SidebarEntriesPosition,
+) -> SidebarTrafficLightClearance {
+    if !is_macos || !windowed_titlebar_hidden || floating || side != Side::Left {
+        return SidebarTrafficLightClearance::None;
+    }
+    if entries_pos == SidebarEntriesPosition::Top {
+        SidebarTrafficLightClearance::TopEntries
+    } else {
+        SidebarTrafficLightClearance::ModeStrip
+    }
+}
 
 fn files_action_bar(
     model: &Entity<WindowShell>,
@@ -234,6 +263,18 @@ pub(in crate::ui) fn render_sidebar(
     let queue_len = m.catalog().queue().len();
     let modes: Vec<SidebarMode> = m.app.effective_sidebar_tabs();
     let strip_h = f32::from(t.titlebar_h).max(f32::from(t.control_h_sm) + 6.);
+    let tl_clearance = resolve_sidebar_traffic_light_clearance(
+        platform::IS_MACOS,
+        m.windowed_titlebar_hidden(),
+        floating,
+        side,
+        entries_pos,
+    );
+    let mode_strip_pl = if tl_clearance == SidebarTrafficLightClearance::ModeStrip {
+        MACOS_TRAFFIC_LIGHT_INSET
+    } else {
+        6.
+    };
 
     let mode_strip = {
         let app: &App = cx;
@@ -241,7 +282,8 @@ pub(in crate::ui) fn render_sidebar(
             .min_h(px(f32::from(t.control_h_sm) + 6.))
             .h(px(strip_h))
             .flex_none()
-            .px(px(6.))
+            .pl(px(mode_strip_pl))
+            .pr(px(6.))
             .py(px(3.))
             .flex()
             .items_center()
@@ -285,12 +327,21 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let top_entries = if entries_pos == SidebarEntriesPosition::Top {
-        Some(render_sidebar_entries(model, true, floating, width, t, cx))
+        let left_inset = if tl_clearance == SidebarTrafficLightClearance::TopEntries {
+            MACOS_TRAFFIC_LIGHT_INSET
+        } else {
+            6.
+        };
+        Some(render_sidebar_entries(
+            model, true, floating, width, left_inset, cx,
+        ))
     } else {
         None
     };
     let bottom_entries = if entries_pos == SidebarEntriesPosition::Bottom {
-        Some(render_sidebar_entries(model, false, floating, width, t, cx))
+        Some(render_sidebar_entries(
+            model, false, floating, width, 6., cx,
+        ))
     } else {
         None
     };
@@ -374,4 +425,74 @@ pub(in crate::ui) fn render_sidebar(
                 handle.left_0()
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::settings::Side;
+
+    use super::entries::SidebarEntriesPosition;
+    use super::{SidebarTrafficLightClearance, resolve_sidebar_traffic_light_clearance};
+
+    #[test]
+    fn sidebar_traffic_light_clearance_targets_top_row_only_on_macos_windowed_left_minimal() {
+        for pos in [
+            SidebarEntriesPosition::Hidden,
+            SidebarEntriesPosition::Bottom,
+            SidebarEntriesPosition::Top,
+        ] {
+            // Windows never reserves macOS traffic-light clearance.
+            assert_eq!(
+                resolve_sidebar_traffic_light_clearance(false, true, false, Side::Left, pos),
+                SidebarTrafficLightClearance::None
+            );
+            // Docked/overlay titlebar modes sit below the titlebar, never overlapping traffic lights.
+            assert_eq!(
+                resolve_sidebar_traffic_light_clearance(true, false, false, Side::Left, pos),
+                SidebarTrafficLightClearance::None
+            );
+            // Fullscreen floating sidebar lets AppKit manage fullscreen traffic lights.
+            assert_eq!(
+                resolve_sidebar_traffic_light_clearance(true, true, true, Side::Left, pos),
+                SidebarTrafficLightClearance::None
+            );
+            // Right-docked sidebar never collides with top-left traffic lights.
+            assert_eq!(
+                resolve_sidebar_traffic_light_clearance(true, true, false, Side::Right, pos),
+                SidebarTrafficLightClearance::None
+            );
+        }
+
+        // macOS + windowed Minimal + left sidebar reserves clearance on whichever row sits at y=0.
+        assert_eq!(
+            resolve_sidebar_traffic_light_clearance(
+                true,
+                true,
+                false,
+                Side::Left,
+                SidebarEntriesPosition::Bottom,
+            ),
+            SidebarTrafficLightClearance::ModeStrip
+        );
+        assert_eq!(
+            resolve_sidebar_traffic_light_clearance(
+                true,
+                true,
+                false,
+                Side::Left,
+                SidebarEntriesPosition::Hidden,
+            ),
+            SidebarTrafficLightClearance::ModeStrip
+        );
+        assert_eq!(
+            resolve_sidebar_traffic_light_clearance(
+                true,
+                true,
+                false,
+                Side::Left,
+                SidebarEntriesPosition::Top,
+            ),
+            SidebarTrafficLightClearance::TopEntries
+        );
+    }
 }

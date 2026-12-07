@@ -92,6 +92,9 @@ impl WindowShell {
                 if let Some(w) = window.as_deref() {
                     self.sync_macos_traffic_lights(w, cx);
                 }
+                if self.macos_titlebar_hover_poll_active() {
+                    self.arm_chrome_hide(cx);
+                }
             }
             if let Some(w) = window.as_deref() {
                 self.sync_window_fit(w, cx);

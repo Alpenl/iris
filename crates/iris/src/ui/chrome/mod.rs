@@ -17,6 +17,7 @@ use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 pub(super) use self::pointer::render_top_pill;
+use self::shell::should_poll_macos_titlebar_hover;
 pub(in crate::ui) use self::shell::{
     AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
     compute_dock_available_width,
@@ -1407,9 +1408,18 @@ impl WindowShell {
         self.wake_cursor(cx);
     }
 
+    pub(in crate::ui) fn macos_titlebar_hover_poll_active(&self) -> bool {
+        should_poll_macos_titlebar_hover(
+            platform::IS_MACOS,
+            self.shell_presentation(),
+            self.chrome.titlebar_hover,
+        )
+    }
+
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
         let needs_timer = (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
-            || (self.chrome.fullscreen && self.chrome.cursor_visible);
+            || (self.chrome.fullscreen && self.chrome.cursor_visible)
+            || self.macos_titlebar_hover_poll_active();
         if needs_timer && !self.chrome.hide_armed {
             self.chrome.hide_armed = true;
             let window_handle = self.window_handle;
@@ -1544,6 +1554,10 @@ impl WindowShell {
                     dirty = true;
                 }
             }
+        }
+
+        if self.macos_titlebar_hover_poll_active() {
+            schedule(Duration::from_millis(120));
         }
 
         if effects_changed {
