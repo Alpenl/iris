@@ -737,6 +737,30 @@ def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
         _require(False, f"bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}")
 
 
+def run_python_unit_suite(unit_suite: str, *, cwd: Path = ROOT):
+    """Run a Python unittest module, emitting captured output to stderr on failure."""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-m", "unittest", unit_suite],
+        cwd=cwd,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if completed.returncode != 0:
+        if completed.stdout:
+            sys.stderr.write(f"=== {unit_suite} failed (exit={completed.returncode}) ===\n")
+            sys.stderr.write(completed.stdout)
+            if not completed.stdout.endswith("\n"):
+                sys.stderr.write("\n")
+            sys.stderr.flush()
+        raise subprocess.CalledProcessError(
+            completed.returncode,
+            completed.args,
+            output=completed.stdout,
+        )
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--future-incompat-report":
         check_future_incompatibilities(Path(sys.argv[2]))
@@ -753,14 +777,7 @@ def main():
         "scripts/test_iris_plugin_cli.py",
         "scripts/test_plugin_ui_harness.py",
     ):
-        subprocess.run(
-            [sys.executable, "-B", "-m", "unittest", unit_suite],
-            cwd=ROOT,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        run_python_unit_suite(unit_suite, cwd=ROOT)
 
     # 2. Boundary checks: clippy.toml libmpv rules, disallowed suppressions, UI target_os
     iris_src = ROOT / "crates/iris/src"

@@ -3522,7 +3522,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", compile_wf)
         self.assertIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830", compile_wf)
         self.assertIn("actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830", compile_wf)
-        self.assertIn("iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}", compile_wf)
+        self.assertIn("iris-release-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}", compile_wf)
+        self.assertNotIn("iris-release-cargo-v2-", compile_wf)
+        self.assertNotIn("iris-release-cargo-v1-", compile_wf)
         self.assertIn("inputs.save_cache && steps.cargo-cache.outputs.cache-hit != 'true'", compile_wf)
         self.assertIn("target/${{ inputs.rust }}/release/deps", compile_wf)
         self.assertNotIn("wasm32-unknown-unknown", compile_wf)
@@ -3569,12 +3571,123 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("--stage-test-dir", check_wf)
         self.assertIn("scripts/ci-deps-hash.py --github-output", check_wf)
         self.assertIn("iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
-        self.assertIn("iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}", check_wf)
+        self.assertIn("iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}", check_wf)
+        self.assertNotIn("iris-cargo-v3-", check_wf)
+        self.assertNotIn("iris-cargo-v2-", check_wf)
+        for release_check_path in ("target/release/deps", "target/release/build", "target/release/.fingerprint", 'Path("target/release")'):
+            self.assertIn(release_check_path, check_wf)
+        self.assertIn("upload_artifact:", compile_wf)
+        self.assertIn("if: inputs.upload_artifact", compile_wf)
         self.assertIn("scripts/ci-deps-hash.py", policy_wf)
         for wf_name, wf_text in (("check.yml", check_wf), ("release-policy.yml", policy_wf)):
             self.assertIn("path: ~/.cargo/bin/cargo-deny\n", wf_text, msg=wf_name)
             self.assertIn("cargo-deny --version 2>/dev/null || true", wf_text, msg=wf_name)
             self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", wf_text, msg=wf_name)
+
+        # Warm release Cargo caches workflow: checks refs/heads/main exact keys on ubuntu-24.04 first,
+        # skips all macOS/Windows jobs when warm, and delegates missing targets to release-compile.yml.
+        warm_wf = (root / ".github/workflows/release-cache-warm.yml").read_text(encoding="utf-8")
+        cleanup_wf = (root / ".github/workflows/cleanup-pr-caches.yml").read_text(encoding="utf-8")
+
+        def assert_no_run_expr_injection(wf_name: str, text: str):
+            lines = text.splitlines()
+            idx = 0
+            while idx < len(lines):
+                line = lines[idx]
+                single = re.match(r"^(\s*(?:-\s*)?)run:\s*(.*)$", line)
+                if single:
+                    indent = len(single.group(1))
+                    rhs = single.group(2).strip()
+                    if rhs in ("|", ">", "|-", ">-"):
+                        idx += 1
+                        while idx < len(lines):
+                            body_line = lines[idx]
+                            if body_line.strip() and (len(body_line) - len(body_line.lstrip(" "))) <= indent:
+                                break
+                            self.assertNotIn("${{", body_line, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
+                            idx += 1
+                        continue
+                    self.assertNotIn("${{", rhs, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
+                idx += 1
+
+        for wf_name, wf_text in (
+            ("check.yml", check_wf),
+            ("release-compile.yml", compile_wf),
+            ("release-cache-warm.yml", warm_wf),
+            ("cleanup-pr-caches.yml", cleanup_wf),
+        ):
+            assert_no_run_expr_injection(wf_name, wf_text)
+            for uses_match in re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", wf_text):
+                if uses_match.startswith("./.github/workflows/"):
+                    continue
+                self.assertRegex(
+                    uses_match,
+                    r"^[^@]+@[0-9a-f]{40}$",
+                    msg=f"{wf_name} must pin action by full 40-char commit SHA: {uses_match}",
+                )
+
+        self.assertIn("branches: [main]", warm_wf)
+        self.assertIn("workflow_dispatch:", warm_wf)
+        self.assertIn("cancel-in-progress: false", warm_wf)
+        self.assertNotIn("secrets", warm_wf)
+        self.assertNotIn(": write", warm_wf)
+        warm_check = job_block(warm_wf, "check")
+        self.assertIn("runs-on: ubuntu-24.04", warm_check)
+        self.assertIn("actions: read", warm_check)
+        self.assertIn("scripts/ci-deps-hash.py --github-output", warm_check)
+        self.assertIn('if ref != "refs/heads/main":', warm_check)
+        self.assertIn("stdout=subprocess.PIPE", warm_check)
+        self.assertNotIn("capture_output=True", warm_check)
+        for expected_key in (
+            "iris-release-cargo-v3-Windows-X64-x86_64-pc-windows-msvc-{toolchain_hash}-{deps_hash}",
+            "iris-release-cargo-v3-macOS-ARM64-aarch64-apple-darwin-{toolchain_hash}-{deps_hash}",
+            "iris-release-cargo-v3-macOS-ARM64-x86_64-apple-darwin-{toolchain_hash}-{deps_hash}",
+        ):
+            self.assertIn(expected_key, warm_check)
+        for target, out_flag, media_runner, compile_runner, rust, defer in (
+            ("windows-x86_64", "warm_windows_x86_64", "ubuntu-24.04", "windows-2025", "x86_64-pc-windows-msvc", "false"),
+            ("macos-arm64", "warm_macos_arm64", "macos-15", "macos-15", "aarch64-apple-darwin", "false"),
+            ("macos-x86_64", "warm_macos_x86_64", "macos-15-intel", "macos-15", "x86_64-apple-darwin", "true"),
+        ):
+            mjob = job_block(warm_wf, f"media-{target}")
+            self.assertIn(f"if: needs.check.outputs.{out_flag} == 'true'", mjob)
+            self.assertIn("uses: ./.github/workflows/media-sdk.yml", mjob)
+            self.assertIn(f"runner: {media_runner}", mjob)
+            wjob = job_block(warm_wf, f"warm-{target}")
+            self.assertIn(f"if: needs.check.outputs.{out_flag} == 'true'", wjob)
+            self.assertIn("uses: ./.github/workflows/release-compile.yml", wjob)
+            self.assertIn(f"runner: {compile_runner}", wjob)
+            self.assertIn(f"rust: {rust}", wjob)
+            self.assertIn(f"defer_media_verify: {defer}", wjob)
+            self.assertIn("save_cache: true", wjob)
+            self.assertIn("upload_artifact: false", wjob)
+
+        # PR cache cleanup workflow: deletes ONLY refs/pull/<N>/merge on PR close with minimal permissions.
+        self.assertIn("pull_request:", cleanup_wf)
+        self.assertIn("types: [closed]", cleanup_wf)
+        self.assertIn("actions: write", cleanup_wf)
+        self.assertNotIn("contents: write", cleanup_wf)
+        self.assertNotIn("refs/heads/main", cleanup_wf)
+        self.assertIn('TARGET_REF="refs/pull/${PR_NUMBER}/merge"', cleanup_wf)
+        self.assertIn('if [[ "$cache_ref" != "$TARGET_REF"', cleanup_wf)
+        self.assertIn("--method DELETE", cleanup_wf)
+
+    def test_check_project_run_python_unit_suite_emits_captured_output_on_failure(self):
+        err_buf = io.StringIO()
+        failing = subprocess.CompletedProcess(
+            args=[sys.executable, "-B", "-m", "unittest", "scripts/fake_suite.py"],
+            returncode=1,
+            stdout="FAIL: test_demo\nAssertionError: boom\n",
+        )
+        with patch.object(check_project.subprocess, "run", return_value=failing), \
+             contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                check_project.run_python_unit_suite("scripts/fake_suite.py")
+        self.assertEqual(ctx.exception.returncode, 1)
+        self.assertIn("AssertionError: boom", ctx.exception.output)
+        emitted = err_buf.getvalue()
+        self.assertIn("scripts/fake_suite.py failed (exit=1)", emitted)
+        self.assertIn("AssertionError: boom", emitted)
 
     def test_defer_official_plugins_fail_closed_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:

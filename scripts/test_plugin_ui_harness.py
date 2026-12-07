@@ -1364,6 +1364,10 @@ class EndToEndMockIpcTests(unittest.TestCase):
             encoding="utf-8",
             check=False,
         )
+        if not report_path.is_file():
+            raise AssertionError(
+                f"harness exited {proc.returncode} without writing {report_path.name}:\n{proc.stdout}"
+            )
         return proc.returncode, json.loads(report_path.read_text(encoding="utf-8"))
 
     def test_issue_156_and_153_fault_injection_fail_closed_over_mock_ipc(self):
@@ -1375,34 +1379,35 @@ class EndToEndMockIpcTests(unittest.TestCase):
             fake_bin, plugins_dir = self._write_mock_iris_and_watch_stats(root)
             cases = [
                 # 1. Consent never opens (even though workspace Enter reports handled=true) -> fail closed!
-                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, "0.4", ("never opened",)),
+                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, "1.2", ("never opened",)),
                 # 2. Consent closes without writing plugins-v2/installed/<id>.json on disk -> fail closed!
-                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, "0.4", ("disk record check failed",)),
+                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, "1.2", ("disk record check failed",)),
                 # 3. Consent closes & writes disk record, but host never reports <id> in installed_plugins -> fail closed!
                 (
                     "no-catalog.json",
                     {"MOCK_IRIS_CONSENT_NO_CATALOG": "1"},
-                    "0.4",
+                    "1.2",
                     ("missing from ui_json.installed_plugins",),
                 ),
                 # 4. Theme ID echoed while active_plugin_theme_loaded stays False -> fail closed!
                 (
                     "unloaded-theme.json",
                     {"MOCK_IRIS_ECHO_UNLOADED_THEME": "1"},
-                    "0.5",
+                    "1.2",
                     ("active_plugin_theme_loaded=False",),
                 ),
                 # 5. Theme ID echoed & active_plugin_theme_loaded=True, but colors still graphite -> fail closed!
-                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, "0.5", ("colors.window_bg",)),
+                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, "1.2", ("colors.window_bg",)),
                 # 6. Issue #153 regression: more_menu shifted below dock -> fail closed!
                 (
                     "shifted-more.json",
                     {"MOCK_IRIS_SHIFT_MORE_MENU": "1"},
-                    "2.0",
+                    "5.0",
                     ("bounds.more_menu", "bounds.dock"),
                 ),
             ]
-            with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            # Cap concurrency to avoid overloading 3-core CI runners (each case spawns harness + mock-iris).
+            with ThreadPoolExecutor(max_workers=min(3, len(cases))) as pool:
                 futures = [
                     (
                         expected_tokens,

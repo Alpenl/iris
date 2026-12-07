@@ -26,6 +26,9 @@ on:
       save_cache:
         type: boolean
         default: false
+      upload_artifact:
+        type: boolean
+        default: true
 permissions:
   contents: read
 env:
@@ -55,20 +58,24 @@ jobs:
       - name: Install Rust toolchain (macOS)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          TARGET_RUST: ${{ inputs.rust }}
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          rustup target add '${{ inputs.rust }}'
+          rustup target add "$TARGET_RUST"
       - name: Install Rust toolchain (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET_RUST: ${{ inputs.rust }}
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rust-src
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default 1.100.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup target add ${{ inputs.rust }}
+          rustup target add $env:TARGET_RUST
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Restore Cargo release dependencies and build artifacts
         id: cargo-cache
@@ -84,10 +91,9 @@ jobs:
             target/${{ inputs.rust }}/release/deps
             target/${{ inputs.rust }}/release/build
             target/${{ inputs.rust }}/release/.fingerprint
-          key: iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}
+          key: iris-release-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}
           restore-keys: |
-            iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-
-            iris-release-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-
+            iris-release-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: media-sdk-${{ inputs.target }}
@@ -107,6 +113,7 @@ jobs:
         shell: bash
         env:
           DEFER_MEDIA_VERIFY: ${{ inputs.defer_media_verify }}
+          UPLOAD_ARTIFACT: ${{ inputs.upload_artifact }}
         run: |
           set -euo pipefail
           args=(
@@ -123,19 +130,25 @@ jobs:
             args+=(--defer-media-verify)
           fi
           python -B "${args[@]}"
-          tar_entries=(unsigned package-checkpoint.json)
-          if [[ "$DEFER_MEDIA_VERIFY" != "true" || -f "$RUNNER_TEMP/iris-dist/media-runtime-verification.json" ]]; then
-            tar_entries+=(media-runtime-verification.json)
+          if [[ "$UPLOAD_ARTIFACT" == "true" ]]; then
+            tar_entries=(unsigned package-checkpoint.json)
+            if [[ "$DEFER_MEDIA_VERIFY" != "true" || -f "$RUNNER_TEMP/iris-dist/media-runtime-verification.json" ]]; then
+              tar_entries+=(media-runtime-verification.json)
+            fi
+            tar -C "$RUNNER_TEMP/iris-dist" -cf "$RUNNER_TEMP/iris-unsigned.tar" "${tar_entries[@]}"
           fi
-          tar -C "$RUNNER_TEMP/iris-dist" -cf "$RUNNER_TEMP/iris-unsigned.tar" "${tar_entries[@]}"
       - name: Compile Iris and collect release inputs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          UPLOAD_ARTIFACT: ${{ inputs.upload_artifact }}
         run: |
           python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only --defer-rust-source --defer-official-plugins
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:UPLOAD_ARTIFACT -eq "true") {
+            & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Prune workspace artifacts before cache save
         if: inputs.save_cache && steps.cargo-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -181,8 +194,9 @@ jobs:
             target/${{ inputs.rust }}/release/deps
             target/${{ inputs.rust }}/release/build
             target/${{ inputs.rust }}/release/.fingerprint
-          key: iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          key: iris-release-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}
+      - if: inputs.upload_artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iris-unsigned-${{ inputs.target }}
           path: ${{ runner.temp }}/iris-unsigned.tar
