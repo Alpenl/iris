@@ -1324,7 +1324,9 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     use iris_api::{
         ChromeStyle, DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec,
     };
-    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+    use iris_core::settings::{
+        ChromeStylePreference, FitWindowToVideoPreference, ResolvedChromeStyle,
+    };
 
     use crate::EffectiveShellConfig;
 
@@ -1335,6 +1337,7 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert_eq!(default_cfg.dock, DockMode::Docked);
     assert!(!default_cfg.hide_dividers);
     assert!(!default_cfg.viewport_drag_window);
+    assert!(!default_cfg.fit_window_to_video);
     assert!(!default_cfg.shows_sidebar_entries());
 
     // 2. Auto + Minimal preset without shell block applies Minimal defaults.
@@ -1349,6 +1352,7 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert_eq!(minimal_cfg.dock, DockMode::BottomHover);
     assert!(minimal_cfg.hide_dividers);
     assert!(minimal_cfg.viewport_drag_window);
+    assert!(minimal_cfg.fit_window_to_video);
     assert!(minimal_cfg.shows_sidebar_entries());
     assert!(minimal_cfg.sidebar_entries_at_bottom());
 
@@ -1361,6 +1365,7 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
             hide_dividers: Some(true),
             sidebar_entries: Some(SidebarEntryPlacement::Top),
             viewport_drag_window: Some(true),
+            fit_window_to_video: Some(true),
             sidebar_width: Some(900.0),           // clamps to 640
             floating_dock_max_width: Some(200.0), // clamps to 420
             dock_margin: Some(99.0),              // clamps to 48
@@ -1373,6 +1378,7 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert_eq!(custom_cfg.titlebar, TitlebarMode::Hidden);
     assert_eq!(custom_cfg.dock, DockMode::Hidden);
     assert!(custom_cfg.hide_dividers);
+    assert!(custom_cfg.fit_window_to_video);
     assert!(custom_cfg.shows_sidebar_entries());
     assert!(custom_cfg.sidebar_entries_at_top());
     assert_eq!(custom_cfg.sidebar_width, Some(640.0));
@@ -1401,5 +1407,27 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert_eq!(
         user_override,
         EffectiveShellConfig::preset(ResolvedChromeStyle::Standard)
+    );
+
+    // 6. Explicit user FitWindowToVideoPreference overrides both presets and theme.shell.
+    assert!(
+        default_cfg
+            .with_fit_window_to_video(FitWindowToVideoPreference::On)
+            .fit_window_to_video
+    );
+    assert!(
+        !minimal_cfg
+            .with_fit_window_to_video(FitWindowToVideoPreference::Off)
+            .fit_window_to_video
+    );
+    assert!(
+        !custom_cfg
+            .with_fit_window_to_video(FitWindowToVideoPreference::Off)
+            .fit_window_to_video
+    );
+    assert!(
+        minimal_cfg
+            .with_fit_window_to_video(FitWindowToVideoPreference::Auto)
+            .fit_window_to_video
     );
 }

@@ -48,6 +48,7 @@
       "hide_dividers": true,
       "sidebar_entries": "bottom",
       "viewport_drag_window": true,
+      "fit_window_to_video": true,
       "dock_margin": 0.0
     }
   }

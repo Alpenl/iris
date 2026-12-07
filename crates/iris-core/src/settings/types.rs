@@ -69,6 +69,19 @@ pub enum ChromeStylePreference {
     Minimal,
 }
 
+/// User preference for resizing and aspect-locking the windowed frame to the active video.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitWindowToVideoPreference {
+    /// Follows the active layout preset or plugin theme shell (`Minimal` enables by default).
+    #[default]
+    Auto,
+    /// Always fit windowed playback to the video's display aspect ratio.
+    On,
+    /// Never resize or aspect-lock the window to the video.
+    Off,
+}
+
 /// Concrete host chrome layout style applied by the window shell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -501,6 +514,19 @@ impl ConfEnum for ChromeStylePreference {
         ("dual_row", ChromeStylePreference::DualRow),
         ("dual-row", ChromeStylePreference::DualRow),
         ("minimal", ChromeStylePreference::Minimal),
+    ];
+}
+
+impl ConfEnum for FitWindowToVideoPreference {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", FitWindowToVideoPreference::Auto),
+        ("follow_layout", FitWindowToVideoPreference::Auto),
+        ("on", FitWindowToVideoPreference::On),
+        ("true", FitWindowToVideoPreference::On),
+        ("yes", FitWindowToVideoPreference::On),
+        ("off", FitWindowToVideoPreference::Off),
+        ("false", FitWindowToVideoPreference::Off),
+        ("no", FitWindowToVideoPreference::Off),
     ];
 }
 

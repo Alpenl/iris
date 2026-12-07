@@ -370,6 +370,7 @@ mod tests {
                 hide_dividers: Some(true),
                 sidebar_entries: Some(SidebarEntryPlacement::Top),
                 viewport_drag_window: Some(true),
+                fit_window_to_video: Some(true),
                 sidebar_width: Some(240.0),
                 floating_dock_max_width: Some(0.0),
                 dock_margin: Some(0.0),

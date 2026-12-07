@@ -18,8 +18,8 @@ pub(crate) use macos::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
     prepare_set_window_bounds, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
-    sync_traffic_lights, sync_window_appearance, titlebar_double_click, toggle_fullscreen,
-    toggle_maximize,
+    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, titlebar_double_click,
+    toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
@@ -29,8 +29,8 @@ pub(crate) use windows::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized, pipe,
     prepare_set_window_bounds, set_always_on_top, sync_app_menus, sync_fullscreen_shell,
-    sync_traffic_lights, sync_window_appearance, titlebar_double_click, toggle_fullscreen,
-    toggle_maximize,
+    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, titlebar_double_click,
+    toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
@@ -75,7 +75,7 @@ pub(crate) fn system_locale_tag() -> Option<String> {
 }
 
 /// Active monitor geometry in the same logical coordinates as `gpui::Window::bounds()`,
-/// plus any top system-bar inset (`menu bar` on macOS, top-docked taskbar on Windows).
+/// plus system-bar insets (`menu bar` / `Dock` on macOS, `rcWork` taskbar insets on Windows).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DisplayWorkBounds {
     pub(crate) x: f32,
@@ -83,6 +83,36 @@ pub(crate) struct DisplayWorkBounds {
     pub(crate) w: f32,
     pub(crate) h: f32,
     pub(crate) top_inset: f32,
+    pub(crate) left_inset: f32,
+    pub(crate) right_inset: f32,
+    pub(crate) bottom_inset: f32,
+}
+
+impl DisplayWorkBounds {
+    /// Returns the usable screen work rectangle excluding system bars (menu bar / Dock / taskbar).
+    pub(crate) fn usable_work_rect(self) -> iris_app::WorkRect {
+        let left = self.left_inset.max(0.0);
+        let top = self.top_inset.max(0.0);
+        let right = self.right_inset.max(0.0);
+        let bottom = self.bottom_inset.max(0.0);
+        iris_app::WorkRect {
+            x: self.x + left,
+            y: self.y + top,
+            w: (self.w - left - right).max(iris_app::MIN_WINDOW_SIZE.0),
+            h: (self.h - top - bottom).max(iris_app::MIN_WINDOW_SIZE.1),
+        }
+    }
+}
+
+/// Interactive window resize aspect-ratio constraint for fit-to-video windowed playback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowAspectLock {
+    /// Effective displayed video aspect ratio (`width / height`, strictly positive & finite).
+    pub(crate) aspect: f32,
+    /// Non-video horizontal chrome width in logical points (e.g. docked sidebar).
+    pub(crate) chrome_w: f32,
+    /// Non-video vertical chrome height in logical points (e.g. docked titlebar + dock).
+    pub(crate) chrome_h: f32,
 }
 
 /// Converts GPUI macOS screen-local top-left `rect = (x, y, w, h)` into an AppKit global

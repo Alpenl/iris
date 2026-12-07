@@ -416,6 +416,10 @@ impl WindowShell {
     ) {
         self.chrome.pending_initial_fullscreen = false;
         self.chrome.pending_window_bounds = None;
+        if !window.is_fullscreen() {
+            self.chrome.fit.last_aspect_lock = None;
+            platform::sync_window_aspect_lock(window, None);
+        }
         platform::toggle_fullscreen(window, self.settings().always_on_top);
     }
 

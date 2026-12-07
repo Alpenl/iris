@@ -56,7 +56,10 @@ pub use plugins::{
 };
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{
-    BackupImportOutcome, InitialWindowMode, InitialWindowState, ShortcutRecordOutcome,
-    StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
-    apply_appearance_reset_defaults, initial_window_size, initial_window_state,
+    BackupImportOutcome, FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE,
+    ResizeEdge, ShortcutRecordOutcome, StartupWorkbench, WindowFitAnchor, WindowStateSnapshot,
+    WorkRect, WorkbenchController, WorkbenchDomainChanges, apply_appearance_reset_defaults,
+    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
+    effective_video_display_size, fit_video_viewport_size, initial_window_size,
+    initial_window_state,
 };

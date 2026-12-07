@@ -10,7 +10,7 @@ use iris_app::WorkbenchDomainChanges;
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
-use iris_core::settings::ChromeStylePreference;
+use iris_core::settings::{ChromeStylePreference, FitWindowToVideoPreference};
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
@@ -93,6 +93,11 @@ impl WindowShell {
                     self.sync_macos_traffic_lights(w, cx);
                 }
             }
+            if let Some(w) = window.as_deref() {
+                self.sync_window_fit(w, cx);
+            } else {
+                self.schedule_sync_window_fit(cx);
+            }
             self.sync_viewport_effects(cx);
         }
         if changes.locale_changed
@@ -138,6 +143,16 @@ impl WindowShell {
         if self.auto_hide_chrome_active() && self.dock_is_visible() {
             self.reveal_dock(cx);
         }
+    }
+
+    pub(in crate::ui) fn set_fit_window_to_video_pref(
+        &mut self,
+        pref: FitWindowToVideoPreference,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_fit_window_to_video(pref);
+        self.apply_workbench_changes(wb, window, cx);
     }
 
     /// Guardrail #3: One-click safety escape that disables `UiTheme` plugins, clears

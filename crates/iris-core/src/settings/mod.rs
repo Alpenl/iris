@@ -22,14 +22,14 @@ pub use types::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,
     ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
-    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DeinterlaceMode, Hwdec,
-    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY,
-    MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET,
-    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED,
-    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
-    MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, ResolvedChromeStyle,
-    ScreenshotFormat, Side, SideButtonsMode, SubLang, VideoEqProfile, VideoWheel, WheelAction,
-    sub_back_color_hex,
+    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DeinterlaceMode,
+    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED,
+    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE,
+    MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS,
+    MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
+    MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault,
+    ResolvedChromeStyle, ScreenshotFormat, Side, SideButtonsMode, SubLang, VideoEqProfile,
+    VideoWheel, WheelAction, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,8 +116,10 @@ pub struct Settings {
     pub disabled_plugins: Vec<String>,
     /// Active UI visual theme ID (built-in or plugin-provided).
     pub theme_id: String,
-    /// Host chrome style preference (`auto`, `standard`, `floating`, or `dual_row`).
+    /// Host chrome style preference (`auto`, `standard`, `floating`, `dual_row`, or `minimal`).
     pub chrome_style: ChromeStylePreference,
+    /// Fit windowed playback frame to the active video's display size and aspect ratio.
+    pub fit_window_to_video: FitWindowToVideoPreference,
     /// Viewport anchor position for transient OSD and toast banners.
     pub osd_anchor: OsdAnchor,
     /// Preferred audio output device name (`"auto"` by default).
@@ -189,6 +191,7 @@ impl Default for Settings {
             disabled_plugins: Vec::new(),
             theme_id: DEFAULT_THEME_ID.into(),
             chrome_style: ChromeStylePreference::Auto,
+            fit_window_to_video: FitWindowToVideoPreference::Auto,
             osd_anchor: OsdAnchor::TopCenter,
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
             volume_boost: false,
@@ -574,6 +577,7 @@ const FIELDS: &[Field] = &[
     field!(disabled_plugins: ids),
     field!(theme_id: text or DEFAULT_THEME_ID),
     field!(chrome_style: enum),
+    field!(fit_window_to_video: enum),
     field!(osd_anchor: enum),
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
     field!(volume_boost: bool),
@@ -626,11 +630,12 @@ mod tests {
         AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
         ChromeStylePreference, ConfEnum, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
         DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, FIELDS,
-        Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
-        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY,
-        MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
-        PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SubLang, VideoEqProfile,
-        VideoWheel, WheelAction, sanitize_sub_font, sub_back_color_hex,
+        FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY,
+        MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
+        MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+        MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat,
+        Settings, Side, SideButtonsMode, SubLang, VideoEqProfile, VideoWheel, WheelAction,
+        sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -688,6 +693,7 @@ mod tests {
             disabled_plugins: vec!["foo".into(), "bar".into()],
             theme_id: "oled".into(),
             chrome_style: ChromeStylePreference::Floating,
+            fit_window_to_video: FitWindowToVideoPreference::On,
             osd_anchor: OsdAnchor::BottomCenter,
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             volume_boost: true,
@@ -731,6 +737,10 @@ mod tests {
         assert_eq!(clamped.volume, None);
         assert_eq!(clamped.theme_id, "graphite");
         assert_eq!(clamped.chrome_style, ChromeStylePreference::Auto);
+        assert_eq!(
+            clamped.fit_window_to_video,
+            FitWindowToVideoPreference::Auto
+        );
         assert_eq!(clamped.osd_anchor, OsdAnchor::TopCenter);
         assert_eq!(clamped.audio_device, "auto");
         assert!(!clamped.volume_boost);
@@ -829,7 +839,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\ntheme_id = graphite\nchrome_style = auto\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\ntheme_id = graphite\nchrome_style = auto\nfit_window_to_video = auto\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_font_scale = 1.00\nauto_update = auto\nlocale = system\n"
         );
@@ -908,6 +918,11 @@ mod tests {
             ChromeStylePreference::Floating,
             ChromeStylePreference::DualRow,
             ChromeStylePreference::Minimal,
+        ]);
+        written(&[
+            FitWindowToVideoPreference::Auto,
+            FitWindowToVideoPreference::On,
+            FitWindowToVideoPreference::Off,
         ]);
         assert_eq!(
             ChromeStylePreference::from_conf("follow_theme"),

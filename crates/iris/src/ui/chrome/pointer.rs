@@ -407,7 +407,8 @@ impl WindowShell {
             } else {
                 self.chrome.resizing_dir = None;
                 let wb = self.app.workbench_mut().commit_directory_width();
-                self.apply_workbench_changes(wb, None, cx);
+                self.apply_workbench_changes(wb, Some(window), cx);
+                self.sync_window_fit(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -535,7 +536,8 @@ impl WindowShell {
         }
         if self.chrome.resizing_dir.take().is_some() {
             let wb = self.app.workbench_mut().commit_directory_width();
-            self.apply_workbench_changes(wb, None, cx);
+            self.apply_workbench_changes(wb, Some(window), cx);
+            self.sync_window_fit(window, cx);
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }

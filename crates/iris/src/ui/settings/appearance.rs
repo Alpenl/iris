@@ -411,6 +411,19 @@ fn render_layout_overlays_page(
     vstack(14.)
         .w_full()
         .child(setting_row(
+            s_str::fit_window_to_video_title(loc),
+            s_str::fit_window_to_video_hint(loc),
+            segmented(
+                "set-fit-window-to-video",
+                &s_str::fit_window_to_video_options(loc),
+                s.fit_window_to_video,
+                t,
+                model,
+                |this, val, w, cx| this.set_fit_window_to_video_pref(val, Some(w), cx),
+            ),
+            t,
+        ))
+        .child(setting_row(
             s_str::sidebar_side_title(loc),
             s_str::sidebar_side_hint(loc),
             segmented(

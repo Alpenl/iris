@@ -851,10 +851,40 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
 }
 
 pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
-    if !window.is_fullscreen() && always_on_top {
-        set_always_on_top(window, false);
+    if !window.is_fullscreen() {
+        sync_window_aspect_lock(window, None);
+        if always_on_top {
+            set_always_on_top(window, false);
+        }
     }
     window.toggle_fullscreen();
+}
+
+/// Applies or clears native AppKit `NSWindow.contentAspectRatio` for interactive resize locking.
+///
+/// Only locks via `contentAspectRatio` when there are no non-video chrome insets (`chrome_w == 0`
+/// and `chrome_h == 0`), because AppKit constrains the total content rect rather than an inner
+/// sub-rect; non-zero chrome insets settle cleanly via `WindowShell` after drag release.
+pub(crate) fn sync_window_aspect_lock(
+    window: &gpui::Window,
+    lock: Option<super::WindowAspectLock>,
+) {
+    let Some(win) = ns_window(window) else { return };
+    unsafe {
+        if let Some(lock) = lock
+            && !window.is_fullscreen()
+            && lock.aspect.is_finite()
+            && lock.aspect > 0.0
+            && lock.chrome_w <= 0.5
+            && lock.chrome_h <= 0.5
+        {
+            let ratio = NSSize::new(f64::from(lock.aspect), 1.0);
+            let _: () = msg_send![win, setContentAspectRatio: ratio];
+        } else {
+            // AppKit clears `contentAspectRatio` cleanly by setting `resizeIncrements` to `(1, 1)`.
+            let _: () = msg_send![win, setResizeIncrements: NSSize::new(1.0, 1.0)];
+        }
+    }
 }
 
 pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
@@ -880,12 +910,20 @@ pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::Disp
         let top_inset = ((frame.origin.y + frame.size.height)
             - (visible.origin.y + visible.size.height))
             .max(0.0) as f32;
+        let bottom_inset = (visible.origin.y - frame.origin.y).max(0.0) as f32;
+        let left_inset = (visible.origin.x - frame.origin.x).max(0.0) as f32;
+        let right_inset = ((frame.origin.x + frame.size.width)
+            - (visible.origin.x + visible.size.width))
+            .max(0.0) as f32;
         Some(super::DisplayWorkBounds {
             x: 0.0,
             y: 0.0,
             w: frame.size.width as f32,
             h: frame.size.height as f32,
             top_inset,
+            left_inset,
+            right_inset,
+            bottom_inset,
         })
     }
 }
