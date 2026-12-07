@@ -73,6 +73,10 @@ jobs:
         with:
           name: verified-rust-source
           path: ${{ runner.temp }}/rust-source-download
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-official-plugins
+          path: ${{ runner.temp }}/verified-official-plugins
       - name: Extract verified-build inputs (macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -96,12 +100,16 @@ jobs:
       - name: Finalize unsigned inputs before signing (macOS)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
         run: |
           set -euo pipefail
           python -B scripts/release/package.py --sdk "$RUNNER_TEMP/media-sdk" --output "$RUNNER_TEMP/iris-dist" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --resume --finalize-unsigned --reuse-rust "$RUNNER_TEMP/rust-source"
       - name: Finalize unsigned inputs before signing (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
         run: |
           python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --resume --finalize-unsigned --reuse-rust "$env:RUNNER_TEMP\rust-source"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

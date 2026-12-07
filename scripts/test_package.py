@@ -3274,22 +3274,23 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("compression-level: 0", rust_source)
         self.assertNotIn("secrets.", rust_source)
 
-        # Per-target compile jobs start without waiting on rust-source, pass zero secrets, and cross-compile macos-x86_64 on macos-15.
+        # Per-target compile jobs start without waiting on official-plugins or rust-source, pass zero secrets, and cross-compile macos-x86_64 on macos-15.
         for target, runner, rust, defer in (
             ("windows-x86_64", "windows-2025", "x86_64-pc-windows-msvc", "false"),
             ("macos-arm64", "macos-15", "aarch64-apple-darwin", "false"),
             ("macos-x86_64", "macos-15", "x86_64-apple-darwin", "true"),
         ):
             job = job_block(workflow, f"compile-{target}")
-            self.assertIn(f"needs: [resolve, official-plugins, media-{target}]", job)
+            self.assertIn(f"needs: [resolve, media-{target}]", job)
             self.assertNotIn("rust-source", job)
+            self.assertNotIn("official-plugins", job)
             self.assertIn("uses: ./.github/workflows/release-compile.yml", job)
             self.assertIn(f"runner: {runner}", job)
             self.assertIn(f"rust: {rust}", job)
             self.assertIn(f"defer_media_verify: {defer}", job)
             self.assertNotIn("secrets", job)
 
-        # Reusable release-compile.yml: zero secrets, zero cargo-deny, external-deps cache key, workspace prune, --defer-rust-source.
+        # Reusable release-compile.yml: zero secrets, zero cargo-deny, external-deps cache key, workspace prune, --defer-rust-source, --defer-official-plugins.
         self.assertNotIn("secrets", compile_wf)
         self.assertNotIn("cargo-deny", compile_wf)
         self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", compile_wf)
@@ -3298,42 +3299,48 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}", compile_wf)
         self.assertIn("inputs.save_cache && steps.cargo-cache.outputs.cache-hit != 'true'", compile_wf)
         self.assertIn("target/${{ inputs.rust }}/release/deps", compile_wf)
-        self.assertIn("target/wasm32-unknown-unknown/release/deps", compile_wf)
+        self.assertNotIn("wasm32-unknown-unknown", compile_wf)
         for token in ('"iris"', '"iris.exe"', '"iris.pdb"', '"iris-"', '"iris_"', '"iris."', '"libiris-"', '"libiris_"'):
             self.assertIn(token, compile_wf)
         self.assertIn("--defer-rust-source", compile_wf)
+        self.assertIn("--defer-official-plugins", compile_wf)
         self.assertIn("--defer-media-verify", compile_wf)
         self.assertNotIn("macos-15-intel", compile_wf)
 
-        # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, and scope signing secrets by OS.
+        # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, require official-plugins before signing, and scope signing secrets by OS.
         self.assertIn("runner: macos-15-intel", job_block(workflow, "media-macos-x86_64"))
         win_pkg = job_block(workflow, "package-windows-x86_64")
-        self.assertIn("needs: [resolve, rust-source, media-windows-x86_64, compile-windows-x86_64]", win_pkg)
+        self.assertIn("needs: [resolve, official-plugins, rust-source, media-windows-x86_64, compile-windows-x86_64]", win_pkg)
         self.assertIn("IRIS_WINDOWS_PFX_BASE64", win_pkg)
         self.assertNotIn("IRIS_MAC_", win_pkg)
         self.assertNotIn("IRIS_APPLE_", win_pkg)
         for mac_target, mac_runner in (("macos-arm64", "macos-15"), ("macos-x86_64", "macos-15-intel")):
             mac_pkg = job_block(workflow, f"package-{mac_target}")
-            self.assertIn(f"needs: [resolve, rust-source, media-{mac_target}, compile-{mac_target}]", mac_pkg)
+            self.assertIn(f"needs: [resolve, official-plugins, rust-source, media-{mac_target}, compile-{mac_target}]", mac_pkg)
             self.assertIn(f"runner: {mac_runner}", mac_pkg)
             self.assertIn("IRIS_MAC_P12_BASE64", mac_pkg)
             self.assertNotIn("IRIS_WINDOWS_", mac_pkg)
 
-        # Signing-isolation boundary: --finalize-unsigned --reuse-rust runs strictly BEFORE importing ANY credentials.
+        # Signing-isolation boundary: verified-official-plugins download and --finalize-unsigned --reuse-rust run strictly BEFORE importing ANY credentials.
+        plugins_dl_idx = package_wf.find("name: verified-official-plugins")
         finalize_idx = package_wf.find("--finalize-unsigned --reuse-rust")
         win_import_idx = package_wf.find("Import Windows release certificate")
         mac_import_idx = package_wf.find("Import macOS Developer ID and notarization credentials")
-        self.assertGreater(finalize_idx, 0)
+        self.assertGreater(plugins_dl_idx, 0)
+        self.assertGreater(finalize_idx, plugins_dl_idx)
         self.assertGreater(win_import_idx, finalize_idx)
         self.assertGreater(mac_import_idx, finalize_idx)
+        self.assertIn("IRIS_VERIFIED_OFFICIAL_PLUGINS:", package_wf)
         # Per-target package upload omits the shared rust-corresponding-source tarball; publish fetches it once.
         self.assertNotIn("rust-corresponding-source.tar.gz", package_wf)
         publish_job = job_block(workflow, "publish")
         self.assertIn("name: verified-rust-source", publish_job)
         self.assertIn("SHARED_RUST_SOURCE=", publish_job)
 
-        # check.yml retains macos-15-intel, computes external-deps hashes, and hardens cargo-deny install.
+        # check.yml retains macos-15-intel, caches relocated LGPL prebuilt libmpv with Homebrew fallback, computes external-deps hashes, and hardens cargo-deny install.
         self.assertIn("macos-15-intel", check_wf)
+        self.assertIn("iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}", check_wf)
+        self.assertIn("--stage-test-dir", check_wf)
         self.assertIn("scripts/ci-deps-hash.py --github-output", check_wf)
         self.assertIn("iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
         self.assertIn("iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}", check_wf)
@@ -3342,6 +3349,146 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             self.assertIn("path: ~/.cargo/bin/cargo-deny\n", wf_text, msg=wf_name)
             self.assertIn("cargo-deny --version 2>/dev/null || true", wf_text, msg=wf_name)
             self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", wf_text, msg=wf_name)
+
+    def test_defer_official_plugins_fail_closed_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            fake_root = tmp / "repo"
+            fake_root.mkdir()
+            lock_path, lock = self._make_fake_workspace(fake_root)
+            sdk_dir = self._make_fake_sdk(tmp / "media-sdk", lock, target="macos-arm64")
+            rust_out = tmp / "rust-source"
+            dist_out = tmp / "iris-dist"
+            cargo_target = tmp / "cargo-target"
+            plugin_verify_calls = []
+
+            def fake_run(args, cwd=None, env=None):
+                str_args = list(map(str, args))
+                if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
+                    return '{"target": "macos-arm64", "ffmpeg": {}, "mpv-version": "0.42"}\n'
+                if str_args[:2] == ["cargo", "build"]:
+                    target_idx = str_args.index("--target") + 1
+                    built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
+                    built.parent.mkdir(parents=True, exist_ok=True)
+                    built.write_bytes(b"fake-iris-arm64")
+                return ""
+
+            def fake_verify_plugins(env, output=None, *, no_build=False):
+                plugin_verify_calls.append((dict(env), no_build))
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in package.SIGNING_ENV and k != "IRIS_VERIFIED_OFFICIAL_PLUGINS"
+            }
+            clean_env["CARGO_TARGET_DIR"] = str(cargo_target)
+
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(package, "ROOT", fake_root), \
+                 patch.object(package._media, "LOCK", lock_path), \
+                 patch.object(sys, "platform", "darwin"), \
+                 patch.object(package, "run", side_effect=fake_run), \
+                 patch.object(package, "verify_official_plugins", side_effect=fake_verify_plugins), \
+                 patch.object(package.subprocess, "run", side_effect=self._fake_cargo_subprocess):
+
+                def invoke(argv):
+                    with patch.object(sys, "argv", argv):
+                        package.main()
+
+                # Reject --defer-official-plugins without --prepare-only.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        invoke([
+                            "package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "bad"),
+                            "--version", "0.0.14", "--mode", "local", "--defer-official-plugins",
+                        ])
+                    self.assertEqual(ctx.exception.code, 2)
+
+                invoke(["package.py", "--output", str(rust_out), "--version", "0.0.14", "--mode", "release", "--prepare-rust-only"])
+                invoke([
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release",
+                    "--prepare-only", "--defer-rust-source", "--defer-official-plugins",
+                ])
+                self.assertEqual(plugin_verify_calls, [], "compile phase must skip verify_official_plugins when deferred")
+                cp = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+                self.assertTrue(cp.get("official_plugins_deferred"))
+
+                # Fail-closed: --package-only refuses while official_plugins_deferred is set.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        invoke([
+                            "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                            "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
+                        ])
+                    self.assertEqual(ctx.exception.code, 2)
+
+                # Fail-closed: --finalize-unsigned refuses without IRIS_VERIFIED_OFFICIAL_PLUGINS.
+                finalize_argv = [
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release",
+                    "--resume", "--finalize-unsigned", "--reuse-rust", str(rust_out),
+                ]
+                with self.assertRaisesRegex(RuntimeError, "IRIS_VERIFIED_OFFICIAL_PLUGINS"):
+                    invoke(finalize_argv)
+                self.assertEqual(plugin_verify_calls, [])
+
+                # Happy path: --finalize-unsigned verifies canonical plugins with no_build=True and clears flag.
+                verified_dir = tmp / "verified-official-plugins"
+                verified_dir.mkdir()
+                with patch.dict(os.environ, {"IRIS_VERIFIED_OFFICIAL_PLUGINS": str(verified_dir)}):
+                    invoke(finalize_argv)
+                self.assertEqual(len(plugin_verify_calls), 1)
+                called_env, called_no_build = plugin_verify_calls[0]
+                self.assertTrue(called_no_build)
+                self.assertEqual(called_env["IRIS_VERIFIED_OFFICIAL_PLUGINS"], str(verified_dir))
+                for secret_key in package.SIGNING_ENV:
+                    self.assertNotIn(secret_key, called_env)
+                cp_after = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+                self.assertNotIn("official_plugins_deferred", cp_after)
+
+    def test_run_workspace_v2_tests_overlaps_iris_build_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            official_dir = tmp / "target/plugin-v2/official"
+            official_dir.mkdir(parents=True)
+            (official_dir / "iris.guides.irisplugin").write_bytes(b"g")
+            (official_dir / "iris.webdav.irisplugin").write_bytes(b"w")
+            (tmp / "crates/iris-plugin-host").mkdir(parents=True)
+
+            fake_bins = {name: tmp / f"bin-{name}" for name in run_plugin_v2_ci.REQUIRED_WORKSPACE_TEST_BINS}
+            seen_labels = []
+
+            def fake_exec(label, cmd, cwd, env):
+                seen_labels.append((label, cmd))
+                rc = 1 if label == "plugin_v2_official" else 0
+                return label, cmd, subprocess.CompletedProcess(cmd, rc, stdout=f"out:{label}\n")
+
+            with patch.object(run_plugin_v2_ci, "ROOT", tmp), \
+                 patch.object(run_plugin_v2_ci, "resolve_workspace_test_executables", return_value=fake_bins), \
+                 patch.object(run_plugin_v2_ci, "_run_buffered_command", side_effect=fake_exec), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                    run_plugin_v2_ci.run_workspace_v2_tests(
+                        {"PATH": ""},
+                        tmp / "c.wasm",
+                        tmp / "r.wasm",
+                        tmp / "examples",
+                        build_iris_binary=True,
+                    )
+                self.assertEqual(ctx.exception.returncode, 1)
+
+            labels = {label for label, _ in seen_labels}
+            self.assertEqual(
+                labels,
+                {
+                    "cargo build -p iris",
+                    "lib::guest_contracts",
+                    "plugin_v2_contracts",
+                    "plugin_v2_read_memory",
+                    "plugin_v2_official",
+                    "plugin_v2_examples",
+                },
+            )
 
 
 if __name__ == "__main__":

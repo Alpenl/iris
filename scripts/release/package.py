@@ -799,24 +799,23 @@ def _windows_signer():
     return [host, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-SignTool", signtool, "-File"]
 
 
-def verify_official_plugins(env, output=None):
+def verify_official_plugins(env, output=None, *, no_build=False):
     verify_dir = (
         (ROOT / "target/plugin-v2/official")
         if output is None
         else (Path(output) / "official-plugin-verify")
     )
-    run(
-        [
-            sys.executable,
-            "-B",
-            ROOT / "scripts/build-official-plugins.py",
-            "--verify-embedded",
-            "--output",
-            str(verify_dir),
-        ],
-        ROOT,
-        env,
-    )
+    cmd = [
+        sys.executable,
+        "-B",
+        ROOT / "scripts/build-official-plugins.py",
+        "--verify-embedded",
+        "--output",
+        str(verify_dir),
+    ]
+    if no_build:
+        cmd.append("--no-build")
+    run(cmd, ROOT, env)
 
 
 def check_plugin_runtime(payload, windows, output):
@@ -967,6 +966,7 @@ def main():
     parser.add_argument("--reuse-rust", type=Path, help="Reuse verified Rust source/license artifacts from a prior package output")
     parser.add_argument("--defer-media-verify", action="store_true", help="Defer media SDK runtime verification until --verify-media-only or --finalize-unsigned with --resume (only allowed with --prepare-only)")
     parser.add_argument("--defer-rust-source", action="store_true", help="Defer Rust license gate, notices, and vendor archive reuse until --finalize-unsigned --resume --reuse-rust (only allowed with --prepare-only)")
+    parser.add_argument("--defer-official-plugins", action="store_true", help="Defer canonical official Wasm plugin verification until --finalize-unsigned --resume with IRIS_VERIFIED_OFFICIAL_PLUGINS (only allowed with --prepare-only)")
     parser.add_argument(
         "--source-mode",
         choices=["embedded", "sidecar"],
@@ -978,6 +978,8 @@ def main():
         parser.error("--defer-media-verify is only allowed with --prepare-only")
     if args.defer_rust_source and not args.prepare_only:
         parser.error("--defer-rust-source is only allowed with --prepare-only")
+    if args.defer_official_plugins and not args.prepare_only:
+        parser.error("--defer-official-plugins is only allowed with --prepare-only")
     if args.defer_rust_source and args.reuse_rust is not None:
         parser.error("--defer-rust-source cannot be combined with --reuse-rust")
     if args.prepare_rust_only:
@@ -1041,6 +1043,7 @@ def main():
     if args.verify_media_only and not (
         state.get("prepared") and state.get("build") and state.get("license_gate")
         and not state.get("rust_source_deferred")
+        and not state.get("official_plugins_deferred")
     ):
         parser.error("--verify-media-only requires --resume and completed preparation")
     if args.finalize_unsigned:
@@ -1052,11 +1055,14 @@ def main():
         )
         if needs_rust and args.reuse_rust is None:
             raise RuntimeError("Deferred Rust source is missing; pass --reuse-rust with --finalize-unsigned --resume")
+        if state.get("official_plugins_deferred") and not os.environ.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip():
+            raise RuntimeError("Deferred official plugin verification requires IRIS_VERIFIED_OFFICIAL_PLUGINS")
     if args.package_only:
         if not (
             state.get("prepared") and state.get("build") and state.get("license_gate")
             and state.get("rust_notices") and state.get("rust_source")
             and not state.get("rust_source_deferred")
+            and not state.get("official_plugins_deferred")
         ):
             parser.error("--package-only requires --resume and completed preparation")
         if not state.get("runtime_verification"):
@@ -1100,6 +1106,11 @@ def main():
     if args.verify_media_only:
         return
     if args.finalize_unsigned:
+        if state.get("official_plugins_deferred"):
+            verify_env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
+            verify_official_plugins(verify_env, output, no_build=True)
+            state.pop("official_plugins_deferred", None)
+            save_checkpoint(checkpoint, state)
         notices = prepared / "compliance"
         archive_dir = prepared / "source"
         needs_rust = (
@@ -1139,7 +1150,12 @@ def main():
     cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
     env["CARGO_TARGET_DIR"] = str(cargo_target)
     if not state.get("build"):
-        verify_official_plugins(env, output)
+        if args.defer_official_plugins:
+            state["official_plugins_deferred"] = True
+            save_checkpoint(checkpoint, state)
+        else:
+            verify_official_plugins(env, output)
+            state.pop("official_plugins_deferred", None)
         run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
         built.parent.mkdir(exist_ok=True)
         shutil.copy2(cargo_target / target / "release" / built.name, built)

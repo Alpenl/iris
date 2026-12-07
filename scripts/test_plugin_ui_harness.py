@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
 from importlib.util import module_from_spec, spec_from_file_location
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1325,7 +1327,7 @@ class EndToEndMockIpcTests(unittest.TestCase):
                 msg=storm_data["failures"],
             )
 
-    def _run_mock_with_env(
+    def _run_mock_subprocess_with_env(
         self,
         fake_bin: Path,
         plugins_dir: Path,
@@ -1334,35 +1336,35 @@ class EndToEndMockIpcTests(unittest.TestCase):
         *,
         timeout: str = "1.0",
     ) -> tuple[int, dict]:
-        saved = {k: os.environ.get(k) for k in env_overrides}
-        os.environ.update(env_overrides)
-        try:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                code = harness.main(
-                    [
-                        "--bin",
-                        str(fake_bin),
-                        "--plugins-dir",
-                        str(plugins_dir),
-                        "--output-report",
-                        str(report_path),
-                        "--skip-snap",
-                        "--idle-wait",
-                        "0",
-                        "--settle-ms",
-                        "0",
-                        "--timeout",
-                        timeout,
-                    ]
-                )
-        finally:
-            for k, old in saved.items():
-                if old is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = old
-        return code, json.loads(report_path.read_text(encoding="utf-8"))
+        env = dict(os.environ)
+        env.update(env_overrides)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT_DIR / "plugin-ui-harness.py"),
+                "--bin",
+                str(fake_bin),
+                "--plugins-dir",
+                str(plugins_dir),
+                "--output-report",
+                str(report_path),
+                "--skip-snap",
+                "--idle-wait",
+                "0",
+                "--settle-ms",
+                "0",
+                "--timeout",
+                timeout,
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        return proc.returncode, json.loads(report_path.read_text(encoding="utf-8"))
 
     def test_issue_156_and_153_fault_injection_fail_closed_over_mock_ipc(self):
         if os.name == "nt":
@@ -1371,96 +1373,58 @@ class EndToEndMockIpcTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_bin, plugins_dir = self._write_mock_iris_and_watch_stats(root)
-
-            # 1. Consent never opens (even though workspace Enter reports handled=true) -> fail closed!
-            code_nc, data_nc = self._run_mock_with_env(
-                fake_bin,
-                plugins_dir,
-                root / "no-consent.json",
-                {"MOCK_IRIS_NO_CONSENT": "1"},
-                timeout="0.4",
-            )
-            self.assertEqual(code_nc, 1)
-            self.assertFalse(data_nc["ok"])
-            self.assertTrue(
-                any("never opened" in msg for msg in data_nc["failures"]),
-                msg=data_nc["failures"],
-            )
-
-            # 2. Consent closes without writing plugins-v2/installed/<id>.json on disk -> fail closed!
-            code_nd, data_nd = self._run_mock_with_env(
-                fake_bin,
-                plugins_dir,
-                root / "no-disk.json",
-                {"MOCK_IRIS_CONSENT_NO_DISK": "1"},
-                timeout="0.4",
-            )
-            self.assertEqual(code_nd, 1)
-            self.assertFalse(data_nd["ok"])
-            self.assertTrue(
-                any("disk record check failed" in msg for msg in data_nd["failures"]),
-                msg=data_nd["failures"],
-            )
-
-            # 3. Consent closes & writes disk record, but host never reports <id> in installed_plugins -> fail closed!
-            code_ncat, data_ncat = self._run_mock_with_env(
-                fake_bin,
-                plugins_dir,
-                root / "no-catalog.json",
-                {"MOCK_IRIS_CONSENT_NO_CATALOG": "1"},
-                timeout="0.4",
-            )
-            self.assertEqual(code_ncat, 1)
-            self.assertFalse(data_ncat["ok"])
-            self.assertTrue(
-                any("missing from ui_json.installed_plugins" in msg for msg in data_ncat["failures"]),
-                msg=data_ncat["failures"],
-            )
-
-            # 4. Theme ID echoed while active_plugin_theme_loaded stays False -> fail closed!
-            code_unloaded, data_unloaded = self._run_mock_with_env(
-                fake_bin,
-                plugins_dir,
-                root / "unloaded-theme.json",
-                {"MOCK_IRIS_ECHO_UNLOADED_THEME": "1"},
-                timeout="0.5",
-            )
-            self.assertEqual(code_unloaded, 1)
-            self.assertFalse(data_unloaded["ok"])
-            self.assertTrue(
-                any("active_plugin_theme_loaded=False" in msg for msg in data_unloaded["failures"]),
-                msg=data_unloaded["failures"],
-            )
-
-            # 5. Theme ID echoed & active_plugin_theme_loaded=True, but colors still graphite -> fail closed!
-            code_colors, data_colors = self._run_mock_with_env(
-                fake_bin,
-                plugins_dir,
-                root / "mismatch-colors.json",
-                {"MOCK_IRIS_MISMATCH_COLORS": "1"},
-                timeout="0.5",
-            )
-            self.assertEqual(code_colors, 1)
-            self.assertFalse(data_colors["ok"])
-            self.assertTrue(
-                any("colors.window_bg" in msg for msg in data_colors["failures"]),
-                msg=data_colors["failures"],
-            )
-
-            # 6. Issue #153 regression: more_menu shifted below dock -> fail closed!
-            code_shift, data_shift = self._run_mock_with_env(
-                fake_bin,
-                plugins_dir,
-                root / "shifted-more.json",
-                {"MOCK_IRIS_SHIFT_MORE_MENU": "1"},
-                timeout="2.0",
-            )
-            self.assertEqual(code_shift, 1)
-            self.assertFalse(data_shift["ok"])
-            self.assertTrue(
-                any("bounds.more_menu" in msg and "bounds.dock" in msg for msg in data_shift["failures"]),
-                msg=data_shift["failures"],
-            )
+            cases = [
+                # 1. Consent never opens (even though workspace Enter reports handled=true) -> fail closed!
+                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, "0.4", ("never opened",)),
+                # 2. Consent closes without writing plugins-v2/installed/<id>.json on disk -> fail closed!
+                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, "0.4", ("disk record check failed",)),
+                # 3. Consent closes & writes disk record, but host never reports <id> in installed_plugins -> fail closed!
+                (
+                    "no-catalog.json",
+                    {"MOCK_IRIS_CONSENT_NO_CATALOG": "1"},
+                    "0.4",
+                    ("missing from ui_json.installed_plugins",),
+                ),
+                # 4. Theme ID echoed while active_plugin_theme_loaded stays False -> fail closed!
+                (
+                    "unloaded-theme.json",
+                    {"MOCK_IRIS_ECHO_UNLOADED_THEME": "1"},
+                    "0.5",
+                    ("active_plugin_theme_loaded=False",),
+                ),
+                # 5. Theme ID echoed & active_plugin_theme_loaded=True, but colors still graphite -> fail closed!
+                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, "0.5", ("colors.window_bg",)),
+                # 6. Issue #153 regression: more_menu shifted below dock -> fail closed!
+                (
+                    "shifted-more.json",
+                    {"MOCK_IRIS_SHIFT_MORE_MENU": "1"},
+                    "2.0",
+                    ("bounds.more_menu", "bounds.dock"),
+                ),
+            ]
+            with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+                futures = [
+                    (
+                        expected_tokens,
+                        pool.submit(
+                            self._run_mock_subprocess_with_env,
+                            fake_bin,
+                            plugins_dir,
+                            root / report_name,
+                            env_overrides,
+                            timeout=timeout,
+                        ),
+                    )
+                    for report_name, env_overrides, timeout, expected_tokens in cases
+                ]
+                for expected_tokens, fut in futures:
+                    code, data = fut.result()
+                    self.assertEqual(code, 1)
+                    self.assertFalse(data["ok"])
+                    self.assertTrue(
+                        any(all(tok in msg for tok in expected_tokens) for msg in data["failures"]),
+                        msg=data["failures"],
+                    )
 
 
 class _StubHarnessSession:
