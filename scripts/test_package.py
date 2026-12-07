@@ -2852,10 +2852,218 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Signed release requires IRIS_MAC_SIGN_IDENTITY"):
                     invoke(pkg_argv)
 
+    def test_defer_rust_source_and_finalize_unsigned_fail_closed_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            fake_root = tmp / "repo"
+            fake_root.mkdir()
+            lock_path, lock = self._make_fake_workspace(fake_root)
+            sdk_dir = self._make_fake_sdk(tmp / "media-sdk", lock, target="macos-x86_64")
+            rust_out = tmp / "rust-source"
+            dist_out = tmp / "iris-dist"
+            cargo_target = tmp / "cargo-target"
+            commands = []
+            verify_envs = []
+
+            def fake_run(args, cwd=None, env=None):
+                str_args = list(map(str, args))
+                commands.append(str_args)
+                if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
+                    verify_envs.append(dict(env or {}))
+                    return '{"target": "macos-x86_64", "ffmpeg": {}, "mpv-version": "0.40"}\n'
+                if str_args[:2] == ["cargo", "build"]:
+                    target_idx = str_args.index("--target") + 1
+                    built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
+                    built.parent.mkdir(parents=True, exist_ok=True)
+                    built.write_bytes(b"fake-iris-x86_64")
+                return ""
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in package.SIGNING_ENV}
+            clean_env["CARGO_TARGET_DIR"] = str(cargo_target)
+
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(package, "ROOT", fake_root), \
+                 patch.object(package._media, "LOCK", lock_path), \
+                 patch.object(sys, "platform", "darwin"), \
+                 patch.object(package, "run", side_effect=fake_run), \
+                 patch.object(package, "verify_official_plugins"), \
+                 patch.object(package.subprocess, "run", side_effect=self._fake_cargo_subprocess):
+
+                def invoke(argv):
+                    with patch.object(sys, "argv", argv):
+                        package.main()
+
+                # Reject invalid CLI combinations.
+                for bad_argv in (
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "r1"), "--version", "0.0.14", "--mode", "local", "--defer-rust-source"],
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "r2"), "--version", "0.0.14", "--mode", "release", "--prepare-only", "--defer-rust-source", "--reuse-rust", str(rust_out)],
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(tmp / "r3"), "--version", "0.0.14", "--mode", "release", "--finalize-unsigned"],
+                ):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            invoke(bad_argv)
+                        self.assertEqual(ctx.exception.code, 2)
+
+                # 1. Shared rust-source runs in parallel (runs cargo deny + cargo vendor once).
+                invoke(["package.py", "--output", str(rust_out), "--version", "0.0.14", "--mode", "release", "--prepare-rust-only"])
+
+                # 2. Target compile runs with --prepare-only --defer-rust-source --defer-media-verify (zero cargo-deny, zero vendor).
+                commands.clear()
+                invoke([
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release",
+                    "--prepare-only", "--defer-rust-source", "--defer-media-verify",
+                ])
+                self.assertFalse(any(cmd[:2] == ["cargo", "deny"] for cmd in commands))
+                self.assertFalse(verify_envs)
+                self.assertFalse((dist_out / "unsigned/source/rust-corresponding-source.tar.gz").exists())
+                cp = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+                self.assertTrue(cp.get("rust_source_deferred"))
+                self.assertNotIn("license_gate", cp)
+
+                # 3. Both --package-only and --verify-media-only must refuse while rust_source_deferred is set.
+                pkg_argv = [
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
+                ]
+                for blocked_argv in (
+                    pkg_argv,
+                    ["package.py", "--sdk", str(sdk_dir), "--output", str(dist_out), "--version", "0.0.14", "--mode", "release", "--resume", "--verify-media-only"],
+                ):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            invoke(blocked_argv)
+                        self.assertEqual(ctx.exception.code, 2)
+
+                # 4. --finalize-unsigned must refuse when signing credentials are present or when --reuse-rust is omitted.
+                finalize_argv = [
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "release", "--resume", "--finalize-unsigned",
+                    "--reuse-rust", str(rust_out),
+                ]
+                with patch.dict(os.environ, {"IRIS_WINDOWS_PFX_PASSWORD": "secret"}):
+                    with self.assertRaisesRegex(RuntimeError, "signing credentials present"):
+                        invoke(finalize_argv)
+                with self.assertRaisesRegex(RuntimeError, "Deferred Rust source is missing"):
+                    invoke(finalize_argv[:-2])
+
+                # 5. Happy path: --finalize-unsigned verifies & merges rust-source and runs deferred verify-media.py.
+                commands.clear()
+                verify_envs.clear()
+                invoke(finalize_argv)
+                self.assertEqual(len(verify_envs), 1)
+                self.assertFalse(any(cmd[:2] == ["cargo", "build"] for cmd in commands))
+                self.assertFalse(any(cmd[:2] == ["cargo", "deny"] for cmd in commands))
+                self.assertTrue((dist_out / "unsigned/source/rust-corresponding-source.tar.gz").is_file())
+                self.assertTrue((dist_out / "media-runtime-verification.json").is_file())
+                cp_done = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
+                self.assertNotIn("rust_source_deferred", cp_done)
+                self.assertTrue(cp_done.get("license_gate"))
+                self.assertTrue(cp_done.get("rust_notices"))
+                self.assertTrue(cp_done.get("rust_source"))
+                self.assertTrue(cp_done.get("runtime_verification"))
+
+                # 6. Idempotent re-run does not re-run verify-media.py, and --package-only now passes all preparation gates.
+                invoke(finalize_argv)
+                self.assertEqual(len(verify_envs), 1)
+                with self.assertRaisesRegex(RuntimeError, "Signed release requires IRIS_MAC_SIGN_IDENTITY"):
+                    invoke(pkg_argv)
+
+    def test_ci_deps_hash_ignores_workspace_version_bumps_and_tracks_external_deps(self):
+        script = RELEASE_DIR.parent / "ci-deps-hash.py"
+        spec = spec_from_file_location("ci_deps_hash", script)
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.0"\n', encoding="utf-8", newline="\n")
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/iris"]\n[workspace.package]\nversion = "0.0.15"\n'
+                '[profile.release]\nlto = "thin"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "Cargo.lock").write_text(
+                'version = 4\n\n'
+                '[[package]]\nname = "iris"\nversion = "0.0.15"\n\n'
+                '[[package]]\nname = "serde"\nversion = "1.0.219"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                'checksum = "aaaa"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "crates/iris").mkdir(parents=True)
+            (root / "crates/iris/Cargo.toml").write_text(
+                '[package]\nname = "iris"\nversion = "0.0.15"\n[dependencies]\nserde = { version = "1", features = ["derive"] }\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            fixture = root / "crates/iris-plugin-sdk/tests/fixtures/rust"
+            fixture.mkdir(parents=True)
+            (fixture / "Cargo.toml").write_text(
+                '[package]\nname = "iris-v2-contract-guest"\nversion = "0.0.15"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (fixture / "Cargo.lock").write_text(
+                'version = 4\n\n[[package]]\nname = "iris-v2-contract-guest"\nversion = "0.0.15"\n\n'
+                '[[package]]\nname = "itoa"\nversion = "1.0.19"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "bbbb"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            h1 = mod.compute_hashes(root)
+
+            # Bumping workspace & fixture versions alone MUST keep every hash identical.
+            for p in (
+                root / "Cargo.toml",
+                root / "Cargo.lock",
+                root / "crates/iris/Cargo.toml",
+                fixture / "Cargo.toml",
+                fixture / "Cargo.lock",
+            ):
+                p.write_text(p.read_text(encoding="utf-8").replace("0.0.15", "0.0.16"), encoding="utf-8", newline="\n")
+            self.assertEqual(mod.compute_hashes(root), h1)
+
+            # Adding a feature flag in a member Cargo.toml MUST change deps_hash (without changing rust_registry_hash).
+            (root / "crates/iris/Cargo.toml").write_text(
+                '[package]\nname = "iris"\nversion = "0.0.16"\n[dependencies]\nserde = { version = "1", features = ["derive", "rc"] }\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            h_feat = mod.compute_hashes(root)
+            self.assertNotEqual(h_feat["deps_hash"], h1["deps_hash"])
+            self.assertEqual(h_feat["rust_registry_hash"], h1["rust_registry_hash"])
+
+            # Mutating an external package in Cargo.lock MUST change all three hashes.
+            (root / "Cargo.lock").write_text(
+                (root / "Cargo.lock").read_text(encoding="utf-8").replace("1.0.219", "1.0.220"),
+                encoding="utf-8",
+                newline="\n",
+            )
+            h_ext = mod.compute_hashes(root)
+            self.assertNotEqual(h_ext["deps_hash"], h_feat["deps_hash"])
+            self.assertNotEqual(h_ext["wasm_deps_hash"], h1["wasm_deps_hash"])
+            self.assertNotEqual(h_ext["rust_registry_hash"], h1["rust_registry_hash"])
+
+            # Real repository computes valid 64-hex hashes and writes GITHUB_OUTPUT.
+            gh_out = root / "gh.out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--github-output", str(gh_out)]), 0)
+            lines = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(set(lines), {"deps_hash", "wasm_deps_hash", "rust_registry_hash"})
+            for digest in lines.values():
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
     def test_release_build_workflow_speedup_and_security_policies(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        compile_wf = (root / ".github/workflows/release-compile.yml").read_text(encoding="utf-8")
+        package_wf = (root / ".github/workflows/release-package.yml").read_text(encoding="utf-8")
         check_wf = (root / ".github/workflows/check.yml").read_text(encoding="utf-8")
+        policy_wf = (root / ".github/workflows/release-policy.yml").read_text(encoding="utf-8")
 
         def job_block(text: str, name: str) -> str:
             match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:|\Z)", text)
@@ -2866,68 +3074,91 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         header = workflow.split("jobs:\n", 1)[0]
         self.assertRegex(header, r"(?m)^  CARGO_INCREMENTAL: '0'$")
 
-        # rust-source job policies (matches Linux cargo-deny cache path used by release-policy.yml & check.yml).
+        # resolve computes external-deps cache hashes and restricts shared cache writes to refs/heads/main.
+        resolve = job_block(workflow, "resolve")
+        self.assertIn("scripts/ci-deps-hash.py --github-output", resolve)
+        self.assertIn('if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then', resolve)
+
+        # rust-source runs in parallel with compile-* and uses restore + save_cache-gated save.
         rust_source = job_block(workflow, "rust-source")
         self.assertIn("needs: resolve", rust_source)
         self.assertIn("runs-on: ubuntu-24.04", rust_source)
-        self.assertIn("actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830", rust_source)
+        self.assertIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830", rust_source)
+        self.assertIn("actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830", rust_source)
+        self.assertIn("needs.resolve.outputs.save_cache == 'true'", rust_source)
         self.assertIn("path: ~/.cargo/bin/cargo-deny\n", rust_source)
         self.assertIn("iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}", rust_source)
         self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", rust_source)
-        self.assertIn("~/.cargo/registry/index", rust_source)
-        self.assertIn("~/.cargo/registry/cache", rust_source)
-        self.assertIn("~/.cargo/git/db", rust_source)
+        self.assertIn("iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}", rust_source)
         self.assertIn("--prepare-rust-only", rust_source)
         self.assertIn("name: verified-rust-source", rust_source)
         self.assertIn("compression-level: 0", rust_source)
         self.assertNotIn("secrets.", rust_source)
 
-        # compile job policies: zero secrets, caches, workspace prune, cross-compile macos-x86_64 on macos-15.
-        compile_job = job_block(workflow, "compile")
-        self.assertIn("needs: [resolve, media, official-plugins, rust-source]", compile_job)
-        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", compile_job)
-        self.assertNotIn("secrets.", compile_job)
-        self.assertIn("~/.cargo/bin/cargo-deny*", compile_job)
-        self.assertIn("iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}", compile_job)
-        self.assertIn("env -u CARGO_TARGET_DIR cargo install --force cargo-deny --version 0.22.0 --locked", compile_job)
-        self.assertIn("Remove-Item Env:CARGO_TARGET_DIR", compile_job)
-        self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", compile_job)
-        self.assertIn("id: cargo-cache", compile_job)
-        self.assertIn("iris-release-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}", compile_job)
-        self.assertIn("target/${{ matrix.rust }}/release/deps", compile_job)
-        self.assertIn("target/wasm32-unknown-unknown/release/deps", compile_job)
-        self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", compile_job)
+        # Per-target compile jobs start without waiting on rust-source, pass zero secrets, and cross-compile macos-x86_64 on macos-15.
+        for target, runner, rust, defer in (
+            ("windows-x86_64", "windows-2025", "x86_64-pc-windows-msvc", "false"),
+            ("macos-arm64", "macos-15", "aarch64-apple-darwin", "false"),
+            ("macos-x86_64", "macos-15", "x86_64-apple-darwin", "true"),
+        ):
+            job = job_block(workflow, f"compile-{target}")
+            self.assertIn(f"needs: [resolve, official-plugins, media-{target}]", job)
+            self.assertNotIn("rust-source", job)
+            self.assertIn("uses: ./.github/workflows/release-compile.yml", job)
+            self.assertIn(f"runner: {runner}", job)
+            self.assertIn(f"rust: {rust}", job)
+            self.assertIn(f"defer_media_verify: {defer}", job)
+            self.assertNotIn("secrets", job)
+
+        # Reusable release-compile.yml: zero secrets, zero cargo-deny, external-deps cache key, workspace prune, --defer-rust-source.
+        self.assertNotIn("secrets", compile_wf)
+        self.assertNotIn("cargo-deny", compile_wf)
+        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", compile_wf)
+        self.assertIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830", compile_wf)
+        self.assertIn("actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830", compile_wf)
+        self.assertIn("iris-release-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.deps_hash }}", compile_wf)
+        self.assertIn("inputs.save_cache && steps.cargo-cache.outputs.cache-hit != 'true'", compile_wf)
+        self.assertIn("target/${{ inputs.rust }}/release/deps", compile_wf)
+        self.assertIn("target/wasm32-unknown-unknown/release/deps", compile_wf)
         for token in ('"iris"', '"iris.exe"', '"iris.pdb"', '"iris-"', '"iris_"', '"iris."', '"libiris-"', '"libiris_"'):
-            self.assertIn(token, compile_job)
-        self.assertIn("--reuse-rust", compile_job)
-        self.assertIn("--defer-media-verify", compile_job)
-        self.assertRegex(
-            compile_job,
-            r"- target: macos-x86_64\s+runner: macos-15\s+rust: x86_64-apple-darwin\s+defer_media_verify: true",
-        )
-        self.assertNotIn("macos-15-intel", compile_job)
+            self.assertIn(token, compile_wf)
+        self.assertIn("--defer-rust-source", compile_wf)
+        self.assertIn("--defer-media-verify", compile_wf)
+        self.assertNotIn("macos-15-intel", compile_wf)
 
-        # media and package keep native macos-15-intel for macos-x86_64.
-        media_job = job_block(workflow, "media")
-        package_job = job_block(workflow, "package")
-        self.assertRegex(media_job, r"- target: macos-x86_64\s+runner: macos-15-intel")
-        self.assertRegex(package_job, r"- target: macos-x86_64\s+runner: macos-15-intel")
+        # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, and scope signing secrets by OS.
+        self.assertIn("runner: macos-15-intel", job_block(workflow, "media-macos-x86_64"))
+        win_pkg = job_block(workflow, "package-windows-x86_64")
+        self.assertIn("needs: [resolve, rust-source, media-windows-x86_64, compile-windows-x86_64]", win_pkg)
+        self.assertIn("IRIS_WINDOWS_PFX_BASE64", win_pkg)
+        self.assertNotIn("IRIS_MAC_", win_pkg)
+        self.assertNotIn("IRIS_APPLE_", win_pkg)
+        for mac_target, mac_runner in (("macos-arm64", "macos-15"), ("macos-x86_64", "macos-15-intel")):
+            mac_pkg = job_block(workflow, f"package-{mac_target}")
+            self.assertIn(f"needs: [resolve, rust-source, media-{mac_target}, compile-{mac_target}]", mac_pkg)
+            self.assertIn(f"runner: {mac_runner}", mac_pkg)
+            self.assertIn("IRIS_MAC_P12_BASE64", mac_pkg)
+            self.assertNotIn("IRIS_WINDOWS_", mac_pkg)
 
-        # Signing-isolation boundary: deferred --verify-media-only MUST run strictly BEFORE importing ANY credentials.
-        verify_idx = package_job.find("--verify-media-only")
-        win_import_idx = package_job.find("Import Windows release certificate")
-        mac_import_idx = package_job.find("Import macOS Developer ID and notarization credentials")
-        self.assertGreater(verify_idx, 0)
-        self.assertGreater(win_import_idx, verify_idx)
-        self.assertGreater(mac_import_idx, verify_idx)
+        # Signing-isolation boundary: --finalize-unsigned --reuse-rust runs strictly BEFORE importing ANY credentials.
+        finalize_idx = package_wf.find("--finalize-unsigned --reuse-rust")
+        win_import_idx = package_wf.find("Import Windows release certificate")
+        mac_import_idx = package_wf.find("Import macOS Developer ID and notarization credentials")
+        self.assertGreater(finalize_idx, 0)
+        self.assertGreater(win_import_idx, finalize_idx)
+        self.assertGreater(mac_import_idx, finalize_idx)
+        # Per-target package upload omits the shared rust-corresponding-source tarball; publish fetches it once.
+        self.assertNotIn("rust-corresponding-source.tar.gz", package_wf)
+        publish_job = job_block(workflow, "publish")
+        self.assertIn("name: verified-rust-source", publish_job)
+        self.assertIn("SHARED_RUST_SOURCE=", publish_job)
 
-        # check.yml must retain macos-15-intel, split wasm-fixtures cache prefix, and harden cargo-deny install.
+        # check.yml retains macos-15-intel, computes external-deps hashes, and hardens cargo-deny install.
         self.assertIn("macos-15-intel", check_wf)
-        self.assertIn(
-            "iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles(",
-            check_wf,
-        )
-        policy_wf = (root / ".github/workflows/release-policy.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/ci-deps-hash.py --github-output", check_wf)
+        self.assertIn("iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
+        self.assertIn("iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}", check_wf)
+        self.assertIn("scripts/ci-deps-hash.py", policy_wf)
         for wf_name, wf_text in (("check.yml", check_wf), ("release-policy.yml", policy_wf)):
             self.assertIn("path: ~/.cargo/bin/cargo-deny\n", wf_text, msg=wf_name)
             self.assertIn("cargo-deny --version 2>/dev/null || true", wf_text, msg=wf_name)

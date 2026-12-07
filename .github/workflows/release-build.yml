@@ -38,6 +38,9 @@ jobs:
       mode: ${{ steps.meta.outputs.mode }}
       publish: ${{ steps.meta.outputs.publish }}
       sha: ${{ steps.meta.outputs.sha }}
+      save_cache: ${{ steps.meta.outputs.save_cache }}
+      deps_hash: ${{ steps.deps.outputs.deps_hash }}
+      rust_registry_hash: ${{ steps.deps.outputs.rust_registry_hash }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -46,6 +49,10 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+      - name: Compute external dependency cache hashes
+        id: deps
+        shell: bash
+        run: python3 -B scripts/ci-deps-hash.py --github-output "$GITHUB_OUTPUT"
       - name: Resolve package version, signing mode, and release gate
         id: meta
         shell: bash
@@ -83,11 +90,17 @@ jobs:
             PUBLISH="${INPUT_PUBLISH:-false}"
           fi
           SHA="$(git rev-parse HEAD)"
+          # Only save shared release caches on main; tag-scoped caches cannot be read by future tags.
+          SAVE_CACHE="false"
+          if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+            SAVE_CACHE="true"
+          fi
           {
             echo "version=$VERSION"
             echo "mode=$MODE"
             echo "publish=$PUBLISH"
             echo "sha=$SHA"
+            echo "save_cache=$SAVE_CACHE"
           } >> "$GITHUB_OUTPUT"
       # Publishing requires an update key, a matching tag on main, and trusted green Checks.
       # If Checks are still running, rerun this workflow after completion; there is no bypass.
@@ -137,22 +150,6 @@ jobs:
             ${{ runner.temp }}/official-plugins/*.irisplugin
           if-no-files-found: error
           retention-days: 7
-  media:
-    needs: resolve
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: windows-x86_64
-            runner: ubuntu-24.04
-          - target: macos-arm64
-            runner: macos-15
-          - target: macos-x86_64
-            runner: macos-15-intel
-    uses: ./.github/workflows/media-sdk.yml
-    with:
-      target: ${{ matrix.target }}
-      runner: ${{ matrix.runner }}
   rust-source:
     needs: resolve
     runs-on: ubuntu-24.04
@@ -166,8 +163,9 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
-      - name: Cache cargo-deny binary
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - name: Restore cargo-deny binary
+        id: deny-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cargo/bin/cargo-deny
           key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
@@ -180,15 +178,23 @@ jobs:
           if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.22.0" ]]; then
             cargo install --force cargo-deny --version 0.22.0 --locked
           fi
-      - name: Cache Cargo registry for vendoring
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - name: Save cargo-deny binary
+        if: needs.resolve.outputs.save_cache == 'true' && steps.deny-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+      - name: Restore Cargo registry for vendoring
+        id: registry-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: iris-rust-source-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}
           restore-keys: |
+            iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-
             iris-rust-source-registry-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Collect verified Rust notices and corresponding source archive
         shell: bash
@@ -196,6 +202,15 @@ jobs:
           set -euo pipefail
           python3 -B scripts/release/package.py --output "$RUNNER_TEMP/rust-source" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --prepare-rust-only
           tar -C "$RUNNER_TEMP/rust-source" -cf "$RUNNER_TEMP/rust-source.tar" unsigned package-checkpoint.json
+      - name: Save Cargo registry for vendoring
+        if: needs.resolve.outputs.save_cache == 'true' && steps.registry-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-rust-source
@@ -203,381 +218,107 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-  compile:
-    needs: [resolve, media, official-plugins, rust-source]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: windows-x86_64
-            runner: windows-2025
-            rust: x86_64-pc-windows-msvc
-            defer_media_verify: false
-          - target: macos-arm64
-            runner: macos-15
-            rust: aarch64-apple-darwin
-            defer_media_verify: false
-          - target: macos-x86_64
-            runner: macos-15
-            rust: x86_64-apple-darwin
-            defer_media_verify: true
-    runs-on: ${{ matrix.runner }}
-    env:
-      IRIS_PACKAGE_VERSION: ${{ needs.resolve.outputs.version }}
-      IRIS_PACKAGE_MODE: ${{ needs.resolve.outputs.mode }}
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: verified-official-plugins
-          path: ${{ runner.temp }}/verified-official-plugins
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: verified-rust-source
-          path: ${{ runner.temp }}/rust-source-download
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
-        if: runner.os == 'Windows'
-        with:
-          arch: x64
-      - name: Cache cargo-deny binary
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cargo/bin/cargo-deny*
-          key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
-      # package.py rebuilds the official plugins and compares them byte for byte with
-      # Resources/Plugins on every release target (Windows, macOS ARM64, macOS Intel).
-      - name: Install Rust toolchain and license gate (macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup default 1.100.0
-          rustup target add '${{ matrix.rust }}' wasm32-unknown-unknown
-          if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.22.0" ]]; then
-            env -u CARGO_TARGET_DIR cargo install --force cargo-deny --version 0.22.0 --locked
-          fi
-      - name: Install Rust toolchain and license gate (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          rustup toolchain install 1.100.0 --profile minimal --component rust-src
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup default 1.100.0
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup target add ${{ matrix.rust }} wasm32-unknown-unknown
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $cargoDenyVer = ""
-          if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
-            try {
-              $out = (& cargo-deny --version 2>$null | Out-String).Trim()
-              if ($LASTEXITCODE -eq 0) { $cargoDenyVer = $out }
-            } catch {
-              $cargoDenyVer = ""
-            }
-          }
-          if ($cargoDenyVer -ne "cargo-deny 0.22.0") {
-            $prevTargetDir = $env:CARGO_TARGET_DIR
-            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-            try {
-              cargo install --force cargo-deny --version 0.22.0 --locked
-              if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            } finally {
-              if ($null -ne $prevTargetDir) { $env:CARGO_TARGET_DIR = $prevTargetDir }
-            }
-          }
-      - name: Cache Cargo release dependencies and build artifacts
-        id: cargo-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/deps
-            target/release/build
-            target/release/.fingerprint
-            target/${{ matrix.rust }}/release/deps
-            target/${{ matrix.rust }}/release/build
-            target/${{ matrix.rust }}/release/.fingerprint
-            target/wasm32-unknown-unknown/release/deps
-            target/wasm32-unknown-unknown/release/build
-            target/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-release-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rust }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/plugins/*/Cargo.toml') }}
-          restore-keys: |
-            iris-release-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rust }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: media-sdk-${{ matrix.target }}
-          path: ${{ runner.temp }}/media-download
-      - name: Extract media SDK and verified Rust source (macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-download/media-sdk.tar.gz"
-          mkdir -p "$RUNNER_TEMP/rust-source"
-          tar -C "$RUNNER_TEMP/rust-source" -xf "$RUNNER_TEMP/rust-source-download/rust-source.tar"
-      - name: Extract media SDK and verified Rust source (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & "$env:SystemRoot\System32\tar.exe" -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP/media-download/media-sdk.tar.gz"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\rust-source" | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\rust-source" -xf "$env:RUNNER_TEMP\rust-source-download\rust-source.tar"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Compile Iris and collect release inputs (macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
-          DEFER_MEDIA_VERIFY: ${{ matrix.defer_media_verify }}
-        run: |
-          set -euo pipefail
-          args=(
-            scripts/release/package.py
-            --sdk "$RUNNER_TEMP/media-sdk"
-            --output "$RUNNER_TEMP/iris-dist"
-            --version "$IRIS_PACKAGE_VERSION"
-            --mode "$IRIS_PACKAGE_MODE"
-            --prepare-only
-            --reuse-rust "$RUNNER_TEMP/rust-source"
-          )
-          if [[ "$DEFER_MEDIA_VERIFY" == "true" ]]; then
-            args+=(--defer-media-verify)
-          fi
-          python -B "${args[@]}"
-          tar_entries=(unsigned package-checkpoint.json)
-          if [[ "$DEFER_MEDIA_VERIFY" != "true" || -f "$RUNNER_TEMP/iris-dist/media-runtime-verification.json" ]]; then
-            tar_entries+=(media-runtime-verification.json)
-          fi
-          tar -C "$RUNNER_TEMP/iris-dist" -cf "$RUNNER_TEMP/iris-unsigned.tar" "${tar_entries[@]}"
-      - name: Compile Iris and collect release inputs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
-        run: |
-          cargo metadata --locked --format-version 1 > $null
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only --reuse-rust "$env:RUNNER_TEMP\rust-source"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Prune workspace artifacts before cache save
-        if: steps.cargo-cache.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          MATRIX_RUST: ${{ matrix.rust }}
-        run: |
-          python -B - <<'PY'
-          import os
-          import shutil
-          from pathlib import Path
-
-          exact = {"iris", "iris.exe", "iris.pdb"}
-          prefixes = ("iris-", "iris_", "iris.", "libiris-", "libiris_")
-          target_root = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-          roots = (
-              target_root / "release",
-              target_root / os.environ["MATRIX_RUST"] / "release",
-              target_root / "wasm32-unknown-unknown/release",
-          )
-          for root in roots:
-              for sub in ("deps", "build", ".fingerprint"):
-                  directory = root / sub
-                  if not directory.is_dir():
-                      continue
-                  for entry in directory.iterdir():
-                      name = entry.name.lower()
-                      if name in exact or name.startswith(prefixes):
-                          if entry.is_dir() and not entry.is_symlink():
-                              shutil.rmtree(entry)
-                          else:
-                              entry.unlink()
-          PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: iris-unsigned-${{ matrix.target }}
-          path: ${{ runner.temp }}/iris-unsigned.tar
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-  package:
-    needs: [resolve, media, compile]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: windows-x86_64
-            runner: windows-2025
-          - target: macos-arm64
-            runner: macos-15
-          - target: macos-x86_64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    env:
-      IRIS_PACKAGE_VERSION: ${{ needs.resolve.outputs.version }}
-      IRIS_PACKAGE_MODE: ${{ needs.resolve.outputs.mode }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
-        if: runner.os == 'Windows'
-        with:
-          arch: x64
-      - name: Install Windows installer compiler
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '& scripts/release/install-inno.ps1'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: media-sdk-${{ matrix.target }}
-          path: ${{ runner.temp }}/media-download
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: iris-unsigned-${{ matrix.target }}
-          path: ${{ runner.temp }}/unsigned-download
-      - name: Extract verified-build inputs (macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/iris-dist"
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-download/media-sdk.tar.gz"
-          tar -C "$RUNNER_TEMP/iris-dist" -xf "$RUNNER_TEMP/unsigned-download/iris-unsigned.tar"
-      - name: Extract verified-build inputs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\iris-dist" | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP\media-download\media-sdk.tar.gz"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -xf "$env:RUNNER_TEMP\unsigned-download\iris-unsigned.tar"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Run deferred media runtime verification before signing (macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -f "$RUNNER_TEMP/iris-dist/media-runtime-verification.json" ]]; then
-            python -B scripts/release/package.py --sdk "$RUNNER_TEMP/media-sdk" --output "$RUNNER_TEMP/iris-dist" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --resume --verify-media-only
-          fi
-      - name: Import Windows release certificate
-        if: runner.os == 'Windows' && needs.resolve.outputs.mode == 'release'
-        shell: pwsh
-        env:
-          PFX_BASE64: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 }}
-        run: |
-          if (-not $env:PFX_BASE64) { throw 'IRIS_WINDOWS_PFX_BASE64 secret required' }
-          $pfx = Join-Path $env:RUNNER_TEMP 'iris-signing.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
-          "IRIS_WINDOWS_PFX=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Import macOS Developer ID and notarization credentials
-        if: runner.os == 'macOS' && needs.resolve.outputs.mode == 'release'
-        shell: bash
-        env:
-          CERT_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
-          CERT_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
-          APPLE_ID: ${{ secrets.IRIS_APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.IRIS_APPLE_APP_PASSWORD }}
-          TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          : "${CERT_BASE64:?required}" "${CERT_PASSWORD:?required}" "${KEYCHAIN_PASSWORD:?required}" "${APPLE_ID:?required}" "${APPLE_PASSWORD:?required}" "${TEAM_ID:?required}"
-          printf '%s' "$CERT_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/iris-signing.keychain-db"
-          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/iris-signing.keychain-db"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/iris-signing.keychain-db"
-          security import "$RUNNER_TEMP/signing.p12" -P "$CERT_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$RUNNER_TEMP/iris-signing.keychain-db"
-          keychains=("$RUNNER_TEMP/iris-signing.keychain-db")
-          while IFS= read -r line; do
-            line="${line#*\"}"
-            line="${line%\"*}"
-            if [[ -n "$line" ]]; then keychains+=("$line"); fi
-          done < <(security list-keychains -d user)
-          security list-keychains -d user -s "${keychains[@]}"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/iris-signing.keychain-db"
-          xcrun notarytool store-credentials iris-release --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$TEAM_ID" --keychain "$RUNNER_TEMP/iris-signing.keychain-db"
-          echo IRIS_NOTARY_PROFILE=iris-release >> "$GITHUB_ENV"
-          echo "IRIS_NOTARY_KEYCHAIN=$RUNNER_TEMP/iris-signing.keychain-db" >> "$GITHUB_ENV"
-      - name: Sign and package completed application build (macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
-        run: |
-          set -euo pipefail
-          python -B scripts/release/package.py --sdk "$RUNNER_TEMP/media-sdk" --output "$RUNNER_TEMP/iris-dist" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --resume --package-only
-      - name: Sign and package completed application build (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
-          IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
-        run: |
-          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --resume --package-only
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Delete Windows signing material
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $file = Join-Path $env:RUNNER_TEMP 'iris-signing.pfx'
-          if (Test-Path $file) { Remove-Item $file -Force }
-      - name: Delete macOS signing material
-        if: always() && runner.os == 'macOS'
-        shell: bash
-        run: |
-          rm -f "$RUNNER_TEMP/signing.p12"
-          if [[ -f "$RUNNER_TEMP/iris-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/iris-signing.keychain-db"; fi
-      - name: Verify Windows Open With registration and uninstall
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $installer = Get-Item "$env:RUNNER_TEMP/iris-dist/*-setup.exe"
-          $params = @($installer.FullName)
-          if ($env:IRIS_PACKAGE_MODE -eq "release") { $params += "--signed" }
-          python scripts/check-windows-installer.py @params
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: Iris-${{ needs.resolve.outputs.version }}-${{ matrix.target }}-${{ needs.resolve.outputs.mode }}
-          path: |
-            ${{ runner.temp }}/iris-dist/Iris-*.zip
-            ${{ runner.temp }}/iris-dist/*.dmg
-            ${{ runner.temp }}/iris-dist/*-setup.exe
-            ${{ runner.temp }}/iris-dist/*.tar.gz
-            ${{ runner.temp }}/iris-dist/*.build-manifest.json
-            ${{ runner.temp }}/iris-dist/media-runtime-verification.json
-            ${{ runner.temp }}/iris-dist/plugin-runtime-check.json
-            ${{ runner.temp }}/iris-dist/notary-*-result.json
-            ${{ runner.temp }}/iris-dist/notary-result.json
-            ${{ runner.temp }}/iris-dist/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
-      - name: Preserve notarization diagnostics on failure
-        if: failure() && runner.os == 'macOS'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: notary-diagnostics-${{ matrix.target }}
-          path: |
-            ${{ runner.temp }}/iris-dist/notary-*-result.json
-            ${{ runner.temp }}/iris-dist/notary-result.json
-          if-no-files-found: warn
+  media-windows-x86_64:
+    needs: resolve
+    uses: ./.github/workflows/media-sdk.yml
+    with:
+      target: windows-x86_64
+      runner: ubuntu-24.04
+  media-macos-arm64:
+    needs: resolve
+    uses: ./.github/workflows/media-sdk.yml
+    with:
+      target: macos-arm64
+      runner: macos-15
+  media-macos-x86_64:
+    needs: resolve
+    uses: ./.github/workflows/media-sdk.yml
+    with:
+      target: macos-x86_64
+      runner: macos-15-intel
+  compile-windows-x86_64:
+    needs: [resolve, official-plugins, media-windows-x86_64]
+    uses: ./.github/workflows/release-compile.yml
+    with:
+      target: windows-x86_64
+      runner: windows-2025
+      rust: x86_64-pc-windows-msvc
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+      defer_media_verify: false
+      deps_hash: ${{ needs.resolve.outputs.deps_hash }}
+      save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
+  compile-macos-arm64:
+    needs: [resolve, official-plugins, media-macos-arm64]
+    uses: ./.github/workflows/release-compile.yml
+    with:
+      target: macos-arm64
+      runner: macos-15
+      rust: aarch64-apple-darwin
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+      defer_media_verify: false
+      deps_hash: ${{ needs.resolve.outputs.deps_hash }}
+      save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
+  compile-macos-x86_64:
+    needs: [resolve, official-plugins, media-macos-x86_64]
+    uses: ./.github/workflows/release-compile.yml
+    with:
+      target: macos-x86_64
+      runner: macos-15
+      rust: x86_64-apple-darwin
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+      defer_media_verify: true
+      deps_hash: ${{ needs.resolve.outputs.deps_hash }}
+      save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
+  package-windows-x86_64:
+    needs: [resolve, rust-source, media-windows-x86_64, compile-windows-x86_64]
+    uses: ./.github/workflows/release-package.yml
+    with:
+      target: windows-x86_64
+      runner: windows-2025
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+    secrets:
+      IRIS_WINDOWS_PFX_BASE64: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 }}
+      IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
+      IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
+  package-macos-arm64:
+    needs: [resolve, rust-source, media-macos-arm64, compile-macos-arm64]
+    uses: ./.github/workflows/release-package.yml
+    with:
+      target: macos-arm64
+      runner: macos-15
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+    secrets:
+      IRIS_MAC_P12_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
+      IRIS_MAC_P12_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
+      IRIS_MAC_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
+      IRIS_APPLE_ID: ${{ secrets.IRIS_APPLE_ID }}
+      IRIS_APPLE_APP_PASSWORD: ${{ secrets.IRIS_APPLE_APP_PASSWORD }}
+      IRIS_APPLE_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
+      IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
+  package-macos-x86_64:
+    needs: [resolve, rust-source, media-macos-x86_64, compile-macos-x86_64]
+    uses: ./.github/workflows/release-package.yml
+    with:
+      target: macos-x86_64
+      runner: macos-15-intel
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+    secrets:
+      IRIS_MAC_P12_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
+      IRIS_MAC_P12_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
+      IRIS_MAC_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
+      IRIS_APPLE_ID: ${{ secrets.IRIS_APPLE_ID }}
+      IRIS_APPLE_APP_PASSWORD: ${{ secrets.IRIS_APPLE_APP_PASSWORD }}
+      IRIS_APPLE_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
+      IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
   publish:
     if: needs.resolve.outputs.publish == 'true'
-    needs: [resolve, package]
+    needs: [resolve, rust-source, package-windows-x86_64, package-macos-arm64, package-macos-x86_64]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -597,14 +338,28 @@ jobs:
           pattern: Iris-${{ needs.resolve.outputs.version }}-*-${{ needs.resolve.outputs.mode }}
           path: ${{ runner.temp }}/release-downloads
           merge-multiple: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-rust-source
+          path: ${{ runner.temp }}/rust-source-download
       - name: Assemble multi-platform release assets and verify SHA-256 digests
         shell: bash
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
           SUMS="$RUNNER_TEMP/SHA256SUMS.txt"
-          rm -rf "$ASSETS"
-          mkdir -p "$ASSETS"
+          rm -rf "$ASSETS" "$RUNNER_TEMP/rust-source"
+          mkdir -p "$ASSETS" "$RUNNER_TEMP/rust-source"
+          tar -C "$RUNNER_TEMP/rust-source" -xf "$RUNNER_TEMP/rust-source-download/rust-source.tar" unsigned/source/rust-corresponding-source.tar.gz
+          SHARED_RUST_SOURCE="$RUNNER_TEMP/rust-source/unsigned/source/rust-corresponding-source.tar.gz"
+          for target in macos-arm64 macos-x86_64 windows-x86_64; do
+            target_dirs=("$RUNNER_TEMP/release-downloads/Iris-${IRIS_VERSION}-${target}-"*)
+            if [[ ${#target_dirs[@]} -ne 1 || ! -d "${target_dirs[0]}" ]]; then
+              echo "Expected exactly one downloaded package directory for ${target}" >&2
+              exit 1
+            fi
+            cp -f "$SHARED_RUST_SOURCE" "${target_dirs[0]}/Iris-${IRIS_VERSION}-${target}.rust-corresponding-source.tar.gz"
+          done
           for dir in "$RUNNER_TEMP"/release-downloads/Iris-*; do
             (
               cd "$dir"
