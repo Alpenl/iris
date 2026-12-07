@@ -173,6 +173,7 @@ impl WindowShell {
             .detach();
         }
         let initial_tokens = ThemeTokens::of(cx);
+        platform::sync_window_icon(window);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
             let show_tl = opening_fullscreen

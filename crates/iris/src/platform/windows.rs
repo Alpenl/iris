@@ -19,7 +19,7 @@ use windows::Media::{
     SystemMediaTransportControlsDisplayUpdater, SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Win32::{
-    Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{GENERIC_READ, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -112,6 +112,59 @@ unsafe extern "system" {
         pv_attribute: *const std::ffi::c_void,
         cb_attribute: u32,
     ) -> i32;
+}
+
+fn load_app_icon(hinst: HINSTANCE, w: i32, h: i32) -> Option<HANDLE> {
+    let flags = if w > 0 && h > 0 {
+        LR_SHARED
+    } else {
+        LR_DEFAULTSIZE | LR_SHARED
+    };
+    let res_id = PCWSTR(std::ptr::without_provenance::<u16>(1));
+    // SAFETY: `hinst` is the current module handle; resource ID `1` is embedded by `build.rs`
+    // and `LR_SHARED` returns a system-managed handle that must not be destroyed.
+    unsafe { LoadImageW(Some(hinst), res_id, IMAGE_ICON, w.max(0), h.max(0), flags).ok() }
+}
+
+/// Binds DPI-matched large (`ICON_BIG`) and small (`ICON_SMALL`) app icons from
+/// executable resource ID `1` onto the main Win32 HWND (GPUI's `WNDCLASSW` only
+/// registers a single `hIcon` without `hIconSm` or `WM_SETICON`).
+pub(crate) fn sync_window_icon(window: &gpui::Window) {
+    let Some(hwnd) = hwnd(window) else { return };
+    // SAFETY: `GetModuleHandleW(null)` returns the current executable module handle;
+    // `GetDpiForWindow` / `GetSystemMetricsForDpi` / `SendMessageW(WM_SETICON)` operate
+    // on the live main-thread `hwnd`.
+    unsafe {
+        let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let hinst = HINSTANCE(module);
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => 96,
+            d => d,
+        };
+        let big_w = GetSystemMetricsForDpi(SM_CXICON.0, dpi);
+        let big_h = GetSystemMetricsForDpi(SM_CYICON.0, dpi);
+        let small_w = GetSystemMetricsForDpi(SM_CXSMICON.0, dpi);
+        let small_h = GetSystemMetricsForDpi(SM_CYSMICON.0, dpi);
+        if let Some(icon_big) = load_app_icon(hinst, big_w, big_h) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon_big.0 as isize)),
+            );
+        }
+        if let Some(icon_small) = load_app_icon(hinst, small_w, small_h) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon_small.0 as isize)),
+            );
+        }
+    }
 }
 
 /// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity

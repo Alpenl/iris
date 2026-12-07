@@ -1816,3 +1816,97 @@ fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatc
         .is_err()
     );
 }
+
+#[test]
+fn swap_scripts_include_platform_icon_cache_refresh_hooks() {
+    let mac = super::apply::MACOS_SWAP_SCRIPT;
+    let touch_pos = mac
+        .find("/usr/bin/touch \"$TARGET_APP\"")
+        .expect("macOS swap script must touch replaced bundle");
+    let lsreg_pos = mac
+        .find("\"$LSREGISTER\" -f \"$TARGET_APP\"")
+        .expect("macOS swap script must force-register replaced bundle with LaunchServices");
+    let open_pos = mac
+        .find("/usr/bin/open -n \"$TARGET_APP\"")
+        .expect("macOS swap script must relaunch via open");
+    assert!(
+        touch_pos < lsreg_pos && lsreg_pos < open_pos,
+        "macOS swap script must touch and lsregister before relaunching"
+    );
+
+    let win = super::apply::WINDOWS_SWAP_PS1;
+    let copy_pos = win
+        .find("Copy-TreeLiteral $env:IRIS_UPD_SRC $env:IRIS_UPD_DST")
+        .expect("Windows swap script must copy staged payload");
+    let notify_pos = win
+        .find("$shellType::SHChangeNotify(")
+        .expect("Windows swap script must invoke SHChangeNotify");
+    let touch_lnk_pos = win
+        .find("SetLastWriteTimeUtc")
+        .expect("Windows swap script must bump existing .lnk timestamps");
+    let add_type_pos = win
+        .find("Add-Type")
+        .expect("Windows swap script must bind SHChangeNotify via Add-Type");
+    let ie4_pos = win
+        .find("ie4uinit.exe")
+        .expect("Windows swap script must invoke ie4uinit.exe -show");
+    let relaunch_pos = win
+        .find("Relaunching updated application:")
+        .expect("Windows swap script must relaunch application");
+    assert!(!win.contains('"'));
+    assert!(copy_pos < touch_lnk_pos && touch_lnk_pos < add_type_pos);
+    assert!(add_type_pos < notify_pos && notify_pos < relaunch_pos);
+    assert!(copy_pos < ie4_pos && ie4_pos < relaunch_pos);
+    assert!(win.contains("0x00002000"));
+    assert!(win.contains("0x08000000"));
+    assert!(win.contains("0x1005"));
+    assert!(win.contains("0x1000"));
+    assert!(win.contains("Iris\\Iris.lnk"));
+    assert!(win.contains("DesktopDirectory"));
+    assert!(win.contains("User Pinned\\TaskBar\\Iris.lnk"));
+    assert!(win.contains("-show"));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_swap_helper_bumps_replaced_bundle_mtime() {
+    use std::process::Command;
+
+    let dir = TestDir::new("swap-mtime");
+    let target = dir.join("Iris.app");
+    let stage = dir.join("updates/v2");
+    let payload = stage.join("extracted/Iris.app");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::write(target.join("ver"), "old").unwrap();
+    std::fs::write(payload.join("ver"), "new").unwrap();
+
+    // Backdate staged bundle mtime (simulating ditto -x -k preserving older CI zip mtime).
+    if std::path::Path::new("/usr/bin/touch").is_file() {
+        let status = Command::new("/usr/bin/touch")
+            .args(["-t", "202001010000"])
+            .arg(&payload)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let staged_mtime = std::fs::metadata(&payload).unwrap().modified().unwrap();
+
+    let output = super::apply::macos_swap_command(999_999_999, &target, &payload, &stage, false, 3)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(target.join("ver")).unwrap(), "new");
+    if std::path::Path::new("/usr/bin/touch").is_file() {
+        let replaced_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        assert!(
+            replaced_mtime > staged_mtime,
+            "expected replaced bundle mtime ({replaced_mtime:?}) > backdated staged mtime ({staged_mtime:?})"
+        );
+    }
+}
