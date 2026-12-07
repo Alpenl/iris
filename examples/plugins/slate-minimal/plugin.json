@@ -1,7 +1,7 @@
 {
   "id": "example.slate-minimal",
   "name": "石板极简无边框",
-  "version": "0.0.20",
+  "version": "0.0.21",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

@@ -6,6 +6,27 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.21] — 2026-12-07
+
+### Changed
+- **Symmetric Option C Frameless Minimal Window Controls on macOS & Windows (#177, PR #178, PR #180)**:
+  - Implemented symmetric frameless 4-button Minimal window controls on both macOS (3 native traffic lights + adjacent top-left Pin) and Windows (top-right Pin + native Minimize/Maximize/Close), revealed on window hover or while the matching-side sidebar is open.
+  - Unified `titlebar_h` clearance for matching-side docked sidebars in Minimal mode so controls never overlap sidebar headers or entries.
+  - Added cross-platform hover-exit polling and a Win32 live cursor-inside client check (`GetCursorPos` / `WindowFromPoint`) to eliminate GPUI client↔non-client hover races.
+- **3D Beveled Aperture-Blade App Icon Refresh (PR #175)**:
+  - Refreshed `Resources/AppIcon.icns` and `crates/iris/app.ico` with a procedurally rendered 3D icon featuring three layered beveled aperture blades (gray, red, orange) with cast shadows, a recessed dark play-triangle well, visible side wall, and macOS icon-grid (~77% canvas) proportions.
+
+### Fixed
+- **Video Surface Resync on Sidebar Toggle & Rapid Resize (#176, PR #178)**:
+  - Fixed toggling the sidebar leaving the video frame stale or stretched by resyncing the video surface on window size changes (`viewport.rs`) and disabling AppKit view autoresizing (`NS_VIEW_NOT_SIZABLE` in `crates/iris/src/video/mac.rs`).
+  - Made sequenced programmatic window-bounds application cancellable so rapid double-`Tab` sidebar toggles settle cleanly on the final geometry.
+- **Windows `app.ico` Format, Installer Shortcut Icons, Updater Cache Refresh & `WM_SETICON` (#173, PR #180)**:
+  - Standardized `crates/iris/app.ico` to use 32-bit BGRA DIB entries for sizes `<= 128px` alongside a `256px` PNG layer for full Windows Shell/Explorer compatibility.
+  - Updated `scripts/release/windows-installer.iss` with `SetupIconFile`, explicit shortcut icon binding, existing desktop shortcut refresh, `SHChangeNotify`, and `ie4uinit.exe` icon cache invalidation.
+  - Added post-swap icon cache refresh to both Windows (`WINDOWS_SWAP_PS1`: touching Start Menu/Desktop/Taskbar `.lnk` timestamps, `SHChangeNotify`, `ie4uinit.exe`) and macOS (`MACOS_SWAP_SCRIPT`: `touch` + `lsregister -f`) in-place updaters, and bound explicit startup `WM_SETICON` icons on Win32 windows.
+
+---
+
 ## [v0.0.20] — 2026-12-07
 
 ### Changed
