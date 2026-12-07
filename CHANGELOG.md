@@ -6,6 +6,21 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.19] — 2026-12-07
+
+### Added
+- **PotPlayer-Style Fine & Hold-Accelerated Speed Shortcuts (PR #169)**:
+  - Single-tapping `SpeedUp` / `SpeedDown` (any keymap preset — default `]`/`[`, PotPlayer `c`/`x`, or custom bindings) now nudges playback speed by exact `±0.01×` using centesimal integer rounding (`step_speed_by_cents`) with zero floating-point drift.
+  - Holding `SpeedUp` / `SpeedDown` smoothly accelerates across three time-normalized phases (`0.70×/s` → `1.60×/s` → `3.20×/s`) across `[0.25×, 4.00×]`, consistent across macOS and Windows OS key-repeat rates. Releasing the key (`on_key_up`), losing window focus, or reversing direction immediately resets back to exact `±0.01×`.
+  - Updated `Command::SetSpeed` to optimistically update `PlaybackState::speed` (matching `SetVolume` / `SubDelayBy`) and tracked `target_speed` inside `SpeedShortcutRamp` so rapid taps or lagging async mpv `Speed` echoes never stall or stutter backwards. Command Palette and toolbar triggers step by `±0.01×` (`step_speed_fine`), while scroll-wheel and popover presets retain `SPEED_STEPS`.
+
+### Fixed
+- **Remaining Fit-to-Video & `Enter` Window-Cycle Regressions (#167, PR #169)**:
+  - Added an `800ms` fullscreen-exit grace window (`fullscreen_exit_grace_until`) and unified display work-area lookup (`effective_windowed_display`) so macOS Space exit transition frames where `NSScreen.visibleFrame` briefly omits the Dock never overwrite `last_windowed_display` or offset `DefaultCentered` / 9:16 fitted windows.
+  - Replaced `FitWindowState.user_resized` with unclamped `user_desired_video_size` so clamping a tall portrait video (`480×846`) in `LastCustom` never shrinks subsequent landscape videos (e.g. `1000×563` → 9:16 → 16:9 restores `1000×563`), and stopped `perform_window_size_cycle` from overwriting `custom_window_bounds` while fit-to-video is enabled.
+
+---
+
 ## [v0.0.18] — 2026-12-07
 
 ### Added
