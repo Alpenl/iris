@@ -10,7 +10,7 @@ All notable changes to Iris are documented in this file.
 
 ### Added
 - **Fit Window to Video & Interactive Aspect-Ratio Lock (#155, PR #166)**:
-  - Resizes windowed video playback to match the active video's display dimensions (`1:1` logical pixels, swapping width/height on `90°` / `270°` rotation, clamped within usable display work area including macOS menu bar/Dock and Windows taskbar and above `480×300` min size) with `<= 1pt` aspect accuracy and zero letterbox bars.
+  - Resizes windowed video playback to match the active video's display dimensions (`1:1` logical pixels, swapping width/height on `90°` / `270°` rotation, clamped within usable display work area including macOS menu bar/Dock and Windows taskbar and above `480×300` min size) with `<= 1pt` aspect accuracy and zero letterbox bars whenever dimensions do not hit the `480×300` minimum window floor (e.g., 9:16 portrait requires `>= 854pt` usable height).
   - Added native interactive resize aspect-ratio locking on macOS (`NSWindow.contentAspectRatio` when chrome-free + gentle post-drag settle when docked chrome is open) and Windows (`WM_SIZING` across all 8 resize edges accounting for DWM frame borders and non-video chrome).
   - Added Option-A sidebar width coordination (widening/narrowing the window by sidebar width to keep the video viewport anchored and bar-free), user-resized area preservation across video switches, and video-fitted `Enter` Default Centered sizing.
   - Added `Settings.fit_window_to_video` (`auto` / `on` / `off`, under **Settings → Appearance → Layout & Overlays**) and `UiShellSpec.fit_window_to_video` (enabled by default in `Minimal` and `example.slate-minimal`), with deterministic rebuild of official Wasm plugins.

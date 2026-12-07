@@ -185,7 +185,7 @@ impl WindowShell {
         if opening_fullscreen || opening_maximized {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let _ = this.update_in(cx, |this, window, _| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     let was_pending_fs = this.chrome.pending_initial_fullscreen;
                     this.chrome.pending_initial_fullscreen = false;
                     this.chrome.pending_initial_maximized = false;
@@ -196,7 +196,7 @@ impl WindowShell {
                     {
                         platform::set_always_on_top(window, true);
                     }
-                    this.snapshot_window_state(window);
+                    this.snapshot_window_state(window, cx);
                 });
             })
             .detach();
@@ -207,8 +207,8 @@ impl WindowShell {
 
         let weak_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak_for_close.update(cx, |this, _| {
-                this.snapshot_window_state(window);
+            let _ = weak_for_close.update(cx, |this, cx| {
+                this.snapshot_window_state(window, cx);
                 this.shutdown();
             });
             true
@@ -639,7 +639,7 @@ impl WindowShell {
             self.sync_plugin_modal_focus(window);
         }
         self.chrome.last_viewport_height = f32::from(window.viewport_size().height) as f64;
-        let user_resized = self.snapshot_window_state(window);
+        let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
         self.chrome.last_scale = scale;
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
@@ -659,8 +659,8 @@ impl WindowShell {
     }
 
     /// Captures final window geometry/mode, runs graceful shutdown, and closes the window.
-    pub(super) fn close_window(&mut self, window: &mut Window) {
-        self.snapshot_window_state(window);
+    pub(super) fn close_window(&mut self, window: &mut Window, cx: &App) {
+        self.snapshot_window_state(window, cx);
         self.shutdown();
         window.remove_window();
     }
