@@ -556,6 +556,7 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
                 sha256: sha256.into(),
                 size: Some(zip_bytes.len() as u64),
             }],
+            deltas: Vec::new(),
         })
         .unwrap()
     };
@@ -872,6 +873,8 @@ impl WindowsSwapFixture {
             },
             staging_dir: stage,
             payload_path: payload,
+            used_delta: false,
+            deleted_rel_paths: Vec::new(),
         };
         Self {
             _dir: dir,
@@ -1237,4 +1240,579 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
     let _ = release_tx.send(());
     let _ = server.join();
     wait_for_app_updater_idle();
+}
+
+#[test]
+fn binary_patch_applies_exact_roundtrip_and_rejects_corrupt_streams() {
+    use super::apply_binary_patch;
+
+    let old = b"MZ-HEADER-0123456789-OLD-PAYLOAD-ABCDEF";
+    // Build a patch that:
+    // 1. Inserts 3 literal bytes "NEW"
+    // 2. Seeks to offset 10 ("0123456789") and adds +1 to each byte ("123456789:")
+    // 3. Seeks backwards -20 to offset 0 ("MZ-HEADER-") and copies unchanged (diff = 0)
+    // 4. Inserts trailing literal "-END"
+    let mut ctrl = Vec::new();
+    let mut diff = Vec::new();
+    let mut extra = Vec::new();
+
+    extra.extend_from_slice(b"NEW");
+    ctrl.extend_from_slice(&3u32.to_le_bytes());
+    ctrl.extend_from_slice(&10u32.to_le_bytes());
+    ctrl.extend_from_slice(&10i64.to_le_bytes());
+    diff.extend_from_slice(&[1u8; 10]);
+
+    ctrl.extend_from_slice(&0u32.to_le_bytes());
+    ctrl.extend_from_slice(&10u32.to_le_bytes());
+    ctrl.extend_from_slice(&(-20i64).to_le_bytes());
+    diff.extend_from_slice(&[0u8; 10]);
+
+    extra.extend_from_slice(b"-END");
+    ctrl.extend_from_slice(&4u32.to_le_bytes());
+    ctrl.extend_from_slice(&0u32.to_le_bytes());
+    ctrl.extend_from_slice(&0i64.to_le_bytes());
+
+    let expected = b"NEW123456789:MZ-HEADER--END";
+    let patched = apply_binary_patch(old, &ctrl, &diff, &extra, expected.len()).unwrap();
+    assert_eq!(patched.as_slice(), expected);
+
+    // Negative cases: misaligned ctrl, truncated diff/extra, wrong expected_size, OOB seek.
+    assert!(apply_binary_patch(old, &[0u8; 7], &diff, &extra, expected.len()).is_err());
+    assert!(apply_binary_patch(old, &ctrl, &diff[..5], &extra, expected.len()).is_err());
+    assert!(apply_binary_patch(old, &ctrl, &diff, &extra[..2], expected.len()).is_err());
+    assert!(apply_binary_patch(old, &ctrl, &diff, &extra, expected.len() + 1).is_err());
+
+    let mut bad_seek = Vec::new();
+    bad_seek.extend_from_slice(&0u32.to_le_bytes());
+    bad_seek.extend_from_slice(&4u32.to_le_bytes());
+    bad_seek.extend_from_slice(&(-5i64).to_le_bytes());
+    assert!(apply_binary_patch(old, &bad_seek, &[0u8; 4], &[], 4).is_err());
+}
+
+#[test]
+fn delta_selection_enforces_version_platform_inno_compat_and_size_savings() {
+    use super::manifest::LatestManifestDelta;
+    use super::{DeltaTargetKind, ReleaseAssetSpec, select_delta_for_target};
+
+    let dir = TestDir::new("delta-select");
+    let full_mac = ReleaseAssetSpec {
+        name: "Iris-0.0.18-macos-arm64.zip".into(),
+        url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.18-macos-arm64.zip"
+            .into(),
+        sha256: "a".repeat(64),
+        size: Some(30_000_000),
+        kind: TargetAssetKind::MacAppZip,
+        signed: true,
+    };
+    let full_win = ReleaseAssetSpec {
+        name: "Iris-0.0.18-windows-x86_64-setup.exe".into(),
+        url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.18-windows-x86_64-setup.exe".into(),
+        sha256: "b".repeat(64),
+        size: Some(25_000_000),
+        kind: TargetAssetKind::WindowsSetupExe,
+        signed: true,
+    };
+    let deltas = vec![
+        LatestManifestDelta {
+            from_version: "0.0.17".into(),
+            platform: "macos-arm64".into(),
+            target_kind: DeltaTargetKind::MacAppZip,
+            inno_compatible: false,
+            name: "Iris-0.0.17-to-0.0.18-macos-arm64.delta.zip".into(),
+            url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.17-to-0.0.18-macos-arm64.delta.zip".into(),
+            sha256: "1".repeat(64),
+            size: 4_200_000,
+            full_size: Some(30_000_000),
+            target_tree_sha256: "2".repeat(64),
+        },
+        LatestManifestDelta {
+            from_version: "0.0.17".into(),
+            platform: "windows-x86_64".into(),
+            target_kind: DeltaTargetKind::WindowsDir,
+            inno_compatible: true,
+            name: "Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
+            url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
+            sha256: "3".repeat(64),
+            size: 3_900_000,
+            full_size: Some(25_000_000),
+            target_tree_sha256: "4".repeat(64),
+        },
+    ];
+
+    let mac_target = InstallTargetKind::MacAppBundle {
+        app_bundle: dir.join("Iris.app"),
+    };
+    // Matching base version selects delta.
+    assert!(
+        select_delta_for_target(
+            "0.0.17",
+            PlatformTarget::MacosArm64,
+            &mac_target,
+            &full_mac,
+            &deltas
+        )
+        .is_some()
+    );
+    // Older base version skips delta cleanly.
+    assert!(
+        select_delta_for_target(
+            "0.0.16",
+            PlatformTarget::MacosArm64,
+            &mac_target,
+            &full_mac,
+            &deltas
+        )
+        .is_none()
+    );
+    // Writable Inno install selects inno_compatible delta; incompatible delta is skipped.
+    let inno_target = InstallTargetKind::WindowsInnoInstaller {
+        app_dir: dir.to_path_buf(),
+        exe_path: dir.join("iris.exe"),
+    };
+    assert!(
+        select_delta_for_target(
+            "0.0.17",
+            PlatformTarget::WindowsX86_64,
+            &inno_target,
+            &full_win,
+            &deltas
+        )
+        .is_some()
+    );
+    let mut non_inno_deltas = deltas.clone();
+    non_inno_deltas[1].inno_compatible = false;
+    assert!(
+        select_delta_for_target(
+            "0.0.17",
+            PlatformTarget::WindowsX86_64,
+            &inno_target,
+            &full_win,
+            &non_inno_deltas
+        )
+        .is_none()
+    );
+    // Portable dir still accepts inno_compatible=false WindowsDir delta.
+    let portable_target = InstallTargetKind::WindowsPortableDir {
+        app_dir: dir.to_path_buf(),
+        exe_path: dir.join("iris.exe"),
+    };
+    assert!(
+        select_delta_for_target(
+            "0.0.17",
+            PlatformTarget::WindowsX86_64,
+            &portable_target,
+            &full_win,
+            &non_inno_deltas
+        )
+        .is_some()
+    );
+    // Delta not smaller than full package is rejected.
+    let mut oversized = deltas;
+    oversized[0].size = 30_000_000;
+    assert!(
+        select_delta_for_target(
+            "0.0.17",
+            PlatformTarget::MacosArm64,
+            &mac_target,
+            &full_mac,
+            &oversized
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatch() {
+    use super::manifest::LatestManifestDelta;
+    use super::{
+        DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, DeltaTargetKind,
+        compute_canonical_tree_sha256,
+    };
+
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    wait_for_app_updater_idle();
+
+    let dir = TestDir::new("delta-e2e");
+    let installed_dir = dir.join("installed");
+    std::fs::create_dir_all(installed_dir.join("compliance")).unwrap();
+
+    // Base v0.0.17 files on disk (large unchanged DLL so full ZIP > delta ZIP).
+    let unchanged_dll: Vec<u8> = (0..65_536u32)
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
+    let old_exe: Vec<u8> = {
+        let mut v = b"MZ\x90\x00".to_vec();
+        v.extend((0..4096u32).map(|i| ((i * 31 + 7) & 0xFF) as u8));
+        v
+    };
+    let mut new_exe = old_exe.clone();
+    new_exe[100] = new_exe[100].wrapping_add(17);
+    new_exe[512] = new_exe[512].wrapping_add(42);
+    new_exe.extend_from_slice(b"-v0.0.18-tail");
+    let new_notice = b"Iris 0.0.18 compliance notice\n";
+
+    std::fs::write(installed_dir.join("iris.exe"), &old_exe).unwrap();
+    std::fs::write(installed_dir.join("libmpv-2.dll"), &unchanged_dll).unwrap();
+    std::fs::write(installed_dir.join("obsolete.dll"), b"old-dll").unwrap();
+    std::fs::write(installed_dir.join("compliance/notice.txt"), b"old notice").unwrap();
+
+    // Build full portable ZIP (v0.0.18).
+    let full_zip_bytes = {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            w.start_file("Iris/iris.exe", opts).unwrap();
+            w.write_all(&new_exe).unwrap();
+            w.start_file("Iris/libmpv-2.dll", opts).unwrap();
+            w.write_all(&unchanged_dll).unwrap();
+            w.start_file("Iris/compliance/notice.txt", opts).unwrap();
+            w.write_all(new_notice).unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    };
+
+    // Build delta ZIP (v0.0.17 -> v0.0.18): copy libmpv-2.dll, patch iris.exe, replace notice.txt, delete obsolete.dll.
+    let diff_bytes: Vec<u8> = old_exe
+        .iter()
+        .zip(new_exe.iter())
+        .map(|(&o, &n)| n.wrapping_sub(o))
+        .collect();
+    let extra_bytes = &new_exe[old_exe.len()..];
+    let mut ctrl_bytes = Vec::new();
+    ctrl_bytes.extend_from_slice(&0u32.to_le_bytes());
+    ctrl_bytes.extend_from_slice(&(old_exe.len() as u32).to_le_bytes());
+    ctrl_bytes.extend_from_slice(&0i64.to_le_bytes());
+    ctrl_bytes.extend_from_slice(&(extra_bytes.len() as u32).to_le_bytes());
+    ctrl_bytes.extend_from_slice(&0u32.to_le_bytes());
+    ctrl_bytes.extend_from_slice(&0i64.to_le_bytes());
+
+    let delta_doc = DeltaManifestDoc {
+        schema: DELTA_MANIFEST_SCHEMA,
+        from_version: "0.0.17".into(),
+        to_version: "0.0.18".into(),
+        platform: "windows-x86_64".into(),
+        root_dir: "Iris".into(),
+        entries: vec![
+            DeltaEntry::Copy {
+                path: "libmpv-2.dll".into(),
+                sha256: hex_sha256(&unchanged_dll),
+                size: unchanged_dll.len() as u64,
+                mode: None,
+            },
+            DeltaEntry::Patch {
+                path: "iris.exe".into(),
+                base_sha256: hex_sha256(&old_exe),
+                target_sha256: hex_sha256(&new_exe),
+                target_size: new_exe.len() as u64,
+                mode: None,
+                patch_id: "0".into(),
+            },
+            DeltaEntry::Replace {
+                path: "compliance/notice.txt".into(),
+                sha256: hex_sha256(new_notice),
+                size: new_notice.len() as u64,
+                mode: None,
+                blob_id: "0".into(),
+            },
+        ],
+        deleted: vec!["obsolete.dll".into()],
+    };
+    let tree_sha = compute_canonical_tree_sha256(&delta_doc).unwrap();
+    let delta_zip_bytes = {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("delta-manifest.json", opts).unwrap();
+            w.write_all(&serde_json::to_vec(&delta_doc).unwrap())
+                .unwrap();
+            w.start_file("patches/0.ctrl", opts).unwrap();
+            w.write_all(&ctrl_bytes).unwrap();
+            w.start_file("patches/0.diff", opts).unwrap();
+            w.write_all(&diff_bytes).unwrap();
+            w.start_file("patches/0.extra", opts).unwrap();
+            w.write_all(extra_bytes).unwrap();
+            w.start_file("blobs/0", opts).unwrap();
+            w.write_all(new_notice).unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    };
+    assert!(delta_zip_bytes.len() < full_zip_bytes.len());
+
+    let key = test_signing_key();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let manifest_bytes = serde_json::to_vec(&LatestManifestDoc {
+        schema: 1,
+        version: "0.0.18".into(),
+        tag: "v0.0.18".into(),
+        html_url: format!("{base}/releases/v0.0.18"),
+        published_at: Some("2026-12-07T04:00:00Z".into()),
+        notes: "Delta test".into(),
+        assets: vec![LatestManifestAsset {
+            name: "Iris-0.0.18-windows-x86_64.zip".into(),
+            url: format!("{base}/download/Iris-0.0.18-windows-x86_64.zip"),
+            sha256: hex_sha256(&full_zip_bytes),
+            size: Some(full_zip_bytes.len() as u64),
+        }],
+        deltas: vec![LatestManifestDelta {
+            from_version: "0.0.17".into(),
+            platform: "windows-x86_64".into(),
+            target_kind: DeltaTargetKind::WindowsDir,
+            inno_compatible: true,
+            name: "Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
+            url: format!("{base}/download/Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip"),
+            sha256: hex_sha256(&delta_zip_bytes),
+            size: delta_zip_bytes.len() as u64,
+            full_size: Some(full_zip_bytes.len() as u64),
+            target_tree_sha256: tree_sha,
+        }],
+    })
+    .unwrap();
+    let sig_bytes = sign_manifest(&key, &manifest_bytes);
+
+    let routes: Vec<(String, Vec<u8>)> = vec![
+        ("/latest.json.sig".into(), sig_bytes),
+        ("/latest.json".into(), manifest_bytes),
+        (
+            "/download/Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
+            delta_zip_bytes,
+        ),
+        (
+            "/download/Iris-0.0.18-windows-x86_64.zip".into(),
+            full_zip_bytes,
+        ),
+    ];
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 2048];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    // Subtest A: Happy-path incremental reconstruction.
+    let updates_delta = dir.join("updates-delta");
+    let cfg = UpdaterConfig {
+        current_version: "0.0.17".into(),
+        latest_json_url: format!("{base}/latest.json"),
+        github_api_latest_url: String::new(),
+        updates_root: Some(updates_delta.clone()),
+        install_target: InstallTargetKind::WindowsPortableDir {
+            app_dir: installed_dir.clone(),
+            exe_path: installed_dir.join("iris.exe"),
+        },
+        platform_target: Some(PlatformTarget::WindowsX86_64),
+        allow_loopback_http: true,
+        manifest_keys: vec![public_key(&key)],
+    };
+    let (handle, mut rx) = UpdaterHandle::new(cfg.clone());
+    assert!(handle.start_check(true, true));
+    let state = wait_for_terminal_state(&mut rx);
+    match state {
+        UpdaterState::ReadyToRestart { staged, .. } => {
+            assert!(staged.used_delta);
+            assert_eq!(staged.kind, TargetAssetKind::WindowsDirDelta);
+            assert_eq!(staged.deleted_rel_paths, vec!["obsolete.dll"]);
+            assert_eq!(
+                std::fs::read(staged.payload_path.join("iris.exe")).unwrap(),
+                new_exe
+            );
+            assert_eq!(
+                std::fs::read(staged.payload_path.join("libmpv-2.dll")).unwrap(),
+                unchanged_dll
+            );
+            assert_eq!(
+                std::fs::read(staged.payload_path.join("compliance/notice.txt")).unwrap(),
+                new_notice
+            );
+            assert_eq!(
+                std::fs::read_to_string(staged.staging_dir.join("delete-list.txt"))
+                    .unwrap()
+                    .trim(),
+                "obsolete.dll"
+            );
+        }
+        other => panic!("expected ReadyToRestart from delta, got {other:?}"),
+    }
+    wait_for_app_updater_idle();
+
+    // Subtest B: Tamper local installed base file -> delta fails SHA-256 and automatically falls back to full ZIP!
+    std::fs::write(installed_dir.join("libmpv-2.dll"), b"tampered-by-user").unwrap();
+    let updates_fallback = dir.join("updates-fallback");
+    let mut cfg_fallback = cfg;
+    cfg_fallback.updates_root = Some(updates_fallback);
+    let (handle2, mut rx2) = UpdaterHandle::new(cfg_fallback);
+    assert!(handle2.start_check(true, true));
+    let state2 = wait_for_terminal_state(&mut rx2);
+    match state2 {
+        UpdaterState::ReadyToRestart { staged, .. } => {
+            assert!(
+                !staged.used_delta,
+                "tampered base must fall back to full archive"
+            );
+            assert_eq!(staged.kind, TargetAssetKind::WindowsPortableZip);
+            assert_eq!(
+                std::fs::read(staged.payload_path.join("iris.exe")).unwrap(),
+                new_exe
+            );
+            assert_eq!(
+                std::fs::read(staged.payload_path.join("libmpv-2.dll")).unwrap(),
+                unchanged_dll
+            );
+        }
+        other => panic!("expected automatic fallback to ReadyToRestart, got {other:?}"),
+    }
+    wait_for_app_updater_idle();
+    drop(server);
+}
+
+#[test]
+fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatch() {
+    use super::delta::{DeltaReconstructExpectation, reconstruct_from_delta_zip};
+    use super::{
+        DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, compute_canonical_tree_sha256,
+    };
+
+    let dir = TestDir::new("delta-sec");
+    let base_dir = dir.join("base");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let payload = b"hello";
+    std::fs::write(base_dir.join("ok.bin"), payload).unwrap();
+
+    let make_zip = |name: &str, doc: &DeltaManifestDoc, blob: Option<(&str, &[u8])>| {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let mut w = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        w.start_file("delta-manifest.json", opts).unwrap();
+        w.write_all(&serde_json::to_vec(doc).unwrap()).unwrap();
+        if let Some((bname, data)) = blob {
+            w.start_file(bname, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+        path
+    };
+
+    // 1. Traversal path in entries rejected.
+    let bad_entry_doc = DeltaManifestDoc {
+        schema: DELTA_MANIFEST_SCHEMA,
+        from_version: "0.0.17".into(),
+        to_version: "0.0.18".into(),
+        platform: "windows-x86_64".into(),
+        root_dir: "Iris".into(),
+        entries: vec![DeltaEntry::Replace {
+            path: "../escape.exe".into(),
+            sha256: hex_sha256(payload),
+            size: payload.len() as u64,
+            mode: None,
+            blob_id: "0".into(),
+        }],
+        deleted: Vec::new(),
+    };
+    let z1 = make_zip("bad1.zip", &bad_entry_doc, Some(("blobs/0", payload)));
+    assert!(
+        reconstruct_from_delta_zip(
+            &z1,
+            &base_dir,
+            &dir.join("out1"),
+            &DeltaReconstructExpectation {
+                from_version: "0.0.17",
+                to_version: "0.0.18",
+                platform: "windows-x86_64",
+                root_dir: "Iris",
+                target_tree_sha256: &"0".repeat(64),
+            }
+        )
+        .is_err()
+    );
+
+    // 2. Deleting reserved Inno uninstaller rejected even with valid tree hash.
+    let del_unins_doc = DeltaManifestDoc {
+        schema: DELTA_MANIFEST_SCHEMA,
+        from_version: "0.0.17".into(),
+        to_version: "0.0.18".into(),
+        platform: "windows-x86_64".into(),
+        root_dir: "Iris".into(),
+        entries: vec![DeltaEntry::Copy {
+            path: "ok.bin".into(),
+            sha256: hex_sha256(payload),
+            size: payload.len() as u64,
+            mode: None,
+        }],
+        deleted: vec!["unins000.exe".into()],
+    };
+    let tree = compute_canonical_tree_sha256(&del_unins_doc).unwrap();
+    let z2 = make_zip("bad2.zip", &del_unins_doc, None);
+    assert!(
+        reconstruct_from_delta_zip(
+            &z2,
+            &base_dir,
+            &dir.join("out2"),
+            &DeltaReconstructExpectation {
+                from_version: "0.0.17",
+                to_version: "0.0.18",
+                platform: "windows-x86_64",
+                root_dir: "Iris",
+                target_tree_sha256: &tree,
+            }
+        )
+        .is_err()
+    );
+
+    // 3. Wrong target_tree_sha256 rejected fail-closed.
+    let good_doc = DeltaManifestDoc {
+        deleted: Vec::new(),
+        ..del_unins_doc
+    };
+    let z3 = make_zip("bad3.zip", &good_doc, None);
+    assert!(
+        reconstruct_from_delta_zip(
+            &z3,
+            &base_dir,
+            &dir.join("out3"),
+            &DeltaReconstructExpectation {
+                from_version: "0.0.17",
+                to_version: "0.0.18",
+                platform: "windows-x86_64",
+                root_dir: "Iris",
+                target_tree_sha256: &"f".repeat(64),
+            }
+        )
+        .is_err()
+    );
 }

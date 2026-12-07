@@ -377,18 +377,32 @@ impl UpdaterController {
             }
             UpdaterState::ReadyToRestart {
                 info,
+                staged,
                 can_replace_in_place,
                 ..
             } => {
                 let ver = &info.version;
                 let msg = if *can_replace_in_place {
-                    match loc {
-                        UiLocale::ZhHans => {
-                            format!("新版本 v{ver} 已准备就绪，点击标题栏即可重启完成更新")
+                    if staged.used_delta {
+                        match loc {
+                            UiLocale::ZhHans => {
+                                format!(
+                                    "新版本 v{ver} 已通过增量更新准备就绪，点击标题栏即可重启完成更新"
+                                )
+                            }
+                            UiLocale::En => format!(
+                                "Version v{ver} is ready via incremental update — click the titlebar to restart"
+                            ),
                         }
-                        UiLocale::En => format!(
-                            "Version v{ver} is ready — click the titlebar to restart and update"
-                        ),
+                    } else {
+                        match loc {
+                            UiLocale::ZhHans => {
+                                format!("新版本 v{ver} 已准备就绪，点击标题栏即可重启完成更新")
+                            }
+                            UiLocale::En => format!(
+                                "Version v{ver} is ready — click the titlebar to restart and update"
+                            ),
+                        }
                     }
                 } else {
                     match loc {
@@ -551,6 +565,7 @@ mod tests {
             notes: String::new(),
             published_at: None,
             asset: None,
+            delta: None,
         };
         let staged = StagedUpdate {
             version: "0.0.5".into(),
@@ -559,6 +574,8 @@ mod tests {
             kind: TargetAssetKind::MacAppZip,
             staging_dir: PathBuf::from("/tmp/iris-upd-v0.0.5"),
             payload_path: PathBuf::from("/tmp/iris-upd-v0.0.5/extracted/Iris.app"),
+            used_delta: false,
+            deleted_rel_paths: Vec::new(),
         };
         // Background check transitions that never appear in the titlebar must not trigger titlebar repaints.
         let hidden = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
@@ -616,9 +633,11 @@ mod tests {
                 notes: String::new(),
                 published_at: None,
                 asset: None,
+                delta: None,
             },
             downloaded_bytes: 512,
             total_bytes: Some(1024),
+            is_delta: false,
         }));
         assert!(delta.state_changed);
         assert!(delta.titlebar_visible_changed);

@@ -14,8 +14,8 @@ use url::{Host, Url};
 
 use super::signature::verify_manifest_signature;
 use super::{
-    InstallTargetKind, ReleaseAssetSpec, ReleaseUpdateInfo, TargetAssetKind, UpdaterConfig,
-    parse_semver,
+    DeltaTargetKind, InstallTargetKind, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo,
+    TargetAssetKind, UpdaterConfig, parse_semver, probe_dir_writable,
 };
 
 pub const DEFAULT_LATEST_JSON_URL: &str =
@@ -69,6 +69,8 @@ pub struct LatestManifestDoc {
     pub notes: String,
     #[serde(default)]
     pub assets: Vec<LatestManifestAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<LatestManifestDelta>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +80,22 @@ pub struct LatestManifestAsset {
     pub sha256: String,
     #[serde(default)]
     pub size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LatestManifestDelta {
+    pub from_version: String,
+    pub platform: String,
+    pub target_kind: DeltaTargetKind,
+    #[serde(default)]
+    pub inno_compatible: bool,
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub full_size: Option<u64>,
+    pub target_tree_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -223,8 +241,42 @@ fn parse_manifest_release_info(
         }
     }
 
+    let mut verified_deltas = Vec::with_capacity(doc.deltas.len());
+    for item in doc.deltas {
+        if let (Ok(delta_url), Some(sha256), Some(tree_sha256)) = (
+            parse_trusted_update_url(&item.url, config.allow_loopback_http),
+            normalize_sha256_hex(&item.sha256),
+            normalize_sha256_hex(&item.target_tree_sha256),
+        ) && item.size > 0
+        {
+            verified_deltas.push(LatestManifestDelta {
+                from_version: item.from_version,
+                platform: item.platform,
+                target_kind: item.target_kind,
+                inno_compatible: item.inno_compatible,
+                name: item.name,
+                url: delta_url.to_string(),
+                sha256,
+                size: item.size,
+                full_size: item.full_size,
+                target_tree_sha256: tree_sha256,
+            });
+        }
+    }
+
     let selected = config.platform_target.filter(|_| signed).and_then(|pt| {
         select_asset_for_target(&version, pt, &config.install_target, &verified_assets)
+    });
+    let selected_delta = config.platform_target.filter(|_| signed).and_then(|pt| {
+        selected.as_ref().and_then(|full| {
+            select_delta_for_target(
+                &config.current_version,
+                pt,
+                &config.install_target,
+                full,
+                &verified_deltas,
+            )
+        })
     });
 
     Ok(ReleaseUpdateInfo {
@@ -234,6 +286,7 @@ fn parse_manifest_release_info(
         notes: doc.notes,
         published_at: doc.published_at,
         asset: selected,
+        delta: selected_delta,
     })
 }
 
@@ -302,6 +355,7 @@ fn fetch_from_github_api(
         notes: rel.body.unwrap_or_default(),
         published_at: rel.published_at,
         asset: None,
+        delta: None,
     })
 }
 
@@ -393,6 +447,71 @@ pub fn select_asset_for_target(
         }
     }
     None
+}
+
+/// Selects a signed incremental `.delta.zip` matching `(current_version, platform, install_target)`
+/// when it is strictly smaller than `full_asset` and safe to apply in place.
+pub fn select_delta_for_target(
+    current_version: &str,
+    platform: PlatformTarget,
+    install_target: &InstallTargetKind,
+    full_asset: &ReleaseAssetSpec,
+    deltas: &[LatestManifestDelta],
+) -> Option<ReleaseDeltaSpec> {
+    let cur_sem = parse_semver(current_version)?;
+    let slug = platform.slug();
+    let expected_kind = match (platform, install_target) {
+        (
+            PlatformTarget::MacosArm64 | PlatformTarget::MacosX86_64,
+            InstallTargetKind::MacAppBundle { .. },
+        ) => DeltaTargetKind::MacAppZip,
+        (PlatformTarget::WindowsX86_64, InstallTargetKind::WindowsPortableDir { .. }) => {
+            DeltaTargetKind::WindowsDir
+        }
+        (
+            PlatformTarget::WindowsX86_64,
+            InstallTargetKind::WindowsInnoInstaller { app_dir, .. },
+        ) => {
+            if !probe_dir_writable(app_dir) {
+                return None;
+            }
+            DeltaTargetKind::WindowsDir
+        }
+        _ => return None,
+    };
+    let require_inno_compat = matches!(
+        install_target,
+        InstallTargetKind::WindowsInnoInstaller { .. }
+    );
+
+    deltas.iter().find_map(|d| {
+        if parse_semver(&d.from_version)? != cur_sem {
+            return None;
+        }
+        if d.platform != slug || d.target_kind != expected_kind {
+            return None;
+        }
+        if require_inno_compat && !d.inno_compatible {
+            return None;
+        }
+        if d.size == 0 || full_asset.size.is_some_and(|full| d.size >= full) {
+            return None;
+        }
+        let sha256 = normalize_sha256_hex(&d.sha256)?;
+        let target_tree_sha256 = normalize_sha256_hex(&d.target_tree_sha256)?;
+        Some(ReleaseDeltaSpec {
+            from_version: cur_sem.to_string(),
+            platform: d.platform.clone(),
+            target_kind: d.target_kind,
+            inno_compatible: d.inno_compatible,
+            name: d.name.clone(),
+            url: d.url.clone(),
+            sha256,
+            size: d.size,
+            full_size: d.full_size.or(full_asset.size),
+            target_tree_sha256,
+        })
+    })
 }
 
 fn fetch_bounded_bytes(

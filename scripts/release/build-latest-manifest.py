@@ -15,7 +15,7 @@ CLIENT_BINARY_SUFFIXES = (".zip", "-setup.exe", ".dmg")
 
 
 def is_client_binary_asset(name: str) -> bool:
-    if not name.startswith("Iris-") or name.endswith(".build-manifest.json"):
+    if not name.startswith("Iris-") or name.endswith(".build-manifest.json") or name.endswith(".delta.zip"):
         return False
     return any(name.endswith(suffix) for suffix in CLIENT_BINARY_SUFFIXES)
 
@@ -26,6 +26,7 @@ def build_latest_manifest(
     repo: str,
     version: str,
     notes: str = "",
+    deltas: list[dict] | None = None,
 ) -> dict:
     clean_ver = version.strip().removeprefix("v")
     if not SEMVER_RE.fullmatch(clean_ver):
@@ -37,6 +38,7 @@ def build_latest_manifest(
     tag = f"v{clean_ver}"
     assets = []
     seen = set()
+    all_sums: dict[str, str] = {}
 
     for raw_line in sums_file.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -49,6 +51,7 @@ def build_latest_manifest(
         filename = parts[1].strip().lstrip("*")
         if not HEX64_RE.fullmatch(digest):
             raise ValueError(f"Malformed SHA-256 digest in {sums_file}: {digest!r}")
+        all_sums[filename] = digest
         if not is_client_binary_asset(filename) or filename in seen:
             continue
         file_path = assets_dir / filename
@@ -72,7 +75,52 @@ def build_latest_manifest(
         raise ValueError("No client binary packages (.zip / -setup.exe / .dmg) found for latest.json")
 
     assets.sort(key=lambda item: item["name"])
-    return {
+    verified_deltas = []
+    if deltas:
+        seen_deltas = set()
+        for item in deltas:
+            name = str(item["name"])
+            if not name.startswith("Iris-") or not name.endswith(".delta.zip") or name in seen_deltas:
+                raise ValueError(f"Invalid or duplicate delta filename: {name!r}")
+            from_ver = str(item["from_version"]).strip().removeprefix("v")
+            if not SEMVER_RE.fullmatch(from_ver):
+                raise ValueError(f"Invalid delta from_version: {from_ver!r}")
+            platform = str(item["platform"])
+            target_kind = str(item["target_kind"])
+            if target_kind not in ("mac_app_zip", "windows_dir"):
+                raise ValueError(f"Invalid delta target_kind: {target_kind!r}")
+            tree_sha = str(item["target_tree_sha256"]).strip().lower()
+            if not HEX64_RE.fullmatch(tree_sha):
+                raise ValueError(f"Invalid delta target_tree_sha256 for {name}: {tree_sha!r}")
+            file_path = assets_dir / name
+            if not file_path.is_file():
+                raise FileNotFoundError(f"Delta archive missing on disk: {file_path}")
+            with file_path.open("rb") as fh:
+                actual = hashlib.file_digest(fh, "sha256").hexdigest()
+            declared_sha = str(item["sha256"]).strip().lower()
+            if actual != declared_sha or all_sums.get(name) != actual:
+                raise ValueError(f"Delta SHA-256 mismatch for {name}")
+            actual_size = file_path.stat().st_size
+            if actual_size <= 0 or actual_size != int(item["size"]):
+                raise ValueError(f"Delta size mismatch for {name}")
+            seen_deltas.add(name)
+            entry = {
+                "from_version": from_ver,
+                "platform": platform,
+                "target_kind": target_kind,
+                "inno_compatible": bool(item.get("inno_compatible", False)),
+                "name": name,
+                "url": f"https://github.com/{clean_repo}/releases/download/{tag}/{name}",
+                "sha256": actual,
+                "size": actual_size,
+                "target_tree_sha256": tree_sha,
+            }
+            if item.get("full_size") is not None:
+                entry["full_size"] = int(item["full_size"])
+            verified_deltas.append(entry)
+        verified_deltas.sort(key=lambda item: item["name"])
+
+    doc = {
         "schema": 1,
         "version": clean_ver,
         "tag": tag,
@@ -80,6 +128,9 @@ def build_latest_manifest(
         "notes": notes.strip(),
         "assets": assets,
     }
+    if verified_deltas:
+        doc["deltas"] = verified_deltas
+    return doc
 
 
 def main():
@@ -89,16 +140,19 @@ def main():
     parser.add_argument("--repo", required=True, help="GitHub owner/repo slug")
     parser.add_argument("--version", required=True, help="Release version X.Y.Z")
     parser.add_argument("--notes-file", type=Path, default=None)
+    parser.add_argument("--deltas-file", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
     notes = args.notes_file.read_text(encoding="utf-8") if args.notes_file else ""
+    deltas = json.loads(args.deltas_file.read_text(encoding="utf-8")) if args.deltas_file else None
     doc = build_latest_manifest(
         assets_dir=args.assets_dir.resolve(),
         sums_file=args.sums_file.resolve(),
         repo=args.repo,
         version=args.version,
         notes=notes,
+        deltas=deltas,
     )
     args.output.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 

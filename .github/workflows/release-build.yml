@@ -372,6 +372,7 @@ jobs:
             "Iris-${IRIS_VERSION}-macos-x86_64.dmg"
             "Iris-${IRIS_VERSION}-macos-x86_64.zip"
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
+            "Iris-${IRIS_VERSION}-windows-x86_64.zip"
           )
           EXPECTED_SOURCES=(
             "Iris-${IRIS_VERSION}-macos-arm64.corresponding-source.tar.gz"
@@ -412,8 +413,8 @@ jobs:
             echo "### Multi-Platform Packages"
             echo "- **macOS Apple Silicon (ARM64)**: \`Iris-${IRIS_VERSION}-macos-arm64.dmg\` (Installer) / \`Iris-${IRIS_VERSION}-macos-arm64.zip\` (In-app updater)"
             echo "- **macOS Intel (x86_64)**: \`Iris-${IRIS_VERSION}-macos-x86_64.dmg\` (Installer) / \`Iris-${IRIS_VERSION}-macos-x86_64.zip\` (In-app updater)"
-            echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-setup.exe\` (Installer)"
-            echo "- **Signed Update Manifest**: \`latest.json\` + \`latest.json.sig\` (Ed25519 signature & SHA-256 digests)"
+            echo "- **Windows x64**: \`Iris-${IRIS_VERSION}-windows-x86_64-setup.exe\` (Installer) / \`Iris-${IRIS_VERSION}-windows-x86_64.zip\` (Portable)"
+            echo "- **Signed Update Manifest**: \`latest.json\` + \`latest.json.sig\` (Ed25519 signature, SHA-256 digests & verified incremental \`.delta.zip\` updates)"
             echo ""
             echo "Corresponding source archives for each target (\`*.corresponding-source.tar.gz\` for the LGPL media libraries, \`*.rust-corresponding-source.tar.gz\`, \`*.iris-corresponding-source.tar.gz\`) are attached to this release. Third-party license notices, pinned upstream media revisions (\`sources.lock.json\`), build metadata, and the source archive digests (\`CORRESPONDING-SOURCE.txt\`) are embedded in each package's \`compliance/\` directory; full reproducible build recipes live in \`scripts/release/\` at tag \`${TAG}\`."
             if [[ "$IRIS_MODE" == "local" ]]; then
@@ -422,12 +423,24 @@ jobs:
               echo "> 当前发行包为无付费代码签名构建（macOS 采用 Ad-hoc 签名）。macOS 首次拖入 \`/Applications\` 打开若提示未验证开发者，请执行：\`xattr -cr /Applications/Iris.app\`（后续应用内自动更新会自动清除隔离属性，无需再次执行）。"
             fi
           } > "$NOTES"
+          DELTAS_META="$RUNNER_TEMP/deltas-meta.json"
+          python3 -B scripts/release/build-delta.py release \
+            --repo "$GITHUB_REPOSITORY" \
+            --version "$IRIS_VERSION" \
+            --assets-dir "$ASSETS" \
+            --sums-file "$SUMS" \
+            --output-meta "$DELTAS_META"
+          (
+            cd "$ASSETS"
+            sha256sum -c "$SUMS"
+          )
           python3 -B scripts/release/build-latest-manifest.py \
             --assets-dir "$ASSETS" \
             --sums-file "$SUMS" \
             --repo "$GITHUB_REPOSITORY" \
             --version "$IRIS_VERSION" \
             --notes-file "$NOTES" \
+            --deltas-file "$DELTAS_META" \
             --output "$ASSETS/latest.json"
       - name: Sign latest.json update manifest
         shell: bash
@@ -456,6 +469,7 @@ jobs:
             "Iris-${IRIS_VERSION}-macos-x86_64.dmg"
             "Iris-${IRIS_VERSION}-macos-x86_64.zip"
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
+            "Iris-${IRIS_VERSION}-windows-x86_64.zip"
             "Iris-${IRIS_VERSION}-macos-arm64.corresponding-source.tar.gz"
             "Iris-${IRIS_VERSION}-macos-arm64.rust-corresponding-source.tar.gz"
             "Iris-${IRIS_VERSION}-macos-arm64.iris-corresponding-source.tar.gz"
@@ -468,6 +482,9 @@ jobs:
             "latest.json"
             "latest.json.sig"
           )
+          while IFS= read -r delta_name; do
+            [[ -n "$delta_name" ]] && EXPECTED_ASSETS+=("$delta_name")
+          done < <(python3 -c 'import json, sys; print("\n".join(item["name"] for item in json.load(open(sys.argv[1], encoding="utf-8"))))' "$RUNNER_TEMP/deltas-meta.json")
           ACTUAL_ASSETS="$(LC_ALL=C ls -1A "$ASSETS" | LC_ALL=C sort)"
           EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_ASSETS[@]}" | LC_ALL=C sort)"
           if [[ "$ACTUAL_ASSETS" != "$EXPECTED_LIST" ]]; then

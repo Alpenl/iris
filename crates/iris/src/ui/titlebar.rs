@@ -897,6 +897,7 @@ pub(in crate::ui) fn render_update_pill_for(
             info,
             downloaded_bytes,
             total_bytes,
+            is_delta,
         } => {
             let label = if let Some(total) = total_bytes.filter(|&tot| tot > 0) {
                 let pct = (downloaded_bytes.saturating_mul(100) / total).min(100);
@@ -914,10 +915,17 @@ pub(in crate::ui) fn render_update_pill_for(
                 "win-upd-dl",
                 Icon::Refresh,
                 label,
-                loc.pick(
-                    "正在后台下载并校验更新包，点击查看进度",
-                    "Downloading and verifying update — click for details",
-                ),
+                if *is_delta {
+                    loc.pick(
+                        "正在后台下载并校验增量更新包，点击查看进度",
+                        "Downloading and verifying incremental update — click for details",
+                    )
+                } else {
+                    loc.pick(
+                        "正在后台下载并校验更新包，点击查看进度",
+                        "Downloading and verifying update — click for details",
+                    )
+                },
                 false,
                 PillAction::OpenSettings,
             )

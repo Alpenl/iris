@@ -59,7 +59,34 @@ pub(in crate::ui) const fn update_recheck_btn(loc: UiLocale) -> &'static str {
     loc.pick("重新检查", "Check Again")
 }
 
-pub(in crate::ui) fn update_available_download_desc(loc: UiLocale, ver: &str) -> String {
+pub(in crate::ui) fn update_available_download_desc(
+    loc: UiLocale,
+    ver: &str,
+    delta_bytes: Option<u64>,
+    full_bytes: Option<u64>,
+) -> String {
+    if let Some(delta_sz) = delta_bytes.filter(|&sz| sz > 0) {
+        let delta_mib = delta_sz as f64 / (1024.0 * 1024.0);
+        if let Some(full_sz) = full_bytes.filter(|&sz| sz > delta_sz) {
+            let full_mib = full_sz as f64 / (1024.0 * 1024.0);
+            return match loc {
+                UiLocale::ZhHans => format!(
+                    "发现新版本 v{ver}（增量更新 {delta_mib:.1} MiB，原包 {full_mib:.1} MiB），点击右侧按钮后台下载"
+                ),
+                UiLocale::En => format!(
+                    "Version v{ver} is available (incremental {delta_mib:.1} MiB vs {full_mib:.1} MiB full). Click to download in the background."
+                ),
+            };
+        }
+        return match loc {
+            UiLocale::ZhHans => {
+                format!("发现新版本 v{ver}（增量更新 {delta_mib:.1} MiB），点击右侧按钮后台下载")
+            }
+            UiLocale::En => format!(
+                "Version v{ver} is available (incremental {delta_mib:.1} MiB). Click to download in the background."
+            ),
+        };
+    }
     match loc {
         UiLocale::ZhHans => format!("发现新版本 v{ver}，点击右侧按钮后台下载并校验更新包"),
         UiLocale::En => {
@@ -98,23 +125,40 @@ pub(in crate::ui) fn update_downloading_desc(
     ver: &str,
     downloaded: u64,
     total: Option<u64>,
+    is_delta: bool,
 ) -> String {
     let dl_mib = downloaded as f64 / (1024.0 * 1024.0);
     if let Some(tot) = total.filter(|&tot| tot > 0) {
         let tot_mib = tot as f64 / (1024.0 * 1024.0);
         let pct = (downloaded.saturating_mul(100) / tot).min(100);
-        match loc {
-            UiLocale::ZhHans => format!(
+        match (loc, is_delta) {
+            (UiLocale::ZhHans, true) => format!(
+                "正在后台下载增量更新 v{ver}（{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%），不打断当前播放…"
+            ),
+            (UiLocale::ZhHans, false) => format!(
                 "正在后台下载 v{ver}（{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%），不打断当前播放…"
             ),
-            UiLocale::En => format!(
+            (UiLocale::En, true) => format!(
+                "Downloading incremental update v{ver} ({dl_mib:.1} / {tot_mib:.1} MiB · {pct}%) without interrupting playback…"
+            ),
+            (UiLocale::En, false) => format!(
                 "Downloading v{ver} in background ({dl_mib:.1} / {tot_mib:.1} MiB · {pct}%) without interrupting playback…"
             ),
         }
     } else {
-        match loc {
-            UiLocale::ZhHans => format!("正在后台下载 v{ver}（已接收 {dl_mib:.1} MiB）…"),
-            UiLocale::En => format!("Downloading v{ver} in background ({dl_mib:.1} MiB received)…"),
+        match (loc, is_delta) {
+            (UiLocale::ZhHans, true) => {
+                format!("正在后台下载增量更新 v{ver}（已接收 {dl_mib:.1} MiB）…")
+            }
+            (UiLocale::ZhHans, false) => {
+                format!("正在后台下载 v{ver}（已接收 {dl_mib:.1} MiB）…")
+            }
+            (UiLocale::En, true) => {
+                format!("Downloading incremental update v{ver} ({dl_mib:.1} MiB received)…")
+            }
+            (UiLocale::En, false) => {
+                format!("Downloading v{ver} in background ({dl_mib:.1} MiB received)…")
+            }
         }
     }
 }
@@ -123,12 +167,24 @@ pub(in crate::ui) const fn update_downloading_btn(loc: UiLocale) -> &'static str
     loc.pick("下载中…", "Downloading…")
 }
 
-pub(in crate::ui) fn update_ready_restart_desc(loc: UiLocale, ver: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => {
+pub(in crate::ui) fn update_ready_restart_desc(
+    loc: UiLocale,
+    ver: &str,
+    used_delta: bool,
+) -> String {
+    match (loc, used_delta) {
+        (UiLocale::ZhHans, true) => {
+            format!("新版本 v{ver} 已通过增量更新校验就绪，重启即可自动完成替换")
+        }
+        (UiLocale::ZhHans, false) => {
             format!("新版本 v{ver} 已通过 SHA-256 校验并解压就绪，重启即可自动完成替换")
         }
-        UiLocale::En => {
+        (UiLocale::En, true) => {
+            format!(
+                "Version v{ver} is verified via incremental update and ready. Restart to apply automatically."
+            )
+        }
+        (UiLocale::En, false) => {
             format!(
                 "Version v{ver} is verified (SHA-256) and unpacked. Restart to apply automatically."
             )
