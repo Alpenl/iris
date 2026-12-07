@@ -2052,6 +2052,91 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                     deltas=[meta],
                 )
 
+    def test_check_inno_script_unchanged_normalizes_crlf_and_detects_real_edits(self):
+        delta_mod = self._load("build-delta.py")
+        local_bytes = (RELEASE_DIR / "windows-installer.iss").read_bytes()
+        lf_bytes = local_bytes.replace(b"\r\n", b"\n")
+        encoded_lf = base64.b64encode(lf_bytes).decode("ascii")
+        encoded_modified = base64.b64encode(lf_bytes + b"\n; changed\n").decode("ascii")
+
+        with unittest.mock.patch.object(
+            delta_mod,
+            "_gh_json",
+            return_value={"encoding": "base64", "content": encoded_lf},
+        ):
+            self.assertTrue(delta_mod._check_inno_script_unchanged("Alpenl/iris", "v0.0.18"))
+
+        with unittest.mock.patch.object(
+            delta_mod,
+            "_gh_json",
+            return_value={"encoding": "base64", "content": encoded_modified},
+        ):
+            self.assertFalse(delta_mod._check_inno_script_unchanged("Alpenl/iris", "v0.0.18"))
+
+    def test_create_macos_dmg_retries_resource_busy_and_fails_fast_on_other_errors(self):
+        pkg_mod = self._load("package.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            dmg = root / "Iris-0.0.19-macos-x86_64.dmg"
+
+            # 1. Transient Resource busy succeeds on attempt 3 after cleaning partial DMG.
+            attempts = 0
+            sleeps = []
+
+            def flaky_runner(cmd):
+                nonlocal attempts
+                attempts += 1
+                if attempts < 3:
+                    dmg.write_bytes(b"partial")
+                    raise subprocess.CalledProcessError(
+                        1, cmd, output="hdiutil: create failed - Resource busy\n"
+                    )
+                self.assertFalse(dmg.exists(), "partial DMG must be removed before retry")
+                dmg.write_bytes(b"valid-dmg")
+
+            pkg_mod.create_macos_dmg(stage, dmg, runner=flaky_runner, sleeper=sleeps.append)
+            self.assertEqual(attempts, 3)
+            self.assertEqual(sleeps, [2.0, 5.0])
+            self.assertEqual(dmg.read_bytes(), b"valid-dmg")
+
+            # 2. Non-busy errors fail fast on attempt 1 with zero sleep.
+            non_busy_calls = 0
+            non_busy_sleeps = []
+
+            def hard_fail_runner(cmd):
+                nonlocal non_busy_calls
+                non_busy_calls += 1
+                raise subprocess.CalledProcessError(
+                    1, cmd, output="hdiutil: create failed - No space left on device\n"
+                )
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                pkg_mod.create_macos_dmg(
+                    stage, dmg, runner=hard_fail_runner, sleeper=non_busy_sleeps.append
+                )
+            self.assertEqual(non_busy_calls, 1)
+            self.assertEqual(non_busy_sleeps, [])
+
+            # 3. Exhausting all retries propagates the busy error.
+            exhaust_calls = 0
+            exhaust_sleeps = []
+
+            def always_busy_runner(cmd):
+                nonlocal exhaust_calls
+                exhaust_calls += 1
+                raise subprocess.CalledProcessError(
+                    1, cmd, output="hdiutil: create failed - Resource busy\n"
+                )
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                pkg_mod.create_macos_dmg(
+                    stage, dmg, runner=always_busy_runner, sleeper=exhaust_sleeps.append
+                )
+            self.assertEqual(exhaust_calls, len(pkg_mod.DMG_CREATE_RETRY_DELAYS) + 1)
+            self.assertEqual(exhaust_sleeps, list(pkg_mod.DMG_CREATE_RETRY_DELAYS))
+
 
 class ReleaseGateScriptTests(unittest.TestCase):
     SHA = "a1b88dc4f79d8840ee41cf89da74800abd6b4017"

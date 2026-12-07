@@ -462,6 +462,12 @@ def _gh_json(args: list[str]) -> object:
     return json.loads(res.stdout)
 
 
+def _normalize_text_newlines(data: bytes) -> bytes:
+    """Normalize CRLF/CR to LF so Git blob vs working-tree checkout EOL settings
+    (e.g. `.gitattributes` `*.iss text eol=crlf`) do not cause false mismatches."""
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def _check_inno_script_unchanged(repo: str, prev_tag: str) -> bool:
     local_iss = ROOT / "scripts/release/windows-installer.iss"
     if not local_iss.is_file():
@@ -471,7 +477,7 @@ def _check_inno_script_unchanged(repo: str, prev_tag: str) -> bool:
         if not isinstance(resp, dict) or resp.get("encoding") != "base64":
             return False
         prior_bytes = base64.b64decode(resp["content"])
-        return prior_bytes == local_iss.read_bytes()
+        return _normalize_text_newlines(prior_bytes) == _normalize_text_newlines(local_iss.read_bytes())
     except Exception as err:
         print(f"warning: could not compare windows-installer.iss against {prev_tag}: {err}", flush=True)
         return False
