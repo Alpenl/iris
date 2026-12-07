@@ -6,6 +6,7 @@
 mod backup;
 mod settings_ops;
 mod shortcuts;
+mod window_fit;
 
 use std::path::PathBuf;
 
@@ -16,6 +17,11 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, S
 pub use backup::BackupImportOutcome;
 pub use settings_ops::apply_appearance_reset_defaults;
 pub use shortcuts::ShortcutRecordOutcome;
+pub use window_fit::{
+    FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
+    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
+    effective_video_display_size, fit_video_viewport_size,
+};
 
 /// Domain change summary emitted by workbench settings and keymap commands.
 #[derive(Clone, Debug, Default, PartialEq)]

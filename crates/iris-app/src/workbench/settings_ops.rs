@@ -4,10 +4,10 @@
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
     AutoUpdateMode, ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
-    DEFAULT_UI_FONT_SCALE, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE,
-    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE,
-    MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings, Side,
-    SideButtonsMode, SubLang, VideoWheel, WheelAction,
+    DEFAULT_UI_FONT_SCALE, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH,
+    MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor,
+    PhotoDefault, Settings, Side, SideButtonsMode, SubLang, VideoWheel, WheelAction,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -32,6 +32,7 @@ fn sanitize_font_name(raw: &str) -> String {
 pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
     settings.chrome_style = ChromeStylePreference::Auto;
+    settings.fit_window_to_video = FitWindowToVideoPreference::Auto;
     settings.osd_anchor = OsdAnchor::TopCenter;
     settings.always_on_top = false;
     settings.ui_font_scale = DEFAULT_UI_FONT_SCALE;
@@ -54,6 +55,19 @@ impl WorkbenchController {
             return WorkbenchDomainChanges::empty();
         }
         self.settings.chrome_style = pref;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.fit_window_to_video` cleanly.
+    pub fn set_fit_window_to_video(
+        &mut self,
+        pref: FitWindowToVideoPreference,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.fit_window_to_video == pref {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.fit_window_to_video = pref;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }

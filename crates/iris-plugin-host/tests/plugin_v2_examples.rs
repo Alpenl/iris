@@ -227,6 +227,7 @@ fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession
             assert_eq!(shell.hide_dividers, Some(true));
             assert_eq!(shell.sidebar_entries, Some(SidebarEntryPlacement::Bottom));
             assert_eq!(shell.viewport_drag_window, Some(true));
+            assert_eq!(shell.fit_window_to_video, Some(true));
             assert_eq!(shell.dock_margin, Some(0.0));
         }
         other => panic!("unexpected theme example {other}"),

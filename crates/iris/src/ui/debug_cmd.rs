@@ -198,7 +198,7 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
     let s = input.shell;
     let minimal = s.chrome_style == ResolvedChromeStyle::Minimal;
     format!(
-        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"chrome_style_pref\":{},\"effective_chrome_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"minimal\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
+        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"chrome_style_pref\":{},\"effective_chrome_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"minimal\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
         json_escape(chrome_style_pref_str(input.chrome_style_pref)),
@@ -221,6 +221,7 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         json_escape(sidebar_entries_str(s.sidebar_entries)),
         input.sidebar_entries_visible,
         s.viewport_drag_window,
+        s.fit_window_to_video,
         input.effective_sidebar_width,
         json_opt_f32(s.floating_dock_max_width),
         json_opt_f32(s.dock_margin),
@@ -642,6 +643,7 @@ mod tests {
         assert!(min_json.contains("\"titlebar_hidden\":true"));
         assert!(min_json.contains("\"dock_mode\":\"bottom_hover\""));
         assert!(min_json.contains("\"hide_dividers\":true"));
+        assert!(min_json.contains("\"fit_window_to_video\":true"));
         assert!(min_json.contains("\"sidebar_entries_visible\":true"));
         assert!(min_json.contains("\"effective_sidebar_width\":240.00"));
         assert!(min_json.contains("\"app_menu\":{\"x\":6.00,\"y\":764.00"));

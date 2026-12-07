@@ -13,7 +13,8 @@ use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::player::Command;
 use iris_core::settings::{
-    AutoUpdateMode, ChromeStylePreference, Hwdec, OnEof, OsdAnchor, ResolvedChromeStyle, SubLang,
+    AutoUpdateMode, ChromeStylePreference, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor,
+    ResolvedChromeStyle, SubLang,
 };
 
 use super::AppModel;
@@ -50,6 +51,7 @@ pub struct EffectiveShellConfig {
     pub hide_dividers: bool,
     pub sidebar_entries: SidebarEntryPlacement,
     pub viewport_drag_window: bool,
+    pub fit_window_to_video: bool,
     /// Optional session-only sidebar width hint clamped to `160.0..=640.0`.
     pub sidebar_width: Option<f32>,
     /// Floating dock max width: `Some(0.0)` = full-width, `Some(420.0..=1600.0)` = custom cap, `None` = default.
@@ -69,6 +71,7 @@ impl EffectiveShellConfig {
                 hide_dividers: false,
                 sidebar_entries: SidebarEntryPlacement::Auto,
                 viewport_drag_window: false,
+                fit_window_to_video: false,
                 sidebar_width: None,
                 floating_dock_max_width: None,
                 dock_margin: None,
@@ -80,6 +83,7 @@ impl EffectiveShellConfig {
                 hide_dividers: false,
                 sidebar_entries: SidebarEntryPlacement::Auto,
                 viewport_drag_window: true,
+                fit_window_to_video: false,
                 sidebar_width: None,
                 floating_dock_max_width: None,
                 dock_margin: None,
@@ -91,6 +95,7 @@ impl EffectiveShellConfig {
                 hide_dividers: true,
                 sidebar_entries: SidebarEntryPlacement::Auto,
                 viewport_drag_window: true,
+                fit_window_to_video: true,
                 sidebar_width: None,
                 floating_dock_max_width: None,
                 dock_margin: None,
@@ -128,6 +133,9 @@ impl EffectiveShellConfig {
                     if let Some(viewport_drag_window) = shell.viewport_drag_window {
                         cfg.viewport_drag_window = viewport_drag_window;
                     }
+                    if let Some(fit_window_to_video) = shell.fit_window_to_video {
+                        cfg.fit_window_to_video = fit_window_to_video;
+                    }
                     cfg.sidebar_width = shell
                         .sidebar_width
                         .filter(|v| v.is_finite())
@@ -150,6 +158,15 @@ impl EffectiveShellConfig {
                 cfg
             }
         }
+    }
+
+    pub const fn with_fit_window_to_video(mut self, pref: FitWindowToVideoPreference) -> Self {
+        match pref {
+            FitWindowToVideoPreference::Auto => {}
+            FitWindowToVideoPreference::On => self.fit_window_to_video = true,
+            FitWindowToVideoPreference::Off => self.fit_window_to_video = false,
+        }
+        self
     }
 
     pub const fn shows_sidebar_entries(&self) -> bool {
@@ -219,6 +236,15 @@ impl<S> AppModel<S> {
     pub fn effective_shell_config(&self) -> EffectiveShellConfig {
         let theme = self.active_plugin_theme();
         EffectiveShellConfig::resolve(self.workbench.settings.chrome_style, theme.as_ref())
+            .with_fit_window_to_video(self.workbench.settings.fit_window_to_video)
+    }
+
+    /// Updates persisted `settings.fit_window_to_video` cleanly.
+    pub fn set_fit_window_to_video(
+        &mut self,
+        pref: FitWindowToVideoPreference,
+    ) -> WorkbenchDomainChanges {
+        self.workbench.set_fit_window_to_video(pref)
     }
 
     /// Returns the active OSD anchor directly from user settings (single source of truth).

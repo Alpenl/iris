@@ -238,6 +238,7 @@ struct WinPinchState {
     last_distance: Option<f64>,
     is_fullscreen: bool,
     restore_maximized: bool,
+    aspect_lock: Option<super::WindowAspectLock>,
 }
 
 static WIN_PINCH_STATES: LazyLock<Mutex<HashMap<isize, WinPinchState>>> =
@@ -296,6 +297,80 @@ unsafe extern "system" fn pinch_wndproc(
             mmi.ptMaxSize.y = (rc_work.bottom - rc_work.top) + frame * 2;
         }));
         return res;
+    }
+    if msg == WM_SIZING {
+        let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
+            if lparam.0 == 0 || IsZoomed(hwnd).as_bool() {
+                return false;
+            }
+            let Some(edge) = iris_app::ResizeEdge::from_win32_wmsz(wparam.0 as u32) else {
+                return false;
+            };
+            let (is_fullscreen, lock, fallback_scale) = {
+                let guard = WIN_PINCH_STATES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match guard.get(&key) {
+                    Some(st) => (st.is_fullscreen, st.aspect_lock, st.scale_factor),
+                    None => return false,
+                }
+            };
+            let Some(lock) = lock else {
+                return false;
+            };
+            if is_fullscreen || !lock.aspect.is_finite() || lock.aspect <= 0.0 {
+                return false;
+            }
+            let mut win_rc = RECT::default();
+            let mut cli_rc = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rc).is_err()
+                || GetClientRect(hwnd, &mut cli_rc).is_err()
+            {
+                return false;
+            }
+            let nc_w = (win_rc.right - win_rc.left) - (cli_rc.right - cli_rc.left);
+            let nc_h = (win_rc.bottom - win_rc.top) - (cli_rc.bottom - cli_rc.top);
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 {
+                dpi as f32 / 96.0
+            } else {
+                fallback_scale as f32
+            }
+            .max(0.5);
+            let chrome_w = lock.chrome_w.max(0.0);
+            let chrome_h = lock.chrome_h.max(0.0);
+            let chrome_px = (
+                (chrome_w * scale).round() as i32,
+                (chrome_h * scale).round() as i32,
+            );
+            let min_cli_w = iris_app::MIN_WINDOW_SIZE.0.max(if chrome_w > 0.5 {
+                chrome_w + 220.0
+            } else {
+                0.0
+            });
+            let min_outer_px = (
+                (min_cli_w * scale).round() as i32 + nc_w.max(0),
+                (iris_app::MIN_WINDOW_SIZE.1 * scale).round() as i32 + nc_h.max(0),
+            );
+            let target = &mut *(lparam.0 as *mut RECT);
+            let (left, top, right, bottom) = iris_app::constrain_aspect_resize_rect(
+                (target.left, target.top, target.right, target.bottom),
+                edge,
+                lock.aspect,
+                chrome_px,
+                (nc_w, nc_h),
+                min_outer_px,
+            );
+            target.left = left;
+            target.top = top;
+            target.right = right;
+            target.bottom = bottom;
+            true
+        }))
+        .unwrap_or(false);
+        if handled {
+            return LRESULT(1);
+        }
     }
     if msg == WM_GESTURE {
         let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -389,6 +464,7 @@ impl PinchMonitor {
                     last_distance: None,
                     is_fullscreen: window.is_fullscreen(),
                     restore_maximized: false,
+                    aspect_lock: None,
                 },
             );
         if !window.is_fullscreen() && unsafe { IsZoomed(hwnd).as_bool() } {
@@ -875,7 +951,26 @@ pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::Disp
             w: (mon.right - mon.left) as f32 / scale,
             h: (mon.bottom - mon.top) as f32 / scale,
             top_inset: ((work.top - mon.top).max(0) as f32) / scale,
+            left_inset: ((work.left - mon.left).max(0) as f32) / scale,
+            right_inset: ((mon.right - work.right).max(0) as f32) / scale,
+            bottom_inset: ((mon.bottom - work.bottom).max(0) as f32) / scale,
         })
+    }
+}
+
+/// Updates the `WM_SIZING` aspect-ratio lock on the subclassed main HWND.
+pub(crate) fn sync_window_aspect_lock(
+    window: &gpui::Window,
+    lock: Option<super::WindowAspectLock>,
+) {
+    let Some(hwnd) = hwnd(window) else { return };
+    let key = hwnd.0 as isize;
+    if let Some(st) = WIN_PINCH_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&key)
+    {
+        st.aspect_lock = if window.is_fullscreen() { None } else { lock };
     }
 }
 

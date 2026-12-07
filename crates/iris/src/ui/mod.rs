@@ -639,7 +639,7 @@ impl WindowShell {
             self.sync_plugin_modal_focus(window);
         }
         self.chrome.last_viewport_height = f32::from(window.viewport_size().height) as f64;
-        self.snapshot_window_state(window);
+        let user_resized = self.snapshot_window_state(window);
         let scale = window.scale_factor() as f64;
         self.chrome.last_scale = scale;
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
@@ -649,6 +649,10 @@ impl WindowShell {
             self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
             self.sync_macos_traffic_lights(window, cx);
             self.schedule_macos_traffic_lights_resync(window, cx);
+        }
+        self.sync_window_fit(window, cx);
+        if user_resized {
+            self.schedule_macos_chrome_aspect_settle(window, cx);
         }
         self.reconcile_input_focus(window, cx);
         self.sync_viewport_effects(cx);

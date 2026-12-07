@@ -9,7 +9,9 @@ pub(in crate::ui) mod workspace;
 pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
-use iris_core::settings::{ChromeStylePreference, OsdAnchor, ResolvedChromeStyle, Side};
+use iris_core::settings::{
+    ChromeStylePreference, FitWindowToVideoPreference, OsdAnchor, ResolvedChromeStyle, Side,
+};
 
 use crate::ui::state::{
     AppearanceView, GeneralView, PlaybackView, PluginsView, SettingsSubView, SettingsTab,
@@ -150,6 +152,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "界面字体缩放与自定义字体",
         title_en: "UI Font Scale & Custom Fonts",
         keywords: "字号 缩放 字体 等宽 font scale mono ui",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "窗口贴合视频比例（去黑边与等比缩放）",
+        title_en: "Fit Window to Video Aspect Ratio",
+        keywords: "贴合 窗口 比例 黑边 缩放 fit window video aspect ratio lock resize letterbox borderless",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -494,6 +503,30 @@ pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static s
     ]
 }
 
+pub(in crate::ui) const fn fit_window_to_video_title(loc: UiLocale) -> &'static str {
+    loc.pick("窗口贴合视频", "Fit Window to Video")
+}
+
+pub(in crate::ui) const fn fit_window_to_video_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；极简布局默认开启）",
+        "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; enabled by default in Minimal)",
+    )
+}
+
+pub(in crate::ui) const fn fit_window_to_video_options(
+    loc: UiLocale,
+) -> [(&'static str, FitWindowToVideoPreference); 3] {
+    [
+        (
+            loc.pick("跟随布局", "Follow Layout"),
+            FitWindowToVideoPreference::Auto,
+        ),
+        (loc.pick("开启", "On"), FitWindowToVideoPreference::On),
+        (loc.pick("关闭", "Off"), FitWindowToVideoPreference::Off),
+    ]
+}
+
 pub(in crate::ui) const fn osd_anchor_title(loc: UiLocale) -> &'static str {
     loc.pick("OSD 提示位置", "OSD Position")
 }
@@ -667,11 +700,11 @@ mod tests {
     use super::{
         AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
         appearance_view_label, auto_update_options, auto_update_policy_hint,
-        chrome_style_pref_options, config_paths_section_label, general_view_label,
-        history_cleanup_section_label, language_row_desc, locale_switched_toast, media,
-        osd_anchor_options, prune_missing_btn, pruned_missing_toast, resolved_chrome_style_label,
-        search_target_badge, side_options, sub_view_label, tab_label, update_idle_desc,
-        window_startup_copy, window_startup_options, workspace,
+        chrome_style_pref_options, config_paths_section_label, fit_window_to_video_options,
+        general_view_label, history_cleanup_section_label, language_row_desc,
+        locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
+        resolved_chrome_style_label, search_target_badge, side_options, sub_view_label, tab_label,
+        update_idle_desc, window_startup_copy, window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -835,6 +868,11 @@ mod tests {
             .map(|(l, _)| l)
             .chain(
                 chrome_style_pref_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
+            .chain(
+                fit_window_to_video_options(UiLocale::En)
                     .into_iter()
                     .map(|(l, _)| l),
             )

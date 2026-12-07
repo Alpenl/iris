@@ -774,6 +774,7 @@ mod tests {
                     Some(iris_api::SidebarEntryPlacement::Bottom)
                 );
                 assert_eq!(shell.viewport_drag_window, Some(true));
+                assert_eq!(shell.fit_window_to_video, Some(true));
                 assert_eq!(shell.dock_margin, Some(0.0));
             }
         }

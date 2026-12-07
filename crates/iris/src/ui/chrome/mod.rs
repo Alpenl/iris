@@ -9,7 +9,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
-use iris_app::{InitialWindowMode, InitialWindowState};
+use iris_app::{
+    FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE, WindowFitAnchor,
+    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, effective_video_display_size,
+};
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
@@ -49,10 +52,32 @@ impl WindowRect {
     }
 
     pub(super) fn approx_eq(self, other: Self) -> bool {
-        (self.x - other.x).abs() <= WINDOW_CYCLE_TOLERANCE
-            && (self.y - other.y).abs() <= WINDOW_CYCLE_TOLERANCE
-            && (self.w - other.w).abs() <= WINDOW_CYCLE_TOLERANCE
-            && (self.h - other.h).abs() <= WINDOW_CYCLE_TOLERANCE
+        self.approx_eq_within(other, WINDOW_CYCLE_TOLERANCE)
+    }
+
+    pub(super) fn approx_eq_within(self, other: Self, tol: f32) -> bool {
+        (self.x - other.x).abs() <= tol
+            && (self.y - other.y).abs() <= tol
+            && (self.w - other.w).abs() <= tol
+            && (self.h - other.h).abs() <= tol
+    }
+
+    pub(super) const fn to_fit(self) -> FitWindowRect {
+        FitWindowRect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    pub(super) const fn from_fit(rect: FitWindowRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+        }
     }
 }
 
@@ -354,10 +379,23 @@ impl LayoutProbes {
     }
 }
 
+/// Runtime tracking for `#155` window fit-to-video and interactive aspect locking.
+#[derive(Default)]
+pub(super) struct FitWindowState {
+    pub(super) fitted_video: Option<(u64, u32, u32)>,
+    pub(super) user_resized: bool,
+    pub(super) applied_sidebar_w: f32,
+    pub(super) applied_chrome_h: f32,
+    pub(super) last_enabled: bool,
+    pub(super) last_aspect_lock: Option<platform::WindowAspectLock>,
+    pub(super) settle_task: Option<gpui::Task<()>>,
+}
+
 /// Window chrome state: fullscreen & Floating visibility, hover hotzones, scrub state, OSD/Toast.
 pub(super) struct WindowChromeState {
     pub(super) probes: LayoutProbes,
     pub(super) scrub: ScrubState,
+    pub(super) fit: FitWindowState,
     pub(super) fullscreen: bool,
     pub(super) chrome_visible: bool,
     pub(super) cursor_visible: bool,
@@ -414,6 +452,7 @@ impl WindowChromeState {
         Self {
             probes: LayoutProbes::default(),
             scrub: ScrubState::default(),
+            fit: FitWindowState::default(),
             fullscreen: false,
             chrome_visible: false,
             cursor_visible: true,
@@ -576,6 +615,254 @@ impl WindowShell {
                 .is_some_and(|cur| self.catalog().photo_paths().iter().any(|p| p == cur))
     }
 
+    pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {
+        let session = self.playback_view();
+        if session.kind() != Some(Kind::Video) {
+            return None;
+        }
+        let st = session.state();
+        effective_video_display_size(st.video_size, st.rotation)
+    }
+
+    fn fit_chrome_insets(&self, cx: &App) -> (f32, f32) {
+        let t = ThemeTokens::of(cx);
+        let pres = self.shell_presentation();
+        let chrome_w = if !self.chrome.fullscreen && self.settings().directory_open {
+            self.effective_sidebar_width()
+        } else {
+            0.0
+        };
+        let mut chrome_h = 0.0;
+        if pres.docked_titlebar {
+            chrome_h += f32::from(t.titlebar_h);
+        }
+        if !self.chrome.fullscreen && pres.dock_visible && !pres.dock_floating {
+            chrome_h += self.effective_dock_height(t);
+        }
+        (chrome_w, chrome_h)
+    }
+
+    fn default_centered_rect_for_display(
+        &self,
+        display: platform::DisplayWorkBounds,
+        cx: &App,
+    ) -> WindowRect {
+        if self.effective_shell_config().fit_window_to_video
+            && let Some(video) = self.active_video_display_size()
+        {
+            let chrome = self.fit_chrome_insets(cx);
+            return WindowRect::from_fit(compute_fitted_window_rect(
+                video,
+                None,
+                chrome,
+                display.usable_work_rect(),
+                MIN_WINDOW_SIZE,
+                WindowFitAnchor::CenterInWorkArea,
+            ));
+        }
+        centered_rect_in_display(DEFAULT_WINDOW_SIZE, display)
+    }
+
+    pub(in crate::ui) fn schedule_sync_window_fit(&self, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.sync_window_fit(window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Synchronizes the platform aspect-ratio lock and fits the windowed frame to the active
+    /// video (on video open/rotation, fit toggle, chrome height change, or Option-A sidebar toggle).
+    pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let enabled = self.effective_shell_config().fit_window_to_video;
+        let fs = window.is_fullscreen();
+        let max = !fs
+            && (platform::is_window_maximized(window)
+                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let pending_mode =
+            self.chrome.pending_initial_fullscreen || self.chrome.pending_initial_maximized;
+        let (chrome_w, chrome_h) = self.fit_chrome_insets(cx);
+        let video = self.active_video_display_size();
+
+        let desired_lock = if enabled && !fs && !max && !pending_mode {
+            video.map(|(vw, vh)| platform::WindowAspectLock {
+                aspect: vw / vh,
+                chrome_w,
+                chrome_h,
+            })
+        } else {
+            None
+        };
+        if desired_lock != self.chrome.fit.last_aspect_lock {
+            platform::sync_window_aspect_lock(window, desired_lock);
+            self.chrome.fit.last_aspect_lock = desired_lock;
+        }
+
+        if !enabled || fs || max || pending_mode || video.is_none() {
+            self.chrome.fit.last_enabled = enabled;
+            self.chrome.fit.applied_sidebar_w = chrome_w;
+            self.chrome.fit.applied_chrome_h = chrome_h;
+            if video.is_none() {
+                self.chrome.fit.fitted_video = None;
+            }
+            if !enabled || fs || max || video.is_none() {
+                self.chrome.fit.settle_task = None;
+            }
+            return;
+        }
+        // Defer while the user is actively dragging the sidebar resize handle or waiting for a
+        // post-fullscreen bounds restore.
+        if self.chrome.resizing_dir.is_some() || self.chrome.pending_window_bounds.is_some() {
+            return;
+        }
+
+        let Some((vw, vh)) = video else {
+            return;
+        };
+        let video_key = (
+            self.playback().load_generation(),
+            vw.round().max(1.0) as u32,
+            vh.round().max(1.0) as u32,
+        );
+        let turned_on = !self.chrome.fit.last_enabled;
+        let video_changed = self.chrome.fit.fitted_video != Some(video_key);
+        let sidebar_changed = (chrome_w - self.chrome.fit.applied_sidebar_w).abs() > 0.5;
+        let chrome_h_changed = (chrome_h - self.chrome.fit.applied_chrome_h).abs() > 0.5;
+
+        let b = window.bounds();
+        let current = WindowRect {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+        };
+        if !current.is_valid() {
+            return;
+        }
+        let work = active_display_work_bounds(window, cx).usable_work_rect();
+
+        let target = if video_changed || turned_on || chrome_h_changed {
+            let desired_video = if self.chrome.fit.user_resized && !turned_on {
+                Some((
+                    (current.w - self.chrome.fit.applied_sidebar_w).max(1.0),
+                    (current.h - self.chrome.fit.applied_chrome_h).max(1.0),
+                ))
+            } else {
+                None
+            };
+            Some(WindowRect::from_fit(compute_fitted_window_rect(
+                (vw, vh),
+                desired_video,
+                (chrome_w, chrome_h),
+                work,
+                MIN_WINDOW_SIZE,
+                WindowFitAnchor::KeepCenter(current.to_fit()),
+            )))
+        } else if sidebar_changed {
+            Some(WindowRect::from_fit(compute_sidebar_adjusted_window_rect(
+                current.to_fit(),
+                (vw, vh),
+                self.chrome.fit.applied_sidebar_w,
+                chrome_w,
+                self.settings().directory_side == Side::Left,
+                chrome_h,
+                work,
+                MIN_WINDOW_SIZE,
+            )))
+        } else {
+            None
+        };
+
+        self.chrome.fit.fitted_video = Some(video_key);
+        self.chrome.fit.last_enabled = true;
+        self.chrome.fit.applied_sidebar_w = chrome_w;
+        self.chrome.fit.applied_chrome_h = chrome_h;
+
+        if let Some(target) = target
+            && !current.approx_eq_within(target, 1.0)
+        {
+            self.chrome.fit.settle_task = None;
+            self.schedule_set_window_bounds(window, target, cx);
+        }
+    }
+
+    /// On macOS, when non-zero chrome insets (docked sidebar or docked titlebar/dock) prevent
+    /// locking `NSWindow.contentAspectRatio` directly, gently snaps the window height to eliminate
+    /// black bars shortly after an interactive drag resize finishes.
+    pub(in crate::ui) fn schedule_macos_chrome_aspect_settle(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !platform::IS_MACOS {
+            return;
+        }
+        let enabled = self.effective_shell_config().fit_window_to_video;
+        let (chrome_w, chrome_h) = self.fit_chrome_insets(cx);
+        if !enabled
+            || window.is_fullscreen()
+            || platform::is_window_maximized(window)
+            || (chrome_w <= 0.5 && chrome_h <= 0.5)
+            || self.active_video_display_size().is_none()
+        {
+            self.chrome.fit.settle_task = None;
+            return;
+        }
+        let window_handle = self.window_handle;
+        self.chrome.fit.settle_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.fit.settle_task = None;
+                    if !this.effective_shell_config().fit_window_to_video
+                        || window.is_fullscreen()
+                        || platform::is_window_maximized(window)
+                        || this.chrome.resizing_dir.is_some()
+                    {
+                        return;
+                    }
+                    let Some(video) = this.active_video_display_size() else {
+                        return;
+                    };
+                    let (cw, ch) = this.fit_chrome_insets(cx);
+                    if cw <= 0.5 && ch <= 0.5 {
+                        return;
+                    }
+                    let b = window.bounds();
+                    let current = WindowRect {
+                        x: f32::from(b.origin.x),
+                        y: f32::from(b.origin.y),
+                        w: f32::from(b.size.width),
+                        h: f32::from(b.size.height),
+                    };
+                    if !current.is_valid() {
+                        return;
+                    }
+                    let work = active_display_work_bounds(window, cx).usable_work_rect();
+                    let cur_vw = (current.w - cw).max(1.0);
+                    let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
+                    let target = WindowRect::from_fit(compute_fitted_window_rect(
+                        video,
+                        Some((cur_vw, cur_vh)),
+                        (cw, ch),
+                        work,
+                        MIN_WINDOW_SIZE,
+                        WindowFitAnchor::KeepCenter(current.to_fit()),
+                    ));
+                    if !current.approx_eq_within(target, 1.0) {
+                        this.schedule_set_window_bounds(window, target, cx);
+                    }
+                });
+            });
+        }));
+    }
+
     pub(super) fn schedule_set_window_bounds(
         &mut self,
         window: &Window,
@@ -609,7 +896,7 @@ impl WindowShell {
             return;
         }
         let display = active_display_work_bounds(window, cx);
-        let default_centered = centered_rect_in_display(DEFAULT_WINDOW_SIZE, display);
+        let default_centered = self.default_centered_rect_for_display(display, cx);
         let max = !fs && platform::is_window_maximized(window);
         let current = if fs {
             CurrentWindowPresentation::Fullscreen
@@ -631,7 +918,23 @@ impl WindowShell {
         let resolved_custom =
             resolve_custom_rect(self.chrome.custom_window_bounds, display, default_centered);
         match next_window_cycle_target(current, default_centered, resolved_custom) {
-            WindowCycleTarget::DefaultCentered(target) | WindowCycleTarget::LastCustom(target) => {
+            WindowCycleTarget::DefaultCentered(target) => {
+                self.chrome.pending_initial_fullscreen = false;
+                self.chrome.pending_initial_maximized = false;
+                self.chrome.fit.user_resized = false;
+                let (cw, ch) = self.fit_chrome_insets(cx);
+                self.chrome.fit.applied_sidebar_w = cw;
+                self.chrome.fit.applied_chrome_h = ch;
+                if fs {
+                    self.chrome.pending_window_bounds = Some(target);
+                    self.chrome.ignore_custom_bounds_until =
+                        Some(Instant::now() + Duration::from_millis(800));
+                    platform::exit_fullscreen_unmaximized(window);
+                } else {
+                    self.schedule_set_window_bounds(window, target, cx);
+                }
+            }
+            WindowCycleTarget::LastCustom(target) => {
                 self.chrome.pending_initial_fullscreen = false;
                 self.chrome.pending_initial_maximized = false;
                 if fs {
@@ -648,12 +951,15 @@ impl WindowShell {
                 self.chrome.pending_window_bounds = None;
                 self.chrome.ignore_custom_bounds_until =
                     Some(Instant::now() + Duration::from_millis(600));
+                self.chrome.fit.last_aspect_lock = None;
+                platform::sync_window_aspect_lock(window, None);
                 platform::toggle_fullscreen(window, self.settings().always_on_top);
             }
         }
     }
 
-    pub(super) fn snapshot_window_state(&mut self, window: &Window) {
+    pub(super) fn snapshot_window_state(&mut self, window: &Window) -> bool {
+        let mut user_resized_now = false;
         let wb = window.window_bounds();
         let fs = window.is_fullscreen();
         let max = !fs
@@ -678,6 +984,7 @@ impl WindowShell {
                 h: f32::from(b.size.height),
             };
             if rect.is_valid() {
+                let prev_size = self.chrome.last_window_size;
                 self.chrome.last_window_size = Some((rect.w, rect.h));
                 self.chrome.last_window_origin = Some((rect.x, rect.y));
                 let programmatic = self.chrome.pending_window_bounds.is_some()
@@ -686,6 +993,12 @@ impl WindowShell {
                         .ignore_custom_bounds_until
                         .is_some_and(|until| Instant::now() < until);
                 if !programmatic {
+                    if prev_size.is_some_and(|(pw, ph)| {
+                        (pw - rect.w).abs() > 2.0 || (ph - rect.h).abs() > 2.0
+                    }) {
+                        self.chrome.fit.user_resized = true;
+                        user_resized_now = true;
+                    }
                     let is_default_centered =
                         default_centered_rect(window).is_some_and(|def| rect.approx_eq(def));
                     if !is_default_centered {
@@ -718,6 +1031,7 @@ impl WindowShell {
         self.chrome.last_window_fullscreen = fs || self.chrome.pending_initial_fullscreen;
         self.chrome.last_window_maximized =
             !self.chrome.last_window_fullscreen && (max || self.chrome.pending_initial_maximized);
+        user_resized_now
     }
 
     pub(super) fn sync_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -776,6 +1090,7 @@ impl WindowShell {
                 self.arm_chrome_hide(cx);
             }
         }
+        self.sync_window_fit(window, cx);
         self.sync_viewport_effects(cx);
         self.notify_ui(cx);
     }
@@ -1070,6 +1385,9 @@ fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWor
             w: f32::from(b.size.width),
             h: f32::from(b.size.height),
             top_inset: 0.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 0.,
         };
     }
     platform::DisplayWorkBounds {
@@ -1078,6 +1396,9 @@ fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWor
         w: DEFAULT_WINDOW_SIZE.0,
         h: DEFAULT_WINDOW_SIZE.1,
         top_inset: 0.,
+        left_inset: 0.,
+        right_inset: 0.,
+        bottom_inset: 0.,
     }
 }
 
@@ -1167,6 +1488,9 @@ mod tests {
             w: 1920.,
             h: 1080.,
             top_inset: 25.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 0.,
         };
         let def = centered_rect_in_display(DEFAULT_WINDOW_SIZE, display);
         assert_eq!(
@@ -1283,6 +1607,9 @@ mod tests {
             w: 1440.,
             h: 840.,
             top_inset: 37.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 0.,
         };
         let notched_def = centered_rect_in_display(DEFAULT_WINDOW_SIZE, notched);
         assert!(notched_def.y >= 37.);

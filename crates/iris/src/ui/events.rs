@@ -47,6 +47,9 @@ impl WindowShell {
         if report.clock_changed || changes.seeked || changes.loaded_or_reconfigured {
             self.step_timed_overlay_frame(cx);
         }
+        if changes.loaded_or_reconfigured || changes.other_session_changed {
+            self.schedule_sync_window_fit(cx);
+        }
         if changes.loaded_or_reconfigured
             || changes.buffering_changed
             || changes.other_session_changed

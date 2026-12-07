@@ -177,6 +177,7 @@ pub struct UiShellSpec {
     #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub sidebar_entries: Option<SidebarEntryPlacement>,
     pub viewport_drag_window: Option<bool>,
+    pub fit_window_to_video: Option<bool>,
     pub sidebar_width: Option<f32>,
     pub floating_dock_max_width: Option<f32>,
     pub dock_margin: Option<f32>,
@@ -570,6 +571,7 @@ mod tests {
                     "hide_dividers": true,
                     "sidebar_entries": "bottom",
                     "viewport_drag_window": true,
+                    "fit_window_to_video": true,
                     "sidebar_width": 280.0,
                     "floating_dock_max_width": 0.0,
                     "dock_margin": 0.0,
@@ -592,6 +594,7 @@ mod tests {
                 hide_dividers: Some(true),
                 sidebar_entries: Some(SidebarEntryPlacement::Bottom),
                 viewport_drag_window: Some(true),
+                fit_window_to_video: Some(true),
                 sidebar_width: Some(280.0),
                 floating_dock_max_width: Some(0.0),
                 dock_margin: Some(0.0),
