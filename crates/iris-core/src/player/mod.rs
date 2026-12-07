@@ -117,21 +117,23 @@ pub struct Session {
     machine: PlayerMachine,
     enhancements: PluginEnhancements,
     visual: VisualTransform,
+    /// Preserves initial pause in `Session::new_headless(true)` integration tests.
+    start_paused: bool,
 }
 
 impl Session {
     pub fn new() -> Result<Self> {
-        Self::from_mpv(backend::create()?)
+        Self::from_mpv(backend::create()?, false)
     }
 
     /// Creates a headless playback session (`vo=null`, `ao=null`) for integration tests.
     pub fn new_headless(paused: bool) -> Result<Self> {
-        let mut session = Self::from_mpv(backend::create_headless(paused)?)?;
+        let mut session = Self::from_mpv(backend::create_headless(paused)?, paused)?;
         session.machine.state.paused = paused;
         Ok(session)
     }
 
-    fn from_mpv(mpv: Arc<Mpv>) -> Result<Self> {
+    fn from_mpv(mpv: Arc<Mpv>, start_paused: bool) -> Result<Self> {
         let video_recovery = VideoRecoveryHandle::new(mpv.clone());
         let (event_pump, event_rx) =
             backend::spawn_event_pump(mpv.clone(), video_recovery.clone())?;
@@ -146,6 +148,7 @@ impl Session {
             relay_budget: relay::RelayWorkerBudget::default(),
             video_recovery,
             visual: VisualTransform::default(),
+            start_paused,
         })
     }
 
@@ -266,6 +269,20 @@ impl Session {
                 .is_ok_and(|s| s == "yes")
     }
 
+    /// User-initiated video/audio opens always start playing (unless constructed via
+    /// `Session::new_headless(true)`), preventing mpv's global `pause` property from
+    /// leaking across tracks. GPU-reset reloads pass `user_open = false` so they
+    /// preserve the pre-reset pause state.
+    pub(super) fn should_unpause_on_open(&self, kind: Kind, user_open: bool) -> bool {
+        if !user_open {
+            return false;
+        }
+        if !self.start_paused && matches!(kind, Kind::Video | Kind::Audio) {
+            return true;
+        }
+        self.should_unpause_after_eof()
+    }
+
     fn prepare_enhancements_for_load(&mut self) {
         if let Some(old) = self.enhancements.monitor_lut.take() {
             self.enhancements.loading_luts.push(old);
@@ -305,7 +322,7 @@ impl Session {
             subfolders,
         };
         match target {
-            Some(path) => self.load(&path, kind, photo, resume)?,
+            Some(path) => self.load(&path, kind, photo, resume, true)?,
             None => self.stop()?,
         }
         Ok(dir)
@@ -328,7 +345,7 @@ impl Session {
             subfolders: Vec::new(),
         };
         if let Some((first_path, first_kind)) = first {
-            self.load(&first_path, Some(first_kind), photo, resume)?;
+            self.load(&first_path, Some(first_kind), photo, resume, true)?;
         }
         Ok(dir)
     }
@@ -344,6 +361,7 @@ impl Session {
             req,
             settings,
             if settings.resume_playback { resume } else { 0. },
+            true,
         )
     }
 
@@ -352,6 +370,7 @@ impl Session {
         req: RemoteMediaRequest,
         settings: &Settings,
         resume: f64,
+        user_open: bool,
     ) -> Result<()> {
         let saved_remote = req.clone();
         let main_url = validate_stream_url(&req.playback_url)?;
@@ -385,7 +404,7 @@ impl Session {
             }
         }
 
-        let unpause_after_eof = self.should_unpause_after_eof();
+        let unpause = self.should_unpause_on_open(req.kind, user_open);
         self.reset_backend_for_load()?;
         self.machine.on_eof = settings.on_eof;
         owned_opts.push(("loop-file", self.machine.loop_value(req.is_live).into()));
@@ -420,7 +439,7 @@ impl Session {
                 last_remote: Box::new(saved_remote),
                 pending_subs,
             },
-            unpause_after_eof,
+            unpause,
         );
         let _ = self.run_ops(ops);
         logging::event(
@@ -444,6 +463,7 @@ impl Session {
         kind: Option<Kind>,
         photo: Option<Photo>,
         resume: f64,
+        user_open: bool,
     ) -> Result<()> {
         let mpv_path = mpv_path(path)?;
         let canonical_uri = MediaUri::Local(path.to_path_buf()).to_uri_string();
@@ -455,7 +475,7 @@ impl Session {
             owned_opts.push(("start", format!("{resume:.3}")));
         }
 
-        let unpause_after_eof = self.should_unpause_after_eof();
+        let unpause = self.should_unpause_on_open(kind, user_open);
         self.reset_backend_for_load()?;
         owned_opts.push(("loop-file", self.machine.loop_value(false).into()));
         let opt_refs: Vec<(&str, &str)> =
@@ -478,7 +498,7 @@ impl Session {
             },
             false,
             OpeningTransport::Local,
-            unpause_after_eof,
+            unpause,
         );
         let _ = self.run_ops(ops);
         logging::event(

@@ -62,6 +62,7 @@ pub(in crate::ui) fn build_viewport_key_context(
 pub(in crate::ui) struct Viewport {
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
     pub(super) rect: Rc<Cell<Option<VideoRect>>>,
+    pub(super) scale: Rc<Cell<Option<f64>>>,
     pub(super) image: ImageView,
     pub(super) drag_origin: Option<Point<Pixels>>,
     pub(super) pending_win_drag_origin: Option<Point<Pixels>>,
@@ -73,6 +74,7 @@ impl Viewport {
         Self {
             video: Rc::new(RefCell::new(video)),
             rect: Rc::new(Cell::new(None)),
+            scale: Rc::new(Cell::new(None)),
             image: ImageView::default(),
             drag_origin: None,
             pending_win_drag_origin: None,
@@ -365,6 +367,7 @@ impl WindowShell {
 /// surface and installs the window-level capture listeners for pointer drags.
 fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
+    let last_scale = vp.scale.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
     let on_move = model_listener(model, WindowShell::on_root_mouse_move);
@@ -380,13 +383,26 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 f32::from(bounds.size.width) as f64,
                 f32::from(bounds.size.height) as f64,
             ]);
-            if last_rect.get() == Some(r) {
+            let scale = window.scale_factor() as f64;
+            let rect_changed = last_rect.get() != Some(r);
+            let scale_changed = scale.is_finite() && scale > 0. && last_scale.get() != Some(scale);
+            if !rect_changed && !scale_changed {
                 return;
             }
-            last_rect.set(Some(r));
-            if let Some(v) = video.borrow().as_ref() {
-                let [x, y, w, h] = r.0;
-                v.set_frame(x, y, w, h);
+            if rect_changed {
+                last_rect.set(Some(r));
+            }
+            if scale_changed {
+                last_scale.set(Some(scale));
+            }
+            if let Some(v) = video.borrow_mut().as_mut() {
+                if scale_changed {
+                    v.set_scale(scale);
+                }
+                if rect_changed {
+                    let [x, y, w, h] = r.0;
+                    v.set_frame(x, y, w, h);
+                }
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
@@ -414,6 +430,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
         },
     )
     .absolute()
+    .inset_0()
     .size_full()
 }
 

@@ -266,7 +266,11 @@ impl SessionPort for MockAppSession {
     }
 
     fn release_scoped(&mut self) {
-        self.has_scoped = false;
+        if self.has_scoped {
+            self.has_scoped = false;
+            self.local_path = None;
+            self.state.loaded = false;
+        }
     }
 
     fn set_plugin_timeline(&mut self, _owner: String, _chapters: &[Chapter]) -> Result<()> {
@@ -1430,4 +1434,29 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
             .with_fit_window_to_video(FitWindowToVideoPreference::Auto)
             .fit_window_to_video
     );
+}
+
+#[test]
+fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_playing() {
+    let dir = TempAppDir::new("scoped-resolve-stop");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    app.playback_mut().session_mut().has_scoped = true;
+    app.playback_mut().session_mut().state.loaded = true;
+    app.playback_mut().session_mut().state.paused = false;
+    assert!(app.playback().should_prevent_sleep());
+
+    let (ok, out) = app.advance_plugin_media();
+    assert!(ok);
+    assert!(out.domain.playback_changed);
+    assert!(!app.playback().session().has_scoped_stream());
+    assert!(!app.playback().session().state().loaded);
+    assert!(!app.playback().should_prevent_sleep());
+
+    let (loading_gen, np_update) =
+        app.apply_plugin_media_side_effect(&crate::PluginSideEffect::MediaResolveStarted, now);
+    assert!(loading_gen.is_some());
+    assert_eq!(np_update, Some(None));
 }

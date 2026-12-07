@@ -545,9 +545,9 @@ impl Session {
         };
         let reloaded = match reload_src {
             ReloadSource::Local { path, kind, photo } => {
-                self.load(&path, kind, *photo, pos).is_ok()
+                self.load(&path, kind, *photo, pos, false).is_ok()
             }
-            ReloadSource::Remote(req) => self.load_remote(*req, settings, pos).is_ok(),
+            ReloadSource::Remote(req) => self.load_remote(*req, settings, pos, false).is_ok(),
             ReloadSource::Scoped(playback) => {
                 if playback.stream.is_cancelled() {
                     self.discard_scoped();

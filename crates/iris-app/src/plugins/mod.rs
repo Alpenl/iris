@@ -627,6 +627,7 @@ impl PluginController {
                 player.release_scoped();
                 if had_scoped {
                     self.stream.scoped_released = true;
+                    out.domain.playback_changed = true;
                 }
                 self.stream.stream_plugin = None;
                 self.stream.clear_playlist();

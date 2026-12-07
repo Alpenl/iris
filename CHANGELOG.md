@@ -14,6 +14,11 @@ All notable changes to Iris are documented in this file.
   - Added `Resources/AppIcon.icns` (`16@1x`–`512@2x` / `1024×1024` canonical Apple RGBA PNG chunks + `TOC`) and updated `crates/iris/app.ico` (`16–256` RGBA PNG layers).
 
 ### Fixed
+- **Plugin Playback Auto-Start & Synchronized Switch Teardown**:
+  - User-initiated video/audio opens (`Session::open_scoped`, `open`, `open_prepared_queue`, `open_remote`) now always unpause `mpv` (preventing mpv's global `pause` property from leaving newly clicked plugin videos paused), while GPU-reset reloads continue preserving pre-reset pause state.
+  - `Session::release_scoped` now stops active `PluginScoped` `mpv` playback immediately alongside closing its loopback relay, preventing old audio from continuing after the viewport turns black while switching to another plugin video, and refreshes `NowPlaying` / sleep prevention on `MediaResolveStarted`.
+- **Windows Video Surface Seamless Backdrop & Resize Sync**:
+  - Mounted a full-client opaque black DirectComposition backdrop visual behind the video swapchain in `WinVideoSurface`, skipped VSync blocking (`Present(0)`) on geometry/resize updates, and synced `bounds_probe` with `.inset_0()` and immediate DPI scale updates so no transparent desktop gap appears above the progress bar at rest or during fast vertical window resizing.
 - **macOS Release Bundle App Icon (#173, PR #174)**:
   - Updated `scripts/release/package.py` (`stage_payload`) to fail closed if `Resources/AppIcon.icns` is missing, copy `AppIcon.icns` into `Iris.app/Contents/Resources/`, and declare `"CFBundleIconFile": "AppIcon"` in `Contents/Info.plist`, with unit tests covering native macOS `iconutil` extraction and macOS delta upgrades from iconless bundles.
 - **Fullscreen Exit Default-Centred Bounds & Startup Recording (#167, PR #171)**:

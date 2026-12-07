@@ -144,7 +144,8 @@ impl<S: SessionPort> AppModel<S> {
             PluginSideEffect::MediaResolveStarted => {
                 self.catalog.cancel_remote_load();
                 let generation = self.playback.begin_plugin_resolve();
-                (Some(generation), None)
+                let np = self.playback.poll_now_playing(true, now);
+                (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
                 let _ = self.playback.cancel_in_flight_load(true);

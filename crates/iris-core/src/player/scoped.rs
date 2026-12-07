@@ -155,14 +155,10 @@ impl Session {
             .source
             .scoped_playback()
             .is_some_and(|old| Arc::ptr_eq(old, &playback));
-        let unpause_after_eof = if user_open {
-            if same_stream {
-                playback.stream.advance_seek()?;
-            }
-            self.should_unpause_after_eof()
-        } else {
-            false
-        };
+        if user_open && same_stream {
+            playback.stream.advance_seek()?;
+        }
+        let unpause = self.should_unpause_on_open(playback.kind, user_open);
         self.reset_backend_for_load()?;
         self.machine.on_eof = settings.on_eof;
         let mut owned = options(playback.profile);
@@ -222,7 +218,7 @@ impl Session {
                 pending_tracks,
                 pending_chapters,
             },
-            unpause_after_eof,
+            unpause,
         );
         let _ = self.run_ops(ops);
         crate::logging::event(
@@ -246,7 +242,15 @@ impl Session {
     }
 
     pub fn release_scoped(&mut self) {
-        self.discard_scoped();
+        if self.machine.source.is_plugin_scoped() {
+            if let Err(err) = self.stop() {
+                log::warn!("stopping scoped playback failed: {err:#}");
+                self.discard_scoped();
+                self.machine.state.loaded = false;
+            }
+            return;
+        }
+        self.event_pump.set_scoped(empty_scoped());
     }
 
     pub(super) fn discard_scoped(&mut self) {

@@ -1031,3 +1031,175 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
     assert!(session.state().chapters.is_empty());
     session.shutdown();
 }
+
+#[test]
+fn release_scoped_stops_active_mpv_playback_immediately() {
+    let long_y4m = format!(
+        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+        "FRAME\nxxxxxx".repeat(120)
+    )
+    .into_bytes();
+    let server = LoopbackAssetServer::start(long_y4m);
+    let stream = Arc::new(TestStream::new(server.url.clone()));
+    let playback = Arc::new(ScopedPlayback {
+        url: server.url.clone(),
+        profile: None,
+        kind: Kind::Video,
+        title: "Active Scoped".into(),
+        is_live: false,
+        photo: None,
+        attachments: Vec::new(),
+        chapters: None,
+        stream: stream.clone(),
+    });
+    let mut session = Session::new_headless(false).unwrap();
+    let mut events = session.events().unwrap();
+    session
+        .open_scoped(
+            playback,
+            MediaUri::Plugin {
+                plugin_id: "stub".into(),
+                source_id: "src".into(),
+                entry_id: "active".into(),
+            },
+            &Settings::default(),
+            0.,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !(session.state().loaded && session.state().time_pos >= 0.1) {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "active scoped video never played"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    session.release_scoped();
+    assert!(matches!(
+        session.machine.source,
+        MediaSourceState::Idle { .. }
+    ));
+    assert!(!session.state().loaded);
+    assert!(session.scoped_stream().is_none());
+    assert_eq!(stream.stops.load(Ordering::SeqCst), 1);
+
+    // mpv itself must transition to idle immediately rather than draining buffered audio.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while session
+        .mpv
+        .get_property_string("idle-active")
+        .ok()
+        .as_deref()
+        != Some("yes")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "mpv did not stop after release_scoped: path={:?} idle-active={:?}",
+            session.mpv.get_property_string("path").ok(),
+            session.mpv.get_property_string("idle-active").ok()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.shutdown();
+}
+
+#[test]
+fn user_open_unpauses_after_manual_pause() {
+    let long_y4m = format!(
+        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+        "FRAME\nxxxxxx".repeat(60)
+    )
+    .into_bytes();
+    let server = LoopbackAssetServer::start(long_y4m.clone());
+    let dir = TestDir::new("manual-pause-open");
+    let local_clip = dir.join("clip.y4m");
+    std::fs::write(&local_clip, &long_y4m).unwrap();
+
+    let mut session = Session::new_headless(false).unwrap();
+    let mut events = session.events().unwrap();
+
+    // Pause globally before opening a scoped plugin video; user open must start playing.
+    session.mpv.set_property_string("pause", "yes").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !session.state().paused {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        assert!(Instant::now() < deadline, "manual pause=yes did not sync");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let stream = Arc::new(TestStream::new(server.url.clone()));
+    let playback = Arc::new(ScopedPlayback {
+        url: server.url.clone(),
+        profile: None,
+        kind: Kind::Video,
+        title: "Auto-play Scoped".into(),
+        is_live: false,
+        photo: None,
+        attachments: Vec::new(),
+        chapters: None,
+        stream,
+    });
+    session
+        .open_scoped(
+            playback,
+            MediaUri::Plugin {
+                plugin_id: "stub".into(),
+                source_id: "src".into(),
+                entry_id: "autoplay".into(),
+            },
+            &Settings::default(),
+            0.,
+        )
+        .unwrap();
+    assert!(!session.state().paused);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !(session.state().loaded && !session.state().paused && session.state().time_pos >= 0.15) {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scoped video stayed paused on open: loaded={} paused={} pos={}",
+            session.state().loaded,
+            session.state().paused,
+            session.state().time_pos
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Pause again and verify user local open also starts playing by default.
+    session.execute(Command::SetPaused(true)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !session.state().paused {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        assert!(Instant::now() < deadline, "SetPaused(true) did not sync");
+        thread::sleep(Duration::from_millis(5));
+    }
+    session
+        .open(prepare(&local_clip, None).unwrap(), 0.)
+        .unwrap();
+    assert!(!session.state().paused);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !(session.state().loaded && !session.state().paused && session.state().time_pos >= 0.15) {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "local video stayed paused on open: loaded={} paused={} pos={}",
+            session.state().loaded,
+            session.state().paused,
+            session.state().time_pos
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.shutdown();
+}

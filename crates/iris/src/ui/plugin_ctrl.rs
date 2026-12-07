@@ -327,6 +327,8 @@ impl WindowShell {
                 }
                 PluginSideEffect::MediaResolveStarted => {
                     self.catalog_ui.remote_load = None;
+                    self.sleep_preventer
+                        .set_active(self.app.playback().should_prevent_sleep());
                     dirty = true;
                 }
                 PluginSideEffect::MediaLoadCancelled => {

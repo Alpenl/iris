@@ -22,7 +22,9 @@ use windows::Win32::{
             ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
         },
         DirectComposition::{
-            DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
+            DCompositionCreateDevice, IDCompositionDevice, IDCompositionScaleTransform,
+            IDCompositionTarget, IDCompositionTransform, IDCompositionVisual,
         },
         Dxgi::{
             Common::*, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -468,6 +470,10 @@ struct Renderer {
     swap: IDXGISwapChain1,
     comp: IDCompositionDevice,
     target: IDCompositionTarget,
+    _root_visual: IDCompositionVisual,
+    _backdrop_visual: IDCompositionVisual,
+    _backdrop_scale: IDCompositionScaleTransform,
+    _backdrop_swap: IDXGISwapChain1,
     visual: IDCompositionVisual,
     // Keeping both objects is intentional: this is not GPUI's device/context.
     _device: ID3D11Device,
@@ -515,12 +521,35 @@ impl Renderer {
         };
         let swap = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None)? };
         unsafe { clear_swap_black(&device, &context, &swap)? };
+        // Full-client opaque black backdrop below `visual` so `WS_EX_NOREDIRECTIONBITMAP`
+        // never reveals the desktop through subpixel seams or while resizing `swap`.
+        let backdrop_desc = DXGI_SWAP_CHAIN_DESC1 {
+            BufferCount: 2,
+            ..desc
+        };
+        let backdrop_swap =
+            unsafe { factory.CreateSwapChainForComposition(&device, &backdrop_desc, None)? };
+        unsafe { clear_swap_black(&device, &context, &backdrop_swap)? };
         let comp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
         let target = unsafe { comp.CreateTargetForHwnd(hwnd, false)? };
+        let root_visual = unsafe { comp.CreateVisual()? };
+        let backdrop_visual = unsafe { comp.CreateVisual()? };
+        let backdrop_scale = unsafe { comp.CreateScaleTransform()? };
         let visual = unsafe { comp.CreateVisual()? };
         unsafe {
+            backdrop_scale.SetScaleX2(MAX_TEXTURE_DIM as f32)?;
+            backdrop_scale.SetScaleY2(MAX_TEXTURE_DIM as f32)?;
+            let backdrop_transform: &IDCompositionTransform = &backdrop_scale;
+            backdrop_visual.SetBitmapInterpolationMode(
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            )?;
+            backdrop_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+            backdrop_visual.SetTransform(backdrop_transform)?;
+            backdrop_visual.SetContent(&backdrop_swap)?;
             visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
+            root_visual.AddVisual(&backdrop_visual, false, None)?;
+            root_visual.AddVisual(&visual, true, &backdrop_visual)?;
+            target.SetRoot(&root_visual)?;
             comp.Commit()?;
         }
         let mut render = unsafe { RenderContext::new_d3d11(mpv, device.as_raw()) }
@@ -540,6 +569,10 @@ impl Renderer {
             swap,
             comp,
             target,
+            _root_visual: root_visual,
+            _backdrop_visual: backdrop_visual,
+            _backdrop_scale: backdrop_scale,
+            _backdrop_swap: backdrop_swap,
             visual,
             _device: device,
             _context: context,
@@ -573,7 +606,8 @@ impl Renderer {
         }
         let client_size = client_pixel_size(self.hwnd);
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_size);
-        if size != self.size {
+        let size_changed = size != self.size;
+        if size_changed {
             unsafe {
                 // Ensure no swapchain render target remains bound before resizing.
                 self._context.OMSetRenderTargets(None, None);
@@ -588,6 +622,7 @@ impl Renderer {
             }
             self.size = size;
         }
+        let immediate_present = geometry_changed || size_changed;
         if new_frame || self.has_frame {
             let texture: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
             unsafe {
@@ -596,7 +631,11 @@ impl Renderer {
             drop(texture);
             self.has_frame = true;
             unsafe {
-                self.swap.Present(1, Default::default()).ok()?;
+                // Avoid stalling geometry/resize commits on VSync so the video
+                // swapchain tracks GPUI's immediate `WM_SIZE` repaints tightly.
+                self.swap
+                    .Present(u32::from(!immediate_present), Default::default())
+                    .ok()?;
             }
             self.render.report_swap();
         } else {
@@ -607,7 +646,7 @@ impl Renderer {
         }
         // Commit visual offset *after* presenting the resized buffer so DComp
         // does not briefly display a stale-sized frame at the new offset.
-        if geometry_changed {
+        if immediate_present {
             unsafe {
                 self.visual.SetOffsetX2(ox)?;
                 self.visual.SetOffsetY2(oy)?;
