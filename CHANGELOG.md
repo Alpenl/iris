@@ -6,6 +6,22 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.18] — 2026-12-07
+
+### Added
+- **Signed Incremental (Delta) Updates (`IRIS-DELTA v1`, PR #168)**:
+  - Added pure-safe-Rust delta reconstruction and 3-stream binary patch applier (`crates/iris-updater/src/delta.rs`) with zero new external crates, extending Ed25519-signed `latest.json` (`schema: 1`, backward-compatible optional `deltas`) with canonical `target_tree_sha256` verification, per-file base & target SHA-256 checks, macOS `codesign --verify --deep --strict`, Windows `dir_delta` swap (supporting Portable and Inno-compatible writable installs while preserving `unins000.*` and updating HKCU `DisplayVersion`), and automatic fail-closed fallback to full package downloads on any mismatch or error.
+  - Added deterministic pure-Python self-verifying delta generator (`scripts/release/build-delta.py`) integrated into `release-build.yml` (reducing typical patch downloads by ~85%+) alongside publishing `Iris-{version}-windows-x86_64.zip` portable archives.
+  - Surfaced incremental download size, progress, and verification status in Settings and titlebar tooltips.
+
+### Fixed
+- **Fit-to-Video & `Enter` 3-State Window Cycle (#167, PR #168)**:
+  - Deferred fullscreen-to-DefaultCentered target calculation until desktop Space exit (`PendingWindowBounds::DefaultCentered`) and preserved desktop work bounds (`last_windowed_display`), preventing macOS fullscreen Space's Dock-less `visibleFrame` from offsetting centered or 9:16 fitted windows.
+  - Cleared macOS `contentAspectRatio` before programmatic `setFrame:` and re-applied it immediately afterward so AppKit never narrows `480×846` below `MIN_WINDOW_SIZE`.
+  - Re-fitted `LastCustom` against the active video's aspect ratio (preserving center and video area) when fit-to-video is enabled, stopped recording untouched startup-fitted windows as custom bounds, and allowed `sync_window_fit` to recover windows narrowed below `480×300`.
+
+---
+
 ## [v0.0.17] — 2026-12-07
 
 ### Added
