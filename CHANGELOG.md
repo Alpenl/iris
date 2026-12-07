@@ -6,6 +6,30 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.20] — 2026-12-07
+
+### Changed
+- **Redesigned Transparent-Background 3D App Icon for macOS & Windows (#173, PR #174)**:
+  - Replaced the flat opaque-black-background icon with a supersampled (2048×2048 master) transparent-background 3D sculptural aperture-play emblem (overlapping titanium-silver, Iris signal-orange, and sunset-amber blades framing a recessed smoked-sapphire optical lens core).
+  - Added `Resources/AppIcon.icns` (`16@1x`–`512@2x` / `1024×1024` canonical Apple RGBA PNG chunks + `TOC`) and updated `crates/iris/app.ico` (`16–256` RGBA PNG layers).
+
+### Fixed
+- **macOS Release Bundle App Icon (#173, PR #174)**:
+  - Updated `scripts/release/package.py` (`stage_payload`) to fail closed if `Resources/AppIcon.icns` is missing, copy `AppIcon.icns` into `Iris.app/Contents/Resources/`, and declare `"CFBundleIconFile": "AppIcon"` in `Contents/Info.plist`, with unit tests covering native macOS `iconutil` extraction and macOS delta upgrades from iconless bundles.
+- **Fullscreen Exit Default-Centred Bounds & Startup Recording (#167, PR #171)**:
+  - Recorded active video key, windowed chrome insets, and fit setting in `sync_fullscreen` when scheduling `PendingWindowBounds::DefaultCentered` on fullscreen exit so a subsequent `sync_window_fit` no longer overrides `Enter`'s default-centred bounds when switching videos in fullscreen or using docked chrome.
+  - Recorded initial desktop display work bounds at the start of `finish_startup` so sessions launched directly into fullscreen preserve Dock-aware work bounds upon exit.
+- **Windows Delta EOL Normalization & macOS DMG Retry (PR #170)**:
+  - Normalized CRLF/LF newlines when comparing `scripts/release/windows-installer.iss` against previous releases in `scripts/release/build-delta.py`, preventing false `inno_compatible: false` fallbacks, and added transient `Resource busy` retries to `hdiutil create` in `scripts/release/package.py`.
+
+### Security & CI
+- **Dependency Advisory Fix (`RUSTSEC-2026-0649`)**:
+  - Updated `serde_json` from `1.0.154` to `1.0.157` across workspace and SDK fixture lockfiles and rebuilt deterministic official Wasm plugins (`Resources/Plugins/`).
+- **CI & Release Pipeline Speedups (PR #172)**:
+  - Parallelized plugin v2 and UI harness tests, reused the pinned macOS LGPL `media-sdk` in `Checks`, and decoupled per-target release compile jobs from `official-plugins`.
+
+---
+
 ## [v0.0.19] — 2026-12-07
 
 ### Added
