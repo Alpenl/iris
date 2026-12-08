@@ -1676,8 +1676,10 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     use iris_plugin_host::DirtySlots;
 
     use super::actions::{ActivatePreset, CyclePreset, runtime_bindings};
+    use super::build_root_key_context;
     use super::settings::matching_settings_entries_for;
     use super::state::{AppearanceView, PopoverKind, settings_keys};
+    use super::viewport::build_viewport_key_context_with_sidebar_nav;
     use super::views::should_repaint_plugin_outcome;
 
     let mut km = Keymap::default();

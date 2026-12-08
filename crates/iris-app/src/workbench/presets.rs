@@ -133,9 +133,14 @@ impl WorkbenchController {
             None,
         );
         let saved_id = self.presets.save_custom(preset)?;
+        let saved_name = self
+            .presets
+            .get(&saved_id)
+            .map(|p| p.name.clone())
+            .unwrap_or(final_name);
         Ok(PresetSaveStep {
             saved_id,
-            saved_name: final_name,
+            saved_name,
         })
     }
 
@@ -184,9 +189,14 @@ impl WorkbenchController {
             clean_name.to_owned()
         };
         let saved_id = self.presets.duplicate_as_custom(source, &final_name)?;
+        let saved_name = self
+            .presets
+            .get(&saved_id)
+            .map(|p| p.name.clone())
+            .unwrap_or(final_name);
         Ok(PresetSaveStep {
             saved_id,
-            saved_name: final_name,
+            saved_name,
         })
     }
 
@@ -212,17 +222,43 @@ impl WorkbenchController {
         }))
     }
 
-    /// Commits the Graphite appearance reset into `Settings` and `PresetRuntime`,
-    /// resetting `active_preset` back to `"default"`.
-    pub(crate) fn finish_appearance_reset(&mut self) -> WorkbenchDomainChanges {
-        apply_appearance_reset_defaults(&mut self.settings);
+    /// Falls back an unavailable/ungranted preset theme without corrupting `baseline.theme_id`
+    /// or marking the active preset as user-modified.
+    pub(crate) fn fallback_rejected_preset_theme(&mut self, fallback_theme: &str) {
+        self.preset_rt
+            .fallback_rejected_theme(&mut self.settings, fallback_theme);
+    }
+
+    /// Reverts untouched active-preset overrides onto `self.settings` BEFORE disabling offending
+    /// theme plugins during `ResetAppearance`, returning any layout/playback transition to restore.
+    pub(crate) fn revert_active_preset_for_appearance_reset(&mut self) -> PresetTransition {
         self.pending_startup_preset = None;
-        self.preset_rt.commit_appearance_reset(&mut self.settings);
+        self.pending_startup_open_source = None;
+        self.preset_rt
+            .revert_untouched_for_appearance_reset(&mut self.settings)
+    }
+
+    /// Commits the Graphite appearance reset into `Settings` and `PresetRuntime`,
+    /// resetting `active_preset` back to `"default"` without baking non-appearance preset overrides
+    /// into `settings.conf`.
+    pub(crate) fn finish_appearance_reset(
+        &mut self,
+        prior_transition: Option<PresetTransition>,
+    ) -> WorkbenchDomainChanges {
+        self.pending_startup_preset = None;
+        self.pending_startup_open_source = None;
+        let committed_tr = self
+            .preset_rt
+            .commit_appearance_reset(&mut self.settings, apply_appearance_reset_defaults);
+        let window_resize = prior_transition
+            .and_then(|t| t.window_size)
+            .or(committed_tr.window_size);
         WorkbenchDomainChanges {
             changed: true,
             theme_changed: true,
             layout_changed: true,
             always_on_top_changed: Some(false),
+            window_resize,
             ..WorkbenchDomainChanges::empty()
         }
     }

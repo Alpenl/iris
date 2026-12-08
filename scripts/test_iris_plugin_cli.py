@@ -319,6 +319,37 @@ class IrisPluginCliTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
             check_project.check_devtools_gates(valid_pkgs, dt_root)
 
+    def test_validate_manifest_allows_declarative_preset_only_package(self):
+        preset_only = {
+            "id": "vendor.study-presets",
+            "name": "Study Presets",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": None,
+            "permissions": [],
+            "presets": [
+                {
+                    "id": "focus",
+                    "name": "Focus",
+                    "layout": {"directory_open": False},
+                }
+            ],
+        }
+        iris_plugin.validate_manifest(preset_only)
+
+        empty_decl = {
+            "id": "vendor.empty-decl",
+            "name": "Empty",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": None,
+            "permissions": [],
+        }
+        with self.assertRaisesRegex(ValueError, "must define 'theme' or 'presets'"):
+            iris_plugin.validate_manifest(empty_decl)
+
 
 if __name__ == "__main__":
     unittest.main()

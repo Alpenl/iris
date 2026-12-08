@@ -250,6 +250,19 @@ impl PluginController {
         self.run_deferred_commands_ref(&mut ctx, now)
     }
 
+    pub(crate) fn clear_deferred_preset_activation(&mut self) {
+        self.deferred_preset_activation = None;
+    }
+
+    pub(crate) fn is_plugin_preset_authorized_for_programmatic_activation(
+        &self,
+        plugin_id: &str,
+        preset: &iris_core::preset::WorkspacePreset,
+    ) -> bool {
+        let info = self.window.list().iter().find(|p| p.id == plugin_id);
+        super::presets::plugin_preset_authorized_for_programmatic_activation(info, preset)
+    }
+
     pub fn send_preset_activated<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,

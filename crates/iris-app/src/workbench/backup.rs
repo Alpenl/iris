@@ -186,6 +186,8 @@ impl WorkbenchController {
             self.settings = s;
             self.preset_rt.reset_baseline_from_import(&self.settings);
             self.pending_startup_preset = None;
+            self.startup_preset_transition = None;
+            self.pending_startup_open_source = None;
             summary.has_settings = true;
             settings_changed = true;
             changes.changed = true;

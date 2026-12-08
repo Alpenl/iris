@@ -453,7 +453,10 @@ mod tests {
     fn update_pill_budget_and_minimal_crown_merge_fit_narrow_and_standard_sidebars() {
         // On ultra-narrow 160px Windows sidebar with all 4 buttons (AppMenu, Presets, Pin, Settings),
         // the optional update pill yields cleanly (`None`) instead of clipping any action button.
-        assert_eq!(update_pill_width_budget(160.0, true, true, true, 28.0), None);
+        assert_eq!(
+            update_pill_width_budget(160.0, true, true, true, 28.0),
+            None
+        );
         let mac_narrow = update_pill_width_budget(160.0, false, true, true, 28.0)
             .expect("macOS 160px sidebar fits 3 buttons + update pill");
         assert!((44.0..=168.0).contains(&mac_narrow));

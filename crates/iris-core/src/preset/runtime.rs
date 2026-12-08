@@ -39,7 +39,6 @@ struct PresetRevert {
 #[derive(Clone, Debug)]
 pub struct PresetRuntime {
     baseline: Settings,
-    pre_preset_baseline: Settings,
     plugin_capture_baseline: Vec<String>,
     revert: PresetRevert,
     has_active_preset: bool,
@@ -231,7 +230,6 @@ impl PresetRuntime {
     ) -> Self {
         let observed = baseline.disabled_plugins.clone();
         Self {
-            pre_preset_baseline: baseline.clone(),
             plugin_capture_baseline: observed.clone(),
             baseline,
             revert: PresetRevert::default(),
@@ -255,15 +253,56 @@ impl PresetRuntime {
         self.has_active_preset
     }
 
+    /// Returns `true` while the active preset still owns `theme_id` (not yet overridden by user).
+    pub fn owns_theme(&self, active_settings: &Settings) -> bool {
+        self.has_active_preset
+            && (self.revert.active_mask & mask::THEME) != 0
+            && field_matches(mask::THEME, active_settings, &self.revert.applied)
+    }
+
+    /// Returns `true` while the active preset still owns `window_width`/`window_height`.
+    pub fn owns_window_size(&self) -> bool {
+        self.has_active_preset && (self.revert.active_mask & mask::WIN_SIZE) != 0
+    }
+
+    /// Returns `true` while the active preset still owns playback `speed`.
+    pub fn owns_speed(&self) -> bool {
+        self.has_active_preset && (self.revert.active_mask & mask::SPEED) != 0
+    }
+
     /// Replaces the clean personal baseline after an atomic backup import.
     pub fn reset_baseline_from_import(&mut self, imported: &Settings) {
         self.baseline = imported.clone();
-        self.pre_preset_baseline = imported.clone();
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
         self.observed_plugins = imported.disabled_plugins.clone();
         self.revert = PresetRevert::default();
         self.has_active_preset = false;
         self.initial_plugins.clear();
+    }
+
+    /// Resets `active_preset` to `"default"` on both `active_settings` and `baseline` and persists.
+    pub fn reset_active_preset_to_default(&mut self, active_settings: &mut Settings) {
+        active_settings.active_preset = "default".into();
+        self.baseline.active_preset = "default".into();
+        self.revert = PresetRevert::default();
+        self.has_active_preset = false;
+        self.initial_plugins.clear();
+        self.persist_baseline();
+    }
+
+    /// Falls back an unavailable/ungranted preset theme without corrupting `baseline.theme_id`
+    /// or falsely marking the active preset as user-modified.
+    pub fn fallback_rejected_theme(
+        &mut self,
+        active_settings: &mut Settings,
+        fallback_theme: &str,
+    ) {
+        active_settings.theme_id = fallback_theme.to_owned();
+        if self.has_active_preset {
+            self.revert.active_mask &= !mask::THEME;
+            self.revert.initial_mask &= !mask::THEME;
+            self.revert.applied.theme_id = fallback_theme.to_owned();
+        }
     }
 
     /// Replays a persisted non-default preset onto `active_settings` during cold startup
@@ -281,7 +320,6 @@ impl PresetRuntime {
         let eval = evaluate_preset(preset, active_settings);
         active_settings.active_preset = preset.id.clone();
         self.baseline.active_preset = preset.id.clone();
-        self.pre_preset_baseline = self.baseline.clone();
         self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
         self.observed_plugins = active_settings.disabled_plugins.clone();
         self.initial_plugins = eval.plugin_overrides.clone();
@@ -323,7 +361,6 @@ impl PresetRuntime {
         let prev_layout_for_next = if self.has_active_preset {
             self.revert.previous_layout.clone()
         } else {
-            self.pre_preset_baseline = self.baseline.clone();
             current_layout
         };
 
@@ -340,16 +377,16 @@ impl PresetRuntime {
             copy_masked_fields(revert_bits, active_settings, &self.baseline);
             if revert_bits & mask::WIN_SIZE != 0 {
                 transition.window_size = self
-                    .baseline
-                    .window_width
-                    .zip(self.baseline.window_height)
-                    .or(self.revert.previous_layout.window_size);
+                    .revert
+                    .previous_layout
+                    .window_size
+                    .or_else(|| self.baseline.window_width.zip(self.baseline.window_height));
             }
             if revert_bits & mask::SPEED != 0 {
-                transition.speed = self
-                    .baseline
-                    .speed
-                    .or(Some(self.revert.previous_layout.speed));
+                let prev_speed = self.revert.previous_layout.speed;
+                transition.speed = (prev_speed.is_finite() && prev_speed > 0.0)
+                    .then_some(prev_speed)
+                    .or(self.baseline.speed);
             }
             if self.revert.had_sidebar_mode {
                 transition.sidebar_mode = Some(self.revert.previous_layout.sidebar_mode);
@@ -520,24 +557,86 @@ impl PresetRuntime {
         self.observed_plugins
             .clone_from(&active_settings.disabled_plugins);
         self.baseline = next;
-        if !self.has_active_preset {
-            self.pre_preset_baseline.clone_from(&self.baseline);
-        }
         self.persist_baseline();
     }
 
-    /// Clears `active_preset` to `"default"` and resets revert tracking without reverting
-    /// `active_settings` (used by `ResetAppearance`).
-    pub fn commit_appearance_reset(&mut self, active_settings: &mut Settings) {
+    /// Reverts untouched active-preset overrides onto `active_settings` BEFORE `ResetAppearance`
+    /// disables offending theme plugins and applies Graphite defaults, so non-appearance preset
+    /// fields (`window_size`, `seek_step`, `sub_scale`, `on_eof`, `volume_boost`, etc.) are never
+    /// baked into `settings.conf`.
+    pub fn revert_untouched_for_appearance_reset(
+        &mut self,
+        active_settings: &mut Settings,
+    ) -> PresetTransition {
+        let mut transition = PresetTransition::default();
+        if !self.has_active_preset {
+            return transition;
+        }
+        let mut revert_bits = 0u64;
+        for &bit in ALL_BITS {
+            if self.revert.active_mask & bit != 0
+                && field_matches(bit, active_settings, &self.revert.applied)
+            {
+                revert_bits |= bit;
+            }
+        }
+        copy_masked_fields(revert_bits, active_settings, &self.baseline);
+        if revert_bits & mask::WIN_SIZE != 0 {
+            transition.window_size = self
+                .revert
+                .previous_layout
+                .window_size
+                .or_else(|| self.baseline.window_width.zip(self.baseline.window_height));
+        }
+        if revert_bits & mask::SPEED != 0 {
+            let prev_speed = self.revert.previous_layout.speed;
+            transition.speed = (prev_speed.is_finite() && prev_speed > 0.0)
+                .then_some(prev_speed)
+                .or(self.baseline.speed);
+        }
+        if self.revert.had_sidebar_mode {
+            transition.sidebar_mode = Some(self.revert.previous_layout.sidebar_mode);
+        }
+        if self.revert.had_aspect {
+            transition.aspect = Some(self.revert.previous_layout.aspect);
+        }
+        if self.revert.had_open_source {
+            if let Some(prev_src) = self.revert.previous_layout.active_source.clone() {
+                transition.open_source = Some(prev_src);
+            } else {
+                transition.restore_local_source = true;
+            }
+        }
+        for (pid, &forced_disabled) in &self.revert.plugin_overrides {
+            if active_settings.disabled_plugins.contains(pid) == forced_disabled {
+                let base_disabled = self.baseline.disabled_plugins.contains(pid);
+                set_plugin_disabled(&mut active_settings.disabled_plugins, pid, base_disabled);
+            }
+        }
+        self.revert = PresetRevert::default();
+        self.has_active_preset = false;
+        self.initial_plugins.clear();
+        transition
+    }
+
+    /// Clears `active_preset` to `"default"` and commits the appearance-reset defaults onto
+    /// `baseline` without baking any untouched non-appearance preset overrides into `settings.conf`.
+    pub fn commit_appearance_reset(
+        &mut self,
+        active_settings: &mut Settings,
+        apply_appearance_defaults: impl FnOnce(&mut Settings),
+    ) -> PresetTransition {
+        let transition = self.revert_untouched_for_appearance_reset(active_settings);
+        apply_appearance_defaults(active_settings);
         active_settings.active_preset = "default".into();
         self.revert = PresetRevert::default();
         self.has_active_preset = false;
         self.initial_plugins.clear();
         self.baseline = active_settings.clone();
-        self.pre_preset_baseline = self.baseline.clone();
         self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
         self.observed_plugins = self.baseline.disabled_plugins.clone();
         self.persist_baseline();
+        transition
     }
 
     pub(super) fn capture_plugin_patch_for(

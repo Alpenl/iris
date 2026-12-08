@@ -108,7 +108,10 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
-    fn capture_current_layout_snap(&self, window_size: Option<(f32, f32)>) -> PresetLayout {
+    pub(super) fn capture_current_layout_snap(
+        &self,
+        window_size: Option<(f32, f32)>,
+    ) -> PresetLayout {
         let st = self.playback.session().state();
         let active_source = match self.catalog.active_source() {
             ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
@@ -123,7 +126,7 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    fn finish_preset_switch_step(
+    pub(super) fn finish_preset_switch_step(
         &mut self,
         target_id: &str,
         target_name: String,
@@ -175,14 +178,22 @@ impl<S: SessionPort> AppModel<S> {
             step.changes.layout_changed = true;
         }
 
-        // 3. Reconcile active visual theme against plugin UiTheme grant.
+        // 3. Reconcile active visual theme against plugin UiTheme grant without corrupting baseline.
         let theme_id = self.workbench.settings.theme_id.clone();
         if self.plugins.select_theme(&theme_id).is_err() {
+            let baseline_theme = self.workbench.baseline_settings().theme_id.clone();
+            let fallback = if baseline_theme != theme_id
+                && self.plugins.select_theme(&baseline_theme).is_ok()
+            {
+                baseline_theme
+            } else {
+                let _ = self.plugins.select_theme("graphite");
+                "graphite".to_owned()
+            };
             log::warn!(
-                "preset theme `{theme_id}` rejected or unavailable; falling back to graphite"
+                "preset theme `{theme_id}` rejected or unavailable; falling back to `{fallback}`"
             );
-            let _ = self.plugins.select_theme("graphite");
-            self.workbench.settings.theme_id = "graphite".into();
+            self.workbench.fallback_rejected_preset_theme(&fallback);
             step.changes.theme_changed = true;
         }
 
@@ -206,16 +217,17 @@ impl<S: SessionPort> AppModel<S> {
             command_errors.push(err);
         }
 
-        // 5. Apply sidebar mode and optional plugin source navigation.
-        if let Some(mode) = step.transition.sidebar_mode {
-            self.set_sidebar_mode(mode);
-        }
+        // 5. Apply optional plugin source navigation BEFORE sidebar_mode so `browse_plugin_source`
+        //    (which resets `sidebar_mode = SidebarMode::Files`) never clobbers an explicit preset tab.
         if let Some((src_pid, src_id)) = step.transition.open_source {
             let (_, browse_out) =
                 self.browse_plugin_source(&src_pid, &src_id, None, None, None, now);
             plugin_outcome.merge(browse_out);
         } else if step.transition.restore_local_source && !self.catalog.active_source().is_local() {
             plugin_outcome.merge(self.browse_local_source());
+        }
+        if let Some(mode) = step.transition.sidebar_mode {
+            self.set_sidebar_mode(mode);
         }
 
         // 6. Notify incoming plugin preset of activation (deferred automatically until Ready).
@@ -359,19 +371,19 @@ impl<S: SessionPort> AppModel<S> {
         } else {
             None
         };
-        let mut workbench = step.changes;
-        if let Some(ref fb) = fallback_switch {
-            workbench.merge(fb.workbench.clone());
-        }
         Ok(Some(PresetDeleteOutcome {
             deleted_id: step.deleted_id,
-            workbench,
+            workbench: step.changes,
             fallback_switch,
         }))
     }
 
     /// Handles a user-initiated `HostCommand::ActivatePreset` request strictly scoped to
     /// `plugin_id`'s own presets (or exiting `plugin_id`'s own active preset when `preset_id` is `None`).
+    ///
+    /// Enforces capability parity (`ControlPlayback` / `UiTheme` / `UiSidebar` / `MediaSource`)
+    /// so zero-permission plugins cannot smuggle playback or window overrides via
+    /// `SetPresets` + `ActivatePreset`.
     pub fn apply_plugin_preset_request(
         &mut self,
         plugin_id: &str,
@@ -382,6 +394,16 @@ impl<S: SessionPort> AppModel<S> {
         match preset_id {
             Some(local_id) => {
                 let full_id = plugin_preset_id(plugin_id, local_id);
+                let preset = self.find_preset(&full_id)?;
+                if !self
+                    .plugins
+                    .is_plugin_preset_authorized_for_programmatic_activation(plugin_id, &preset)
+                {
+                    log::warn!(
+                        "rejecting programmatic ActivatePreset `{full_id}` from `{plugin_id}`: missing required capability"
+                    );
+                    return None;
+                }
                 self.switch_preset(&full_id, window_size, now)
             }
             None => {
@@ -397,13 +419,49 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    /// Reconciles deferred startup plugin presets and cleans up orphaned active plugin presets
-    /// when a plugin disables, uninstalls, fails, or removes a preset via `SetPresets`.
+    /// Reconciles deferred startup plugin presets, deferred startup `open_source` navigation,
+    /// and cleans up orphaned active plugin presets when a plugin disables, uninstalls, fails,
+    /// or removes a preset via `SetPresets`.
     pub fn reconcile_plugin_presets(
         &mut self,
         window_size: Option<(f32, f32)>,
         now: Instant,
     ) -> Option<PresetSwitchOutcome> {
+        // 0. Deferred `open_source` from a cold-startup custom preset awaiting plugin discovery.
+        if let Some((src_pid, src_id)) = self.workbench.pending_startup_open_source.clone() {
+            let source_ready = self
+                .plugins
+                .media_sources()
+                .iter()
+                .any(|(pid, _, s)| *pid == src_pid && s.id == src_id);
+            let still_loading = self.plugins.list().iter().any(|p| {
+                p.id == src_pid
+                    && p.enabled
+                    && matches!(p.status, PluginStatus::Dormant | PluginStatus::Loading)
+            });
+            if source_ready {
+                self.workbench.pending_startup_open_source = None;
+                let prev_mode = self.catalog.sidebar_mode();
+                let (_, browse_out) =
+                    self.browse_plugin_source(&src_pid, &src_id, None, None, None, now);
+                self.set_sidebar_mode(prev_mode);
+                let active_id = self.workbench.settings.active_preset.clone();
+                let active_name = self
+                    .find_preset(&active_id)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| active_id.clone());
+                return Some(PresetSwitchOutcome {
+                    active_preset_id: active_id,
+                    active_preset_name: active_name,
+                    cleared_sidebar_plugins: Vec::new(),
+                    command_errors: Vec::new(),
+                    plugin_outcome: browse_out,
+                    workbench: WorkbenchDomainChanges::changed(),
+                });
+            } else if !still_loading {
+                self.workbench.pending_startup_open_source = None;
+            }
+        }
         // 1. Deferred startup plugin preset awaiting plugin catalog/ready state.
         if let Some(wanted) = self.workbench.pending_startup_preset.clone() {
             if let Some(preset) = self.find_preset(&wanted) {

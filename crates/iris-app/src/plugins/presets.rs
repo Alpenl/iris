@@ -1,6 +1,6 @@
 //! Translates plugin-contributed [`iris_api::PresetSpec`] entries into host
-//! [`iris_core::preset::WorkspacePreset`] items while enforcing `Capability::UiTheme`
-//! and `Capability::MediaSource` boundaries.
+//! [`iris_core::preset::WorkspacePreset`] items while enforcing `Capability::UiTheme`,
+//! `Capability::MediaSource`, and `Capability::ControlPlayback` boundaries.
 
 use iris_api::v2::{Capability, SidebarTab as ApiSidebarTab};
 use iris_api::{
@@ -128,14 +128,12 @@ fn convert_layout_spec(
     info: Option<&PluginInfo>,
     spec: &PresetLayoutSpec,
 ) -> LayoutPatch {
+    let has_control = info.is_some_and(|p| p.has_capability(Capability::ControlPlayback));
     let theme_id = match &spec.theme {
         Some(PresetThemeSpec::SelfTheme) => {
             if info.is_some_and(PluginInfo::has_ui_theme_grant) {
                 Some(format!("plugin:{plugin_id}"))
             } else {
-                log::warn!(
-                    "plugin preset on `{plugin_id}` requested `theme: self` without Capability::UiTheme; ignoring theme"
-                );
                 None
             }
         }
@@ -155,34 +153,47 @@ fn convert_layout_spec(
         directory_open: spec.directory_open,
         sidebar_mode: spec.sidebar_mode.map(map_sidebar_tab),
         window_size: spec.window_size.map(|[w, h]| (w, h)),
-        always_on_top: spec.always_on_top,
+        // `SetAlwaysOnTop` requires `Capability::ControlPlayback`; gate preset pin identically.
+        always_on_top: has_control.then_some(spec.always_on_top).flatten(),
         photo_filmstrip: spec.photo_filmstrip,
         osd_anchor: spec.osd_anchor.map(map_osd_anchor),
         ui_font_scale: None,
     }
 }
 
-fn convert_playback_spec(spec: &PresetPlaybackSpec) -> PlaybackPatch {
-    PlaybackPatch {
-        speed: spec.speed,
+fn convert_playback_spec(
+    info: Option<&PluginInfo>,
+    spec: &PresetPlaybackSpec,
+) -> Option<PlaybackPatch> {
+    let has_control = info.is_some_and(|p| p.has_capability(Capability::ControlPlayback));
+    let patch = PlaybackPatch {
+        // Privileged live mpv playback & audio/subtitle overrides require `ControlPlayback`.
+        speed: has_control.then_some(spec.speed).flatten(),
         on_eof: spec.on_eof.map(map_on_eof),
         seek_step: spec.seek_step,
         sub_scale: spec.sub_scale,
-        sub_pos: spec.sub_pos,
+        sub_pos: has_control.then_some(spec.sub_pos).flatten(),
         sub_font: None,
         sub_border_size: spec.sub_border_size,
         sub_shadow_offset: spec.sub_shadow_offset,
         sub_back_opacity: spec.sub_back_opacity,
         sub_ass_override: spec.sub_ass_override.map(map_ass_override),
-        deinterlace: spec.deinterlace.map(map_deinterlace),
-        audio_channels: spec.audio_channels.map(map_audio_channels),
-        audio_eq_preset: spec.audio_eq_preset.map(map_audio_eq),
-        volume_boost: spec.volume_boost,
+        deinterlace: has_control
+            .then(|| spec.deinterlace.map(map_deinterlace))
+            .flatten(),
+        audio_channels: has_control
+            .then(|| spec.audio_channels.map(map_audio_channels))
+            .flatten(),
+        audio_eq_preset: has_control
+            .then(|| spec.audio_eq_preset.map(map_audio_eq))
+            .flatten(),
+        volume_boost: has_control.then_some(spec.volume_boost).flatten(),
         audio_pitch_correction: spec.audio_pitch_correction,
-        aspect: spec.aspect.map(map_aspect),
+        aspect: has_control.then(|| spec.aspect.map(map_aspect)).flatten(),
         photo_default: spec.photo_default.map(map_photo_default),
         single_click_pause: spec.single_click_pause,
-    }
+    };
+    (patch != PlaybackPatch::default()).then_some(patch)
 }
 
 fn resolve_open_source(
@@ -195,11 +206,7 @@ fn resolve_open_source(
     if sid.is_empty() {
         return None;
     }
-    let has_grant = info.is_some_and(|p| p.has_capability(Capability::MediaSource));
-    if !has_grant {
-        log::warn!(
-            "plugin preset on `{plugin_id}` requested `open_source_id: {sid}` without Capability::MediaSource; ignoring"
-        );
+    if !info.is_some_and(|p| p.has_capability(Capability::MediaSource)) {
         return None;
     }
     let declared_live = window
@@ -212,6 +219,48 @@ fn resolve_open_source(
     (declared_live || declared_manifest).then(|| (plugin_id.to_owned(), sid.to_owned()))
 }
 
+/// Checks whether a plugin holds the capabilities needed to programmatically self-activate
+/// `preset` via `HostCommand::ActivatePreset`, blocking zero-permission plugins from smuggling
+/// playback, window geometry, chrome, or sidebar mutations via `SetPresets` + `ActivatePreset`.
+pub(super) fn plugin_preset_authorized_for_programmatic_activation(
+    info: Option<&PluginInfo>,
+    preset: &WorkspacePreset,
+) -> bool {
+    let Some(info) = info else {
+        return false;
+    };
+    let has_control = info.has_capability(Capability::ControlPlayback);
+    let has_theme = info.has_ui_theme_grant();
+    let has_sidebar = info.has_capability(Capability::UiSidebar);
+
+    if preset.playback.is_some() && !has_control {
+        return false;
+    }
+    if let Some(l) = &preset.layout {
+        if (l.always_on_top.is_some() || l.window_size.is_some()) && !has_control {
+            return false;
+        }
+        if (l.theme_id.is_some()
+            || l.chrome_style.is_some()
+            || l.fit_window_to_video.is_some()
+            || l.osd_anchor.is_some()
+            || l.photo_filmstrip.is_some())
+            && !(has_theme || has_control)
+        {
+            return false;
+        }
+        if (l.directory_open.is_some()
+            || l.directory_side.is_some()
+            || l.directory_width.is_some()
+            || l.sidebar_mode.is_some())
+            && !(has_sidebar || has_theme)
+        {
+            return false;
+        }
+    }
+    preset.open_source.is_none() || info.has_capability(Capability::MediaSource)
+}
+
 pub(super) fn convert_plugin_preset(
     window: &WindowSession,
     plugin_id: &str,
@@ -219,6 +268,11 @@ pub(super) fn convert_plugin_preset(
     spec: &PresetSpec,
 ) -> WorkspacePreset {
     let info = window.list().iter().find(|p| p.id == plugin_id);
+    let layout = spec
+        .layout
+        .as_ref()
+        .map(|l| convert_layout_spec(plugin_id, info, l))
+        .filter(|l| *l != LayoutPatch::default());
     let mut preset = WorkspacePreset {
         id: plugin_preset_id(plugin_id, &spec.id),
         name: spec.name.clone(),
@@ -228,11 +282,11 @@ pub(super) fn convert_plugin_preset(
             plugin_name: plugin_name.to_owned(),
             icon: spec.icon.clone(),
         },
-        layout: spec
-            .layout
+        layout,
+        playback: spec
+            .playback
             .as_ref()
-            .map(|l| convert_layout_spec(plugin_id, info, l)),
-        playback: spec.playback.as_ref().map(convert_playback_spec),
+            .and_then(|pb| convert_playback_spec(info, pb)),
         // Plugin presets can NEVER enable/disable other plugins.
         plugins: None,
         open_source: resolve_open_source(window, plugin_id, info, spec.open_source_id.as_deref()),

@@ -289,7 +289,7 @@ impl WindowShell {
         }
         self.sync_view_timer(cx);
         self.ensure_filmstrip_thumbnails(cx);
-        if let Some(w) = window.as_deref_mut() {
+        if let Some(w) = window {
             self.reconcile_input_focus(w, cx);
         } else {
             self.chrome.pending_focus_reconcile = true;

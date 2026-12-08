@@ -29,6 +29,9 @@ pub use runtime::PresetRuntime;
 /// Maximum persisted custom presets in `presets.json` or portable backup bundles.
 pub const MAX_CUSTOM_PRESETS: usize = 64;
 
+/// Maximum plugin IDs allowed in each `PluginPatch` list (`enable_plugins` / `disable_plugins`).
+pub const MAX_PLUGIN_PATCH_ENTRIES: usize = 64;
+
 /// Maximum serialized size of `presets.json` (`512 KiB`).
 pub const MAX_PRESETS_FILE_BYTES: usize = 512 * 1024;
 
@@ -413,6 +416,8 @@ pub fn sanitize_preset(preset: &mut WorkspacePreset) {
         pl.disable_plugins.dedup();
         pl.enable_plugins
             .retain(|id| !pl.disable_plugins.contains(id));
+        pl.enable_plugins.truncate(MAX_PLUGIN_PATCH_ENTRIES);
+        pl.disable_plugins.truncate(MAX_PLUGIN_PATCH_ENTRIES);
     }
     preset.open_source = preset
         .open_source
@@ -643,8 +648,11 @@ impl PresetManager {
         if !self.presets.iter().any(|p| p.id == base) && !Self::is_builtin_id(&base) {
             return base;
         }
+        // Reserve 5 bytes (`-9999`) so every suffixed slug stays <= 64 bytes (`is_valid_custom_slug`).
+        let prefix = base[..base.len().min(59)].trim_end_matches('-');
+        let prefix = if prefix.is_empty() { "custom" } else { prefix };
         for suffix in 2..=9999 {
-            let candidate = format!("{base}-{suffix}");
+            let candidate = format!("{prefix}-{suffix}");
             if !self.presets.iter().any(|p| p.id == candidate) && !Self::is_builtin_id(&candidate) {
                 return candidate;
             }
@@ -766,7 +774,10 @@ impl PresetManager {
         sanitize_preset(&mut preset);
         let id = preset.id.clone();
         self.presets.push(preset);
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.presets.pop();
+            return Err(err);
+        }
         Ok(id)
     }
 
@@ -782,9 +793,14 @@ impl PresetManager {
         if self.write_blocked {
             return Err("presets.json is write-blocked".into());
         }
-        let Some(existing) = self.presets.iter().find(|p| p.id == id && p.is_custom()) else {
+        let Some(ix) = self
+            .presets
+            .iter()
+            .position(|p| p.id == id && p.is_custom())
+        else {
             return Ok(false);
         };
+        let existing = &self.presets[ix];
         let mut updated = Self::capture_from_current(
             &existing.id,
             &existing.name,
@@ -796,14 +812,11 @@ impl PresetManager {
             Some(existing),
         );
         updated.origin = PresetOrigin::Custom;
-        if let Some(slot) = self
-            .presets
-            .iter_mut()
-            .find(|p| p.id == id && p.is_custom())
-        {
-            *slot = updated;
+        let prev = std::mem::replace(&mut self.presets[ix], updated);
+        if let Err(err) = self.save() {
+            self.presets[ix] = prev;
+            return Err(err);
         }
-        self.save()?;
         Ok(true)
     }
 
@@ -822,16 +835,20 @@ impl PresetManager {
             return Err("preset name cannot be empty".into());
         }
         let clean_desc = sanitize_preset_text(description, 160);
-        let Some(slot) = self
+        let Some(ix) = self
             .presets
-            .iter_mut()
-            .find(|p| p.id == id && p.is_custom())
+            .iter()
+            .position(|p| p.id == id && p.is_custom())
         else {
             return Ok(false);
         };
-        slot.name = clean_name;
-        slot.description = clean_desc;
-        self.save()?;
+        let prev_name = std::mem::replace(&mut self.presets[ix].name, clean_name);
+        let prev_desc = std::mem::replace(&mut self.presets[ix].description, clean_desc);
+        if let Err(err) = self.save() {
+            self.presets[ix].name = prev_name;
+            self.presets[ix].description = prev_desc;
+            return Err(err);
+        }
         Ok(true)
     }
 
@@ -853,12 +870,18 @@ impl PresetManager {
         if self.write_blocked {
             return Err("presets.json is write-blocked".into());
         }
-        let before = self.presets.len();
-        self.presets.retain(|p| !(p.id == id && p.is_custom()));
-        if self.presets.len() == before {
+        let Some(ix) = self
+            .presets
+            .iter()
+            .position(|p| p.id == id && p.is_custom())
+        else {
             return Ok(false);
+        };
+        let removed = self.presets.remove(ix);
+        if let Err(err) = self.save() {
+            self.presets.insert(ix, removed);
+            return Err(err);
         }
-        self.save()?;
         Ok(true)
     }
 
@@ -924,6 +947,12 @@ pub fn validate_custom_presets_list(
         preset.origin = PresetOrigin::Custom;
         sanitize_preset(&mut preset);
         out.push(preset);
+    }
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    if json.len() > MAX_PRESETS_FILE_BYTES {
+        return Err(format!(
+            "presets.json exceeds {MAX_PRESETS_FILE_BYTES} bytes"
+        ));
     }
     Ok(out)
 }
@@ -1233,5 +1262,113 @@ mod tests {
             with_win.layout.as_ref().unwrap().window_size,
             Some((900., 600.))
         );
+    }
+
+    #[test]
+    fn preset_manager_rolls_back_crud_on_save_failure_and_caps_slugs_and_plugin_patches() {
+        use super::{
+            MAX_PLUGIN_PATCH_ENTRIES, PluginPatch, is_valid_custom_slug,
+            validate_custom_presets_list,
+        };
+
+        // 1. Colliding 64-byte preferred slug must stay <= 64 bytes and pass is_valid_custom_slug.
+        let dir = TestDir::new("presets-crud-rollback");
+        let file = dir.join("presets.json");
+        let mut mgr = PresetManager::load_from(&file);
+        let long_slug = "a".repeat(64);
+        let mk = |id: &str, name: &str| WorkspacePreset {
+            id: id.into(),
+            name: name.into(),
+            description: "desc".into(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: Some(PluginPatch {
+                enable_plugins: (0..100).map(|i| format!("vendor.en-{i:03}")).collect(),
+                disable_plugins: (0..100).map(|i| format!("vendor.dis-{i:03}")).collect(),
+            }),
+            open_source: None,
+        };
+        let first_id = mgr.save_custom(mk(&long_slug, "First")).unwrap();
+        let second_id = mgr.save_custom(mk(&long_slug, "Second")).unwrap();
+        assert_eq!(first_id, long_slug);
+        assert!(is_valid_custom_slug(&second_id));
+        assert!(second_id.len() <= 64);
+        assert_ne!(first_id, second_id);
+
+        // PluginPatch lists are capped at MAX_PLUGIN_PATCH_ENTRIES.
+        let saved_first = mgr.get(&first_id).unwrap();
+        assert_eq!(
+            saved_first.plugins.as_ref().unwrap().enable_plugins.len(),
+            MAX_PLUGIN_PATCH_ENTRIES
+        );
+        assert_eq!(
+            saved_first.plugins.as_ref().unwrap().disable_plugins.len(),
+            MAX_PLUGIN_PATCH_ENTRIES
+        );
+        // Reloading from disk preserves both slugs cleanly.
+        let reloaded = PresetManager::load_from(&file);
+        assert!(reloaded.get(&first_id).is_some());
+        assert!(reloaded.get(&second_id).is_some());
+
+        // 2. Replace backing path with an unwritable directory so every CRUD save() fails and
+        //    must roll back in-memory mutations identically.
+        let bad_dir = dir.join("not-a-file-dir");
+        std::fs::create_dir(&bad_dir).unwrap();
+        let mut failing = PresetManager {
+            presets: mgr.presets.clone(),
+            backing_path: Some(bad_dir),
+            write_blocked: false,
+        };
+        let before = failing.presets.clone();
+        assert!(failing.save_custom(mk("third", "Third")).is_err());
+        assert_eq!(failing.presets, before);
+
+        assert!(
+            failing
+                .rename_custom(&first_id, "Renamed", "NewDesc")
+                .is_err()
+        );
+        assert_eq!(failing.presets, before);
+
+        let rt = PresetRuntime::new(Settings::default(), None, false);
+        assert!(
+            failing
+                .update_from_current(
+                    &first_id,
+                    PresetCaptureScope::default(),
+                    &Settings::default(),
+                    &rt,
+                    &PresetLayout::default(),
+                )
+                .is_err()
+        );
+        assert_eq!(failing.presets, before);
+
+        assert!(failing.delete_custom(&first_id).is_err());
+        assert_eq!(failing.presets, before);
+
+        // 3. validate_custom_presets_list rejects batches exceeding MAX_PRESETS_FILE_BYTES early.
+        let huge_plugins: Vec<String> = (0..MAX_PLUGIN_PATCH_ENTRIES)
+            .map(|i| format!("{}.{i:03}", "x".repeat(120)))
+            .collect();
+        let huge_batch: Vec<WorkspacePreset> = (0..super::MAX_CUSTOM_PRESETS)
+            .map(|i| WorkspacePreset {
+                id: format!("huge-{i:02}"),
+                name: "Huge".into(),
+                description: "d".repeat(160),
+                origin: PresetOrigin::Custom,
+                layout: None,
+                playback: None,
+                plugins: Some(PluginPatch {
+                    enable_plugins: huge_plugins.clone(),
+                    disable_plugins: (0..MAX_PLUGIN_PATCH_ENTRIES)
+                        .map(|j| format!("{}.{j:03}", "y".repeat(120)))
+                        .collect(),
+                }),
+                open_source: None,
+            })
+            .collect();
+        assert!(validate_custom_presets_list(huge_batch).is_err());
     }
 }

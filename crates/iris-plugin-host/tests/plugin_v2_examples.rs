@@ -230,11 +230,16 @@ fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession
             assert_eq!(shell.fit_window_to_video, Some(true));
             assert_eq!(shell.dock_margin, Some(0.0));
             let presets = manager.presets();
-            assert!(
-                presets
-                    .iter()
-                    .any(|(pid, _, spec)| *pid == "example.slate-minimal" && spec.id == "focus"),
-                "slate-minimal declarative preset should be exposed in WindowSession::presets"
+            let focus = presets
+                .iter()
+                .find(|(pid, _, spec)| *pid == "example.slate-minimal" && spec.id == "focus")
+                .expect(
+                    "slate-minimal declarative preset should be exposed in WindowSession::presets",
+                );
+            assert_eq!(
+                focus.2.layout.as_ref().and_then(|l| l.theme.as_ref()),
+                Some(&iris_api::PresetThemeSpec::SelfTheme),
+                "slate-minimal focus preset must declare layout.theme = \"self\""
             );
         }
         other => panic!("unexpected theme example {other}"),

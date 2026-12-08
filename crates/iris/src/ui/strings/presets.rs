@@ -501,13 +501,14 @@ pub(in crate::ui) const fn fallback_default_toast(loc: UiLocale) -> &'static str
 #[cfg(test)]
 mod tests {
     use iris_core::locale::UiLocale;
-    use iris_core::preset::{LayoutPatch, PresetOrigin, WorkspacePreset, builtin_presets};
+    use iris_core::preset::{LayoutPatch, PresetManager, PresetOrigin, WorkspacePreset};
 
     use super::*;
 
     fn has_cjk(s: &str) -> bool {
-        s.chars()
-            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c))
+        s.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
+        })
     }
 
     #[test]
@@ -683,7 +684,7 @@ mod tests {
             assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
         }
 
-        for preset in builtin_presets() {
+        for preset in PresetManager::builtin_presets() {
             let name_en = preset_display_name(UiLocale::En, &preset);
             let desc_en = preset_display_description(UiLocale::En, &preset);
             assert!(!name_en.is_empty() && !has_cjk(&name_en));

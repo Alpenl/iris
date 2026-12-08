@@ -13,7 +13,9 @@ use std::path::PathBuf;
 
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
-use iris_core::preset::{PresetLayout, PresetManager, PresetRuntime, is_plugin_preset_id};
+use iris_core::preset::{
+    PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
+};
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
 
 pub use backup::BackupImportOutcome;
@@ -232,11 +234,20 @@ impl StartupWorkbench {
     }
 
     pub fn initial_window_state(&self) -> InitialWindowState {
-        initial_window_state(self.workbench.settings())
+        let mut st = initial_window_state(self.workbench.settings());
+        if let Some((w, h)) = self
+            .workbench
+            .startup_preset_transition
+            .as_ref()
+            .and_then(|t| t.window_size)
+        {
+            st.size = (w.clamp(480., 7680.), h.clamp(300., 4320.));
+        }
+        st
     }
 
     pub fn initial_window_size(&self) -> (f32, f32) {
-        initial_window_size(self.workbench.settings())
+        self.initial_window_state().size
     }
 }
 
@@ -249,6 +260,10 @@ pub struct WorkbenchController {
     pub(crate) preset_rt: PresetRuntime,
     /// Deferred `"plugin:<pid>:<id>"` preset persisted in `settings.conf` awaiting plugin ready.
     pub(crate) pending_startup_preset: Option<String>,
+    /// Transition emitted by a built-in/custom preset replayed during cold startup.
+    pub(crate) startup_preset_transition: Option<PresetTransition>,
+    /// Optional `(plugin_id, source_id)` deferred from a cold-startup custom preset until plugins initialize.
+    pub(crate) pending_startup_open_source: Option<(String, String)>,
     pub(crate) keymap: Keymap,
     pub(crate) locale: UiLocale,
 }
@@ -264,6 +279,8 @@ impl WorkbenchController {
             presets: PresetManager::in_memory(),
             preset_rt,
             pending_startup_preset: None,
+            startup_preset_transition: None,
+            pending_startup_open_source: None,
             keymap,
             locale: UiLocale::default(),
         }
@@ -282,6 +299,8 @@ impl WorkbenchController {
             loaded.write_blocked,
         );
         let mut pending_startup_preset = None;
+        let mut startup_preset_transition = None;
+        let mut pending_startup_open_source = None;
         let wanted = settings.active_preset.trim().to_owned();
         if wanted.is_empty() || wanted == "default" {
             settings.active_preset = "default".into();
@@ -293,7 +312,9 @@ impl WorkbenchController {
                 speed: settings.speed.unwrap_or(1.0),
                 ..PresetLayout::default()
             };
-            let _ = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
+            let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
+            pending_startup_open_source = tr.open_source.clone();
+            startup_preset_transition = Some(tr);
         } else {
             settings.active_preset = "default".into();
         }
@@ -304,6 +325,8 @@ impl WorkbenchController {
             presets,
             preset_rt,
             pending_startup_preset,
+            startup_preset_transition,
+            pending_startup_open_source,
             keymap,
             locale: UiLocale::default(),
         }
@@ -400,13 +423,14 @@ impl WorkbenchController {
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         self.settings.volume = Some(volume.clamp(0., self.settings.max_volume()));
-        if self.settings.remember_speed {
+        if self.settings.remember_speed && !self.preset_rt.owns_speed() {
             self.settings.speed = Some(speed.clamp(MIN_SPEED, MAX_SPEED));
         }
         if self.settings.remember_window_size
             && let Some(snap) = window_state_to_save
         {
-            if let Some((w, h)) = snap.normal_size
+            if !self.preset_rt.owns_window_size()
+                && let Some((w, h)) = snap.normal_size
                 && w.is_finite()
                 && h.is_finite()
                 && w >= 480.

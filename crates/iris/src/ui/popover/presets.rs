@@ -33,7 +33,7 @@ pub(super) enum PresetsStatic {
 pub(super) enum PresetsRow {
     Preset {
         index: usize,
-        preset: WorkspacePreset,
+        preset: Box<WorkspacePreset>,
         active: bool,
         modified: bool,
         shortcut: Option<SharedString>,
@@ -124,7 +124,7 @@ fn build_presets_model_from_parts(
                 action,
                 row: PresetsRow::Preset {
                     index: row_ix,
-                    preset,
+                    preset: Box::new(preset),
                     active,
                     modified,
                     shortcut,
@@ -341,12 +341,14 @@ fn render_footer_row(
         ..
     } = item;
     match row {
-        PresetsRow::FooterSaveNew => footer_action_row("preset-pop-save-new", label, true, kb_focused, t)
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.dismiss_popover(cx);
-                this.open_save_preset_dialog(w, cx);
-            }))
-            .into_any_element(),
+        PresetsRow::FooterSaveNew => {
+            footer_action_row("preset-pop-save-new", label, true, kb_focused, t)
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.dismiss_popover(cx);
+                    this.open_save_preset_dialog(w, cx);
+                }))
+                .into_any_element()
+        }
         PresetsRow::FooterUpdateActive { id } => {
             footer_action_row("preset-pop-update-active", label, false, kb_focused, t)
                 .on_click(model_listener(model, move |this, _, w, cx| {
@@ -355,18 +357,22 @@ fn render_footer_row(
                 }))
                 .into_any_element()
         }
-        PresetsRow::FooterReapply => footer_action_row("preset-pop-reapply", label, false, kb_focused, t)
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.dismiss_popover(cx);
-                this.reapply_active_preset(Some(w), cx);
-            }))
-            .into_any_element(),
-        PresetsRow::FooterManage => footer_action_row("preset-pop-manage", label, false, kb_focused, t)
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.dismiss_popover(cx);
-                this.open_presets_settings(w, cx);
-            }))
-            .into_any_element(),
+        PresetsRow::FooterReapply => {
+            footer_action_row("preset-pop-reapply", label, false, kb_focused, t)
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.dismiss_popover(cx);
+                    this.reapply_active_preset(Some(w), cx);
+                }))
+                .into_any_element()
+        }
+        PresetsRow::FooterManage => {
+            footer_action_row("preset-pop-manage", label, false, kb_focused, t)
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.dismiss_popover(cx);
+                    this.open_presets_settings(w, cx);
+                }))
+                .into_any_element()
+        }
         PresetsRow::Preset { .. } => div().into_any_element(),
     }
 }
@@ -451,14 +457,14 @@ pub(super) fn render_presets_popover(
 #[cfg(test)]
 mod tests {
     use iris_core::locale::UiLocale;
-    use iris_core::preset::{PresetOrigin, WorkspacePreset, builtin_presets};
+    use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
 
     use super::{PresetsRow, PresetsStatic, build_presets_model_from_parts};
     use crate::ui::popover::{PopoverAction, RenderScrollNode};
 
     #[test]
     fn presets_model_aligns_scroll_child_indices_sticky_footer_and_clamps_focus() {
-        let mut all = builtin_presets();
+        let mut all = PresetManager::builtin_presets();
         all.push(WorkspacePreset {
             id: "plugin:demo:focus".into(),
             name: "Demo Focus".into(),
@@ -484,13 +490,8 @@ mod tests {
             plugins: None,
         });
 
-        let model = build_presets_model_from_parts(
-            UiLocale::En,
-            all,
-            "night-watch",
-            true,
-            |_| None,
-        );
+        let model =
+            build_presets_model_from_parts(UiLocale::En, all, "night-watch", true, |_| None);
         let entries = model.entries();
         // 5 built-in + 1 plugin + 1 custom + 4 footer (SaveNew, UpdateActive, Reapply, Manage) = 11.
         assert_eq!(entries.len(), 11);
