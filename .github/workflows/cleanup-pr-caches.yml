@@ -1,0 +1,48 @@
+name: Cleanup PR caches
+on:
+  pull_request:
+    types: [closed]
+permissions:
+  actions: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete caches scoped to closed pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid pull request number: $PR_NUMBER" >&2
+            exit 1
+          fi
+          TARGET_REF="refs/pull/${PR_NUMBER}/merge"
+          if [[ ! "$TARGET_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]; then
+            echo "Refusing non-PR cache ref: $TARGET_REF" >&2
+            exit 1
+          fi
+          if ! LINES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?ref=${TARGET_REF}&per_page=100" --jq '.actions_caches[] | [.id, .ref] | @tsv')"; then
+            echo "Unable to list caches for ${TARGET_REF}; skipping cleanup."
+            exit 0
+          fi
+          if [[ -z "$LINES" ]]; then
+            echo "No caches found for ${TARGET_REF}."
+            exit 0
+          fi
+          deleted=0
+          while IFS=$'\t' read -r cache_id cache_ref; do
+            [[ -z "$cache_id" ]] && continue
+            if [[ "$cache_ref" != "$TARGET_REF" || ! "$cache_id" =~ ^[0-9]+$ ]]; then
+              echo "Skipping unexpected cache entry: id=${cache_id} ref=${cache_ref}" >&2
+              continue
+            fi
+            if gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${cache_id}" >/dev/null 2>&1; then
+              deleted=$((deleted + 1))
+            else
+              echo "Ignoring already-deleted or inaccessible cache id ${cache_id} (${TARGET_REF})."
+            fi
+          done <<< "$LINES"
+          echo "Deleted ${deleted} cache(s) for ${TARGET_REF}."

@@ -1574,7 +1574,7 @@ class IrisHarnessSession:
             self.reader = threading.Thread(target=self._read_stderr, daemon=True)
             self.reader.start()
             control_cls = _load_control_client_class()
-            self.control = control_cls(self.endpoint, timeout=self.timeout, process=self.proc)
+            self.control = control_cls(self.endpoint, timeout=max(self.timeout, 5.0), process=self.proc)
         except BaseException:
             self.close()
             raise

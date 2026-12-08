@@ -328,7 +328,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
                 timeline_req = Some(req);
             }
         }
-        ws.is_ready("test.stream") && timeline_req.is_some()
+        ws.enabled("test.stream") && timeline_req.is_some()
     });
 
     // Execute timeline enhancement and verify ReadyEffect::Timeline ownership handle.
@@ -1013,9 +1013,9 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
 
     wait(|| {
         ws.poll();
-        ws.is_ready("test.theme-a")
-            && ws.is_ready("test.theme-b")
-            && ws.is_ready("test.no-theme")
+        ws.enabled("test.theme-a")
+            && ws.enabled("test.theme-b")
+            && ws.enabled("test.no-theme")
             && ws
                 .list()
                 .iter()
@@ -1236,8 +1236,8 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
 
     wait(|| {
         ws.poll();
-        ws.is_ready("test.t1")
-            && ws.is_ready("test.t2")
+        ws.enabled("test.t1")
+            && ws.enabled("test.t2")
             && ws
                 .list()
                 .iter()
@@ -1595,8 +1595,8 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     wait(|| {
         ws.poll();
         ws.overlay_nodes().count() == 7
-            && ws.is_ready("test.timed_cover")
-            && ws.is_ready("test.timed_benign")
+            && ws.enabled("test.timed_cover")
+            && ws.enabled("test.timed_benign")
     });
 
     // Populate `enhance.bank` with an opaque `CueContent::Vector` cover for `test.timed_cover`

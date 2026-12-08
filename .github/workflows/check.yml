@@ -222,10 +222,9 @@ jobs:
             target/wasm32-unknown-unknown/release/deps
             target/wasm32-unknown-unknown/release/build
             target/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
+          key: iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
-            iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-            iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       # Reuse the checksum-pinned prebuilt LGPL media SDK for macOS tests (exact parity
       # with release builds, ~3s cached vs ~70-90s Homebrew bottle pouring); fall back to
       # Homebrew only when a PR edits sources.lock.json or build-media.py.
@@ -240,10 +239,12 @@ jobs:
         id: mac-prebuilt-mpv
         if: needs.changes.outputs.docs_only != 'true' && steps.mac-test-mpv-cache.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          RUNNER_ARCH: ${{ runner.arch }}
         run: |
           set -euo pipefail
           TARGET="macos-arm64"
-          if [[ "${{ runner.arch }}" == "X64" ]]; then
+          if [[ "$RUNNER_ARCH" == "X64" ]]; then
             TARGET="macos-x86_64"
           fi
           python3 -B scripts/release/fetch-media-sdk.py fetch \
@@ -308,6 +309,7 @@ jobs:
           import shutil
           from pathlib import Path
 
+          exact = {"iris", "iris.exe", "iris.pdb"}
           prefixes = (
               "iris-",
               "iris_",
@@ -319,8 +321,6 @@ jobs:
               "playback_headless.",
               "player_scoped_plugin-",
               "player_scoped_plugin.",
-              "presets-",
-              "presets.",
               "vfs_http-",
               "vfs_http.",
           )
@@ -335,7 +335,8 @@ jobs:
                   if not directory.is_dir():
                       continue
                   for entry in directory.iterdir():
-                      if entry.name == "iris" or entry.name.startswith(prefixes):
+                      name = entry.name.lower()
+                      if name in exact or name.startswith(prefixes):
                           if entry.is_dir() and not entry.is_symlink():
                               shutil.rmtree(entry)
                           else:
@@ -402,10 +403,9 @@ jobs:
             target/wasm32-unknown-unknown/release/deps
             target/wasm32-unknown-unknown/release/build
             target/wasm32-unknown-unknown/release/.fingerprint
-          key: iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
+          key: iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
-            iris-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-            iris-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -446,6 +446,7 @@ jobs:
           import shutil
           from pathlib import Path
 
+          exact = {"iris", "iris.exe", "iris.pdb"}
           prefixes = (
               "iris-",
               "iris_",
@@ -457,8 +458,6 @@ jobs:
               "playback_headless.",
               "player_scoped_plugin-",
               "player_scoped_plugin.",
-              "presets-",
-              "presets.",
               "vfs_http-",
               "vfs_http.",
           )
@@ -473,7 +472,8 @@ jobs:
                   if not directory.is_dir():
                       continue
                   for entry in directory.iterdir():
-                      if entry.name == "iris" or entry.name.startswith(prefixes):
+                      name = entry.name.lower()
+                      if name in exact or name.startswith(prefixes):
                           if entry.is_dir() and not entry.is_symlink():
                               shutil.rmtree(entry)
                           else:
