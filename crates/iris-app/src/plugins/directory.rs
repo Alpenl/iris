@@ -180,6 +180,92 @@ pub struct PluginDirectoryState {
     pub category_filter: Option<RegistryKind>,
 }
 
+struct SearchToken {
+    lower: String,
+    is_ascii: bool,
+    may_fold_non_ascii: bool,
+}
+
+fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= last {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Case-insensitive substring check that avoids UTF-8 decoding and heap allocations for ASCII
+/// needles (even across CJK/mixed UTF-8 haystacks) while preserving exact Unicode parity with
+/// `haystack.to_lowercase().contains(needle_lower)`.
+fn contains_ignore_case(haystack: &str, token: &SearchToken, scratch: &mut String) -> bool {
+    let needle_lower = token.lower.as_str();
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if token.is_ascii {
+        if contains_ascii_ignore_case_raw(haystack.as_bytes(), needle_lower.as_bytes()) {
+            return true;
+        }
+        // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k") lowercase from non-ASCII to ASCII.
+        if haystack.is_ascii()
+            || !token.may_fold_non_ascii
+            || (!haystack.contains('\u{0130}') && !haystack.contains('\u{212A}'))
+        {
+            return false;
+        }
+    } else if haystack.is_ascii() {
+        return false;
+    }
+    if haystack.contains('\u{03A3}') {
+        return haystack.to_lowercase().contains(needle_lower);
+    }
+    scratch.clear();
+    for ch in haystack.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.push(lc);
+        }
+    }
+    scratch.contains(needle_lower)
+}
+
+fn entry_matches_token(entry: &RegistryEntry, token: &SearchToken, scratch: &mut String) -> bool {
+    contains_ignore_case(&entry.id, token, scratch)
+        || contains_ignore_case(&entry.name, token, scratch)
+        || entry
+            .name_en
+            .as_deref()
+            .is_some_and(|s| contains_ignore_case(s, token, scratch))
+        || entry
+            .tags
+            .iter()
+            .any(|tag| contains_ignore_case(tag, token, scratch))
+        || entry
+            .author
+            .as_deref()
+            .is_some_and(|s| contains_ignore_case(s, token, scratch))
+        || contains_ignore_case(&entry.summary, token, scratch)
+        || entry
+            .summary_en
+            .as_deref()
+            .is_some_and(|s| contains_ignore_case(s, token, scratch))
+}
+
 /// Filters `registry.entries` by optional category and case-insensitive whitespace tokens
 /// across `id`, `name`, `name_en`, `summary`, `summary_en`, `tags`, and `author`.
 pub fn filtered_registry_entries<'a>(
@@ -187,11 +273,22 @@ pub fn filtered_registry_entries<'a>(
     category: Option<RegistryKind>,
     query: &str,
 ) -> Vec<&'a RegistryEntry> {
-    let tokens: Vec<String> = query
+    let tokens: Vec<SearchToken> = query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
+        .map(|lower| {
+            let is_ascii = lower.is_ascii();
+            let may_fold_non_ascii =
+                is_ascii && lower.as_bytes().iter().any(|&b| b == b'i' || b == b'k');
+            SearchToken {
+                lower,
+                is_ascii,
+                may_fold_non_ascii,
+            }
+        })
         .collect();
+    let mut scratch = String::new();
     registry
         .entries
         .iter()
@@ -204,17 +301,9 @@ pub fn filtered_registry_entries<'a>(
             if tokens.is_empty() {
                 return true;
             }
-            let hay = format!(
-                "{} {} {} {} {} {} {}",
-                entry.id.to_lowercase(),
-                entry.name.to_lowercase(),
-                entry.name_en.as_deref().unwrap_or("").to_lowercase(),
-                entry.summary.to_lowercase(),
-                entry.summary_en.as_deref().unwrap_or("").to_lowercase(),
-                entry.author.as_deref().unwrap_or("").to_lowercase(),
-                entry.tags.join(" ").to_lowercase(),
-            );
-            tokens.iter().all(|tok| hay.contains(tok))
+            tokens
+                .iter()
+                .all(|tok| entry_matches_token(entry, tok, &mut scratch))
         })
         .collect()
 }
@@ -619,5 +708,72 @@ mod tests {
             plugin_theme_status_for(&plugins[3], "graphite"),
             PluginThemeStatus::None
         );
+    }
+
+    #[test]
+    fn filtered_registry_entries_unicode_and_mixed_cjk_ascii_parity() {
+        let mk = |id: &str, name: &str, summary: &str, tags: &[&str]| RegistryEntry {
+            id: id.into(),
+            name: name.into(),
+            name_en: None,
+            summary: summary.into(),
+            summary_en: None,
+            kind: RegistryKind::Tool,
+            github_spec: "owner/repo".into(),
+            author: Some("Author".into()),
+            tags: tags.iter().map(|s| (*s).into()).collect(),
+            homepage: None,
+            min_iris_version: None,
+            permissions_hint: Vec::new(),
+        };
+        let registry = PluginRegistry {
+            schema_version: 1,
+            updated_at: None,
+            entries: vec![
+                mk("p.turkish", "İstanbul", "中文插件", &["theme"]),
+                mk("p.kelvin", "Kelvin Tool", "温度", &["meter"]),
+                mk("p.greek", "Σίγμα", "Alpha Beta", &["math"]),
+                mk(
+                    "p.mixed",
+                    "Bilibili 弹幕源",
+                    "支持 4K HDR",
+                    &["video", "danmaku"],
+                ),
+            ],
+        };
+        for query in [
+            "i",
+            "k",
+            "σ",
+            "bilibili 4k",
+            "弹幕 danmaku",
+            "THEME 中文",
+            "beta math",
+        ] {
+            let actual: Vec<&str> = filtered_registry_entries(&registry, None, query)
+                .into_iter()
+                .map(|e| e.id.as_str())
+                .collect();
+            let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+            let expected: Vec<&str> = registry
+                .entries
+                .iter()
+                .filter(|e| {
+                    let hay = format!(
+                        "{} {} {} {} {} {} {}",
+                        e.id.to_lowercase(),
+                        e.name.to_lowercase(),
+                        e.name_en.as_deref().unwrap_or("").to_lowercase(),
+                        e.summary.to_lowercase(),
+                        e.summary_en.as_deref().unwrap_or("").to_lowercase(),
+                        e.author.as_deref().unwrap_or("").to_lowercase(),
+                        e.tags.join(" ").to_lowercase(),
+                    );
+                    tokens.iter().all(|t| hay.contains(t))
+                })
+                .map(|e| e.id.as_str())
+                .collect();
+            assert_eq!(actual, expected, "mismatch for query `{query}`");
+        }
     }
 }

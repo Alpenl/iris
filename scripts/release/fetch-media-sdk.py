@@ -7,10 +7,12 @@ sources on every release, while automatically falling back to a clean source
 build whenever `sources.lock.json` or `build-media.py` changes.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -222,20 +224,27 @@ def repack_test_runtime(full_archive: Path, output_archive: Path) -> None:
     output_archive.parent.mkdir(parents=True, exist_ok=True)
     kept = 0
     has_import_lib = False
-    with tarfile.open(full_archive, "r:gz") as src, tarfile.open(output_archive, "w:gz") as dst:
-        for member in src.getmembers():
-            if not _is_test_runtime_member(member.name):
-                continue
-            if member.issym() or member.islnk():
-                raise RuntimeError(f"Unexpected symlink in Windows test runtime: {member.name!r}")
-            normalized = _normalize_member_name(member.name)
-            if normalized == "media-sdk/prefix/lib/mpv.lib":
-                has_import_lib = True
-            info = copy.copy(member)
-            info.name = normalized
-            fileobj = src.extractfile(member) if member.isfile() else None
-            dst.addfile(info, fileobj)
-            kept += 1
+    try:
+        with (
+            tarfile.open(os.fspath(full_archive), "r|gz") as src,
+            tarfile.open(os.fspath(output_archive), "w|gz", compresslevel=6) as dst,
+        ):
+            for member in src:
+                if not _is_test_runtime_member(member.name):
+                    continue
+                if member.issym() or member.islnk():
+                    raise RuntimeError(f"Unexpected symlink in Windows test runtime: {member.name!r}")
+                normalized = _normalize_member_name(member.name)
+                if normalized == "media-sdk/prefix/lib/mpv.lib":
+                    has_import_lib = True
+                info = copy.copy(member)
+                info.name = normalized
+                fileobj = src.extractfile(member) if member.isfile() else None
+                dst.addfile(info, fileobj)
+                kept += 1
+    except BaseException:
+        output_archive.unlink(missing_ok=True)
+        raise
     if kept == 0 or not has_import_lib:
         output_archive.unlink(missing_ok=True)
         raise RuntimeError(
@@ -292,15 +301,21 @@ def build_lock_document(
         raise RuntimeError(f"Release tag must match media-sdk-v*: {release_tag!r}")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise RuntimeError(f"Invalid GitHub repository slug: {repo!r}")
-    targets = {}
+    archives = {}
     for target in TARGETS:
         archive = assets_dir / f"media-sdk-{target}.tar.gz"
         if not archive.is_file():
             raise RuntimeError(f"Missing media SDK archive for {target}: {archive}")
-        targets[target] = {
+        archives[target] = archive
+    with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
+        digests = dict(zip(TARGETS, pool.map(file_sha256, (archives[t] for t in TARGETS))))
+    targets = {
+        target: {
             "url": f"https://github.com/{repo}/releases/download/{release_tag}/media-sdk-{target}.tar.gz",
-            "sha256": file_sha256(archive),
+            "sha256": digests[target],
         }
+        for target in TARGETS
+    }
     doc = {
         "schema": 1,
         "release_tag": release_tag,

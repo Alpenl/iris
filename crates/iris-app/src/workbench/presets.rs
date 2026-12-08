@@ -33,11 +33,12 @@ pub struct PresetDeleteStep {
 }
 
 impl WorkbenchController {
-    pub(crate) fn switch_to_resolved_preset(
+    fn run_preset_transition(
         &mut self,
-        target_id: &str,
-        target: Option<&WorkspacePreset>,
-        current_layout: PresetLayout,
+        apply: impl FnOnce(
+            &mut iris_core::preset::PresetRuntime,
+            &mut iris_core::settings::Settings,
+        ) -> PresetTransition,
     ) -> PresetSwitchStep {
         let prev_preset_id = self.settings.active_preset.clone();
         let prev_theme = self.settings.theme_id.clone();
@@ -45,10 +46,10 @@ impl WorkbenchController {
         let prev_disabled_plugins = self.settings.disabled_plugins.clone();
         let prev_pinned = self.settings.always_on_top;
         self.pending_startup_preset = None;
+        self.pending_startup_open_source = None;
+        self.startup_preset_transition = None;
 
-        let transition =
-            self.preset_rt
-                .switch_to_preset(target_id, target, &mut self.settings, current_layout);
+        let transition = apply(&mut self.preset_rt, &mut self.settings);
         let theme_changed = self.settings.theme_id != prev_theme
             || (self.settings.ui_font_scale - prev_scale).abs() > 0.005
             || prev_disabled_plugins != self.settings.disabled_plugins;
@@ -71,41 +72,25 @@ impl WorkbenchController {
         }
     }
 
+    pub(crate) fn switch_to_resolved_preset(
+        &mut self,
+        target_id: &str,
+        target: Option<&WorkspacePreset>,
+        current_layout: PresetLayout,
+    ) -> PresetSwitchStep {
+        self.run_preset_transition(|rt, settings| {
+            rt.switch_to_preset(target_id, target, settings, current_layout)
+        })
+    }
+
     pub(crate) fn apply_resolved_startup_preset(
         &mut self,
         preset: &WorkspacePreset,
         initial_layout: PresetLayout,
     ) -> PresetSwitchStep {
-        let prev_preset_id = self.settings.active_preset.clone();
-        let prev_theme = self.settings.theme_id.clone();
-        let prev_scale = self.settings.ui_font_scale;
-        let prev_disabled_plugins = self.settings.disabled_plugins.clone();
-        let prev_pinned = self.settings.always_on_top;
-        self.pending_startup_preset = None;
-
-        let transition =
-            self.preset_rt
-                .apply_startup_preset(preset, &mut self.settings, initial_layout);
-        let theme_changed = self.settings.theme_id != prev_theme
-            || (self.settings.ui_font_scale - prev_scale).abs() > 0.005
-            || prev_disabled_plugins != self.settings.disabled_plugins;
-        let changes = WorkbenchDomainChanges {
-            changed: true,
-            theme_changed,
-            layout_changed: true,
-            keymap_changed: false,
-            locale_changed: false,
-            always_on_top_changed: (self.settings.always_on_top != prev_pinned
-                || self.settings.always_on_top)
-                .then_some(self.settings.always_on_top),
-            window_resize: transition.window_size,
-        };
-        PresetSwitchStep {
-            prev_preset_id,
-            transition,
-            prev_disabled_plugins,
-            changes,
-        }
+        self.run_preset_transition(|rt, settings| {
+            rt.apply_startup_preset(preset, settings, initial_layout)
+        })
     }
 
     pub(crate) fn capture_and_save_custom_preset(

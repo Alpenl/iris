@@ -342,62 +342,75 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    pub(super) fn sync_plugin_context_meta(&mut self) {
+    pub(super) fn sync_plugin_workspace_fields(&mut self) {
         let locale = match self.active_locale {
             UiLocale::ZhHans => "zh-hans",
             UiLocale::En => "en",
         };
-        let active_theme_id = self.workbench.settings.theme_id.clone();
+        let active_theme_id = self.workbench.settings.theme_id.as_str();
         let theme_mode = self
             .plugins
-            .active_theme()
+            .active_theme_summary()
             .and_then(|t| t.mode)
             .map(|mode| match mode {
                 iris_api::ThemeMode::Light => "light",
                 iris_api::ThemeMode::Dark => "dark",
             })
             .unwrap_or_else(|| {
-                if matches!(active_theme_id.as_str(), "daylight" | "paper") {
+                if matches!(active_theme_id, "daylight" | "paper") {
                     "light"
                 } else {
                     "dark"
                 }
             });
+        let always_on_top = self.workbench.settings.always_on_top;
+        let sidebar_open = self.workbench.settings.directory_open;
+        let sidebar_mode = self.catalog.sidebar_mode();
+        let meta = self.plugins.workspace_meta_mut();
+        update_string_in_place(&mut meta.locale, locale);
+        update_string_in_place(&mut meta.theme_mode, theme_mode);
+        update_string_in_place(&mut meta.active_theme_id, active_theme_id);
+        meta.always_on_top = always_on_top;
+        meta.sidebar_open = sidebar_open;
+        meta.sidebar_mode = sidebar_mode;
+    }
+
+    pub(super) fn sync_plugin_queue_fields(&mut self) {
         let queue_len = self.catalog.queue().len() as u32;
-        let queue_index = self
-            .playback
-            .session()
-            .current_media_uri()
-            .and_then(|u| self.catalog.queue().position_of(&u))
-            .map(|ix| ix as u32);
+        let queue_index = if queue_len == 0 {
+            None
+        } else {
+            self.playback
+                .session()
+                .current_media_uri()
+                .and_then(|u| self.catalog.queue().position_of(&u))
+                .map(|ix| ix as u32)
+        };
         let queue_order = self.catalog.queue_order();
+        let meta = self.plugins.workspace_meta_mut();
+        meta.queue_len = queue_len;
+        meta.queue_index = queue_index;
+        meta.queue_order = queue_order;
+    }
+
+    pub(super) fn sync_plugin_context_meta(&mut self) {
+        self.sync_plugin_workspace_fields();
+        self.sync_plugin_queue_fields();
         let (video_fps, video_codec, audio_codec) = self
             .playback
             .cached_stats()
             .map(|s| {
                 (
                     s.video_fps,
-                    (!s.video_codec.trim().is_empty()).then(|| s.video_codec.clone()),
-                    (!s.audio_codec.trim().is_empty()).then(|| s.audio_codec.clone()),
+                    (!s.video_codec.trim().is_empty()).then_some(s.video_codec.as_str()),
+                    (!s.audio_codec.trim().is_empty()).then_some(s.audio_codec.as_str()),
                 )
             })
             .unwrap_or((None, None, None));
-        self.plugins
-            .sync_workspace_meta(crate::plugins::WorkspaceSnapshotMeta {
-                locale: locale.to_owned(),
-                theme_mode: theme_mode.to_owned(),
-                active_theme_id,
-                fullscreen: self.plugins.window_fullscreen(),
-                always_on_top: self.workbench.settings.always_on_top,
-                sidebar_open: self.workbench.settings.directory_open,
-                sidebar_mode: self.catalog.sidebar_mode(),
-                queue_len,
-                queue_index,
-                queue_order,
-                video_fps,
-                video_codec,
-                audio_codec,
-            });
+        let meta = self.plugins.workspace_meta_mut();
+        meta.video_fps = video_fps;
+        update_opt_string_in_place(&mut meta.video_codec, video_codec);
+        update_opt_string_in_place(&mut meta.audio_codec, audio_codec);
     }
 
     pub(super) fn with_plugin_ctx<R>(
@@ -419,6 +432,22 @@ impl<S: SessionPort> AppModel<S> {
                 },
             )
         })
+    }
+}
+
+fn update_string_in_place(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+fn update_opt_string_in_place(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst.as_mut(), src) {
+        (Some(existing), Some(val)) => update_string_in_place(existing, val),
+        (None, Some(val)) => *dst = Some(val.to_owned()),
+        (Some(_), None) => *dst = None,
+        (None, None) => {}
     }
 }
 

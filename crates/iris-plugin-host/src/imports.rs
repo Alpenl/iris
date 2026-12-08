@@ -23,7 +23,7 @@ fn memory(caller: &mut Caller<'_, State>) -> Result<Memory, ErrorCode> {
         .and_then(|e| e.into_memory())
         .ok_or(ErrorCode::InvalidArgument)
 }
-fn read(
+fn read_vec(
     caller: &mut Caller<'_, State>,
     ptr: i32,
     len: i32,
@@ -36,23 +36,7 @@ fn read(
     }
     let memory = memory(caller)?;
     let range = checked_range(ptr as u32, len, memory.data_size(&*caller), true)?;
-    let mut bytes = vec![0; len as usize];
-    memory
-        .read(&*caller, range.start, &mut bytes)
-        .map_err(|_| ErrorCode::InvalidArgument)?;
-    Ok(bytes)
-}
-fn write(caller: &mut Caller<'_, State>, ptr: i32, bytes: &[u8]) -> Result<(), ErrorCode> {
-    let memory = memory(caller)?;
-    let range = checked_range(
-        ptr as u32,
-        bytes.len() as u32,
-        memory.data_size(&*caller),
-        true,
-    )?;
-    memory
-        .write(&mut *caller, range.start, bytes)
-        .map_err(|_| ErrorCode::InvalidArgument)
+    Ok(memory.data(&*caller)[range].to_vec())
 }
 fn id(value: i64) -> Result<u64, ErrorCode> {
     if value <= 0 {
@@ -84,8 +68,14 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
                 finish((|| {
                     check_entry(&caller, true)?;
                     let _scratch = scratch(&caller, MESSAGE_LIMIT * 32)?;
-                    let bytes = read(&mut caller, ptr, len, MESSAGE_LIMIT)?;
-                    let task: Task = decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
+                    let len = len as u32;
+                    if len as usize > MESSAGE_LIMIT {
+                        return Err(ErrorCode::QuotaExceeded);
+                    }
+                    let memory = memory(&mut caller)?;
+                    let range = checked_range(ptr as u32, len, memory.data_size(&caller), true)?;
+                    let task: Task =
+                        decode(&memory.data(&caller)[range], MESSAGE_LIMIT).map_err(json_error)?;
                     if !task.authorized(&caller.data().grants)
                         || (caller.data().role == Role::Stream && !task.allowed_in_stream())
                     {
@@ -113,7 +103,7 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
                         .data()
                         .ledger
                         .reserve(&caller.data().owner, &[(Resource::Handle, 1)])?;
-                    let bytes = read(&mut caller, ptr, len, CHUNK_LIMIT)?;
+                    let bytes = read_vec(&mut caller, ptr, len, CHUNK_LIMIT)?;
                     let blob = Blob::new(&caller.data().ledger, &caller.data().owner, bytes)?;
                     let id = (caller.data().alloc_handle)()?;
                     caller.data_mut().blobs.insert(id, Arc::new(blob));
@@ -162,9 +152,16 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
                     }
                     // Validate the full destination capacity, including EOF calls.
                     let memory = memory(&mut caller)?;
-                    checked_range(dst as u32, cap as u32, memory.data_size(&caller), false)?;
+                    let range =
+                        checked_range(dst as u32, cap as u32, memory.data_size(&caller), false)?;
                     let count = (blob.bytes.len() - offset).min(cap as usize);
-                    write(&mut caller, dst, &blob.bytes[offset..offset + count])?;
+                    memory
+                        .write(
+                            &mut caller,
+                            range.start,
+                            &blob.bytes[offset..offset + count],
+                        )
+                        .map_err(|_| ErrorCode::InvalidArgument)?;
                     Ok(count as u64)
                 })())
             },
@@ -265,36 +262,40 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
                     if out_cap as u32 as usize > CHUNK_LIMIT + 16 {
                         return Err(ErrorCode::QuotaExceeded);
                     }
-                    let spec: CryptoSpec =
-                        decode(&read(&mut caller, spec_ptr, spec_len, 4096)?, 4096)
-                            .map_err(json_error)?;
                     let memory = memory(&mut caller)?;
-                    let a = checked_range(
-                        in_ptr as u32,
-                        in_len as u32,
-                        memory.data_size(&caller),
-                        true,
-                    )?;
-                    let b = checked_range(
-                        out_ptr as u32,
-                        out_cap as u32,
-                        memory.data_size(&caller),
-                        true,
-                    )?;
+                    let data_size = memory.data_size(&caller);
+                    let spec_len = spec_len as u32;
+                    if spec_len as usize > 4096 {
+                        return Err(ErrorCode::QuotaExceeded);
+                    }
+                    let spec_range = checked_range(spec_ptr as u32, spec_len, data_size, true)?;
+                    let spec: CryptoSpec =
+                        decode(&memory.data(&caller)[spec_range], 4096).map_err(json_error)?;
+                    let in_len = in_len as u32;
+                    let a = checked_range(in_ptr as u32, in_len, data_size, true)?;
+                    let b = checked_range(out_ptr as u32, out_cap as u32, data_size, true)?;
                     if a.start != b.start && a.start < b.end && b.start < a.end {
                         return Err(ErrorCode::InvalidArgument);
                     }
-                    let input = read(&mut caller, in_ptr, in_len, CHUNK_LIMIT)?;
-                    let output =
-                        super::crypto::compute(&spec, &input, out_cap as u32 as usize, |id| {
+                    if in_len as usize > CHUNK_LIMIT {
+                        return Err(ErrorCode::QuotaExceeded);
+                    }
+                    let output = {
+                        let input = &memory.data(&caller)[a];
+                        super::crypto::compute(&spec, input, out_cap as u32 as usize, |id| {
                             caller
                                 .data()
                                 .blobs
                                 .get(&id)
                                 .map(|b| b.bytes.clone())
                                 .ok_or(ErrorCode::StaleHandle)
-                        })?;
-                    write(&mut caller, out_ptr, &output)?;
+                        })?
+                    };
+                    let out_range =
+                        checked_range(out_ptr as u32, output.len() as u32, data_size, true)?;
+                    memory
+                        .write(&mut caller, out_range.start, &output)
+                        .map_err(|_| ErrorCode::InvalidArgument)?;
                     Ok(output.len() as u64)
                 })())
             },
@@ -308,14 +309,15 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
                 finish((|| {
                     check_entry(&caller, true)?;
                     let _scratch = scratch(&caller, MESSAGE_LIMIT)?;
-                    if len as u32 as usize > MESSAGE_LIMIT {
+                    let len = len as u32;
+                    if len as usize > MESSAGE_LIMIT {
                         return Err(ErrorCode::QuotaExceeded);
                     }
-                    let mut bytes = vec![0; len as u32 as usize];
+                    let memory = memory(&mut caller)?;
+                    let range = checked_range(dst as u32, len, memory.data_size(&caller), true)?;
                     SystemRandom::new()
-                        .fill(&mut bytes)
+                        .fill(&mut memory.data_mut(&mut caller)[range])
                         .map_err(|_| ErrorCode::Internal)?;
-                    write(&mut caller, dst, &bytes)?;
                     Ok(0)
                 })()) as i32
             },

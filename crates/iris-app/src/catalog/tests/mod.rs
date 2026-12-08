@@ -905,3 +905,138 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     assert_eq!(rig.catalog.items().len(), 1);
     assert_eq!(rig.catalog.items()[0].name, "local_ep.mkv");
 }
+
+#[test]
+fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
+    use crate::catalog::StepAction;
+    use iris_core::library::{Entry, Kind};
+    use iris_core::settings::Settings;
+
+    let dir = TempDir::new("cache-coherence");
+    let now = Instant::now();
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut plugins, _wake) =
+        PluginController::open_window(host, &[], "graphite", Vec::new(), now);
+    let mut player = support::FakePlayer::default();
+    let settings = Settings::default();
+    let mut catalog = CatalogController::with_stores(
+        LocationStore::load_from(&dir.0.join("locations.json")),
+        Store::load_from_dir(&dir.0.join("store")),
+        SidebarMode::Files,
+        SortBy::Name,
+        SortOrder::Asc,
+        now,
+    );
+
+    let folder = dir.0.join("media");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = [
+        ("Alpha_01.mkv", Kind::Video, 100),
+        ("İstanbul_Clip.mkv", Kind::Video, 300),
+        ("Kelvin_Audio.flac", Kind::Audio, 200),
+        ("Σίγμα_Photo.png", Kind::Photo, 150),
+        ("中文影片_Mix.mp4", Kind::Video, 400),
+    ];
+    let entries: Vec<Entry> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, kind, size))| {
+            let p = folder.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            Entry {
+                path: p,
+                name: (*name).into(),
+                kind: *kind,
+                size: *size,
+                modified_secs: 1000 + i as u64,
+            }
+        })
+        .collect();
+    let local_dir = LocalDirectory {
+        folder: Some(folder.clone()),
+        entries,
+        subfolders: Vec::new(),
+    };
+    let alpha_uri = MediaUri::Local(folder.join("Alpha_01.mkv"));
+    let sigma_uri = MediaUri::Local(folder.join("Σίγμα_Photo.png"));
+
+    catalog.set_local_directory(local_dir.clone(), &plugins, Some(&alpha_uri), None);
+    assert_eq!(catalog.playable_count(), 5);
+    assert_eq!(catalog.current_playable_number(), Some(1));
+    assert_eq!(catalog.current_row_index(Some(&alpha_uri)), Some(1));
+
+    // Stepping updates cleanly via lazy uri_slots & playable_indices.
+    match catalog.step(
+        &mut plugins,
+        &mut player,
+        &settings,
+        Some(&alpha_uri),
+        1,
+        true,
+        now,
+    ) {
+        StepAction::OpenCatalogItem(it) => assert_ne!(it.uri, alpha_uri),
+        other => panic!("expected OpenCatalogItem step, got {other:?}"),
+    }
+
+    // Same-folder install_local_directory + rebuild_rows hits the O(1) cache fast path and updates selection.
+    catalog.set_local_directory(local_dir, &plugins, Some(&sigma_uri), None);
+    assert_eq!(catalog.filmstrip_index(), 0);
+    assert_eq!(
+        catalog.current_row_index(Some(&sigma_uri)),
+        catalog
+            .rows()
+            .iter()
+            .position(|r| matches!(r, DirRow::Item(it) if it.uri == sigma_uri))
+    );
+
+    // In-place re-sort invalidates lazy uri_slots so row_index and step reflect the new order.
+    catalog.set_sort(
+        SortBy::Size,
+        SortOrder::Desc,
+        &plugins,
+        Some(&alpha_uri),
+        None,
+    );
+    assert_eq!(catalog.items()[0].name, "中文影片_Mix.mp4");
+    assert_eq!(catalog.items().last().unwrap().name, "Alpha_01.mkv");
+    assert_eq!(
+        catalog.current_row_index(Some(&alpha_uri)),
+        Some(catalog.rows().len() - 1)
+    );
+    match catalog.step(
+        &mut plugins,
+        &mut player,
+        &settings,
+        Some(&alpha_uri),
+        1,
+        true,
+        now,
+    ) {
+        StepAction::OpenCatalogItem(it) => assert_eq!(it.name, "中文影片_Mix.mp4"),
+        other => panic!("expected wrapped OpenCatalogItem to largest file, got {other:?}"),
+    }
+
+    // Toggle favorite in All filter updates store without dropping current rows, and FavoritesOnly reflects it.
+    assert!(catalog.toggle_favorite(&alpha_uri, &plugins, Some(&alpha_uri), None));
+    assert_eq!(catalog.items().len(), 5);
+    assert_eq!(catalog.counts().favorite, 1);
+
+    // Unicode + mixed CJK/ASCII search parity against `.to_lowercase().contains(...)`.
+    for query in ["alpha", "i", "k", "σ", "中文", "mix", "CLIP"] {
+        catalog.set_search_query(query, None);
+        let q_lo = query.to_lowercase();
+        let expected: Vec<&str> = files
+            .iter()
+            .map(|(n, _, _)| *n)
+            .filter(|n| n.to_lowercase().contains(&q_lo))
+            .collect();
+        let mut actual: Vec<&str> = catalog.items().iter().map(|i| i.name.as_str()).collect();
+        let mut exp_sorted = expected;
+        actual.sort_unstable();
+        exp_sorted.sort_unstable();
+        assert_eq!(actual, exp_sorted, "search mismatch for query `{query}`");
+    }
+
+    plugins.shutdown();
+}

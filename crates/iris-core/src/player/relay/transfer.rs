@@ -93,7 +93,7 @@ pub(super) fn copy_stream(
     cancel: &HttpCancel,
 ) -> io::Result<()> {
     debug_assert_eq!(socket.write_timeout().ok().flatten(), None);
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let n = match body.read(&mut buffer) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,

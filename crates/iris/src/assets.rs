@@ -3,18 +3,34 @@
 //! The SVGs in `Resources/Icons` are drawn on a 16x16 grid with square
 //! corners; GPUI uses only their alpha, tinted with the element's text colour.
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, PoisonError, RwLock};
 
 use gpui::{AssetSource, SharedString};
 
 const MAX_THEME_ICONS: usize = 128;
 
-#[derive(Default)]
 struct ThemeIconPack {
     version: u64,
+    builtin_paths: [Option<SharedString>; ICON_COUNT],
+    custom_paths: HashMap<String, SharedString>,
     icons: BTreeMap<String, Vec<u8>>,
 }
+
+impl Default for ThemeIconPack {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            builtin_paths: [const { None }; ICON_COUNT],
+            custom_paths: HashMap::new(),
+            icons: BTreeMap::new(),
+        }
+    }
+}
+
+/// Fast-path gate avoiding the global `RwLock` on every icon render when no theme overrides exist.
+static HAS_THEME_ICONS: AtomicBool = AtomicBool::new(false);
 
 static THEME_ICONS: LazyLock<RwLock<ThemeIconPack>> =
     LazyLock::new(|| RwLock::new(ThemeIconPack::default()));
@@ -55,20 +71,36 @@ pub(crate) fn set_theme_icon_overrides(overrides: Option<&BTreeMap<String, Strin
     let mut guard = THEME_ICONS.write().unwrap_or_else(PoisonError::into_inner);
     if guard.icons != next {
         guard.version = guard.version.wrapping_add(1);
+        let ver = guard.version;
+        let mut builtin_paths = [const { None }; ICON_COUNT];
+        let mut custom_paths = HashMap::with_capacity(next.len());
+        for name in next.keys() {
+            let asset_path = SharedString::from(format!("theme-icons/{ver}/{name}.svg"));
+            if let Some(icon) = Icon::from_exact_name(name) {
+                builtin_paths[icon.index()] = Some(asset_path);
+            } else {
+                custom_paths.insert(name.clone(), asset_path);
+            }
+        }
+        guard.builtin_paths = builtin_paths;
+        guard.custom_paths = custom_paths;
         guard.icons = next;
+        HAS_THEME_ICONS.store(!guard.icons.is_empty(), Ordering::Release);
     }
     guard.version
 }
 
 /// Returns the active GPUI asset path for `icon`, resolving to a versioned
 /// `"theme-icons/{version}/{name}.svg"` override when provided by the active theme.
+#[inline]
 pub(crate) fn icon_path(icon: Icon) -> SharedString {
-    let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
-    if guard.icons.contains_key(icon.name()) {
-        SharedString::from(format!("theme-icons/{}/{}.svg", guard.version, icon.name()))
-    } else {
-        SharedString::from(icon.path())
+    if !HAS_THEME_ICONS.load(Ordering::Acquire) {
+        return SharedString::new_static(icon.path());
     }
+    let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
+    guard.builtin_paths[icon.index()]
+        .clone()
+        .unwrap_or_else(|| SharedString::new_static(icon.path()))
 }
 
 /// Resolves a host icon name or theme-bundled custom SVG icon name into a GPUI asset path.
@@ -80,24 +112,39 @@ pub(crate) fn custom_icon_path(name: &str) -> Option<SharedString> {
     if let Some(builtin) = Icon::from_name(trimmed) {
         return Some(icon_path(builtin));
     }
-    let key = trimmed.to_ascii_lowercase();
+    if !HAS_THEME_ICONS.load(Ordering::Acquire) {
+        return None;
+    }
     let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
-    guard
-        .icons
-        .contains_key(&key)
-        .then(|| SharedString::from(format!("theme-icons/{}/{key}.svg", guard.version)))
+    if let Some(path) = guard.custom_paths.get(trimmed) {
+        return Some(path.clone());
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        let key = trimmed.to_ascii_lowercase();
+        guard.custom_paths.get(&key).cloned()
+    } else {
+        None
+    }
 }
 
 macro_rules! icons {
     ($($variant:ident => $file:literal),* $(,)?) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(u8)]
         pub(crate) enum Icon {
             $($variant),*
         }
 
+        const ICON_COUNT: usize = [$(Icon::$variant),*].len();
+
         impl Icon {
             #[cfg(test)]
             pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            #[inline]
+            const fn index(self) -> usize {
+                self as usize
+            }
 
             pub(crate) fn name(self) -> &'static str {
                 match self {
@@ -111,17 +158,38 @@ macro_rules! icons {
                 }
             }
 
+            fn from_exact_name(name: &str) -> Option<Self> {
+                match name {
+                    $($file => Some(Icon::$variant),)*
+                    _ => None,
+                }
+            }
+
             pub(crate) fn from_name(name: &str) -> Option<Self> {
                 let normalized = name.trim();
-                $(
-                    if normalized.eq_ignore_ascii_case($file) {
-                        return Some(Icon::$variant);
-                    }
-                )*
-                if normalized.eq_ignore_ascii_case("star_fill") {
-                    return Some(Icon::StarFill);
+                let bytes = normalized.as_bytes();
+                if bytes.is_empty() || bytes.len() > 24 {
+                    return None;
                 }
-                None
+                if !bytes.iter().any(u8::is_ascii_uppercase) {
+                    return match normalized {
+                        $($file => Some(Icon::$variant),)*
+                        "star_fill" => Some(Icon::StarFill),
+                        _ => None,
+                    };
+                }
+                let mut lower = [0u8; 24];
+                for (dst, &src) in lower.iter_mut().zip(bytes.iter()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                // SAFETY: `normalized` is valid UTF-8 and `to_ascii_lowercase` only maps
+                // ASCII bytes `A..=Z` to `a..=z`, preserving UTF-8 validity.
+                let lower_str = std::str::from_utf8(&lower[..bytes.len()]).ok()?;
+                match lower_str {
+                    $($file => Some(Icon::$variant),)*
+                    "star_fill" => Some(Icon::StarFill),
+                    _ => None,
+                }
             }
         }
 
@@ -190,19 +258,23 @@ pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(name) = path
+            .strip_prefix("icons/")
+            .and_then(|s| s.strip_suffix(".svg"))
+        {
+            return Ok(Icon::from_exact_name(name).map(|icon| Cow::Borrowed(ICONS[icon.index()].1)));
+        }
         if let Some(rest) = path.strip_prefix("theme-icons/")
             && let Some((_, file_name)) = rest.split_once('/')
             && let Some(name) = file_name.strip_suffix(".svg")
+            && HAS_THEME_ICONS.load(Ordering::Acquire)
         {
             let guard = THEME_ICONS.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(bytes) = guard.icons.get(name) {
                 return Ok(Some(Cow::Owned(bytes.clone())));
             }
         }
-        Ok(ICONS
-            .iter()
-            .find(|(p, _)| *p == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        Ok(None)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
@@ -359,6 +431,11 @@ mod tests {
                 .as_ref(),
             custom_svg.as_bytes()
         );
+        assert_eq!(
+            super::custom_icon_path("CUSTOM_000"),
+            Some(format!("theme-icons/{ver}/custom_000.svg").into())
+        );
+        assert_eq!(Icon::from_name("a-very-long-nonexistent-icon-name"), None);
         let _ = super::set_theme_icon_overrides(None);
         assert_eq!(super::custom_icon_path("custom_000"), None);
     }

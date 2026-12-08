@@ -74,7 +74,8 @@ impl super::Bootstrap {
                     sha256,
                     content_sha256,
                     version,
-                    bytes: Arc::from(bytes),
+                    bytes: Cow::Owned(bytes),
+                    verified: Arc::new(OnceLock::new()),
                 },
             );
         }

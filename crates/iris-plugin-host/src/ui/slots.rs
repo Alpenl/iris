@@ -114,11 +114,13 @@ impl Slots {
             _ => None,
         }
     }
-    pub(crate) fn statuses(&self) -> Vec<&StatusBadge> {
+    pub(crate) fn statuses(&self) -> &[StatusBadge] {
         match self.status.as_ref().map(Slot::command) {
-            Some(HostCommand::SetStatus { badge }) => badge.as_deref().into_iter().collect(),
-            Some(HostCommand::SetStatuses { badges }) => badges.iter().collect(),
-            _ => Vec::new(),
+            Some(HostCommand::SetStatus { badge }) => {
+                badge.as_deref().map_or(&[], std::slice::from_ref)
+            }
+            Some(HostCommand::SetStatuses { badges }) => badges,
+            _ => &[],
         }
     }
     pub(crate) fn toolbar(&self) -> &[ToolbarButton] {
@@ -191,15 +193,14 @@ impl Slots {
                 }
             }
             HostCommand::SetStatus { badge } => {
-                let next: Vec<&StatusBadge> = badge.as_deref().into_iter().collect();
+                let next = badge.as_deref().map_or(&[][..], std::slice::from_ref);
                 if self.statuses() != next {
                     dirty.status = true;
                     self.status = badge.as_ref().map(|_| slot());
                 }
             }
             HostCommand::SetStatuses { badges } => {
-                let next: Vec<&StatusBadge> = badges.iter().collect();
-                if self.statuses() != next {
+                if self.statuses() != badges.as_slice() {
                     dirty.status = true;
                     self.status = (!badges.is_empty()).then(slot);
                 }
@@ -438,13 +439,17 @@ fn composite_rect(
     }
     let keep = 1.0 - alpha;
     let n = OPAQUE_COVER_GRID_N as f32;
-    for row in 0..OPAQUE_COVER_GRID_N {
+    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    for row in r_start..r_end {
         let cy = (row as f32 + 0.5) / n;
         if cy < y0 || cy > y1 {
             continue;
         }
         let base = row * OPAQUE_COVER_GRID_N;
-        for col in 0..OPAQUE_COVER_GRID_N {
+        for col in c_start..c_end {
             let cx = (col as f32 + 0.5) / n;
             if cx >= x0 && cx <= x1 {
                 transmittance[base + col] *= keep;

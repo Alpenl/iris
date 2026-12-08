@@ -331,7 +331,7 @@ pub(super) fn build_photo_tokens(
         && !photo_paths.is_empty()
         && session
             .current()
-            .is_some_and(|cur| photo_paths.iter().any(|p| p == cur));
+            .is_some_and(|cur| m.catalog_contains_current_photo(cur));
     let (pos_str, total_str, counter_tip) = if in_photo_strip {
         let photo_total = photo_paths.len();
         let photo_pos = m.catalog().filmstrip_index().min(photo_total - 1) + 1;

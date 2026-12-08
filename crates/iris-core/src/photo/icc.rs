@@ -80,18 +80,27 @@ pub fn classify_icc(icc: &[u8]) -> Option<Colour> {
         return None;
     }
     let count = (be32(&icc[128..]) as usize).min(1024);
-    let tag = |sig: &[u8; 4]| -> Option<&[u8]> {
-        (0..count).find_map(|i| {
-            let e = icc.get(132 + 12 * i..144 + 12 * i)?;
-            if &e[..4] != sig {
-                return None;
-            }
-            let (off, len) = (be32(&e[4..]) as usize, be32(&e[8..]) as usize);
-            icc.get(off..off.checked_add(len)?)
-        })
-    };
-    let xy = |sig: &[u8; 4]| -> Option<[f64; 2]> {
-        let t = tag(sig)?;
+    let (mut r_xyz, mut g_xyz, mut b_xyz) = (None, None, None);
+    let (mut r_trc, mut g_trc, mut b_trc) = (None, None, None);
+    for i in 0..count {
+        let Some(e) = icc.get(132 + 12 * i..144 + 12 * i) else {
+            break;
+        };
+        let slot = match &e[..4] {
+            b"rXYZ" if r_xyz.is_none() => &mut r_xyz,
+            b"gXYZ" if g_xyz.is_none() => &mut g_xyz,
+            b"bXYZ" if b_xyz.is_none() => &mut b_xyz,
+            b"rTRC" if r_trc.is_none() => &mut r_trc,
+            b"gTRC" if g_trc.is_none() => &mut g_trc,
+            b"bTRC" if b_trc.is_none() => &mut b_trc,
+            _ => continue,
+        };
+        let (off, len) = (be32(&e[4..]) as usize, be32(&e[8..]) as usize);
+        if let Some(slice) = off.checked_add(len).and_then(|end| icc.get(off..end)) {
+            *slot = Some(slice);
+        }
+    }
+    let xy = |t: &[u8]| -> Option<[f64; 2]> {
         if t.len() < 20 || &t[..4] != b"XYZ " {
             return None;
         }
@@ -103,15 +112,17 @@ pub fn classify_icc(icc: &[u8]) -> Option<Colour> {
         let sum = v[0] + v[1] + v[2];
         (sum > 0.0).then(|| [v[0] / sum, v[1] / sum])
     };
-    let measured = [xy(b"rXYZ")?, xy(b"gXYZ")?, xy(b"bXYZ")?];
+    let measured = [xy(r_xyz?)?, xy(g_xyz?)?, xy(b_xyz?)?];
     let primaries = KNOWN_PRIMARIES.iter().find_map(|(name, want)| {
         let close = measured.iter().zip(want).all(|(m, w)| {
             (m[0] - w[0]).abs() <= XY_TOLERANCE && (m[1] - w[1]).abs() <= XY_TOLERANCE
         });
         close.then_some(*name)
     })?;
-    let curves = [tag(b"rTRC")?, tag(b"gTRC")?, tag(b"bTRC")?];
-    let gamma = if curves[1..].iter().all(|c| *c == curves[0]) {
+    let curves = [r_trc?, g_trc?, b_trc?];
+    let same_curve =
+        |a: &[u8], b: &[u8]| (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a == b;
+    let gamma = if same_curve(curves[1], curves[0]) && same_curve(curves[2], curves[0]) {
         classify_trc(curves[0])
     } else {
         None

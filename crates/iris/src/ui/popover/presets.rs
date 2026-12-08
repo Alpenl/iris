@@ -255,8 +255,7 @@ fn render_preset_row(
             .items_center()
             .gap(px(8.))
             .cursor_pointer()
-            .when(active, |d| d.bg(t.selected))
-            .hover(move |s| s.bg(t.hover))
+            .when(!active, |d| d.hover(move |s| s.bg(t.hover)))
             .active(move |s| s.bg(t.selected))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(model_listener(model, move |this, _, w, cx| {
@@ -314,6 +313,7 @@ fn render_preset_row(
         kb_focused,
         t,
     )
+    .when(active, |d| d.bg(t.selected))
     .into_any_element()
 }
 

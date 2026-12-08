@@ -2,21 +2,19 @@ use super::{Mailbox, Message, WindowContext};
 use crate::ledger::Resource;
 use iris_api::v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role};
 use iris_base::net::http_client::HttpCancel;
-use std::collections::BTreeMap;
 
 fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
 }
 impl Mailbox {
-    pub(crate) fn contexts(&self) -> (Generation, BTreeMap<Id, Generation>) {
+    pub(crate) fn contexts(&self) -> (Generation, Option<(Id, Generation)>) {
         let state = self.lock();
         (
             state.generation,
             state
                 .window
-                .iter()
-                .map(|(id, scope)| (*id, scope.generation))
-                .collect(),
+                .as_ref()
+                .map(|(id, scope)| (*id, scope.generation)),
         )
     }
     pub(crate) fn is_current(&self, window: Option<Id>, generation: Generation) -> bool {
@@ -77,24 +75,14 @@ impl Mailbox {
     /// Atomically opens `window` and queues its initial `WindowOpened` event.
     /// If admission fails (e.g. mailbox event backpressure or byte quota), rolls
     /// back without queueing a phantom `Message::Closed` notification.
+    #[cfg(test)]
     pub(crate) fn open_window_with_event(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
     ) -> Result<(), ErrorCode> {
-        if self.role != Role::Control || window.0 == 0 {
-            return Err(ErrorCode::Denied);
-        }
-        let lease = self.ledger.reserve(
-            &self.owner,
-            &[(Resource::Handle, 1), (Resource::HostBytes, 4096)],
-        )?;
-        let memory = self.ledger.reserve(
-            &self.owner,
-            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
-        )?;
-        let body: iris_api::v2::HostEvent<serde_json::Value> =
+        let body: iris_api::v2::HostEvent<serde::de::IgnoredAny> =
             iris_core::bounded_json::decode(&bytes, MESSAGE_LIMIT - 512)
                 .map_err(crate::json_error)?;
         if matches!(
@@ -106,6 +94,31 @@ impl Mailbox {
         ) {
             return Err(ErrorCode::InvalidArgument);
         }
+        self.open_window_with_trusted_event(window, generation, bytes)
+    }
+
+    /// Trusted internal path for callers that already encoded a validated
+    /// `HostEvent::WindowOpened` without re-parsing the serialized JSON.
+    pub(crate) fn open_window_with_trusted_event(
+        &self,
+        window: Id,
+        generation: Generation,
+        bytes: Vec<u8>,
+    ) -> Result<(), ErrorCode> {
+        if self.role != Role::Control || window.0 == 0 {
+            return Err(ErrorCode::Denied);
+        }
+        if bytes.len() > MESSAGE_LIMIT - 512 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let lease = self.ledger.reserve(
+            &self.owner,
+            &[(Resource::Handle, 1), (Resource::HostBytes, 4096)],
+        )?;
+        let memory = self.ledger.reserve(
+            &self.owner,
+            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
+        )?;
         {
             let mut state = self.lock();
             if self.cancel.is_cancelled() {
@@ -273,6 +286,7 @@ impl Mailbox {
     ) -> Result<(), ErrorCode> {
         self.send_cancellable(window, generation, bytes, None, false)
     }
+    #[cfg(test)]
     pub(crate) fn send_window_user(
         &self,
         window: Id,
@@ -282,6 +296,7 @@ impl Mailbox {
     ) -> Result<(), ErrorCode> {
         self.send_cancellable(window, generation, bytes, None, user_initiated)
     }
+    #[cfg(test)]
     pub(crate) fn send_cancellable(
         &self,
         window: Id,
@@ -296,11 +311,7 @@ impl Mailbox {
         {
             return Err(ErrorCode::Cancelled);
         }
-        let memory = self.ledger.reserve(
-            &self.owner,
-            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
-        )?;
-        let body: iris_api::v2::HostEvent<serde_json::Value> =
+        let body: iris_api::v2::HostEvent<serde::de::IgnoredAny> =
             iris_core::bounded_json::decode(&bytes, MESSAGE_LIMIT - 512)
                 .map_err(crate::json_error)?;
         if matches!(
@@ -320,6 +331,32 @@ impl Mailbox {
                     | iris_api::v2::HostEvent::ModalSubmit { .. }
                     | iris_api::v2::HostEvent::SourceEntryAction { .. }
             );
+        self.send_window_trusted(window, generation, bytes, request_cancel, user_initiated)
+    }
+
+    /// Trusted internal path for host callers (`runtime::Control`) that already
+    /// filtered and serialized a typed `HostEvent` and computed `user_initiated`.
+    pub(crate) fn send_window_trusted(
+        &self,
+        window: Id,
+        generation: Generation,
+        bytes: Vec<u8>,
+        request_cancel: Option<HttpCancel>,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        if request_cancel
+            .as_ref()
+            .is_some_and(HttpCancel::is_cancelled)
+        {
+            return Err(ErrorCode::Cancelled);
+        }
+        if bytes.len() > MESSAGE_LIMIT - 512 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let memory = self.ledger.reserve(
+            &self.owner,
+            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
+        )?;
         let mut state = self.lock();
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
@@ -365,20 +402,33 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
             | HostCommand::OpenModal { .. }
             | HostCommand::CloseModal { .. }
             | HostCommand::SetTheme { .. }
+            | HostCommand::SetPresets { .. }
             | HostCommand::SetSources { .. }
             | HostCommand::Log { .. }
     )
 }
 
 impl super::super::Actor {
-    pub(crate) fn open_window_with_event(
+    pub(crate) fn open_window_with_trusted_event(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
     ) -> Result<(), ErrorCode> {
         self.shared
-            .open_window_with_event(window, generation, bytes)
+            .open_window_with_trusted_event(window, generation, bytes)
+    }
+
+    pub(crate) fn send_window_trusted(
+        &self,
+        window: Id,
+        generation: Generation,
+        bytes: Vec<u8>,
+        request_cancel: Option<HttpCancel>,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        self.shared
+            .send_window_trusted(window, generation, bytes, request_cancel, user_initiated)
     }
 }
 

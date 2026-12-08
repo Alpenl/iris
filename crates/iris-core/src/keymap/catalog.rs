@@ -63,6 +63,40 @@ impl ActionEntry {
         self.gpui_contexts_for_os(keystroke, cfg!(target_os = "macos"))
     }
 
+    /// Bitmask of media scopes (`bit 0 = video`, `bit 1 = audio`, `bit 2 = image`, `0b1111 = all`)
+    /// matching [`Self::gpui_contexts`] without invoking keystroke canonicalization.
+    pub(super) fn scope_mask(&self) -> u8 {
+        match self.id {
+            "toggle_pause"
+            | "seek_back"
+            | "seek_forward"
+            | "seek_back_large"
+            | "seek_forward_large"
+            | "volume_up"
+            | "volume_down"
+            | "toggle_mute"
+            | "speed_down"
+            | "speed_up"
+            | "reset_speed"
+            | "toggle_loop"
+            | "cycle_ab_loop"
+            | "clear_ab_loop"
+            | "prev_chapter"
+            | "next_chapter"
+            | "cycle_audio"
+            | "audio_delay_back"
+            | "audio_delay_forward"
+            | "audio_delay_reset"
+            | "jump_to_time"
+            | "add_time_marker"
+            | "prev_time_marker"
+            | "next_time_marker" => 0b0011,
+            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" | "fit_image"
+            | "zoom_in" | "zoom_out" => 0b0101,
+            _ => super::scope_mask_for_context(self.context),
+        }
+    }
+
     pub(super) fn gpui_contexts_for_os(
         &self,
         keystroke: &str,

@@ -311,25 +311,68 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
 /// Coalesces redundant property updates within a drained batch while preserving
 /// exact ordering around lifecycle barrier events (`Loaded`, `Ended`, `Seek`,
 /// `CommandReply`, `Paused`, `Error`, `QueueOverflow`).
-pub fn coalesce_updates(batch: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
-    if batch.len() <= 1 {
+pub fn coalesce_updates(mut batch: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
+    let len = batch.len();
+    if len <= 1 {
         return batch;
     }
-    let mut out: Vec<SessionUpdate> = Vec::with_capacity(batch.len());
-    let mut segment_start = 0usize;
-    for item in batch {
-        if let Some(slot) = property_coalesce_slot(&item.event) {
-            if let Some(pos) = out[segment_start..].iter().position(|existing| {
-                existing.playlist_entry_id == item.playlist_entry_id
-                    && property_coalesce_slot(&existing.event) == Some(slot)
-            }) {
-                out.remove(segment_start + pos);
+    // Mark surviving indices using a reverse pass per barrier-delimited segment:
+    // keeping the last occurrence of each `(playlist_entry_id, slot)` preserves exact
+    // order-of-last-occurrence semantics in O(N) time without shifting elements.
+    let mut stack_keep = [0u64; 16];
+    let mut heap_keep: Vec<u64> = Vec::new();
+    let keep_words: &mut [u64] = if len <= stack_keep.len() * 64 {
+        &mut stack_keep
+    } else {
+        heap_keep.resize(len.div_ceil(64), 0);
+        &mut heap_keep
+    };
+    let mut extra_seen: Vec<(Option<i64>, u32)> = Vec::new();
+    let mut seg_start = 0usize;
+    while seg_start < len {
+        let mut seg_end = seg_start;
+        while seg_end < len && property_coalesce_slot(&batch[seg_end].event).is_some() {
+            seg_end += 1;
+        }
+        if seg_end > seg_start {
+            let primary_id = batch[seg_end - 1].playlist_entry_id;
+            let mut primary_mask = 0u32;
+            extra_seen.clear();
+            for i in (seg_start..seg_end).rev() {
+                let slot = property_coalesce_slot(&batch[i].event).expect("coalescable");
+                let bit = 1u32 << slot;
+                let entry_id = batch[i].playlist_entry_id;
+                let unseen = if entry_id == primary_id {
+                    let fresh = (primary_mask & bit) == 0;
+                    primary_mask |= bit;
+                    fresh
+                } else if let Some((_, mask)) =
+                    extra_seen.iter_mut().find(|(id, _)| *id == entry_id)
+                {
+                    let fresh = (*mask & bit) == 0;
+                    *mask |= bit;
+                    fresh
+                } else {
+                    extra_seen.push((entry_id, bit));
+                    true
+                };
+                if unseen {
+                    keep_words[i >> 6] |= 1u64 << (i & 63);
+                }
             }
-            out.push(item);
+        }
+        if seg_end < len {
+            keep_words[seg_end >> 6] |= 1u64 << (seg_end & 63);
+            seg_start = seg_end + 1;
         } else {
-            out.push(item);
-            segment_start = out.len();
+            break;
         }
     }
-    out
+    let mut idx = 0usize;
+    batch.retain(|_| {
+        let keep = (keep_words[idx >> 6] & (1u64 << (idx & 63))) != 0;
+        idx += 1;
+        keep
+    });
+    batch
 }

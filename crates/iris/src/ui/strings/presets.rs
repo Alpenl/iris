@@ -6,9 +6,13 @@ use iris_core::locale::UiLocale;
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
 use iris_core::settings::ChromeStylePreference;
 
+pub(in crate::ui) const fn default_preset_name(loc: UiLocale) -> &'static str {
+    loc.pick("默认工作区", "Default")
+}
+
 pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset) -> String {
     match preset.id.as_str() {
-        "default" => loc.pick("默认工作区", "Default").to_owned(),
+        "default" => default_preset_name(loc).to_owned(),
         "cinema" => loc.pick("沉浸观影", "Cinema").to_owned(),
         "minimal" => loc.pick("极简无框", "Minimal").to_owned(),
         "study" => loc.pick("精听学习", "Study").to_owned(),

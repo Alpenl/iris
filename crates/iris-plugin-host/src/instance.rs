@@ -285,10 +285,10 @@ impl Instance {
         if !self.healthy {
             return Err(ErrorCode::BadState);
         }
-        decode::<serde_json::Value>(input, MESSAGE_LIMIT).map_err(json_error)?;
         if input.is_empty() {
             return Err(ErrorCode::InvalidArgument);
         }
+        decode::<serde::de::IgnoredAny>(input, MESSAGE_LIMIT).map_err(json_error)?;
         let _scratch = self.store.data().ledger.reserve(
             &self.store.data().owner,
             &[(Resource::HostBytes, (MESSAGE_LIMIT * 2) as u64)],
@@ -299,7 +299,7 @@ impl Instance {
         let _execution = self.engine.execution()?;
         self.last_skipped_keys.clear();
         let result = self.invoke(input).and_then(|bytes| {
-            if bytes.is_empty() {
+            if bytes.is_empty() || bytes == b"{\"ok\":[]}" {
                 return Ok((Reply::Ok { ok: Vec::new() }, Vec::new()));
             }
             let (reply, skipped): (Reply<HostCommand>, Vec<String>) =
@@ -361,10 +361,7 @@ impl Instance {
             if range.start < input_range.end && input_range.start < range.end {
                 return Err(ErrorCode::InvalidArgument);
             }
-            let mut output = vec![0; len as usize];
-            self.memory
-                .read(&self.store, range.start, &mut output)
-                .map_err(|_| ErrorCode::InvalidArgument)?;
+            let output = self.memory.data(&self.store)[range.start..range.end].to_vec();
             self.dealloc
                 .call(&mut self.store, (ptr as i32, len as i32))
                 .map_err(|_| self.trap_code())?;

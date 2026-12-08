@@ -62,21 +62,23 @@ jobs:
           TARGET_RUST: ${{ inputs.rust }}
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --target "$TARGET_RUST"
           rustup default 1.100.0
-          rustup target add "$TARGET_RUST"
+          TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Install Rust toolchain (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TARGET_RUST: ${{ inputs.rust }}
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component rust-src
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --target $env:TARGET_RUST
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default 1.100.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup target add $env:TARGET_RUST
+          $toolchain = python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Restore Cargo release dependencies and build artifacts
         id: cargo-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -129,6 +131,9 @@ jobs:
           if [[ "$DEFER_MEDIA_VERIFY" == "true" ]]; then
             args+=(--defer-media-verify)
           fi
+          if [[ "$UPLOAD_ARTIFACT" != "true" ]]; then
+            args+=(--warm-cache-only)
+          fi
           python -B "${args[@]}"
           if [[ "$UPLOAD_ARTIFACT" == "true" ]]; then
             tar_entries=(unsigned package-checkpoint.json)
@@ -141,12 +146,33 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          DEFER_MEDIA_VERIFY: ${{ inputs.defer_media_verify }}
           UPLOAD_ARTIFACT: ${{ inputs.upload_artifact }}
         run: |
-          python -B scripts/release/package.py --sdk "$env:RUNNER_TEMP\media-sdk" --output "$env:RUNNER_TEMP\iris-dist" --version "$env:IRIS_PACKAGE_VERSION" --mode "$env:IRIS_PACKAGE_MODE" --prepare-only --defer-rust-source --defer-official-plugins
+          $argsList = @(
+            'scripts/release/package.py',
+            '--sdk', "$env:RUNNER_TEMP\media-sdk",
+            '--output', "$env:RUNNER_TEMP\iris-dist",
+            '--version', $env:IRIS_PACKAGE_VERSION,
+            '--mode', $env:IRIS_PACKAGE_MODE,
+            '--prepare-only',
+            '--defer-rust-source',
+            '--defer-official-plugins'
+          )
+          if ($env:DEFER_MEDIA_VERIFY -eq "true") {
+            $argsList += '--defer-media-verify'
+          }
+          if ($env:UPLOAD_ARTIFACT -ne "true") {
+            $argsList += '--warm-cache-only'
+          }
+          python -B @argsList
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($env:UPLOAD_ARTIFACT -eq "true") {
-            & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" unsigned package-checkpoint.json media-runtime-verification.json
+            $tarEntries = @('unsigned', 'package-checkpoint.json')
+            if ($env:DEFER_MEDIA_VERIFY -ne "true" -or (Test-Path "$env:RUNNER_TEMP\iris-dist\media-runtime-verification.json")) {
+              $tarEntries += 'media-runtime-verification.json'
+            }
+            & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -cf "$env:RUNNER_TEMP\iris-unsigned.tar" @tarEntries
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       - name: Prune workspace artifacts before cache save

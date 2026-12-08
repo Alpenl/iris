@@ -275,7 +275,11 @@ pub(in crate::ui) fn compute_app_menu_placement(
 impl WindowShell {
     #[inline]
     pub(in crate::ui) fn effective_shell_config(&self) -> EffectiveShellConfig {
-        self.app.effective_shell_config()
+        self.chrome.cached_shell_config
+    }
+
+    pub(in crate::ui) fn refresh_cached_shell_config(&mut self) {
+        self.chrome.cached_shell_config = self.app.effective_shell_config();
     }
 
     pub(in crate::ui) fn shell_presentation(&self) -> ShellPresentation {

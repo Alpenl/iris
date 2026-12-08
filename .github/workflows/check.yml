@@ -21,17 +21,17 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
+      scripts_only: ${{ steps.detect.outputs.scripts_only }}
+      official_plugins_changed: ${{ steps.detect.outputs.official_plugins_changed }}
       deps_hash: ${{ steps.deps.outputs.deps_hash }}
       wasm_deps_hash: ${{ steps.deps.outputs.wasm_deps_hash }}
+      wasm_fixtures_hash: ${{ steps.deps.outputs.wasm_fixtures_hash }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
       - name: Classify changed files
         id: detect
         shell: bash
@@ -39,39 +39,65 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            echo "Event $EVENT_NAME: running full checks (docs_only=false)"
+          emit_full() {
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "scripts_only=false" >> "$GITHUB_OUTPUT"
+            echo "official_plugins_changed=true" >> "$GITHUB_OUTPUT"
+          }
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "Event $EVENT_NAME: running full checks"
+            emit_full
             exit 0
           fi
           if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1 || ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            echo "Merge parents unavailable: failing closed (docs_only=false)"
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Merge parents unavailable: failing closed to full checks"
+            emit_full
             exit 0
           fi
           mapfile -d '' -t changed < <(git -c core.quotepath=false diff --name-only --no-renames -z HEAD^1 HEAD)
           if ! wait $!; then
-            echo "git diff failed: failing closed (docs_only=false)"
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "git diff failed: failing closed to full checks"
+            emit_full
             exit 0
           fi
           if [[ "${#changed[@]}" -eq 0 ]]; then
-            echo "No changed files detected: failing closed (docs_only=false)"
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "No changed files detected: failing closed to full checks"
+            emit_full
             exit 0
           fi
+          docs_only=true
+          scripts_only=true
+          official_plugins_changed=false
           for path in "${changed[@]}"; do
-            if [[ ! "$path" =~ ^(docs/.*|[^/]+)\.md$ ]]; then
-              echo "Non-doc change detected ($path): docs_only=false"
-              echo "docs_only=false" >> "$GITHUB_OUTPUT"
-              exit 0
+            is_doc=false
+            if [[ "$path" =~ ^(docs/.*|[^/]+)\.md$ ]]; then
+              is_doc=true
+            else
+              docs_only=false
+            fi
+            if [[ "$is_doc" != "true" ]] && [[ ! "$path" =~ ^(scripts/(check-project|test_package|test_iris_plugin_cli|test_plugin_ui_harness|plugin-ui-harness|control-client|iris-plugin|ci-deps-hash|icc-report|photo-harness|benchmark-plugin-v2|make-webp-test-media|check-windows-installer)\.py|scripts/make-photo-test-media\.sh|scripts/release/(package|build-delta|build-latest-manifest|check-release-gate|sign-latest-manifest)\.py|scripts/release/(install-inno|sign-windows)\.ps1|scripts/release/windows-installer\.iss|\.github/workflows/(release-build|release-compile|release-package|release-policy|release-cache-warm|cleanup-pr-caches|media-sdk-release)\.yml)$ ]]; then
+              scripts_only=false
+            fi
+            if [[ "$path" =~ ^(crates/iris-api/|crates/iris-plugin-sdk/|crates/iris-plugin-guides/|crates/iris-plugin-webdav/|Resources/Plugins/|\.cargo/|scripts/build-official-plugins\.py$|scripts/run-plugin-v2-ci\.py$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/check\.yml$) ]]; then
+              official_plugins_changed=true
             fi
           done
-          echo "All ${#changed[@]} changed file(s) are Markdown docs: docs_only=true"
-          echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          if [[ "$docs_only" == "true" ]]; then
+            scripts_only=false
+          fi
+          echo "Classified ${#changed[@]} changed file(s): docs_only=$docs_only scripts_only=$scripts_only official_plugins_changed=$official_plugins_changed"
+          {
+            echo "docs_only=$docs_only"
+            echo "scripts_only=$scripts_only"
+            echo "official_plugins_changed=$official_plugins_changed"
+          } >> "$GITHUB_OUTPUT"
+      - if: steps.detect.outputs.docs_only != 'true' && steps.detect.outputs.scripts_only != 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
       - name: Compute external dependency cache hashes
         id: deps
-        if: steps.detect.outputs.docs_only != 'true'
+        if: steps.detect.outputs.docs_only != 'true' && steps.detect.outputs.scripts_only != 'true'
         shell: bash
         run: python3 -B scripts/ci-deps-hash.py --github-output "$GITHUB_OUTPUT"
   official-plugins:
@@ -89,13 +115,67 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+      - name: Verify committed official Wasm plugins without rebuild (unchanged PR)
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
+          mkdir -p "$RUNNER_TEMP/official-plugins"
+          cp -f Resources/Plugins/index.json Resources/Plugins/*.irisplugin "$RUNNER_TEMP/official-plugins/"
+      - name: Cache official plugin container Cargo dependencies
+        id: official-cargo-cache
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/container-cargo-registry/index
+            target/container-cargo-registry/cache
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/wasm32-unknown-unknown/release/deps
+            target/wasm32-unknown-unknown/release/build
+            target/wasm32-unknown-unknown/release/.fingerprint
+          key: iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}
+          restore-keys: |
+            iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
           python3 -B scripts/build-official-plugins.py --container --verify-embedded --output "$RUNNER_TEMP/official-plugins"
-      - if: needs.changes.outputs.docs_only != 'true'
+      - name: Prune workspace artifacts before official-plugin cache save
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true' && steps.official-cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo python3 -B - <<'PY'
+          import shutil
+          from pathlib import Path
+
+          exact = {"iris", "iris.exe", "iris.pdb"}
+          prefixes = ("iris-", "iris_", "iris.", "libiris-", "libiris_")
+          for root in (Path("target/release"), Path("target/wasm32-unknown-unknown/release")):
+              for sub in ("deps", "build", ".fingerprint"):
+                  directory = root / sub
+                  if not directory.is_dir():
+                      continue
+                  for entry in directory.iterdir():
+                      name = entry.name.lower()
+                      if name in exact or name.startswith(prefixes):
+                          if entry.is_dir() and not entry.is_symlink():
+                              shutil.rmtree(entry)
+                          else:
+                              entry.unlink()
+          PY
+          for dir_path in target/container-cargo-registry target/release target/wasm32-unknown-unknown/release; do
+            if [[ -d "$dir_path" ]]; then
+              sudo chmod -R a+rX "$dir_path"
+            fi
+          done
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-official-plugins
@@ -103,38 +183,56 @@ jobs:
             ${{ runner.temp }}/official-plugins/index.json
             ${{ runner.temp }}/official-plugins/*.irisplugin
           if-no-files-found: error
+          compression-level: 0
           retention-days: 3
   wasm-fixtures:
     needs: changes
     runs-on: ubuntu-24.04
     steps:
-      - name: Skip Wasm fixture build for docs-only PR
-        if: needs.changes.outputs.docs_only == 'true'
-        run: echo "Docs-only pull request; skipping Wasm fixture build."
-      - if: needs.changes.outputs.docs_only != 'true'
+      - name: Skip Wasm fixture build for docs/scripts-only PR
+        if: needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true'
+        run: echo "Docs/scripts-only pull request; skipping Wasm fixture build."
+      - name: Cache prebuilt Wasm fixture bundle
+        id: bundle-cache
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/wasm-fixtures
+          key: iris-v2-wasm-fixtures-bundle-v1-${{ needs.changes.outputs.wasm_fixtures_hash }}
+      - name: Verify cached Wasm fixture bundle
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/wasm-fixtures/contracts/contract-c.wasm"
+          test -s "$RUNNER_TEMP/wasm-fixtures/contracts/iris_v2_contract_guest.wasm"
+          compgen -G "$RUNNER_TEMP/wasm-fixtures/examples/*.irisplugin" >/dev/null
+          echo "Reused content-addressed Wasm fixture bundle from cache."
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
       - name: Cache pinned Zig toolchain for plugin v2 fixtures
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: target/v2-ci
           key: iris-zig-v2-ci-0.14.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/run-plugin-v2-ci.py') }}
       - name: Install Rust toolchain
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --target wasm32-unknown-unknown
           rustup default 1.100.0
-          rustup target add wasm32-unknown-unknown
+          TOOLCHAIN="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Cache Wasm fixture Cargo dependencies
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -155,17 +253,18 @@ jobs:
             iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Build platform-independent Wasm example and contract fixtures once
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           python3 -B scripts/run-plugin-v2-ci.py --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: v2-wasm-fixtures
           path: ${{ runner.temp }}/wasm-fixtures
           if-no-files-found: error
+          compression-level: 0
           retention-days: 1
   macos:
     needs: [changes, official-plugins, wasm-fixtures]
@@ -189,34 +288,50 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
-      - if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: verified-official-plugins
           path: ${{ runner.temp }}/verified-official-plugins
-      - if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: v2-wasm-fixtures
           path: ${{ runner.temp }}/v2-wasm-fixtures
       - name: Install Rust toolchain
-        if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
+        shell: bash
+        env:
+          OFFICIAL_PLUGINS_CHANGED: ${{ needs.changes.outputs.official_plugins_changed }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$OFFICIAL_PLUGINS_CHANGED" == "true" ]]; then
+            extra_args+=(--target wasm32-unknown-unknown)
+          fi
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy --component rustfmt "${extra_args[@]}"
+          rustup default 1.100.0
+      - name: Install minimal Rust toolchain (scripts-only PR)
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only == 'true' && matrix.runner != 'macos-15-intel'
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
-          rustup target add wasm32-unknown-unknown
+          TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Install minimal Rust toolchain (Intel runtime)
-        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
+          TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Cache Cargo dependencies and build artifacts
         id: cargo-cache
-        if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -237,7 +352,7 @@ jobs:
             iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Cache slim Cargo debug artifacts (Intel runtime)
         id: cargo-cache-intel
-        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -255,14 +370,14 @@ jobs:
       # Homebrew only when a PR edits sources.lock.json or build-media.py.
       - name: Cache relocated LGPL test libmpv
         id: mac-test-mpv-cache
-        if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/mac-test-mpv
           key: iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/media-sdk-prebuilt.lock.json', 'scripts/release/sources.lock.json', 'scripts/release/build-media.py') }}
       - name: Prepare LGPL test libmpv from prebuilt media SDK
         id: mac-prebuilt-mpv
-        if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           RUNNER_ARCH: ${{ runner.arch }}
@@ -286,7 +401,7 @@ jobs:
             rm -rf "$RUNNER_TEMP/media-sdk" "$RUNNER_TEMP/media-sdk.tar.gz"
           fi
       - name: Activate cached LGPL test libmpv
-        if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && (steps.mac-test-mpv-cache.outputs.cache-hit == 'true' || steps.mac-prebuilt-mpv.outputs.reused == 'true')
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && (steps.mac-test-mpv-cache.outputs.cache-hit == 'true' || steps.mac-prebuilt-mpv.outputs.reused == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -299,7 +414,7 @@ jobs:
           fi
           echo "MPV_LIB_DIR=$STAGE" >> "$GITHUB_ENV"
       - name: Fallback to Homebrew test libmpv when prebuilt SDK lock is stale
-        if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true' && steps.mac-prebuilt-mpv.outputs.reused != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true' && steps.mac-prebuilt-mpv.outputs.reused != 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -307,28 +422,28 @@ jobs:
         run: brew install mpv
       - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
         run: python3 -B scripts/check-project.py
-      - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo fmt --all -- --check
-      - if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: cargo test --locked --workspace --future-incompat-report
-      - if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: python3 -B scripts/run-plugin-v2-ci.py
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
-          IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ matrix.runner == 'macos-15-intel' && '1' || '0' }}
-      - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
+          IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
-      - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_DEBUG: '0'
         run: cargo check --locked --release -p iris
-      - if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: python3 -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save
-        if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && ((matrix.runner != 'macos-15-intel' && steps.cargo-cache.outputs.cache-hit != 'true') || (matrix.runner == 'macos-15-intel' && steps.cargo-cache-intel.outputs.cache-hit != 'true'))
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && ((matrix.runner != 'macos-15-intel' && steps.cargo-cache.outputs.cache-hit != 'true') || (matrix.runner == 'macos-15-intel' && steps.cargo-cache-intel.outputs.cache-hit != 'true'))
         shell: bash
         run: |
           python3 -B - <<'PY'
@@ -370,10 +485,12 @@ jobs:
           PY
   windows-media:
     uses: ./.github/workflows/media-sdk.yml
+    needs: changes
     with:
       target: windows-x86_64
       runner: ubuntu-24.04
       test_runtime_only: true
+      skip: ${{ needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true' }}
   windows:
     needs: [changes, official-plugins, wasm-fixtures, windows-media]
     runs-on: windows-2025
@@ -389,31 +506,47 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: verified-official-plugins
           path: ${{ runner.temp }}/verified-official-plugins
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: v2-wasm-fixtures
           path: ${{ runner.temp }}/v2-wasm-fixtures
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
         with:
           arch: x64
       - name: Install Rust toolchain
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+        shell: bash
+        env:
+          OFFICIAL_PLUGINS_CHANGED: ${{ needs.changes.outputs.official_plugins_changed }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$OFFICIAL_PLUGINS_CHANGED" == "true" ]]; then
+            extra_args+=(--component rust-src --target wasm32-unknown-unknown)
+          fi
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy "${extra_args[@]}"
+          rustup default 1.100.0
+          TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+      - name: Install minimal Rust toolchain (scripts-only PR)
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt --component rust-src
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
-          rustup target add wasm32-unknown-unknown
+          TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Cache Cargo dependencies and build artifacts
         id: cargo-cache
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -432,13 +565,13 @@ jobs:
           key: iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
             iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: media-sdk-windows-x86_64
           path: ${{ runner.temp }}
       - name: Load pinned Windows test runtime
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         shell: pwsh
         run: |
           tar -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP/media-sdk.tar.gz"
@@ -447,25 +580,26 @@ jobs:
           "$env:RUNNER_TEMP\media-sdk\prefix\bin" >> $env:GITHUB_PATH
       - if: needs.changes.outputs.docs_only != 'true'
         run: python -B scripts/check-project.py
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: cargo test --locked --workspace --future-incompat-report
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: python -B scripts/run-plugin-v2-ci.py
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
-      - if: needs.changes.outputs.docs_only != 'true'
+          IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_DEBUG: '0'
         run: cargo check --locked --release -p iris
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: python -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save
-        if: needs.changes.outputs.docs_only != 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           python -B - <<'PY'
@@ -521,7 +655,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
           if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.22.0" ]]; then
             cargo install --force cargo-deny --version 0.22.0 --locked

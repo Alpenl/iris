@@ -25,16 +25,19 @@ pub(super) fn probe_os_system_proxy() -> OsProxySnapshot {
     OsProxySnapshot::default()
 }
 
-#[cfg(target_os = "macos")]
-fn probe_macos_scutil() -> Option<OsProxySnapshot> {
-    let out = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn format_host_port_proxy(scheme: &str, host: &str, port: &str) -> String {
+    let h = host.trim();
+    let p = port.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("{scheme}://[{h}]:{p}")
+    } else {
+        format!("{scheme}://{h}:{p}")
     }
-    let text = String::from_utf8(out.stdout).ok()?;
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parse_macos_scutil_output(text: &str) -> OsProxySnapshot {
     let mut kv = std::collections::BTreeMap::new();
     let mut exceptions = Vec::new();
     let mut in_exceptions = false;
@@ -48,28 +51,41 @@ fn probe_macos_scutil() -> Option<OsProxySnapshot> {
             if line == "}" {
                 in_exceptions = false;
             } else if let Some((_, val)) = line.split_once(':') {
-                exceptions.push(val.trim().to_owned());
+                exceptions.push(val.trim());
             }
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
-            kv.insert(k.trim().to_owned(), v.trim().to_owned());
+            kv.insert(k.trim(), v.trim());
         }
     }
     let build = |en_key: &str, host_key: &str, port_key: &str, scheme: &str| {
-        if kv.get(en_key).map(String::as_str) != Some("1") {
+        if kv.get(en_key).copied() != Some("1") {
             return None;
         }
-        let h = kv.get(host_key)?;
-        let p = kv.get(port_key)?;
-        parse_proxy_endpoint(&format!("{scheme}://{h}:{p}"))
+        let h = *kv.get(host_key)?;
+        let p = *kv.get(port_key)?;
+        parse_proxy_endpoint(&format_host_port_proxy(scheme, h, p))
     };
-    Some(OsProxySnapshot {
+    OsProxySnapshot {
         https: build("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
         http: build("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
         socks: build("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"),
         no_proxy: exceptions.join(","),
-    })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_scutil() -> Option<OsProxySnapshot> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(parse_macos_scutil_output(&text))
 }
 
 #[cfg(target_os = "windows")]
@@ -183,13 +199,16 @@ fn probe_linux_kioslaverc() -> Option<OsProxySnapshot> {
 
 #[cfg(target_os = "linux")]
 fn parse_kde_proxy_entry(raw: &str, default_scheme: &str) -> Option<super::ProxyEndpoint> {
-    let normalized = match raw.split_once(' ') {
-        Some((h, p)) => format!("{}:{}", h.trim(), p.trim()),
-        None => raw.to_owned(),
-    };
-    if normalized.contains("://") {
-        parse_proxy_endpoint(&normalized)
+    let trimmed = raw.trim();
+    if let Some((h, p)) = trimmed.split_once(' ') {
+        if h.contains("://") {
+            return parse_proxy_endpoint(&format!("{}:{}", h.trim(), p.trim()));
+        }
+        return parse_proxy_endpoint(&format_host_port_proxy(default_scheme, h, p));
+    }
+    if trimmed.contains("://") {
+        parse_proxy_endpoint(trimmed)
     } else {
-        parse_proxy_endpoint(&format!("{default_scheme}://{normalized}"))
+        parse_proxy_endpoint(&format!("{default_scheme}://{trimmed}"))
     }
 }

@@ -441,9 +441,42 @@ impl Installer {
         package.account(&self.ledger, &current.installation_id)
     }
 
+    /// Fast-path integrity check for an already-verified bundled archive: checks
+    /// approval constraints against `manifest` and confirms the persisted immutable
+    /// object matches `bundled_bytes` byte-for-byte without re-inflating the ZIP.
+    pub(crate) fn verify_bundled_object(
+        &self,
+        record: &Installed,
+        bundled_bytes: &[u8],
+        manifest: &Manifest,
+    ) -> Result<(), ErrorCode> {
+        validate_approval_parts(manifest, &record.grants, &record.network)?;
+        let path = self.root.join("objects").join(&record.object);
+        let file = iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path))
+            .map_err(|_| ErrorCode::IoError)?;
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() != bundled_bytes.len() as u64)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let disk_bytes = super::package::read_bounded(file, PACKAGE_LIMIT)?;
+        if disk_bytes != bundled_bytes {
+            return Err(ErrorCode::Denied);
+        }
+        Ok(())
+    }
+
     /// Managed installation records only. One damaged record is reported on its
     /// own row and never interpreted as authorization to execute a package.
     pub(crate) fn entries(&self) -> Result<Vec<InstallationEntry>, ErrorCode> {
+        self.entries_with_verified(&BTreeMap::new())
+    }
+
+    pub(crate) fn entries_with_verified(
+        &self,
+        verified: &BTreeMap<String, (Installed, std::sync::Arc<Manifest>)>,
+    ) -> Result<Vec<InstallationEntry>, ErrorCode> {
         let entries = match std::fs::read_dir(self.root.join("installed")) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -473,11 +506,14 @@ impl Installer {
                 let record = self
                     .record(&plugin_id)
                     .and_then(|record| record.ok_or(ErrorCode::StaleHandle));
-                let manifest = record
-                    .as_ref()
-                    .ok()
-                    .and_then(|r| self.read_prior_manifest(r))
-                    .map(std::sync::Arc::new);
+                let manifest = record.as_ref().ok().and_then(|r| {
+                    if let Some((verified_record, manifest)) = verified.get(&plugin_id)
+                        && verified_record == r
+                    {
+                        return Some(manifest.clone());
+                    }
+                    self.read_prior_manifest(r).map(std::sync::Arc::new)
+                });
                 InstallationEntry {
                     plugin_id,
                     record,
@@ -518,11 +554,15 @@ impl Installer {
 }
 
 fn validate_approval(manifest: &Manifest, approval: &Approval) -> Result<(), ErrorCode> {
-    if approval
-        .grants
-        .iter()
-        .any(|cap| !manifest.permissions.contains(cap))
-        || approval.network != manifest.network
+    validate_approval_parts(manifest, &approval.grants, &approval.network)
+}
+
+fn validate_approval_parts(
+    manifest: &Manifest,
+    grants: &BTreeSet<Capability>,
+    network: &NetworkDeclaration,
+) -> Result<(), ErrorCode> {
+    if grants.iter().any(|cap| !manifest.permissions.contains(cap)) || *network != manifest.network
     {
         return Err(ErrorCode::Denied);
     }

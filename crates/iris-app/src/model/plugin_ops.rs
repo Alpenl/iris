@@ -56,6 +56,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn maybe_tick_plugins(&mut self, now: Instant) -> PluginBatchOutcome {
+        if !self.plugins.is_tick_due(now) {
+            return PluginBatchOutcome::default();
+        }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.maybe_tick(ctx, now))
     }
 
@@ -80,10 +83,18 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn broadcast_plugin_workspace_changed(&mut self, now: Instant) -> PluginBatchOutcome {
+        self.sync_plugin_workspace_fields();
+        if !self.plugins.is_workspace_event_dirty() {
+            return PluginBatchOutcome::default();
+        }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_workspace_changed(ctx, now))
     }
 
     pub fn broadcast_plugin_queue_changed(&mut self, now: Instant) -> PluginBatchOutcome {
+        self.sync_plugin_queue_fields();
+        if !self.plugins.is_queue_event_dirty() {
+            return PluginBatchOutcome::default();
+        }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_queue_changed(ctx, now))
     }
 
@@ -434,6 +445,14 @@ impl<S: SessionPort> AppModel<S> {
             .as_deref()
             .and_then(iris_core::preset::parse_plugin_preset_id)
             .is_some_and(|(owner, _)| owner == id);
+        if self
+            .workbench
+            .pending_startup_open_source
+            .as_ref()
+            .is_some_and(|(pid, _)| pid == id)
+        {
+            self.workbench.pending_startup_open_source = None;
+        }
         if owned_active || owned_pending {
             self.workbench.pending_startup_preset = None;
             if let Some(fallback) = self.switch_preset("default", None, now) {

@@ -222,7 +222,7 @@ fn run_probe<R: Read + Seek>(r: &mut R, fmt: PhotoFormat) -> Header {
         PhotoFormat::Jpeg => containers::jpeg(r, &mut h, false),
         PhotoFormat::Png => containers::png(r, &mut h, false),
         PhotoFormat::Webp => containers::webp(r, &mut h, false),
-        PhotoFormat::Heif => heif::probe(r, &mut h),
+        PhotoFormat::Heif => heif::probe(r, &mut h, false),
         PhotoFormat::Tiff => exif::tiff(r, &mut h, exif::Mode::Image),
     };
     h
@@ -235,6 +235,7 @@ pub fn exif_orientation(path: &Path) -> u16 {
     let Ok(file) = File::open(path) else {
         return 1;
     };
+    let file_len = file.metadata().ok().map(|m| m.len());
     let mut r = BufReader::new(file);
     let prefix = r.fill_buf().unwrap_or(&[]);
     let hint = path.file_name().and_then(|n| n.to_str());
@@ -256,7 +257,10 @@ pub fn exif_orientation(path: &Path) -> u16 {
             let _ = exif::tiff(&mut r, &mut h, exif::Mode::Orientation);
         }
         PhotoFormat::Heif => {
-            let _ = heif::probe(&mut r, &mut h);
+            let _ = match file_len {
+                Some(len) => heif::probe_with_len(&mut r, len, &mut h, true),
+                None => heif::probe(&mut r, &mut h, true),
+            };
             return source_transform_to_exif(h.mirror, h.rotate_cw);
         }
     }
@@ -268,13 +272,23 @@ pub fn probe(path: &Path) -> Photo {
     let Ok(file) = File::open(path) else {
         return Photo::default();
     };
+    let file_len = file.metadata().ok().map(|m| m.len());
     let mut r = BufReader::new(file);
     let prefix = r.fill_buf().unwrap_or(&[]);
     let hint = path.file_name().and_then(|n| n.to_str());
     let Some(fmt) = detect_photo_format(prefix, hint) else {
         return Photo::default();
     };
-    finish_header(run_probe(&mut r, fmt), fmt)
+    let h = if fmt == PhotoFormat::Heif
+        && let Some(len) = file_len
+    {
+        let mut h = Header::default();
+        let _ = heif::probe_with_len(&mut r, len, &mut h, false);
+        h
+    } else {
+        run_probe(&mut r, fmt)
+    };
+    finish_header(h, fmt)
 }
 
 /// Probes a photo header from in-memory bytes (e.g. a Range fetch of a remote photo),

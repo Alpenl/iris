@@ -47,7 +47,7 @@ impl Control {
         .map_err(json_error)?;
         let files = self.services.open_window(window, generation, browser)?;
         if let Some(actor) = &self.actor
-            && let Err(error) = actor.open_window_with_event(window, generation, event)
+            && let Err(error) = actor.open_window_with_trusted_event(window, generation, event)
         {
             self.services.window_changed(window, None);
             return Err(error);

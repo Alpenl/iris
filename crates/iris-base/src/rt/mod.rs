@@ -188,22 +188,27 @@ impl CancelToken {
     /// Transitions the token to cancelled, shutting down registered sockets and
     /// running wakeups outside the internal lock. Returns `true` on first cancel.
     pub fn cancel(&self) -> bool {
-        let (callbacks, children) = {
+        if self.is_cancelled() {
+            return false;
+        }
+        let (sockets, connects, callbacks, children) = {
             let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
             if self.0.cancelled.swap(true, Ordering::AcqRel) {
                 return false;
             }
-            for socket in state.sockets.values() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-            for wake in state.connects.values() {
-                let _ = wake.wake();
-            }
             (
+                std::mem::take(&mut state.sockets),
+                std::mem::take(&mut state.connects),
                 std::mem::take(&mut state.callbacks),
                 std::mem::take(&mut state.children),
             )
         };
+        for socket in sockets.into_values() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        for wake in connects.into_values() {
+            let _ = wake.wake();
+        }
         for wake in callbacks.into_values() {
             wake();
         }
@@ -260,13 +265,17 @@ impl CancelToken {
     }
 
     pub fn register(&self, socket: &TcpStream) -> Result<SocketRegistration> {
+        if self.is_cancelled() {
+            bail!(WaitError::Cancelled);
+        }
+        let cloned = socket.try_clone()?;
         let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_cancelled() {
             bail!(WaitError::Cancelled);
         }
         state.next_id += 1;
         let id = state.next_id;
-        state.sockets.insert(id, socket.try_clone()?);
+        state.sockets.insert(id, cloned);
         Ok(SocketRegistration(self.clone(), id))
     }
 
@@ -306,13 +315,15 @@ pub struct SocketRegistration(CancelToken, u64);
 
 impl Drop for SocketRegistration {
     fn drop(&mut self) {
-        self.0
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sockets
-            .remove(&self.1);
+        if !self.0.is_cancelled() {
+            self.0
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sockets
+                .remove(&self.1);
+        }
     }
 }
 
@@ -320,13 +331,15 @@ pub struct ConnectRegistration(CancelToken, u64);
 
 impl Drop for ConnectRegistration {
     fn drop(&mut self) {
-        self.0
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .connects
-            .remove(&self.1);
+        if !self.0.is_cancelled() {
+            self.0
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .connects
+                .remove(&self.1);
+        }
     }
 }
 
@@ -334,13 +347,15 @@ pub struct CancelCallbackRegistration(CancelToken, u64);
 
 impl Drop for CancelCallbackRegistration {
     fn drop(&mut self) {
-        self.0
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .callbacks
-            .remove(&self.1);
+        if !self.0.is_cancelled() {
+            self.0
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .callbacks
+                .remove(&self.1);
+        }
     }
 }
 

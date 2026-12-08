@@ -1,16 +1,20 @@
 //! Bounded `WindowSession::poll` draining, action/effect execution, and notice
 //! routing for [`super::PluginController`].
 
+use std::borrow::Cow;
+use std::path::Path;
 use std::time::Instant;
 
-use iris_api::SourceEntryKind;
 use iris_api::v2::{
-    ErrorCode, HostEvent, QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
+    ErrorCode, HostEvent, Id, QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
+use iris_api::{MediaKind, SourceEntryKind};
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
+use iris_core::player::TrackKind;
+use iris_core::store::Store;
 use iris_plugin_host::{
     ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, WindowAction,
 };
@@ -23,7 +27,10 @@ use super::sources::{
     ActiveSource, ActiveStreamMeta, StreamReply, prefer_fresh_stream_variants,
     resolve_playlist_current, save_player_progress_sync, should_fallback_error_toast,
 };
-use super::{PluginController, QueueEventDigest, TICK_MIN_INTERVAL, WorkspaceEventDigest};
+use super::{
+    PluginController, QueueEventDigest, WorkspaceEventDigest, WorkspaceSnapshotMeta,
+    aspect_wire_name, queue_order_wire_name, sidebar_wire_name,
+};
 
 impl PluginController {
     /// Drains bounded `WindowSession` events, reconciles lifetimes, applies actions/effects/notices
@@ -62,10 +69,12 @@ impl PluginController {
             return PluginBatchOutcome::default();
         }
         self.bind_current_file(ctx.player);
+        let cur_uri = ctx.player.current_media_uri();
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let Some(report) = self.window.announce_media_opened(snap.clone()) else {
             return PluginBatchOutcome::default();
         };
+        self.last_state_media_uri = cur_uri;
         self.last_state_snapshot = Some(snap);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
@@ -76,9 +85,7 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        if !self.window.has_state_listeners()
-            || now.saturating_duration_since(self.last_tick) < TICK_MIN_INTERVAL
-        {
+        if !self.is_tick_due(now) {
             return PluginBatchOutcome::default();
         }
         self.last_tick = now;
@@ -102,14 +109,29 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        if let Some(prev) = self.last_state_snapshot.as_ref()
+            && snapshot_matches_live_state(
+                prev,
+                self.last_state_media_uri.as_ref(),
+                ctx.player,
+                ctx.store,
+                self.window.generation().media,
+                &self.workspace_meta,
+            )
+        {
+            return PluginBatchOutcome::default();
+        }
+        let cur_uri = ctx.player.current_media_uri();
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         if self
             .last_state_snapshot
             .as_ref()
             .is_some_and(|prev| !state_changed_meaningfully(prev, &snap))
         {
+            self.last_state_media_uri = cur_uri;
             return PluginBatchOutcome::default();
         }
+        self.last_state_media_uri = cur_uri;
         self.last_state_snapshot = Some(snap.clone());
         let ev = HostEvent::StateChanged {
             generation: self.window.generation(),
@@ -125,7 +147,7 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.last_state_snapshot = None;
+        self.clear_last_state_snapshot();
         let ev = HostEvent::MediaClosed {
             generation: self.window.generation(),
         };
@@ -164,6 +186,9 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        if !self.is_workspace_event_dirty() {
+            return PluginBatchOutcome::default();
+        }
         let digest = WorkspaceEventDigest {
             locale: self.workspace_meta.locale.clone(),
             theme_mode: self.workspace_meta.theme_mode.clone(),
@@ -173,9 +198,6 @@ impl PluginController {
             sidebar_open: self.workspace_meta.sidebar_open,
             sidebar_mode: self.workspace_meta.sidebar_mode,
         };
-        if self.last_workspace_event.as_ref() == Some(&digest) {
-            return PluginBatchOutcome::default();
-        }
         self.last_workspace_event = Some(digest.clone());
         let ev = HostEvent::WorkspaceChanged {
             locale: digest.locale,
@@ -242,6 +264,14 @@ impl PluginController {
         };
         if status_changed {
             out.domain.locations_reloaded = true;
+            self.refresh_window_slot_cache();
+        } else {
+            if dirty.theme {
+                self.refresh_theme_summary();
+            }
+            if dirty.sidebar {
+                self.refresh_sidebar_presence();
+            }
         }
         for action in actions {
             if action.is_live(self.window.generation()) {
@@ -298,7 +328,10 @@ impl PluginController {
                 out.domain.playback_changed = true;
                 if let Err(err) = ctx.player.execute(cmd) {
                     log::warn!("player command failed: {err:#}");
-                    out.push_toast(crate::playback::player_action_error_label(&err), true);
+                    out.push_toast(
+                        crate::i18n::player_action_error_label(self.locale, &err),
+                        true,
+                    );
                 }
             }
             ActionKind::StopPlayback => {
@@ -318,7 +351,7 @@ impl PluginController {
                 self.stream.clear_playlist();
                 self.stream.clear_resolved_timeline();
                 self.stream.active_stream_meta = None;
-                self.last_state_snapshot = None;
+                self.clear_last_state_snapshot();
                 out.merge(self.reset_timed_overlays());
                 out.domain.stream_meta_cleared = true;
                 out.domain.playback_changed = true;
@@ -350,7 +383,10 @@ impl PluginController {
                     .execute(iris_core::player::Command::SetAspect(next))
                 {
                     log::warn!("cycle aspect command failed: {err:#}");
-                    out.push_toast(crate::playback::player_action_error_label(&err), true);
+                    out.push_toast(
+                        crate::i18n::player_action_error_label(self.locale, &err),
+                        true,
+                    );
                 }
             }
             ActionKind::TakeScreenshot => {
@@ -559,7 +595,7 @@ impl PluginController {
                     view.next_page = p.next_page.clone();
                     if !append {
                         view.breadcrumbs = p.breadcrumbs.clone();
-                        self.browse.pages.clear();
+                        self.browse.clear_pages();
                         self.browse.source_filters = p.filters.clone();
                         self.browse.filter_values = p
                             .filters
@@ -579,7 +615,7 @@ impl PluginController {
                         p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
                     );
                     self.browse.page_binding = Some(binding);
-                    self.browse.pages.push(page);
+                    self.browse.push_page(page);
                     out.domain.catalog_changed = true;
                 }
             }
@@ -726,8 +762,7 @@ impl PluginController {
                                             && view.source_id == source_id =>
                                     {
                                         self.browse
-                                            .entries(&source_id)
-                                            .find(|e| e.id == entry_id)
+                                            .find_entry(&source_id, &entry_id)
                                             .map(|e| e.variants.clone())
                                             .unwrap_or_default()
                                     }
@@ -824,7 +859,7 @@ impl PluginController {
                 } else {
                     false
                 };
-                if !matched_source && should_fallback_error_toast(matched_source, code) {
+                if should_fallback_error_toast(matched_source, code) {
                     let fallback = self.locale.pick("插件", "Plugin");
                     out.push_toast(
                         format!("{} · {detail}", plugin.as_deref().unwrap_or(fallback)),
@@ -853,7 +888,7 @@ impl PluginController {
                 out.merge(self.consent.close_origin(id, has_modal, &mut self.modal));
             }
             Notice::Installed(record) => {
-                self.on_plugin_installed_github(&record.plugin_id);
+                self.clear_plugin_github_state(&record.plugin_id);
                 let has_modal = self.window.active_modal().is_some();
                 out.merge(self.consent.on_installed(
                     &record.plugin_id,
@@ -863,10 +898,11 @@ impl PluginController {
                 ));
             }
             Notice::Uninstalled(plugin_id) => {
-                self.on_plugin_uninstalled_github(&plugin_id);
+                self.clear_plugin_github_state(&plugin_id);
                 out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
                 out.merge(self.reconcile_active_source(ctx.active_source));
                 out.domain.theme_changed = true;
+                out.domain.presets_changed = true;
                 out.domain.uninstalled_changed = true;
                 let msg = match self.locale {
                     iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {plugin_id}"),
@@ -879,9 +915,10 @@ impl PluginController {
                 version,
                 manual,
             } => {
-                self.on_plugin_installed_github(&installed.plugin_id);
+                self.clear_plugin_github_state(&installed.plugin_id);
                 out.status_changed = true;
                 out.domain.theme_changed = true;
+                out.domain.presets_changed = true;
                 if manual {
                     let pid = &installed.plugin_id;
                     let msg = match self.locale {
@@ -941,14 +978,284 @@ impl PluginController {
     }
 }
 
-pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &PlaybackSnapshot) -> bool {
-    let normalize = |snap: &PlaybackSnapshot| {
-        let mut s = snap.clone();
-        s.position = 0.0;
-        s.cache_duration = 0.0;
-        s
+/// Compares `prev` against live playback + workspace state by reference without building a
+/// [`PlaybackSnapshot`], skipping only `position` and `cache_duration` (matching
+/// [`state_changed_meaningfully`]). Exhaustive destructuring guarantees any newly added
+/// `PlaybackSnapshot` field must be wired here at compile time.
+fn snapshot_matches_live_state<P: SessionPort>(
+    prev: &PlaybackSnapshot,
+    last_media_uri: Option<&MediaUri>,
+    player: &P,
+    store: &Store,
+    media_id: Id,
+    meta: &WorkspaceSnapshotMeta,
+) -> bool {
+    let st = player.state();
+    let expected_kind = player.kind().map(|k| match k {
+        Kind::Video => MediaKind::Video,
+        Kind::Photo => MediaKind::Photo,
+        Kind::Audio => MediaKind::Audio,
+    });
+    let expected_media = expected_kind.map(|_| media_id);
+
+    let PlaybackSnapshot {
+        media,
+        uri,
+        title,
+        kind,
+        position: _,
+        duration,
+        paused,
+        volume,
+        muted,
+        speed,
+        favorite,
+        chapter,
+        is_live,
+        buffering,
+        tracks,
+        video_width,
+        video_height,
+        hwdec,
+        subs_visible,
+        sub_delay,
+        fullscreen,
+        ab_start,
+        ab_end,
+        chapters,
+        loop_file,
+        aspect,
+        rotation,
+        hflip,
+        vflip,
+        audio_delay,
+        sub_pos,
+        secondary_subs_visible,
+        secondary_sub_track,
+        ended,
+        cache_duration: _,
+        max_volume,
+        video_fps,
+        video_codec,
+        audio_codec,
+        always_on_top,
+        sidebar_open,
+        sidebar_mode,
+        locale,
+        theme_mode,
+        queue_len,
+        queue_index,
+        queue_order,
+    } = prev;
+
+    // Cheap scalar checks first so mismatches bail before touching strings, tracks, or `Store`.
+    if *media != expected_media
+        || *kind != expected_kind
+        || *duration != st.duration
+        || *paused != st.paused
+        || *volume != st.volume
+        || *muted != st.muted
+        || *speed != st.speed
+        || *chapter != u32::try_from(st.current_chapter).ok()
+        || *is_live != st.is_live
+        || *buffering != st.buffering
+        || *video_width != u32::try_from(st.video_size.0).ok().filter(|&v| v > 0)
+        || *video_height != u32::try_from(st.video_size.1).ok().filter(|&v| v > 0)
+        || *subs_visible != st.subs_visible
+        || *sub_delay != st.sub_delay
+        || *fullscreen != meta.fullscreen
+        || *ab_start != st.ab_start
+        || *ab_end != st.ab_end
+        || *loop_file != st.loop_file
+        || *rotation != st.rotation as i32
+        || *hflip != st.hflip
+        || *vflip != st.vflip
+        || *audio_delay != st.audio_delay
+        || *sub_pos != st.sub_pos
+        || *secondary_subs_visible != st.secondary_subs_visible
+        || *secondary_sub_track != st.secondary_sub.parse::<i64>().ok()
+        || *ended != st.ended
+        || *max_volume != st.max_volume
+        || *video_fps != meta.video_fps
+        || *always_on_top != meta.always_on_top
+        || *sidebar_open != meta.sidebar_open
+        || *queue_len != meta.queue_len
+        || *queue_index != meta.queue_index
+        || tracks.len() != st.tracks.len()
+        || chapters.len() != st.chapters.len()
+    {
+        return false;
+    }
+
+    if hwdec.as_deref() != (!st.hwdec.trim().is_empty()).then_some(st.hwdec.as_str())
+        || aspect.as_deref() != Some(aspect_wire_name(st.aspect))
+        || *video_codec != meta.video_codec
+        || *audio_codec != meta.audio_codec
+        || sidebar_mode.as_deref() != Some(sidebar_wire_name(meta.sidebar_mode))
+        || locale.as_deref() != (!meta.locale.is_empty()).then_some(meta.locale.as_str())
+        || theme_mode.as_deref()
+            != (!meta.theme_mode.is_empty()).then_some(meta.theme_mode.as_str())
+        || queue_order.as_deref() != Some(queue_order_wire_name(meta.queue_order))
+    {
+        return false;
+    }
+
+    let cur_uri = player.current_media_uri();
+    let cur_fav = cur_uri.as_ref().is_some_and(|u| store.is_favorite(u));
+    if *favorite != cur_fav {
+        return false;
+    }
+
+    let identity = cur_uri
+        .as_ref()
+        .filter(|u| player.may_share_current_identity() && u.may_share_identity());
+    match (uri.as_ref(), identity) {
+        (None, None) => {}
+        (Some(_), Some(cur)) if last_media_uri == Some(cur) => {}
+        _ => return false,
+    }
+
+    let expected_title: Option<Cow<'_, str>> = if identity.is_some() {
+        player
+            .current()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy())
+            .or_else(|| player.current_title().map(Cow::Borrowed))
+    } else {
+        None
     };
-    normalize(prev) != normalize(next)
+    if title.as_deref() != expected_title.as_deref() {
+        return false;
+    }
+
+    let hide_external_titles = identity.is_none();
+    for (pt, st_t) in tracks.iter().zip(st.tracks.iter()) {
+        let kind_str = match st_t.kind {
+            TrackKind::Audio => "audio",
+            TrackKind::Sub => "sub",
+        };
+        let title_str = if hide_external_titles && st_t.external {
+            ""
+        } else {
+            st_t.title.as_str()
+        };
+        if pt.id != st_t.id
+            || pt.kind != kind_str
+            || pt.title != title_str
+            || pt.lang != st_t.lang
+            || pt.codec != st_t.codec
+            || pt.selected != st_t.selected
+            || pt.external != st_t.external
+        {
+            return false;
+        }
+    }
+
+    for (pc, sc) in chapters.iter().zip(st.chapters.iter()) {
+        if pc.start_ms.0 != (sc.time.max(0.) * 1000.) as u64 || pc.title != sc.title {
+            return false;
+        }
+    }
+
+    true
+}
+
+pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &PlaybackSnapshot) -> bool {
+    let PlaybackSnapshot {
+        media,
+        uri,
+        title,
+        kind,
+        position: _,
+        duration,
+        paused,
+        volume,
+        muted,
+        speed,
+        favorite,
+        chapter,
+        is_live,
+        buffering,
+        tracks,
+        video_width,
+        video_height,
+        hwdec,
+        subs_visible,
+        sub_delay,
+        fullscreen,
+        ab_start,
+        ab_end,
+        chapters,
+        loop_file,
+        aspect,
+        rotation,
+        hflip,
+        vflip,
+        audio_delay,
+        sub_pos,
+        secondary_subs_visible,
+        secondary_sub_track,
+        ended,
+        cache_duration: _,
+        max_volume,
+        video_fps,
+        video_codec,
+        audio_codec,
+        always_on_top,
+        sidebar_open,
+        sidebar_mode,
+        locale,
+        theme_mode,
+        queue_len,
+        queue_index,
+        queue_order,
+    } = prev;
+
+    *media != next.media
+        || *uri != next.uri
+        || *title != next.title
+        || *kind != next.kind
+        || *duration != next.duration
+        || *paused != next.paused
+        || *volume != next.volume
+        || *muted != next.muted
+        || *speed != next.speed
+        || *favorite != next.favorite
+        || *chapter != next.chapter
+        || *is_live != next.is_live
+        || *buffering != next.buffering
+        || *tracks != next.tracks
+        || *video_width != next.video_width
+        || *video_height != next.video_height
+        || *hwdec != next.hwdec
+        || *subs_visible != next.subs_visible
+        || *sub_delay != next.sub_delay
+        || *fullscreen != next.fullscreen
+        || *ab_start != next.ab_start
+        || *ab_end != next.ab_end
+        || *chapters != next.chapters
+        || *loop_file != next.loop_file
+        || *aspect != next.aspect
+        || *rotation != next.rotation
+        || *hflip != next.hflip
+        || *vflip != next.vflip
+        || *audio_delay != next.audio_delay
+        || *sub_pos != next.sub_pos
+        || *secondary_subs_visible != next.secondary_subs_visible
+        || *secondary_sub_track != next.secondary_sub_track
+        || *ended != next.ended
+        || *max_volume != next.max_volume
+        || *video_fps != next.video_fps
+        || *video_codec != next.video_codec
+        || *audio_codec != next.audio_codec
+        || *always_on_top != next.always_on_top
+        || *sidebar_open != next.sidebar_open
+        || *sidebar_mode != next.sidebar_mode
+        || *locale != next.locale
+        || *theme_mode != next.theme_mode
+        || *queue_len != next.queue_len
+        || *queue_index != next.queue_index
+        || *queue_order != next.queue_order
 }
 
 pub(super) fn owns_media_source(

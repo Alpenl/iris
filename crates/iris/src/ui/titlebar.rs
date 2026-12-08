@@ -961,7 +961,10 @@ fn render_preset_pill(
     let loc = m.ui_locale();
     let active_id = m.settings().active_preset.as_str();
     let active_preset = m.app.find_preset(active_id);
-    let label = m.active_preset_localized_name();
+    let label = active_preset
+        .as_ref()
+        .map(|p| p_str::preset_display_name(loc, p))
+        .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned());
     let modified = m.app.is_preset_modified();
     let open = m.overlays.popover == Some(PopoverKind::Presets);
     let non_default = active_id != "default";

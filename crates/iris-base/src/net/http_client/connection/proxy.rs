@@ -21,7 +21,7 @@ use os_probe::probe_os_system_proxy;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -115,7 +115,7 @@ struct OsProxySnapshot {
 }
 
 struct ProxyInner {
-    os_cache: Option<(Instant, OsProxySnapshot)>,
+    os_cache: Option<(Instant, Arc<OsProxySnapshot>)>,
     override_endpoint: Option<Option<ProxyEndpoint>>,
 }
 
@@ -158,46 +158,58 @@ impl ProxyState {
     }
 
     fn resolve_system_proxy(&self, scheme: &str, host: &str, port: u16) -> Option<ProxyEndpoint> {
-        let env_no_proxy = read_env_ci("NO_PROXY").unwrap_or_default();
-        if matches_no_proxy(host, port, &env_no_proxy) {
+        if let Some(env_no_proxy) = read_env_ci("NO_PROXY", "no_proxy")
+            && matches_no_proxy_rules(host, port, &env_no_proxy)
+        {
             return None;
         }
         let is_secure = matches!(scheme, "https" | "wss");
-        let env_keys: &[&str] = if is_secure {
-            &["HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"]
+        let env_keys: &[(&str, &str)] = if is_secure {
+            &[
+                ("HTTPS_PROXY", "https_proxy"),
+                ("ALL_PROXY", "all_proxy"),
+                ("HTTP_PROXY", "http_proxy"),
+            ]
         } else {
-            &["HTTP_PROXY", "ALL_PROXY"]
+            &[("HTTP_PROXY", "http_proxy"), ("ALL_PROXY", "all_proxy")]
         };
-        for &key in env_keys {
-            if let Some(val) = read_env_ci(key)
+        for &(upper, lower) in env_keys {
+            if let Some(val) = read_env_ci(upper, lower)
                 && let Some(ep) = parse_proxy_endpoint(&val)
             {
                 return Some(ep);
             }
         }
         let os_snap = self.cached_os_proxy();
-        if matches_no_proxy(host, port, &os_snap.no_proxy) {
+        if matches_no_proxy_rules(host, port, &os_snap.no_proxy) {
             return None;
         }
         if is_secure {
-            os_snap.https.or(os_snap.socks).or(os_snap.http)
+            os_snap
+                .https
+                .clone()
+                .or_else(|| os_snap.socks.clone())
+                .or_else(|| os_snap.http.clone())
         } else {
-            os_snap.http.or(os_snap.socks)
+            os_snap.http.clone().or_else(|| os_snap.socks.clone())
         }
     }
 
-    fn cached_os_proxy(&self) -> OsProxySnapshot {
+    fn cached_os_proxy(&self) -> Arc<OsProxySnapshot> {
         self.cached_os_proxy_with(probe_os_system_proxy)
     }
 
-    fn cached_os_proxy_with(&self, probe: impl FnOnce() -> OsProxySnapshot) -> OsProxySnapshot {
+    fn cached_os_proxy_with(
+        &self,
+        probe: impl FnOnce() -> OsProxySnapshot,
+    ) -> Arc<OsProxySnapshot> {
         let now = Instant::now();
         {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((expires, ref snap)) = guard.os_cache
                 && now < expires
             {
-                return snap.clone();
+                return Arc::clone(snap);
             }
         }
         // Singleflight: serialize OS proxy probes so cache expiry never stampedes `scutil`/`reg.exe`.
@@ -211,12 +223,12 @@ impl ProxyState {
             if let Some((expires, ref snap)) = guard.os_cache
                 && now < expires
             {
-                return snap.clone();
+                return Arc::clone(snap);
             }
         }
-        let fresh = probe();
+        let fresh = Arc::new(probe());
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.os_cache = Some((Instant::now() + OS_PROXY_CACHE_TTL, fresh.clone()));
+        guard.os_cache = Some((Instant::now() + OS_PROXY_CACHE_TTL, Arc::clone(&fresh)));
         fresh
     }
 }
@@ -309,29 +321,69 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
     })
 }
 
+#[inline]
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+#[inline]
+fn matches_domain_suffix_ci(host: &str, pat: &str) -> bool {
+    if host.len() == pat.len() {
+        host.eq_ignore_ascii_case(pat)
+    } else {
+        host.len() > pat.len()
+            && host.as_bytes()[host.len() - pat.len() - 1] == b'.'
+            && host.as_bytes()[host.len() - pat.len()..].eq_ignore_ascii_case(pat.as_bytes())
+    }
+}
+
+#[inline]
+fn may_be_ip_literal(host: &str) -> bool {
+    host.as_bytes().first().is_some_and(u8::is_ascii_digit) || host.as_bytes().contains(&b':')
+}
+
 pub(crate) fn is_always_direct_target(host: &str) -> bool {
-    let clean = host.trim_end_matches('.').to_ascii_lowercase();
+    let clean = host.trim_end_matches('.');
     if clean.is_empty() {
         return true;
     }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
+    if may_be_ip_literal(clean)
+        && let Ok(ip) = clean.parse::<IpAddr>()
+    {
         return address_kind(ip) != AddressKind::Public;
     }
-    !clean.contains('.')
-        || clean == "localhost"
-        || clean.ends_with(".localhost")
-        || clean.ends_with(".local")
-        || clean.ends_with(".lan")
-        || clean.ends_with(".internal")
-        || clean.ends_with(".home.arpa")
+    !clean.as_bytes().contains(&b'.')
+        || clean.eq_ignore_ascii_case("localhost")
+        || ends_with_ci(clean, ".localhost")
+        || ends_with_ci(clean, ".local")
+        || ends_with_ci(clean, ".lan")
+        || ends_with_ci(clean, ".internal")
+        || ends_with_ci(clean, ".home.arpa")
 }
 
+#[cfg(test)]
 pub(crate) fn matches_no_proxy(host: &str, port: u16, no_proxy: &str) -> bool {
     if is_always_direct_target(host) {
         return true;
     }
-    let host_low = host.trim_end_matches('.').to_ascii_lowercase();
-    let host_ip = host_low.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    matches_no_proxy_rules(host, port, no_proxy)
+}
+
+fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
+    if no_proxy.trim().is_empty() {
+        return false;
+    }
+    let clean_host = host.trim_end_matches('.');
+    let host_ip = if may_be_ip_literal(clean_host) {
+        clean_host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| ip.to_canonical())
+    } else {
+        None
+    };
+    let host_has_dot = clean_host.as_bytes().contains(&b'.');
     for raw_rule in no_proxy.split([',', ';']) {
         let rule = raw_rule.trim();
         if rule.is_empty() {
@@ -341,7 +393,7 @@ pub(crate) fn matches_no_proxy(host: &str, port: u16, no_proxy: &str) -> bool {
             return true;
         }
         if rule.eq_ignore_ascii_case("<local>") {
-            if !host_low.contains('.') {
+            if !host_has_dot {
                 return true;
             }
             continue;
@@ -365,12 +417,11 @@ pub(crate) fn matches_no_proxy(host: &str, port: u16, no_proxy: &str) -> bool {
         let pat = rule_host
             .trim_start_matches("*.")
             .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+            .trim_end_matches('.');
         if pat.is_empty() {
             continue;
         }
-        if host_low == pat || host_low.ends_with(&format!(".{pat}")) {
+        if matches_domain_suffix_ci(clean_host, pat) {
             return true;
         }
     }
@@ -415,13 +466,12 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u32) -> bool {
     }
 }
 
-fn read_env_ci(upper_key: &str) -> Option<String> {
-    let lower_key = upper_key.to_ascii_lowercase();
+fn read_env_ci(upper_key: &str, lower_key: &str) -> Option<String> {
     std::env::var(upper_key)
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            std::env::var(&lower_key)
+            std::env::var(lower_key)
                 .ok()
                 .filter(|v| !v.trim().is_empty())
         })
@@ -587,7 +637,7 @@ fn handshake_http_connect(
     // Peek chunks and consume only up to `\r\n\r\n` so zero tunneled TLS/payload
     // bytes are ever read ahead of the inner transport without 1-byte syscalls.
     let mut buf = Vec::with_capacity(256);
-    let mut tmp = [0u8; 1024];
+    let mut window = [0u8; 3 + 1024];
     while !buf.ends_with(b"\r\n\r\n") {
         if cancel.is_cancelled() {
             return Err(anyhow::Error::new(super::HttpClientError::Cancelled));
@@ -595,8 +645,9 @@ fn handshake_http_connect(
         if buf.len() >= MAX_CONNECT_HEADER_BYTES {
             bail!("HTTP CONNECT proxy response header exceeds 16 KiB");
         }
-        let max_peek = (MAX_CONNECT_HEADER_BYTES - buf.len()).min(tmp.len());
-        let n = stream.peek(&mut tmp[..max_peek])?;
+        let overlap = buf.len().min(3);
+        let max_peek = (MAX_CONNECT_HEADER_BYTES - buf.len()).min(1024);
+        let n = stream.peek(&mut window[overlap..overlap + max_peek])?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -604,11 +655,8 @@ fn handshake_http_connect(
             )
             .into());
         }
-        let overlap = buf.len().min(3);
-        let mut window = Vec::with_capacity(overlap + n);
-        window.extend_from_slice(&buf[buf.len() - overlap..]);
-        window.extend_from_slice(&tmp[..n]);
-        let consume = window
+        window[..overlap].copy_from_slice(&buf[buf.len() - overlap..]);
+        let consume = window[..overlap + n]
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .map_or(n, |pos| pos + 4 - overlap);
@@ -664,7 +712,7 @@ fn handshake_socks5(
                 stream.flush()?;
                 let mut auth_rep = [0u8; 2];
                 stream.read_exact(&mut auth_rep)?;
-                if auth_rep[1] != 0x00 {
+                if auth_rep[0] != 0x01 || auth_rep[1] != 0x00 {
                     bail!("SOCKS5 proxy authentication rejected");
                 }
             }

@@ -1,6 +1,6 @@
 use super::{finite, identifier, single_line, text};
 use iris_api::v2::ErrorCode;
-use iris_api::{ButtonSpec, OverlayNode, UiThemeSpec, Widget};
+use iris_api::{ButtonSpec, Color, OverlayNode, SidebarSection, UiThemeSpec, Widget};
 use std::collections::BTreeSet;
 
 const MAX_THEME_ICONS: usize = 128;
@@ -15,11 +15,34 @@ const ALLOWED_SVG_TAGS: &[&str] = &[
     "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
 ];
 
-fn parse_svg_tag_attrs(attrs: &str) -> Result<Vec<(&str, &str)>, ErrorCode> {
+fn is_forbidden_svg_attr(attr: &str) -> bool {
+    let bytes = attr.as_bytes();
+    (bytes.len() >= 2 && bytes[..2].eq_ignore_ascii_case(b"on"))
+        || (bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b":href"))
+        || attr.eq_ignore_ascii_case("href")
+        || attr.eq_ignore_ascii_case("style")
+        || attr.eq_ignore_ascii_case("filter")
+        || attr.eq_ignore_ascii_case("clip-path")
+        || attr.eq_ignore_ascii_case("mask")
+        || attr.eq_ignore_ascii_case("src")
+}
+
+#[derive(Default)]
+struct SvgRootDims<'a> {
+    width: Option<&'a str>,
+    height: Option<&'a str>,
+    viewbox: Option<&'a str>,
+}
+
+fn validate_svg_tag_attrs<'a>(
+    attrs: &'a str,
+    is_root_svg: bool,
+    seen: &mut Vec<&'a str>,
+) -> Result<SvgRootDims<'a>, ErrorCode> {
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut dims = SvgRootDims::default();
+    seen.clear();
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -37,9 +60,10 @@ fn parse_svg_tag_attrs(attrs: &str) -> Result<Vec<(&str, &str)>, ErrorCode> {
             i += 1;
         }
         let name = &attrs[name_start..i];
-        if !seen.insert(name.to_ascii_lowercase()) {
+        if is_forbidden_svg_attr(name) || seen.iter().any(|prev| prev.eq_ignore_ascii_case(name)) {
             return Err(ErrorCode::InvalidArgument);
         }
+        seen.push(name);
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -70,9 +94,23 @@ fn parse_svg_tag_attrs(attrs: &str) -> Result<Vec<(&str, &str)>, ErrorCode> {
         if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
             return Err(ErrorCode::InvalidArgument);
         }
-        out.push((name, value));
+        if is_root_svg {
+            match name {
+                "width" => dims.width = Some(value),
+                "height" => dims.height = Some(value),
+                "viewBox" => dims.viewbox = Some(value),
+                other
+                    if other.eq_ignore_ascii_case("width")
+                        || other.eq_ignore_ascii_case("height")
+                        || other.eq_ignore_ascii_case("viewbox") =>
+                {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                _ => {}
+            }
+        }
     }
-    Ok(out)
+    Ok(dims)
 }
 
 fn scan_svg_number_prefix(raw: &str, allow_negative: bool) -> Result<(f64, &str), ErrorCode> {
@@ -122,16 +160,22 @@ fn parse_svg_length_px(raw: &str) -> Result<f64, ErrorCode> {
         return Err(ErrorCode::InvalidArgument);
     }
     let (num, unit) = scan_svg_number_prefix(s, false)?;
-    let unit_lower = unit.to_ascii_lowercase();
-    let factor = match unit_lower.as_str() {
-        "" | "px" => 1.0,
-        "pt" => 96.0 / 72.0,
-        "pc" => 16.0,
-        "in" => 96.0,
-        "cm" => 96.0 / 2.54,
-        "mm" => 96.0 / 25.4,
-        "q" => 96.0 / 101.6,
-        _ => return Err(ErrorCode::InvalidArgument),
+    let factor = if unit.is_empty() || unit.eq_ignore_ascii_case("px") {
+        1.0
+    } else if unit.eq_ignore_ascii_case("pt") {
+        96.0 / 72.0
+    } else if unit.eq_ignore_ascii_case("pc") {
+        16.0
+    } else if unit.eq_ignore_ascii_case("in") {
+        96.0
+    } else if unit.eq_ignore_ascii_case("cm") {
+        96.0 / 2.54
+    } else if unit.eq_ignore_ascii_case("mm") {
+        96.0 / 25.4
+    } else if unit.eq_ignore_ascii_case("q") {
+        96.0 / 101.6
+    } else {
+        return Err(ErrorCode::InvalidArgument);
     };
     let px = num * factor;
     if !px.is_finite() || !(MIN_SVG_DIMENSION_PX..=MAX_SVG_DIMENSION_PX).contains(&px) {
@@ -197,25 +241,14 @@ fn parse_svg_viewbox(raw: &str) -> Result<(f64, f64), ErrorCode> {
     Ok((vb_w, vb_h))
 }
 
-fn validate_svg_element_dimensions(attrs: &[(&str, &str)]) -> Result<(), ErrorCode> {
-    let mut width = None;
-    let mut height = None;
-    let mut viewbox = None;
-    for &(name, value) in attrs {
-        match name {
-            "width" => width = Some(parse_svg_length_px(value)?),
-            "height" => height = Some(parse_svg_length_px(value)?),
-            "viewBox" => viewbox = Some(parse_svg_viewbox(value)?),
-            other
-                if other.eq_ignore_ascii_case("width")
-                    || other.eq_ignore_ascii_case("height")
-                    || other.eq_ignore_ascii_case("viewbox") =>
-            {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            _ => {}
-        }
-    }
+fn validate_svg_element_dimensions(
+    width: Option<&str>,
+    height: Option<&str>,
+    viewbox: Option<&str>,
+) -> Result<(), ErrorCode> {
+    let width = width.map(parse_svg_length_px).transpose()?;
+    let height = height.map(parse_svg_length_px).transpose()?;
+    let viewbox = viewbox.map(parse_svg_viewbox).transpose()?;
     // Require `viewBox` OR both explicit `width` and `height` so `usvg` never falls
     // back to `calculate_svg_bbox` over unbounded path geometry.
     let (resolved_w, resolved_h) = match (width, height, viewbox) {
@@ -237,6 +270,30 @@ fn validate_svg_element_dimensions(attrs: &[(&str, &str)]) -> Result<(), ErrorCo
     Ok(())
 }
 
+fn has_forbidden_svg_token(bytes: &[u8]) -> bool {
+    let starts_ci = |slice: &[u8], pat: &[u8]| {
+        slice.len() >= pat.len() && slice[..pat.len()].eq_ignore_ascii_case(pat)
+    };
+    for (idx, &b) in bytes.iter().enumerate() {
+        let rest = &bytes[idx..];
+        let matched = match b {
+            b'<' => rest.len() >= 2 && matches!(rest[1], b'!' | b'?'),
+            b'&' => rest.len() >= 2 && rest[1] == b'#',
+            b'j' | b'J' => starts_ci(rest, b"javascript:"),
+            b'v' | b'V' => starts_ci(rest, b"vbscript:"),
+            b'd' | b'D' => starts_ci(rest, b"data:"),
+            b'u' | b'U' => starts_ci(rest, b"url("),
+            b'@' => starts_ci(rest, b"@import"),
+            b'x' | b'X' => starts_ci(rest, b"xlink:href") || starts_ci(rest, b"xmlns:xlink"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates that an inline SVG icon uses strictly the safe static vector subset
 /// (no scripts, external references, embedded styles, entities, event handlers, or foreignObject)
 /// and caps intrinsic `<svg>` pixel dimensions to `1..=1024` pixels (aspect ratio `<= 64:1`).
@@ -245,7 +302,14 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
     if trimmed.is_empty() || trimmed.len() > MAX_SVG_BYTES {
         return Err(ErrorCode::InvalidArgument);
     }
-    if trimmed
+    if trimmed.is_ascii() {
+        if trimmed
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    } else if trimmed
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
     {
@@ -254,27 +318,14 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
     if !trimmed.starts_with("<svg") || !trimmed.ends_with("</svg>") {
         return Err(ErrorCode::InvalidArgument);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    for forbidden in [
-        "<!",
-        "<?",
-        "&#",
-        "javascript:",
-        "vbscript:",
-        "data:",
-        "url(",
-        "@import",
-        "xlink:href",
-        "xmlns:xlink",
-    ] {
-        if lower.contains(forbidden) {
-            return Err(ErrorCode::InvalidArgument);
-        }
-    }
     let bytes = trimmed.as_bytes();
+    if has_forbidden_svg_token(bytes) {
+        return Err(ErrorCode::InvalidArgument);
+    }
     let mut i = 0usize;
     let mut tag_count = 0usize;
     let mut svg_depth = 0usize;
+    let mut seen_attrs = Vec::with_capacity(8);
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
@@ -298,7 +349,8 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
             }
             .trim();
             let tag_end = body
-                .find(|c: char| c.is_ascii_whitespace())
+                .bytes()
+                .position(|b| b.is_ascii_whitespace())
                 .unwrap_or(body.len());
             let tag_name = &body[..tag_end];
             if !ALLOWED_SVG_TAGS.contains(&tag_name) {
@@ -325,25 +377,14 @@ pub(crate) fn validate_safe_svg(svg: &str) -> Result<(), ErrorCode> {
                 if tag_name == "svg" && tag_count > 1 {
                     return Err(ErrorCode::InvalidArgument);
                 }
-                let parsed_attrs = if tag_end < body.len() {
-                    parse_svg_tag_attrs(&body[tag_end..])?
+                let is_root_svg = tag_name == "svg";
+                let dims = if tag_end < body.len() {
+                    validate_svg_tag_attrs(&body[tag_end..], is_root_svg, &mut seen_attrs)?
                 } else {
-                    Vec::new()
+                    SvgRootDims::default()
                 };
-                for &(attr, _) in &parsed_attrs {
-                    let attr_lower = attr.to_ascii_lowercase();
-                    if attr_lower.starts_with("on")
-                        || attr_lower.ends_with(":href")
-                        || matches!(
-                            attr_lower.as_str(),
-                            "href" | "style" | "filter" | "clip-path" | "mask" | "src"
-                        )
-                    {
-                        return Err(ErrorCode::InvalidArgument);
-                    }
-                }
-                if tag_name == "svg" {
-                    validate_svg_element_dimensions(&parsed_attrs)?;
+                if is_root_svg {
+                    validate_svg_element_dimensions(dims.width, dims.height, dims.viewbox)?;
                     if !is_self_closing {
                         svg_depth += 1;
                     }
@@ -434,12 +475,20 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+fn validate_opt_color(color: Option<&Color>) -> Result<(), ErrorCode> {
+    if let Some(Color::Hex(hex)) = color {
+        text(hex, 4096)?;
+    }
+    Ok(())
+}
+
 fn validate_button_spec(button: &ButtonSpec) -> Result<(), ErrorCode> {
     text(&button.label, 256)?;
     identifier(&button.action_id)?;
     if let Some(icon) = &button.icon {
         identifier(icon)?;
     }
+    validate_opt_color(button.color.as_ref())?;
     if let Some(tooltip) = &button.tooltip {
         text(tooltip, 512)?;
     }
@@ -450,6 +499,15 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
     let mut ids = BTreeSet::new();
     let mut count = 0usize;
     validate_widgets_recursive(values, 0, &mut ids, &mut count)
+}
+
+pub(crate) fn widgets_in_sections(sections: &[SidebarSection]) -> Result<(), ErrorCode> {
+    let mut ids = BTreeSet::new();
+    let mut count = 0usize;
+    for section in sections {
+        validate_widgets_recursive(&section.widgets, 0, &mut ids, &mut count)?;
+    }
+    Ok(())
 }
 
 fn validate_widgets_recursive<'a>(
@@ -466,51 +524,67 @@ fn validate_widgets_recursive<'a>(
         return Err(ErrorCode::QuotaExceeded);
     }
     for widget in values {
-        // The transport cap also bounds total strings/QR data. Per-field bounds
-        // keep a single widget from monopolizing layout and text shaping.
-        // Skip `"svg"` here because `validate_safe_svg` validates up to `MAX_SVG_BYTES` (16 KiB).
-        let fields = serde_json::to_value(widget).map_err(|_| ErrorCode::InvalidArgument)?;
-        for (key, field) in fields.as_object().ok_or(ErrorCode::Internal)? {
-            if key != "svg"
-                && let Some(value) = field.as_str()
-            {
-                text(value, 4096)?;
-            }
-        }
-        let id = match widget {
-            Widget::Slider { id, .. }
-            | Widget::Input { id, .. }
-            | Widget::Toggle { id, .. }
-            | Widget::Select { id, .. }
-            | Widget::ListItem { id, .. } => Some(id.as_str()),
-            _ => None,
-        };
-        if let Some(id) = id {
-            identifier(id)?;
-            if !ids.insert(id) {
-                return Err(ErrorCode::InvalidArgument);
-            }
-        }
+        // Validate every widget field directly without allocating intermediate JSON values.
         match widget {
-            Widget::Label { size, .. } => {
+            Widget::Label {
+                text: label_text,
+                muted: _,
+                mono: _,
+                color,
+                size,
+                bold: _,
+            } => {
+                text(label_text, 4096)?;
+                validate_opt_color(color.as_ref())?;
                 if let Some(size) = size {
                     finite(f64::from(*size), 8., 64.)?;
                 }
             }
-            Widget::Progress { ratio, height, .. } => {
+            Widget::Stat {
+                label,
+                value,
+                accent: _,
+                color,
+            } => {
+                text(label, 4096)?;
+                text(value, 4096)?;
+                validate_opt_color(color.as_ref())?;
+            }
+            Widget::Progress {
+                label,
+                ratio,
+                color,
+                value_text,
+                height,
+            } => {
+                text(label, 4096)?;
+                validate_opt_color(color.as_ref())?;
+                if let Some(value_text) = value_text {
+                    text(value_text, 4096)?;
+                }
                 finite((*ratio).into(), 0., 1.)?;
                 if let Some(height) = height {
                     finite(f64::from(*height), 2., 32.)?;
                 }
             }
             Widget::Slider {
+                id,
+                label,
                 value,
                 min,
                 max,
                 step,
+                unit,
                 action_id,
-                ..
             } => {
+                identifier(id)?;
+                if !ids.insert(id.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                text(label, 4096)?;
+                if let Some(unit) = unit {
+                    text(unit, 4096)?;
+                }
                 finite(*min, -1e9, 1e9)?;
                 finite(*max, *min, 1e9)?;
                 finite(*value, *min, *max)?;
@@ -524,24 +598,117 @@ fn validate_widgets_recursive<'a>(
                 label,
                 action_id,
                 icon,
+                accent: _,
+                color,
+                disabled: _,
                 tooltip,
-                ..
             } => {
                 text(label, 256)?;
                 identifier(action_id)?;
                 if let Some(icon) = icon {
                     identifier(icon)?;
                 }
+                validate_opt_color(color.as_ref())?;
                 if let Some(tooltip) = tooltip {
                     text(tooltip, 512)?;
                 }
             }
+            Widget::ButtonGroup { buttons } => {
+                *count = count.saturating_add(buttons.len());
+                for button in buttons {
+                    validate_button_spec(button)?;
+                }
+            }
+            Widget::Input {
+                id,
+                label,
+                value,
+                placeholder,
+                secret: _,
+                action_id,
+            } => {
+                identifier(id)?;
+                if !ids.insert(id.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                if let Some(label) = label {
+                    text(label, 4096)?;
+                }
+                text(value, 4096)?;
+                text(placeholder, 4096)?;
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+            }
+            Widget::Toggle {
+                id,
+                label,
+                checked: _,
+                action_id,
+            } => {
+                identifier(id)?;
+                if !ids.insert(id.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                text(label, 4096)?;
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+            }
+            Widget::Select {
+                id,
+                label,
+                selected,
+                options,
+                action_id,
+            } => {
+                identifier(id)?;
+                if !ids.insert(id.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                if let Some(label) = label {
+                    text(label, 4096)?;
+                }
+                text(selected, 4096)?;
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+                *count = count.saturating_add(options.len());
+                let mut keys = BTreeSet::new();
+                for option in options {
+                    text(&option.label, 256)?;
+                    text(&option.value, 1024)?;
+                    if !keys.insert(option.value.as_str()) {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                }
+                if !keys.contains(selected.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
             Widget::ListItem {
+                id,
+                title,
+                subtitle,
+                badge,
+                active: _,
                 action_id,
                 thumbnail,
+                badge_color,
                 secondary_action,
-                ..
             } => {
+                identifier(id)?;
+                if !ids.insert(id.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                text(title, 4096)?;
+                if let Some(subtitle) = subtitle {
+                    text(subtitle, 4096)?;
+                }
+                if let Some(badge) = badge {
+                    text(badge, 4096)?;
+                }
+                validate_opt_color(badge_color.as_ref())?;
                 identifier(action_id)?;
                 if let Some(resource) = thumbnail {
                     super::remote(resource)?;
@@ -551,20 +718,19 @@ fn validate_widgets_recursive<'a>(
                     validate_button_spec(secondary)?;
                 }
             }
-            Widget::Input { action_id, .. }
-            | Widget::Toggle { action_id, .. }
-            | Widget::Select { action_id, .. } => {
-                if let Some(id) = action_id {
-                    identifier(id)?;
+            Widget::PixelGrid {
+                label,
+                rows,
+                copy_text,
+                caption,
+            } => {
+                text(label, 4096)?;
+                if let Some(copy_text) = copy_text {
+                    text(copy_text, 4096)?;
                 }
-            }
-            Widget::ButtonGroup { buttons } => {
-                *count = count.saturating_add(buttons.len());
-                for button in buttons {
-                    validate_button_spec(button)?;
+                if let Some(caption) = caption {
+                    text(caption, 4096)?;
                 }
-            }
-            Widget::PixelGrid { rows, .. } => {
                 if rows.len() > 177 {
                     return Err(ErrorCode::InvalidArgument);
                 }
@@ -577,30 +743,53 @@ fn validate_widgets_recursive<'a>(
                     return Err(ErrorCode::InvalidArgument);
                 }
             }
-            Widget::Link { url, .. } => {
+            Widget::Link {
+                label,
+                url,
+                button_text,
+            } => {
+                text(label, 4096)?;
+                text(url, 4096)?;
+                if let Some(button_text) = button_text {
+                    text(button_text, 4096)?;
+                }
                 crate::url_resolver::normalize_url(url, crate::url_resolver::TransportKind::Http)?;
             }
-            Widget::Row { children, gap, .. } | Widget::Column { children, gap } => {
+            Widget::Row {
+                children,
+                gap,
+                wrap: _,
+            }
+            | Widget::Column { children, gap } => {
                 if let Some(gap) = gap {
                     finite(f64::from(*gap), 0., 64.)?;
                 }
                 validate_widgets_recursive(children, depth + 1, ids, count)?;
             }
             Widget::Card {
-                title, children, ..
+                title,
+                children,
+                bg,
+                border,
+                accent: _,
             } => {
                 if let Some(title) = title {
                     text(title, 256)?;
                 }
+                validate_opt_color(bg.as_ref())?;
+                validate_opt_color(border.as_ref())?;
                 validate_widgets_recursive(children, depth + 1, ids, count)?;
             }
             Widget::Badge {
                 text: badge_text,
+                color,
+                bg,
                 icon,
                 action_id,
-                ..
             } => {
                 single_line(badge_text, 128)?;
+                validate_opt_color(color.as_ref())?;
+                validate_opt_color(bg.as_ref())?;
                 if let Some(icon) = icon {
                     identifier(icon)?;
                 }
@@ -646,24 +835,7 @@ fn validate_widgets_recursive<'a>(
                     identifier(action_id)?;
                 }
             }
-            Widget::Stat { .. } | Widget::Divider => {}
-        }
-        if let Widget::Select {
-            selected, options, ..
-        } = widget
-        {
-            *count = count.saturating_add(options.len());
-            let mut keys = BTreeSet::new();
-            for option in options {
-                text(&option.label, 256)?;
-                text(&option.value, 1024)?;
-                if !keys.insert(&option.value) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-            }
-            if !keys.contains(selected) {
-                return Err(ErrorCode::InvalidArgument);
-            }
+            Widget::Divider => {}
         }
         if *count > MAX_WIDGET_COUNT {
             return Err(ErrorCode::QuotaExceeded);

@@ -37,6 +37,7 @@ unsafe extern "C" {
     static kCGColorSpaceSRGB: *const c_void;
     fn CGImageGetWidth(image: *mut c_void) -> usize;
     fn CGImageGetHeight(image: *mut c_void) -> usize;
+    fn CGImageGetAlphaInfo(image: *mut c_void) -> u32;
     fn CGImageRelease(image: *mut c_void);
     fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
     fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
@@ -182,6 +183,10 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
             CGImageRelease(cg_img);
             return None;
         }
+        // kCGImageAlphaNone (0), kCGImageAlphaNoneSkipLast (5), kCGImageAlphaNoneSkipFirst (6)
+        // are guaranteed opaque; skip the post-draw unpremultiply pass for JPEG/HEIC/opaque photos.
+        let alpha_info = CGImageGetAlphaInfo(cg_img);
+        let is_opaque = matches!(alpha_info, 0 | 5 | 6);
         let mut pixels = vec![0u8; w * h * 4];
         let mut cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if cs.is_null() {
@@ -221,13 +226,16 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
             return None;
         }
         // GPUI RenderImage expects straight (unpremultiplied) BGRA.
-        for px in pixels.as_chunks_mut::<4>().0 {
-            let a = px[3];
-            if a > 0 && a < 255 {
-                let scale = 255.0 / a as f32;
-                px[0] = (px[0] as f32 * scale).min(255.0) as u8;
-                px[1] = (px[1] as f32 * scale).min(255.0) as u8;
-                px[2] = (px[2] as f32 * scale).min(255.0) as u8;
+        if !is_opaque {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    let alpha = u32::from(a);
+                    let half = alpha / 2;
+                    px[0] = ((u32::from(px[0]) * 255 + half) / alpha).min(255) as u8;
+                    px[1] = ((u32::from(px[1]) * 255 + half) / alpha).min(255) as u8;
+                    px[2] = ((u32::from(px[2]) * 255 + half) / alpha).min(255) as u8;
+                }
             }
         }
         let buf = image::RgbaImage::from_raw(w as u32, h as u32, pixels)?;

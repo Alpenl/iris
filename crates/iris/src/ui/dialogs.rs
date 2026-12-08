@@ -32,6 +32,10 @@ impl WindowShell {
         self.overlays.is_confirming(key, Instant::now())
     }
 
+    pub(super) fn is_confirming_parts(&self, parts: &[&str]) -> bool {
+        self.overlays.is_confirming_parts(parts, Instant::now())
+    }
+
     /// Two-click inline confirmation guard for destructive actions (3s auto-reset).
     pub(super) fn confirm_destructive(
         &mut self,
@@ -429,7 +433,7 @@ impl WindowShell {
                     return;
                 }
                 match self.app.rename_custom_preset(&id, &name, &desc) {
-                    Ok(_) => {
+                    Ok(true) => {
                         let saved_name = self.app.find_preset(&id).map(|p| p.name).unwrap_or(name);
                         self.overlays.dialog = None;
                         self.overlays.dialog_error = None;
@@ -437,6 +441,11 @@ impl WindowShell {
                         self.focus.focus(w);
                         self.show_toast(p_str::renamed_toast(loc, &saved_name), cx);
                         self.touch_dock_if_visible(cx);
+                        self.notify_ui(cx);
+                    }
+                    Ok(false) => {
+                        self.overlays.dialog_error =
+                            Some(p_str::save_preset_failed_error(loc).into());
                         self.notify_ui(cx);
                     }
                     Err(_) => {

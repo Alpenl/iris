@@ -16,16 +16,21 @@ use super::{WorkbenchController, WorkbenchDomainChanges};
 const MAX_FONT_NAME_BYTES: usize = 128;
 
 fn sanitize_font_name(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let trimmed = cleaned.trim();
-    let mut out = String::with_capacity(trimmed.len().min(MAX_FONT_NAME_BYTES));
-    for ch in trimmed.chars() {
+    let mut out = String::with_capacity(raw.len().min(MAX_FONT_NAME_BYTES));
+    let mut started = false;
+    for ch in raw.chars() {
+        if ch.is_control() || (!started && ch.is_whitespace()) {
+            continue;
+        }
+        started = true;
         if out.len() + ch.len_utf8() > MAX_FONT_NAME_BYTES {
             break;
         }
         out.push(ch);
     }
-    out.trim_end().to_owned()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
 }
 
 /// Resets appearance and chrome fields on `settings` back to the safe built-in Graphite defaults.

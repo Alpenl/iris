@@ -103,8 +103,7 @@ impl WindowShell {
 
 type ActionGroups = Vec<(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)>;
 
-/// Built-in keymap actions grouped by category, in first-seen order.
-fn grouped_actions() -> ActionGroups {
+static GROUPED_ACTIONS: std::sync::LazyLock<ActionGroups> = std::sync::LazyLock::new(|| {
     let mut categories: ActionGroups = Vec::new();
     for entry in keymap::actions() {
         if let Some((_, list)) = categories.iter_mut().find(|(c, _)| *c == entry.category) {
@@ -114,6 +113,11 @@ fn grouped_actions() -> ActionGroups {
         }
     }
     categories
+});
+
+/// Built-in keymap actions grouped by category, in first-seen order.
+fn grouped_actions() -> &'static [(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)] {
+    &GROUPED_ACTIONS
 }
 
 /// Human label for the target currently being recorded.
@@ -460,6 +464,36 @@ fn conflict_banner(
         )
 }
 
+#[inline]
+fn keystroke_display_differs_from_raw(raw: &str) -> bool {
+    // Single lowercase/digit/punctuation ASCII keys ("f", "m", "[", "0") and literal-case
+    // key names ("space", "tab", "home", "end", "esc") format to the exact same ASCII text
+    // modulo case, which `effective_key` already matched case-insensitively.
+    // Single uppercase ASCII letters ("F") gain an implicit `shift-` prefix ("⇧F" / "Shift+F")
+    // under `canonical_binding`, so they DO differ from raw.
+    let single_unshifted_ascii = raw.len() == 1
+        && raw.as_bytes()[0].is_ascii_graphic()
+        && !raw.as_bytes()[0].is_ascii_uppercase();
+    !single_unshifted_ascii && !matches!(raw, "space" | "tab" | "home" | "end" | "esc")
+}
+
+#[inline]
+fn token_can_appear_in_keystroke_display(tok: &str, effective_key: &str) -> bool {
+    if tok.len() > effective_key.len().saturating_add(24) {
+        return false;
+    }
+    if !effective_key.is_ascii() {
+        return true;
+    }
+    tok.chars().all(|c| {
+        c.is_ascii()
+            || matches!(
+                c,
+                '⌃' | '⌥' | '⇧' | '⌘' | '←' | '→' | '↑' | '↓' | '↩' | '⌫' | '⌦'
+            )
+    })
+}
+
 fn matches_shortcut_filter(
     tokens: &[String],
     target_id: &str,
@@ -470,20 +504,24 @@ fn matches_shortcut_filter(
     if tokens.is_empty() {
         return true;
     }
-    let display = if effective_key.is_empty() {
-        String::new()
-    } else {
-        keymap::format_keystroke_display(effective_key, IS_MACOS)
-    };
-    let hay = format!(
-        "{} {} {} {} {}",
-        title.to_lowercase(),
-        target_id.to_lowercase(),
-        keywords.to_lowercase(),
-        effective_key.to_lowercase(),
-        display.to_lowercase()
-    );
-    tokens.iter().all(|tok| hay.contains(tok))
+    let base = [title, target_id, keywords, effective_key];
+    let can_format_display =
+        !effective_key.is_empty() && keystroke_display_differs_from_raw(effective_key);
+    let mut display: Option<String> = None;
+    tokens.iter().all(|tok| {
+        if base
+            .iter()
+            .any(|field| super::super::contains_lowercased_needle(field, tok))
+        {
+            return true;
+        }
+        if !can_format_display || !token_can_appear_in_keystroke_display(tok, effective_key) {
+            return false;
+        }
+        let disp = display
+            .get_or_insert_with(|| keymap::format_keystroke_display(effective_key, IS_MACOS));
+        super::super::contains_lowercased_needle(disp, tok)
+    })
 }
 
 /// Renders active recording and conflict banners pinned above `#settings-scroll`.
@@ -726,17 +764,18 @@ pub(super) fn settings_shortcuts(
         });
 
     let category_sections: Vec<_> = all_groups
-        .into_iter()
+        .iter()
         .filter_map(|(cat, entries)| {
             if matches!(
                 cur_filter,
                 ShortcutFilter::Plugins | ShortcutFilter::Presets
-            ) || matches!(cur_filter, ShortcutFilter::Category(c) if c != cat)
+            ) || matches!(cur_filter, ShortcutFilter::Category(c) if c != *cat)
             {
                 return None;
             }
             let filtered: Vec<_> = entries
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|entry| {
                     if cur_filter == ShortcutFilter::Modified && !m.keymap().is_overridden(entry.id)
                     {
@@ -753,7 +792,7 @@ pub(super) fn settings_shortcuts(
             }
             Some(
                 rows_section(
-                    super::super::strings::actions::action_category_label(loc, cat),
+                    super::super::strings::actions::action_category_label(loc, *cat),
                     t,
                 )
                 .children(filtered.into_iter().map(|entry| {
@@ -1025,4 +1064,90 @@ fn render_shortcut_recorder_row(
                         .child(key_text),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_shortcut_filter;
+
+    #[test]
+    fn matches_shortcut_filter_matches_titles_keywords_raw_keys_and_display_glyphs() {
+        let toks =
+            |q: &str| -> Vec<String> { q.split_whitespace().map(str::to_lowercase).collect() };
+        assert!(matches_shortcut_filter(
+            &toks("command palette"),
+            "open_palette",
+            "Command Palette",
+            "mlmb minglin",
+            "cmd-p",
+        ));
+        assert!(matches_shortcut_filter(
+            &toks("cmd-p"),
+            "open_palette",
+            "命令面板",
+            "mlmb",
+            "cmd-p",
+        ));
+        if crate::platform::IS_MACOS {
+            assert!(matches_shortcut_filter(
+                &toks("⌘p"),
+                "open_palette",
+                "命令面板",
+                "mlmb",
+                "cmd-p",
+            ));
+            assert!(matches_shortcut_filter(
+                &toks("←"),
+                "seek_back",
+                "后退",
+                "seek",
+                "left",
+            ));
+        }
+        assert!(matches_shortcut_filter(
+            &toks("截图"),
+            "screenshot",
+            "截取画面",
+            "jietu screenshot 截图",
+            "s",
+        ));
+        assert!(!matches_shortcut_filter(
+            &toks("截图"),
+            "fullscreen",
+            "全屏",
+            "quanping",
+            "f",
+        ));
+        // Uppercase single ASCII key ("F") has implicit shift ("⇧F" / "Shift+F").
+        assert!(super::keystroke_display_differs_from_raw("F"));
+        let shifted_query = if crate::platform::IS_MACOS {
+            "⇧f"
+        } else {
+            "shift+f"
+        };
+        assert!(matches_shortcut_filter(
+            &toks(shifted_query),
+            "custom_act",
+            "Custom",
+            "",
+            "F",
+        ));
+        // Long 4-modifier Windows chords (>24 bytes) and non-ASCII keys ("cmd-ö") stay allowed.
+        assert!(super::token_can_appear_in_keystroke_display(
+            "ctrl+alt+shift+win+backspace",
+            "ctrl-alt-shift-cmd-backspace",
+        ));
+        let non_ascii_query = if crate::platform::IS_MACOS {
+            "⌘ö"
+        } else {
+            "ö"
+        };
+        assert!(matches_shortcut_filter(
+            &toks(non_ascii_query),
+            "custom_umlaut",
+            "Custom",
+            "",
+            "cmd-ö",
+        ));
+    }
 }

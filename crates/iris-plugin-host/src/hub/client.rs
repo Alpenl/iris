@@ -1,5 +1,4 @@
 use super::{Binding, Catalog, Command, Hub, Inbox, Notice, PluginStatus};
-use crate::json_error;
 use crate::requests::{BrowseTarget, RequestTarget, RequestTicket};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, source::PlaybackSnapshot};
@@ -73,8 +72,7 @@ impl Client {
 
     pub(crate) fn update_snapshot(&self, snapshot: PlaybackSnapshot) -> Result<(), ErrorCode> {
         let (_, inbox) = self.live()?;
-        iris_core::bounded_json::encode(&snapshot, iris_api::v2::MESSAGE_LIMIT - 1024)
-            .map_err(json_error)?;
+        crate::json_fits(&snapshot, iris_api::v2::MESSAGE_LIMIT - 1024)?;
         self.queue(Command::Snapshot {
             window: inbox.id,
             snapshot,
@@ -326,8 +324,7 @@ impl Client {
     ) -> Result<(), ErrorCode> {
         let (_, inbox) = self.live()?;
         super::super::validation::identifier(plugin)?;
-        iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 1024)
-            .map_err(json_error)?;
+        crate::json_fits(&event, iris_api::v2::MESSAGE_LIMIT - 1024)?;
         let generation = {
             let state = inbox.lock();
             if state.closed {

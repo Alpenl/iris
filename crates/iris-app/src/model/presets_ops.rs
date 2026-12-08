@@ -62,10 +62,7 @@ impl<S> AppModel<S> {
     /// Resolves any preset by canonical ID (built-in, custom slug, or `"plugin:<pid>:<id>"`).
     pub fn find_preset(&self, id: &str) -> Option<WorkspacePreset> {
         if is_plugin_preset_id(id) {
-            self.plugins
-                .plugin_presets()
-                .into_iter()
-                .find(|p| p.id == id)
+            self.plugins.find_plugin_preset(id)
         } else {
             self.workbench.presets().get(id).cloned()
         }
@@ -73,16 +70,32 @@ impl<S> AppModel<S> {
 
     /// Returns the next preset ID in cycle order across Built-in → Plugin → Custom presets.
     pub fn next_preset_id(&self) -> String {
-        let all = self.all_presets();
-        if all.is_empty() {
+        let mut ids: Vec<String> = self
+            .workbench
+            .presets()
+            .list()
+            .iter()
+            .filter(|p| p.is_builtin())
+            .map(|p| p.id.clone())
+            .collect();
+        ids.extend(self.plugins.plugin_preset_ids());
+        ids.extend(
+            self.workbench
+                .presets()
+                .list()
+                .iter()
+                .filter(|p| p.is_custom())
+                .map(|p| p.id.clone()),
+        );
+        if ids.is_empty() {
             return "default".into();
         }
         let cur = self.workbench.settings.active_preset.as_str();
-        let next_ix = all
+        let next_ix = ids
             .iter()
-            .position(|p| p.id == cur)
-            .map_or(0, |ix| (ix + 1) % all.len());
-        all[next_ix].id.clone()
+            .position(|id| id == cur)
+            .map_or(0, |ix| (ix + 1) % ids.len());
+        ids.swap_remove(next_ix)
     }
 
     /// Returns whether the active non-default preset has been manually tweaked since activation.
@@ -93,7 +106,11 @@ impl<S> AppModel<S> {
     /// Returns the active preset's canonical display name if present in the catalog.
     pub fn active_preset_display_name(&self) -> Option<String> {
         let id = self.workbench.settings.active_preset.as_str();
-        self.find_preset(id).map(|p| p.name)
+        if is_plugin_preset_id(id) {
+            self.plugins.find_plugin_preset_name(id)
+        } else {
+            self.workbench.presets().get(id).map(|p| p.name.clone())
+        }
     }
 
     /// Updates a custom preset's display name and description.
@@ -163,13 +180,13 @@ impl<S: SessionPort> AppModel<S> {
                 (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
             })
             .collect();
-        for (pid, want_enabled) in plugin_toggles {
+        for (pid, want_enabled) in &plugin_toggles {
             toggled_any = true;
-            if !want_enabled {
+            if !*want_enabled {
                 cleared_sidebar_plugins.push(pid.clone());
             }
             let out = self.with_plugin_ctx(|ctrl, ctx| {
-                ctrl.toggle_plugin_enabled(ctx, &pid, want_enabled, now)
+                ctrl.toggle_plugin_enabled(ctx, pid, *want_enabled, now)
             });
             plugin_outcome.merge(out);
         }
@@ -220,9 +237,26 @@ impl<S: SessionPort> AppModel<S> {
         // 5. Apply optional plugin source navigation BEFORE sidebar_mode so `browse_plugin_source`
         //    (which resets `sidebar_mode = SidebarMode::Files`) never clobbers an explicit preset tab.
         if let Some((src_pid, src_id)) = step.transition.open_source {
-            let (_, browse_out) =
-                self.browse_plugin_source(&src_pid, &src_id, None, None, None, now);
-            plugin_outcome.merge(browse_out);
+            let source_ready = self
+                .plugins
+                .media_sources()
+                .iter()
+                .any(|(pid, _, s)| *pid == src_pid && s.id == src_id);
+            let just_enabled = plugin_toggles
+                .iter()
+                .any(|(pid, want)| *want && pid == &src_pid);
+            let wanted_enabled = !active_disabled.iter().any(|d| d == &src_pid);
+            let still_loading = !source_ready
+                && (just_enabled || self.is_plugin_source_still_loading(&src_pid, wanted_enabled));
+            if still_loading {
+                // Plugin was just enabled (or is still initializing); defer navigation until ready
+                // so `reconcile_plugin_presets` opens it cleanly without a spurious error toast.
+                self.workbench.pending_startup_open_source = Some((src_pid, src_id));
+            } else {
+                let (_, browse_out) =
+                    self.browse_plugin_source(&src_pid, &src_id, None, None, None, now);
+                plugin_outcome.merge(browse_out);
+            }
         } else if step.transition.restore_local_source && !self.catalog.active_source().is_local() {
             plugin_outcome.merge(self.browse_local_source());
         }
@@ -258,6 +292,28 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
+    fn switch_to_resolved_preset_inner(
+        &mut self,
+        id: &str,
+        target: Option<&WorkspacePreset>,
+        window_size: Option<(f32, f32)>,
+        now: Instant,
+    ) -> PresetSwitchOutcome {
+        let target_name = target.map_or_else(
+            || {
+                self.active_locale
+                    .pick("默认工作区", "Default Workspace")
+                    .to_owned()
+            },
+            |p| p.name.clone(),
+        );
+        let current_layout = self.capture_current_layout_snap(window_size);
+        let step = self
+            .workbench
+            .switch_to_resolved_preset(id, target, current_layout);
+        self.finish_preset_switch_step(id, target_name, step, true, now)
+    }
+
     /// Switches to any built-in, plugin, or custom workspace preset by canonical ID.
     pub fn switch_preset(
         &mut self,
@@ -270,14 +326,7 @@ impl<S: SessionPort> AppModel<S> {
         } else {
             Some(self.find_preset(id)?)
         };
-        let target_name = target
-            .as_ref()
-            .map_or_else(|| "默认工作区".to_owned(), |p| p.name.clone());
-        let current_layout = self.capture_current_layout_snap(window_size);
-        let step = self
-            .workbench
-            .switch_to_resolved_preset(id, target.as_ref(), current_layout);
-        Some(self.finish_preset_switch_step(id, target_name, step, true, now))
+        Some(self.switch_to_resolved_preset_inner(id, target.as_ref(), window_size, now))
     }
 
     /// Reapplies the currently active preset cleanly (discarding transient tweaks while
@@ -404,7 +453,12 @@ impl<S: SessionPort> AppModel<S> {
                     );
                     return None;
                 }
-                self.switch_preset(&full_id, window_size, now)
+                Some(self.switch_to_resolved_preset_inner(
+                    &full_id,
+                    Some(&preset),
+                    window_size,
+                    now,
+                ))
             }
             None => {
                 let is_owned_active =
@@ -417,6 +471,18 @@ impl<S: SessionPort> AppModel<S> {
                 }
             }
         }
+    }
+
+    fn is_plugin_source_still_loading(&self, src_pid: &str, wanted_enabled: bool) -> bool {
+        self.plugins.list().iter().any(|p| {
+            p.id == src_pid
+                && (((p.enabled || wanted_enabled)
+                    && matches!(p.status, PluginStatus::Dormant | PluginStatus::Loading))
+                    || (wanted_enabled && p.status == PluginStatus::Disabled)
+                    || ((p.enabled || wanted_enabled)
+                        && p.status == PluginStatus::Ready
+                        && !self.plugins.is_ready(src_pid)))
+        })
     }
 
     /// Reconciles deferred startup plugin presets, deferred startup `open_source` navigation,
@@ -434,11 +500,14 @@ impl<S: SessionPort> AppModel<S> {
                 .media_sources()
                 .iter()
                 .any(|(pid, _, s)| *pid == src_pid && s.id == src_id);
-            let still_loading = self.plugins.list().iter().any(|p| {
-                p.id == src_pid
-                    && p.enabled
-                    && matches!(p.status, PluginStatus::Dormant | PluginStatus::Loading)
-            });
+            let wanted_enabled = !self
+                .workbench
+                .settings
+                .disabled_plugins
+                .iter()
+                .any(|d| d == &src_pid);
+            let still_loading =
+                !source_ready && self.is_plugin_source_still_loading(&src_pid, wanted_enabled);
             if source_ready {
                 self.workbench.pending_startup_open_source = None;
                 let prev_mode = self.catalog.sidebar_mode();

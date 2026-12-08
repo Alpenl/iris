@@ -156,6 +156,12 @@ pub fn is_slow_network_path(path: &Path) -> bool {
 
     #[cfg(not(windows))]
     {
+        #[cfg(unix)]
+        let unc = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().starts_with(b"\\\\") && is_unc_str(&path.to_string_lossy())
+        };
+        #[cfg(not(unix))]
         let unc = is_unc_str(&path.to_string_lossy());
         #[cfg(target_os = "macos")]
         let unc = unc || (path.is_absolute() && macos_network_mount(path));
@@ -168,26 +174,63 @@ fn macos_network_mount(path: &Path) -> bool {
     use std::ffi::{CStr, OsStr};
     use std::mem::{MaybeUninit, size_of};
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
-    // Use the cached mount table without waiting for a network volume to respond.
-    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if count <= 0 {
+    const CACHE_TTL: Duration = Duration::from_secs(2);
+
+    struct MountTableCache {
+        refreshed_at: Instant,
+        has_network: bool,
+        /// `(mount_point, is_network)` sorted by descending byte length so first prefix match wins.
+        mounts: Vec<(PathBuf, bool)>,
+    }
+
+    static MOUNT_CACHE: Mutex<Option<MountTableCache>> = Mutex::new(None);
+
+    let now = Instant::now();
+    let mut guard = MOUNT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let stale = guard
+        .as_ref()
+        .is_none_or(|c| now.saturating_duration_since(c.refreshed_at) >= CACHE_TTL);
+    if stale {
+        // Use the cached mount table without waiting for a network volume to respond.
+        let mut mounts = Vec::new();
+        let mut has_network = false;
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if count > 0
+            && let Ok(bytes) = i32::try_from(count as usize * size_of::<libc::statfs>())
+        {
+            let mut raw: Vec<MaybeUninit<libc::statfs>> = Vec::with_capacity(count as usize);
+            let filled =
+                unsafe { libc::getfsstat(raw.as_mut_ptr().cast(), bytes, libc::MNT_NOWAIT) };
+            let n = filled.min(count).max(0) as usize;
+            mounts.reserve(n);
+            for i in 0..n {
+                let mount = unsafe { &*raw.as_ptr().add(i).cast::<libc::statfs>() };
+                let name = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) }.to_bytes();
+                let is_net = mount.f_flags & libc::MNT_LOCAL as u32 == 0;
+                has_network |= is_net;
+                mounts.push((PathBuf::from(OsStr::from_bytes(name)), is_net));
+            }
+            mounts.sort_unstable_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+        }
+        *guard = Some(MountTableCache {
+            refreshed_at: now,
+            has_network,
+            mounts,
+        });
+    }
+    let cache = guard.as_ref().expect("populated above");
+    if !cache.has_network {
         return false;
     }
-    let Ok(bytes) = i32::try_from(count as usize * size_of::<libc::statfs>()) else {
-        return false;
-    };
-    let mut mounts: Vec<MaybeUninit<libc::statfs>> = Vec::with_capacity(count as usize);
-    let filled = unsafe { libc::getfsstat(mounts.as_mut_ptr().cast(), bytes, libc::MNT_NOWAIT) };
-    let mut best = (0, false);
-    for i in 0..filled.min(count).max(0) as usize {
-        let mount = unsafe { &*mounts.as_ptr().add(i).cast::<libc::statfs>() };
-        let name = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) }.to_bytes();
-        if name.len() > best.0 && path.starts_with(Path::new(OsStr::from_bytes(name))) {
-            best = (name.len(), mount.f_flags & libc::MNT_LOCAL as u32 == 0);
+    for (mount, is_net) in &cache.mounts {
+        if path.starts_with(mount) {
+            return *is_net;
         }
     }
-    best.1
+    false
 }
 
 #[cfg(not(windows))]
@@ -361,30 +404,40 @@ pub fn safe_resolve_path(path: &Path) -> PathBuf {
     }
 }
 
+fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().starts_with(b".")
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().starts_with('.')
+    }
+}
+
 fn scan_dir_with_mode(dir: &Path, slow_share: bool) -> ScanResult {
     let Ok(read) = std::fs::read_dir(dir) else {
         return ScanResult::default();
     };
-    let items: Vec<std::fs::DirEntry> = read
-        .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .collect();
-
-    let fast_skip_stat = slow_share && items.len() > SLOW_SHARE_FAST_SCAN_THRESHOLD;
     let mut entries = Vec::new();
     let mut subfolders = Vec::new();
-
-    for item in items {
-        let name = item.file_name().to_string_lossy().into_owned();
-        let path = item.path();
+    let mut process = |item: std::fs::DirEntry, fast_skip_stat: bool| {
+        let os_name = item.file_name();
+        if is_hidden_name(&os_name) {
+            return;
+        }
         let Ok(ft) = item.file_type() else {
-            continue;
+            return;
         };
         if ft.is_dir() {
-            subfolders.push(FolderEntry { path, name });
+            subfolders.push(FolderEntry {
+                path: item.path(),
+                name: os_name.to_string_lossy().into_owned(),
+            });
         } else if ft.is_file() {
-            let Some(kind) = kind_of(&path) else {
-                continue;
+            let Some(kind) = kind_of(Path::new(&os_name)) else {
+                return;
             };
             let (size, modified_secs) = if fast_skip_stat {
                 (0, 0)
@@ -392,18 +445,18 @@ fn scan_dir_with_mode(dir: &Path, slow_share: bool) -> ScanResult {
                 meta_size_and_mtime(item.metadata().ok())
             };
             entries.push(Entry {
-                path,
-                name,
+                path: item.path(),
+                name: os_name.to_string_lossy().into_owned(),
                 kind,
                 size,
                 modified_secs,
             });
         } else if ft.is_symlink() {
             if fast_skip_stat {
-                if let Some(kind) = kind_of(&path) {
+                if let Some(kind) = kind_of(Path::new(&os_name)) {
                     entries.push(Entry {
-                        path,
-                        name,
+                        path: item.path(),
+                        name: os_name.to_string_lossy().into_owned(),
                         kind,
                         size: 0,
                         modified_secs: 0,
@@ -411,20 +464,38 @@ fn scan_dir_with_mode(dir: &Path, slow_share: bool) -> ScanResult {
                 }
             } else if let Ok(meta) = item.metadata() {
                 if meta.is_dir() {
-                    subfolders.push(FolderEntry { path, name });
+                    subfolders.push(FolderEntry {
+                        path: item.path(),
+                        name: os_name.to_string_lossy().into_owned(),
+                    });
                 } else if meta.is_file()
-                    && let Some(kind) = kind_of(&path)
+                    && let Some(kind) = kind_of(Path::new(&os_name))
                 {
                     let (size, modified_secs) = meta_size_and_mtime(Some(meta));
                     entries.push(Entry {
-                        path,
-                        name,
+                        path: item.path(),
+                        name: os_name.to_string_lossy().into_owned(),
                         kind,
                         size,
                         modified_secs,
                     });
                 }
             }
+        }
+    };
+
+    if slow_share {
+        let items: Vec<std::fs::DirEntry> = read
+            .flatten()
+            .filter(|e| !is_hidden_name(&e.file_name()))
+            .collect();
+        let fast_skip_stat = items.len() > SLOW_SHARE_FAST_SCAN_THRESHOLD;
+        for item in items {
+            process(item, fast_skip_stat);
+        }
+    } else {
+        for item in read.flatten() {
+            process(item, false);
         }
     }
 
@@ -483,41 +554,69 @@ pub fn format_size(bytes: u64) -> String {
 /// case-insensitively. Names that only differ in case or leading zeros
 /// fall back to a plain comparison, so the order is total and stable.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut ra, mut rb) = (a, b);
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ia, mut ib) = (0usize, 0usize);
     loop {
-        match (ra.chars().next(), rb.chars().next()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let (m, rest_a) = take_digits(ra);
-                let (n, rest_b) = take_digits(rb);
-                ra = rest_a;
-                rb = rest_b;
-                let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
-                let ord = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(c), Some(d)) => {
-                let ord = c.to_lowercase().cmp(d.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                ra = &ra[c.len_utf8()..];
-                rb = &rb[d.len_utf8()..];
-            }
+        if ia == ab.len() {
+            return if ib == bb.len() {
+                a.cmp(b)
+            } else {
+                Ordering::Less
+            };
         }
+        if ib == bb.len() {
+            return Ordering::Greater;
+        }
+        let ca = ab[ia];
+        let cb = bb[ib];
+        // Fast path when both bytes are ASCII: avoids UTF-8 decoding and Unicode case tables.
+        // Non-ASCII code points (including U+0130 / U+212A) always fall through below.
+        if ca < 0x80 && cb < 0x80 {
+            if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                let mut ea = ia + 1;
+                while ea < ab.len() && ab[ea].is_ascii_digit() {
+                    ea += 1;
+                }
+                let mut eb = ib + 1;
+                while eb < bb.len() && bb[eb].is_ascii_digit() {
+                    eb += 1;
+                }
+                let mut za = ia;
+                while za < ea && ab[za] == b'0' {
+                    za += 1;
+                }
+                let mut zb = ib;
+                while zb < eb && bb[zb] == b'0' {
+                    zb += 1;
+                }
+                let ma = &ab[za..ea];
+                let mb = &bb[zb..eb];
+                let ord = ma.len().cmp(&mb.len()).then_with(|| ma.cmp(mb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                ia = ea;
+                ib = eb;
+            } else {
+                let la = ca.to_ascii_lowercase();
+                let lb = cb.to_ascii_lowercase();
+                if la != lb {
+                    return la.cmp(&lb);
+                }
+                ia += 1;
+                ib += 1;
+            }
+            continue;
+        }
+        let c = a[ia..].chars().next().expect("ia < ab.len()");
+        let d = b[ib..].chars().next().expect("ib < bb.len()");
+        let ord = c.to_lowercase().cmp(d.to_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        ia += c.len_utf8();
+        ib += d.len_utf8();
     }
-}
-
-fn take_digits(s: &str) -> (&str, &str) {
-    let end = s
-        .bytes()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(s.len());
-    (&s[..end], &s[end..])
 }
 
 #[cfg(test)]
@@ -569,6 +668,15 @@ mod tests {
             natural_cmp("a99999999999999999999999", "a100000000000000000000000"),
             Less
         );
+    }
+
+    #[test]
+    fn natural_cmp_matches_unicode_case_folding_edge_cases() {
+        // Kelvin sign U+212A lowercases to 'k'; dotted capital I U+0130 lowercases to "i\u{307}".
+        assert_eq!(natural_cmp("\u{212A}2", "k10"), Less);
+        assert_eq!(natural_cmp("Ép2", "ép10"), Less);
+        assert_eq!(natural_cmp("第2话", "第10话"), Less);
+        assert_eq!(natural_cmp("file_001", "FILE_1"), Greater); // tiebreaker: 'f' > 'F'
     }
 
     #[test]

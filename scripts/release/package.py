@@ -14,6 +14,8 @@ macOS bundles resolve relocated SDK dylibs through the verified manifest.
 Rust compliance requires cargo-deny 0.22.0 and the workspace Cargo.lock.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import gzip
 import hashlib
 import json
 import os
@@ -103,6 +105,33 @@ def sha(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _hash_workers(count):
+    return min(8, count, max(1, os.cpu_count() or 4))
+
+
+def _hash_files(paths):
+    if len(paths) < 16:
+        return {p: sha(p) for p in paths}
+    with ThreadPoolExecutor(max_workers=_hash_workers(len(paths))) as pool:
+        return dict(zip(paths, pool.map(sha, paths)))
+
+
+def source_archive(source, destination, epoch):
+    """Create a deterministic gzipped tarball of `source` (faster level-6 deflate, identical tar metadata)."""
+    def normalize(info):
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        info.mtime = epoch
+        return info
+    with destination.open("wb") as raw, gzip.GzipFile(
+        filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=epoch
+    ) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tar:
+            for item in sorted(source.rglob("*")):
+                if item.is_file() or item.is_symlink():
+                    tar.add(item, arcname=str(item.relative_to(source)), recursive=False, filter=normalize)
+
+
 def _workspace_member_dirs():
     manifest = ROOT / "Cargo.toml"
     if not manifest.is_file():
@@ -131,7 +160,10 @@ def _workspace_member_dirs():
     return dirs
 
 
-def application_inputs():
+_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target"})
+
+
+def _application_input_paths():
     files = {
         ROOT / name
         for name in (
@@ -153,20 +185,25 @@ def application_inputs():
         base = ROOT / directory
         if not base.is_dir():
             continue
-        for p in base.rglob("*"):
-            rel_parts = p.relative_to(ROOT).parts
-            rel_dir_parts = rel_parts[:-1]
-            if (
-                p.is_file()
-                and not p.is_symlink()
-                and p.name != ".DS_Store"
-                and "__pycache__" not in rel_dir_parts
-                and "IconConcepts" not in rel_dir_parts
-                and "target" not in rel_dir_parts
-                and p.suffix != ".pyc"
-            ):
-                files.add(p)
-    return {p.relative_to(ROOT).as_posix(): sha(p) for p in sorted(files)}
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _SKIP_APP_DIRS and not os.path.islink(os.path.join(dirpath, d))
+            ]
+            dp = Path(dirpath)
+            for fname in filenames:
+                if fname == ".DS_Store" or fname.endswith(".pyc"):
+                    continue
+                p = dp / fname
+                if not p.is_symlink() and p.is_file():
+                    files.add(p)
+    return sorted(files)
+
+
+def application_inputs():
+    paths = _application_input_paths()
+    digests = _hash_files(paths)
+    return {p.relative_to(ROOT).as_posix(): digests[p] for p in paths}
 
 
 def save_checkpoint(path, state):
@@ -177,7 +214,7 @@ def save_checkpoint(path, state):
 
 def verify_vendor_archive(path):
     expected, actual = {}, {}
-    with tarfile.open(path, mode="r|gz") as archive:
+    with tarfile.open(os.fspath(path), mode="r|gz") as archive:
         for member in archive:
             if not member.isfile():
                 if not member.isdir():
@@ -431,9 +468,13 @@ def rust_notices(destination, env, checkpoint, state):
         if not checksum_path.is_file():
             raise RuntimeError("Vendored crate checksum manifest missing: " + str(directory))
         checksums = json.loads(checksum_path.read_text(encoding="utf-8"))
-        for relative, digest in checksums["files"].items():
-            file = directory / relative
-            if not file.is_file() or sha(file) != digest:
+        file_checks = [(directory / relative, digest) for relative, digest in checksums["files"].items()]
+        for file, _ in file_checks:
+            if not file.is_file():
+                raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
+        digests = _hash_files([file for file, _ in file_checks])
+        for file, digest in file_checks:
+            if digests[file] != digest:
                 raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
         files = []
         for file in directory.rglob("*"):
@@ -487,17 +528,22 @@ def application_source(destination):
     # Bundle explicit application and workspace build inputs (never docs/, non-member examples/, or web assets).
     app = destination / "iris-source"
     app.mkdir(parents=True, exist_ok=True)
-    for rel in application_inputs():
-        file = ROOT / rel
-        target = app / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
+    created_dirs = {app}
+    for file in _application_input_paths():
+        target = app / file.relative_to(ROOT)
+        parent = target.parent
+        if parent not in created_dirs:
+            parent.mkdir(parents=True, exist_ok=True)
+            created_dirs.add(parent)
         shutil.copy2(file, target)
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copy2(ROOT / name, destination / name)
 
 
 def tree_hashes(folder):
-    return {p.relative_to(folder).as_posix(): sha(p) for p in sorted(folder.rglob("*")) if p.is_file()}
+    files = [p for p in sorted(folder.rglob("*")) if p.is_file()]
+    digests = _hash_files(files)
+    return {p.relative_to(folder).as_posix(): digests[p] for p in files}
 
 
 def completed_file(state, file):
@@ -603,7 +649,7 @@ def prepare_rust_only(output, version, mode, resume, parser):
         if not state.get("rust_source"):
             if not vendor_dir.is_dir():
                 raise RuntimeError("Vendored Rust source directory missing")
-            _media.source_archive(vendor_dir, target_archive, epoch)
+            source_archive(vendor_dir, target_archive, epoch)
             verify_vendor_archive(target_archive)
             state["rust_source"] = sha(target_archive)
             save_checkpoint(checkpoint, state)
@@ -921,6 +967,7 @@ def build_installer(payload, output, artifact, version, release):
 
 def verify_sdk_files(prefix, files):
     resolved_prefix = prefix.resolve()
+    to_verify = []
     for relative, digest in files.items():
         posix = PurePosixPath(relative)
         # Windows drive syntax (`C:/x`, `C:x`) is relative on POSIX hosts; parse it
@@ -946,7 +993,13 @@ def verify_sdk_files(prefix, files):
         resolved = file.resolve()
         if not resolved.is_relative_to(resolved_prefix):
             raise RuntimeError("SDK path outside pinned prefix: " + relative)
-        if not resolved.is_file() or sha(resolved) != digest:
+        if not resolved.is_file():
+            raise RuntimeError("SDK checksum mismatch: " + relative)
+        to_verify.append((relative, resolved, digest))
+    unique_paths = list(dict.fromkeys(resolved for _, resolved, _ in to_verify))
+    digests = _hash_files(unique_paths)
+    for relative, resolved, digest in to_verify:
+        if digests[resolved] != digest:
             raise RuntimeError("SDK checksum mismatch: " + relative)
 
 
@@ -978,6 +1031,7 @@ def main():
     parser.add_argument("--defer-media-verify", action="store_true", help="Defer media SDK runtime verification until --verify-media-only or --finalize-unsigned with --resume (only allowed with --prepare-only)")
     parser.add_argument("--defer-rust-source", action="store_true", help="Defer Rust license gate, notices, and vendor archive reuse until --finalize-unsigned --resume --reuse-rust (only allowed with --prepare-only)")
     parser.add_argument("--defer-official-plugins", action="store_true", help="Defer canonical official Wasm plugin verification until --finalize-unsigned --resume with IRIS_VERIFIED_OFFICIAL_PLUGINS (only allowed with --prepare-only)")
+    parser.add_argument("--warm-cache-only", action="store_true", help="Verify SDK and compile release binary to warm Cargo cache without writing checkpoints or source archives (only allowed with --prepare-only --defer-rust-source --defer-official-plugins)")
     parser.add_argument(
         "--source-mode",
         choices=["embedded", "sidecar"],
@@ -991,6 +1045,11 @@ def main():
         parser.error("--defer-rust-source is only allowed with --prepare-only")
     if args.defer_official_plugins and not args.prepare_only:
         parser.error("--defer-official-plugins is only allowed with --prepare-only")
+    if args.warm_cache_only:
+        if not (args.prepare_only and args.defer_rust_source and args.defer_official_plugins):
+            parser.error("--warm-cache-only requires --prepare-only --defer-rust-source --defer-official-plugins")
+        if args.resume:
+            parser.error("--warm-cache-only cannot be combined with --resume")
     if args.defer_rust_source and args.reuse_rust is not None:
         parser.error("--defer-rust-source cannot be combined with --reuse-rust")
     if args.prepare_rust_only:
@@ -1039,6 +1098,25 @@ def main():
         parser.error("Package on the target OS (Windows MSVC or native macOS)")
     if output.exists() and not args.resume:
         parser.error("Use a fresh output directory or --resume")
+    if args.warm_cache_only:
+        verify_sdk_files(prefix, manifest["files"])
+        if manifest["ffmpeg"] != {"gpl": False, "version3": False, "nonfree": False, "chromaprint": False, "shared": True}:
+            raise RuntimeError("Media manifest license gate rejected")
+        for key, value in (("gpl", False), ("libmpv", True), ("cplayer", False)):
+            if manifest["mpv"].get(key) != value:
+                raise RuntimeError("mpv manifest license gate rejected")
+        env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
+        env["MPV_LIB_DIR"] = str(prefix / "lib")
+        env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
+        target = {"windows-x86_64": "x86_64-pc-windows-msvc", "macos-arm64": "aarch64-apple-darwin", "macos-x86_64": "x86_64-apple-darwin"}[manifest["target"]]
+        if windows:
+            env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
+        else:
+            env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
+        cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
+        env["CARGO_TARGET_DIR"] = str(cargo_target)
+        run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
+        return
     checkpoint = output / "package-checkpoint.json"
     identity = {"application": application_inputs(), "sdk_manifest": sha(compliance / "build-manifest.json"),
                 "mode": args.mode, "version": args.version, "target": manifest["target"]}
@@ -1215,7 +1293,7 @@ def main():
         for directory, archive, flag in archive_specs:
             target_archive = archive_dir / archive
             if not state.get(flag):
-                _media.source_archive(notices / directory, target_archive, manifest["source_date_epoch"])
+                source_archive(notices / directory, target_archive, manifest["source_date_epoch"])
                 state[flag] = sha(target_archive)
                 save_checkpoint(checkpoint, state)
             elif not target_archive.is_file() or sha(target_archive) != state[flag]:
@@ -1323,8 +1401,9 @@ def main():
             json.dumps(bundle, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
     distributed = sorted(p for p in output.glob(artifact + "*") if p.is_file())
+    distributed_digests = _hash_files(distributed)
     (output / "SHA256SUMS").write_text(
-        "".join(f"{sha(p)}  {p.name}\n" for p in distributed), encoding="utf-8", newline="\n"
+        "".join(f"{distributed_digests[p]}  {p.name}\n" for p in distributed), encoding="utf-8", newline="\n"
     )
     print("Packaged:", output, "signing:", package["signing"], "notarization:", package["notarization"])
 

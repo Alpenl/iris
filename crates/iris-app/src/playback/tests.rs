@@ -1386,3 +1386,78 @@ fn speed_shortcut_taps_step_by_0_01_and_holding_accelerates_smoothly() {
     }
     assert_eq!(ctrl.session().state().speed, 0.25);
 }
+
+#[test]
+fn media_open_clears_stale_track_announcements_and_speed_ramp() {
+    let t0 = Instant::now();
+    let session = FakeSession {
+        kind: Some(Kind::Video),
+        state: PlaybackState {
+            loaded: true,
+            speed: 1.0,
+            ..Default::default()
+        },
+        tracks: vec![
+            Track {
+                id: 1,
+                kind: TrackKind::Audio,
+                title: "Main".into(),
+                lang: "en".into(),
+                codec: "aac".into(),
+                external: false,
+                selected: true,
+            },
+            Track {
+                id: 2,
+                kind: TrackKind::Audio,
+                title: "Alt".into(),
+                lang: "ja".into(),
+                codec: "aac".into(),
+                external: false,
+                selected: false,
+            },
+            Track {
+                id: 1,
+                kind: TrackKind::Sub,
+                title: "Sub".into(),
+                lang: "en".into(),
+                codec: "srt".into(),
+                external: false,
+                selected: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut ctrl = PlaybackOrchestrator::new(session, t0);
+
+    // Arm track cycle OSD flags and an active held speed ramp on file A.
+    let _ = ctrl.cycle_audio_track();
+    let _ = ctrl.cycle_subtitle_track();
+    let _ = ctrl.step_speed_shortcut(1, t0);
+    let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(450));
+    assert!(ctrl.announce_audio && ctrl.announce_sub && ctrl.speed_ramp.is_some());
+
+    // Switching to file B clears all transient per-file OSD/ramp flags.
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert!(!ctrl.announce_audio && !ctrl.announce_sub && ctrl.speed_ramp.is_none());
+
+    // Initial mpv track events on file B must NOT flash stale OSDs.
+    let report = ctrl.process_session_updates(
+        vec![
+            SessionEvent::Audio("1".into()),
+            SessionEvent::SubtitleTrack("1".into()),
+        ],
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_millis(500),
+    );
+    assert!(report.osd_messages.is_empty());
+
+    // Failed media open also clears stale flags.
+    let _ = ctrl.cycle_audio_track();
+    let _ = ctrl.cycle_subtitle_track();
+    let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(600));
+    let _ = ctrl.on_media_open_failed(t0 + Duration::from_millis(650));
+    assert!(!ctrl.announce_audio && !ctrl.announce_sub && ctrl.speed_ramp.is_none());
+}

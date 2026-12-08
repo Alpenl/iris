@@ -447,3 +447,30 @@ fn queued_storage_work_holds_capacity_and_cancel_does_not_write() {
         Err(ErrorCode::Denied)
     ));
 }
+
+#[test]
+fn json_string_encoded_len_matches_serde_json_exactly() {
+    for b in 0u8..=0x7F {
+        let bytes = [b];
+        let s = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(
+            json_string_encoded_len(s),
+            serde_json::to_vec(s).unwrap().len(),
+            "mismatch for ASCII byte 0x{b:02x}"
+        );
+    }
+    for sample in [
+        "",
+        "plain ascii 123",
+        "quotes \" and backslash \\ and \n\r\t\u{0008}\u{000c}",
+        "\u{0000}\u{0001}\u{001f}\u{007f}",
+        "中文日本語🎬🚀",
+        "mixed \"中文\"\t\u{000b}\\end",
+    ] {
+        assert_eq!(
+            json_string_encoded_len(sample),
+            serde_json::to_vec(sample).unwrap().len(),
+            "mismatch for sample {sample:?}"
+        );
+    }
+}

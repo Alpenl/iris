@@ -12,10 +12,11 @@ Pure Python 3.12 standard library implementation (zero external packages):
 """
 import argparse
 import base64
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import multiprocessing
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -82,6 +83,79 @@ def canonical_tree_sha256(entries: list[dict]) -> str:
     return h.hexdigest()
 
 
+_SWAR_CHUNK = 4096
+_SWAR_LOW_FULL = int.from_bytes(b"\x7f" * _SWAR_CHUNK, "little")
+_SWAR_HIGH_FULL = int.from_bytes(b"\x80" * _SWAR_CHUNK, "little")
+_SWAR_ZERO_FULL = b"\x00" * _SWAR_CHUNK
+
+
+def _bytes_sub_mod256(a_bytes: bytes | memoryview, b_bytes: bytes | memoryview) -> bytes:
+    """Exact bytewise `(a - b) & 0xFF` using chunked SWAR integer arithmetic (zero lane carries)."""
+    n = len(a_bytes)
+    if n == 0:
+        return b""
+    out = bytearray(n)
+    mv_a = memoryview(a_bytes)
+    mv_b = memoryview(b_bytes)
+    mv_out = memoryview(out)
+    pos = 0
+    while pos < n:
+        end = pos + _SWAR_CHUNK
+        if end > n:
+            end = n
+        sa = mv_a[pos:end]
+        sb = mv_b[pos:end]
+        if sa != sb:
+            clen = end - pos
+            if clen == _SWAR_CHUNK:
+                low_m, high_m = _SWAR_LOW_FULL, _SWAR_HIGH_FULL
+            else:
+                low_m = int.from_bytes(b"\x7f" * clen, "little")
+                high_m = int.from_bytes(b"\x80" * clen, "little")
+            ai = int.from_bytes(sa, "little")
+            bi = int.from_bytes(sb, "little")
+            ri = (((ai & low_m) | high_m) - (bi & low_m)) ^ (((ai ^ bi) & high_m) ^ high_m)
+            mv_out[pos:end] = ri.to_bytes(clen, "little")
+        pos = end
+    return bytes(out)
+
+
+def _bytes_add_mod256(a_bytes: bytes | memoryview, b_bytes: bytes | memoryview) -> bytes:
+    """Exact bytewise `(a + b) & 0xFF` using chunked SWAR integer arithmetic (zero lane carries)."""
+    n = len(a_bytes)
+    if n == 0:
+        return b""
+    out = bytearray(n)
+    mv_a = memoryview(a_bytes)
+    mv_b = memoryview(b_bytes)
+    mv_out = memoryview(out)
+    pos = 0
+    while pos < n:
+        end = pos + _SWAR_CHUNK
+        if end > n:
+            end = n
+        sa = mv_a[pos:end]
+        sb = mv_b[pos:end]
+        clen = end - pos
+        if clen == _SWAR_CHUNK and sb == _SWAR_ZERO_FULL:
+            mv_out[pos:end] = sa
+        else:
+            bi = int.from_bytes(sb, "little")
+            if bi == 0:
+                mv_out[pos:end] = sa
+            else:
+                if clen == _SWAR_CHUNK:
+                    low_m, high_m = _SWAR_LOW_FULL, _SWAR_HIGH_FULL
+                else:
+                    low_m = int.from_bytes(b"\x7f" * clen, "little")
+                    high_m = int.from_bytes(b"\x80" * clen, "little")
+                ai = int.from_bytes(sa, "little")
+                ri = ((ai & low_m) + (bi & low_m)) ^ ((ai ^ bi) & high_m)
+                mv_out[pos:end] = ri.to_bytes(clen, "little")
+        pos = end
+    return bytes(out)
+
+
 def compute_binary_patch(old: bytes, new: bytes) -> tuple[bytes, bytes, bytes]:
     """Compute a 3-stream `(ctrl, diff, extra)` binary patch from `old` to `new`.
 
@@ -91,19 +165,17 @@ def compute_binary_patch(old: bytes, new: bytes) -> tuple[bytes, bytes, bytes]:
     m = len(old)
     anchor = 12
     stride = 16
-    index: dict[bytes, int] = {}
-    if m >= anchor:
-        for pos in range(0, m - anchor + 1, stride):
-            key = old[pos:pos + anchor]
-            if key not in index:
-                index[key] = pos
+    index: dict[bytes, int] | None = None
 
+    old_mv = memoryview(old)
+    new_mv = memoryview(new)
     ctrl = bytearray()
     diff_b = bytearray()
     extra_b = bytearray()
     last_old = 0
     lit_start = 0
     i = 0
+    pack = struct.pack
 
     while i <= n - anchor:
         needle = new[i:i + anchor]
@@ -113,12 +185,25 @@ def compute_binary_patch(old: bytes, new: bytes) -> tuple[bytes, bytes, bytes]:
             hi = last_old + 8192 if last_old + 8192 < m else m
             pos = old.find(needle, lo, hi)
         if pos == -1:
+            if index is None:
+                if m >= anchor:
+                    last_pos = ((m - anchor) // stride) * stride
+                    rev = range(last_pos, -1, -stride)
+                    index = dict(zip((old[p:p + anchor] for p in rev), rev))
+                else:
+                    index = {}
             pos = index.get(needle, -1)
         if pos != -1:
-            # Extend match backwards (exact).
+            # Extend match backwards (exact) using chunked memcmp.
+            max_back = i - lit_start
+            if pos < max_back:
+                max_back = pos
             back = 0
-            while i - back > lit_start and pos - back > 0 and new[i - back - 1] == old[pos - back - 1]:
-                back += 1
+            while back + 256 <= max_back and new_mv[i - back - 256:i - back] == old_mv[pos - back - 256:pos - back]:
+                back += 256
+            for step in (128, 64, 32, 16, 8, 4, 2, 1):
+                if back + step <= max_back and new_mv[i - back - step:i - back] == old_mv[pos - back - step:pos - back]:
+                    back += step
             ms = i - back
             os_ = pos - back
             # Extend match forwards, bridging small relocation / address diffs (<= 12 bytes).
@@ -126,15 +211,25 @@ def compute_binary_patch(old: bytes, new: bytes) -> tuple[bytes, bytes, bytes]:
             oe = pos + anchor
             while me < n and oe < m:
                 if new[me] == old[oe]:
-                    me += 1
-                    oe += 1
+                    rem = n - me
+                    if m - oe < rem:
+                        rem = m - oe
+                    while rem >= 4096 and new_mv[me:me + 4096] == old_mv[oe:oe + 4096]:
+                        me += 4096
+                        oe += 4096
+                        rem -= 4096
+                    for step in (2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+                        if rem >= step and new_mv[me:me + step] == old_mv[oe:oe + step]:
+                            me += step
+                            oe += step
+                            rem -= step
                 else:
                     resumed = False
                     for skip in (1, 2, 3, 4, 5, 6, 7, 8, 12):
                         if (
                             me + skip + 6 <= n
                             and oe + skip + 6 <= m
-                            and new[me + skip:me + skip + 6] == old[oe + skip:oe + skip + 6]
+                            and new_mv[me + skip:me + skip + 6] == old_mv[oe + skip:oe + skip + 6]
                         ):
                             me += skip + 6
                             oe += skip + 6
@@ -145,15 +240,15 @@ def compute_binary_patch(old: bytes, new: bytes) -> tuple[bytes, bytes, bytes]:
             if me - ms >= 16:
                 extra_len = ms - lit_start
                 if extra_len:
-                    extra_b.extend(new[lit_start:ms])
+                    extra_b.extend(new_mv[lit_start:ms])
                 add_len = me - ms
-                old_sl = old[os_:oe]
-                new_sl = new[ms:me]
+                old_sl = old_mv[os_:oe]
+                new_sl = new_mv[ms:me]
                 if old_sl == new_sl:
                     diff_b.extend(bytes(add_len))
                 else:
-                    diff_b.extend(bytes((a - b) & 0xFF for a, b in zip(new_sl, old_sl)))
-                ctrl.extend(struct.pack("<IIq", extra_len, add_len, os_ - last_old))
+                    diff_b.extend(_bytes_sub_mod256(new_sl, old_sl))
+                ctrl.extend(pack("<IIq", extra_len, add_len, os_ - last_old))
                 last_old = oe
                 i = me
                 lit_start = me
@@ -162,8 +257,8 @@ def compute_binary_patch(old: bytes, new: bytes) -> tuple[bytes, bytes, bytes]:
 
     if lit_start < n:
         rem = n - lit_start
-        extra_b.extend(new[lit_start:])
-        ctrl.extend(struct.pack("<IIq", rem, 0, 0))
+        extra_b.extend(new_mv[lit_start:])
+        ctrl.extend(pack("<IIq", rem, 0, 0))
 
     return bytes(ctrl), bytes(diff_b), bytes(extra_b)
 
@@ -179,18 +274,22 @@ def apply_binary_patch(
     if len(ctrl) % 16 != 0:
         raise ValueError("Invalid control stream alignment")
     out = bytearray()
+    old_mv = memoryview(old)
+    diff_mv = memoryview(diff)
+    extra_mv = memoryview(extra)
     old_pos = 0
     diff_pos = 0
     extra_pos = 0
     old_len = len(old)
+    unpack_from = struct.unpack_from
 
     for off in range(0, len(ctrl), 16):
-        extra_len, add_len, seek_delta = struct.unpack_from("<IIq", ctrl, off)
+        extra_len, add_len, seek_delta = unpack_from("<IIq", ctrl, off)
         if extra_len:
             next_extra = extra_pos + extra_len
             if next_extra > len(extra):
                 raise ValueError("Truncated extra stream")
-            out.extend(extra[extra_pos:next_extra])
+            out.extend(extra_mv[extra_pos:next_extra])
             extra_pos = next_extra
         old_pos += seek_delta
         if old_pos < 0 or old_pos > old_len:
@@ -200,7 +299,7 @@ def apply_binary_patch(
             next_diff = diff_pos + add_len
             if next_old > old_len or next_diff > len(diff):
                 raise ValueError("Patch add slice out of bounds")
-            out.extend(bytes((a + b) & 0xFF for a, b in zip(old[old_pos:next_old], diff[diff_pos:next_diff])))
+            out.extend(_bytes_add_mod256(old_mv[old_pos:next_old], diff_mv[diff_pos:next_diff]))
             old_pos = next_old
             diff_pos = next_diff
 
@@ -318,8 +417,11 @@ def build_delta_archive(
     if not parse_semver(clean_from) or not parse_semver(clean_to):
         raise ValueError(f"Invalid semantic version pair: {from_version!r} -> {to_version!r}")
 
-    old_tree = _read_zip_tree(old_zip, root_dir)
-    new_tree = _read_zip_tree(new_zip, root_dir)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old_fut = pool.submit(_read_zip_tree, old_zip, root_dir)
+        new_fut = pool.submit(_read_zip_tree, new_zip, root_dir)
+        old_tree = old_fut.result()
+        new_tree = new_fut.result()
 
     entries: list[dict] = []
     blobs: list[tuple[str, bytes]] = []
@@ -357,12 +459,13 @@ def build_delta_archive(
             and old_item["size"] >= MIN_PATCH_FILE_BYTES
         ):
             ctrl, diff_b, extra_b = compute_binary_patch(old_item["data"], new_item["data"])
-            patch_cmp_size = (
-                len(zlib.compress(ctrl, 9))
-                + len(zlib.compress(diff_b, 9))
-                + len(zlib.compress(extra_b, 9))
-            )
-            full_cmp_size = len(zlib.compress(new_item["data"], 9))
+            with ThreadPoolExecutor(max_workers=4) as cmp_pool:
+                c_ctrl = cmp_pool.submit(zlib.compress, ctrl, 9)
+                c_diff = cmp_pool.submit(zlib.compress, diff_b, 9)
+                c_extra = cmp_pool.submit(zlib.compress, extra_b, 9)
+                c_full = cmp_pool.submit(zlib.compress, new_item["data"], 9)
+                patch_cmp_size = len(c_ctrl.result()) + len(c_diff.result()) + len(c_extra.result())
+                full_cmp_size = len(c_full.result())
             if patch_cmp_size < full_cmp_size:
                 pid = str(next_patch_id)
                 next_patch_id += 1
@@ -520,7 +623,7 @@ def generate_release_deltas(
         return []
 
     try:
-        releases = _gh_json(["api", f"repos/{repo}/releases?per_page=15"])
+        releases = _gh_json(["api", f"repos/{repo}/releases?per_page=30"])
     except Exception as err:
         print(f"warning: failed to query prior releases for delta generation: {err}", flush=True)
         output_meta.write_text("[]\n", encoding="utf-8", newline="\n")
@@ -575,16 +678,14 @@ def generate_release_deltas(
             if isinstance(a, dict) and isinstance(a.get("name"), str) and isinstance(a.get("sha256"), str)
         }
 
-        inno_ok = _check_inno_script_unchanged(repo, prev_tag)
-        tasks = []
-        for platform in ("macos-arm64", "macos-x86_64", "windows-x86_64"):
+        def _download_and_verify(platform: str) -> tuple[str, Path, Path, int] | None:
             old_name = f"Iris-{clean_prev}-{platform}.zip"
             new_name = f"Iris-{clean_cur}-{platform}.zip"
             new_zip = assets_dir / new_name
             prior_meta = prior_assets.get(old_name)
             if not new_zip.is_file() or not prior_meta:
                 print(f"skipping delta for {platform}: missing prior or current archive ({old_name} / {new_name})", flush=True)
-                continue
+                return None
             dl_zip = subprocess.run(
                 ["gh", "release", "download", prev_tag, "--repo", repo, "-p", old_name, "-D", str(tmp)],
                 capture_output=True,
@@ -595,7 +696,7 @@ def generate_release_deltas(
             old_zip = tmp / old_name
             if dl_zip.returncode != 0 or not old_zip.is_file():
                 print(f"warning: failed to download prior {old_name}; skipping delta for {platform}", flush=True)
-                continue
+                return None
             expected_old_sha = prior_meta["sha256"].strip().lower()
             actual_old_sha = _sha256_file(old_zip)
             if not HEX64_RE.fullmatch(expected_old_sha) or actual_old_sha != expected_old_sha:
@@ -608,6 +709,22 @@ def generate_release_deltas(
                 setup_exe = assets_dir / f"Iris-{clean_cur}-{platform}-setup.exe"
                 if setup_exe.is_file():
                     full_ref = min(full_ref, setup_exe.stat().st_size)
+            return (platform, old_zip, new_zip, full_ref)
+
+        platforms = ("macos-arm64", "macos-x86_64", "windows-x86_64")
+        # Drain the download/hash thread pool completely before creating ProcessPoolExecutor
+        # so Linux Python 3.12 never forks with live threads; also prefer `spawn` under CLI.
+        with ThreadPoolExecutor(max_workers=4) as dl_pool:
+            inno_fut = dl_pool.submit(_check_inno_script_unchanged, repo, prev_tag)
+            dl_futs = [dl_pool.submit(_download_and_verify, platform) for platform in platforms]
+            prepared_list = [dl_fut.result() for dl_fut in dl_futs]
+            inno_ok = inno_fut.result()
+
+        tasks = []
+        for prepared in prepared_list:
+            if prepared is None:
+                continue
+            platform, old_zip, new_zip, full_ref = prepared
             out_name = f"Iris-{clean_prev}-to-{clean_cur}-{platform}.delta.zip"
             tasks.append((
                 str(old_zip),
@@ -616,15 +733,18 @@ def generate_release_deltas(
                 clean_prev,
                 clean_cur,
                 platform,
-                inno_ok,
+                inno_ok if platform == "windows-x86_64" else False,
                 max_ratio,
                 full_ref,
             ))
 
         results: list[dict] = []
         if tasks:
-            with ProcessPoolExecutor(max_workers=min(3, len(tasks))) as pool:
-                for item in pool.map(_build_delta_worker, tasks):
+            mp_ctx = multiprocessing.get_context("spawn") if __name__ == "__main__" else None
+            with ProcessPoolExecutor(max_workers=min(len(platforms), len(tasks)), mp_context=mp_ctx) as cpu_pool:
+                cpu_futs = [cpu_pool.submit(_build_delta_worker, task) for task in tasks]
+                for cpu_fut in as_completed(cpu_futs):
+                    item = cpu_fut.result()
                     if item is not None:
                         pct = (1.0 - (item["size"] / max(item["full_size"], 1))) * 100.0
                         print(

@@ -57,10 +57,24 @@ jobs:
         if: runner.os == 'Windows'
         with:
           arch: x64
+      - name: Cache Windows installer compiler
+        if: runner.os == 'Windows'
+        id: inno-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/AppData/Local/Programs/Inno Setup 6
+          key: iris-inno-setup-6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/install-inno.ps1') }}
       - name: Install Windows installer compiler
         if: runner.os == 'Windows'
         shell: pwsh
-        run: '& scripts/release/install-inno.ps1'
+        run: |
+          $dest = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6'
+          if (Test-Path (Join-Path $dest 'ISCC.exe')) {
+            if ($env:GITHUB_PATH) { $dest | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+            Write-Output "Reused cached ISCC: $dest\ISCC.exe"
+          } else {
+            & scripts/release/install-inno.ps1
+          }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: media-sdk-${{ inputs.target }}
@@ -83,20 +97,33 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/iris-dist" "$RUNNER_TEMP/rust-source"
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-download/media-sdk.tar.gz"
-          tar -C "$RUNNER_TEMP/iris-dist" -xf "$RUNNER_TEMP/unsigned-download/iris-unsigned.tar"
-          tar -C "$RUNNER_TEMP/rust-source" -xf "$RUNNER_TEMP/rust-source-download/rust-source.tar"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/media-download/media-sdk.tar.gz" & p1=$!
+          tar -C "$RUNNER_TEMP/iris-dist" -xf "$RUNNER_TEMP/unsigned-download/iris-unsigned.tar" & p2=$!
+          tar -C "$RUNNER_TEMP/rust-source" -xf "$RUNNER_TEMP/rust-source-download/rust-source.tar" & p3=$!
+          wait "$p1"
+          wait "$p2"
+          wait "$p3"
       - name: Extract verified-build inputs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\iris-dist", "$env:RUNNER_TEMP\rust-source" | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP\media-download\media-sdk.tar.gz"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\iris-dist" -xf "$env:RUNNER_TEMP\unsigned-download\iris-unsigned.tar"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:SystemRoot\System32\tar.exe" -C "$env:RUNNER_TEMP\rust-source" -xf "$env:RUNNER_TEMP\rust-source-download\rust-source.tar"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tar = "$env:SystemRoot\System32\tar.exe"
+          $procs = @(
+            (Start-Process -FilePath $tar -ArgumentList @('-C', $env:RUNNER_TEMP, '-xzf', "$env:RUNNER_TEMP\media-download\media-sdk.tar.gz") -NoNewWindow -PassThru),
+            (Start-Process -FilePath $tar -ArgumentList @('-C', "$env:RUNNER_TEMP\iris-dist", '-xf', "$env:RUNNER_TEMP\unsigned-download\iris-unsigned.tar") -NoNewWindow -PassThru),
+            (Start-Process -FilePath $tar -ArgumentList @('-C', "$env:RUNNER_TEMP\rust-source", '-xf', "$env:RUNNER_TEMP\rust-source-download\rust-source.tar") -NoNewWindow -PassThru)
+          )
+          $failedCode = 0
+          foreach ($p in $procs) {
+            $p.WaitForExit()
+            if ($null -eq $p.ExitCode -or $p.ExitCode -ne 0) {
+              if ($failedCode -eq 0) {
+                $failedCode = if ($null -eq $p.ExitCode) { 1 } else { $p.ExitCode }
+              }
+            }
+          }
+          if ($failedCode -ne 0) { exit $failedCode }
       - name: Finalize unsigned inputs before signing (macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -205,6 +232,7 @@ jobs:
             ${{ runner.temp }}/iris-dist/notary-result.json
             ${{ runner.temp }}/iris-dist/SHA256SUMS
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
       - name: Preserve notarization diagnostics on failure
         if: failure() && runner.os == 'macOS'

@@ -2,6 +2,7 @@
 //! remote photo header probing, stream URL validation, and redirect SSRF protection.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 pub mod address;
 mod connection;
@@ -13,7 +14,8 @@ pub use connection::proxy;
 use connection::remaining_timeout;
 pub use connection::{
     ConnectionPolicy, HttpCancel, HttpClientError, HttpProxyMode, NetworkScope, SocketRegistration,
-    Transport, connect_http_transport, connect_transport, http_request_target, validate_stream_url,
+    Transport, connect_http_transport, connect_transport, http_request_target,
+    validate_parsed_stream_url, validate_stream_url,
 };
 use std::time::{Duration, Instant};
 
@@ -32,12 +34,50 @@ pub fn is_tchar(b: u8) -> bool {
 
 /// Cleans a header value received from a server before it is stored.
 pub fn sanitize_header_value(value: &str) -> String {
-    value
+    let clean = !value.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t'));
+    if clean {
+        return value.trim().to_owned();
+    }
+    let filtered: String = value
         .chars()
         .filter(|&c| c != '\r' && c != '\n' && c != '\0' && (c == '\t' || (c as u32) >= 0x20))
-        .collect::<String>()
-        .trim()
-        .to_string()
+        .collect();
+    let trimmed = filtered.trim();
+    if trimmed.len() == filtered.len() {
+        filtered
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[inline]
+fn is_forbidden_request_header(name: &str) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case("te"),
+        4 => name.eq_ignore_ascii_case("host"),
+        6 => name.eq_ignore_ascii_case("expect"),
+        7 => name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("trailer"),
+        10 => name.eq_ignore_ascii_case("connection"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        16 => name.eq_ignore_ascii_case("proxy-connection"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        19 => name.eq_ignore_ascii_case("proxy-authorization"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_managed_wire_header(name: &str) -> bool {
+    match name.len() {
+        4 => name.eq_ignore_ascii_case("host"),
+        10 => name.eq_ignore_ascii_case("connection"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        15 => name.eq_ignore_ascii_case("accept-encoding"),
+        16 => name.eq_ignore_ascii_case("proxy-connection"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        19 => name.eq_ignore_ascii_case("proxy-authorization"),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,24 +108,19 @@ where
         if name.is_empty() || !name.bytes().all(is_tchar) {
             return Err((name, HeaderValidationError::InvalidName));
         }
-        if value.bytes().any(|b| b == 0x7f || (b < 0x20 && b != b'\t'))
-            || value.chars().any(|c| u32::from(c) > 255)
-        {
+        let mut non_ascii = false;
+        for b in value.bytes() {
+            if b == 0x7f || (b < 0x20 && b != b'\t') {
+                return Err((name, HeaderValidationError::InvalidValue));
+            }
+            if b >= 0x80 {
+                non_ascii = true;
+            }
+        }
+        if non_ascii && value.chars().any(|c| u32::from(c) > 255) {
             return Err((name, HeaderValidationError::InvalidValue));
         }
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "host"
-                | "connection"
-                | "content-length"
-                | "transfer-encoding"
-                | "proxy-authorization"
-                | "proxy-connection"
-                | "upgrade"
-                | "te"
-                | "trailer"
-                | "expect"
-        ) {
+        if is_forbidden_request_header(name) {
             return Err((name, HeaderValidationError::ForbiddenHeader));
         }
         if total > 65536 {
@@ -125,15 +160,11 @@ pub fn validate_request_headers(
         .collect())
 }
 
-pub fn origin_headers(
-    url: &Url,
-    headers: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>> {
+fn attach_origin_basic_auth(url: &Url, clean: &mut BTreeMap<String, String>) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use percent_encoding::percent_decode_str;
-    let mut clean = validate_request_headers(headers)?;
     if (!url.username().is_empty() || url.password().is_some())
-        && header_ci(&clean, "authorization").is_none()
+        && header_ci(clean, "authorization").is_none()
     {
         let mut credentials: Vec<u8> = percent_decode_str(url.username()).collect();
         credentials.push(b':');
@@ -143,6 +174,14 @@ pub fn origin_headers(
             format!("Basic {}", STANDARD.encode(credentials)),
         );
     }
+}
+
+pub fn origin_headers(
+    url: &Url,
+    headers: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut clean = validate_request_headers(headers)?;
+    attach_origin_basic_auth(url, &mut clean);
     Ok(clean)
 }
 
@@ -171,8 +210,11 @@ fn ensure_identity_headers(headers: &BTreeMap<String, String>) -> Result<()> {
 
 pub type ResponseReader = io::Chain<Cursor<Vec<u8>>, connection::Transport>;
 
+const CHUNKED_BUF_CAP: usize = 64 * 1024;
+
 pub struct ChunkedReader<R = ResponseReader> {
     inner: BufReader<R>,
+    line_buf: Vec<u8>,
     remaining: u64,
     need_crlf: bool,
     eof: bool,
@@ -181,15 +223,16 @@ pub struct ChunkedReader<R = ResponseReader> {
 impl<R: Read> ChunkedReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
-            inner: BufReader::new(inner),
+            inner: BufReader::with_capacity(CHUNKED_BUF_CAP, inner),
+            line_buf: Vec::with_capacity(64),
             remaining: 0,
             need_crlf: false,
             eof: false,
         }
     }
 
-    fn read_line_capped(&mut self) -> io::Result<Vec<u8>> {
-        let mut line = Vec::with_capacity(64);
+    fn read_line_capped(&mut self) -> io::Result<&[u8]> {
+        self.line_buf.clear();
         loop {
             let buf = self.inner.fill_buf()?;
             if buf.is_empty() {
@@ -202,26 +245,26 @@ impl<R: Read> ChunkedReader<R> {
                 .iter()
                 .position(|&b| b == b'\n')
                 .map_or(buf.len(), |i| i + 1);
-            if line.len() + take > MAX_CHUNK_LINE_BYTES {
+            if self.line_buf.len() + take > MAX_CHUNK_LINE_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "chunk line too long",
                 ));
             }
-            line.extend_from_slice(&buf[..take]);
+            self.line_buf.extend_from_slice(&buf[..take]);
             self.inner.consume(take);
-            if line.ends_with(b"\n") {
+            if self.line_buf.ends_with(b"\n") {
                 break;
             }
         }
-        if !line.ends_with(b"\r\n") {
+        if !self.line_buf.ends_with(b"\r\n") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "missing chunk line CRLF",
             ));
         }
-        line.truncate(line.len() - 2);
-        Ok(line)
+        self.line_buf.truncate(self.line_buf.len() - 2);
+        Ok(&self.line_buf)
     }
 }
 
@@ -459,7 +502,9 @@ fn open_stream_with_credentials(
     // Validate caller headers unconditionally even when cross-origin stripping drops them.
     let validated = validate_request_headers(headers)?;
     let mut cur_headers = if url.origin() == credential_origin.origin() {
-        origin_headers(credential_origin, &validated)?
+        let mut clean = validated;
+        attach_origin_basic_auth(credential_origin, &mut clean);
+        clean
     } else {
         BTreeMap::new()
     };
@@ -473,17 +518,19 @@ fn open_stream_with_credentials(
         let (mut transport, registration, proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
         let target = http_request_target(&cur_url, &proxy_mode);
-        let host_hdr = match (cur_url.scheme(), cur_url.port()) {
-            ("http", Some(80)) | ("https", Some(443)) | (_, None) => {
-                cur_url.host_str().unwrap_or("localhost").to_string()
+        let host = cur_url.host_str().unwrap_or("localhost");
+        let mut wire = String::with_capacity(256 + target.len());
+        let _ = write!(wire, "{cur_method} {target} HTTP/1.1\r\nHost: {host}");
+        match (cur_url.scheme(), cur_url.port()) {
+            ("http", Some(80)) | ("https", Some(443)) | (_, None) => wire.push_str("\r\n"),
+            (_, Some(p)) => {
+                let _ = write!(wire, ":{p}\r\n");
             }
-            (_, Some(p)) => format!("{}:{p}", cur_url.host_str().unwrap_or("localhost")),
-        };
-        let mut wire = format!("{cur_method} {target} HTTP/1.1\r\nHost: {host_hdr}\r\n");
+        }
         if let HttpProxyMode::ForwardProxy { proxy_auth } = &proxy_mode {
             wire.push_str("Proxy-Connection: close\r\n");
             if let Some(auth) = proxy_auth {
-                wire.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                let _ = write!(wire, "Proxy-Authorization: {auth}\r\n");
             }
         }
         if header_ci(&cur_headers, "User-Agent").is_none() {
@@ -494,25 +541,16 @@ fn open_stream_with_credentials(
             ));
         }
         if let Some(range) = range {
-            wire.push_str(&format!("Range: {range}\r\n"));
+            let _ = write!(wire, "Range: {range}\r\n");
         }
         wire.push_str("Accept-Encoding: identity\r\n");
         for (k, v) in &cur_headers {
-            if !matches!(
-                k.to_ascii_lowercase().as_str(),
-                "host"
-                    | "connection"
-                    | "proxy-connection"
-                    | "proxy-authorization"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "accept-encoding"
-            ) {
-                wire.push_str(&format!("{k}: {v}\r\n"));
+            if !is_managed_wire_header(k) {
+                let _ = write!(wire, "{k}: {v}\r\n");
             }
         }
         if let Some(payload) = cur_body {
-            wire.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+            let _ = write!(wire, "Content-Length: {}\r\n", payload.len());
         }
         wire.push_str("Connection: close\r\n\r\n");
         let mut wire_bytes = wire.into_bytes();
@@ -537,7 +575,9 @@ fn open_stream_with_credentials(
             set_cookies,
         } = loop {
             remaining_timeout(cancel, Some(header_deadline), IO_TIMEOUT)?;
-            if let Some(parsed) = parse_response_head(&raw)? {
+            if !raw.is_empty()
+                && let Some(parsed) = parse_response_head(&raw)?
+            {
                 break parsed;
             }
             if raw.len() >= MAX_RESPONSE_HEADER_BYTES {
@@ -557,7 +597,7 @@ fn open_stream_with_credentials(
             if redirect == MAX_REDIRECTS {
                 bail!("exceeded maximum HTTP redirects ({MAX_REDIRECTS})");
             }
-            let next_url = validate_stream_url(cur_url.join(loc)?.as_str())?;
+            let next_url = validate_parsed_stream_url(cur_url.join(loc)?)?;
             if cur_url.scheme() == "https" && next_url.scheme() != "https" {
                 bail!("refusing an HTTPS redirect to an insecure transport");
             }
@@ -598,12 +638,7 @@ fn open_stream_with_credentials(
         let body = if cur_method == "HEAD" || matches!(status, 204 | 304) {
             HttpBody::Empty
         } else if is_chunked {
-            HttpBody::Chunked(Box::new(ChunkedReader {
-                inner: BufReader::new(chained),
-                remaining: 0,
-                need_crlf: false,
-                eof: false,
-            }))
+            HttpBody::Chunked(Box::new(ChunkedReader::new(chained)))
         } else if let Some(len) = content_len {
             HttpBody::Fixed(chained, len)
         } else {
@@ -640,8 +675,11 @@ pub fn read_bounded(
         bail!("HTTP body exceeds byte limit");
     }
     let limit = if truncate { max } else { max.saturating_add(1) };
-    let mut out = Vec::new();
-    let mut buf = [0; 8192];
+    let initial_cap = declared
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit).min(256 * 1024));
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut buf = [0u8; 64 * 1024];
     while out.len() < limit {
         if cancel.is_cancelled() {
             bail!("HTTP request cancelled");

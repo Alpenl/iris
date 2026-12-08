@@ -66,7 +66,9 @@ impl ParsedInlineSvg {
 struct PreparedInlineSvg {
     trimmed_svg: String,
     normalized_svg: String,
+    #[cfg(test)]
     raster_w: u32,
+    #[cfg(test)]
     raster_h: u32,
 }
 
@@ -293,29 +295,33 @@ fn parse_safe_inline_svg(svg: &str) -> Option<ParsedInlineSvg> {
             if !is_closing && tag_end < body.len() {
                 let attrs = parse_tag_attrs(&body[tag_end..], body_abs_start + tag_end)?;
                 for attr in attrs {
-                    let attr_lower = attr.name.to_ascii_lowercase();
-                    if attr_lower.starts_with("on")
-                        || matches!(
-                            attr_lower.as_str(),
-                            "href" | "style" | "filter" | "clip-path" | "mask" | "src"
-                        )
+                    let attr_bytes = attr.name.as_bytes();
+                    let starts_with_on =
+                        attr_bytes.len() >= 2 && attr_bytes[..2].eq_ignore_ascii_case(b"on");
+                    if starts_with_on
+                        || attr.name.eq_ignore_ascii_case("href")
+                        || attr.name.eq_ignore_ascii_case("style")
+                        || attr.name.eq_ignore_ascii_case("filter")
+                        || attr.name.eq_ignore_ascii_case("clip-path")
+                        || attr.name.eq_ignore_ascii_case("mask")
+                        || attr.name.eq_ignore_ascii_case("src")
                     {
                         return None;
                     }
                     if tag_count == 1 {
-                        if attr_lower == "width" {
+                        if attr.name.eq_ignore_ascii_case("width") {
                             if attr.name != "width" || width.is_some() {
                                 return None;
                             }
                             width = Some(parse_svg_length_px(attr.value)?);
                             width_span = Some((attr.abs_start, attr.abs_end));
-                        } else if attr_lower == "height" {
+                        } else if attr.name.eq_ignore_ascii_case("height") {
                             if attr.name != "height" || height.is_some() {
                                 return None;
                             }
                             height = Some(parse_svg_length_px(attr.value)?);
                             height_span = Some((attr.abs_start, attr.abs_end));
-                        } else if attr_lower == "viewbox" {
+                        } else if attr.name.eq_ignore_ascii_case("viewbox") {
                             if attr.name != "viewBox" || view_box.is_some() {
                                 return None;
                             }
@@ -393,7 +399,9 @@ fn prepare_normalized_svg(
     Some(PreparedInlineSvg {
         trimmed_svg: trimmed.to_owned(),
         normalized_svg: normalized,
+        #[cfg(test)]
         raster_w,
+        #[cfg(test)]
         raster_h,
     })
 }
@@ -708,19 +716,21 @@ pub(super) fn render_image(
         let target_h = (resolved_h * scale)
             .ceil()
             .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
-        if let Some(prep) = prepare_normalized_svg(&svg_doc, target_w, target_h) {
-            let lookup = ctx.cx.try_global::<InlineSvgCache>().and_then(|cache| {
-                cache.lookup(ctx.pid, &prep.trimmed_svg, prep.raster_w, prep.raster_h)
-            });
-            match lookup {
-                Some(InlineSvgLookup::Ready(render_img)) => Some(
-                    img(render_img)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element(),
-                ),
-                Some(InlineSvgLookup::Failed | InlineSvgLookup::InFlight) => None,
-                None => {
+        let trimmed = svg_doc.trim();
+        let lookup = ctx
+            .cx
+            .try_global::<InlineSvgCache>()
+            .and_then(|cache| cache.lookup(ctx.pid, trimmed, target_w, target_h));
+        match lookup {
+            Some(InlineSvgLookup::Ready(render_img)) => Some(
+                img(render_img)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+            ),
+            Some(InlineSvgLookup::Failed | InlineSvgLookup::InFlight) => None,
+            None => {
+                if let Some(prep) = prepare_normalized_svg(trimmed, target_w, target_h) {
                     let can_schedule = ctx
                         .cx
                         .try_global::<InlineSvgCache>()
@@ -731,8 +741,8 @@ pub(super) fn render_image(
                             owner: ctx.pid.to_string(),
                             svg: prep.trimmed_svg,
                             normalized_svg: prep.normalized_svg,
-                            width: prep.raster_w,
-                            height: prep.raster_h,
+                            width: target_w,
+                            height: target_h,
                         };
                         window.on_next_frame(move |_window, cx| {
                             let _ = weak.update(cx, |this, cx| {
@@ -740,11 +750,9 @@ pub(super) fn render_image(
                             });
                         });
                     }
-                    None
                 }
+                None
             }
-        } else {
-            None
         }
     } else {
         None
@@ -893,5 +901,34 @@ mod tests {
                 .contains("width=\"1024\" height=\"1024\"")
         );
         assert!(capped.normalized_svg.contains("viewBox=\"0 0 24 24\""));
+    }
+
+    #[test]
+    fn inline_svg_cache_first_lookup_hits_valid_and_never_caches_unsafe_svg() {
+        use super::super::super::{InlineSvgCache, InlineSvgLookup};
+        use std::sync::Arc;
+
+        let mut cache = InlineSvgCache::default();
+        let valid = r#"  <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>  "#;
+        let trimmed = valid.trim();
+        assert!(cache.lookup("demo.p", trimmed, 200, 200).is_none());
+        let prep = prepare_normalized_svg(trimmed, 200, 200).expect("valid svg");
+        let (key, g) = cache
+            .begin_raster("demo.p", &prep.trimmed_svg, 200, 200)
+            .expect("begin raster");
+        let img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        let (stored, _) = cache.finish_raster(key, g, Some((img, 4)), true);
+        assert!(stored);
+        assert!(matches!(
+            cache.lookup("demo.p", valid.trim(), 200, 200),
+            Some(InlineSvgLookup::Ready(_))
+        ));
+        // Unsafe SVG fails prepare_normalized_svg and never hits cache.
+        let bad =
+            r#"<svg viewBox="0 0 24 24" onload="alert(1)"><circle cx="12" cy="12" r="8"/></svg>"#;
+        assert!(cache.lookup("demo.p", bad.trim(), 200, 200).is_none());
+        assert!(prepare_normalized_svg(bad.trim(), 200, 200).is_none());
     }
 }

@@ -264,17 +264,25 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.load_generation
     }
 
-    /// Resets per-media cached stats and arms `pending_photo_actual` when a new media open succeeds.
+    /// Resets per-media cached stats, transient OSD/ramp state, and arms `pending_photo_actual`
+    /// when a new media open succeeds.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
         self.pending_photo_actual =
             self.session.kind() == Some(Kind::Photo) && photo_default == PhotoDefault::Actual;
         self.cached_stats = None;
+        self.announce_audio = false;
+        self.announce_sub = false;
+        self.speed_ramp = None;
     }
 
-    /// Clears deferred subtitles and forces a NowPlaying refresh after a failed media open.
+    /// Clears deferred subtitles, transient OSD/ramp state, and forces a NowPlaying refresh
+    /// after a failed media open.
     pub fn on_media_open_failed(&mut self, now: Instant) -> Option<Option<NowPlayingSnapshot>> {
         self.loading_visible = false;
         self.pending_subtitles.clear();
+        self.announce_audio = false;
+        self.announce_sub = false;
+        self.speed_ramp = None;
         self.poll_now_playing(true, now)
     }
 

@@ -12,8 +12,9 @@ mod photo_prefetch;
 mod playlist;
 mod sync;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use iris_base::net::http_client::HttpCancel;
@@ -47,6 +48,7 @@ pub use sync::{
 };
 
 use persistence::StoreFlushState;
+use sync::{BuiltRowsKey, BuiltSourceBase, BuiltSourceKey, CatalogItemSlot};
 
 /// Pure domain row model driving the unified `Files` virtual list across local
 /// folders, `MediaSource` plugins, and favorites.
@@ -102,9 +104,15 @@ pub struct CatalogController {
     search_query: String,
     rows: Vec<DirRow>,
     items: Vec<CatalogItem>,
+    playable_indices: Vec<usize>,
+    uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
     playable_count: usize,
     current_playable_number: Option<usize>,
     sorted_source_items: Vec<CatalogItem>,
+    local_source_rev: u64,
+    built_source_base: Option<BuiltSourceBase>,
+    built_source_key: Option<BuiltSourceKey>,
+    built_rows_key: Option<BuiltRowsKey>,
     favorite_uris: Vec<MediaUri>,
     favorite_items: Vec<CatalogItem>,
     photo_paths: Vec<PathBuf>,
@@ -171,9 +179,15 @@ impl CatalogController {
             search_query: String::new(),
             rows: Vec::new(),
             items: Vec::new(),
+            playable_indices: Vec::new(),
+            uri_slots: OnceLock::new(),
             playable_count: 0,
             current_playable_number: None,
             sorted_source_items: Vec::new(),
+            local_source_rev: 0,
+            built_source_base: None,
+            built_source_key: None,
+            built_rows_key: None,
             favorite_uris: favorites,
             favorite_items: Vec::new(),
             photo_paths: Vec::new(),
@@ -359,6 +373,7 @@ impl CatalogController {
         let out = op(&mut self.store, &mut self.active_source);
         if was_plugin && self.active_source.is_local() {
             self.plugin_sort_override = None;
+            self.built_rows_key = None;
             self.bump_dir_generation();
         }
         self.reconcile_plugin_store_edits();

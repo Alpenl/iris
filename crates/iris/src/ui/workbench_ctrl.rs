@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_api::TitlebarMode;
-use iris_app::{PresetSwitchOutcome, WorkbenchDomainChanges};
+use iris_app::{EffectiveShellConfig, PresetSwitchOutcome, WorkbenchDomainChanges};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
@@ -24,6 +24,9 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
         let (theme_id, plugin_theme, scale) = self.app.select_active_theme();
+        self.chrome.cached_shell_config =
+            EffectiveShellConfig::resolve(self.settings().chrome_style, plugin_theme.as_ref())
+                .with_fit_window_to_video(self.settings().fit_window_to_video);
         let _ = crate::assets::set_theme_icon_overrides(plugin_theme.as_ref().map(|p| &p.icons));
         let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme.as_ref(), scale);
         let fonts = ThemeFonts::resolve(
@@ -71,6 +74,7 @@ impl WindowShell {
         }
         if changes.keymap_changed || changes.locale_changed {
             cx.set_menus(app_menus(self.ui_locale()));
+            platform::mark_app_menus_dirty();
         }
         if let Some(pinned) = changes.always_on_top_changed
             && let Some(w) = window.as_deref()
@@ -83,15 +87,19 @@ impl WindowShell {
             if self.auto_hide_chrome_active() && self.dock_is_visible() {
                 self.reveal_dock(cx);
             }
-        }
-        if changes.theme_changed || changes.layout_changed {
+        } else if changes.layout_changed {
+            self.refresh_cached_shell_config();
             if self.chrome.startup_synced {
                 self.sync_shell_transitions(cx);
             }
+        }
+        if changes.theme_changed || changes.layout_changed {
             if !self.auto_hide_chrome_active() || !self.dock_is_visible() {
                 self.chrome.chrome_visible = false;
             }
-            self.reconcile_app_menu();
+            if !self.chrome.startup_synced {
+                self.reconcile_app_menu();
+            }
             if platform::IS_MACOS {
                 self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
                 if let Some(w) = window.as_deref() {
@@ -262,7 +270,7 @@ impl WindowShell {
         self.app
             .find_preset(active_id)
             .map(|p| p_str::preset_display_name(loc, &p))
-            .unwrap_or_else(|| loc.pick("默认工作区", "Default").to_owned())
+            .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned())
     }
 
     pub(in crate::ui) fn apply_preset_switch_outcome(

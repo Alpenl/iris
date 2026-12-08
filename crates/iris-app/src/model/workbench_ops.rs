@@ -106,18 +106,29 @@ impl EffectiveShellConfig {
     /// Resolves effective shell configuration with strict user-override precedence:
     /// `explicit user ChromeStylePreference > Auto + theme.shell > theme.preferred_chrome_style > Standard`.
     pub fn resolve(pref: ChromeStylePreference, theme: Option<&UiThemeSpec>) -> Self {
+        Self::resolve_from_hints(
+            pref,
+            theme.and_then(|t| t.preferred_chrome_style),
+            theme.and_then(|t| t.shell.as_ref()),
+        )
+    }
+
+    pub(crate) fn resolve_from_hints(
+        pref: ChromeStylePreference,
+        preferred_chrome_style: Option<iris_api::ChromeStyle>,
+        shell: Option<&iris_api::UiShellSpec>,
+    ) -> Self {
         match pref {
             ChromeStylePreference::Standard => Self::preset(ResolvedChromeStyle::Standard),
             ChromeStylePreference::Floating => Self::preset(ResolvedChromeStyle::Floating),
             ChromeStylePreference::DualRow => Self::preset(ResolvedChromeStyle::DualRow),
             ChromeStylePreference::Minimal => Self::preset(ResolvedChromeStyle::Minimal),
             ChromeStylePreference::Auto => {
-                let base_style = theme
-                    .and_then(|t| t.preferred_chrome_style)
+                let base_style = preferred_chrome_style
                     .map(api_to_resolved_chrome_style)
                     .unwrap_or(ResolvedChromeStyle::Standard);
                 let mut cfg = Self::preset(base_style);
-                if let Some(shell) = theme.and_then(|t| t.shell.as_ref()) {
+                if let Some(shell) = shell {
                     if let Some(titlebar) = shell.titlebar {
                         cfg.titlebar = titlebar;
                     }
@@ -211,7 +222,8 @@ impl<S> AppModel<S> {
 
     /// Returns the `ChromeStyle` preferred by the currently active plugin theme, if any.
     pub fn theme_preferred_chrome_style(&self) -> Option<ResolvedChromeStyle> {
-        self.active_plugin_theme()
+        self.plugins
+            .active_theme_summary()
             .and_then(|t| t.preferred_chrome_style)
             .map(api_to_resolved_chrome_style)
     }
@@ -234,9 +246,13 @@ impl<S> AppModel<S> {
     /// combining user `chrome_style` preference, active plugin `theme.preferred_chrome_style`,
     /// and declarative `theme.shell` overrides.
     pub fn effective_shell_config(&self) -> EffectiveShellConfig {
-        let theme = self.active_plugin_theme();
-        EffectiveShellConfig::resolve(self.workbench.settings.chrome_style, theme.as_ref())
-            .with_fit_window_to_video(self.workbench.settings.fit_window_to_video)
+        let summary = self.plugins.active_theme_summary();
+        EffectiveShellConfig::resolve_from_hints(
+            self.workbench.settings.chrome_style,
+            summary.and_then(|t| t.preferred_chrome_style),
+            summary.and_then(|t| t.shell.as_ref()),
+        )
+        .with_fit_window_to_video(self.workbench.settings.fit_window_to_video)
     }
 
     /// Updates persisted `settings.fit_window_to_video` cleanly.
@@ -295,17 +311,21 @@ impl<S> AppModel<S> {
                     .owns_theme(&self.workbench.settings)
                 {
                     let base = self.workbench.baseline_settings().theme_id.clone();
-                    if base != theme_id && self.plugins.select_theme(&base).is_ok() {
+                    if base != theme_id
+                        && let Ok(base_spec) = self.plugins.select_theme(&base)
+                    {
                         self.workbench.fallback_rejected_preset_theme(&base);
+                        base_spec
                     } else {
                         let _ = self.plugins.select_theme("graphite");
                         self.workbench.fallback_rejected_preset_theme("graphite");
+                        None
                     }
                 } else {
                     let _ = self.plugins.select_theme("graphite");
                     let _ = self.workbench.set_theme_id("graphite");
+                    None
                 }
-                None
             }
         };
         (
@@ -344,21 +364,34 @@ impl<S> AppModel<S> {
             .export_profile_bundle_json(app_version, selection, self.catalog.bookmarks())
     }
 
+    /// Zero-allocation slice of visible sidebar tabs: `[Files, Sources, Queue]` plus `Plugins`
+    /// ONLY when at least one plugin sidebar panel is active.
+    pub fn effective_sidebar_tabs_slice(&self) -> &'static [SidebarMode] {
+        const BASE_TABS: &[SidebarMode] =
+            &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue];
+        const WITH_PLUGINS: &[SidebarMode] = &[
+            SidebarMode::Files,
+            SidebarMode::Sources,
+            SidebarMode::Queue,
+            SidebarMode::Plugins,
+        ];
+        if self.plugins.has_sidebar_panels() {
+            WITH_PLUGINS
+        } else {
+            BASE_TABS
+        }
+    }
+
     /// Returns visible sidebar tabs: `[Files, Sources, Queue]` plus `Plugins` ONLY when
     /// at least one plugin sidebar panel is active.
     pub fn effective_sidebar_tabs(&self) -> Vec<SidebarMode> {
-        let mut tabs = vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue];
-        if !self.plugins.sidebar_panels().is_empty() {
-            tabs.push(SidebarMode::Plugins);
-        }
-        tabs
+        self.effective_sidebar_tabs_slice().to_vec()
     }
 
     /// Automatically falls back from `SidebarMode::Plugins` to `SidebarMode::Files` when no
     /// plugin sidebar panels remain active.
     pub fn reconcile_sidebar_mode(&mut self) -> bool {
-        if self.catalog.sidebar_mode() == SidebarMode::Plugins
-            && self.plugins.sidebar_panels().is_empty()
+        if self.catalog.sidebar_mode() == SidebarMode::Plugins && !self.plugins.has_sidebar_panels()
         {
             self.catalog.set_sidebar_mode(SidebarMode::Files);
             return true;
@@ -367,7 +400,7 @@ impl<S> AppModel<S> {
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
-        let target = if mode == SidebarMode::Plugins && self.plugins.sidebar_panels().is_empty() {
+        let target = if mode == SidebarMode::Plugins && !self.plugins.has_sidebar_panels() {
             SidebarMode::Files
         } else {
             mode
@@ -376,7 +409,7 @@ impl<S> AppModel<S> {
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
-        let tabs = self.effective_sidebar_tabs();
+        let tabs = self.effective_sidebar_tabs_slice();
         let cur = self.catalog.sidebar_mode();
         let next = tabs
             .iter()

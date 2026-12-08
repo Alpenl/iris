@@ -5,6 +5,7 @@ mod control;
 pub use access::BackgroundResult;
 pub(crate) use access::WindowAccess;
 mod events;
+pub(crate) use events::accepts_broadcast;
 mod playback;
 mod window;
 pub(crate) use super::services::{Resources, Setup};
@@ -86,7 +87,8 @@ impl Control {
             .wasm()
             .map(|bytes| setup.resources.engine.compile(bytes, cancel))
             .transpose()?;
-        let manifest = Arc::new(package.manifest.clone());
+        let skipped_keys = package.skipped_keys;
+        let manifest = Arc::new(package.manifest);
         let lease = setup.resources.ledger.reserve(
             &installed.installation_id,
             &[(Resource::HostBytes, 2 << 20)],
@@ -195,12 +197,12 @@ impl Control {
             &installed.plugin_id,
             &format!("插件已加载 v{}", manifest.version),
         );
-        if !package.skipped_keys.is_empty() {
+        if !skipped_keys.is_empty() {
             setup.resources.diagnostics.record_warning(
                 &installed.plugin_id,
                 &format!(
                     "清单中存在未识别的主题或预设扩展字段，已忽略: {}",
-                    package.skipped_keys.join(", ")
+                    skipped_keys.join(", ")
                 ),
             );
         }

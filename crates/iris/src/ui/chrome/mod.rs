@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{
-    InitialWindowState, MIN_WINDOW_SIZE, WindowFitAnchor, compute_fitted_window_rect,
-    effective_video_display_size,
+    EffectiveShellConfig, InitialWindowState, MIN_WINDOW_SIZE, WindowFitAnchor,
+    compute_fitted_window_rect, effective_video_display_size,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
@@ -384,6 +384,7 @@ pub(super) struct WindowChromeState {
     pub(in crate::ui) geometry: WindowGeometryState,
     pub(in crate::ui) feedback: FeedbackState,
     pub(in crate::ui) render: RenderThrottleState,
+    pub(in crate::ui) cached_shell_config: EffectiveShellConfig,
     pub(super) chrome_visible: bool,
     pub(super) cursor_visible: bool,
     pub(super) titlebar_hover: bool,
@@ -410,6 +411,7 @@ impl WindowChromeState {
         initial_scale: f64,
         initial_window: InitialWindowState,
         has_saved_size: bool,
+        initial_shell_config: EffectiveShellConfig,
     ) -> Self {
         Self {
             probes: LayoutProbes::default(),
@@ -417,6 +419,7 @@ impl WindowChromeState {
             geometry: WindowGeometryState::new(initial_scale, initial_window, has_saved_size),
             feedback: FeedbackState::default(),
             render: RenderThrottleState::new(now),
+            cached_shell_config: initial_shell_config,
             chrome_visible: false,
             cursor_visible: true,
             titlebar_hover: false,
@@ -544,6 +547,16 @@ impl WindowShell {
         })
     }
 
+    /// Returns whether `cur` is part of the current catalog's photo filmstrip, using the
+    /// O(1) tracked `filmstrip_index` fast path before falling back to a linear scan.
+    pub(in crate::ui) fn catalog_contains_current_photo(&self, cur: &std::path::Path) -> bool {
+        let photos = self.catalog().photo_paths();
+        photos
+            .get(self.catalog().filmstrip_index())
+            .is_some_and(|p| p == cur)
+            || photos.iter().any(|p| p == cur)
+    }
+
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
         let session = self.playback_view();
@@ -553,7 +566,7 @@ impl WindowShell {
             && self.catalog().photo_paths().len() >= 2
             && session
                 .current()
-                .is_some_and(|cur| self.catalog().photo_paths().iter().any(|p| p == cur))
+                .is_some_and(|cur| self.catalog_contains_current_photo(cur))
     }
 
     pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {

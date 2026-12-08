@@ -177,6 +177,7 @@ impl CatalogController {
         let out = plugins.close_browse(&mut self.active_source);
         self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
+        self.built_rows_key = None;
         self.sidebar_mode = SidebarMode::Files;
         self.rebuild_rows(plugins, current_uri, current_local);
         out
@@ -189,6 +190,7 @@ impl CatalogController {
         let out = plugins.close_browse(&mut self.active_source);
         self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
+        self.built_rows_key = None;
         out
     }
 
@@ -219,6 +221,7 @@ impl CatalogController {
         );
         if started && is_new_view {
             self.plugin_sort_override = None;
+            self.built_rows_key = None;
             self.sidebar_mode = SidebarMode::Files;
         }
         (started, out)
@@ -263,7 +266,15 @@ impl CatalogController {
             let q = remote_search_query(true, &self.search_query);
             Some(self.browse_plugin_source(plugins, &pid, &sid, fid, None, q, now))
         } else {
-            self.filter_rows(current_uri);
+            if self
+                .built_rows_key
+                .as_ref()
+                .is_some_and(|k| k.filter == self.filter && k.search_query == self.search_query)
+            {
+                self.sync_current_selection(current_uri);
+            } else {
+                self.filter_rows(current_uri);
+            }
             None
         }
     }
@@ -320,11 +331,13 @@ impl CatalogController {
         match &self.active_source {
             ActiveSource::Local => {
                 let folder = self.local_dir.folder()?;
-                let uri = MediaUri::Local(folder.to_path_buf());
                 self.locations
                     .bookmarks
                     .iter()
-                    .find(|b| b.uri == uri && b.folder_id.is_none())
+                    .find(|b| {
+                        b.folder_id.is_none()
+                            && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == folder)
+                    })
                     .map(|b| b.id.as_str())
             }
             ActiveSource::Plugin(ps) => self
@@ -415,6 +428,7 @@ impl CatalogController {
                 self.bump_dir_generation();
                 self.plugin_sort_override = None;
                 self.active_source = ActiveSource::Local;
+                self.built_rows_key = None;
                 self.sidebar_mode = SidebarMode::Files;
                 BookmarkAction::OpenLocal(path.clone())
             }
@@ -555,31 +569,26 @@ impl CatalogController {
             return StepAction::PluginPlaylist(out);
         }
 
-        let playable: Vec<CatalogItem> = self
-            .items
-            .iter()
-            .filter(|i| !i.is_folder())
-            .cloned()
-            .collect();
-        if playable.is_empty() {
+        let len = self.playable_indices.len();
+        if len == 0 {
             return StepAction::Noop;
         }
-        let cur_ix = current.and_then(|u| playable.iter().position(|i| &i.uri == u));
+        let cur_ix = current.and_then(|u| self.uri_slots().get(u)?.playable_pos);
         let next_ix = match cur_ix {
             Some(i) => {
                 let raw = i as isize + delta;
                 if wrap {
-                    Some(raw.rem_euclid(playable.len() as isize) as usize)
-                } else if raw >= 0 && (raw as usize) < playable.len() {
+                    Some(raw.rem_euclid(len as isize) as usize)
+                } else if raw >= 0 && (raw as usize) < len {
                     Some(raw as usize)
                 } else {
                     None
                 }
             }
-            None => Some(if delta < 0 { playable.len() - 1 } else { 0 }),
+            None => Some(if delta < 0 { len - 1 } else { 0 }),
         };
         match next_ix {
-            Some(ix) => StepAction::OpenCatalogItem(playable[ix].clone()),
+            Some(ix) => StepAction::OpenCatalogItem(self.items[self.playable_indices[ix]].clone()),
             None => StepAction::EndOfList,
         }
     }

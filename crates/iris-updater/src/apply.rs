@@ -15,7 +15,7 @@ use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 
 use super::delta::{
-    DeltaReconstructExpectation, reconstruct_from_delta_zip, sanitize_delete_rel_path,
+    DeltaReconstructExpectation, hex_encode, reconstruct_from_delta_zip, sanitize_delete_rel_path,
 };
 use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
 #[cfg(unix)]
@@ -499,25 +499,19 @@ pub(super) fn download_and_stage_update(
     let stage_dir = updates_root.join(format!("v{}", info.version));
     let marker_path = stage_dir.join("ready.json");
 
-    if let Ok(marker_bytes) = fs::read(&marker_path)
-        && let Ok(marker) = serde_json::from_slice::<ReadyMarker>(&marker_bytes)
-        && marker.version == info.version
-        && marker.sha256 == expected_sha
-        && marker.kind == asset.kind
+    if let Some((existing_payload, marker)) =
+        load_valid_ready_marker(&stage_dir, &info.version, &expected_sha, asset.kind, false)
     {
-        let existing_payload = stage_dir.join(&marker.payload_rel);
-        if existing_payload.exists() {
-            return Ok(StagedUpdate {
-                version: info.version.clone(),
-                tag: info.tag.clone(),
-                html_url: info.html_url.clone(),
-                kind: asset.kind,
-                staging_dir: stage_dir,
-                payload_path: existing_payload,
-                used_delta: marker.used_delta,
-                deleted_rel_paths: marker.deleted_rel_paths,
-            });
-        }
+        return Ok(StagedUpdate {
+            version: info.version.clone(),
+            tag: info.tag.clone(),
+            html_url: info.html_url.clone(),
+            kind: asset.kind,
+            staging_dir: stage_dir,
+            payload_path: existing_payload,
+            used_delta: marker.used_delta,
+            deleted_rel_paths: marker.deleted_rel_paths,
+        });
     }
 
     if stage_dir.exists() {
@@ -640,26 +634,23 @@ pub(super) fn download_and_stage_delta_update(
 
     let stage_dir = updates_root.join(format!("v{}", info.version));
     let marker_path = stage_dir.join("ready.json");
-    if let Ok(marker_bytes) = fs::read(&marker_path)
-        && let Ok(marker) = serde_json::from_slice::<ReadyMarker>(&marker_bytes)
-        && marker.version == info.version
-        && marker.sha256 == expected_tree_sha
-        && marker.kind == staged_kind
-        && marker.used_delta
-    {
-        let existing_payload = stage_dir.join(&marker.payload_rel);
-        if existing_payload.exists() {
-            return Ok(StagedUpdate {
-                version: info.version.clone(),
-                tag: info.tag.clone(),
-                html_url: info.html_url.clone(),
-                kind: staged_kind,
-                staging_dir: stage_dir,
-                payload_path: existing_payload,
-                used_delta: true,
-                deleted_rel_paths: marker.deleted_rel_paths,
-            });
-        }
+    if let Some((existing_payload, marker)) = load_valid_ready_marker(
+        &stage_dir,
+        &info.version,
+        &expected_tree_sha,
+        staged_kind,
+        true,
+    ) {
+        return Ok(StagedUpdate {
+            version: info.version.clone(),
+            tag: info.tag.clone(),
+            html_url: info.html_url.clone(),
+            kind: staged_kind,
+            staging_dir: stage_dir,
+            payload_path: existing_payload,
+            used_delta: true,
+            deleted_rel_paths: marker.deleted_rel_paths,
+        });
     }
 
     if stage_dir.exists() {
@@ -802,7 +793,7 @@ fn stream_download_verified(
     let mut file = File::create(part_path).context("failed to create temporary update file")?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut downloaded = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
 
     loop {
         if cancel.is_cancelled() {
@@ -811,10 +802,15 @@ fn stream_download_verified(
         if Instant::now() >= deadline {
             return Err(StageError::Timeout.into());
         }
-        let n = stream
-            .body()
-            .read(&mut buf)
-            .context("failed to read update stream")?;
+        let n = match stream.body().read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if cancel.is_cancelled() => return Err(StageError::Cancelled.into()),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut || Instant::now() >= deadline => {
+                return Err(StageError::Timeout.into());
+            }
+            Err(err) => return Err(err).context("failed to read update stream"),
+        };
         if n == 0 {
             break;
         }
@@ -841,12 +837,7 @@ fn stream_download_verified(
         .into());
     }
 
-    let actual_hex: String = hasher
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual_hex = hex_encode(hasher.finish().as_ref());
     if actual_hex != expected_sha256 {
         return Err(StageError::Sha256Mismatch {
             expected: expected_sha256.to_owned(),
@@ -1008,10 +999,20 @@ fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result
 }
 
 pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
     let file = File::open(archive_path).context("failed to open ZIP archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("failed to parse ZIP archive: {e}")))?;
+    if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
+        return Err(StageError::InvalidArchive(format!(
+            "unexpected ZIP entry count ({})",
+            zip.len()
+        ))
+        .into());
+    }
     let mut written_total = 0u64;
+    let mut copy_buf = vec![0u8; 256 * 1024];
 
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).context("failed to read ZIP entry")?;
@@ -1033,19 +1034,33 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
         #[cfg(unix)]
         if entry.is_symlink() {
             let mut link_target = String::new();
-            entry.read_to_string(&mut link_target)?;
+            (&mut entry)
+                .take(MAX_SYMLINK_TARGET_BYTES + 1)
+                .read_to_string(&mut link_target)?;
+            if link_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+                return Err(StageError::InvalidArchive(
+                    "ZIP symlink target exceeds 4096 byte limit".into(),
+                )
+                .into());
+            }
             let target_rel = validate_relative_symlink_target(&rel, &link_target)?;
             std::os::unix::fs::symlink(target_rel, &dest)?;
             continue;
         }
         let mut out = File::create(&dest)?;
-        let n = io::copy(&mut (&mut entry).take(MAX_EXTRACTED_BYTES + 1), &mut out)?;
-        written_total = written_total.saturating_add(n);
-        if written_total > MAX_EXTRACTED_BYTES {
-            return Err(StageError::InvalidArchive(
-                "extracted ZIP size exceeds 512 MiB limit".into(),
-            )
-            .into());
+        loop {
+            let n = entry.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            written_total = written_total.saturating_add(n as u64);
+            if written_total > MAX_EXTRACTED_BYTES {
+                return Err(StageError::InvalidArchive(
+                    "extracted ZIP size exceeds 512 MiB limit".into(),
+                )
+                .into());
+            }
+            out.write_all(&copy_buf[..n])?;
         }
         drop(out);
         #[cfg(unix)]
@@ -1058,6 +1073,39 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
         }
     }
     Ok(())
+}
+
+fn load_valid_ready_marker(
+    stage_dir: &Path,
+    version: &str,
+    expected_sha: &str,
+    expected_kind: TargetAssetKind,
+    require_delta: bool,
+) -> Option<(PathBuf, ReadyMarker)> {
+    let marker_bytes = fs::read(stage_dir.join("ready.json")).ok()?;
+    let marker = serde_json::from_slice::<ReadyMarker>(&marker_bytes).ok()?;
+    if marker.version != version
+        || marker.sha256 != expected_sha
+        || marker.kind != expected_kind
+        || (require_delta && !marker.used_delta)
+    {
+        return None;
+    }
+    let rel = validate_relative_zip_path(&marker.payload_rel).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    if !marker
+        .deleted_rel_paths
+        .iter()
+        .all(|p| sanitize_delete_rel_path(p).is_some())
+    {
+        return None;
+    }
+    let existing_payload = stage_dir.join(&rel);
+    existing_payload
+        .exists()
+        .then_some((existing_payload, marker))
 }
 
 fn is_safe_single_filename(name: &str) -> bool {
@@ -1319,5 +1367,97 @@ mod tests {
         assert!(WINDOWS_SWAP_PS1.contains("SetLastWriteTimeUtc"));
         assert!(WINDOWS_SWAP_PS1.contains("ie4uinit.exe"));
         assert!(WINDOWS_SWAP_PS1.contains("User Pinned\\TaskBar\\Iris.lnk"));
+    }
+
+    #[test]
+    fn ready_marker_rejects_traversal_payload_and_unsafe_delete_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("iris-updater-marker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sha = "a".repeat(64);
+        let outside = dir.parent().unwrap().join("iris-outside-probe");
+        let _ = std::fs::write(&outside, b"x");
+
+        let bad_payload = super::ReadyMarker {
+            version: "1.0.0".into(),
+            sha256: sha.clone(),
+            kind: super::TargetAssetKind::MacAppZip,
+            payload_rel: "../iris-outside-probe".into(),
+            used_delta: false,
+            deleted_rel_paths: Vec::new(),
+        };
+        std::fs::write(
+            dir.join("ready.json"),
+            serde_json::to_vec(&bad_payload).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            super::load_valid_ready_marker(
+                &dir,
+                "1.0.0",
+                &sha,
+                super::TargetAssetKind::MacAppZip,
+                false
+            )
+            .is_none()
+        );
+
+        let payload_file = dir.join("extracted/Iris.app");
+        std::fs::create_dir_all(&payload_file).unwrap();
+        let bad_delete = super::ReadyMarker {
+            version: "1.0.0".into(),
+            sha256: sha.clone(),
+            kind: super::TargetAssetKind::WindowsDirDelta,
+            payload_rel: "extracted/Iris.app".into(),
+            used_delta: true,
+            deleted_rel_paths: vec!["../../etc/passwd".into()],
+        };
+        std::fs::write(
+            dir.join("ready.json"),
+            serde_json::to_vec(&bad_delete).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            super::load_valid_ready_marker(
+                &dir,
+                "1.0.0",
+                &sha,
+                super::TargetAssetKind::WindowsDirDelta,
+                true
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_zip_pure_rust_caps_oversized_symlink_target() {
+        let dir =
+            std::env::temp_dir().join(format!("iris-updater-symlink-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("bomb.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let huge_target = "a/".repeat(3000);
+            writer
+                .add_symlink(
+                    "Iris.app/link",
+                    &huge_target,
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let err = super::extract_zip_pure_rust(&zip_path, &out_dir).unwrap_err();
+        assert!(err.to_string().contains("4096"), "got: {err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

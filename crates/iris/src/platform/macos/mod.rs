@@ -206,10 +206,22 @@ unsafe fn sanitize_menu_key_equivalents(menu: id, empty: id, services_menu: id) 
     }
 }
 
+static APP_MENUS_SYNC_NEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Marks `[NSApp mainMenu]` dirty after `cx.set_menus(...)` so the next `sync_app_menus`
+/// call re-polishes the freshly built AppKit menu hierarchy.
+pub(crate) fn mark_app_menus_dirty() {
+    APP_MENUS_SYNC_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Polishes `[NSApp mainMenu]` after GPUI `set_menus`: registers the localized `"窗口"`/`"Window"`
 /// menu with AppKit (`setWindowsMenu:`), strips unmodified (`modifierMask == 0`) and literal
 /// multi-char (`"tab"`/`"enter"`) `keyEquivalent`s set by GPUI `0.2.2`, and keeps `⌘Q` on Quit.
 pub(crate) fn sync_app_menus() {
+    if !APP_MENUS_SYNC_NEEDED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     static POLISHED_KEY: u8 = 0;
     const RETAIN_NONATOMIC: usize = 1;
     const NS_COMMAND_KEY_MASK: usize = 1 << 20;
@@ -225,10 +237,12 @@ pub(crate) fn sync_app_menus() {
         }
         let key = (&raw const POLISHED_KEY).cast();
         if objc_getAssociatedObject(main_menu, key) != nil {
+            APP_MENUS_SYNC_NEEDED.store(false, std::sync::atomic::Ordering::Release);
             return;
         }
         let marker: id = msg_send![class!(NSNumber), numberWithBool: YES];
         objc_setAssociatedObject(main_menu, key, marker, RETAIN_NONATOMIC);
+        APP_MENUS_SYNC_NEEDED.store(false, std::sync::atomic::Ordering::Release);
 
         let services_menu: id = msg_send![app, servicesMenu];
         let empty = NSString::alloc(nil).init_str("");

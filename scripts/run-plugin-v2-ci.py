@@ -76,22 +76,6 @@ def _zig_binary_valid(zig: Path) -> bool:
     return completed.returncode == 0 and completed.stdout.strip() == ZIG_VERSION
 
 
-def _archive_matches(archive: Path, extension: str, digest: str) -> bool:
-    if not archive.is_file():
-        return False
-    try:
-        if _file_sha256(archive) != digest:
-            return False
-        if extension == "zip":
-            with zipfile.ZipFile(archive) as source:
-                return source.testzip() is None
-        with tarfile.open(archive) as source:
-            source.getmembers()
-        return True
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError):
-        return False
-
-
 def _zig_matches_verified_archive(zig: Path, archive: Path, extension: str, member_name: str) -> bool:
     """Verify on-disk `zig` bytes match the exact member inside an already SHA-256-verified archive."""
     if not zig.is_file():
@@ -102,13 +86,18 @@ def _zig_matches_verified_archive(zig: Path, archive: Path, extension: str, memb
             with zipfile.ZipFile(archive) as source, source.open(member_name) as member:
                 expected = hashlib.file_digest(member, "sha256").hexdigest()
             return actual == expected
-        with tarfile.open(archive) as source:
-            member = source.extractfile(member_name)
-            if member is None:
-                return False
-            with member:
-                expected = hashlib.file_digest(member, "sha256").hexdigest()
-            return actual == expected
+        with tarfile.open(os.fspath(archive), "r|*") as source:
+            for entry in source:
+                normalized = entry.name[2:] if entry.name.startswith("./") else entry.name
+                if normalized != member_name:
+                    continue
+                member = source.extractfile(entry)
+                if member is None:
+                    return False
+                with member:
+                    expected = hashlib.file_digest(member, "sha256").hexdigest()
+                return actual == expected
+        return False
     except (KeyError, zipfile.BadZipFile, tarfile.TarError, EOFError, OSError):
         return False
 
@@ -168,16 +157,16 @@ def ensure_zig(directory: Path, target: str) -> Path:
     zig = extracted / zig_name
     archive = directory / f"{name}.{extension}"
 
-    # Verify the pinned archive SHA-256 and cached zig binary bytes BEFORE executing zig.
+    # Verify the pinned archive SHA-256 once, and verify cached zig bytes BEFORE executing zig.
+    archive_digest_ok = archive.is_file() and _file_sha256(archive) == digest
     if (
-        archive.is_file()
-        and _file_sha256(archive) == digest
+        archive_digest_ok
         and _zig_matches_verified_archive(zig, archive, extension, f"{name}/{zig_name}")
         and _zig_binary_valid(zig)
     ):
         return zig
 
-    if not _archive_matches(archive, extension, digest):
+    if not archive_digest_ok:
         archive.unlink(missing_ok=True)
         _download_zig(archive, digest)
 
@@ -188,7 +177,7 @@ def ensure_zig(directory: Path, target: str) -> Path:
             with zipfile.ZipFile(archive) as source:
                 source.extractall(directory)
         else:
-            with tarfile.open(archive) as source:
+            with tarfile.open(os.fspath(archive)) as source:
                 source.extractall(directory, filter="data")
     except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError):
         archive.unlink(missing_ok=True)
@@ -199,7 +188,7 @@ def ensure_zig(directory: Path, target: str) -> Path:
             with zipfile.ZipFile(archive) as source:
                 source.extractall(directory)
         else:
-            with tarfile.open(archive) as source:
+            with tarfile.open(os.fspath(archive)) as source:
                 source.extractall(directory, filter="data")
 
     if not _zig_binary_valid(zig):
@@ -236,7 +225,7 @@ def host_zig_target() -> str:
     return f"{arch}-macos"
 
 
-def build_contract_guests(zig: Path, target: Path) -> tuple[Path, Path]:
+def _build_rust_contract_guest(target: Path) -> Path:
     fixtures = ROOT / "crates/iris-plugin-sdk/tests/fixtures"
     target.mkdir(parents=True, exist_ok=True)
     wasm_env = os.environ.copy()
@@ -252,6 +241,12 @@ def build_contract_guests(zig: Path, target: Path) -> tuple[Path, Path]:
         env=wasm_env,
         check=True,
     )
+    return target / "rust/wasm32-unknown-unknown/release/iris_v2_contract_guest.wasm"
+
+
+def _build_c_contract_guest(zig: Path, target: Path) -> Path:
+    fixtures = ROOT / "crates/iris-plugin-sdk/tests/fixtures"
+    target.mkdir(parents=True, exist_ok=True)
     c_guest = target / "contract-c.wasm"
     subprocess.run(
         [
@@ -262,19 +257,42 @@ def build_contract_guests(zig: Path, target: Path) -> tuple[Path, Path]:
         cwd=ROOT,
         check=True,
     )
-    rust_guest = target / "rust/wasm32-unknown-unknown/release/iris_v2_contract_guest.wasm"
-    return c_guest, rust_guest
+    return c_guest
+
+
+def build_contract_guests(zig: Path, target: Path) -> tuple[Path, Path]:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        c_fut = pool.submit(_build_c_contract_guest, zig, target)
+        rust_fut = pool.submit(_build_rust_contract_guest, target)
+        return c_fut.result(), rust_fut.result()
+
+
+def _build_examples_and_contracts(zig_dir: Path, contracts_dir: Path) -> tuple[Path, Path]:
+    # Pre-warm rustup serially so concurrent cargo builds never race installing rust-toolchain.toml components.
+    subprocess.run(["cargo", "--version"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+
+    def _zig_and_c() -> Path:
+        zig = ensure_zig(zig_dir, host_zig_target())
+        return _build_c_contract_guest(zig, contracts_dir)
+
+    def _examples() -> None:
+        subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/build-example-plugins.py")],
+            cwd=ROOT,
+            check=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        c_fut = pool.submit(_zig_and_c)
+        ex_fut = pool.submit(_examples)
+        rust_fut = pool.submit(_build_rust_contract_guest, contracts_dir)
+        ex_fut.result()
+        return c_fut.result(), rust_fut.result()
 
 
 def build_fixtures_bundle(output_dir: Path):
     """Build architecture-independent Wasm example and contract fixtures once (e.g. on Linux CI)."""
-    zig = ensure_zig(ROOT / "target/v2-ci", host_zig_target())
-    subprocess.run(
-        [sys.executable, "-B", str(ROOT / "scripts/build-example-plugins.py")],
-        cwd=ROOT,
-        check=True,
-    )
-    c_guest, rust_guest = build_contract_guests(zig, ROOT / "target/v2-contracts")
+    c_guest, rust_guest = _build_examples_and_contracts(ROOT / "target/v2-ci", ROOT / "target/v2-contracts")
     examples_out = output_dir / "examples"
     contracts_out = output_dir / "contracts"
     if output_dir.exists():
@@ -463,13 +481,7 @@ def main(argv: list[str] | None = None):
         )
         iris_built = True
     elif reuse_workspace_tests:
-        zig = ensure_zig(directory, host_zig_target())
-        subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts/build-example-plugins.py")],
-            cwd=ROOT,
-            check=True,
-        )
-        c_guest, rust_guest = build_contract_guests(zig, ROOT / "target/v2-contracts")
+        c_guest, rust_guest = _build_examples_and_contracts(directory, ROOT / "target/v2-contracts")
         run_workspace_v2_tests(
             env,
             c_guest,

@@ -116,30 +116,52 @@ pub const fn aspect_label(locale: UiLocale, mode: AspectMode) -> &'static str {
     }
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// Localized label for an audio or subtitle track.
 pub fn track_label(locale: UiLocale, track: &Track) -> String {
-    let mut parts = Vec::new();
+    use std::fmt::Write as _;
+
+    let cap = track.title.len() + track.lang.len() + track.codec.len() + 24;
+    let mut text = String::with_capacity(cap);
+    let push_sep = |buf: &mut String| {
+        if !buf.is_empty() {
+            buf.push_str(" · ");
+        }
+    };
     if !track.title.is_empty() {
-        parts.push(track.title.clone());
+        text.push_str(&track.title);
     }
-    if !track.lang.is_empty()
-        && !track
-            .title
-            .to_ascii_lowercase()
-            .contains(&track.lang.to_ascii_lowercase())
-    {
-        parts.push(track.lang.clone());
+    if !track.lang.is_empty() && !contains_ignore_ascii_case(&track.title, &track.lang) {
+        push_sep(&mut text);
+        text.push_str(&track.lang);
     }
     if !track.codec.is_empty() {
-        parts.push(track.codec.to_ascii_uppercase());
+        push_sep(&mut text);
+        for ch in track.codec.chars() {
+            text.push(ch.to_ascii_uppercase());
+        }
     }
-    if parts.is_empty() {
-        parts.push(match locale {
-            UiLocale::ZhHans => format!("轨道 {}", track.id),
-            UiLocale::En => format!("Track {}", track.id),
-        });
+    if text.is_empty() {
+        match locale {
+            UiLocale::ZhHans => {
+                let _ = write!(text, "轨道 {}", track.id);
+            }
+            UiLocale::En => {
+                let _ = write!(text, "Track {}", track.id);
+            }
+        }
     }
-    let mut text = parts.join(" · ");
     if track.external {
         text.push_str(locale.pick(" [外挂]", " [External]"));
     }
@@ -197,15 +219,19 @@ pub const fn sidebar_mode_heading(locale: UiLocale, mode: SidebarMode) -> &'stat
 }
 
 /// Localized hardware/software video decoding badge shown in titlebar metadata.
-pub fn hwdec_badge(locale: UiLocale, hwdec: &str) -> String {
+pub(crate) fn write_hwdec_badge(locale: UiLocale, hwdec: &str, out: &mut String) {
     if hwdec.is_empty() || hwdec == "no" {
-        locale.pick("软解", "SW").to_owned()
+        out.push_str(locale.pick("软解", "SW"));
     } else {
-        match locale {
-            UiLocale::ZhHans => format!("硬解 {hwdec}"),
-            UiLocale::En => format!("HW {hwdec}"),
-        }
+        out.push_str(locale.pick("硬解 ", "HW "));
+        out.push_str(hwdec);
     }
+}
+
+pub fn hwdec_badge(locale: UiLocale, hwdec: &str) -> String {
+    let mut out = String::with_capacity(hwdec.len() + 8);
+    write_hwdec_badge(locale, hwdec, &mut out);
+    out
 }
 
 /// Localized badge for audio-only media in titlebar metadata.

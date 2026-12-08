@@ -270,9 +270,7 @@ impl SourceRequests {
         if canonicalize_root {
             state.target.folder = page.folder_id.clone();
         }
-        state
-            .entries
-            .extend(page.entries.iter().map(|entry| entry.id.clone()));
+        state.entries.extend(seen_in_page);
         if let Some(cursor) = cursor {
             state.cursors.insert(cursor);
         }

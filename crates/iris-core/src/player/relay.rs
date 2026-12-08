@@ -11,6 +11,7 @@ use transfer::{
 };
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -144,6 +145,18 @@ struct Routes {
     key: LessSafeKey,
     nonce: AtomicU64,
     authority: SocketAddr,
+    authority_str: String,
+}
+
+fn format_aad(tag: &str, ext: &str, buf: &mut [u8; 24]) -> Option<usize> {
+    let total = tag.len() + 1 + ext.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..tag.len()].copy_from_slice(tag.as_bytes());
+    buf[tag.len()] = b':';
+    buf[tag.len() + 1..total].copy_from_slice(ext.as_bytes());
+    Some(total)
 }
 
 impl Routes {
@@ -158,11 +171,13 @@ impl Routes {
             key: LessSafeKey::new(key),
             nonce: AtomicU64::new(0),
             authority,
+            authority_str: authority.to_string(),
         })
     }
 
     fn seal(&self, url: &Url, kind: RouteKind, fallback_ext: &str) -> Result<String> {
-        ensure!(url.as_str().len() <= MAX_URL, "media URL exceeds limit");
+        let url_bytes = url.as_str().as_bytes();
+        ensure!(url_bytes.len() <= MAX_URL, "media URL exceeds limit");
         // FFmpeg checks the suffix of HLS segments. Expose only known format hints.
         let ext = match kind {
             RouteKind::Playlist => "m3u8",
@@ -188,20 +203,32 @@ impl Routes {
             .map_err(|_| anyhow!("exhausted playback resource identifiers"))?;
         let mut iv = [0; 12];
         iv[4..].copy_from_slice(&sequence.to_be_bytes());
-        let mut sealed = url.as_str().as_bytes().to_vec();
+        let mut sealed = Vec::with_capacity(url_bytes.len() + 16);
+        sealed.extend_from_slice(url_bytes);
+        let tag = kind.tag();
+        let mut aad_buf = [0u8; 24];
+        let aad_owned;
+        let aad_slice: &[u8] = if let Some(n) = format_aad(tag, ext, &mut aad_buf) {
+            &aad_buf[..n]
+        } else {
+            aad_owned = format!("{tag}:{ext}");
+            aad_owned.as_bytes()
+        };
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(iv),
-                Aad::from(format!("{}:{ext}", kind.tag()).as_bytes()),
+                Aad::from(aad_slice),
                 &mut sealed,
             )
             .map_err(|_| anyhow!("cannot authorize playback resource"))?;
-        Ok(format!(
-            "http://{}/{}/{sequence:x}/{}.{ext}",
-            self.authority,
-            kind.tag(),
-            URL_SAFE_NO_PAD.encode(sealed)
-        ))
+        let b64_len = sealed.len().div_ceil(3) * 4;
+        let mut out =
+            String::with_capacity(12 + self.authority_str.len() + 16 + b64_len + ext.len());
+        let _ = write!(out, "http://{}/{tag}/{sequence:x}/", self.authority_str);
+        URL_SAFE_NO_PAD.encode_string(&sealed, &mut out);
+        out.push('.');
+        out.push_str(ext);
+        Ok(out)
     }
 
     fn open(&self, path: &str) -> Result<(Url, RouteKind)> {
@@ -221,11 +248,19 @@ impl Routes {
         let mut iv = [0; 12];
         iv[4..].copy_from_slice(&u64::from_str_radix(sequence, 16)?.to_be_bytes());
         let mut bytes = URL_SAFE_NO_PAD.decode(payload)?;
+        let mut aad_buf = [0u8; 24];
+        let aad_owned;
+        let aad_slice: &[u8] = if let Some(n) = format_aad(tag, ext, &mut aad_buf) {
+            &aad_buf[..n]
+        } else {
+            aad_owned = format!("{tag}:{ext}");
+            aad_owned.as_bytes()
+        };
         let plain = self
             .key
             .open_in_place(
                 Nonce::assume_unique_for_key(iv),
-                Aad::from(format!("{tag}:{ext}").as_bytes()),
+                Aad::from(aad_slice),
                 &mut bytes,
             )
             .map_err(|_| anyhow!("invalid playback capability"))?;
@@ -499,8 +534,9 @@ impl Service {
                     _ => RelayError::BadGateway,
                 }
             })?;
-        let host = self.routes.authority.to_string();
-        let parsed = parse_http_request(&raw, &host).map_err(RelayError::Request)?;
+        let _ = socket.set_nodelay(true);
+        let parsed =
+            parse_http_request(&raw, &self.routes.authority_str).map_err(RelayError::Request)?;
         if let Some(value) = parsed.range
             && !valid_range(value)
         {
@@ -611,23 +647,25 @@ impl Service {
         };
         let chunked = method == "GET" && !response.headers.contains_key("content-length");
         *committed = true;
-        write!(
-            socket,
+        let mut head = String::with_capacity(256);
+        let _ = write!(
+            head,
             "HTTP/1.1 {} OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/octet-stream\r\n",
             response.status
-        )?;
+        );
         for name in ["content-length", "content-range", "accept-ranges"] {
             if playlist {
                 continue;
             }
             if let Some(value) = response.headers.get(name) {
-                write!(socket, "{name}: {value}\r\n")?;
+                let _ = write!(head, "{name}: {value}\r\n");
             }
         }
         if chunked {
-            socket.write_all(b"Transfer-Encoding: chunked\r\n")?;
+            head.push_str("Transfer-Encoding: chunked\r\n");
         }
-        socket.write_all(b"\r\n")?;
+        head.push_str("\r\n");
+        socket.write_all(head.as_bytes())?;
         if method == "GET" {
             // Switch to nonblocking writes with NO SO_SNDTIMEO before streaming
             // body bytes so long pauses or full demuxer caches never time out or

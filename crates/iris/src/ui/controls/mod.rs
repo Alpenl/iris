@@ -114,7 +114,7 @@ impl WindowShell {
         if !has_timeline {
             return base;
         }
-        let style = self.app.effective_chrome_style();
+        let style = self.effective_shell_config().chrome_style;
         if dock_uses_floating_timeline(style, pres.dock_floating, pres.floating_dock.capsule) {
             base + 20.
         } else if style == ResolvedChromeStyle::DualRow {
@@ -163,7 +163,7 @@ impl WindowShell {
             avail_w,
             self.settings().ui_font_scale,
             kind,
-            self.app.effective_chrome_style(),
+            self.effective_shell_config().chrome_style,
             self.dock_slot_occupancy(),
         )
     }
@@ -183,7 +183,7 @@ pub(in crate::ui) fn render_dock(
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
     let kind = m.playback_view().kind().unwrap_or(Kind::Video);
-    let style = m.app.effective_chrome_style();
+    let style = m.effective_shell_config().chrome_style;
     let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);

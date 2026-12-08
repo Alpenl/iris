@@ -289,15 +289,20 @@ impl WindowSession {
         self.client.confirm_origin(id, allow, insecure_auth)
     }
 
+    fn is_info_enabled(&self, info: &PluginInfo) -> bool {
+        info.enabled
+            && info.status == PluginStatus::Ready
+            && info
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.is_live() && self.ready.contains(&b.installed.installation_id))
+    }
+
     fn enabled(&self, id: &str) -> bool {
-        self.catalog.plugins.iter().any(|p| {
-            p.id == id
-                && p.enabled
-                && p.status == PluginStatus::Ready
-                && p.binding.as_ref().is_some_and(|b| {
-                    b.is_live() && self.ready.contains(&b.installed.installation_id)
-                })
-        })
+        self.catalog
+            .plugins
+            .iter()
+            .any(|p| p.id == id && self.is_info_enabled(p))
     }
 
     pub(super) fn binding(&self, id: &str) -> Option<&Arc<Binding>> {
@@ -474,11 +479,24 @@ impl WindowSession {
                 .extend(Self::sent(None, self.client.update_snapshot(snapshot.clone())).notices);
         }
         for info in &self.catalog.plugins {
-            if self.enabled(&info.id) {
-                report.notices.extend(
-                    Self::sent(Some(&info.id), self.client.send(&info.id, event.clone())).notices,
-                );
+            if !self.is_info_enabled(info) {
+                continue;
             }
+            let Some(binding) = info.binding.as_ref() else {
+                continue;
+            };
+            if binding.manifest.entry.is_none()
+                || !crate::runtime::accepts_broadcast(
+                    event,
+                    &binding.installed.grants,
+                    &binding.manifest.subscribe_events,
+                )
+            {
+                continue;
+            }
+            report.notices.extend(
+                Self::sent(Some(&info.id), self.client.send(&info.id, event.clone())).notices,
+            );
         }
         report
     }
@@ -540,16 +558,17 @@ impl WindowSession {
         self.catalog
             .plugins
             .iter()
-            .filter(|p| self.enabled(&p.id))
+            .filter(|p| self.is_info_enabled(p))
             .any(|p| {
                 p.binding.as_ref().is_some_and(|b| {
-                    [
-                        Capability::ReadState,
-                        Capability::UiOverlay,
-                        Capability::MediaEnhance,
-                    ]
-                    .iter()
-                    .any(|cap| b.installed.grants.contains(cap))
+                    b.manifest.entry.is_some()
+                        && [
+                            Capability::ReadState,
+                            Capability::UiOverlay,
+                            Capability::MediaEnhance,
+                        ]
+                        .iter()
+                        .any(|cap| b.installed.grants.contains(cap))
                 })
             })
     }
@@ -669,7 +688,7 @@ impl WindowSession {
         self.slots
             .iter()
             .filter(|(id, _)| self.enabled(id))
-            .flat_map(|(id, s)| s.statuses().into_iter().map(move |p| (id.as_str(), p)))
+            .flat_map(|(id, s)| s.statuses().iter().map(move |p| (id.as_str(), p)))
             .collect()
     }
 

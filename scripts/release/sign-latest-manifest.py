@@ -87,8 +87,10 @@ def sign_manifest(manifest: Path, private_key_pem: str, public_keys: list[bytes]
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(private_key_pem.strip() + "\n")
         sig_file = tmp / "message.sig"
-        signed = _openssl(openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(key_file), "-in", str(message), "-out", str(sig_file))
-        key_file.unlink()
+        try:
+            signed = _openssl(openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(key_file), "-in", str(message), "-out", str(sig_file))
+        finally:
+            key_file.unlink(missing_ok=True)
         if signed.returncode != 0:
             raise RuntimeError("openssl failed to sign latest.json: " + signed.stderr.decode(errors="replace").strip())
         signature = sig_file.read_bytes()

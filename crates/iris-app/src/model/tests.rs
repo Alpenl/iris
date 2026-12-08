@@ -1857,3 +1857,275 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     assert_eq!(reloaded.window_width, Some(1280.0));
     assert_eq!(reloaded.window_height, Some(800.0));
 }
+
+#[test]
+fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
+    use std::io::Write as _;
+
+    let dir = TempAppDir::new("preset-regression-fixes");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    // 1. Default workspace fallback name respects English locale.
+    app.set_system_locale_tag(Some("en-US".into()));
+    let _ = app
+        .switch_preset("cinema", Some((1280., 800.)), now)
+        .expect("switch to cinema");
+    let back_default = app
+        .switch_preset("default", Some((1280., 800.)), now)
+        .expect("switch back to default");
+    assert_eq!(back_default.active_preset_name, "Default Workspace");
+
+    // 2. Switching away from a cold-startup preset clears pending_startup_open_source so a late
+    //    plugin startup never hijacks the catalog.
+    app.workbench.pending_startup_open_source = Some(("vendor.late".into(), "feed".into()));
+    let _ = app
+        .switch_preset("study", Some((1280., 800.)), now)
+        .expect("switch to study");
+    assert!(app.workbench.pending_startup_open_source.is_none());
+
+    // Uninstalling a plugin also clears any pending_startup_open_source owned by that plugin.
+    app.workbench.pending_startup_open_source = Some(("vendor.late".into(), "feed".into()));
+    let _ = app.uninstall_plugin("vendor.late", false, now);
+    assert!(app.workbench.pending_startup_open_source.is_none());
+
+    // 3. Rejecting an unavailable preset theme falls back to a valid plugin baseline theme AND
+    //    `select_active_theme()` returns `Some(UiThemeSpec)` (preserving cached shell config too).
+    let make_zip = |manifest: &serde_json::Value, name: &str| {
+        let mut bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("plugin.json", opts).unwrap();
+            zip.write_all(manifest.to_string().as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    };
+    let base_theme_pkg = make_zip(
+        &serde_json::json!({
+            "id": "vendor.base-theme",
+            "name": "Base Theme",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": ["ui_theme"],
+            "theme": {
+                "name": "Base Theme",
+                "mode": "light",
+                "preferred_chrome_style": "floating",
+                "shell": {
+                    "titlebar": "overlay_hover",
+                    "dock": "floating_auto_hide"
+                }
+            }
+        }),
+        "base-theme.irisplugin",
+    );
+    let _ = app.review_plugin_package(base_theme_pkg);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = app.approve_host_consent();
+    while !app
+        .plugins()
+        .list()
+        .iter()
+        .any(|p| p.id == "vendor.base-theme" && p.status == iris_plugin_host::PluginStatus::Ready)
+        && Instant::now() < deadline
+    {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let _ = app
+        .switch_preset("default", Some((1280., 800.)), now)
+        .unwrap();
+    let _ = app
+        .set_theme_id("plugin:vendor.base-theme")
+        .expect("select plugin baseline theme");
+    assert!(app.active_plugin_theme().is_some());
+    assert_eq!(
+        app.effective_chrome_style(),
+        iris_core::settings::ResolvedChromeStyle::Floating
+    );
+    assert_eq!(
+        app.effective_sidebar_tabs_slice(),
+        app.effective_sidebar_tabs().as_slice()
+    );
+
+    // Install a plugin WITHOUT `ui_theme` permission so `select_theme` rejects it with
+    // `PermissionDenied`; switching to a preset referencing it and calling `select_active_theme()`
+    // must fall back to baseline `"plugin:vendor.base-theme"` AND return `Some(UiThemeSpec)`.
+    let denied_theme_pkg = make_zip(
+        &serde_json::json!({
+            "id": "vendor.no-theme-perm",
+            "name": "No Theme Perm",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": [],
+            "theme": { "name": "Unauthorized Theme" }
+        }),
+        "no-theme-perm.irisplugin",
+    );
+    let _ = app.review_plugin_package(denied_theme_pkg);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = app.approve_host_consent();
+    while !app.plugins().list().iter().any(|p| {
+        p.id == "vendor.no-theme-perm" && p.status == iris_plugin_host::PluginStatus::Ready
+    }) && Instant::now() < deadline
+    {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let bad_preset = iris_core::preset::WorkspacePreset {
+        id: "custom-denied-theme".into(),
+        name: "Denied Theme Preset".into(),
+        description: String::new(),
+        origin: iris_core::preset::PresetOrigin::Custom,
+        layout: Some(iris_core::preset::LayoutPatch {
+            theme_id: Some("plugin:vendor.no-theme-perm".into()),
+            ..Default::default()
+        }),
+        playback: None,
+        plugins: None,
+        open_source: None,
+    };
+    let bad_id = app.workbench.presets.save_custom(bad_preset).unwrap();
+    let _ = app
+        .switch_preset(&bad_id, Some((1280., 800.)), now)
+        .expect("switch to preset with denied theme");
+    let (resolved_id, resolved_spec, _) = app.select_active_theme();
+    assert_eq!(resolved_id, "plugin:vendor.base-theme");
+    assert_eq!(app.settings().theme_id, "plugin:vendor.base-theme");
+    assert!(
+        resolved_spec.is_some(),
+        "fallback to valid plugin baseline theme must return its UiThemeSpec"
+    );
+    assert_eq!(
+        app.effective_chrome_style(),
+        iris_core::settings::ResolvedChromeStyle::Floating
+    );
+
+    // 4. Switching to a preset with `enable_plugins` + `open_source` targeting a disabled plugin
+    //    defers cleanly into `pending_startup_open_source` instead of failing immediately.
+    let disabled_src_pkg = make_zip(
+        &serde_json::json!({
+            "id": "vendor.deferred-src",
+            "name": "Deferred Source",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": ["media_source"],
+            "presets": [{ "id": "src", "name": "Src" }]
+        }),
+        "deferred-src.irisplugin",
+    );
+    let _ = app.review_plugin_package(disabled_src_pkg);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = app.approve_host_consent();
+    while !app
+        .plugins()
+        .list()
+        .iter()
+        .any(|p| p.id == "vendor.deferred-src" && p.status == iris_plugin_host::PluginStatus::Ready)
+        && Instant::now() < deadline
+    {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.deferred-src"
+                && p.status == iris_plugin_host::PluginStatus::Ready),
+        "vendor.deferred-src must install cleanly"
+    );
+    let _ = app.toggle_plugin_enabled("vendor.deferred-src", false, now);
+    while app
+        .plugins()
+        .list()
+        .iter()
+        .any(|p| p.id == "vendor.deferred-src" && p.enabled)
+        && Instant::now() < deadline
+    {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let deferred_preset = iris_core::preset::WorkspacePreset {
+        id: "custom-deferred-src".into(),
+        name: "Deferred Source Preset".into(),
+        description: String::new(),
+        origin: iris_core::preset::PresetOrigin::Custom,
+        layout: None,
+        playback: None,
+        plugins: Some(iris_core::preset::PluginPatch {
+            enable_plugins: vec!["vendor.deferred-src".into()],
+            ..Default::default()
+        }),
+        open_source: Some(("vendor.deferred-src".into(), "drive".into())),
+    };
+    let def_id = app.workbench.presets.save_custom(deferred_preset).unwrap();
+    let def_out = app
+        .switch_preset(&def_id, Some((1280., 800.)), now)
+        .expect("switch to deferred-source preset");
+    assert_eq!(
+        app.workbench.pending_startup_open_source,
+        Some(("vendor.deferred-src".into(), "drive".into()))
+    );
+    assert!(
+        !def_out.plugin_outcome.effects.iter().any(|e| matches!(
+            e,
+            crate::plugins::PluginSideEffect::ShowToast { is_error: true, .. }
+        )),
+        "deferring open_source for a loading plugin must not emit an error toast"
+    );
+
+    // Calling `reconcile_plugin_presets` while the cached catalog still reports `Disabled`
+    // (before async `set_enabled(true)` completes) must NOT prematurely clear the deferred source.
+    assert!(
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.deferred-src"
+                && p.status == iris_plugin_host::PluginStatus::Disabled),
+        "cached catalog should still show Disabled immediately after async enable"
+    );
+    assert!(
+        app.reconcile_plugin_presets(Some((1280., 800.)), now)
+            .is_none()
+    );
+    assert_eq!(
+        app.workbench.pending_startup_open_source,
+        Some(("vendor.deferred-src".into(), "drive".into())),
+        "reconcile_plugin_presets must keep pending_startup_open_source armed while async enable is in flight"
+    );
+
+    // Explicitly disabling the plugin clears `wanted_enabled`, so `reconcile_plugin_presets` drops it.
+    let _ = app.toggle_plugin_enabled("vendor.deferred-src", false, now);
+    assert!(
+        app.reconcile_plugin_presets(Some((1280., 800.)), now)
+            .is_none()
+    );
+    assert!(app.workbench.pending_startup_open_source.is_none());
+
+    app.shutdown_plugins();
+}

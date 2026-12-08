@@ -1,7 +1,7 @@
 //! Single-owner source browsing, request correlation, URL resolver routing,
 //! plugin playlists, and stream variant metadata for [`super::PluginController`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -120,6 +120,12 @@ pub enum StreamReply {
 pub(super) struct BrowseState {
     pub view: Option<(String, Id)>,
     pub pages: Vec<Arc<AcceptedPage>>,
+    /// Monotonic revision bumped whenever `pages` is cleared or appended, enabling O(1)
+    /// catalog invalidation checks.
+    pub pages_rev: u64,
+    /// O(1) index from `(source_id, entry_id)` -> `(page_index, entry_index)` across `pages`,
+    /// preserving first-match semantics of linear page scans.
+    entry_index: HashMap<(String, String), (usize, usize)>,
     pub page_binding: Option<Arc<Binding>>,
     pub source_filters: Vec<SourceFilter>,
     pub filter_values: BTreeMap<String, String>,
@@ -228,6 +234,34 @@ impl BrowseState {
         })
     }
 
+    pub fn clear_pages(&mut self) {
+        if !self.pages.is_empty() || !self.entry_index.is_empty() {
+            self.pages.clear();
+            self.entry_index.clear();
+            self.pages_rev = self.pages_rev.wrapping_add(1);
+        }
+    }
+
+    pub fn push_page(&mut self, page: Arc<AcceptedPage>) {
+        let page_ix = self.pages.len();
+        let src_id = &page.page.source_id;
+        self.entry_index.reserve(page.page.entries.len());
+        for (entry_ix, entry) in page.page.entries.iter().enumerate() {
+            self.entry_index
+                .entry((src_id.clone(), entry.id.clone()))
+                .or_insert((page_ix, entry_ix));
+        }
+        self.pages.push(page);
+        self.pages_rev = self.pages_rev.wrapping_add(1);
+    }
+
+    pub fn find_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
+        let &(page_ix, entry_ix) = self
+            .entry_index
+            .get(&(source_id, entry_id) as &dyn PairKey)?;
+        self.pages.get(page_ix)?.page.entries.get(entry_ix)
+    }
+
     pub fn entries<'a>(&'a self, source_id: &'a str) -> impl Iterator<Item = &'a SourceEntry> {
         self.pages
             .iter()
@@ -244,13 +278,50 @@ impl BrowseState {
             let _ = window.close_view(&plugin, view);
         }
         self.cancel_browse(active_source);
-        self.pages.clear();
+        self.clear_pages();
         self.page_binding = None;
         self.source_filters.clear();
         self.filter_values.clear();
         let mut out = PluginBatchOutcome::default();
         out.effects.push(PluginSideEffect::ResetThumbnails);
         out
+    }
+}
+
+/// Zero-allocation composite `(&str, &str)` lookup key over `HashMap<(String, String), _>`.
+pub(super) trait PairKey {
+    fn as_pair(&self) -> (&str, &str);
+}
+
+impl PairKey for (String, String) {
+    fn as_pair(&self) -> (&str, &str) {
+        (self.0.as_str(), self.1.as_str())
+    }
+}
+
+impl PairKey for (&str, &str) {
+    fn as_pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PairKey + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn PairKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PairKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn PairKey + '_ {}
+
+impl std::hash::Hash for dyn PairKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_pair().hash(state);
     }
 }
 

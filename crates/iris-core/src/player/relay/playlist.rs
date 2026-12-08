@@ -1,7 +1,7 @@
 //! Strict RFC 8216 subset policy and sealed-URI rewriter for authenticated HLS manifests,
 //! backed by `iris_base::net::hls` syntax parsing.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, ensure};
 use url::Url;
@@ -9,7 +9,7 @@ use url::Url;
 use iris_base::net::hls::{
     AttributeOptions, HlsLine, HlsLineOptions, has_hls_magic, parse_attributes, parse_lines,
 };
-use iris_base::net::http_client::validate_stream_url;
+use iris_base::net::http_client::validate_parsed_stream_url;
 
 use super::{RouteKind, Routes};
 
@@ -30,7 +30,7 @@ fn rewrite_playlist_inner(
     mut extracted: Option<&mut Vec<String>>,
 ) -> Result<String> {
     let lines = parse_lines(input, HlsLineOptions::CORE_REWRITE).map_err(|e| anyhow!(e))?;
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().saturating_mul(2).min(MAX_REWRITTEN_PLAYLIST));
     out.push_str("#EXTM3U\n");
     ensure!(
         out.len() <= MAX_REWRITTEN_PLAYLIST,
@@ -38,7 +38,7 @@ fn rewrite_playlist_inner(
     );
 
     let mut variant = false;
-    let mut rewritten = BTreeMap::new();
+    let mut cache = PlaylistCache::default();
     for item in lines {
         let line = item.map_err(|e| anyhow!(e))?;
         let before = out.len();
@@ -90,7 +90,7 @@ fn rewrite_playlist_inner(
                                 attrs,
                                 base,
                                 routes,
-                                &mut rewritten,
+                                &mut cache,
                                 &mut out,
                                 extracted.as_deref_mut(),
                             )?;
@@ -104,16 +104,20 @@ fn rewrite_playlist_inner(
                 }
             }
             HlsLine::Uri(reference) => {
-                let url = validate_stream_url(base.join(reference)?.as_str())?;
-                if let Some(sink) = extracted.as_deref_mut() {
-                    sink.push(url.as_str().to_owned());
-                }
                 let (kind, ext) = if variant {
                     (RouteKind::Playlist, "m3u8")
                 } else {
                     (RouteKind::Media, "ts")
                 };
-                rewrite_uri(url, kind, ext, routes, &mut rewritten, &mut out)?;
+                cache.rewrite_reference(
+                    reference,
+                    kind,
+                    ext,
+                    base,
+                    routes,
+                    &mut out,
+                    extracted.as_deref_mut(),
+                )?;
                 variant = false;
             }
         }
@@ -149,36 +153,62 @@ pub mod fuzz_hls {
     }
 }
 
-type RewrittenUris = BTreeMap<(Url, &'static str, &'static str), String>;
+#[derive(Default)]
+struct PlaylistCache<'a> {
+    by_ref: HashMap<(&'a str, &'static str, &'static str), usize>,
+    by_url: HashMap<(Url, &'static str, &'static str), usize>,
+    entries: Vec<(String, String)>,
+}
 
-fn rewrite_uri(
-    url: Url,
-    kind: RouteKind,
-    extension: &'static str,
-    routes: &Routes,
-    rewritten: &mut RewrittenUris,
-    out: &mut String,
-) -> Result<()> {
-    // Byte ranges and keys can reference the same representation more than once.
-    use std::collections::btree_map::Entry;
-    let local = match rewritten.entry((url, kind.tag(), extension)) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
-            let local = routes.seal(&entry.key().0, kind, extension)?;
-            entry.insert(local)
+impl<'a> PlaylistCache<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_reference(
+        &mut self,
+        reference: &'a str,
+        kind: RouteKind,
+        extension: &'static str,
+        base: &Url,
+        routes: &Routes,
+        out: &mut String,
+        extracted: Option<&mut Vec<String>>,
+    ) -> Result<()> {
+        let tag = kind.tag();
+        if let Some(&idx) = self.by_ref.get(&(reference, tag, extension)) {
+            let (url_str, local) = &self.entries[idx];
+            if let Some(sink) = extracted {
+                sink.push(url_str.clone());
+            }
+            out.push_str(local);
+            return Ok(());
         }
-    };
-    out.push_str(local);
-    Ok(())
+        let url = validate_parsed_stream_url(base.join(reference)?)?;
+        let idx = if let Some(&existing) = self.by_url.get(&(url.clone(), tag, extension)) {
+            existing
+        } else {
+            let local = routes.seal(&url, kind, extension)?;
+            let url_str = url.as_str().to_owned();
+            let idx = self.entries.len();
+            self.entries.push((url_str, local));
+            self.by_url.insert((url, tag, extension), idx);
+            idx
+        };
+        self.by_ref.insert((reference, tag, extension), idx);
+        let (url_str, local) = &self.entries[idx];
+        if let Some(sink) = extracted {
+            sink.push(url_str.clone());
+        }
+        out.push_str(local);
+        Ok(())
+    }
 }
 
 /// Rewrite complete URI attributes using `iris_base::net::hls::parse_attributes` (RFC 8216 §4.2).
-fn rewrite_attributes(
+fn rewrite_attributes<'a>(
     tag: &str,
-    attrs: &str,
+    attrs: &'a str,
     base: &Url,
     routes: &Routes,
-    rewritten: &mut RewrittenUris,
+    cache: &mut PlaylistCache<'a>,
     out: &mut String,
     mut extracted: Option<&mut Vec<String>>,
 ) -> Result<()> {
@@ -197,10 +227,6 @@ fn rewrite_attributes(
                 attr.quoted && !attr.value.is_empty(),
                 "invalid HLS URI attribute"
             );
-            let url = validate_stream_url(base.join(attr.value)?.as_str())?;
-            if let Some(sink) = extracted.as_deref_mut() {
-                sink.push(url.as_str().to_owned());
-            }
             let (kind, fallback) = match tag {
                 "#EXT-X-MEDIA"
                 | "#EXT-X-I-FRAME-STREAM-INF"
@@ -210,7 +236,15 @@ fn rewrite_attributes(
                 "#EXT-X-MAP" => (RouteKind::Media, "mp4"),
                 _ => (RouteKind::Media, "ts"),
             };
-            rewrite_uri(url, kind, fallback, routes, rewritten, out)?;
+            cache.rewrite_reference(
+                attr.value,
+                kind,
+                fallback,
+                base,
+                routes,
+                out,
+                extracted.as_deref_mut(),
+            )?;
         } else {
             out.push_str(attr.value);
         }

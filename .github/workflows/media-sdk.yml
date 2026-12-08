@@ -14,27 +14,35 @@ on:
       force_source_build:
         type: boolean
         default: false
+      skip:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Skip media SDK preparation
+        if: inputs.skip
+        run: echo "Media SDK preparation skipped by caller."
+      - if: '!inputs.skip'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
       - name: Cache Windows test runtime
-        if: inputs.test_runtime_only && !inputs.force_source_build
+        if: '!inputs.skip && inputs.test_runtime_only && !inputs.force_source_build'
         id: cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/media-sdk.tar.gz
           key: iris-test-media-v2-${{ inputs.target }}-${{ hashFiles('scripts/release/build-media.py', 'scripts/release/sources.lock.json', 'scripts/release/media-sdk-prebuilt.lock.json', '.github/workflows/media-sdk.yml') }}
+      - if: '!inputs.skip && (!inputs.test_runtime_only || steps.cache.outputs.cache-hit != ''true'' || inputs.force_source_build)'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
       - name: Reuse checksum-pinned prebuilt media SDK when recipe is unchanged
-        if: (!inputs.test_runtime_only || steps.cache.outputs.cache-hit != 'true') && !inputs.force_source_build
+        if: '!inputs.skip && (!inputs.test_runtime_only || steps.cache.outputs.cache-hit != ''true'') && !inputs.force_source_build'
         id: prebuilt
         shell: bash
         env:
@@ -53,7 +61,7 @@ jobs:
           fi
           python -B scripts/release/fetch-media-sdk.py "${ARGS[@]}"
       - name: Build source-locked media runtime
-        if: (inputs.force_source_build || steps.prebuilt.outputs.reused != 'true') && (!inputs.test_runtime_only || steps.cache.outputs.cache-hit != 'true')
+        if: '!inputs.skip && (inputs.force_source_build || steps.prebuilt.outputs.reused != ''true'') && (!inputs.test_runtime_only || steps.cache.outputs.cache-hit != ''true'')'
         shell: bash
         env:
           TARGET: ${{ inputs.target }}
@@ -63,25 +71,32 @@ jobs:
           python -m pip install meson==1.7.0 cmake==3.31.6 ninja==1.11.1.3
           if [[ "$RUNNER_OS" == Linux ]]; then
             sudo apt-get update
-            sudo apt-get install -y make pkg-config nasm clang
+            sudo apt-get install -y make pkg-config nasm clang pigz
           else
             command -v pkg-config >/dev/null || brew install pkgconf
             command -v nasm >/dev/null || brew install nasm
           fi
-          python scripts/release/build-media.py --target "$TARGET" --work "$RUNNER_TEMP/media-work" --output "$RUNNER_TEMP/media-sdk" --jobs 3
-          if [[ "$TEST_ONLY" == true ]]; then
-            tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/media-sdk.tar.gz" media-sdk/prefix/bin media-sdk/prefix/lib/mpv.lib
-          else
-            tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/media-sdk.tar.gz" media-sdk
+          JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+          python scripts/release/build-media.py --target "$TARGET" --work "$RUNNER_TEMP/media-work" --output "$RUNNER_TEMP/media-sdk" --jobs "$JOBS"
+          TAR_COMPRESS=(-czf)
+          if command -v pigz >/dev/null 2>&1; then
+            TAR_COMPRESS=(-I "pigz -6" -cf)
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          if [[ "$TEST_ONLY" == true ]]; then
+            tar -C "$RUNNER_TEMP" "${TAR_COMPRESS[@]}" "$RUNNER_TEMP/media-sdk.tar.gz" media-sdk/prefix/bin media-sdk/prefix/lib/mpv.lib
+          else
+            tar -C "$RUNNER_TEMP" "${TAR_COMPRESS[@]}" "$RUNNER_TEMP/media-sdk.tar.gz" media-sdk
+          fi
+      - if: '!inputs.skip'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: media-sdk-${{ inputs.target }}
           path: ${{ runner.temp }}/media-sdk.tar.gz
           if-no-files-found: error
+          compression-level: 0
           retention-days: ${{ inputs.test_runtime_only && 1 || 14 }}
       - name: Preserve failed configure diagnostics
-        if: failure()
+        if: '!inputs.skip && failure()'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: media-failure-${{ inputs.target }}

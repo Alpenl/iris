@@ -110,6 +110,16 @@ pub(super) struct QueueEventDigest {
     pub order: QueueOrder,
 }
 
+/// Lightweight non-allocating summary of the active plugin theme's layout/mode hints,
+/// kept in sync with [`WindowSession`] so hot-path shell/chrome queries never clone
+/// [`UiThemeSpec`] (with its 26 color/font strings and up to 128 SVG icon documents).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ActiveThemeSummary {
+    pub mode: Option<iris_api::ThemeMode>,
+    pub preferred_chrome_style: Option<iris_api::ChromeStyle>,
+    pub shell: Option<iris_api::UiShellSpec>,
+}
+
 /// Single authoritative owner of plugin orchestration state across an application window.
 pub struct PluginController {
     host: PluginHost,
@@ -126,7 +136,12 @@ pub struct PluginController {
     github: GithubPluginOrchestrator,
     directory: PluginDirectoryState,
     workspace_meta: WorkspaceSnapshotMeta,
+    selected_theme_plugin: Option<String>,
+    cached_theme_summary: Option<(Arc<iris_plugin_host::Binding>, ActiveThemeSummary)>,
+    cached_sidebar_bindings: Vec<Arc<iris_plugin_host::Binding>>,
+    cached_state_listener_bindings: Vec<Arc<iris_plugin_host::Binding>>,
     last_state_snapshot: Option<PlaybackSnapshot>,
+    last_state_media_uri: Option<iris_core::media_uri::MediaUri>,
     last_workspace_event: Option<WorkspaceEventDigest>,
     last_queue_event: Option<QueueEventDigest>,
     locale: UiLocale,
@@ -146,34 +161,38 @@ impl PluginController {
         if window.active_modal().is_some() {
             modal.mark_focus_pending();
         }
-        (
-            Self {
-                host,
-                window,
-                last_tick: now,
-                deferred,
-                deferred_preset_activation: None,
-                browse: BrowseState::default(),
-                stream: StreamPlaybackState::default(),
-                consent: HostConsentState::default(),
-                modal,
-                overlay_frame: None,
-                annotations: AnnotationJobState::default(),
-                github: GithubPluginOrchestrator::default(),
-                directory: PluginDirectoryState::default(),
-                workspace_meta: WorkspaceSnapshotMeta {
-                    locale: "zh-hans".into(),
-                    theme_mode: "dark".into(),
-                    active_theme_id: theme_id.to_owned(),
-                    ..WorkspaceSnapshotMeta::default()
-                },
-                last_state_snapshot: None,
-                last_workspace_event: None,
-                last_queue_event: None,
-                locale: UiLocale::default(),
+        let mut ctrl = Self {
+            host,
+            window,
+            last_tick: now,
+            deferred,
+            deferred_preset_activation: None,
+            browse: BrowseState::default(),
+            stream: StreamPlaybackState::default(),
+            consent: HostConsentState::default(),
+            modal,
+            overlay_frame: None,
+            annotations: AnnotationJobState::default(),
+            github: GithubPluginOrchestrator::default(),
+            directory: PluginDirectoryState::default(),
+            workspace_meta: WorkspaceSnapshotMeta {
+                locale: "zh-hans".into(),
+                theme_mode: "dark".into(),
+                active_theme_id: theme_id.to_owned(),
+                ..WorkspaceSnapshotMeta::default()
             },
-            wake_rx,
-        )
+            selected_theme_plugin: theme_id.strip_prefix("plugin:").map(str::to_owned),
+            cached_theme_summary: None,
+            cached_sidebar_bindings: Vec::new(),
+            cached_state_listener_bindings: Vec::new(),
+            last_state_snapshot: None,
+            last_state_media_uri: None,
+            last_workspace_event: None,
+            last_queue_event: None,
+            locale: UiLocale::default(),
+        };
+        ctrl.refresh_window_slot_cache();
+        (ctrl, wake_rx)
     }
 
     pub fn set_locale(&mut self, locale: UiLocale) {
@@ -212,7 +231,88 @@ impl PluginController {
     }
 
     pub fn has_state_listeners(&self) -> bool {
-        self.window.has_state_listeners()
+        self.cached_state_listener_bindings
+            .iter()
+            .any(|b| b.is_live())
+    }
+
+    pub(crate) fn has_sidebar_panels(&self) -> bool {
+        self.cached_sidebar_bindings.iter().any(|b| b.is_live())
+    }
+
+    pub(crate) fn active_theme_summary(&self) -> Option<&ActiveThemeSummary> {
+        self.cached_theme_summary
+            .as_ref()
+            .and_then(|(b, s)| b.is_live().then_some(s))
+    }
+
+    pub(super) fn refresh_theme_summary(&mut self) {
+        self.cached_theme_summary = self.selected_theme_plugin.as_deref().and_then(|pid| {
+            let binding = self
+                .window
+                .list()
+                .iter()
+                .find(|p| p.id == pid)
+                .and_then(|p| p.binding.as_ref())
+                .filter(|b| b.is_live())?
+                .clone();
+            let t = self.window.active_theme()?;
+            Some((
+                binding,
+                ActiveThemeSummary {
+                    mode: t.mode,
+                    preferred_chrome_style: t.preferred_chrome_style,
+                    shell: t.shell,
+                },
+            ))
+        });
+    }
+
+    pub(super) fn refresh_sidebar_presence(&mut self) {
+        self.cached_sidebar_bindings.clear();
+        let panels = self.window.sidebar_panels();
+        if panels.is_empty() {
+            return;
+        }
+        for (pid, _) in panels {
+            if let Some(binding) = self
+                .window
+                .list()
+                .iter()
+                .find(|p| p.id == pid)
+                .and_then(|p| p.binding.as_ref())
+                .filter(|b| b.is_live())
+            {
+                self.cached_sidebar_bindings.push(binding.clone());
+            }
+        }
+    }
+
+    pub(super) fn refresh_state_listeners(&mut self) {
+        self.cached_state_listener_bindings.clear();
+        if !self.window.has_state_listeners() {
+            return;
+        }
+        for p in self.window.list() {
+            if p.enabled
+                && p.status == iris_plugin_host::PluginStatus::Ready
+                && self.window.is_ready(&p.id)
+                && let Some(b) = p.binding.as_ref().filter(|b| {
+                    b.is_live()
+                        && (b.installed.grants.contains(&Capability::ReadState)
+                            || b.installed.grants.contains(&Capability::UiOverlay)
+                            || b.installed.grants.contains(&Capability::MediaEnhance))
+                })
+            {
+                self.cached_state_listener_bindings.push(b.clone());
+            }
+        }
+    }
+
+    pub(super) fn refresh_window_slot_cache(&mut self) {
+        self.refresh_theme_summary();
+        self.refresh_sidebar_presence();
+        self.refresh_state_listeners();
     }
 
     pub fn source_providers(&self) -> Vec<(String, SourceProviderSpec)> {
@@ -230,6 +330,21 @@ impl PluginController {
     /// Returns all sanitized, capability-enforced workspace presets contributed by enabled plugins.
     pub fn plugin_presets(&self) -> Vec<iris_core::preset::WorkspacePreset> {
         presets::plugin_presets_as_workspace(&self.window)
+    }
+
+    pub(crate) fn find_plugin_preset(
+        &self,
+        full_id: &str,
+    ) -> Option<iris_core::preset::WorkspacePreset> {
+        presets::find_plugin_preset(&self.window, full_id)
+    }
+
+    pub(crate) fn find_plugin_preset_name(&self, full_id: &str) -> Option<String> {
+        presets::find_plugin_preset_name(&self.window, full_id)
+    }
+
+    pub(crate) fn plugin_preset_ids(&self) -> Vec<String> {
+        presets::plugin_preset_ids(&self.window)
     }
 
     /// Raw manifest/runtime preset specifications contributed by `plugin_id` (if enabled).
@@ -272,8 +387,29 @@ impl PluginController {
 
     pub fn select_theme(&mut self, theme_id: &str) -> Result<Option<UiThemeSpec>, ErrorCode> {
         let desired = theme_id.strip_prefix("plugin:").map(str::to_owned);
-        self.window.select_theme(desired)?;
-        Ok(self.window.active_theme())
+        self.window.select_theme(desired.clone())?;
+        self.selected_theme_plugin = desired;
+        let active = self.window.active_theme();
+        self.cached_theme_summary = active.as_ref().and_then(|t| {
+            let pid = self.selected_theme_plugin.as_deref()?;
+            let binding = self
+                .window
+                .list()
+                .iter()
+                .find(|p| p.id == pid)
+                .and_then(|p| p.binding.as_ref())
+                .filter(|b| b.is_live())?
+                .clone();
+            Some((
+                binding,
+                ActiveThemeSummary {
+                    mode: t.mode,
+                    preferred_chrome_style: t.preferred_chrome_style,
+                    shell: t.shell.clone(),
+                },
+            ))
+        });
+        Ok(active)
     }
 
     pub fn selectable_plugin_themes(&self) -> Vec<PluginThemeOption> {
@@ -362,6 +498,10 @@ impl PluginController {
         self.browse.entries(source_id)
     }
 
+    pub(crate) fn browse_pages_rev(&self) -> u64 {
+        self.browse.pages_rev
+    }
+
     /// Looks up a cached `SourceEntry` strictly scoped to `plugin_id`'s active browse view
     /// so cross-plugin entries sharing `source_id`/`entry_id` never bleed metadata or actions.
     pub fn source_entry_for_plugin(
@@ -378,12 +518,7 @@ impl PluginController {
         {
             return None;
         }
-        self.browse
-            .pages
-            .iter()
-            .filter(|p| p.page.source_id == source_id)
-            .flat_map(|p| &p.page.entries)
-            .find(|e| e.id == entry_id)
+        self.browse.find_entry(source_id, entry_id)
     }
 
     pub fn source_filters(&self) -> &[SourceFilter] {
@@ -459,12 +594,38 @@ impl PluginController {
         self.workspace_meta.fullscreen = fullscreen;
     }
 
-    pub(crate) fn window_fullscreen(&self) -> bool {
-        self.workspace_meta.fullscreen
+    pub(crate) fn workspace_meta_mut(&mut self) -> &mut WorkspaceSnapshotMeta {
+        &mut self.workspace_meta
     }
 
-    pub(crate) fn sync_workspace_meta(&mut self, meta: WorkspaceSnapshotMeta) {
-        self.workspace_meta = meta;
+    pub(crate) fn is_tick_due(&self, now: Instant) -> bool {
+        self.has_state_listeners()
+            && now.saturating_duration_since(self.last_tick) >= TICK_MIN_INTERVAL
+    }
+
+    pub(crate) fn is_workspace_event_dirty(&self) -> bool {
+        self.last_workspace_event.as_ref().is_none_or(|prev| {
+            prev.fullscreen != self.workspace_meta.fullscreen
+                || prev.always_on_top != self.workspace_meta.always_on_top
+                || prev.sidebar_open != self.workspace_meta.sidebar_open
+                || prev.sidebar_mode != self.workspace_meta.sidebar_mode
+                || prev.locale != self.workspace_meta.locale
+                || prev.theme_mode != self.workspace_meta.theme_mode
+                || prev.active_theme_id != self.workspace_meta.active_theme_id
+        })
+    }
+
+    pub(crate) fn is_queue_event_dirty(&self) -> bool {
+        self.last_queue_event.as_ref().is_none_or(|prev| {
+            prev.len != self.workspace_meta.queue_len
+                || prev.current_index != self.workspace_meta.queue_index
+                || prev.order != self.workspace_meta.queue_order
+        })
+    }
+
+    pub(super) fn clear_last_state_snapshot(&mut self) {
+        self.last_state_snapshot = None;
+        self.last_state_media_uri = None;
     }
 
     pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
@@ -637,7 +798,7 @@ impl PluginController {
     /// timed overlays while preserving context-scoped `Origin` consent prompts.
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
         self.annotations.cancel_in_flight();
-        self.last_state_snapshot = None;
+        self.clear_last_state_snapshot();
         let mut out = PluginBatchOutcome::default();
         match self.window.advance_media() {
             Ok(()) => {

@@ -124,19 +124,36 @@ pub(super) fn is_bidi_or_control(c: char) -> bool {
         )
 }
 
-/// Sanitizes a subtitle font family name: strips control and Unicode bidi characters,
-/// trims whitespace, and truncates safely on UTF-8 boundaries to `MAX_SUB_FONT_LEN` bytes.
-pub fn sanitize_sub_font(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|&c| !is_bidi_or_control(c)).collect();
-    let trimmed = cleaned.trim();
-    let mut out = String::with_capacity(trimmed.len().min(MAX_SUB_FONT_LEN));
-    for ch in trimmed.chars() {
-        if out.len() + ch.len_utf8() > MAX_SUB_FONT_LEN {
+/// Strips control and Unicode bidi characters, trims outer whitespace, and truncates safely
+/// on UTF-8 boundaries to `max_bytes` bytes (with trailing whitespace re-trimmed).
+pub(crate) fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
+    if raw.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        let trimmed = raw.trim();
+        let end = trimmed.len().min(max_bytes);
+        return trimmed[..end].trim_end().to_owned();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if is_bidi_or_control(ch) {
+            continue;
+        }
+        if out.is_empty() && ch.is_whitespace() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
             break;
         }
         out.push(ch);
     }
-    out.trim_end().to_owned()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
+}
+
+/// Sanitizes a subtitle font family name: strips control and Unicode bidi characters,
+/// trims whitespace, and truncates safely on UTF-8 boundaries to `MAX_SUB_FONT_LEN` bytes.
+pub fn sanitize_sub_font(raw: &str) -> String {
+    sanitize_bounded_text(raw, MAX_SUB_FONT_LEN)
 }
 
 pub(super) fn parse_bool(v: &str) -> Option<bool> {

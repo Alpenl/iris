@@ -98,6 +98,8 @@ pub(super) fn known_screenshot_dir() -> Option<PathBuf> {
 
 pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
 
+pub(crate) fn mark_app_menus_dirty() {}
+
 pub(crate) fn sync_app_menus() {}
 
 /// Returns whether the live Win32 cursor currently lies within `window`'s visible client

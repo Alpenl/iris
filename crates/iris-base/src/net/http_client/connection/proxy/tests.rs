@@ -677,7 +677,7 @@ fn os_proxy_probe_singleflight_deduplicates_concurrent_cache_misses() {
     }
     for h in handles {
         let snap = h.join().unwrap();
-        assert_eq!(snap.http.unwrap().port, 80);
+        assert_eq!(snap.http.as_ref().unwrap().port, 80);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -752,5 +752,76 @@ fn plain_http_falls_back_to_absolute_uri_proxy_forwarding_when_connect_is_reject
     let mut body = Vec::new();
     stream.body().read_to_end(&mut body).unwrap();
     assert_eq!(body, b"HELLO");
+    server.join().unwrap();
+}
+
+#[test]
+fn scutil_ipv6_literal_proxy_is_bracketed_and_parsed() {
+    let scutil = "\
+<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : ::1
+  HTTPPort : 7890
+  HTTPSEnable : 1
+  HTTPSProxy : fd00::1
+  HTTPSPort : 8443
+  SOCKSEnable : 1
+  SOCKSProxy : ::1
+  SOCKSPort : 7891
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+}
+";
+    let snap = super::os_probe::parse_macos_scutil_output(scutil);
+    let http = snap.http.expect("IPv6 HTTP proxy");
+    assert_eq!(http.host, "::1");
+    assert_eq!(http.port, 7890);
+    let https = snap.https.expect("IPv6 HTTPS proxy");
+    assert_eq!(https.host, "fd00::1");
+    assert_eq!(https.port, 8443);
+    let socks = snap.socks.expect("IPv6 SOCKS5 proxy");
+    assert_eq!(socks.proto, ProxyProto::Socks5);
+    assert_eq!(socks.host, "::1");
+    assert_eq!(socks.port, 7891);
+    assert_eq!(snap.no_proxy, "*.local,169.254/16");
+}
+
+#[test]
+fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut greeting = [0u8; 4];
+        sock.read_exact(&mut greeting).unwrap();
+        sock.write_all(&[0x05, 0x02]).unwrap();
+        let mut auth_pkt = [0u8; 10];
+        sock.read_exact(&mut auth_pkt).unwrap();
+        // Wrong RFC 1929 version byte (0x05 instead of 0x01) even with status 0x00 must fail.
+        sock.write_all(&[0x05, 0x00]).unwrap();
+    });
+    let ep = parse_proxy_endpoint(&format!(
+        "socks5h://iris:key@127.0.0.1:{}",
+        proxy_addr.port()
+    ))
+    .unwrap();
+    let cancel = HttpCancel::default();
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    let scope = NetworkScope::new(Url::parse("https://example.com/").unwrap());
+    assert!(
+        connect_via_proxy(
+            &ep,
+            "example.com",
+            443,
+            Duration::from_secs(5),
+            &cancel,
+            deadline,
+            deadline,
+            &scope,
+        )
+        .is_err()
+    );
     server.join().unwrap();
 }

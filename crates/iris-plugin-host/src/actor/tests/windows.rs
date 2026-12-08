@@ -434,11 +434,17 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
         shared.current_context_generation(Some(Id(1)), gen0),
         Some(gen_next_media)
     );
+    // Context-deliverable slot commands (including SetPresets) survive media/seek advance.
+    let set_presets = [HostCommand::SetPresets {
+        presets: Vec::new(),
+    }];
+    assert!(shared.is_update_deliverable(Some(Id(1)), gen0, &set_presets));
 
-    // Context advance cancels ctx_io.
+    // Context advance cancels ctx_io and blocks stale SetPresets delivery.
     shared.advance_window(Id(1), gen_next_context).unwrap();
     assert!(ctx_io.cancel.is_cancelled());
     assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
+    assert!(!shared.is_update_deliverable(Some(Id(1)), gen0, &set_presets));
 
     // CopyToClipboard is allowed ONLY when user_initiated is true.
     let copy_cmd = [HostCommand::CopyToClipboard {
@@ -483,4 +489,31 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
         })
     ));
     shared.stop();
+}
+
+#[test]
+fn wrap_window_event_matches_typed_host_event_wire_format() {
+    use iris_api::v2::HostEvent;
+    let window = Id(42);
+    let generation = Generation {
+        media: Id(7),
+        seek: Id(3),
+        context: Id(11),
+    };
+    let inner = HostEvent::<serde_json::Value>::Tick {
+        generation,
+        position: 12.5,
+        duration: 120.0,
+        paused: false,
+    };
+    let body_bytes = serde_json::to_vec(&inner).unwrap();
+    let wrapped = crate::actor::wrap_window_event(window, generation, &body_bytes).unwrap();
+    let decoded: HostEvent<serde_json::Value> = serde_json::from_slice(&wrapped).unwrap();
+    let expected: serde_json::Value = serde_json::to_value(&HostEvent::Window {
+        window,
+        generation,
+        body: Box::new(inner),
+    })
+    .unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
 }
