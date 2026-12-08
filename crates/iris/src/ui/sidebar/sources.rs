@@ -130,23 +130,9 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     let loc = m.ui_locale();
     let collapsed = m.catalog_ui.recent_history_collapsed;
     let store = m.catalog().store();
-    let cur_uri = m.playback_view().current_media_uri();
-    let confirm_clear = m.is_confirming("clear-recent");
-    let confirm_prune = m.is_confirming("prune-missing");
-    let recents: Vec<(MediaUri, Option<String>, String, Option<f32>)> = store
-        .recent()
-        .iter()
-        .take(20)
-        .map(|uri| {
-            (
-                uri.clone(),
-                store.recent_title(uri).map(str::to_owned),
-                store.recent_display_name(uri),
-                store.progress_ratio(uri),
-            )
-        })
-        .collect();
-    let count = recents.len();
+    let count = store.recent().len().min(20);
+    let confirm_clear = !collapsed && count > 0 && m.is_confirming("clear-recent");
+    let confirm_prune = !collapsed && count > 0 && m.is_confirming("prune-missing");
 
     let header = div()
         .w_full()
@@ -274,7 +260,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     if collapsed {
         return sec;
     }
-    if recents.is_empty() {
+    if count == 0 {
         return sec.child(
             div()
                 .px(px(2.))
@@ -286,6 +272,21 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 )),
         );
     }
+
+    let cur_uri = m.playback_view().current_media_uri();
+    let recents: Vec<(MediaUri, Option<String>, String, Option<f32>)> = store
+        .recent()
+        .iter()
+        .take(20)
+        .map(|uri| {
+            (
+                uri.clone(),
+                store.recent_title(uri).map(str::to_owned),
+                store.recent_display_name(uri),
+                store.progress_ratio(uri),
+            )
+        })
+        .collect();
 
     let mono_font = ThemeFonts::of(cx).mono;
     let hovered_ix = m.catalog_ui.hovered_recent_row.filter(|&ix| ix < count);
@@ -437,8 +438,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 .when(!is_current, |d| d.hover(|s| s.bg(t.hover)))
                 .on_hover(model_listener(model, move |this, hovered: &bool, _, cx| {
                     if *hovered {
-                        this.catalog_ui.hovered_recent_row = Some(i);
-                        this.notify_ui(cx);
+                        if this.catalog_ui.hovered_recent_row != Some(i) {
+                            this.catalog_ui.hovered_recent_row = Some(i);
+                            this.notify_ui(cx);
+                        }
                     } else if this.catalog_ui.hovered_recent_row == Some(i) {
                         this.catalog_ui.hovered_recent_row = None;
                         this.notify_ui(cx);
@@ -526,7 +529,7 @@ fn bookmarks_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> D
         cx,
     )
     .children(bookmarks.into_iter().enumerate().map(|(i, bm)| {
-        let confirming = m.is_confirming(&format!("rm-bm:{}", bm.id));
+        let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
         let glyph = match &bm.uri {
             MediaUri::Local(_) => Icon::Folder,
             MediaUri::Plugin {
@@ -729,7 +732,7 @@ fn source_row(
     cx: &App,
 ) -> Stateful<Div> {
     let loc = m.ui_locale();
-    let rm_confirming = m.is_confirming(&format!("rm-src:{pid}:{}", desc.id));
+    let rm_confirming = m.is_confirming_parts(&["rm-src:", pid, ":", &desc.id]);
     let glyph = super::super::plugin_runtime::source_icon_for_name(desc.icon.as_deref());
     let mono_font = ThemeFonts::of(cx).mono;
     let pid_browse = pid.to_string();

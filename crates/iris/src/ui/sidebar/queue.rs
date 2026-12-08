@@ -336,7 +336,7 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let item_count = m.catalog().queue().len();
-    let has_catalog = m.catalog().items().iter().any(|item| !item.is_folder());
+    let has_catalog = m.catalog().playable_count() > 0;
     let confirm_clear_queue = m.is_confirming("clear-queue");
     let (order_label, _, order_active) = queue_order_meta(loc, m.catalog().queue().order());
 
@@ -567,7 +567,7 @@ pub(super) fn render_sidebar_queue(
             )
         })
         .child(if item_count == 0 {
-            let has_catalog = m.catalog().items().iter().any(|item| !item.is_folder());
+            let has_catalog = m.catalog().playable_count() > 0;
             let cta = hstack(6.)
                 .flex_wrap()
                 .justify_center()
@@ -783,8 +783,10 @@ pub(super) fn render_sidebar_queue(
                                     &model,
                                     move |this, hovered: &bool, _, cx| {
                                         if *hovered {
-                                            this.catalog_ui.hovered_queue_row = Some(ix);
-                                            this.notify_ui(cx);
+                                            if this.catalog_ui.hovered_queue_row != Some(ix) {
+                                                this.catalog_ui.hovered_queue_row = Some(ix);
+                                                this.notify_ui(cx);
+                                            }
                                         } else if this.catalog_ui.hovered_queue_row == Some(ix) {
                                             this.catalog_ui.hovered_queue_row = None;
                                             this.notify_ui(cx);

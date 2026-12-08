@@ -63,20 +63,31 @@ pub(super) fn push_hex(bytes: &[u8], out: &mut String) {
     }
 }
 
-/// Decodes a hex-encoded canonical URI, legacy UTF-8 path/WebDAV URI, or legacy OS path.
-pub(super) fn decode_any_media_uri(hex_text: &str) -> Option<MediaUri> {
-    if hex_text.is_empty()
-        || !hex_text.len().is_multiple_of(2)
-        || hex_text.len() > MAX_RECORD_KEY * 2
-        || !hex_text.is_ascii()
-    {
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(super) fn decode_hex_bytes(hex_text: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let raw = hex_text.as_bytes();
+    if raw.is_empty() || !raw.len().is_multiple_of(2) || raw.len() > max_bytes * 2 {
         return None;
     }
-    let bytes: Vec<u8> = (0..hex_text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex_text[i..i + 2], 16))
-        .collect::<Result<_, _>>()
-        .ok()?;
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for &[hi, lo] in raw.as_chunks::<2>().0 {
+        out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+    }
+    Some(out)
+}
+
+/// Decodes a hex-encoded canonical URI, legacy UTF-8 path/WebDAV URI, or legacy OS path.
+pub(super) fn decode_any_media_uri(hex_text: &str) -> Option<MediaUri> {
+    let bytes = decode_hex_bytes(hex_text, MAX_RECORD_KEY)?;
     if bytes.is_empty() {
         return None;
     }

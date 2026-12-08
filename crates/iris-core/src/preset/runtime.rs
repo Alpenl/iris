@@ -299,8 +299,10 @@ impl PresetRuntime {
     ) {
         active_settings.theme_id = fallback_theme.to_owned();
         if self.has_active_preset {
-            self.revert.active_mask &= !mask::THEME;
-            self.revert.initial_mask &= !mask::THEME;
+            if fallback_theme == self.baseline.theme_id {
+                self.revert.active_mask &= !mask::THEME;
+                self.revert.initial_mask &= !mask::THEME;
+            }
             self.revert.applied.theme_id = fallback_theme.to_owned();
         }
     }
@@ -347,6 +349,69 @@ impl PresetRuntime {
         }
     }
 
+    fn revert_active_preset(
+        &mut self,
+        active_settings: &mut Settings,
+        record_plugin_deltas: bool,
+    ) -> PresetTransition {
+        let mut transition = PresetTransition::default();
+        if !self.has_active_preset {
+            return transition;
+        }
+        let mut revert_bits = 0u64;
+        for &bit in ALL_BITS {
+            if self.revert.active_mask & bit != 0
+                && field_matches(bit, active_settings, &self.revert.applied)
+            {
+                revert_bits |= bit;
+            }
+        }
+        copy_masked_fields(revert_bits, active_settings, &self.baseline);
+        if revert_bits & mask::WIN_SIZE != 0 {
+            transition.window_size = self
+                .revert
+                .previous_layout
+                .window_size
+                .or_else(|| self.baseline.window_width.zip(self.baseline.window_height));
+        }
+        if revert_bits & mask::SPEED != 0 {
+            let prev_speed = self.revert.previous_layout.speed;
+            transition.speed = (prev_speed.is_finite() && prev_speed > 0.0)
+                .then_some(prev_speed)
+                .or(self.baseline.speed);
+        }
+        if self.revert.had_sidebar_mode {
+            transition.sidebar_mode = Some(self.revert.previous_layout.sidebar_mode);
+        }
+        if self.revert.had_aspect {
+            transition.aspect = Some(self.revert.previous_layout.aspect);
+        }
+        if self.revert.had_open_source {
+            if let Some(prev_src) = self.revert.previous_layout.active_source.clone() {
+                transition.open_source = Some(prev_src);
+            } else {
+                transition.restore_local_source = true;
+            }
+        }
+        for (pid, &forced_disabled) in &self.revert.plugin_overrides {
+            if active_settings.disabled_plugins.contains(pid) == forced_disabled {
+                let base_disabled = self.baseline.disabled_plugins.contains(pid);
+                set_plugin_disabled(&mut active_settings.disabled_plugins, pid, base_disabled);
+                if record_plugin_deltas {
+                    if base_disabled {
+                        transition.disable_plugins.push(pid.clone());
+                    } else {
+                        transition.enable_plugins.push(pid.clone());
+                    }
+                }
+            }
+        }
+        self.revert = PresetRevert::default();
+        self.has_active_preset = false;
+        self.initial_plugins.clear();
+        transition
+    }
+
     /// Switches from the current preset (if any) to `target_id` / `target`:
     /// reverts untouched fields owned by the prior preset back to `baseline`,
     /// applies the new preset's sparse patches, and persists only `baseline` + `active_preset`.
@@ -357,7 +422,6 @@ impl PresetRuntime {
         active_settings: &mut Settings,
         current_layout: PresetLayout,
     ) -> PresetTransition {
-        let mut transition = PresetTransition::default();
         let prev_layout_for_next = if self.has_active_preset {
             self.revert.previous_layout.clone()
         } else {
@@ -365,57 +429,7 @@ impl PresetRuntime {
         };
 
         // 1. Revert active fields owned by the outgoing preset.
-        if self.has_active_preset {
-            let mut revert_bits = 0u64;
-            for &bit in ALL_BITS {
-                if self.revert.active_mask & bit != 0
-                    && field_matches(bit, active_settings, &self.revert.applied)
-                {
-                    revert_bits |= bit;
-                }
-            }
-            copy_masked_fields(revert_bits, active_settings, &self.baseline);
-            if revert_bits & mask::WIN_SIZE != 0 {
-                transition.window_size = self
-                    .revert
-                    .previous_layout
-                    .window_size
-                    .or_else(|| self.baseline.window_width.zip(self.baseline.window_height));
-            }
-            if revert_bits & mask::SPEED != 0 {
-                let prev_speed = self.revert.previous_layout.speed;
-                transition.speed = (prev_speed.is_finite() && prev_speed > 0.0)
-                    .then_some(prev_speed)
-                    .or(self.baseline.speed);
-            }
-            if self.revert.had_sidebar_mode {
-                transition.sidebar_mode = Some(self.revert.previous_layout.sidebar_mode);
-            }
-            if self.revert.had_aspect {
-                transition.aspect = Some(self.revert.previous_layout.aspect);
-            }
-            if self.revert.had_open_source {
-                if let Some(prev_src) = self.revert.previous_layout.active_source.clone() {
-                    transition.open_source = Some(prev_src);
-                } else {
-                    transition.restore_local_source = true;
-                }
-            }
-            for (pid, &forced_disabled) in &self.revert.plugin_overrides {
-                if active_settings.disabled_plugins.contains(pid) == forced_disabled {
-                    let base_disabled = self.baseline.disabled_plugins.contains(pid);
-                    set_plugin_disabled(&mut active_settings.disabled_plugins, pid, base_disabled);
-                    if base_disabled {
-                        transition.disable_plugins.push(pid.clone());
-                    } else {
-                        transition.enable_plugins.push(pid.clone());
-                    }
-                }
-            }
-            self.revert = PresetRevert::default();
-            self.has_active_preset = false;
-            self.initial_plugins.clear();
-        }
+        let mut transition = self.revert_active_preset(active_settings, true);
 
         // 2. Apply incoming preset if not `"default"`.
         if target_id == "default" || target.is_none() {
@@ -556,8 +570,11 @@ impl PresetRuntime {
         }
         self.observed_plugins
             .clone_from(&active_settings.disabled_plugins);
+        let changed = self.baseline != next;
         self.baseline = next;
-        self.persist_baseline();
+        if changed {
+            self.persist_baseline();
+        }
     }
 
     /// Reverts untouched active-preset overrides onto `active_settings` BEFORE `ResetAppearance`
@@ -568,55 +585,7 @@ impl PresetRuntime {
         &mut self,
         active_settings: &mut Settings,
     ) -> PresetTransition {
-        let mut transition = PresetTransition::default();
-        if !self.has_active_preset {
-            return transition;
-        }
-        let mut revert_bits = 0u64;
-        for &bit in ALL_BITS {
-            if self.revert.active_mask & bit != 0
-                && field_matches(bit, active_settings, &self.revert.applied)
-            {
-                revert_bits |= bit;
-            }
-        }
-        copy_masked_fields(revert_bits, active_settings, &self.baseline);
-        if revert_bits & mask::WIN_SIZE != 0 {
-            transition.window_size = self
-                .revert
-                .previous_layout
-                .window_size
-                .or_else(|| self.baseline.window_width.zip(self.baseline.window_height));
-        }
-        if revert_bits & mask::SPEED != 0 {
-            let prev_speed = self.revert.previous_layout.speed;
-            transition.speed = (prev_speed.is_finite() && prev_speed > 0.0)
-                .then_some(prev_speed)
-                .or(self.baseline.speed);
-        }
-        if self.revert.had_sidebar_mode {
-            transition.sidebar_mode = Some(self.revert.previous_layout.sidebar_mode);
-        }
-        if self.revert.had_aspect {
-            transition.aspect = Some(self.revert.previous_layout.aspect);
-        }
-        if self.revert.had_open_source {
-            if let Some(prev_src) = self.revert.previous_layout.active_source.clone() {
-                transition.open_source = Some(prev_src);
-            } else {
-                transition.restore_local_source = true;
-            }
-        }
-        for (pid, &forced_disabled) in &self.revert.plugin_overrides {
-            if active_settings.disabled_plugins.contains(pid) == forced_disabled {
-                let base_disabled = self.baseline.disabled_plugins.contains(pid);
-                set_plugin_disabled(&mut active_settings.disabled_plugins, pid, base_disabled);
-            }
-        }
-        self.revert = PresetRevert::default();
-        self.has_active_preset = false;
-        self.initial_plugins.clear();
-        transition
+        self.revert_active_preset(active_settings, false)
     }
 
     /// Clears `active_preset` to `"default"` and commits the appearance-reset defaults onto

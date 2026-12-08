@@ -172,11 +172,12 @@ impl WindowShell {
             .detach();
         }
         let initial_tokens = ThemeTokens::of(cx);
+        let initial_shell = app.effective_shell_config();
         platform::sync_window_icon(window);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
             let show_tl = opening_fullscreen
-                || app.effective_shell_config().titlebar != TitlebarMode::Hidden
+                || initial_shell.titlebar != TitlebarMode::Hidden
                 || app.settings().directory_open;
             platform::sync_traffic_lights(window, show_tl, f32::from(initial_tokens.titlebar_h));
         }
@@ -395,7 +396,13 @@ impl WindowShell {
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
-            chrome: WindowChromeState::new(now, initial_scale, initial_window, has_saved_size),
+            chrome: WindowChromeState::new(
+                now,
+                initial_scale,
+                initial_window,
+                has_saved_size,
+                initial_shell,
+            ),
             plugin_ui: plugin_runtime::PluginUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
@@ -561,17 +568,29 @@ impl WindowShell {
                 || self.overlays.popover == Some(state::PopoverKind::Presets))
     }
 
-    pub(in crate::ui) fn desired_window_title(&self) -> String {
+    /// Returns `Some(new_title)` only when the desired window title differs from `current`,
+    /// avoiding a heap `String` allocation on every steady-state render frame.
+    fn window_title_if_changed(&self, current: &str) -> Option<String> {
         let session = self.playback_view();
         let title = session
             .current()
             .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .or_else(|| session.current_title().map(str::to_string))
+            .map(|n| n.to_string_lossy())
+            .or_else(|| session.current_title().map(std::borrow::Cow::Borrowed))
             .filter(|s| !s.trim().is_empty());
         match title {
-            Some(name) => format!("{name} — Iris"),
-            None => "Iris".to_string(),
+            Some(name) => {
+                const SUFFIX: &str = " — Iris";
+                if current.len() == name.len() + SUFFIX.len()
+                    && current.starts_with(name.as_ref())
+                    && current.ends_with(SUFFIX)
+                {
+                    None
+                } else {
+                    Some(format!("{name}{SUFFIX}"))
+                }
+            }
+            None => (current != "Iris").then(|| "Iris".to_string()),
         }
     }
 
@@ -785,6 +804,85 @@ pub(in crate::ui) fn build_root_key_context(
     root_ctx
 }
 
+/// Returns whether `haystack` contains `lower_needle` (already lowercased), using a
+/// zero-allocation ASCII case-insensitive scan for ASCII needles and a fast exact
+/// substring check for CJK / non-ASCII needles before falling back to Unicode lowercasing.
+#[inline]
+pub(super) fn contains_lowercased_needle(haystack: &str, lower_needle: &str) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    if lower_needle.is_ascii() {
+        let nb = lower_needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if hb.len() < nb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let rest = &nb[1..];
+        let last_start = hb.len() - nb.len();
+        if first.is_ascii_lowercase() {
+            let mut i = 0;
+            while i <= last_start {
+                if (hb[i] | 0x20) == first
+                    && (rest.is_empty() || hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+        } else {
+            let mut pos = 0;
+            while pos <= last_start {
+                let Some(rel) = hb[pos..=last_start].iter().position(|&b| b == first) else {
+                    break;
+                };
+                let i = pos + rel;
+                if rest.is_empty() || hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest) {
+                    return true;
+                }
+                pos = i + 1;
+            }
+        }
+        // Only two non-ASCII Unicode scalars (`'İ'` U+0130 -> "i\u{0307}", `'K'` U+212A -> "k")
+        // produce ASCII bytes under `str::to_lowercase`.
+        return !haystack.is_ascii()
+            && haystack.contains(['\u{0130}', '\u{212A}'])
+            && haystack.to_lowercase().contains(lower_needle);
+    }
+    if haystack.is_ascii() {
+        return false;
+    }
+    if haystack.contains(lower_needle) {
+        return true;
+    }
+    // Pure CJK / symbol needles contain no lowercase characters (and no U+0307 combining dot
+    // produced by `'İ'.to_lowercase()`), so case-folding `haystack` cannot create a match.
+    if !lower_needle
+        .chars()
+        .any(|c| c.is_lowercase() || c == '\u{0307}')
+    {
+        return false;
+    }
+    // Check both uppercase and titlecase (`Lt`, e.g. `'ǅ'`, `'ᾈ'`) via `to_lowercase()`.
+    haystack.chars().any(|c| {
+        let mut lc = c.to_lowercase();
+        lc.next() != Some(c) || lc.next().is_some()
+    }) && haystack.to_lowercase().contains(lower_needle)
+}
+
+/// Returns whether every whitespace-separated lowercased token in `tokens` matches at least
+/// one string in `fields` (equivalent to searching space-joined fields, with zero per-item
+/// heap allocations).
+#[inline]
+pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> bool {
+    tokens.iter().all(|tok| {
+        fields
+            .iter()
+            .any(|field| contains_lowercased_needle(field, tok))
+    })
+}
+
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !platform::IS_MACOS
@@ -796,14 +894,14 @@ impl Render for IrisWindow {
         }
 
         let t = ThemeTokens::of(cx);
-        let (desired_title, show_traffic_lights, traffic_lights_epoch, needs_focus_reconcile) = {
+        let (updated_title, show_traffic_lights, traffic_lights_epoch, needs_focus_reconcile) = {
             let m = self.model.read(cx);
-            let show_tl = m.should_show_macos_traffic_lights();
+            let show_tl = platform::IS_MACOS && m.should_show_macos_traffic_lights();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!m.has_host_consent() && m.plugins().modal().focus_pending())
                 || (m.has_host_consent() && m.text_inputs.is_any_focused(window));
             (
-                m.desired_window_title(),
+                m.window_title_if_changed(&self.last_window_title),
                 show_tl,
                 m.chrome.traffic_lights_epoch,
                 reconcile,
@@ -820,7 +918,7 @@ impl Render for IrisWindow {
                 });
             });
         }
-        if self.last_window_title != desired_title {
+        if let Some(desired_title) = updated_title {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
             self.last_macos_traffic_lights = None;

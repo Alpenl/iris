@@ -529,7 +529,7 @@ impl PluginController {
             self.stream.playlist_current = None;
             self.stream.active_stream_meta = None;
             self.stream.clear_resolved_timeline();
-            self.last_state_snapshot = None;
+            self.clear_last_state_snapshot();
             out.merge(self.reset_timed_overlays());
             out.domain.stream_meta_cleared = true;
             out.domain.playback_changed = true;

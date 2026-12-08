@@ -49,12 +49,14 @@ pub(super) fn run(
     } else {
         result.err().unwrap_or(ErrorCode::IoError)
     };
-    inner.cancel.cancel();
     let queued = {
         let mut queue = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.closed = Some(error);
         std::mem::take(&mut queue.requests)
     };
+    // Cancel only after publishing `queue.closed` so `Socket::operation` (which
+    // checks both under `inner.queue`) never mistakes a pump error for `Cancelled`.
+    inner.cancel.cancel();
     for request in queued.into_iter().chain(pump.read).chain(pump.write) {
         request.finish(Err(error));
     }

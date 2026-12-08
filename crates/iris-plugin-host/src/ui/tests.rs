@@ -1861,6 +1861,19 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
             .notices
             .is_empty()
     );
+    // Broadcast events skip declarative-only and unsubscribed/ungranted plugins cleanly.
+    let broadcast_rep = ws.broadcast(&HostEvent::Tick {
+        generation: ws.generation(),
+        position: 1.0,
+        duration: 10.0,
+        paused: false,
+    });
+    assert!(broadcast_rep.notices.is_empty());
+    let broadcast_state = ws.broadcast(&HostEvent::StateChanged {
+        generation: ws.generation(),
+        snapshot: iris_api::v2::source::PlaybackSnapshot::default(),
+    });
+    assert!(broadcast_state.notices.is_empty());
 
     // User-initiated command allows `SetPresets` + `ActivatePreset`.
     assert!(
@@ -1920,6 +1933,103 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
             .iter()
             .find(|p| p.id == "test.bili-preset")
             .is_some_and(|p| p.status == crate::hub::PluginStatus::Failed(ErrorCode::Denied))
+    });
+
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
+    use iris_api::v2::{HostCommand, Reply};
+    use iris_core::media_uri::MediaUri;
+
+    let dir = TestDir::new("grant-annotations-count");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+
+    let reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ShowToast {
+            message: "count-3-ok".into(),
+        }],
+    })
+    .unwrap();
+    let data = reply
+        .bytes()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    // Matches the 9-byte substring `"count":3` inside the incoming event JSON.
+    let needle = u64::from_le_bytes(*b"\"count\":");
+    let wat = format!(
+        r#"(module
+            (memory (export "memory") 4 8)
+            (data (i32.const 2048) "{data}")
+            (data (i32.const 16384) "\7b\22ok\22:[]\7d")
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 32768)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $has_count_3 (param $ptr i32) (param $len i32) (result i32)
+                (local $i i32)
+                (block $end (loop $scan
+                    local.get $i i32.const 9 i32.add local.get $len i32.gt_u br_if $end
+                    local.get $ptr local.get $i i32.add i64.load align=1 i64.const {needle} i64.eq
+                    local.get $ptr local.get $i i32.add i32.load8_u offset=8 i32.const 51 i32.eq
+                    i32.and if i32.const 1 return end
+                    local.get $i i32.const 1 i32.add local.set $i br $scan))
+                i32.const 0)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                local.get $ptr local.get $len call $has_count_3
+                if (result i64) i64.const {reply_packed} else i64.const {empty_packed} end)
+        )"#,
+        reply_packed = (2048_u64 << 32) | reply.len() as u64,
+        empty_packed = (16384_u64 << 32) | 9,
+    );
+    let zip = build_plugin_zip(
+        "test.ann-count",
+        &[Capability::Annotations, Capability::Notifications],
+        &wat,
+    );
+    install_approved(&mut installer, &zip);
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+
+    wait(|| {
+        ws.poll();
+        ws.enabled("test.ann-count") && ws.client().access("test.ann-count").is_ok()
+    });
+
+    let uris = vec![
+        MediaUri::Local(dir.0.join("a.mp4")),
+        MediaUri::Local(dir.0.join("b.mp4")),
+        MediaUri::Local(dir.0.join("c.mp4")),
+    ];
+    let rep = ws.grant_annotations("test.ann-count", uris).unwrap();
+    assert!(rep.notices.is_empty());
+
+    let mut saw_toast = false;
+    wait(|| {
+        let rep = ws.poll();
+        if rep.actions.iter().any(
+            |a| matches!(&a.kind, ActionKind::ShowToast { message } if message == "count-3-ok"),
+        ) {
+            saw_toast = true;
+        }
+        saw_toast
     });
 
     ws.shutdown();

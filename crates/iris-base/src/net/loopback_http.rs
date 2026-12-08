@@ -2,9 +2,9 @@
 //! HTTP playback relays and plugin-scoped stream relays.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,9 +12,43 @@ use mio::{Interest, Registry, Token};
 
 use crate::net::http_client::HttpCancel;
 
+struct WritableSignal {
+    epoch: AtomicU64,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl WritableSignal {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn notify(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch.fetch_add(1, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn wait_change(&self, seen_gen: u64, timeout: Duration) {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(Ordering::Acquire) == seen_gen {
+            let _ = self.cv.wait_timeout(guard, timeout);
+        }
+    }
+}
+
 struct ClientState {
     cancel: HttpCancel,
-    writable: Arc<(Mutex<u64>, Condvar)>,
+    writable: Arc<WritableSignal>,
 }
 
 /// Multiplexes client disconnect cancellation and nonblocking write readiness
@@ -45,7 +79,7 @@ impl ClientHub {
             .map_err(|_| io::Error::other("relay client token exhausted"))?;
         let cloned = socket.try_clone()?;
         let mut stream = mio::net::TcpStream::from_std(cloned);
-        let writable = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let writable = Arc::new(WritableSignal::new());
         self.clients
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -90,9 +124,7 @@ impl ClientHub {
                 .remove(&id);
             if let Some(client) = client {
                 client.cancel.cancel();
-                let mut epoch = client.writable.0.lock().unwrap_or_else(|e| e.into_inner());
-                *epoch = epoch.wrapping_add(1);
-                client.writable.1.notify_all();
+                client.writable.notify();
             }
         } else if event.is_writable() {
             let writable = self
@@ -102,9 +134,7 @@ impl ClientHub {
                 .get(&id)
                 .map(|c| c.writable.clone());
             if let Some(writable) = writable {
-                let mut epoch = writable.0.lock().unwrap_or_else(|e| e.into_inner());
-                *epoch = epoch.wrapping_add(1);
-                writable.1.notify_all();
+                writable.notify();
             }
         }
     }
@@ -114,16 +144,26 @@ pub struct ClientWatch {
     hub: Arc<ClientHub>,
     token: usize,
     stream: mio::net::TcpStream,
-    writable: Arc<(Mutex<u64>, Condvar)>,
+    writable: Arc<WritableSignal>,
     armed_writable: bool,
 }
 
 impl ClientWatch {
+    #[inline]
     pub fn writable_gen(&self) -> u64 {
-        *self.writable.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.writable.load()
     }
 
     pub fn wait_writable(&mut self, seen_gen: u64, cancel: &HttpCancel) -> io::Result<()> {
+        self.wait_writable_for(seen_gen, cancel, Duration::from_millis(100))
+    }
+
+    fn wait_writable_for(
+        &mut self,
+        seen_gen: u64,
+        cancel: &HttpCancel,
+        timeout: Duration,
+    ) -> io::Result<()> {
         if cancel.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -150,13 +190,7 @@ impl ClientWatch {
                 "relay cancelled",
             ));
         }
-        let guard = self.writable.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard == seen_gen {
-            let _ = self
-                .writable
-                .1
-                .wait_timeout(guard, Duration::from_millis(100));
-        }
+        self.writable.wait_change(seen_gen, timeout);
         if cancel.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -389,7 +423,7 @@ pub fn enter_nonblocking_body(socket: &mut TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-const MAX_NONBLOCKING_WRITE: usize = 64 * 1024;
+const MAX_NONBLOCKING_WRITE: usize = 256 * 1024;
 
 /// Writes `bytes` to a nonblocking loopback socket, waiting for `mio` writability
 /// and aborting promptly if `cancel` fires.
@@ -467,14 +501,16 @@ pub fn write_all_bounded(
             Ok(n) => bytes = &bytes[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     watch.disarm_writable();
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "relay pre-body write timeout",
                     ));
-                }
-                if let Err(wait_err) = watch.wait_writable(epoch, cancel) {
+                };
+                if let Err(wait_err) =
+                    watch.wait_writable_for(epoch, cancel, left.min(Duration::from_millis(100)))
+                {
                     watch.disarm_writable();
                     return Err(wait_err);
                 }
@@ -489,6 +525,22 @@ pub fn write_all_bounded(
     Ok(())
 }
 
+fn format_chunk_header(mut len: usize, buf: &mut [u8; 20]) -> &[u8] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut i = 18;
+    buf[18] = b'\r';
+    buf[19] = b'\n';
+    loop {
+        i -= 1;
+        buf[i] = HEX[len & 0x0f];
+        len >>= 4;
+        if len == 0 {
+            break;
+        }
+    }
+    &buf[i..20]
+}
+
 /// Writes one payload slice, optionally wrapped in HTTP/1.1 chunked framing.
 pub fn write_chunk_cancellable(
     socket: &mut TcpStream,
@@ -500,14 +552,72 @@ pub fn write_chunk_cancellable(
     if bytes.is_empty() {
         return Ok(());
     }
-    if chunked {
-        let header = format!("{:x}\r\n", bytes.len());
-        write_all_cancellable(socket, header.as_bytes(), watch, cancel)?;
+    if !chunked {
+        return write_all_cancellable(socket, bytes, watch, cancel);
     }
-    write_all_cancellable(socket, bytes, watch, cancel)?;
-    if chunked {
-        write_all_cancellable(socket, b"\r\n", watch, cancel)?;
+    let mut hdr_buf = [0u8; 20];
+    let hdr = format_chunk_header(bytes.len(), &mut hdr_buf);
+    let parts: [&[u8]; 3] = [hdr, bytes, b"\r\n"];
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < parts.len() {
+        if cancel.is_cancelled() {
+            watch.disarm_writable();
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "relay cancelled",
+            ));
+        }
+        let epoch = watch.writable_gen();
+        let mut budget = MAX_NONBLOCKING_WRITE;
+        let mut slices = [IoSlice::new(&[]); 3];
+        let mut count = 0usize;
+        for (i, part) in parts.iter().enumerate().skip(idx) {
+            if budget == 0 {
+                break;
+            }
+            let start = if i == idx { off } else { 0 };
+            let rem = &part[start..];
+            if rem.is_empty() {
+                continue;
+            }
+            let take = rem.len().min(budget);
+            slices[count] = IoSlice::new(&rem[..take]);
+            count += 1;
+            budget -= take;
+        }
+        match socket.write_vectored(&slices[..count]) {
+            Ok(0) => {
+                watch.disarm_writable();
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "relay write zero"));
+            }
+            Ok(mut written) => {
+                while idx < parts.len() && written > 0 {
+                    let rem = parts[idx].len() - off;
+                    if written >= rem {
+                        written -= rem;
+                        idx += 1;
+                        off = 0;
+                    } else {
+                        off += written;
+                        written = 0;
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if let Err(wait_err) = watch.wait_writable(epoch, cancel) {
+                    watch.disarm_writable();
+                    return Err(wait_err);
+                }
+            }
+            Err(err) => {
+                watch.disarm_writable();
+                return Err(err);
+            }
+        }
     }
+    watch.disarm_writable();
     Ok(())
 }
 

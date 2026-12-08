@@ -587,7 +587,7 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         })
         .flatten();
     let has_active_dir = local_folder.is_some() || !m.catalog().active_source().is_local();
-    let has_playable_items = m.catalog().items().iter().any(|item| !item.is_folder());
+    let has_playable_items = m.catalog().playable_count() > 0;
 
     if has_active_dir {
         out.push(ContextEntry::Divider);

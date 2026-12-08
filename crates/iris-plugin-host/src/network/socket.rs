@@ -71,19 +71,23 @@ impl Socket {
         cancel: HttpCancel,
         reservation: Reservation,
     ) -> Result<Self, ErrorCode> {
-        let wire = duplex::connect(url, grant.clone(), &cancel)?;
+        // Derive a dedicated child cancel token so socket-pump teardown (e.g. on an
+        // immediate peer protocol/size violation) closes only this socket and never
+        // retroactively cancels the parent connect task's `context.cancel`.
+        let socket_cancel = cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        let wire = duplex::connect(url, grant.clone(), &socket_cancel)?;
         let mut protocol = protocol::Protocol::new(wire, url, headers, ws)?;
         protocol
             .wire()
             .set_nonblocking()
             .map_err(|_| ErrorCode::IoError)?;
         grant.check_live()?;
-        if cancel.is_cancelled() {
+        if socket_cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
         let poll = Poll::new().map_err(|_| ErrorCode::IoError)?;
         let wake = Arc::new(Waker::new(poll.registry(), Token(1)).map_err(|_| ErrorCode::IoError)?);
-        let cancel_wake = cancel
+        let cancel_wake = socket_cancel
             .register_shared_wake(wake.clone())
             .map_err(|_| ErrorCode::Cancelled)?;
         let inner = Arc::new(Inner {
@@ -92,7 +96,7 @@ impl Socket {
                 closed: None,
             }),
             wake,
-            cancel,
+            cancel: socket_cancel,
             read_busy: AtomicBool::new(false),
             write_busy: AtomicBool::new(false),
             ws,
@@ -113,8 +117,17 @@ impl Socket {
         action: Action,
         context: TaskContext,
     ) -> Result<Operation, ErrorCode> {
-        if context.cancel.is_cancelled() || self.0.cancel.is_cancelled() {
+        if context.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
+        }
+        {
+            let queue = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(error) = queue.closed {
+                return Err(error);
+            }
+            if self.0.cancel.is_cancelled() {
+                return Err(ErrorCode::Cancelled);
+            }
         }
         let write = matches!(action, Action::Write { .. });
         match &action {

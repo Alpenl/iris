@@ -107,13 +107,17 @@ impl Control {
             return Ok(());
         };
         let actor = self.actor.as_ref().ok_or(ErrorCode::Unsupported)?;
+        let user_initiated = user_initiated
+            && matches!(
+                event,
+                HostEvent::Command { .. }
+                    | HostEvent::Action { .. }
+                    | HostEvent::ModalSubmit { .. }
+                    | HostEvent::SourceEntryAction { .. }
+            );
         let bytes = iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 512)
             .map_err(json_error)?;
-        if let Some(cancel) = cancel {
-            actor.send_cancellable(window, state.generation, bytes, cancel)
-        } else {
-            actor.send_window_user(window, state.generation, bytes, user_initiated)
-        }
+        actor.send_window_trusted(window, state.generation, bytes, cancel, user_initiated)
     }
     pub(crate) fn status(&self) -> Status {
         if let Some(error) = self.quarantined {

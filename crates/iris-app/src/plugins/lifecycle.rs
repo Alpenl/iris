@@ -351,6 +351,7 @@ impl PluginController {
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.set_enabled_with_snapshot(id, enabled, snap);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        self.refresh_window_slot_cache();
         out.merge(self.reconcile_active_source(ctx.active_source));
         out
     }
@@ -378,6 +379,7 @@ impl PluginController {
         self.window.dismiss_modal(id);
         let report = self.window.uninstall(id, keep_data);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        self.refresh_window_slot_cache();
         out.merge(self.reconcile_active_source(ctx.active_source));
         (false, out)
     }
@@ -393,6 +395,7 @@ impl PluginController {
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.reload_with_snapshot(disabled_plugins, snap);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        self.refresh_window_slot_cache();
         let enabled_ids: Vec<String> = self
             .window
             .list()
@@ -498,6 +501,8 @@ impl PluginController {
             self.window.dismiss_modal(&plugin);
         }
         let _ = self.window.select_theme(None);
+        self.selected_theme_plugin = None;
+        self.refresh_window_slot_cache();
         out.merge(self.reconcile_active_source(active_source));
         self.modal.mark_focus_pending();
         out.domain.modal_changed = true;

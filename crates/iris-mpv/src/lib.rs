@@ -78,6 +78,56 @@ fn with_cstr<R>(s: &str, f: impl FnOnce(*const c_char) -> Result<R>) -> Result<R
     }
 }
 
+/// Stack-backed NULL-terminated C string array for short NUL-free command lists
+/// (avoids heap allocations on hot commands like `seek`, `set`, `cycle`, `frame-step`).
+/// Interior NUL bytes are rejected identically to [`cstr`].
+pub(crate) fn with_cstr_array<R>(
+    args: &[&str],
+    f: impl FnOnce(*mut *const c_char) -> Result<R>,
+) -> Result<R> {
+    const MAX_STACK_ARGS: usize = 7;
+    const STACK_ARENA: usize = 512;
+
+    if args.len() <= MAX_STACK_ARGS {
+        let total = args
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len() + 1));
+        if total.is_some_and(|n| n <= STACK_ARENA) {
+            let mut arena = [0u8; STACK_ARENA];
+            let mut offsets = [0usize; MAX_STACK_ARGS];
+            let mut cursor = 0usize;
+            for (i, s) in args.iter().enumerate() {
+                let bytes = s.as_bytes();
+                if bytes.contains(&0) {
+                    return Err(Error {
+                        code: sys::MPV_ERROR_INVALID_PARAMETER,
+                        context: "string argument contains an interior NUL byte".into(),
+                    });
+                }
+                offsets[i] = cursor;
+                arena[cursor..cursor + bytes.len()].copy_from_slice(bytes);
+                cursor += bytes.len() + 1; // trailing byte is already 0
+            }
+            let base = arena.as_ptr().cast::<c_char>();
+            let mut ptrs = [ptr::null::<c_char>(); MAX_STACK_ARGS + 1];
+            for (i, &off) in offsets[..args.len()].iter().enumerate() {
+                // SAFETY: `off` is within `arena` and points to a NUL-terminated slice.
+                ptrs[i] = unsafe { base.add(off) };
+            }
+            return f(ptrs.as_mut_ptr());
+        }
+    }
+
+    let owned = args
+        .iter()
+        .map(|a| cstr(a))
+        .collect::<Result<Vec<CString>>>()?;
+    let mut ptrs: Vec<*const c_char> = Vec::with_capacity(owned.len() + 1);
+    ptrs.extend(owned.iter().map(|c| c.as_ptr()));
+    ptrs.push(ptr::null());
+    f(ptrs.as_mut_ptr())
+}
+
 /// An mpv client handle. The client API is thread-safe. [`Mpv::wait_event`]
 /// additionally serializes access to the handle's borrowed event storage.
 pub struct Mpv {
@@ -112,12 +162,15 @@ impl Mpv {
     }
 
     pub fn set_option(&mut self, name: &str, value: &str) -> Result<()> {
-        let (n, v) = (cstr(name)?, cstr(value)?);
-        // SAFETY: `self.handle` is valid and `n`, `v` are NUL-terminated `CString`s.
-        check(
-            unsafe { sys::mpv_set_option_string(self.handle, n.as_ptr(), v.as_ptr()) },
-            || format!("set_option {name}"),
-        )
+        with_cstr(name, |n| {
+            with_cstr(value, |v| {
+                // SAFETY: `self.handle` is valid and `n`, `v` are valid NUL-terminated C strings.
+                check(
+                    unsafe { sys::mpv_set_option_string(self.handle, n, v) },
+                    || format!("set_option {name}"),
+                )
+            })
+        })
     }
 
     pub fn initialize(&mut self) -> Result<()> {
@@ -128,49 +181,41 @@ impl Mpv {
     }
 
     pub fn request_log_messages(&self, min_level: &str) -> Result<()> {
-        let l = cstr(min_level)?;
-        // SAFETY: `self.handle` is valid and `l` is a NUL-terminated `CString`.
-        check(
-            unsafe { sys::mpv_request_log_messages(self.handle, l.as_ptr()) },
-            || "request_log_messages".into(),
-        )
+        with_cstr(min_level, |l| {
+            // SAFETY: `self.handle` is valid and `l` is a valid NUL-terminated C string.
+            check(
+                unsafe { sys::mpv_request_log_messages(self.handle, l) },
+                || "request_log_messages".into(),
+            )
+        })
     }
 
     /// Runs a command synchronously, e.g. `["loadfile", path]`.
     pub fn command(&self, args: &[&str]) -> Result<()> {
-        let owned = args
-            .iter()
-            .map(|a| cstr(a))
-            .collect::<Result<Vec<CString>>>()?;
-        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-        ptrs.push(ptr::null());
-        // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings
-        // kept alive by `owned` for the duration of the call.
-        check(
-            unsafe { sys::mpv_command(self.handle, ptrs.as_mut_ptr()) },
-            || format!("command {}", args.first().copied().unwrap_or("<empty>")),
-        )
+        with_cstr_array(args, |ptrs| {
+            // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings
+            // kept alive for the duration of the call.
+            check(unsafe { sys::mpv_command(self.handle, ptrs) }, || {
+                format!("command {}", args.first().copied().unwrap_or("<empty>"))
+            })
+        })
     }
 
     /// Runs a command without waiting for it (the reply event is ignored).
     pub fn command_async(&self, args: &[&str]) -> Result<()> {
-        let owned = args
-            .iter()
-            .map(|a| cstr(a))
-            .collect::<Result<Vec<CString>>>()?;
-        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-        ptrs.push(ptr::null());
-        // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings
-        // kept alive by `owned` until `mpv_command_async` returns.
-        check(
-            unsafe { sys::mpv_command_async(self.handle, 0, ptrs.as_mut_ptr()) },
-            || {
-                format!(
-                    "command_async {}",
-                    args.first().copied().unwrap_or("<empty>")
-                )
-            },
-        )
+        with_cstr_array(args, |ptrs| {
+            // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings
+            // kept alive until `mpv_command_async` returns.
+            check(
+                unsafe { sys::mpv_command_async(self.handle, 0, ptrs) },
+                || {
+                    format!(
+                        "command_async {}",
+                        args.first().copied().unwrap_or("<empty>")
+                    )
+                },
+            )
+        })
     }
 
     /// Queues playback with structured per-file options and returns the new
@@ -192,13 +237,8 @@ impl Mpv {
         // only knows `name` and rejects the whole command as an invalid
         // parameter. `loadfile` has no argument called `name`, so the key is
         // unambiguous on both.
-        let cmd_key = cstr("name")?;
-        let cmd_val = cstr("loadfile")?;
-        let url_key = cstr("url")?;
         let url_val = cstr(url)?;
-        let flags_key = cstr("flags")?;
         let flags_val = cstr(flags)?;
-        let opts_key = cstr("options")?;
 
         let opt_cstrs = options
             .iter()
@@ -223,45 +263,41 @@ impl Mpv {
             keys: opt_keys.as_mut_ptr(),
         };
 
-        let mut root_keys: Vec<*mut c_char> = Vec::with_capacity(4);
-        let mut root_values: Vec<sys::mpv_node> = Vec::with_capacity(4);
-
-        root_keys.push(cmd_key.as_ptr().cast_mut());
-        root_values.push(sys::mpv_node {
-            u: sys::mpv_node_u {
-                string: cmd_val.as_ptr().cast_mut(),
+        let mut root_keys: [*mut c_char; 4] = [
+            c"name".as_ptr().cast_mut(),
+            c"url".as_ptr().cast_mut(),
+            c"flags".as_ptr().cast_mut(),
+            c"options".as_ptr().cast_mut(),
+        ];
+        let mut root_values: [sys::mpv_node; 4] = [
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: c"loadfile".as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
             },
-            format: sys::MPV_FORMAT_STRING,
-        });
-
-        root_keys.push(url_key.as_ptr().cast_mut());
-        root_values.push(sys::mpv_node {
-            u: sys::mpv_node_u {
-                string: url_val.as_ptr().cast_mut(),
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: url_val.as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
             },
-            format: sys::MPV_FORMAT_STRING,
-        });
-
-        root_keys.push(flags_key.as_ptr().cast_mut());
-        root_values.push(sys::mpv_node {
-            u: sys::mpv_node_u {
-                string: flags_val.as_ptr().cast_mut(),
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: flags_val.as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
             },
-            format: sys::MPV_FORMAT_STRING,
-        });
-
-        if !options.is_empty() {
-            root_keys.push(opts_key.as_ptr().cast_mut());
-            root_values.push(sys::mpv_node {
+            sys::mpv_node {
                 u: sys::mpv_node_u {
                     list: &raw mut opt_list,
                 },
                 format: sys::MPV_FORMAT_NODE_MAP,
-            });
-        }
+            },
+        ];
 
         let mut root_list = sys::mpv_node_list {
-            num: root_values.len() as c_int,
+            num: if options.is_empty() { 3 } else { 4 },
             values: root_values.as_mut_ptr(),
             keys: root_keys.as_mut_ptr(),
         };
@@ -402,12 +438,13 @@ impl Mpv {
     }
 
     pub fn observe_property(&self, id: u64, name: &str, format: Format) -> Result<()> {
-        let n = cstr(name)?;
-        // SAFETY: `self.handle` is valid and `n` is a NUL-terminated `CString`.
-        check(
-            unsafe { sys::mpv_observe_property(self.handle, id, n.as_ptr(), format.raw()) },
-            || format!("observe_property {name}"),
-        )
+        with_cstr(name, |n| {
+            // SAFETY: `self.handle` is valid and `n` is a valid NUL-terminated C string.
+            check(
+                unsafe { sys::mpv_observe_property(self.handle, id, n, format.raw()) },
+                || format!("observe_property {name}"),
+            )
+        })
     }
 
     pub fn add_hook(&self, userdata: u64, name: &str) -> Result<()> {
@@ -512,6 +549,44 @@ mod tests {
         let error = super::cstr(&long_secret).unwrap_err();
         assert_eq!(error.code, super::sys::MPV_ERROR_INVALID_PARAMETER);
         assert!(!error.context.contains("secret"));
+    }
+
+    #[test]
+    fn with_cstr_array_handles_stack_heap_and_interior_nul() {
+        let read_all = |args: &[&str]| -> Result<Vec<String>> {
+            super::with_cstr_array(args, |mut p| {
+                let mut out = Vec::new();
+                // SAFETY: `with_cstr_array` yields a NULL-terminated array of NUL-terminated C strings.
+                unsafe {
+                    while !(*p).is_null() {
+                        out.push(CStr::from_ptr(*p).to_string_lossy().into_owned());
+                        p = p.add(1);
+                    }
+                }
+                Ok(out)
+            })
+        };
+        assert_eq!(read_all(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            read_all(&["seek", "5.0", "relative"]).unwrap(),
+            vec!["seek", "5.0", "relative"]
+        );
+        // Exceeds 7-arg stack cap -> heap fallback
+        let many = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        assert_eq!(read_all(&many).unwrap(), many);
+        // Exceeds 512-byte arena -> heap fallback
+        let big = "x".repeat(600);
+        assert_eq!(
+            read_all(&["loadfile", &big]).unwrap(),
+            vec!["loadfile", &big]
+        );
+        // Interior NUL rejected in both stack and heap paths without echoing input
+        let err = read_all(&["seek", "secret\0val"]).unwrap_err();
+        assert_eq!(err.code, super::sys::MPV_ERROR_INVALID_PARAMETER);
+        assert!(!err.context.contains("secret"));
+        let err_heap = read_all(&["a", "b", "c", "d", "e", "f", "g", "secret\0val"]).unwrap_err();
+        assert_eq!(err_heap.code, super::sys::MPV_ERROR_INVALID_PARAMETER);
+        assert!(!err_heap.context.contains("secret"));
     }
 
     #[test]

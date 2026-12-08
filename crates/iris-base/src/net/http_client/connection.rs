@@ -143,13 +143,11 @@ fn is_loopback_url(url: &Url) -> bool {
     }
 }
 
-/// Validates a remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
-pub fn validate_stream_url(raw: &str) -> Result<Url> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+/// Validates an already-parsed remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
+pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
+    if parsed.as_str().bytes().any(|b| b < 0x20 || b == 0x7F) {
         bail!("URL is empty or contains forbidden control characters");
     }
-    let parsed = Url::parse(trimmed).context("invalid stream URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!(
             "unsupported URL scheme '{}' (expected http or https)",
@@ -171,6 +169,16 @@ pub fn validate_stream_url(raw: &str) -> Result<Url> {
         bail!("loopback stream URL port must be >= 1024");
     }
     Ok(parsed)
+}
+
+/// Validates a remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
+pub fn validate_stream_url(raw: &str) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        bail!("URL is empty or contains forbidden control characters");
+    }
+    let parsed = Url::parse(trimmed).context("invalid stream URL")?;
+    validate_parsed_stream_url(parsed)
 }
 
 /// Framing mode for an HTTP/1.1 request sent over [`connect_http_transport`].

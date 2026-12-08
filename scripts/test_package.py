@@ -3442,7 +3442,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             self.assertNotEqual(h_feat["deps_hash"], h1["deps_hash"])
             self.assertEqual(h_feat["rust_registry_hash"], h1["rust_registry_hash"])
 
-            # Mutating an external package in Cargo.lock MUST change all three hashes.
+            # Mutating an external package in Cargo.lock MUST change all hashes.
             (root / "Cargo.lock").write_text(
                 (root / "Cargo.lock").read_text(encoding="utf-8").replace("1.0.219", "1.0.220"),
                 encoding="utf-8",
@@ -3451,14 +3451,33 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             h_ext = mod.compute_hashes(root)
             self.assertNotEqual(h_ext["deps_hash"], h_feat["deps_hash"])
             self.assertNotEqual(h_ext["wasm_deps_hash"], h1["wasm_deps_hash"])
+            self.assertNotEqual(h_ext["wasm_fixtures_hash"], h1["wasm_fixtures_hash"])
             self.assertNotEqual(h_ext["rust_registry_hash"], h1["rust_registry_hash"])
+
+            # Mutating a fixture source file MUST change wasm_fixtures_hash without changing wasm_deps_hash,
+            # while unrelated host source changes leave wasm_fixtures_hash unchanged.
+            contract_c = root / "crates/iris-plugin-sdk/tests/fixtures/contract.c"
+            contract_c.write_text("int f(void) { return 1; }\n", encoding="utf-8", newline="\n")
+            h_c1 = mod.compute_hashes(root)
+            self.assertEqual(h_c1["wasm_deps_hash"], h_ext["wasm_deps_hash"])
+            self.assertNotEqual(h_c1["wasm_fixtures_hash"], h_ext["wasm_fixtures_hash"])
+            (root / "crates/iris/src").mkdir(parents=True, exist_ok=True)
+            (root / "crates/iris/src/main.rs").write_text("fn main() {}\n", encoding="utf-8", newline="\n")
+            self.assertEqual(mod.compute_hashes(root)["wasm_fixtures_hash"], h_c1["wasm_fixtures_hash"])
+            contract_c.write_text("int f(void) { return 2; }\n", encoding="utf-8", newline="\n")
+            h_c2 = mod.compute_hashes(root)
+            self.assertNotEqual(h_c2["wasm_fixtures_hash"], h_c1["wasm_fixtures_hash"])
+            # Adding .cargo/config.toml MUST also invalidate wasm_fixtures_hash (fail-closed).
+            (root / ".cargo").mkdir(exist_ok=True)
+            (root / ".cargo/config.toml").write_text("[build]\nrustflags = []\n", encoding="utf-8", newline="\n")
+            self.assertNotEqual(mod.compute_hashes(root)["wasm_fixtures_hash"], h_c2["wasm_fixtures_hash"])
 
             # Real repository computes valid 64-hex hashes and writes GITHUB_OUTPUT.
             gh_out = root / "gh.out"
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(mod.main(["--github-output", str(gh_out)]), 0)
             lines = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
-            self.assertEqual(set(lines), {"deps_hash", "wasm_deps_hash", "rust_registry_hash"})
+            self.assertEqual(set(lines), {"deps_hash", "wasm_deps_hash", "wasm_fixtures_hash", "rust_registry_hash"})
             for digest in lines.values():
                 self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
@@ -3533,7 +3552,17 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("--defer-rust-source", compile_wf)
         self.assertIn("--defer-official-plugins", compile_wf)
         self.assertIn("--defer-media-verify", compile_wf)
+        self.assertIn("--warm-cache-only", compile_wf)
+        self.assertNotIn("rust-src", compile_wf)
+        self.assertIn("$env:DEFER_MEDIA_VERIFY", compile_wf)
         self.assertNotIn("macos-15-intel", compile_wf)
+        # release-build.yml official-plugins shares Docker Cargo cache with check.yml (main-only save).
+        rel_official = job_block(workflow, "official-plugins")
+        self.assertIn("iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.resolve.outputs.wasm_deps_hash }}", rel_official)
+        self.assertIn("needs.resolve.outputs.save_cache == 'true'", rel_official)
+        # release-package.yml caches Inno Setup and uploads compressed distributions with compression-level: 0.
+        self.assertIn("iris-inno-setup-6-", package_wf)
+        self.assertIn("compression-level: 0", package_wf)
 
         # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, require official-plugins before signing, and scope signing secrets by OS.
         self.assertIn("runner: macos-15-intel", job_block(workflow, "media-macos-x86_64"))
@@ -3578,7 +3607,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             mac_job,
         )
         self.assertIn(
-            "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ matrix.runner == 'macos-15-intel' && '1' || '0' }}",
+            "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}",
             mac_job,
         )
         # Ensure PR skip only matches pull_request so push/workflow_dispatch/schedule always run native macos-15-intel.
@@ -3587,8 +3616,24 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}", check_wf)
         self.assertIn("--stage-test-dir", check_wf)
         self.assertIn("scripts/ci-deps-hash.py --github-output", check_wf)
+        self.assertIn("scripts_only:", check_wf)
+        self.assertIn("official_plugins_changed:", check_wf)
+        changes_job = job_block(check_wf, "changes")
+        self.assertNotIn("fetch-media-sdk", changes_job)
+        self.assertNotIn("verify-media", changes_job)
+        self.assertIn(r"\.cargo/", changes_job)
+        self.assertIn(r"scripts/run-plugin-v2-ci\.py$", changes_job)
+        self.assertIn("iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
+        self.assertIn("iris-v2-wasm-fixtures-bundle-v1-${{ needs.changes.outputs.wasm_fixtures_hash }}", check_wf)
         self.assertIn("iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
         self.assertIn("iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}", check_wf)
+        win_media_job = job_block(check_wf, "windows-media")
+        self.assertIn("needs: changes", win_media_job)
+        self.assertIn("skip: ${{ needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true' }}", win_media_job)
+        win_job = job_block(check_wf, "windows")
+        self.assertNotIn("--component rustfmt", win_job)
+        self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}", win_job)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", policy_wf)
         self.assertNotIn("iris-cargo-v3-", check_wf)
         self.assertNotIn("iris-cargo-v2-", check_wf)
         for release_check_path in ("target/release/deps", "target/release/build", "target/release/.fingerprint", 'Path("target/release")'):
@@ -3627,12 +3672,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     self.assertNotIn("${{", rhs, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
                 idx += 1
 
-        for wf_name, wf_text in (
-            ("check.yml", check_wf),
-            ("release-compile.yml", compile_wf),
-            ("release-cache-warm.yml", warm_wf),
-            ("cleanup-pr-caches.yml", cleanup_wf),
-        ):
+        for wf_path in sorted((root / ".github/workflows").glob("*.yml")):
+            wf_name = wf_path.name
+            wf_text = wf_path.read_text(encoding="utf-8")
             assert_no_run_expr_injection(wf_name, wf_text)
             for uses_match in re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", wf_text):
                 if uses_match.startswith("./.github/workflows/"):
@@ -3864,6 +3906,130 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     "plugin_v2_examples",
                 },
             )
+
+    def test_strip_rust_regex_scanner_handles_comments_raw_strings_and_char_edge_cases(self):
+        src = (
+            'fn f<\'a>(x: &\'a str) {\n'
+            '    let a = "/* not comment */ \\" // still string";\n'
+            '    let b = r##"raw \\"# still /* not */"##;\n'
+            '    let c = br"byte raw // ok";\n'
+            '    let d = cr##"c raw "# ok"##;\n'
+            '    let e = \'\\\'\';\n'
+            '    let g = \'z\';\n'
+            '    let h = b/*comment*/r"raw after comment";\n'
+            '    /* outer /* nested\nstill nested */ end */ let ok = 1; // tail\n'
+            '}\n'
+        )
+        no_comments = check_project.strip_comments(src)
+        self.assertIn('r##"raw \\"# still /* not */"##', no_comments)
+        self.assertIn('br"byte raw // ok"', no_comments)
+        self.assertIn('cr##"c raw "# ok"##', no_comments)
+        self.assertIn("let ok = 1;", no_comments)
+        self.assertNotIn("nested", no_comments)
+        self.assertNotIn("tail", no_comments)
+
+        no_lits = check_project.strip_comments_and_literals(src)
+        self.assertNotIn("still string", no_lits)
+        self.assertNotIn("byte raw", no_lits)
+        self.assertIn("let e = 'x';", no_lits)
+        self.assertIn("let g = 'x';", no_lits)
+        self.assertIn('let h = b"";', no_lits)
+        self.assertEqual(src.count("\n"), no_lits.count("\n"))
+
+        # Tricky char-literal edge cases: backslash before newline must not consume quote;
+        # trailing '\\' at true EOF (`\Z`) does, while trailing "'\\'\n" before newline must NOT.
+        self.assertEqual(check_project.strip_comments_and_literals("'\\'\n'"), "'\\'\n'")
+        self.assertEqual(check_project.strip_comments_and_literals("'\\'\n"), "'\\'\n")
+        self.assertEqual(check_project.strip_comments_and_literals("'\\'"), "'x'")
+
+    def test_build_delta_swar_bytewise_arithmetic_matches_reference_across_chunk_boundaries(self):
+        spec = spec_from_file_location("build_delta_swar_test", RELEASE_DIR / "build-delta.py")
+        delta_mod = module_from_spec(spec)
+        spec.loader.exec_module(delta_mod)
+
+        all_a = bytes(i for i in range(256) for _ in range(256))
+        all_b = bytes(j for _ in range(256) for j in range(256))
+        self.assertEqual(
+            delta_mod._bytes_sub_mod256(all_a, all_b),
+            bytes((a - b) & 0xFF for a, b in zip(all_a, all_b)),
+        )
+        self.assertEqual(
+            delta_mod._bytes_add_mod256(all_a, all_b),
+            bytes((a + b) & 0xFF for a, b in zip(all_a, all_b)),
+        )
+        for length in (0, 1, 15, 4095, 4096, 4097, 9000):
+            sa, sb = all_a[:length], all_b[:length]
+            diff = delta_mod._bytes_sub_mod256(sa, sb)
+            self.assertEqual(diff, bytes((a - b) & 0xFF for a, b in zip(sa, sb)))
+            self.assertEqual(delta_mod._bytes_add_mod256(sb, diff), sa)
+
+    def test_warm_cache_only_compiles_without_checkpoint_and_rejects_invalid_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            fake_root = tmp / "repo"
+            fake_root.mkdir()
+            lock_path, lock = self._make_fake_workspace(fake_root)
+            sdk_dir = self._make_fake_sdk(tmp / "media-sdk", lock, target="macos-arm64")
+            dist_out = tmp / "warm-out"
+            cargo_target = tmp / "cargo-target"
+            calls = []
+
+            def fake_run(args, cwd=None, env=None):
+                calls.append(list(map(str, args)))
+                return ""
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in package.SIGNING_ENV}
+            clean_env["CARGO_TARGET_DIR"] = str(cargo_target)
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(package, "ROOT", fake_root), \
+                 patch.object(package._media, "LOCK", lock_path), \
+                 patch.object(sys, "platform", "darwin"), \
+                 patch.object(package, "run", side_effect=fake_run):
+
+                def invoke(argv):
+                    with patch.object(sys, "argv", argv):
+                        package.main()
+
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        invoke([
+                            "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                            "--version", "0.0.14", "--mode", "local", "--prepare-only", "--warm-cache-only",
+                        ])
+                    self.assertEqual(ctx.exception.code, 2)
+
+                invoke([
+                    "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                    "--version", "0.0.14", "--mode", "local",
+                    "--prepare-only", "--defer-rust-source", "--defer-official-plugins", "--warm-cache-only",
+                ])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][:4], ["cargo", "build", "--locked", "--release"])
+                self.assertFalse((dist_out / "package-checkpoint.json").exists())
+                self.assertFalse((dist_out / "unsigned").exists())
+
+    def test_sign_manifest_unlinks_private_key_if_openssl_raises_oserror(self):
+        spec = spec_from_file_location("sign_manifest_cleanup_test", RELEASE_DIR / "sign-latest-manifest.py")
+        sign_mod = module_from_spec(spec)
+        spec.loader.exec_module(sign_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            manifest = Path(td) / "latest.json"
+            manifest.write_text('{"schema":1}\n', encoding="utf-8")
+            observed_key_paths: list[Path] = []
+
+            def boom(openssl, *args):
+                idx = args.index("-inkey") + 1
+                p = Path(args[idx])
+                observed_key_paths.append(p)
+                self.assertTrue(p.is_file())
+                raise OSError("openssl missing")
+
+            with patch.object(sign_mod, "_openssl", side_effect=boom):
+                with self.assertRaises(OSError):
+                    sign_mod.sign_manifest(manifest, "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n", [b"\x01" * 32])
+            self.assertEqual(len(observed_key_paths), 1)
+            self.assertFalse(observed_key_paths[0].exists())
 
 
 if __name__ == "__main__":

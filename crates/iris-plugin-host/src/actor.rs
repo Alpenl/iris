@@ -266,16 +266,7 @@ impl Actor {
     ) -> Result<(), ErrorCode> {
         self.shared.send_window(window, generation, bytes)
     }
-    pub(crate) fn send_window_user(
-        &self,
-        window: Id,
-        generation: Generation,
-        bytes: Vec<u8>,
-        user_initiated: bool,
-    ) -> Result<(), ErrorCode> {
-        self.shared
-            .send_window_user(window, generation, bytes, user_initiated)
-    }
+    #[cfg(test)]
     pub(crate) fn send_cancellable(
         &self,
         window: Id,
@@ -422,8 +413,8 @@ fn run(
     diag: &ActorDiag,
 ) -> Result<(), ErrorCode> {
     while let Some(mut message) = shared.next() {
-        let (global, windows) = shared.contexts();
-        instance.retain_contexts(global, &windows);
+        let (global, window_ctx) = shared.contexts();
+        instance.retain_contexts(global, window_ctx);
         if matches!(message, Message::Sweep) {
             continue;
         }
@@ -505,7 +496,7 @@ fn run(
             *result = Err(ErrorCode::Cancelled);
         }
         let bytes = match &mut message {
-            Message::Event { bytes, .. } => bytes.clone(),
+            Message::Event { bytes, .. } => std::mem::take(bytes),
             Message::Closed { window, .. } => {
                 serde_json::to_vec(&serde_json::json!({"event":"window_closed","window":window}))
                     .map_err(|_| ErrorCode::Internal)?
@@ -520,9 +511,8 @@ fn run(
             } => {
                 let result = match result {
                     Ok(outcome) => {
-                        let mut value = outcome.value.clone();
-                        let size = iris_core::bounded_json::encode(&value, MESSAGE_LIMIT - 1024)
-                            .map_err(json_error);
+                        let mut value = std::mem::take(&mut outcome.value);
+                        let size = crate::json_fits(&value, MESSAGE_LIMIT - 1024);
                         let delivered = if let Err(error) = size {
                             Err(error)
                         } else if let Some(blob) = &outcome.blob {
@@ -550,13 +540,7 @@ fn run(
             }
         };
         let bytes = if let Some(window) = window {
-            let body: serde_json::Value =
-                iris_core::bounded_json::decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
-            iris_core::bounded_json::encode(
-                &serde_json::json!({"event":"window", "window":window,"generation":generation,"body":body}),
-                MESSAGE_LIMIT,
-            )
-            .map_err(json_error)?
+            wrap_window_event(window, generation, &bytes)?
         } else {
             bytes
         };
@@ -739,6 +723,26 @@ fn push_update(
     }
     queue.items.push_back(update);
     Ok(true)
+}
+
+fn wrap_window_event(
+    window: Id,
+    generation: Generation,
+    body: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
+    use std::io::Write;
+    let mut out = Vec::with_capacity(body.len().saturating_add(128));
+    let _ = write!(
+        out,
+        "{{\"event\":\"window\",\"window\":\"{}\",\"generation\":{{\"media\":\"{}\",\"seek\":\"{}\",\"context\":\"{}\"}},\"body\":",
+        window.0, generation.media.0, generation.seek.0, generation.context.0
+    );
+    if out.len().saturating_add(body.len()).saturating_add(1) > MESSAGE_LIMIT {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    out.extend_from_slice(body);
+    out.push(b'}');
+    Ok(out)
 }
 
 #[cfg(test)]

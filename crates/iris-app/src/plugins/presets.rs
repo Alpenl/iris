@@ -2,7 +2,7 @@
 //! [`iris_core::preset::WorkspacePreset`] items while enforcing `Capability::UiTheme`,
 //! `Capability::MediaSource`, and `Capability::ControlPlayback` boundaries.
 
-use iris_api::v2::{Capability, SidebarTab as ApiSidebarTab};
+use iris_api::v2::{Capability, SidebarTab as ApiSidebarTab, source::SourceDescriptor};
 use iris_api::{
     AspectMode as ApiAspectMode, AudioChannelsMode as ApiAudioChannelsMode,
     AudioEqPreset as ApiAudioEqPreset, DeinterlaceMode as ApiDeinterlaceMode, PresetAssOverride,
@@ -12,7 +12,8 @@ use iris_api::{
 use iris_core::catalog::SidebarMode;
 use iris_core::player::AspectMode;
 use iris_core::preset::{
-    LayoutPatch, PlaybackPatch, PresetOrigin, WorkspacePreset, plugin_preset_id, sanitize_preset,
+    LayoutPatch, PlaybackPatch, PresetOrigin, WorkspacePreset, parse_plugin_preset_id,
+    plugin_preset_id, sanitize_preset,
 };
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DeinterlaceMode,
@@ -196,8 +197,9 @@ fn convert_playback_spec(
     (patch != PlaybackPatch::default()).then_some(patch)
 }
 
-fn resolve_open_source(
-    window: &WindowSession,
+fn resolve_open_source<'w>(
+    window: &'w WindowSession,
+    cached_sources: &mut Option<Vec<(&'w str, &'w str, &'w SourceDescriptor)>>,
     plugin_id: &str,
     info: Option<&PluginInfo>,
     source_id: Option<&str>,
@@ -209,14 +211,17 @@ fn resolve_open_source(
     if !info.is_some_and(|p| p.has_capability(Capability::MediaSource)) {
         return None;
     }
-    let declared_live = window
-        .media_sources()
-        .iter()
-        .any(|(pid, _, src)| *pid == plugin_id && src.id == sid);
     let declared_manifest = info
         .and_then(|p| p.binding.as_ref())
         .is_some_and(|b| b.manifest.sources.iter().any(|s| s.id == sid));
-    (declared_live || declared_manifest).then(|| (plugin_id.to_owned(), sid.to_owned()))
+    if declared_manifest {
+        return Some((plugin_id.to_owned(), sid.to_owned()));
+    }
+    let sources = cached_sources.get_or_insert_with(|| window.media_sources());
+    let declared_live = sources
+        .iter()
+        .any(|(pid, _, src)| *pid == plugin_id && src.id == sid);
+    declared_live.then(|| (plugin_id.to_owned(), sid.to_owned()))
 }
 
 /// Checks whether a plugin holds the capabilities needed to programmatically self-activate
@@ -261,13 +266,14 @@ pub(super) fn plugin_preset_authorized_for_programmatic_activation(
     preset.open_source.is_none() || info.has_capability(Capability::MediaSource)
 }
 
-pub(super) fn convert_plugin_preset(
-    window: &WindowSession,
+fn convert_plugin_preset_with_context<'w>(
+    window: &'w WindowSession,
+    cached_sources: &mut Option<Vec<(&'w str, &'w str, &'w SourceDescriptor)>>,
+    info: Option<&PluginInfo>,
     plugin_id: &str,
     plugin_name: &str,
     spec: &PresetSpec,
 ) -> WorkspacePreset {
-    let info = window.list().iter().find(|p| p.id == plugin_id);
     let layout = spec
         .layout
         .as_ref()
@@ -289,7 +295,13 @@ pub(super) fn convert_plugin_preset(
             .and_then(|pb| convert_playback_spec(info, pb)),
         // Plugin presets can NEVER enable/disable other plugins.
         plugins: None,
-        open_source: resolve_open_source(window, plugin_id, info, spec.open_source_id.as_deref()),
+        open_source: resolve_open_source(
+            window,
+            cached_sources,
+            plugin_id,
+            info,
+            spec.open_source_id.as_deref(),
+        ),
     };
     sanitize_preset(&mut preset);
     preset
@@ -298,9 +310,61 @@ pub(super) fn convert_plugin_preset(
 /// Converts all active plugin-contributed presets on `window` into sanitized,
 /// capability-enforced [`WorkspacePreset`] items.
 pub(super) fn plugin_presets_as_workspace(window: &WindowSession) -> Vec<WorkspacePreset> {
+    let plugins = window.list();
+    let mut cached_sources = None;
+    let mut last_info: Option<(&str, Option<&PluginInfo>)> = None;
     window
         .presets()
         .into_iter()
-        .map(|(pid, pname, spec)| convert_plugin_preset(window, pid, pname, spec))
+        .map(|(pid, pname, spec)| {
+            let info = match last_info {
+                Some((cached_pid, info)) if cached_pid == pid => info,
+                _ => {
+                    let found = plugins.iter().find(|p| p.id == pid);
+                    last_info = Some((pid, found));
+                    found
+                }
+            };
+            convert_plugin_preset_with_context(window, &mut cached_sources, info, pid, pname, spec)
+        })
+        .collect()
+}
+
+/// Resolves a single plugin preset by canonical `"plugin:<pid>:<id>"` without converting
+/// unrelated presets across other plugins.
+pub(super) fn find_plugin_preset(window: &WindowSession, full_id: &str) -> Option<WorkspacePreset> {
+    let (target_pid, target_local_id) = parse_plugin_preset_id(full_id)?;
+    let (pid, pname, spec) = window
+        .presets()
+        .into_iter()
+        .find(|(pid, _, spec)| *pid == target_pid && spec.id == target_local_id)?;
+    let info = window.list().iter().find(|p| p.id == pid);
+    let mut cached_sources = None;
+    Some(convert_plugin_preset_with_context(
+        window,
+        &mut cached_sources,
+        info,
+        pid,
+        pname,
+        spec,
+    ))
+}
+
+/// Resolves only the display name of a single plugin preset by canonical `"plugin:<pid>:<id>"`.
+pub(super) fn find_plugin_preset_name(window: &WindowSession, full_id: &str) -> Option<String> {
+    let (target_pid, target_local_id) = parse_plugin_preset_id(full_id)?;
+    window
+        .presets()
+        .into_iter()
+        .find(|(pid, _, spec)| *pid == target_pid && spec.id == target_local_id)
+        .map(|(_, _, spec)| spec.name.clone())
+}
+
+/// Returns canonical `"plugin:<pid>:<id>"` IDs for all enabled plugin presets in display order.
+pub(super) fn plugin_preset_ids(window: &WindowSession) -> Vec<String> {
+    window
+        .presets()
+        .into_iter()
+        .map(|(pid, _, spec)| plugin_preset_id(pid, &spec.id))
         .collect()
 }

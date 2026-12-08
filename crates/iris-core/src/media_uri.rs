@@ -48,11 +48,117 @@ pub enum MediaUri {
     },
 }
 
+#[cfg(unix)]
+#[inline]
+pub(crate) fn clean_unix_file_uri_path(path: &Path) -> Option<&str> {
+    let raw = path.to_str()?;
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return None;
+    }
+    if bytes.len() == 1 {
+        return Some(raw);
+    }
+    if bytes[1] == b'/' {
+        return None;
+    }
+    let mut seg_start = 1usize;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+        if b == b'/' {
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return None;
+            }
+            seg_start = i + 1;
+        } else if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')) {
+            return None;
+        }
+    }
+    let last = &bytes[seg_start..];
+    if last.is_empty() || last == b"." || last == b".." {
+        return None;
+    }
+    Some(raw)
+}
+
+#[inline]
+fn is_unencoded_component(s: &str) -> bool {
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'~' | b'!' | b'$' | b'\'' | b'(' | b')' | b'*' | b','
+            )
+    })
+}
+
 impl MediaUri {
+    /// Invokes `f` with the canonical [`Self::to_uri_string`] representation, using a stack
+    /// buffer to avoid heap allocation for common local paths, HTTP URLs, and plugin URIs.
+    pub(crate) fn with_uri_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        const STACK_CAP: usize = 512;
+        match self {
+            MediaUri::Local(path) => {
+                #[cfg(not(unix))]
+                let _ = path;
+                #[cfg(unix)]
+                if let Some(raw) = clean_unix_file_uri_path(path)
+                    && 7 + raw.len() <= STACK_CAP
+                {
+                    let mut buf = [0u8; STACK_CAP];
+                    buf[..7].copy_from_slice(b"file://");
+                    buf[7..7 + raw.len()].copy_from_slice(raw.as_bytes());
+                    let s = std::str::from_utf8(&buf[..7 + raw.len()]).expect("ASCII file URI");
+                    return f(s);
+                }
+                let owned = self.to_uri_string();
+                f(&owned)
+            }
+            MediaUri::HttpUrl(url) => f(url.trim_end_matches([' ', '\t', '\r', '\n'])),
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } => {
+                let total = 14 + plugin_id.len() + 1 + source_id.len() + 1 + entry_id.len();
+                if total <= STACK_CAP
+                    && is_unencoded_component(plugin_id)
+                    && is_unencoded_component(source_id)
+                    && is_unencoded_component(entry_id)
+                {
+                    let mut buf = [0u8; STACK_CAP];
+                    let mut pos = 0;
+                    for piece in [
+                        b"iris-plugin://".as_slice(),
+                        plugin_id.as_bytes(),
+                        b"/".as_slice(),
+                        source_id.as_bytes(),
+                        b"/".as_slice(),
+                        entry_id.as_bytes(),
+                    ] {
+                        buf[pos..pos + piece.len()].copy_from_slice(piece);
+                        pos += piece.len();
+                    }
+                    let s = std::str::from_utf8(&buf[..pos]).expect("ASCII plugin URI");
+                    return f(s);
+                }
+                let owned = self.to_uri_string();
+                f(&owned)
+            }
+        }
+    }
+
     /// Serializes this [`MediaUri`] into a canonical string representation that roundtrips via [`MediaUri::parse`].
     pub fn to_uri_string(&self) -> String {
         match self {
             MediaUri::Local(path) => {
+                #[cfg(unix)]
+                if let Some(raw) = clean_unix_file_uri_path(path) {
+                    let mut out = String::with_capacity(7 + raw.len());
+                    out.push_str("file://");
+                    out.push_str(raw);
+                    return out;
+                }
                 #[cfg(windows)]
                 let normalized = crate::library::windows_unverbatim_path(path);
                 #[cfg(windows)]
@@ -606,5 +712,48 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         let opaque = MediaUri::from(PathBuf::from(std::ffi::OsString::from_wide(&[0xd800, 65])));
         assert_eq!(MediaUri::parse(&opaque.to_uri_string()), opaque);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_unix_uri_and_with_uri_str_match_reference_url_encoding() {
+        for sample in [
+            "/",
+            "/a",
+            "/a/",
+            "/Users/alpen/Movies/Season_01/Episode-042.~test.mkv",
+            "/Users/alpen/.hidden/file..mkv",
+            "/a//b",
+            "/a/./b",
+            "/a/../b",
+            "/a/.",
+            "/a/..",
+            "/tmp/with space/file.mp4",
+            "/tmp/中文/视频.mkv",
+            "relative/clip.mp4",
+        ] {
+            let uri = MediaUri::Local(PathBuf::from(sample));
+            let fast = uri.to_uri_string();
+            let borrowed = uri.with_uri_str(str::to_owned);
+            assert_eq!(fast, borrowed, "with_uri_str mismatch for {sample:?}");
+            if let Some(clean) = super::clean_unix_file_uri_path(Path::new(sample)) {
+                let ref_url = url::Url::from_file_path(sample).unwrap();
+                assert_eq!(format!("file://{clean}"), ref_url.as_str(), "{sample:?}");
+                assert_eq!(
+                    MediaUri::decode_local_file_url(&ref_url).as_deref(),
+                    Some(Path::new(sample))
+                );
+            }
+        }
+        // Verify all 128 ASCII chars in plugin URI components match `to_uri_string`.
+        for b in 0u8..128 {
+            let s = format!("a{}b", b as char);
+            let uri = MediaUri::Plugin {
+                plugin_id: s.clone(),
+                source_id: "src".into(),
+                entry_id: s,
+            };
+            assert_eq!(uri.with_uri_str(str::to_owned), uri.to_uri_string());
+        }
     }
 }

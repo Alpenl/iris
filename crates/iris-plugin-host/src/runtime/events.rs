@@ -12,6 +12,35 @@ fn opt_in_event_name(event: &HostEvent<serde_json::Value>) -> Option<&'static st
     }
 }
 
+/// Fast pre-filter matching `filter` for broadcast events so `WindowSession::broadcast`
+/// avoids cloning, encoding, and waking the coordinator for unsubscribed/ungranted plugins.
+pub(crate) fn accepts_broadcast(
+    event: &HostEvent<serde_json::Value>,
+    grants: &BTreeSet<Capability>,
+    subscribe_events: &[String],
+) -> bool {
+    if let Some(name) = opt_in_event_name(event)
+        && !subscribe_events.iter().any(|s| s == name)
+    {
+        return false;
+    }
+    match event {
+        HostEvent::MediaOpened { .. }
+        | HostEvent::StateChanged { .. }
+        | HostEvent::MediaClosed { .. }
+        | HostEvent::MediaEnded { .. }
+        | HostEvent::Seeked { .. }
+        | HostEvent::WorkspaceChanged { .. }
+        | HostEvent::QueueChanged { .. } => grants.contains(&Capability::ReadState),
+        HostEvent::Tick { .. } => {
+            grants.contains(&Capability::ReadState)
+                || grants.contains(&Capability::UiOverlay)
+                || grants.contains(&Capability::MediaEnhance)
+        }
+        _ => true,
+    }
+}
+
 pub(super) fn filter(
     mut event: HostEvent<serde_json::Value>,
     grants: &BTreeSet<Capability>,

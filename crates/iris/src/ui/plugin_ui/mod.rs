@@ -37,10 +37,46 @@ const MAX_INLINE_SVG_IN_FLIGHT_PER_PLUGIN: usize = 4;
 const MAX_INLINE_SVG_IN_FLIGHT_GLOBAL: usize = 12;
 const MAX_INLINE_SVG_FRAME_SCHEDULE: usize = 8;
 
+/// Fast 2-lane 64-bit word hash for inline SVG cache lookup rejection (avoids serial
+/// byte-by-byte FNV-1a chains across multi-KB SVG documents on every render frame).
+fn hash_svg_bytes(svg: &str) -> u64 {
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+    let bytes = svg.as_bytes();
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let w1 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w2 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        h1 = (h1.rotate_left(5) ^ w1).wrapping_mul(K1);
+        h2 = (h2.rotate_left(7) ^ w2).wrapping_mul(K2);
+    }
+    let (rem8, tail_bytes) = rem.as_chunks::<8>();
+    if let Some(chunk) = rem8.first() {
+        let w = u64::from_le_bytes(*chunk);
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(K1);
+    }
+    let mut tail = 0u64;
+    for (shift, &b) in tail_bytes.iter().enumerate() {
+        tail |= u64::from(b) << (shift * 8);
+    }
+    h2 = (h2.rotate_left(7) ^ tail).wrapping_mul(K2);
+    let mut h = h1 ^ h2.rotate_left(31);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct InlineSvgKey {
     pub(super) owner: String,
     pub(super) svg: String,
+    pub(super) svg_hash: u64,
     pub(super) width: u32,
     pub(super) height: u32,
 }
@@ -99,10 +135,19 @@ impl InlineSvgCache {
         next
     }
 
-    fn find_entry_index(&self, owner: &str, svg: &str, width: u32, height: u32) -> Option<usize> {
+    fn find_entry_index(
+        &self,
+        owner: &str,
+        svg: &str,
+        svg_hash: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<usize> {
         self.entries.iter().position(|slot| {
-            slot.key.width == width
+            slot.key.svg_hash == svg_hash
+                && slot.key.width == width
                 && slot.key.height == height
+                && slot.key.svg.len() == svg.len()
                 && slot.key.owner == owner
                 && slot.key.svg == svg
         })
@@ -112,11 +157,17 @@ impl InlineSvgCache {
         &self,
         owner: &str,
         svg: &str,
+        svg_hash: u64,
         width: u32,
         height: u32,
     ) -> Option<usize> {
         self.in_flight.iter().position(|k| {
-            k.width == width && k.height == height && k.owner == owner && k.svg == svg
+            k.svg_hash == svg_hash
+                && k.width == width
+                && k.height == height
+                && k.svg.len() == svg.len()
+                && k.owner == owner
+                && k.svg == svg
         })
     }
 
@@ -155,7 +206,11 @@ impl InlineSvgCache {
         width: u32,
         height: u32,
     ) -> Option<InlineSvgLookup> {
-        if let Some(idx) = self.find_entry_index(owner, svg, width, height) {
+        if self.entries.is_empty() && self.in_flight.is_empty() {
+            return None;
+        }
+        let svg_hash = hash_svg_bytes(svg);
+        if let Some(idx) = self.find_entry_index(owner, svg, svg_hash, width, height) {
             let slot = &self.entries[idx];
             slot.last_used.set(self.next_tick());
             return Some(match &slot.entry {
@@ -164,7 +219,7 @@ impl InlineSvgCache {
             });
         }
         if self
-            .find_in_flight_index(owner, svg, width, height)
+            .find_in_flight_index(owner, svg, svg_hash, width, height)
             .is_some()
         {
             return Some(InlineSvgLookup::InFlight);
@@ -179,9 +234,12 @@ impl InlineSvgCache {
         width: u32,
         height: u32,
     ) -> Option<(InlineSvgKey, (u64, u64))> {
-        if self.find_entry_index(owner, svg, width, height).is_some()
+        let svg_hash = hash_svg_bytes(svg);
+        if self
+            .find_entry_index(owner, svg, svg_hash, width, height)
+            .is_some()
             || self
-                .find_in_flight_index(owner, svg, width, height)
+                .find_in_flight_index(owner, svg, svg_hash, width, height)
                 .is_some()
         {
             return None;
@@ -196,6 +254,7 @@ impl InlineSvgCache {
         let key = InlineSvgKey {
             owner: owner.to_owned(),
             svg: svg.to_owned(),
+            svg_hash,
             width,
             height,
         };
@@ -219,7 +278,9 @@ impl InlineSvgCache {
             return (false, Vec::new());
         }
         let mut evicted = Vec::new();
-        if let Some(pos) = self.find_entry_index(&key.owner, &key.svg, key.width, key.height) {
+        if let Some(pos) =
+            self.find_entry_index(&key.owner, &key.svg, key.svg_hash, key.width, key.height)
+        {
             self.remove_entry_at(pos, &mut evicted);
         }
         let entry = match decoded {
@@ -328,18 +389,41 @@ impl InlineSvgCache {
     }
 }
 
+/// Precomputed Q23 reciprocal table `ceil(255 * 2^23 / a)` for bit-exact division-free
+/// unpremultiplication matching `((c * 255 + a / 2) / a).min(255)` for all `c in 0..=255`,
+/// `a in 1..=254`.
+const UNPREMUL_RECIP_Q23: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1usize;
+    while a < 255 {
+        table[a] = (255u32 << 23).div_ceil(a as u32);
+        a += 1;
+    }
+    table
+};
+
+#[inline]
+fn unpremul_channel(c: u8, a: u8, recip_q23: u32) -> u8 {
+    ((u32::from(c.min(a)) * recip_q23 + (1 << 22)) >> 23) as u8
+}
+
 fn premul_rgba_to_straight_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
     for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        if a == 0 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
-            out.extend_from_slice(&[b, g, r, 255]);
+        let px = if a == 255 {
+            [b, g, r, 255]
+        } else if a == 0 {
+            [0, 0, 0, 0]
         } else {
-            let alpha = u32::from(a);
-            let unpremul = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
-            out.extend_from_slice(&[unpremul(b), unpremul(g), unpremul(r), a]);
-        }
+            let recip = UNPREMUL_RECIP_Q23[usize::from(a)];
+            [
+                unpremul_channel(b, a, recip),
+                unpremul_channel(g, a, recip),
+                unpremul_channel(r, a, recip),
+                a,
+            ]
+        };
+        out.extend_from_slice(&px);
     }
     out
 }
@@ -610,7 +694,7 @@ impl WindowShell {
                 } else {
                     total
                 };
-                let shell = self.app.effective_shell_config();
+                let shell = self.effective_shell_config();
                 match shell.dock {
                     DockMode::FloatingAutoHide | DockMode::BottomHover => {
                         let margin = shell.dock_margin.unwrap_or(12.);
@@ -1185,6 +1269,17 @@ mod tests {
             premul_rgba_to_straight_bgra(&[0, 0, 0, 0, 200, 100, 50, 255, 64, 32, 0, 128]),
             vec![0, 0, 0, 0, 50, 100, 200, 255, 0, 64, 128, 128]
         );
+        // Exhaustively verify Q23 reciprocal table matches exact integer rounding for every
+        // (channel, alpha) pair across 0..=255 × 1..=254.
+        for a in 1u8..=254 {
+            let alpha = u32::from(a);
+            let recip = super::UNPREMUL_RECIP_Q23[usize::from(a)];
+            for c in 0u8..=255 {
+                let expected = ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
+                let got = super::unpremul_channel(c, a, recip);
+                assert_eq!(got, expected, "mismatch at c={c}, a={a}");
+            }
+        }
     }
 
     #[test]

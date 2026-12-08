@@ -1,7 +1,7 @@
 //! Unified URI-keyed personal records and recent media list (`records.tsv`, `recent.tsv`).
 //! Stored in the application data directory, never beside media files.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -135,6 +135,8 @@ impl RecordEdit {
 pub struct Store {
     annotations: annotations::AnnotationStore,
     records: BTreeMap<String, Record>,
+    /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
+    fast_records: HashMap<String, Record>,
     recent: Vec<MediaUri>,
     recent_titles: BTreeMap<String, String>,
     edits: BTreeMap<String, RecordEdit>,
@@ -179,6 +181,7 @@ impl Store {
                 ) {
                     log::error!("reading records during lock contention: {e}");
                 }
+                store.rebuild_fast_records();
                 let mut ignored_recent_extras = ExtraColumns::new();
                 if let Err(e) = read_recent(
                     &dir.join("recent.tsv"),
@@ -472,6 +475,7 @@ impl Store {
             Self::write_records(&path, &records, &extras)?;
         }
         self.records = records;
+        self.rebuild_fast_records();
         self.edits.clear();
         self.in_flight.clear();
         self.clear_all_progress = false;
@@ -499,10 +503,31 @@ impl Store {
         fs_util::atomic_write(path, text)
     }
 
+    fn rebuild_fast_records(&mut self) {
+        self.fast_records.clear();
+        self.fast_records.reserve(self.records.len());
+        for (k, &v) in &self.records {
+            self.fast_records.insert(k.clone(), v);
+        }
+    }
+
+    fn set_record(&mut self, key: String, record: Record) {
+        self.fast_records.insert(key.clone(), record);
+        self.records.insert(key, record);
+    }
+
+    fn remove_record(&mut self, key: &str) -> Option<Record> {
+        self.fast_records.remove(key);
+        self.records.remove(key)
+    }
+
+    #[inline]
+    fn record_for(&self, uri: &MediaUri) -> Option<Record> {
+        uri.with_uri_str(|key| self.fast_records.get(key).copied())
+    }
+
     pub fn is_favorite(&self, uri: &MediaUri) -> bool {
-        self.records
-            .get(&uri.to_uri_string())
-            .is_some_and(|r| r.favorite)
+        self.record_for(uri).is_some_and(|r| r.favorite)
     }
 
     pub fn toggle_favorite(&mut self, uri: &MediaUri) -> bool {
@@ -513,11 +538,13 @@ impl Store {
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return false;
         }
-        let r = self.records.entry(key.clone()).or_default();
+        let mut r = self.fast_records.get(&key).copied().unwrap_or_default();
         r.favorite = !r.favorite;
         let fav = r.favorite;
         if !fav && r.position <= 0. && r.duration <= 0. {
-            self.records.remove(&key);
+            self.remove_record(&key);
+        } else {
+            self.set_record(key.clone(), r);
         }
         self.edits.entry(key).or_default().favorite = Some(fav);
         self.save();
@@ -526,12 +553,14 @@ impl Store {
 
     pub fn remove_favorite(&mut self, uri: &MediaUri) -> bool {
         let key = uri.to_uri_string();
-        if let Some(r) = self.records.get_mut(&key)
+        if let Some(mut r) = self.fast_records.get(&key).copied()
             && r.favorite
         {
             r.favorite = false;
             if r.position <= 0. && r.duration <= 0. {
-                self.records.remove(&key);
+                self.remove_record(&key);
+            } else {
+                self.set_record(key.clone(), r);
             }
             self.edits.entry(key).or_default().favorite = Some(false);
             self.save();
@@ -541,7 +570,7 @@ impl Store {
     }
 
     pub fn progress_ratio(&self, uri: &MediaUri) -> Option<f32> {
-        let r = self.records.get(&uri.to_uri_string())?;
+        let r = self.record_for(uri)?;
         if r.duration > 0. && r.position >= 5. && r.position < r.duration - 5. {
             Some((r.position / r.duration).clamp(0., 1.) as f32)
         } else {
@@ -550,13 +579,26 @@ impl Store {
     }
 
     pub fn resume(&self, uri: &MediaUri) -> f64 {
-        self.records
-            .get(&uri.to_uri_string())
+        self.record_for(uri)
             .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
             .map_or(0., |r| r.position)
     }
 
     pub fn resume_path(&self, path: &Path) -> f64 {
+        #[cfg(unix)]
+        if let Some(raw) = crate::media_uri::clean_unix_file_uri_path(path)
+            && 7 + raw.len() <= 512
+        {
+            let mut buf = [0u8; 512];
+            buf[..7].copy_from_slice(b"file://");
+            buf[7..7 + raw.len()].copy_from_slice(raw.as_bytes());
+            let key = std::str::from_utf8(&buf[..7 + raw.len()]).expect("ASCII file URI");
+            return self
+                .fast_records
+                .get(key)
+                .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
+                .map_or(0., |r| r.position);
+        }
         self.resume(&MediaUri::from(path))
     }
 
@@ -572,7 +614,7 @@ impl Store {
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return false;
         }
-        let previous = self.records.get(&key).copied();
+        let previous = self.fast_records.get(&key).copied();
         let before = previous.map(|r| (r.position, r.duration));
         if eof {
             let Some(r) = previous else { return false };
@@ -585,7 +627,7 @@ impl Store {
                 .or_default()
                 .remember_progress(before, (0., 0.));
             if r.favorite {
-                self.records.insert(
+                self.set_record(
                     key,
                     Record {
                         position: 0.,
@@ -594,7 +636,7 @@ impl Store {
                     },
                 );
             } else {
-                self.records.remove(&key);
+                self.remove_record(&key);
             }
             return true;
         }
@@ -610,7 +652,7 @@ impl Store {
             .entry(key.clone())
             .or_default()
             .remember_progress(before, (next_pos, duration));
-        self.records.insert(
+        self.set_record(
             key,
             Record {
                 favorite: previous.is_some_and(|r| r.favorite),
@@ -627,7 +669,7 @@ impl Store {
 
     pub fn reset_progress(&mut self, uri: &MediaUri) -> bool {
         let key = uri.to_uri_string();
-        let Some(r) = self.records.get(&key).copied() else {
+        let Some(r) = self.fast_records.get(&key).copied() else {
             return false;
         };
         if r.position <= 0. && r.duration <= 0. {
@@ -635,7 +677,7 @@ impl Store {
         }
         self.abort_in_flight_flush();
         if r.favorite {
-            self.records.insert(
+            self.set_record(
                 key.clone(),
                 Record {
                     position: 0.,
@@ -644,7 +686,7 @@ impl Store {
                 },
             );
         } else {
-            self.records.remove(&key);
+            self.remove_record(&key);
         }
         let edit = self.edits.entry(key).or_default();
         edit.progress = Some((0., 0.));
@@ -656,6 +698,7 @@ impl Store {
     pub fn clear_progress(&mut self) -> usize {
         self.abort_in_flight_flush();
         let cleared = clear_record_progress(&mut self.records);
+        self.rebuild_fast_records();
         self.edits.retain(|_, edit| {
             edit.progress = None;
             edit.progress_before = None;
@@ -704,7 +747,7 @@ impl Store {
         self.abort_in_flight_flush();
         for uri in &missing {
             let key = uri.to_uri_string();
-            if self.records.remove(&key).is_some() {
+            if self.remove_record(&key).is_some() {
                 let edit = self.edits.entry(key.clone()).or_default();
                 edit.favorite = Some(false);
                 edit.progress = Some((0., 0.));

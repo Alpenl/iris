@@ -78,24 +78,21 @@ fn escape(value: &str, special: &str) -> String {
     }
     out
 }
-fn triple(fields: &[&str]) -> Result<[f32; 3], ErrorCode> {
-    if fields.len() != 3 {
+fn parse_sample(s: &str) -> Result<f32, ErrorCode> {
+    let val: f32 = s.parse().map_err(|_| ErrorCode::InvalidArgument)?;
+    if !val.is_finite() || !(-16. ..=16.).contains(&val) {
         return Err(ErrorCode::InvalidArgument);
     }
-    let mut out = [0_f32; 3];
-    for (i, s) in fields.iter().enumerate() {
-        out[i] = s.parse().map_err(|_| ErrorCode::InvalidArgument)?;
-        if !out[i].is_finite() || !(-16. ..=16.).contains(&out[i]) {
-            return Err(ErrorCode::InvalidArgument);
-        }
-    }
-    Ok(out)
+    Ok(val)
+}
+fn triple(a: &str, b: &str, c: &str) -> Result<[f32; 3], ErrorCode> {
+    Ok([parse_sample(a)?, parse_sample(b)?, parse_sample(c)?])
 }
 fn validate(bytes: &[u8]) -> Result<u32, ErrorCode> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::InvalidArgument)?;
-    if text.contains('\0') {
+    if bytes.contains(&0) {
         return Err(ErrorCode::InvalidArgument);
     }
+    let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::InvalidArgument)?;
     let mut size = None::<u32>;
     let mut min = None;
     let mut max = None;
@@ -109,16 +106,22 @@ fn validate(bytes: &[u8]) -> Result<u32, ErrorCode> {
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        match fields[0] {
+        let mut parts = line.split_ascii_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        match first {
             "TITLE" if !title && rows == 0 => {
                 title = true;
                 if !line[5..].trim_start().starts_with('"') || !line.ends_with('"') {
                     return Err(ErrorCode::InvalidArgument);
                 }
             }
-            "LUT_3D_SIZE" if size.is_none() && rows == 0 && fields.len() == 2 => {
-                let n = fields[1]
+            "LUT_3D_SIZE" if size.is_none() && rows == 0 => {
+                let (Some(n_str), None) = (parts.next(), parts.next()) else {
+                    return Err(ErrorCode::Unsupported);
+                };
+                let n = n_str
                     .parse::<u32>()
                     .map_err(|_| ErrorCode::InvalidArgument)?;
                 if !(2..=65).contains(&n) {
@@ -126,13 +129,30 @@ fn validate(bytes: &[u8]) -> Result<u32, ErrorCode> {
                 }
                 size = Some(n);
             }
-            "DOMAIN_MIN" if min.is_none() && rows == 0 => min = Some(triple(&fields[1..])?),
-            "DOMAIN_MAX" if max.is_none() && rows == 0 => max = Some(triple(&fields[1..])?),
+            "DOMAIN_MIN" if min.is_none() && rows == 0 => {
+                let (Some(a), Some(b), Some(c), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(ErrorCode::InvalidArgument);
+                };
+                min = Some(triple(a, b, c)?);
+            }
+            "DOMAIN_MAX" if max.is_none() && rows == 0 => {
+                let (Some(a), Some(b), Some(c), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(ErrorCode::InvalidArgument);
+                };
+                max = Some(triple(a, b, c)?);
+            }
             _ => {
                 if size.is_none() {
                     return Err(ErrorCode::Unsupported);
                 }
-                triple(&fields)?;
+                let (Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next()) else {
+                    return Err(ErrorCode::InvalidArgument);
+                };
+                triple(first, b, c)?;
                 rows += 1;
                 if rows > 65usize.pow(3) {
                     return Err(ErrorCode::QuotaExceeded);

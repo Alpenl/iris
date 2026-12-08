@@ -81,6 +81,45 @@ pub(crate) const fn json_error(
     }
 }
 
+/// Checks whether serializing `value` to compact JSON fits within `limit` bytes
+/// without allocating an output buffer.
+pub(crate) fn json_fits<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<(), iris_api::v2::ErrorCode> {
+    struct CountingWriter {
+        len: usize,
+        limit: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.len) {
+                self.exceeded = true;
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            self.len += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CountingWriter {
+        len: 0,
+        limit,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return Err(if writer.exceeded {
+            iris_api::v2::ErrorCode::QuotaExceeded
+        } else {
+            iris_api::v2::ErrorCode::InvalidArgument
+        });
+    }
+    Ok(())
+}
+
 /// Converts a protocol-2 plugin `SourceEntry` into a core [`iris_core::catalog::CatalogItem`].
 pub fn catalog_item_from_source_entry(
     plugin_id: &str,

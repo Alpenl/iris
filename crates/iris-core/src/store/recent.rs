@@ -13,7 +13,7 @@ use crate::media_uri::MediaUri;
 
 use super::{
     ExtraColumns, MAX_RECORD_KEY, Store, canonical_hex_matches, decode_any_media_uri, push_hex,
-    read_tsv, valid_extra_tail,
+    read_tsv, tsv::decode_hex_bytes, valid_extra_tail,
 };
 
 pub(super) const MAX_RECENT: usize = 20;
@@ -58,18 +58,7 @@ fn is_bidi_format(ch: char) -> bool {
 }
 
 fn decode_hex_utf8(hex_text: &str, max_bytes: usize) -> Option<String> {
-    if hex_text.is_empty()
-        || !hex_text.len().is_multiple_of(2)
-        || hex_text.len() > max_bytes * 2
-        || !hex_text.is_ascii()
-    {
-        return None;
-    }
-    let bytes: Vec<u8> = (0..hex_text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex_text[i..i + 2], 16))
-        .collect::<Result<_, _>>()
-        .ok()?;
+    let bytes = decode_hex_bytes(hex_text, max_bytes)?;
     if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }

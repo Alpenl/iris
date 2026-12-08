@@ -3,6 +3,7 @@
 
 mod catalog;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -67,31 +68,31 @@ pub fn keymap_path() -> Option<PathBuf> {
     fs_util::data_dir().map(|d| d.join("keymap.json"))
 }
 
-fn split_keystroke(spec: &str) -> Option<(Vec<&str>, &str)> {
+fn split_keystroke_parts(spec: &str) -> Option<(Option<&str>, &str)> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed == "-" {
-        return Some((Vec::new(), "-"));
+        return Some((None, "-"));
     }
     if let Some(prefix) = trimmed.strip_suffix("--") {
-        let mods: Vec<&str> = prefix.split('-').collect();
-        return Some((mods, "-"));
+        return Some((Some(prefix), "-"));
     }
-    let mut parts: Vec<&str> = trimmed.split('-').collect();
-    let key = parts.pop()?;
-    (!key.is_empty()).then_some((parts, key))
+    if let Some((prefix, key)) = trimmed.rsplit_once('-') {
+        return (!key.is_empty()).then_some((Some(prefix), key));
+    }
+    Some((None, trimmed))
 }
 
-fn safe_while_typing(chord: &CanonicalChord, is_macos: bool) -> bool {
+fn safe_while_typing(chord: &CanonicalChord<'_>, is_macos: bool) -> bool {
     if chord.alt {
         return false; // Option and AltGr can produce text, including dead keys.
     }
     let primary = if is_macos { chord.cmd } else { chord.ctrl };
     if primary {
         return !matches!(
-            chord.key.as_str(),
+            chord.key.as_ref(),
             "a" | "c"
                 | "v"
                 | "x"
@@ -199,64 +200,143 @@ pub fn normalize_gpui_keystroke_for_os(
     canonical_binding(&spec)
 }
 
-fn normalize_key(raw: &str) -> Option<String> {
-    let base = raw.to_ascii_lowercase();
-    if base.is_empty()
-        || (base.contains('-') && base != "-")
-        || base.chars().any(|c| c.is_whitespace() || c.is_control())
+#[derive(Default)]
+struct ModFlags {
+    cmd: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    secondary: bool,
+    explicit_ctrl: bool,
+}
+
+fn parse_mod_flags(mods: Option<&str>, is_macos: bool) -> Option<ModFlags> {
+    let mut flags = ModFlags::default();
+    let Some(prefix) = mods else {
+        return Some(flags);
+    };
+    for m in prefix.split('-') {
+        if m.eq_ignore_ascii_case("secondary") {
+            flags.secondary = true;
+            if is_macos {
+                flags.cmd = true;
+            } else {
+                flags.ctrl = true;
+            }
+        } else if m.eq_ignore_ascii_case("cmd")
+            || m.eq_ignore_ascii_case("command")
+            || m.eq_ignore_ascii_case("platform")
+            || m.eq_ignore_ascii_case("super")
+            || m.eq_ignore_ascii_case("meta")
+            || m.eq_ignore_ascii_case("win")
+        {
+            flags.cmd = true;
+        } else if m.eq_ignore_ascii_case("ctrl") || m.eq_ignore_ascii_case("control") {
+            flags.ctrl = true;
+            flags.explicit_ctrl = true;
+        } else if m.eq_ignore_ascii_case("alt") || m.eq_ignore_ascii_case("option") {
+            flags.alt = true;
+        } else if m.eq_ignore_ascii_case("shift") {
+            flags.shift = true;
+        } else {
+            return None;
+        }
+    }
+    Some(flags)
+}
+
+fn normalize_key_cow(raw: &str) -> Option<Cow<'_, str>> {
+    if raw.is_empty()
+        || (raw.as_bytes().contains(&b'-') && raw != "-")
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }
-    Some(match base.as_str() {
-        "shift" | "control" | "ctrl" | "alt" | "option" | "cmd" | "command" | "platform"
-        | "super" | "meta" | "win" | "capslock" | "fn" | "function" | "secondary" => return None,
-        "esc" => "escape".into(),
-        "return" => "enter".into(),
-        "pgup" => "pageup".into(),
-        "pgdn" => "pagedown".into(),
-        "del" => "delete".into(),
-        "ins" => "insert".into(),
-        "arrowleft" => "left".into(),
-        "arrowright" => "right".into(),
-        "arrowup" => "up".into(),
-        "arrowdown" => "down".into(),
-        _ => base,
-    })
+    // Reject bare modifier tokens and map common key aliases without heap allocation.
+    if raw.eq_ignore_ascii_case("shift")
+        || raw.eq_ignore_ascii_case("control")
+        || raw.eq_ignore_ascii_case("ctrl")
+        || raw.eq_ignore_ascii_case("alt")
+        || raw.eq_ignore_ascii_case("option")
+        || raw.eq_ignore_ascii_case("cmd")
+        || raw.eq_ignore_ascii_case("command")
+        || raw.eq_ignore_ascii_case("platform")
+        || raw.eq_ignore_ascii_case("super")
+        || raw.eq_ignore_ascii_case("meta")
+        || raw.eq_ignore_ascii_case("win")
+        || raw.eq_ignore_ascii_case("capslock")
+        || raw.eq_ignore_ascii_case("fn")
+        || raw.eq_ignore_ascii_case("function")
+        || raw.eq_ignore_ascii_case("secondary")
+    {
+        return None;
+    }
+    if raw.eq_ignore_ascii_case("esc") {
+        return Some(Cow::Borrowed("escape"));
+    }
+    if raw.eq_ignore_ascii_case("return") {
+        return Some(Cow::Borrowed("enter"));
+    }
+    if raw.eq_ignore_ascii_case("pgup") {
+        return Some(Cow::Borrowed("pageup"));
+    }
+    if raw.eq_ignore_ascii_case("pgdn") {
+        return Some(Cow::Borrowed("pagedown"));
+    }
+    if raw.eq_ignore_ascii_case("del") {
+        return Some(Cow::Borrowed("delete"));
+    }
+    if raw.eq_ignore_ascii_case("ins") {
+        return Some(Cow::Borrowed("insert"));
+    }
+    if raw.eq_ignore_ascii_case("arrowleft") {
+        return Some(Cow::Borrowed("left"));
+    }
+    if raw.eq_ignore_ascii_case("arrowright") {
+        return Some(Cow::Borrowed("right"));
+    }
+    if raw.eq_ignore_ascii_case("arrowup") {
+        return Some(Cow::Borrowed("up"));
+    }
+    if raw.eq_ignore_ascii_case("arrowdown") {
+        return Some(Cow::Borrowed("down"));
+    }
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Borrowed(raw))
+    } else {
+        Some(Cow::Owned(raw.to_ascii_lowercase()))
+    }
 }
 
 /// Normalizes spelling and rejects malformed chords for storage and conflict checks.
 pub fn canonical_binding(spec: &str) -> Option<String> {
-    let (mods, raw_key) = split_keystroke(spec)?;
-    let (cmd, ctrl, alt, mut shift) = parse_mods(&mods, false)?;
-    let secondary = mods.iter().any(|m| m.eq_ignore_ascii_case("secondary"));
-    let explicit_ctrl = mods
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case("ctrl") || m.eq_ignore_ascii_case("control"));
-    let normalized_key = normalize_key(raw_key)?;
-    let mut key = normalized_key.as_str();
-    shift |= raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_uppercase();
-    if cmd || ctrl || alt {
+    let (mods, raw_key) = split_keystroke_parts(spec)?;
+    let mut flags = parse_mod_flags(mods, false)?;
+    let normalized_key = normalize_key_cow(raw_key)?;
+    let mut key = normalized_key.as_ref();
+    flags.shift |= raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_uppercase();
+    if flags.cmd || flags.ctrl || flags.alt {
         // Modified glyph aliases carry an implicit Shift: Ctrl+? is Ctrl+Shift+/.
         if let Some(base) = punctuation_equivalent(key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
             key = base;
-            shift = true;
+            flags.shift = true;
         }
-    } else if shift {
+    } else if flags.shift {
         // Bare symbols keep their glyph spelling (e.g. the default + binding).
         if let Some(glyph) = punctuation_equivalent(key, UNSHIFTED_KEYS, SHIFTED_KEYS) {
             key = glyph;
-            shift = false;
+            flags.shift = false;
         } else if key.len() == 1 && SHIFTED_KEYS.contains(key) {
-            shift = false;
+            flags.shift = false;
         }
     }
     let mut out = String::with_capacity(spec.len());
     for (on, prefix) in [
-        (secondary, "secondary-"),
-        (cmd, "cmd-"),
-        (ctrl && explicit_ctrl, "ctrl-"),
-        (alt, "alt-"),
-        (shift, "shift-"),
+        (flags.secondary, "secondary-"),
+        (flags.cmd, "cmd-"),
+        (flags.ctrl && flags.explicit_ctrl, "ctrl-"),
+        (flags.alt, "alt-"),
+        (flags.shift, "shift-"),
     ] {
         if on {
             out.push_str(prefix);
@@ -301,7 +381,7 @@ pub fn os_reserved_window_shortcut(keystroke: &str, is_macos: bool) -> Option<&'
     let chord = canonicalize_for_host(keystroke, is_macos)?;
     if is_macos {
         if chord.cmd && !chord.ctrl && !chord.alt && !chord.shift {
-            return match chord.key.as_str() {
+            return match chord.key.as_ref() {
                 "q" => Some("os_quit"),
                 "w" => Some("os_close_window"),
                 "m" => Some("os_minimize"),
@@ -315,43 +395,46 @@ pub fn os_reserved_window_shortcut(keystroke: &str, is_macos: bool) -> Option<&'
     None
 }
 
-fn reserved_for_os(keystroke: &str, is_macos: bool) -> Option<&'static str> {
-    let needle = canonicalize_for_host(keystroke, is_macos)?;
-    RESERVED_SHORTCUTS.into_iter().find_map(|(key, id)| {
-        (canonicalize_for_host(key, is_macos).as_ref() == Some(&needle)).then_some(id)
-    })
-}
-
-fn parse_mods(mods: &[&str], is_macos: bool) -> Option<(bool, bool, bool, bool)> {
-    let (mut cmd, mut ctrl, mut alt, mut shift) = (false, false, false, false);
-    for m in mods {
-        match m.to_ascii_lowercase().as_str() {
-            "secondary" if is_macos => cmd = true,
-            "secondary" => ctrl = true,
-            "cmd" | "command" | "platform" | "super" | "meta" | "win" => cmd = true,
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "option" => alt = true,
-            "shift" => shift = true,
-            _ => return None,
+fn reserved_for_chord(needle: &CanonicalChord<'_>, is_macos: bool) -> Option<&'static str> {
+    let (primary, other) = if is_macos {
+        (needle.cmd, needle.ctrl)
+    } else {
+        (needle.ctrl, needle.cmd)
+    };
+    if !primary && !other && !needle.alt && !needle.shift && needle.key == "escape" {
+        return Some("exit_fullscreen");
+    }
+    if primary && !other {
+        if !needle.alt && !needle.shift && needle.key == "i" {
+            return Some("toggle_info");
+        }
+        if !needle.alt && needle.shift && needle.key == "p" {
+            return Some("open_palette");
+        }
+        if needle.alt && needle.shift && needle.key == "r" {
+            return Some("reset_appearance");
         }
     }
-    Some((cmd, ctrl, alt, shift))
+    None
+}
+
+fn reserved_for_os(keystroke: &str, is_macos: bool) -> Option<&'static str> {
+    let needle = canonicalize_for_host(keystroke, is_macos)?;
+    reserved_for_chord(&needle, is_macos)
 }
 
 /// Formats a GPUI keystroke string for UI badges and menus.
 pub fn format_keystroke_display(spec: &str, is_macos: bool) -> String {
-    let Some(normalized) = canonical_binding(spec) else {
+    let Some(chord) = canonicalize_for_host(spec, is_macos) else {
         return String::new();
     };
-    let (mods, raw_key) = split_keystroke(&normalized).expect("canonical binding has a key");
-    let (has_cmd, has_ctrl, has_alt, has_shift) =
-        parse_mods(&mods, is_macos).unwrap_or((false, false, false, false));
-    let key_lower = raw_key.to_ascii_lowercase();
+    let (has_cmd, has_ctrl, has_alt, has_shift) = (chord.cmd, chord.ctrl, chord.alt, chord.shift);
+    let key_lower = chord.key.as_ref();
     let is_fkey = key_lower
         .strip_prefix('f')
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=24).contains(&n));
-    let key_label: String = match key_lower.as_str() {
+    let key_label: String = match key_lower {
         "space" => "Space".into(),
         "left" => "←".into(),
         "right" => "→".into(),
@@ -402,46 +485,66 @@ pub fn format_keystroke_display(spec: &str, is_macos: bool) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CanonicalChord {
+struct CanonicalChord<'a> {
     cmd: bool,
     ctrl: bool,
     alt: bool,
     shift: bool,
-    key: String,
+    key: Cow<'a, str>,
 }
 
-fn canonicalize_for_host(spec: &str, is_macos: bool) -> Option<CanonicalChord> {
-    let normalized = canonical_binding(spec)?;
-    let (mods, raw_key) = split_keystroke(&normalized)?;
-    let (cmd, ctrl, alt, shift) = parse_mods(&mods, is_macos)?;
-    let key = raw_key.to_string();
+fn canonicalize_for_host<'a>(spec: &'a str, is_macos: bool) -> Option<CanonicalChord<'a>> {
+    let (mods, raw_key) = split_keystroke_parts(spec)?;
+    let mut flags = parse_mod_flags(mods, false)?;
+    let mut key = normalize_key_cow(raw_key)?;
+    flags.shift |= raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_uppercase();
+    if flags.cmd || flags.ctrl || flags.alt {
+        if let Some(base) = punctuation_equivalent(&key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
+            key = Cow::Borrowed(base);
+            flags.shift = true;
+        }
+    } else if flags.shift {
+        if let Some(glyph) = punctuation_equivalent(&key, UNSHIFTED_KEYS, SHIFTED_KEYS) {
+            key = Cow::Borrowed(glyph);
+            flags.shift = false;
+        } else if key.len() == 1 && SHIFTED_KEYS.contains(key.as_ref()) {
+            flags.shift = false;
+        }
+    }
+    let cmd = flags.cmd || (flags.secondary && is_macos);
+    let ctrl = flags.explicit_ctrl || (flags.secondary && !is_macos);
     Some(CanonicalChord {
         cmd,
         ctrl,
-        alt,
-        shift,
+        alt: flags.alt,
+        shift: flags.shift,
         key,
     })
 }
 
-fn scope_mask_for_context(ctx: &str) -> u8 {
-    let c = ctx.to_ascii_lowercase();
-    let (has_v, has_a, has_i) = (
-        c.contains("video"),
-        c.contains("audio"),
-        c.contains("image") || c.contains("photo"),
-    );
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n > hb.len() {
+        return false;
+    }
+    hb.windows(n).any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+pub(super) fn scope_mask_for_context(ctx: &str) -> u8 {
+    let has_v = contains_ascii_ci(ctx, b"video");
+    let has_a = contains_ascii_ci(ctx, b"audio");
+    let has_i = contains_ascii_ci(ctx, b"image") || contains_ascii_ci(ctx, b"photo");
     if !has_v && !has_a && !has_i {
         return 0b1111;
     }
     (u8::from(has_v)) | (u8::from(has_a) << 1) | (u8::from(has_i) << 2)
 }
 
+#[inline]
 fn scope_mask_for_action(entry: &ActionEntry) -> u8 {
-    entry
-        .gpui_contexts(entry.default_key)
-        .iter()
-        .fold(0u8, |acc, c| acc | scope_mask_for_context(c))
+    entry.scope_mask()
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -751,6 +854,13 @@ impl Keymap {
         self.find_conflict_for_os(context, keystroke, ignore_id, cfg!(target_os = "macos"))
     }
 
+    fn effective_key_str<'a>(&'a self, entry: &'static ActionEntry) -> &'a str {
+        self.overrides
+            .get(entry.id)
+            .map(String::as_str)
+            .unwrap_or_else(|| entry.key_for_scheme(self.scheme))
+    }
+
     fn find_conflict_for_os(
         &self,
         context: &str,
@@ -759,7 +869,7 @@ impl Keymap {
         is_macos: bool,
     ) -> Option<ConflictTarget> {
         let needle = canonicalize_for_host(keystroke, is_macos)?;
-        if let Some(id) = reserved_for_os(keystroke, is_macos) {
+        if let Some(id) = reserved_for_chord(&needle, is_macos) {
             return Some(ConflictTarget::Reserved(id));
         }
         let target_mask = if let Some(entry) = find_action(ignore_id) {
@@ -776,8 +886,10 @@ impl Keymap {
             if entry.id == ignore_id || (scope_mask_for_action(entry) & target_mask) == 0 {
                 continue;
             }
-            let effective = self.effective_key(entry.id);
-            if canonicalize_for_host(&effective, is_macos).as_ref() == Some(&needle) {
+            let effective = self.effective_key_str(entry);
+            if !effective.is_empty()
+                && canonicalize_for_host(effective, is_macos).as_ref() == Some(&needle)
+            {
                 return Some(ConflictTarget::Action(entry.id));
             }
         }
@@ -842,6 +954,16 @@ mod tests {
                     assert_eq!(
                         entry.gpui_contexts(&key),
                         entry.gpui_contexts_for_os(&key, cfg!(target_os = "macos"))
+                    );
+                    let expected_scope = entry
+                        .gpui_contexts(entry.default_key)
+                        .iter()
+                        .fold(0u8, |acc, c| acc | super::scope_mask_for_context(c));
+                    assert_eq!(
+                        entry.scope_mask(),
+                        expected_scope,
+                        "scope mask mismatch for {}",
+                        entry.id
                     );
                 }
             }

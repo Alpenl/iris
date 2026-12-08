@@ -138,6 +138,7 @@ fn serve_listener(bound: &mut BoundRelay, service: &Arc<Service>) {
                 match bound.listener.accept() {
                     Ok((socket, peer)) if peer.ip().is_loopback() => {
                         let mut socket = TcpStream::from(socket);
+                        let _ = socket.set_nodelay(true);
                         if let Ok(worker) = reserve_worker(service) {
                             // A second handle answers the client when no worker thread can
                             // start; it is dropped right after `spawn` so the worker's close
@@ -290,8 +291,7 @@ fn serve(
         .map_err(io)?;
     let bytes = read_request(socket, service.pre_body_timeout, HEADER_LIMIT)
         .map_err(|e| map_watch_io(e, cancel))?;
-    let authority = service.session.authority().to_string();
-    let parsed = match parse_http_request(&bytes, &authority) {
+    let parsed = match parse_http_request(&bytes, service.session.authority_str()) {
         Ok(parsed) => parsed,
         Err(err) => {
             *committed = true;
@@ -461,7 +461,10 @@ fn write_response_headers(
     cancel: &HttpCancel,
     timeout: Duration,
 ) -> Result<(), ErrorCode> {
-    let mut header = format!(
+    use std::fmt::Write as _;
+    let mut header = String::with_capacity(256);
+    let _ = write!(
+        header,
         "HTTP/1.1 {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
         if range.partial {
             "206 Partial Content"
@@ -470,7 +473,7 @@ fn write_response_headers(
         }
     );
     if let Some(size) = range.len {
-        header.push_str(&format!("Content-Length: {size}\r\n"));
+        let _ = write!(header, "Content-Length: {size}\r\n");
     } else if !head {
         header.push_str("Transfer-Encoding: chunked\r\n");
     }
@@ -478,13 +481,13 @@ fn write_response_headers(
         header.push_str("Accept-Ranges: bytes\r\n");
     }
     if let Some(cr) = range.content_range() {
-        header.push_str(&format!("Content-Range: {cr}\r\n"));
+        let _ = write!(header, "Content-Range: {cr}\r\n");
     }
     let mime = match profile {
         Some(super::manifest::Profile::Hls) => "application/vnd.apple.mpegurl",
         None => "application/octet-stream",
     };
-    header.push_str(&format!("Content-Type: {mime}\r\n\r\n"));
+    let _ = write!(header, "Content-Type: {mime}\r\n\r\n");
     write_all_bounded(socket, header.as_bytes(), watch, cancel, timeout)
         .map_err(|e| map_watch_io(e, cancel))
 }
@@ -520,7 +523,7 @@ fn write_stream_body(
         left = left.map(|n| n - take as u64);
     }
     if !stream.eof && left != Some(0) {
-        let mut buf = vec![0u8; 64 << 10];
+        let mut buf = vec![0u8; 256 << 10];
         while left != Some(0) {
             if access.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);

@@ -9,31 +9,126 @@ use gpui::{
 };
 use iris_api::v2::enhance::{CueContent, CueLayout};
 use iris_plugin_host::{OverlayFrame, OverlayGlyphLease};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
-
-type Key = (String, String, String);
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
 
 struct Glyph {
-    text: String,
+    text: SharedString,
     size: u16,
     bold: bool,
     color: Rgba,
     bg: Option<Rgba>,
     scale: f32,
     shaped: ShapedLine,
+    last_seen: u64,
     _lease: OverlayGlyphLease,
 }
 
+#[derive(Default)]
+struct OwnerGlyphs {
+    owner: String,
+    tracks: Vec<TrackGlyphs>,
+}
+
+#[derive(Default)]
+struct TrackGlyphs {
+    track: String,
+    cues: HashMap<String, Glyph>,
+}
+
+#[derive(Default)]
+struct GlyphCacheInner {
+    frame_seq: u64,
+    total_cached: usize,
+    owners: Vec<OwnerGlyphs>,
+}
+
+impl GlyphCacheInner {
+    fn get_mut(&mut self, owner: &str, track: &str, id: &str) -> Option<&mut Glyph> {
+        self.owners
+            .iter_mut()
+            .find(|o| o.owner == owner)
+            .and_then(|o| o.tracks.iter_mut().find(|t| t.track == track))
+            .and_then(|t| t.cues.get_mut(id))
+    }
+
+    fn insert(&mut self, owner: &str, track: &str, id: String, glyph: Glyph) {
+        let owner_bucket = if let Some(ix) = self.owners.iter().position(|o| o.owner == owner) {
+            &mut self.owners[ix]
+        } else {
+            self.owners.push(OwnerGlyphs {
+                owner: owner.to_owned(),
+                tracks: Vec::new(),
+            });
+            self.owners.last_mut().expect("pushed owner bucket")
+        };
+        let track_bucket =
+            if let Some(ix) = owner_bucket.tracks.iter().position(|t| t.track == track) {
+                &mut owner_bucket.tracks[ix]
+            } else {
+                owner_bucket.tracks.push(TrackGlyphs {
+                    track: track.to_owned(),
+                    cues: HashMap::new(),
+                });
+                owner_bucket.tracks.last_mut().expect("pushed track bucket")
+            };
+        if track_bucket.cues.insert(id, glyph).is_none() {
+            self.total_cached += 1;
+        }
+    }
+
+    fn retain_seen(&mut self, seq: u64) {
+        let mut remaining = 0usize;
+        self.owners.retain_mut(|o| {
+            o.tracks.retain_mut(|t| {
+                t.cues.retain(|_, g| g.last_seen == seq);
+                remaining += t.cues.len();
+                !t.cues.is_empty()
+            });
+            !o.tracks.is_empty()
+        });
+        self.total_cached = remaining;
+    }
+}
+
 #[derive(Clone, Default)]
-pub(in crate::ui) struct GlyphCache(Rc<RefCell<BTreeMap<Key, Glyph>>>);
+pub(in crate::ui) struct GlyphCache(Rc<RefCell<GlyphCacheInner>>);
 
 impl GlyphCache {
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        let mut inner = self.0.borrow_mut();
+        inner.owners.clear();
+        inner.total_cached = 0;
     }
 
     pub fn clear_owner(&self, owner: &str) {
-        self.0.borrow_mut().retain(|(id, _, _), _| id != owner);
+        let mut inner = self.0.borrow_mut();
+        if let Some(ix) = inner.owners.iter().position(|o| o.owner == owner) {
+            let removed = inner.owners.swap_remove(ix);
+            let count: usize = removed.tracks.iter().map(|t| t.cues.len()).sum();
+            inner.total_cached = inner.total_cached.saturating_sub(count);
+        }
+    }
+}
+
+/// Checks `cached == raw.replace(['\r', '\n'], " ")` without heap allocation.
+/// Safe for all UTF-8 strings because `0x0A`, `0x0D`, and `0x20` are single-byte ASCII
+/// and never appear inside multibyte UTF-8 sequences.
+#[inline]
+fn normalized_cue_text_eq(cached: &str, raw: &str) -> bool {
+    if cached.len() != raw.len() {
+        return false;
+    }
+    cached
+        .bytes()
+        .zip(raw.bytes())
+        .all(|(c, r)| c == if matches!(r, b'\r' | b'\n') { b' ' } else { r })
+}
+
+fn normalize_cue_text(raw: &str) -> SharedString {
+    if raw.as_bytes().iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+        SharedString::from(raw.replace(['\r', '\n'], " "))
+    } else {
+        SharedString::from(raw.to_owned())
     }
 }
 
@@ -67,10 +162,11 @@ pub(in crate::ui) fn render_timed_overlay(
     cx: &App,
 ) -> Option<AnyElement> {
     let m = model.read(cx);
-    let frame = m.plugins().overlay_frame()?.clone();
-    if frame.cues.is_empty() {
+    let raw_frame = m.plugins().overlay_frame()?;
+    if raw_frame.cues.is_empty() {
         return None;
     }
+    let frame = Rc::new(raw_frame.clone());
     if frame.animate {
         let weak = model.downgrade();
         window.on_next_frame(move |_, cx| {
@@ -103,7 +199,7 @@ pub(in crate::ui) fn render_timed_overlay(
             );
         }
     }
-    let painting = frame.clone();
+    let painting = Rc::clone(&frame);
     Some(
         div()
             .absolute()
@@ -148,19 +244,23 @@ fn shape_frame(
     t: ThemeTokens,
     window: &mut Window,
 ) -> Vec<(usize, ShapedLine, gpui::Pixels, bool)> {
-    let mut values = cache.0.borrow_mut();
-    let alive: std::collections::BTreeSet<_> = frame
-        .cues
-        .iter()
-        .map(|c| (c.owner.clone(), c.track.clone(), c.cue.id.clone()))
-        .collect();
-    // Layouts outside the current bounded frame are promptly released; paused
-    // or scrolling cues reuse their glyph layout until content/style changes.
-    values.retain(|key, _| alive.contains(key));
-    let mut shaped = Vec::new();
+    let mut inner = cache.0.borrow_mut();
+    inner.frame_seq = inner.frame_seq.wrapping_add(1);
+    if inner.frame_seq == 0 {
+        inner.frame_seq = 1;
+    }
+    let seq = inner.frame_seq;
+    let scale = window.scale_factor();
+
+    let mut shaped = Vec::with_capacity(frame.cues.len());
+    let mut misses: Vec<(usize, Rgba, Option<Rgba>)> = Vec::new();
+    let mut unique_hits = 0usize;
+
+    // Pass 1 (single lookup per cue, zero allocations on steady scrolling frames):
+    // reuse unchanged glyphs immediately and record any cache misses for Pass 2.
     for (index, cue) in frame.cues.iter().enumerate() {
         let CueContent::Text {
-            text,
+            text: raw_text,
             size,
             bold,
             color,
@@ -170,31 +270,64 @@ fn shape_frame(
         else {
             continue;
         };
-        let text = text.replace(['\r', '\n'], " ");
-        let key = (cue.owner.clone(), cue.track.clone(), cue.cue.id.clone());
         let op = opacity
             .filter(|v| v.is_finite())
             .map_or(1.0, |v| v.clamp(0.0, 1.0));
         let color = resolve_overlay_color(color, op, t);
         let bg_color = bg.as_ref().map(|c| resolve_overlay_color(c, op, t));
-        let scale = window.scale_factor();
-        if values.get(&key).is_none_or(|g| {
-            g.text != text
-                || g.size != *size
-                || g.bold != *bold
-                || g.color != color
-                || g.bg != bg_color
-                || g.scale != scale
-        }) {
+
+        if let Some(glyph) = inner.get_mut(&cue.owner, &cue.track, &cue.cue.id)
+            && glyph.size == *size
+            && glyph.bold == *bold
+            && glyph.color == color
+            && glyph.bg == bg_color
+            && glyph.scale == scale
+            && normalized_cue_text_eq(glyph.text.as_ref(), raw_text)
+        {
+            if glyph.last_seen != seq {
+                glyph.last_seen = seq;
+                unique_hits += 1;
+            }
+            shaped.push((
+                index,
+                glyph.shaped.clone(),
+                px(f32::from(*size) * 1.35),
+                glyph.bg.is_some(),
+            ));
+        } else {
+            misses.push((index, color, bg_color));
+        }
+    }
+
+    // Release stale or changed glyphs BEFORE Pass 2 reserves new leases.
+    // On steady scrolling frames where every cached glyph hit, skip scanning completely.
+    if unique_hits < inner.total_cached {
+        inner.retain_seen(seq);
+    }
+
+    if !misses.is_empty() {
+        let had_hits = !shaped.is_empty();
+        for (index, color, bg_color) in misses {
+            let cue = &frame.cues[index];
+            let CueContent::Text {
+                text: raw_text,
+                size,
+                bold,
+                ..
+            } = &cue.cue.content
+            else {
+                continue;
+            };
             let Ok(lease) = frame.reserve_glyph(&cue.owner) else {
                 continue;
             };
+            let text = normalize_cue_text(raw_text);
             let mut font = window.text_style().font();
             if *bold {
                 font.weight = FontWeight::BOLD;
             }
             let line = window.text_system().shape_line(
-                SharedString::from(text.clone()),
+                text.clone(),
                 px(f32::from(*size)),
                 &[TextRun {
                     len: text.len(),
@@ -206,8 +339,12 @@ fn shape_frame(
                 }],
                 None,
             );
-            values.insert(
-                key.clone(),
+            let has_bg = bg_color.is_some();
+            shaped.push((index, line.clone(), px(f32::from(*size) * 1.35), has_bg));
+            inner.insert(
+                &cue.owner,
+                &cue.track,
+                cue.cue.id.clone(),
                 Glyph {
                     text,
                     size: *size,
@@ -216,18 +353,38 @@ fn shape_frame(
                     bg: bg_color,
                     scale,
                     shaped: line,
+                    last_seen: seq,
                     _lease: lease,
                 },
             );
         }
-        if let Some(glyph) = values.get(&key) {
-            shaped.push((
-                index,
-                glyph.shaped.clone(),
-                px(f32::from(*size) * 1.35),
-                glyph.bg.is_some(),
-            ));
+        if had_hits {
+            shaped.sort_unstable_by_key(|(idx, ..)| *idx);
         }
     }
     shaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_cue_text, normalized_cue_text_eq};
+
+    #[test]
+    fn normalized_cue_text_matches_newline_replacement_for_ascii_and_unicode() {
+        for raw in [
+            "",
+            "plain ascii",
+            "line1\nline2",
+            "line1\r\nline2\rline3",
+            "弹幕一\n弹幕二 🎬",
+            "\r\n",
+        ] {
+            let norm = normalize_cue_text(raw);
+            assert_eq!(norm.as_ref(), raw.replace(['\r', '\n'], " "));
+            assert!(normalized_cue_text_eq(norm.as_ref(), raw));
+            assert!(!normalized_cue_text_eq(norm.as_ref(), &format!("{raw}x")));
+        }
+        assert!(!normalized_cue_text_eq("abc", "abd"));
+        assert!(!normalized_cue_text_eq("a\nb", "a\nb"));
+    }
 }

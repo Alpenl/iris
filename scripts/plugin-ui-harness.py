@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import functools
 import json
 import math
 import os
@@ -172,6 +173,7 @@ _LOG_TIMESTAMP_PREFIX_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)?\s+)?$")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+@functools.lru_cache(maxsize=1)
 def _load_control_client_class():
     return runpy.run_path(str(SCRIPT_DIR / "control-client.py"))["ControlClient"]
 
@@ -1187,25 +1189,24 @@ def decode_png(data: bytes) -> ImageBuffer:
             rgb[dst : dst + row_bytes] = line
             dst += row_bytes
         elif color_type == 6:
-            for i in range(0, row_bytes, 4):
-                rgb[dst] = line[i]
-                rgb[dst + 1] = line[i + 1]
-                rgb[dst + 2] = line[i + 2]
-                dst += 3
+            end = dst + width * 3
+            rgb[dst:end:3] = line[0:row_bytes:4]
+            rgb[dst + 1 : end : 3] = line[1:row_bytes:4]
+            rgb[dst + 2 : end : 3] = line[2:row_bytes:4]
+            dst = end
         elif color_type == 0:
-            for i in range(row_bytes):
-                v = line[i]
-                rgb[dst] = v
-                rgb[dst + 1] = v
-                rgb[dst + 2] = v
-                dst += 3
+            end = dst + width * 3
+            rgb[dst:end:3] = line
+            rgb[dst + 1 : end : 3] = line
+            rgb[dst + 2 : end : 3] = line
+            dst = end
         elif color_type == 4:
-            for i in range(0, row_bytes, 2):
-                v = line[i]
-                rgb[dst] = v
-                rgb[dst + 1] = v
-                rgb[dst + 2] = v
-                dst += 3
+            end = dst + width * 3
+            gray = line[0:row_bytes:2]
+            rgb[dst:end:3] = gray
+            rgb[dst + 1 : end : 3] = gray
+            rgb[dst + 2 : end : 3] = gray
+            dst = end
         prev = line
     return ImageBuffer(width=width, height=height, rgb=bytes(rgb))
 
@@ -1235,19 +1236,17 @@ def decode_bmp(data: bytes) -> ImageBuffer:
         raise ValueError("truncated BMP pixel buffer")
 
     rgb = bytearray(width * height * 3)
+    row_rgb = width * 3
+    row_payload = width * bytes_per_px
     for y in range(height):
         src_row = y if top_down else (height - 1 - y)
         row_start = pixel_offset + src_row * row_stride
-        dst = y * width * 3
-        for x in range(width):
-            px_pos = row_start + x * bytes_per_px
-            b = data[px_pos]
-            g = data[px_pos + 1]
-            r = data[px_pos + 2]
-            rgb[dst] = r
-            rgb[dst + 1] = g
-            rgb[dst + 2] = b
-            dst += 3
+        row = data[row_start : row_start + row_payload]
+        dst = y * row_rgb
+        end = dst + row_rgb
+        rgb[dst:end:3] = row[2::bytes_per_px]
+        rgb[dst + 1 : end : 3] = row[1::bytes_per_px]
+        rgb[dst + 2 : end : 3] = row[0::bytes_per_px]
     return ImageBuffer(width=width, height=height, rgb=bytes(rgb))
 
 
@@ -1289,14 +1288,21 @@ def image_mean_abs_diff(
         raise ValueError(f"stride must be positive, got {stride}")
     buf_a = img_a.rgb
     buf_b = img_b.rgb
-    total_diff = 0
-    sampled_channels = 0
+    if buf_a == buf_b:
+        return 0.0
+    if stride == 1:
+        total_diff = sum(map(abs, map(int.__sub__, buf_a, buf_b)))
+        return total_diff / len(buf_a) if buf_a else 0.0
     step = stride * 3
-    for offset in range(0, len(buf_a), step):
-        total_diff += abs(buf_a[offset] - buf_b[offset])
-        total_diff += abs(buf_a[offset + 1] - buf_b[offset + 1])
-        total_diff += abs(buf_a[offset + 2] - buf_b[offset + 2])
-        sampled_channels += 3
+    r_a, r_b = buf_a[0::step], buf_b[0::step]
+    g_a, g_b = buf_a[1::step], buf_b[1::step]
+    b_a, b_b = buf_a[2::step], buf_b[2::step]
+    total_diff = (
+        sum(map(abs, map(int.__sub__, r_a, r_b)))
+        + sum(map(abs, map(int.__sub__, g_a, g_b)))
+        + sum(map(abs, map(int.__sub__, b_a, b_b)))
+    )
+    sampled_channels = len(r_a) * 3
     return total_diff / sampled_channels if sampled_channels else 0.0
 
 

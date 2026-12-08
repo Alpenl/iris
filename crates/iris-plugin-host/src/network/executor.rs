@@ -415,7 +415,6 @@ fn metadata(id: u64, state: &RawState) -> Result<serde_json::Value, ErrorCode> {
         ),
         RawState::Closed => Err(ErrorCode::BadState),
     }?;
-    iris_core::bounded_json::encode(&value, iris_api::v2::MESSAGE_LIMIT - 1024)
-        .map_err(crate::json_error)?;
+    crate::json_fits(&value, iris_api::v2::MESSAGE_LIMIT - 1024)?;
     Ok(value)
 }

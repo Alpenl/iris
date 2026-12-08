@@ -114,17 +114,16 @@ fn matching_settings_entries_with_target(
             let sub_en = entry
                 .sub_view
                 .map_or("", |sv| s_str::sub_view_label(UiLocale::En, sv));
-            let hay = format!(
-                "{} {} {} {} {} {} {}",
-                entry.title_zh.to_lowercase(),
-                entry.title_en.to_lowercase(),
-                entry.keywords.to_lowercase(),
-                s_str::tab_label(UiLocale::ZhHans, entry.tab).to_lowercase(),
-                s_str::tab_label(UiLocale::En, entry.tab).to_lowercase(),
-                sub_zh.to_lowercase(),
-                sub_en.to_lowercase()
-            );
-            tokens.iter().all(|tok| hay.contains(tok))
+            let fields = [
+                entry.title_zh,
+                entry.title_en,
+                entry.keywords,
+                s_str::tab_label(UiLocale::ZhHans, entry.tab),
+                s_str::tab_label(UiLocale::En, entry.tab),
+                sub_zh,
+                sub_en,
+            ];
+            super::fields_match_query_tokens(&tokens, &fields)
         })
         .map(|entry| {
             (
@@ -682,4 +681,23 @@ pub(in crate::ui) fn render_settings(
         t,
         cx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matching_settings_entries_with_target;
+    use iris_core::locale::UiLocale;
+
+    #[test]
+    fn settings_search_matches_bilingual_multi_token_queries_and_rejects_empty() {
+        assert!(matching_settings_entries_with_target(UiLocale::En, "   ").is_empty());
+        assert!(!matching_settings_entries_with_target(UiLocale::En, "THEME").is_empty());
+        assert!(!matching_settings_entries_with_target(UiLocale::ZhHans, "快捷键").is_empty());
+        assert!(
+            !matching_settings_entries_with_target(UiLocale::En, "preset workspace").is_empty()
+        );
+        assert!(
+            matching_settings_entries_with_target(UiLocale::En, "nonexistent_xyz_token").is_empty()
+        );
+    }
 }

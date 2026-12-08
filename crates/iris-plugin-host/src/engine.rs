@@ -7,7 +7,7 @@ use iris_api::v2::ErrorCode;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 use ring::digest::{SHA256, digest};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -19,10 +19,50 @@ pub(crate) struct CompiledModule {
     pub(crate) module: Module,
     cost: usize,
 }
+struct CacheEntry {
+    module: Arc<CompiledModule>,
+    last_used: u64,
+}
 struct Cache {
-    modules: BTreeMap<[u8; 32], Arc<CompiledModule>>,
+    modules: BTreeMap<[u8; 32], CacheEntry>,
+    in_flight: BTreeSet<[u8; 32]>,
+    clock: u64,
     compiling: usize,
     waiting: usize,
+}
+impl Cache {
+    fn next_seq(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+    fn total_cost(&self) -> usize {
+        self.modules.values().map(|e| e.module.cost).sum()
+    }
+    fn get_hit(&mut self, key: &[u8; 32]) -> Option<Arc<CompiledModule>> {
+        let seq = self.next_seq();
+        let entry = self.modules.get_mut(key)?;
+        entry.last_used = seq;
+        Some(entry.module.clone())
+    }
+    /// Evicts least-recently-used idle modules (`Arc::strong_count == 1`) only
+    /// as needed to make room for `needed` bytes within `CACHE_LIMIT`. Active
+    /// modules are never evicted from accounting.
+    fn evict_idle_for(&mut self, needed: usize) {
+        let mut total = self.total_cost();
+        while total.saturating_add(needed) > CACHE_LIMIT {
+            let Some((&oldest_key, oldest_cost)) = self
+                .modules
+                .iter()
+                .filter(|(_, e)| Arc::strong_count(&e.module) == 1)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, e)| (k, e.module.cost))
+            else {
+                break;
+            };
+            self.modules.remove(&oldest_key);
+            total = total.saturating_sub(oldest_cost);
+        }
+    }
 }
 struct Timer {
     /// `(active_executions, stopping, thread_started)`
@@ -73,6 +113,8 @@ impl RuntimeEngine {
             linker,
             cache: Mutex::new(Cache {
                 modules: BTreeMap::new(),
+                in_flight: BTreeSet::new(),
+                clock: 0,
                 compiling: 0,
                 waiting: 0,
             }),
@@ -158,15 +200,16 @@ impl RuntimeEngine {
         if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        if let Some(module) = cache.modules.get(&key) {
-            return Ok(module.clone());
+        if let Some(module) = cache.get_hit(&key) {
+            return Ok(module);
         }
-        if cache.compiling >= 2 {
+        if cache.in_flight.contains(&key) || cache.compiling >= 2 {
             if cache.waiting >= 4 {
                 return Err(ErrorCode::Backpressure);
             }
             cache.waiting += 1;
-            while cache.compiling >= 2 && !cancel.is_cancelled() {
+            while (cache.in_flight.contains(&key) || cache.compiling >= 2) && !cancel.is_cancelled()
+            {
                 cache = self
                     .0
                     .changed
@@ -178,40 +221,52 @@ impl RuntimeEngine {
             if cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
             }
-            if let Some(module) = cache.modules.get(&key) {
-                return Ok(module.clone());
+            if let Some(module) = cache.get_hit(&key) {
+                return Ok(module);
             }
         }
-        // Evict only idle modules, never make live code disappear from accounting.
-        cache.modules.retain(|_, m| Arc::strong_count(m) > 1);
-        if cache.modules.values().map(|m| m.cost).sum::<usize>() >= CACHE_LIMIT {
+        // Evict only oldest idle modules when needed to stay within CACHE_LIMIT.
+        cache.evict_idle_for(bytes.len().max(1));
+        if cache.total_cost() >= CACHE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
         cache.compiling += 1;
+        cache.in_flight.insert(key);
         drop(cache);
         let result = Module::from_binary(self.engine(), bytes)
             .map_err(|_| ErrorCode::InvalidArgument)
             .and_then(validate_module);
         let mut cache = self.0.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.compiling -= 1;
+        cache.in_flight.remove(&key);
+        let finish = (|| {
+            let module = result?;
+            if cancel.is_cancelled() {
+                return Err(ErrorCode::Cancelled);
+            }
+            if let Some(existing) = cache.get_hit(&key) {
+                return Ok(existing);
+            }
+            let image = module.image_range();
+            // Image bytes plus bounded input/type metadata allowance, not an RSS claim.
+            let cost = (image.end as usize - image.start as usize).saturating_add(bytes.len());
+            cache.evict_idle_for(cost);
+            if cost > CACHE_LIMIT.saturating_sub(cache.total_cost()) {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            let seq = cache.next_seq();
+            let module = Arc::new(CompiledModule { module, cost });
+            cache.modules.insert(
+                key,
+                CacheEntry {
+                    module: module.clone(),
+                    last_used: seq,
+                },
+            );
+            Ok(module)
+        })();
         self.0.changed.notify_all();
-        let module = result?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        if let Some(existing) = cache.modules.get(&key) {
-            return Ok(existing.clone());
-        }
-        cache.modules.retain(|_, m| Arc::strong_count(m) > 1);
-        let image = module.image_range();
-        // Image bytes plus bounded input/type metadata allowance, not an RSS claim.
-        let cost = (image.end as usize - image.start as usize).saturating_add(bytes.len());
-        if cost > CACHE_LIMIT.saturating_sub(cache.modules.values().map(|m| m.cost).sum()) {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        let module = Arc::new(CompiledModule { module, cost });
-        cache.modules.insert(key, module.clone());
-        Ok(module)
+        finish
     }
 }
 
@@ -279,6 +334,7 @@ mod tests {
     use iris_api::v2::{ErrorCode, Role};
     use iris_base::rt::CancelToken;
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     impl RuntimeEngine {
         pub(crate) fn cached_bytes(&self) -> usize {
@@ -286,11 +342,38 @@ mod tests {
                 .cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .modules
-                .values()
-                .map(|m| m.cost)
-                .sum()
+                .total_cost()
         }
+    }
+
+    #[test]
+    fn cache_retains_idle_modules_across_unrelated_compiles_within_budget() {
+        let engine = RuntimeEngine::new().unwrap();
+        let cancel = CancelToken::new();
+        let wasm_a = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1 2)
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        let wasm_b = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1 3)
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 2048)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        let mod_a = engine.compile(&wasm_a, &cancel).unwrap();
+        let ptr_a = Arc::as_ptr(&mod_a);
+        drop(mod_a);
+        let _mod_b = engine.compile(&wasm_b, &cancel).unwrap();
+        let mod_a_again = engine.compile(&wasm_a, &cancel).unwrap();
+        assert_eq!(Arc::as_ptr(&mod_a_again), ptr_a);
     }
 
     #[test]

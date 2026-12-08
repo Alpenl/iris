@@ -346,6 +346,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         cx.set_global(theme::ActiveLocale(ui_locale));
         ui::rebind_keys(cx, startup.keymap());
         cx.set_menus(ui::app_menus(ui_locale));
+        platform::mark_app_menus_dirty();
         platform::sync_app_menus();
         cx.on_action(|_: &ui::Quit, cx| cx.quit());
         cx.on_action(|_: &ui::HideApp, cx| cx.hide());

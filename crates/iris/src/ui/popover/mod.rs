@@ -180,6 +180,22 @@ impl<S, A> PopoverModel<S, A> {
             + self.trailing_fixed.len()
     }
 
+    pub(super) fn entry_label_at(&self, index: usize) -> Option<&SharedString> {
+        if index < self.leading_fixed.len() {
+            return Some(&self.leading_fixed[index].label);
+        }
+        let mut rem = index - self.leading_fixed.len();
+        for node in &self.scroll_nodes {
+            if let ScrollNode::Action { label, .. } = node {
+                if rem == 0 {
+                    return Some(label);
+                }
+                rem -= 1;
+            }
+        }
+        self.trailing_fixed.get(rem).map(|item| &item.label)
+    }
+
     pub(super) fn into_render_parts(self, focused_ix: Option<usize>) -> PopoverRenderParts<S, A> {
         let focused_ix = ListCursor::clamp(focused_ix, self.entry_count());
         let mut next_ix = 0usize;
@@ -454,9 +470,10 @@ fn kb_bar_from_model<S, A>(
     model: &PopoverModel<S, A>,
 ) -> Option<(usize, usize, SharedString)> {
     focused_ix?;
-    let entries = model.entries();
-    ListCursor::clamp(focused_ix, entries.len())
-        .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
+    let len = model.entry_count();
+    let ix = ListCursor::clamp(focused_ix, len)?;
+    let label = model.entry_label_at(ix)?.clone();
+    Some((ix, len, label))
 }
 
 /// Clamps an anchored popover's horizontal `left` coordinate inside `player_span` (when a docked
@@ -1385,5 +1402,55 @@ mod tests {
         let (_, m) = build_plugin_overflow_model_from_items(Vec::new(), Vec::new(), UiLocale::En);
         assert!(m.entries().is_empty());
         assert_eq!(m.scroll_nodes.len(), 1);
+        assert_eq!(super::kb_bar_from_model(Some(0), &m), None);
+
+        // Verify zero-alloc kb_bar_from_model across leading, scrolled (with statics), trailing & clamp.
+        let model = PopoverModel {
+            leading_fixed: vec![FixedAction {
+                label: "Lead".into(),
+                action: PopoverAction::ToggleSubtitles,
+                row: (),
+            }],
+            scroll_nodes: vec![
+                ScrollNode::Static(()),
+                ScrollNode::Action {
+                    label: "Mid0".into(),
+                    action: PopoverAction::SelectSubtitle(1),
+                    row: (),
+                },
+                ScrollNode::Static(()),
+                ScrollNode::Action {
+                    label: "Mid1".into(),
+                    action: PopoverAction::SelectSubtitle(2),
+                    row: (),
+                },
+            ],
+            trailing_fixed: vec![FixedAction {
+                label: "Trail".into(),
+                action: PopoverAction::LoadExternalSubtitle,
+                row: (),
+            }],
+        };
+        assert_eq!(super::kb_bar_from_model(None, &model), None);
+        assert_eq!(
+            super::kb_bar_from_model(Some(0), &model),
+            Some((0, 4, "Lead".into()))
+        );
+        assert_eq!(
+            super::kb_bar_from_model(Some(1), &model),
+            Some((1, 4, "Mid0".into()))
+        );
+        assert_eq!(
+            super::kb_bar_from_model(Some(2), &model),
+            Some((2, 4, "Mid1".into()))
+        );
+        assert_eq!(
+            super::kb_bar_from_model(Some(3), &model),
+            Some((3, 4, "Trail".into()))
+        );
+        assert_eq!(
+            super::kb_bar_from_model(Some(99), &model),
+            Some((3, 4, "Trail".into()))
+        );
     }
 }

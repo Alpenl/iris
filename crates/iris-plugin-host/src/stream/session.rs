@@ -76,6 +76,8 @@ pub(crate) struct StreamSession {
     generation: Mutex<(Generation, HttpCancel)>,
     pub factory: RemoteFactory,
     authority: SocketAddr,
+    authority_str: String,
+    prefix: String,
     state: Mutex<Arc<Snapshot>>,
     store: Option<Arc<StreamStore>>,
     cancel: HttpCancel,
@@ -108,6 +110,8 @@ impl StreamSession {
             generation: Mutex::new((generation, HttpCancel::default())),
             factory,
             authority,
+            authority_str: authority.to_string(),
+            prefix: format!("/v2/{}/", id.0),
             state: Mutex::new(Arc::new(Snapshot {
                 revision: Id(0),
                 profile: None,
@@ -155,6 +159,9 @@ impl StreamSession {
     pub(crate) fn authority(&self) -> SocketAddr {
         self.authority
     }
+    pub(crate) fn authority_str(&self) -> &str {
+        &self.authority_str
+    }
     pub(crate) fn revision(&self) -> Id {
         self.snapshot().revision
     }
@@ -183,11 +190,10 @@ impl StreamSession {
         if path.len() > 256 || self.cancel.is_cancelled() || request_cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
+        let key = path.strip_prefix(&self.prefix).ok_or(ErrorCode::Denied)?;
         let activity = self.activity.start();
         let state = self.snapshot();
-        let key = path
-            .strip_prefix(&format!("/v2/{}/", self.id.0))
-            .ok_or(ErrorCode::Denied)?;
+        let mut refreshed = false;
         if state
             .tokens
             .get(key)
@@ -207,9 +213,10 @@ impl StreamSession {
                 if request_cancel.is_cancelled() {
                     return Err(ErrorCode::Cancelled);
                 }
+                refreshed = true;
             }
         }
-        let state = self.snapshot();
+        let state = if refreshed { self.snapshot() } else { state };
         let entry = state
             .tokens
             .get(key)

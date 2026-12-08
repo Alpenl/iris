@@ -40,6 +40,7 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       save_cache: ${{ steps.meta.outputs.save_cache }}
       deps_hash: ${{ steps.deps.outputs.deps_hash }}
+      wasm_deps_hash: ${{ steps.deps.outputs.wasm_deps_hash }}
       rust_registry_hash: ${{ steps.deps.outputs.rust_registry_hash }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -137,11 +138,70 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+      - name: Restore official plugin container Cargo dependencies
+        id: official-cargo-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/container-cargo-registry/index
+            target/container-cargo-registry/cache
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/wasm32-unknown-unknown/release/deps
+            target/wasm32-unknown-unknown/release/build
+            target/wasm32-unknown-unknown/release/.fingerprint
+          key: iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.resolve.outputs.wasm_deps_hash }}
+          restore-keys: |
+            iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte
         shell: bash
         run: |
           set -euo pipefail
           python3 -B scripts/build-official-plugins.py --container --verify-embedded --output "$RUNNER_TEMP/official-plugins"
+      - name: Prune workspace artifacts before official-plugin cache save
+        if: needs.resolve.outputs.save_cache == 'true' && steps.official-cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo python3 -B - <<'PY'
+          import shutil
+          from pathlib import Path
+
+          exact = {"iris", "iris.exe", "iris.pdb"}
+          prefixes = ("iris-", "iris_", "iris.", "libiris-", "libiris_")
+          for root in (Path("target/release"), Path("target/wasm32-unknown-unknown/release")):
+              for sub in ("deps", "build", ".fingerprint"):
+                  directory = root / sub
+                  if not directory.is_dir():
+                      continue
+                  for entry in directory.iterdir():
+                      name = entry.name.lower()
+                      if name in exact or name.startswith(prefixes):
+                          if entry.is_dir() and not entry.is_symlink():
+                              shutil.rmtree(entry)
+                          else:
+                              entry.unlink()
+          PY
+          for dir_path in target/container-cargo-registry target/release target/wasm32-unknown-unknown/release; do
+            if [[ -d "$dir_path" ]]; then
+              sudo chmod -R a+rX "$dir_path"
+            fi
+          done
+      - name: Save official plugin container Cargo dependencies
+        if: needs.resolve.outputs.save_cache == 'true' && steps.official-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/container-cargo-registry/index
+            target/container-cargo-registry/cache
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/wasm32-unknown-unknown/release/deps
+            target/wasm32-unknown-unknown/release/build
+            target/wasm32-unknown-unknown/release/.fingerprint
+          key: iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.resolve.outputs.wasm_deps_hash }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-official-plugins
@@ -149,6 +209,7 @@ jobs:
             ${{ runner.temp }}/official-plugins/index.json
             ${{ runner.temp }}/official-plugins/*.irisplugin
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
   rust-source:
     needs: resolve
@@ -173,7 +234,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
           if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.22.0" ]]; then
             cargo install --force cargo-deny --version 0.22.0 --locked
@@ -358,13 +419,19 @@ jobs:
               echo "Expected exactly one downloaded package directory for ${target}" >&2
               exit 1
             fi
-            cp -f "$SHARED_RUST_SOURCE" "${target_dirs[0]}/Iris-${IRIS_VERSION}-${target}.rust-corresponding-source.tar.gz"
+            ln -f "$SHARED_RUST_SOURCE" "${target_dirs[0]}/Iris-${IRIS_VERSION}-${target}.rust-corresponding-source.tar.gz" 2>/dev/null \
+              || cp -f "$SHARED_RUST_SOURCE" "${target_dirs[0]}/Iris-${IRIS_VERSION}-${target}.rust-corresponding-source.tar.gz"
           done
+          sum_pids=()
           for dir in "$RUNNER_TEMP"/release-downloads/Iris-*; do
             (
               cd "$dir"
               sha256sum -c SHA256SUMS
-            )
+            ) &
+            sum_pids+=($!)
+          done
+          for pid in "${sum_pids[@]}"; do
+            wait "$pid"
           done
           EXPECTED_BINARIES=(
             "Iris-${IRIS_VERSION}-macos-arm64.dmg"
@@ -392,7 +459,7 @@ jobs:
               echo "Expected exactly one release asset for $name" >&2
               exit 1
             fi
-            cp -f "${matches[0]}" "$ASSETS/$name"
+            ln -f "${matches[0]}" "$ASSETS/$name" 2>/dev/null || cp -f "${matches[0]}" "$ASSETS/$name"
             src_dir="$(dirname "${matches[0]}")"
             line="$(awk -v target="$name" '{ sub(/\r$/, ""); if ($2 == target) print }' "$src_dir/SHA256SUMS")"
             if [[ -z "$line" || "$(printf '%s\n' "$line" | wc -l)" -ne 1 ]]; then
@@ -401,10 +468,6 @@ jobs:
             fi
             printf '%s\n' "$line" >> "$SUMS"
           done
-          (
-            cd "$ASSETS"
-            sha256sum -c "$SUMS"
-          )
           TAG="v${IRIS_VERSION}"
           NOTES="$RUNNER_TEMP/release-notes.md"
           {

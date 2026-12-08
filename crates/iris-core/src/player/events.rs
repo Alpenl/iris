@@ -11,7 +11,8 @@ use super::{Session, backend, scoped};
 
 impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
-        let prev_hwdec = self.machine.state.hwdec.clone();
+        let prev_hwdec =
+            matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
         let was_loaded = self.machine.state.loaded;
 
         let mut plugin_reply_done = false;
@@ -49,6 +50,7 @@ impl Session {
         let (ops, reattach) = self.machine.reduce_event(event, enh_view);
 
         if let SessionEvent::Hardware(v) = event
+            && let Some(prev_hwdec) = prev_hwdec
             && prev_hwdec != *v
             && was_loaded
         {

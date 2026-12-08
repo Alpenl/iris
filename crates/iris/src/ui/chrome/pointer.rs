@@ -42,9 +42,22 @@ pub(in crate::ui) fn render_top_pill(
     cx: &App,
 ) -> Vec<AnyElement> {
     let m = model.read(cx);
+    let banner = m.chrome.feedback.active_banner();
     let loc = m.ui_locale();
+    let status_msg = if m.playback_view().state().buffering {
+        Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
+    } else if m.playback().loading_visible() {
+        Some(SharedString::from(loc.pick("加载中…", "Loading…")))
+    } else {
+        None
+    };
+    if banner.is_none() && status_msg.is_none() {
+        return Vec::new();
+    }
+
     let mono_font = ThemeFonts::of(cx).mono;
-    let mut out = Vec::new();
+    let mut out =
+        Vec::with_capacity(usize::from(banner.is_some()) + usize::from(status_msg.is_some()));
     let pres = m.shell_presentation();
     let top_margin = if fullscreen {
         FLOAT_GAP
@@ -53,40 +66,45 @@ pub(in crate::ui) fn render_top_pill(
     } else {
         12.
     };
-    let mut bottom_margin = if pres.dock_visible {
-        m.effective_dock_height(t) + 16.
-    } else {
-        16.
-    };
-    if pres.dock_floating {
-        bottom_margin += pres.floating_dock.margin_bottom;
-    }
-    if m.photo_filmstrip_visible() {
-        bottom_margin += 58.;
-    }
     let anchor = m.app.effective_osd_anchor();
-    let fs_chip_visible = m.fullscreen_name_chip_visible();
-    let fs_chip_side_matches = fs_chip_visible
-        && matches!(
-            (anchor, m.settings().directory_side),
-            (OsdAnchor::TopRight, Side::Left) | (OsdAnchor::TopLeft, Side::Right)
-        );
-    let pill_top = if fs_chip_side_matches {
-        top_margin + f32::from(t.control_h_md) + 8.
-    } else if should_shift_minimal_osd_below_controls(
-        platform::IS_MACOS,
-        anchor,
-        m.show_minimal_window_controls(),
-    ) {
-        f32::from(t.titlebar_h) + 12.
-    } else {
-        top_margin
-    };
 
-    if let Some((msg, is_toast, is_error)) = m.chrome.feedback.active_banner() {
+    if let Some((msg, is_toast, is_error)) = banner {
+        let bottom_margin = if anchor == OsdAnchor::BottomCenter {
+            let mut margin = if pres.dock_visible {
+                m.effective_dock_height(t) + 16.
+            } else {
+                16.
+            };
+            if pres.dock_floating {
+                margin += pres.floating_dock.margin_bottom;
+            }
+            if m.photo_filmstrip_visible() {
+                margin += 58.;
+            }
+            margin
+        } else {
+            0.
+        };
+        let fs_chip_visible = m.fullscreen_name_chip_visible();
+        let fs_chip_side_matches = fs_chip_visible
+            && matches!(
+                (anchor, m.settings().directory_side),
+                (OsdAnchor::TopRight, Side::Left) | (OsdAnchor::TopLeft, Side::Right)
+            );
+        let pill_top = if fs_chip_side_matches {
+            top_margin + f32::from(t.control_h_md) + 8.
+        } else if should_shift_minimal_osd_below_controls(
+            platform::IS_MACOS,
+            anchor,
+            m.show_minimal_window_controls(),
+        ) {
+            f32::from(t.titlebar_h) + 12.
+        } else {
+            top_margin
+        };
         let dot_color = if is_error { t.danger } else { t.accent };
         let border_color = if is_error { t.danger } else { t.line };
-        let copy_msg = msg.to_string();
+        let copy_msg = (is_toast && is_error).then(|| msg.to_string());
         let pill = div()
             .id("top-feedback-pill")
             .max_w_full()
@@ -105,8 +123,8 @@ pub(in crate::ui) fn render_top_pill(
                 d.cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(model_listener(model, move |this, _, _, cx| {
-                        if is_error {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_msg.clone()));
+                        if let Some(copy_text) = copy_msg.as_ref() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                             let loc = this.ui_locale();
                             this.show_toast(
                                 loc.pick("已复制错误信息到剪贴板", "Error copied to clipboard"),
@@ -171,13 +189,6 @@ pub(in crate::ui) fn render_top_pill(
         out.push(container.child(pill_wrap).into_any_element());
     }
 
-    let status_msg = if m.playback_view().state().buffering {
-        Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
-    } else if m.playback().loading_visible() {
-        Some(SharedString::from(loc.pick("加载中…", "Loading…")))
-    } else {
-        None
-    };
     if let Some(msg) = status_msg {
         let status_top = if out.is_empty() || anchor != OsdAnchor::TopCenter {
             top_margin

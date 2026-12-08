@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tomllib
@@ -43,6 +44,52 @@ def _sha256_json(payload: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+_SKIP_FIXTURE_DIRS = frozenset({"target", "__pycache__", ".git"})
+
+
+def _normalized_file_sha256(path: Path) -> str:
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _wasm_fixture_input_digests(root: Path, *, covered_paths: set[str]) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for rel_file in (
+        "scripts/run-plugin-v2-ci.py",
+        "scripts/build-example-plugins.py",
+        ".cargo/config.toml",
+        ".cargo/config",
+    ):
+        p = root / rel_file
+        if p.is_file():
+            digests[rel_file] = _normalized_file_sha256(p)
+    for rel_dir in (
+        "crates/iris-api/src",
+        "crates/iris-plugin-sdk/src",
+        "crates/iris-plugin-sdk/tests/fixtures",
+        "examples/plugins",
+    ):
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_FIXTURE_DIRS and not os.path.islink(os.path.join(dirpath, d))
+            )
+            dp = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname == ".DS_Store" or fname.endswith(".pyc"):
+                    continue
+                p = dp / fname
+                rel = p.relative_to(root).as_posix()
+                if rel in covered_paths:
+                    continue
+                if not p.is_symlink() and p.is_file():
+                    digests[rel] = _normalized_file_sha256(p)
+    return digests
+
+
 def compute_hashes(root: Path = ROOT) -> dict[str, str]:
     toolchain_path = root / "rust-toolchain.toml"
     root_lock_path = root / "Cargo.lock"
@@ -71,6 +118,17 @@ def compute_hashes(root: Path = ROOT) -> dict[str, str]:
     if fixture_toml_path.is_file():
         wasm_manifests[fixture_toml_path.relative_to(root).as_posix()] = _normalize_manifest(fixture_toml_path)
 
+    wasm_deps_hash = _sha256_json({
+        "schema": 1,
+        "toolchain": toolchain_text,
+        "root_external_packages": root_external,
+        "fixture_external_packages": wasm_external,
+        "root_manifest": root_manifest,
+        "wasm_manifests": wasm_manifests,
+    })
+
+    covered_fixture_paths = set(wasm_manifests.keys()) | {"crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock"}
+
     return {
         "deps_hash": _sha256_json({
             "schema": 1,
@@ -79,13 +137,11 @@ def compute_hashes(root: Path = ROOT) -> dict[str, str]:
             "root_manifest": root_manifest,
             "member_manifests": member_manifests,
         }),
-        "wasm_deps_hash": _sha256_json({
+        "wasm_deps_hash": wasm_deps_hash,
+        "wasm_fixtures_hash": _sha256_json({
             "schema": 1,
-            "toolchain": toolchain_text,
-            "root_external_packages": root_external,
-            "fixture_external_packages": wasm_external,
-            "root_manifest": root_manifest,
-            "wasm_manifests": wasm_manifests,
+            "wasm_deps_hash": wasm_deps_hash,
+            "inputs": _wasm_fixture_input_digests(root, covered_paths=covered_fixture_paths),
         }),
         "rust_registry_hash": _sha256_json({
             "schema": 1,

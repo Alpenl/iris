@@ -17,6 +17,7 @@ use parse::{
 };
 use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
 
+pub(crate) use parse::sanitize_bounded_text;
 pub use parse::sanitize_sub_font;
 pub use types::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,

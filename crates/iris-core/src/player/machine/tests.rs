@@ -1144,3 +1144,68 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
             .any(|op| matches!(op, MpvOp::InstallTimelineOwner(_)))
     );
 }
+
+#[test]
+fn non_finite_seek_commands_are_ignored_without_reaching_mpv() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for cmd in [
+            Command::SeekRelative(bad),
+            Command::SeekAbsolute(bad),
+            Command::SeekPercent(bad),
+            Command::SeekPercentFast(bad),
+        ] {
+            let ops = machine.reduce_pure_command(&cmd).unwrap().unwrap();
+            assert!(
+                ops.is_empty(),
+                "non-finite seek ({bad}) must produce zero mpv ops"
+            );
+        }
+    }
+}
+
+#[test]
+fn coalesce_updates_preserves_order_barriers_and_distinct_entry_ids() {
+    use super::super::model::SessionUpdate;
+    use super::coalesce_updates;
+
+    let batch = vec![
+        SessionUpdate {
+            playlist_entry_id: Some(1),
+            event: SessionEvent::Position(1.0),
+        },
+        SessionUpdate {
+            playlist_entry_id: Some(2),
+            event: SessionEvent::Position(10.0),
+        },
+        SessionUpdate {
+            playlist_entry_id: Some(1),
+            event: SessionEvent::Volume(50.0),
+        },
+        SessionUpdate {
+            playlist_entry_id: Some(1),
+            event: SessionEvent::Position(2.0),
+        },
+        // Barrier: never coalesce across Paused
+        SessionUpdate {
+            playlist_entry_id: Some(1),
+            event: SessionEvent::Paused(true),
+        },
+        SessionUpdate {
+            playlist_entry_id: Some(1),
+            event: SessionEvent::Position(3.0),
+        },
+        SessionUpdate {
+            playlist_entry_id: Some(1),
+            event: SessionEvent::Position(4.0),
+        },
+    ];
+    let out = coalesce_updates(batch);
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[0].playlist_entry_id, Some(2));
+    assert!(matches!(out[0].event, SessionEvent::Position(p) if p == 10.0));
+    assert!(matches!(out[1].event, SessionEvent::Volume(v) if v == 50.0));
+    assert!(matches!(out[2].event, SessionEvent::Position(p) if p == 2.0));
+    assert!(matches!(out[3].event, SessionEvent::Paused(true)));
+    assert!(matches!(out[4].event, SessionEvent::Position(p) if p == 4.0));
+}

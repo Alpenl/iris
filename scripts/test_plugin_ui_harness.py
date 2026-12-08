@@ -1231,7 +1231,7 @@ class EndToEndMockIpcTests(unittest.TestCase):
                         "--output-report",
                         str(report_ok),
                         "--idle-wait",
-                        "0.05",
+                        "0.02",
                         "--settle-ms",
                         "0",
                         "--timeout",
@@ -1251,37 +1251,28 @@ class EndToEndMockIpcTests(unittest.TestCase):
             self.assertTrue(data["stages"]["plugins_and_idle"]["watch_stats_loaded"])
             self.assertEqual(data["stages"]["plugins_and_idle"]["renders_delta"], 0)
 
-            # Verify a leaked overlay after ResetAppearance causes exit code 1 with clear diagnostics.
-            report_leak = root / "report-leak.json"
-            old_leak = os.environ.get("MOCK_IRIS_LEAK_OVERLAY")
-            os.environ["MOCK_IRIS_LEAK_OVERLAY"] = "1"
-            try:
-                out_leak = io.StringIO()
-                with contextlib.redirect_stdout(out_leak):
-                    leak_code = harness.main(
-                        [
-                            "--bin",
-                            str(fake_bin),
-                            "--plugins-dir",
-                            str(plugins_dir),
-                            "--output-report",
-                            str(report_leak),
-                            "--skip-snap",
-                            "--idle-wait",
-                            "0.05",
-                            "--settle-ms",
-                            "0",
-                            "--timeout",
-                            "10",
-                        ]
-                    )
-            finally:
-                if old_leak is None:
-                    os.environ.pop("MOCK_IRIS_LEAK_OVERLAY", None)
-                else:
-                    os.environ["MOCK_IRIS_LEAK_OVERLAY"] = old_leak
+            # Verify a leaked overlay after ResetAppearance and a hidden-panel redraw storm
+            # both cause exit code 1 with clear diagnostics (run in isolated subprocesses concurrently).
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                leak_fut = pool.submit(
+                    self._run_mock_subprocess_with_env,
+                    fake_bin,
+                    plugins_dir,
+                    root / "report-leak.json",
+                    {"MOCK_IRIS_LEAK_OVERLAY": "1"},
+                    timeout="5.0",
+                )
+                storm_fut = pool.submit(
+                    self._run_mock_subprocess_with_env,
+                    fake_bin,
+                    plugins_dir,
+                    root / "report-storm.json",
+                    {"MOCK_IRIS_STORM": "1"},
+                    timeout="5.0",
+                )
+                leak_code, leak_data = leak_fut.result()
+                storm_code, storm_data = storm_fut.result()
 
-            leak_data = json.loads(report_leak.read_text(encoding="utf-8"))
             self.assertEqual(leak_code, 1)
             self.assertFalse(leak_data["ok"])
             self.assertTrue(
@@ -1289,37 +1280,6 @@ class EndToEndMockIpcTests(unittest.TestCase):
                 msg=leak_data["failures"],
             )
 
-            # Verify a hidden-panel redraw storm causes exit code 1 with clear failure diagnostics.
-            report_storm = root / "report-storm.json"
-            old_env = os.environ.get("MOCK_IRIS_STORM")
-            os.environ["MOCK_IRIS_STORM"] = "1"
-            try:
-                out_storm = io.StringIO()
-                with contextlib.redirect_stdout(out_storm):
-                    storm_code = harness.main(
-                        [
-                            "--bin",
-                            str(fake_bin),
-                            "--plugins-dir",
-                            str(plugins_dir),
-                            "--output-report",
-                            str(report_storm),
-                            "--skip-snap",
-                            "--idle-wait",
-                            "0.05",
-                            "--settle-ms",
-                            "0",
-                            "--timeout",
-                            "10",
-                        ]
-                    )
-            finally:
-                if old_env is None:
-                    os.environ.pop("MOCK_IRIS_STORM", None)
-                else:
-                    os.environ["MOCK_IRIS_STORM"] = old_env
-
-            storm_data = json.loads(report_storm.read_text(encoding="utf-8"))
             self.assertEqual(storm_code, 1)
             self.assertFalse(storm_data["ok"])
             self.assertTrue(
@@ -1379,25 +1339,25 @@ class EndToEndMockIpcTests(unittest.TestCase):
             fake_bin, plugins_dir = self._write_mock_iris_and_watch_stats(root)
             cases = [
                 # 1. Consent never opens (even though workspace Enter reports handled=true) -> fail closed!
-                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, "1.2", ("never opened",)),
+                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, "0.8", ("never opened",)),
                 # 2. Consent closes without writing plugins-v2/installed/<id>.json on disk -> fail closed!
-                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, "1.2", ("disk record check failed",)),
+                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, "0.8", ("disk record check failed",)),
                 # 3. Consent closes & writes disk record, but host never reports <id> in installed_plugins -> fail closed!
                 (
                     "no-catalog.json",
                     {"MOCK_IRIS_CONSENT_NO_CATALOG": "1"},
-                    "1.2",
+                    "0.8",
                     ("missing from ui_json.installed_plugins",),
                 ),
                 # 4. Theme ID echoed while active_plugin_theme_loaded stays False -> fail closed!
                 (
                     "unloaded-theme.json",
                     {"MOCK_IRIS_ECHO_UNLOADED_THEME": "1"},
-                    "1.2",
+                    "0.8",
                     ("active_plugin_theme_loaded=False",),
                 ),
                 # 5. Theme ID echoed & active_plugin_theme_loaded=True, but colors still graphite -> fail closed!
-                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, "1.2", ("colors.window_bg",)),
+                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, "0.8", ("colors.window_bg",)),
                 # 6. Issue #153 regression: more_menu shifted below dock -> fail closed!
                 (
                     "shifted-more.json",
@@ -1504,7 +1464,7 @@ class DirectGuardUnitTests(unittest.TestCase):
             )
             with self.assertRaises(TimeoutError) as ctx:
                 harness.IrisHarnessSession.install_dev_plugin(
-                    stub, artifact, approve_timeout=0.12, settle_s=0.0
+                    stub, artifact, approve_timeout=0.04, settle_s=0.0
                 )
             self.assertIn("never opened", str(ctx.exception))
             self.assertEqual(stub.sent_keys, [], "must never send 'enter' before consent_open is True")
@@ -1520,7 +1480,7 @@ class DirectGuardUnitTests(unittest.TestCase):
             )
             with self.assertRaises(TimeoutError) as ctx:
                 harness.IrisHarnessSession.install_dev_plugin(
-                    stub, artifact, approve_timeout=0.12, settle_s=0.0
+                    stub, artifact, approve_timeout=0.04, settle_s=0.0
                 )
             self.assertIn("never closed", str(ctx.exception))
             self.assertEqual(stub.sent_keys, ["enter"])
@@ -1541,7 +1501,7 @@ class DirectGuardUnitTests(unittest.TestCase):
             )
             with self.assertRaises(RuntimeError) as ctx1:
                 harness.IrisHarnessSession.install_dev_plugin(
-                    stub_no_disk, artifact, approve_timeout=0.12, settle_s=0.0
+                    stub_no_disk, artifact, approve_timeout=0.04, settle_s=0.0
                 )
             self.assertIn("disk record check failed", str(ctx1.exception))
 
@@ -1558,7 +1518,7 @@ class DirectGuardUnitTests(unittest.TestCase):
             )
             with self.assertRaises(RuntimeError) as ctx2:
                 harness.IrisHarnessSession.install_dev_plugin(
-                    stub_no_host, artifact, approve_timeout=0.12, settle_s=0.0
+                    stub_no_host, artifact, approve_timeout=0.04, settle_s=0.0
                 )
             self.assertIn("missing from ui_json.installed_plugins", str(ctx2.exception))
 
@@ -1597,7 +1557,7 @@ class DirectGuardUnitTests(unittest.TestCase):
                 harness._select_theme_with_retry(
                     stub_unloaded,
                     "example.cinema-ui",
-                    timeout=0.12,
+                    timeout=0.04,
                     settle_s=0.0,
                     expected_colors=expected,
                 )
@@ -1618,7 +1578,7 @@ class DirectGuardUnitTests(unittest.TestCase):
                 harness._select_theme_with_retry(
                     stub_wrong_color,
                     "example.cinema-ui",
-                    timeout=0.12,
+                    timeout=0.04,
                     settle_s=0.0,
                     expected_colors=expected,
                 )

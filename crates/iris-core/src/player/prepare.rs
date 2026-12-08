@@ -62,16 +62,17 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
         Some((dir, scan)) if dir == folder => scan,
         _ => library::scan_local_or_share(&folder),
     };
-    let (target, kind) = match file {
+    let (target, kind, needs_file_check) = match file {
         Some(file) => {
             let kind = library::kind_of(&file);
-            (Some(file), kind)
+            (Some(file), kind, false)
         }
-        None => entries
-            .first()
-            .map_or((None, None), |e| (Some(e.path.clone()), Some(e.kind))),
+        None => entries.first().map_or((None, None, false), |e| {
+            (Some(e.path.clone()), Some(e.kind), true)
+        }),
     };
-    if let Some(path) = &target
+    if needs_file_check
+        && let Some(path) = &target
         && !std::fs::metadata(path)?.is_file()
     {
         anyhow::bail!("media path is not a regular file");
@@ -117,9 +118,21 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
         if metadata.is_dir() {
             entries.extend(library::scan_local_or_share(&path).entries);
         } else if metadata.is_file()
-            && let Some(entry) = library::entry_from_path(path)
+            && let Some(kind) = library::kind_of(&path)
+            && let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
         {
-            entries.push(entry);
+            let modified_secs = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            entries.push(Entry {
+                path,
+                name,
+                kind,
+                size: metadata.len(),
+                modified_secs,
+            });
         }
     }
     crate::catalog::dedup_suffix(&mut entries, 0, |entry| &entry.path);

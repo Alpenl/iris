@@ -46,13 +46,21 @@ pub(super) fn detect_photo_format(magic: &[u8], hint: Option<&str>) -> Option<Ph
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_else(|| t.trim_start_matches('.'));
-    match ext.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => Some(PhotoFormat::Jpeg),
-        "png" => Some(PhotoFormat::Png),
-        "webp" => Some(PhotoFormat::Webp),
-        "heic" | "heif" | "avif" => Some(PhotoFormat::Heif),
-        "tif" | "tiff" => Some(PhotoFormat::Tiff),
-        _ => None,
+    if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some(PhotoFormat::Jpeg)
+    } else if ext.eq_ignore_ascii_case("png") {
+        Some(PhotoFormat::Png)
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some(PhotoFormat::Webp)
+    } else if ext.eq_ignore_ascii_case("heic")
+        || ext.eq_ignore_ascii_case("heif")
+        || ext.eq_ignore_ascii_case("avif")
+    {
+        Some(PhotoFormat::Heif)
+    } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+        Some(PhotoFormat::Tiff)
+    } else {
+        None
     }
 }
 
@@ -71,6 +79,12 @@ pub(super) enum ColourTag {
     Nclx { primaries: u16, transfer: u16 },
 }
 
+fn read_exact_array<const N: usize, R: Read>(r: &mut R) -> Option<[u8; N]> {
+    let mut buf = [0u8; N];
+    r.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn read_n<R: Read>(r: &mut R, n: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0; n];
     r.read_exact(&mut buf).ok()?;
@@ -83,7 +97,7 @@ pub(super) fn jpeg<R: Read + Seek>(
     h: &mut Header,
     orientation_only: bool,
 ) -> Option<()> {
-    if read_n(r, 2)? != [0xFF, 0xD8] {
+    if read_exact_array::<2, _>(r)? != [0xFF, 0xD8] {
         return None;
     }
     let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
@@ -107,7 +121,7 @@ pub(super) fn jpeg<R: Read + Seek>(
             0xDA | 0xD9 => break,
             _ => {}
         }
-        let len = be16(&read_n(r, 2)?) as usize;
+        let len = be16(&read_exact_array::<2, _>(r)?) as usize;
         if len < 2 {
             break;
         }
@@ -189,19 +203,19 @@ pub(super) fn jpeg<R: Read + Seek>(
 }
 
 pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: bool) -> Option<()> {
-    if read_n(r, 8)? != b"\x89PNG\r\n\x1a\n" {
+    if &read_exact_array::<8, _>(r)? != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
     let mut saw_exif = false;
     for _ in 0..MAX_CHUNKS {
-        let head = read_n(r, 8)?;
+        let head = read_exact_array::<8, _>(r)?;
         let len_u32 = be32(&head);
         let len = len_u32 as usize;
         match &head[4..8] {
             b"IHDR" if !orientation_only && (8..=64).contains(&len) => {
-                let d = read_n(r, len)?;
+                let d = read_exact_array::<8, _>(r)?;
                 h.size = Some((be32(&d), be32(&d[4..])));
-                r.seek(SeekFrom::Current(4)).ok()?;
+                r.seek(SeekFrom::Current((len - 8 + 4) as i64)).ok()?;
             }
             b"iCCP" if !orientation_only && len <= MAX_ICC && h.colour.is_none() => {
                 let data = read_n(r, len)?;
@@ -243,7 +257,7 @@ pub(super) fn webp<R: Read + Seek>(
     h: &mut Header,
     orientation_only: bool,
 ) -> Option<()> {
-    let head = read_n(r, 12)?;
+    let head = read_exact_array::<12, _>(r)?;
     if &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
         return None;
     }
@@ -254,24 +268,25 @@ pub(super) fn webp<R: Read + Seek>(
         if left < 8 {
             break;
         }
-        let mut c = [0; 8];
-        r.read_exact(&mut c).ok()?;
+        let c = read_exact_array::<8, _>(r)?;
         let len = u32::from_le_bytes(c[4..].try_into().ok()?) as usize;
         let padded = len as u64 + (len & 1) as u64;
         left = left.checked_sub(8 + padded)?;
-        let start = r.stream_position().ok()?;
+        let mut consumed = 0u64;
         match &c[..4] {
             b"VP8X" if !orientation_only && len >= 10 => {
-                let mut d = [0; 10];
-                r.read_exact(&mut d).ok()?;
+                let d = read_exact_array::<10, _>(r)?;
+                consumed = 10;
                 h.size = Some((le24(&d[4..]) + 1, le24(&d[7..]) + 1));
             }
             b"ICCP" if !orientation_only && len <= MAX_ICC && h.colour.is_none() => {
-                h.colour = Some(ColourTag::Icc(read_n(r, len)?))
+                h.colour = Some(ColourTag::Icc(read_n(r, len)?));
+                consumed = len as u64;
             }
             b"EXIF" if len <= MAX_EXIF && !saw_exif => {
                 saw_exif = true;
                 let data = read_n(r, len)?;
+                consumed = len as u64;
                 let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(&data);
                 let mode = if orientation_only {
                     exif::Mode::Orientation
@@ -284,16 +299,16 @@ pub(super) fn webp<R: Read + Seek>(
                 }
             }
             b"VP8L" if !orientation_only && h.size.is_none() && len >= 5 => {
-                let mut d = [0; 5];
-                r.read_exact(&mut d).ok()?;
+                let d = read_exact_array::<5, _>(r)?;
+                consumed = 5;
                 if d[0] == 0x2F {
                     let bits = u32::from_le_bytes(d[1..].try_into().ok()?);
                     h.size = Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1));
                 }
             }
             b"VP8 " if !orientation_only && h.size.is_none() && len >= 10 => {
-                let mut d = [0; 10];
-                r.read_exact(&mut d).ok()?;
+                let d = read_exact_array::<10, _>(r)?;
+                consumed = 10;
                 if d[0] & 1 == 0 && d[3..6] == [0x9D, 0x01, 0x2A] {
                     let le14 = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as u32 & 0x3FFF;
                     h.size = Some((le14(&d[6..]), le14(&d[8..])));
@@ -301,7 +316,10 @@ pub(super) fn webp<R: Read + Seek>(
             }
             _ => {}
         }
-        r.seek(SeekFrom::Start(start.checked_add(padded)?)).ok()?;
+        let skip = padded - consumed;
+        if skip > 0 {
+            r.seek(SeekFrom::Current(skip as i64)).ok()?;
+        }
     }
     Some(())
 }

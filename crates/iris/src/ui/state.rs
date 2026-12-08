@@ -388,6 +388,22 @@ impl OverlayState {
             .is_some_and(|(k, until)| k == key && now < *until)
     }
 
+    pub(super) fn is_confirming_parts(&self, parts: &[&str], now: Instant) -> bool {
+        self.pending_confirm.as_ref().is_some_and(|(k, until)| {
+            if now >= *until {
+                return false;
+            }
+            let mut rest = k.as_str();
+            for &part in parts {
+                let Some(tail) = rest.strip_prefix(part) else {
+                    return false;
+                };
+                rest = tail;
+            }
+            rest.is_empty()
+        })
+    }
+
     pub(super) fn confirm_or_arm(
         &mut self,
         key: impl Into<String>,
@@ -759,5 +775,34 @@ impl ThumbCache {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OverlayState;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn is_confirming_parts_matches_joined_key_without_formatting() {
+        let mut s = OverlayState::default();
+        let now = Instant::now();
+        assert!(!s.is_confirming_parts(&["rm-src:", "demo", ":", "s1"], now));
+        assert!(!s.confirm_or_arm("rm-src:demo:s1", now, Duration::from_secs(3)));
+        assert!(s.is_confirming_parts(
+            &["rm-src:", "demo", ":", "s1"],
+            now + Duration::from_secs(1)
+        ));
+        assert!(
+            !s.is_confirming_parts(&["rm-src:", "demo", ":", "s"], now + Duration::from_secs(1))
+        );
+        assert!(!s.is_confirming_parts(
+            &["rm-src:", "demo", ":", "s1", "x"],
+            now + Duration::from_secs(1)
+        ));
+        assert!(!s.is_confirming_parts(
+            &["rm-src:", "demo", ":", "s1"],
+            now + Duration::from_secs(4)
+        ));
     }
 }

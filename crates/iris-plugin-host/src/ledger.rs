@@ -11,8 +11,9 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub(crate) enum Resource {
-    WasmBytes,
+    WasmBytes = 0,
     HostBytes,
     ControlStore,
     StreamStore,
@@ -36,6 +37,38 @@ pub(crate) enum Resource {
 }
 
 impl Resource {
+    const COUNT: usize = 21;
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::WasmBytes,
+            1 => Self::HostBytes,
+            2 => Self::ControlStore,
+            3 => Self::StreamStore,
+            4 => Self::Task,
+            5 => Self::Handle,
+            6 => Self::Http,
+            7 => Self::ControlHttp,
+            8 => Self::WebSocket,
+            9 => Self::Tcp,
+            10 => Self::StreamRead,
+            11 => Self::FileHash,
+            12 => Self::TempBytes,
+            13 => Self::Dns,
+            14 => Self::Auth,
+            15 => Self::PlaybackSession,
+            16 => Self::StreamEntry,
+            17 => Self::RelayWorker,
+            18 => Self::OverlayCues,
+            19 => Self::OverlayBytes,
+            20 => Self::EnhancementTrack,
+            _ => unreachable!(),
+        }
+    }
     pub(crate) const ALL: &'static [Self] = &[
         Self::WasmBytes,
         Self::HostBytes,
@@ -145,7 +178,109 @@ impl Resource {
     }
 }
 
-type Counts = BTreeMap<Resource, u64>;
+type Counts = [u64; Resource::COUNT];
+
+enum ReservationCounts {
+    Inline {
+        entries: [(Resource, u64); 4],
+        len: u8,
+    },
+    Full(Box<Counts>),
+}
+
+impl ReservationCounts {
+    const fn empty() -> Self {
+        Self::Inline {
+            entries: [(Resource::HostBytes, 0); 4],
+            len: 0,
+        }
+    }
+
+    fn from_slice(amounts: &[(Resource, u64)]) -> Result<Self, ErrorCode> {
+        let mut counts = Self::empty();
+        for &(kind, amount) in amounts {
+            if amount == 0 {
+                continue;
+            }
+            counts.add(kind, amount)?;
+        }
+        Ok(counts)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Full(arr) => arr.iter().all(|&n| n == 0),
+        }
+    }
+
+    fn get(&self, kind: Resource) -> u64 {
+        match self {
+            Self::Inline { entries, len } => {
+                for &(k, v) in &entries[..usize::from(*len)] {
+                    if k == kind {
+                        return v;
+                    }
+                }
+                0
+            }
+            Self::Full(arr) => arr[kind.index()],
+        }
+    }
+
+    fn add(&mut self, kind: Resource, amount: u64) -> Result<(), ErrorCode> {
+        if amount == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Inline { entries, len } => {
+                let n = usize::from(*len);
+                for (k, v) in &mut entries[..n] {
+                    if *k == kind {
+                        *v = v.checked_add(amount).ok_or(ErrorCode::QuotaExceeded)?;
+                        return Ok(());
+                    }
+                }
+                if n < 4 {
+                    entries[n] = (kind, amount);
+                    *len += 1;
+                    return Ok(());
+                }
+                let mut full = Box::new([0u64; Resource::COUNT]);
+                for &(k, v) in &entries[..n] {
+                    full[k.index()] = v;
+                }
+                full[kind.index()] = amount;
+                *self = Self::Full(full);
+                Ok(())
+            }
+            Self::Full(arr) => {
+                let slot = &mut arr[kind.index()];
+                *slot = slot.checked_add(amount).ok_or(ErrorCode::QuotaExceeded)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(Resource, u64)) {
+        match self {
+            Self::Inline { entries, len } => {
+                for &(k, v) in &entries[..usize::from(*len)] {
+                    if v > 0 {
+                        f(k, v);
+                    }
+                }
+            }
+            Self::Full(arr) => {
+                for (idx, &v) in arr.iter().enumerate() {
+                    if v > 0 {
+                        f(Resource::from_index(idx), v);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Tracks workers that can outlive an accepted task (notably system DNS).
 #[derive(Clone, Default)]
@@ -165,10 +300,18 @@ impl Drop for ActivityLease {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
-#[derive(Default)]
 struct State {
     global: Counts,
-    plugins: BTreeMap<String, Counts>,
+    plugins: BTreeMap<Arc<str>, Counts>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            global: [0; Resource::COUNT],
+            plugins: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -177,8 +320,8 @@ pub(crate) struct Ledger(Arc<Mutex<State>>);
 /// Non-cloneable ownership token; transfers move the token with the resource.
 pub(crate) struct Reservation {
     ledger: Ledger,
-    owner: String,
-    counts: Counts,
+    owner: Arc<str>,
+    counts: ReservationCounts,
 }
 
 impl Reservation {
@@ -186,48 +329,64 @@ impl Reservation {
     /// reserves scratch memory while constructing the replacement. On rejection
     /// neither the old lease nor any counter changes.
     pub(crate) fn replace(&mut self, amounts: &[(Resource, u64)]) -> Result<(), ErrorCode> {
-        let mut counts = Counts::new();
-        for &(kind, amount) in amounts {
-            let count = counts.entry(kind).or_default();
-            *count = count.checked_add(amount).ok_or(ErrorCode::QuotaExceeded)?;
+        let counts = ReservationCounts::from_slice(amounts)?;
+        if counts.is_empty() && self.counts.is_empty() {
+            return Ok(());
         }
-        let mut state = self.ledger.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (&kind, &amount) in &counts {
-            let old = self.counts.get(&kind).copied().unwrap_or(0);
+        let mut state = self.ledger.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut check_err = None;
+        counts.for_each(|kind, amount| {
+            if check_err.is_some() {
+                return;
+            }
+            let idx = kind.index();
+            let old = self.counts.get(kind);
             let per = state
                 .plugins
-                .get(&self.owner)
-                .and_then(|p| p.get(&kind))
-                .copied()
-                .unwrap_or(0)
+                .get(self.owner.as_ref())
+                .map_or(0, |p| p[idx])
                 - old;
-            let all = state.global.get(&kind).copied().unwrap_or(0) - old;
+            let all = state.global[idx] - old;
             let (max_per, max_all) = kind.limits();
             if amount > max_per.saturating_sub(per) || amount > max_all.saturating_sub(all) {
                 log::warn!(
                     "plugin ledger replace quota exceeded: owner={} kind={kind:?} requested={amount} plugin_used={per}/{max_per} global_used={all}/{max_all}",
                     self.owner
                 );
-                return Err(ErrorCode::QuotaExceeded);
+                check_err = Some(ErrorCode::QuotaExceeded);
+            }
+        });
+        if let Some(err) = check_err {
+            return Err(err);
+        }
+        let State { global, plugins } = &mut *state;
+        if !self.counts.is_empty() {
+            if let Some(plugin) = plugins.get_mut(self.owner.as_ref()) {
+                self.counts.for_each(|kind, old| {
+                    let idx = kind.index();
+                    global[idx] -= old;
+                    plugin[idx] -= old;
+                });
+            } else {
+                self.counts.for_each(|kind, old| {
+                    global[kind.index()] -= old;
+                });
             }
         }
-        for (&kind, &old) in &self.counts {
-            *state.global.entry(kind).or_default() -= old;
-            *state
-                .plugins
+        if !counts.is_empty() {
+            let plugin = plugins
                 .entry(self.owner.clone())
-                .or_default()
-                .entry(kind)
-                .or_default() -= old;
-        }
-        for (&kind, &amount) in &counts {
-            *state.global.entry(kind).or_default() += amount;
-            *state
-                .plugins
-                .entry(self.owner.clone())
-                .or_default()
-                .entry(kind)
-                .or_default() += amount;
+                .or_insert([0; Resource::COUNT]);
+            counts.for_each(|kind, amount| {
+                let idx = kind.index();
+                global[idx] += amount;
+                plugin[idx] += amount;
+            });
+        } else if plugins
+            .get(self.owner.as_ref())
+            .is_some_and(|p| p.iter().all(|&n| n == 0))
+        {
+            plugins.remove(self.owner.as_ref());
         }
         self.counts = counts;
         Ok(())
@@ -235,9 +394,20 @@ impl Reservation {
     /// Atomically grow an existing lease before allocating/writing more data.
     pub(crate) fn extend(&mut self, amounts: &[(Resource, u64)]) -> Result<(), ErrorCode> {
         let mut extra = self.ledger.reserve(&self.owner, amounts)?;
-        for (kind, amount) in std::mem::take(&mut extra.counts) {
-            *self.counts.entry(kind).or_default() += amount;
+        // Validate non-overflowing merge before detaching `extra` so failure never leaks quota.
+        let mut overflow = false;
+        extra.counts.for_each(|kind, amount| {
+            if self.counts.get(kind).checked_add(amount).is_none() {
+                overflow = true;
+            }
+        });
+        if overflow {
+            return Err(ErrorCode::QuotaExceeded);
         }
+        let taken = std::mem::replace(&mut extra.counts, ReservationCounts::empty());
+        taken.for_each(|kind, amount| {
+            let _ = self.counts.add(kind, amount);
+        });
         Ok(())
     }
 }
@@ -248,56 +418,72 @@ impl Ledger {
         owner: &str,
         amounts: &[(Resource, u64)],
     ) -> Result<Reservation, ErrorCode> {
-        let mut counts = Counts::new();
-        for &(kind, amount) in amounts {
-            let n = counts.entry(kind).or_default();
-            *n = n.checked_add(amount).ok_or(ErrorCode::QuotaExceeded)?;
+        let counts = ReservationCounts::from_slice(amounts)?;
+        if counts.is_empty() {
+            return Ok(Reservation {
+                ledger: self.clone(),
+                owner: Arc::from(owner),
+                counts,
+            });
         }
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (&kind, &amount) in &counts {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let existing_counts = state.plugins.get(owner);
+        let mut check_err = None;
+        counts.for_each(|kind, amount| {
+            if check_err.is_some() {
+                return;
+            }
+            let idx = kind.index();
             let (per_plugin, global) = kind.limits();
-            let plugin_used = state
-                .plugins
-                .get(owner)
-                .and_then(|p| p.get(&kind))
-                .copied()
-                .unwrap_or(0);
-            let global_used = state.global.get(&kind).copied().unwrap_or(0);
+            let plugin_used = existing_counts.map_or(0, |p| p[idx]);
+            let global_used = state.global[idx];
             if amount > per_plugin.saturating_sub(plugin_used)
                 || amount > global.saturating_sub(global_used)
             {
                 log::warn!(
                     "plugin ledger reserve quota exceeded: owner={owner} kind={kind:?} requested={amount} plugin_used={plugin_used}/{per_plugin} global_used={global_used}/{global}"
                 );
-                return Err(ErrorCode::QuotaExceeded);
+                check_err = Some(ErrorCode::QuotaExceeded);
             }
+        });
+        if let Some(err) = check_err {
+            return Err(err);
         }
-        for (&kind, &amount) in &counts {
-            *state.global.entry(kind).or_default() += amount;
-            *state
-                .plugins
-                .entry(owner.to_owned())
-                .or_default()
-                .entry(kind)
-                .or_default() += amount;
-        }
+        let State { global, plugins } = &mut *state;
+        let owner_key = if let Some((existing_key, _)) = plugins.get_key_value(owner) {
+            let key = existing_key.clone();
+            if let Some(plugin) = plugins.get_mut(owner) {
+                counts.for_each(|kind, amount| {
+                    let idx = kind.index();
+                    global[idx] += amount;
+                    plugin[idx] += amount;
+                });
+            }
+            key
+        } else {
+            let key: Arc<str> = Arc::from(owner);
+            let mut plugin = [0u64; Resource::COUNT];
+            counts.for_each(|kind, amount| {
+                let idx = kind.index();
+                global[idx] += amount;
+                plugin[idx] += amount;
+            });
+            plugins.insert(key.clone(), plugin);
+            key
+        };
         Ok(Reservation {
             ledger: self.clone(),
-            owner: owner.to_owned(),
+            owner: owner_key,
             counts,
         })
     }
 
     pub(crate) fn used(&self, owner: Option<&str>, kind: Resource) -> u64 {
         let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let idx = kind.index();
         match owner {
-            Some(owner) => state
-                .plugins
-                .get(owner)
-                .and_then(|p| p.get(&kind))
-                .copied()
-                .unwrap_or(0),
-            None => state.global.get(&kind).copied().unwrap_or(0),
+            Some(owner) => state.plugins.get(owner).map_or(0, |p| p[idx]),
+            None => state.global[idx],
         }
     }
 
@@ -310,7 +496,7 @@ impl Ledger {
             .iter()
             .copied()
             .filter_map(|kind| {
-                let used = counts.and_then(|p| p.get(&kind)).copied().unwrap_or(0);
+                let used = counts.map_or(0, |p| p[kind.index()]);
                 if kind.is_core_quota() || used > 0 {
                     let (per_plugin, _) = kind.limits();
                     Some((kind, used, per_plugin))
@@ -324,25 +510,26 @@ impl Ledger {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let mut state = self.ledger.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (&kind, &amount) in &self.counts {
-            if let Some(total) = state.global.get_mut(&kind) {
-                *total -= amount;
-            }
-            if let Some(total) = state
-                .plugins
-                .get_mut(&self.owner)
-                .and_then(|p| p.get_mut(&kind))
-            {
-                *total -= amount;
-            }
+        if self.counts.is_empty() {
+            return;
         }
-        if state
-            .plugins
-            .get(&self.owner)
-            .is_some_and(|p| p.values().all(|&n| n == 0))
-        {
-            state.plugins.remove(&self.owner);
+        let mut state = self.ledger.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let State { global, plugins } = &mut *state;
+        let mut empty_plugin = false;
+        if let Some(plugin) = plugins.get_mut(self.owner.as_ref()) {
+            self.counts.for_each(|kind, amount| {
+                let idx = kind.index();
+                global[idx] -= amount;
+                plugin[idx] -= amount;
+            });
+            empty_plugin = plugin.iter().all(|&n| n == 0);
+        } else {
+            self.counts.for_each(|kind, amount| {
+                global[kind.index()] -= amount;
+            });
+        }
+        if empty_plugin {
+            plugins.remove(self.owner.as_ref());
         }
     }
 }

@@ -256,26 +256,41 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).
     pub fn media_info(&self) -> Option<String> {
+        use std::fmt::Write as _;
+
         let kind = self.session.kind()?;
         let st = self.session.state();
         let (w, h) = self.session.display_size();
-        let mut parts = Vec::new();
+        let mut out = String::with_capacity(48);
+        let push_sep = |buf: &mut String| {
+            if !buf.is_empty() {
+                buf.push_str(" · ");
+            }
+        };
         if st.is_live {
-            parts.push("LIVE".into());
+            out.push_str("LIVE");
         }
         if w > 0 && h > 0 && kind != Kind::Audio {
-            parts.push(format!("{w}×{h}"));
+            push_sep(&mut out);
+            let _ = write!(out, "{w}×{h}");
         }
         match kind {
-            Kind::Video => parts.push(crate::i18n::hwdec_badge(self.locale, &st.hwdec)),
+            Kind::Video => {
+                push_sep(&mut out);
+                crate::i18n::write_hwdec_badge(self.locale, &st.hwdec, &mut out);
+            }
             Kind::Photo => {
                 if let Some(colour) = st.photo_colour {
-                    parts.push(colour.to_string());
+                    push_sep(&mut out);
+                    let _ = write!(out, "{colour}");
                 }
             }
-            Kind::Audio => parts.push(crate::i18n::audio_kind_label(self.locale).into()),
+            Kind::Audio => {
+                push_sep(&mut out);
+                out.push_str(crate::i18n::audio_kind_label(self.locale));
+            }
         }
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        (!out.is_empty()).then_some(out)
     }
 
     /// Shuts down the owned playback session (MUST be called only after `VideoSurface` is dropped).

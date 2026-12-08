@@ -141,21 +141,36 @@ impl PlayerMachine {
                     "relative+exact",
                 ])]))
             }
-            Command::SeekAbsolute(s) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &s.max(0.).to_string(),
-                "absolute+exact",
-            ])])),
-            Command::SeekPercent(p) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &p.clamp(0., 100.).to_string(),
-                "absolute-percent+exact",
-            ])])),
-            Command::SeekPercentFast(p) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "seek",
-                &p.clamp(0., 100.).to_string(),
-                "absolute-percent+keyframes",
-            ])])),
+            Command::SeekAbsolute(s) => {
+                if !s.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "seek",
+                    &s.max(0.).to_string(),
+                    "absolute+exact",
+                ])]))
+            }
+            Command::SeekPercent(p) => {
+                if !p.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "seek",
+                    &p.clamp(0., 100.).to_string(),
+                    "absolute-percent+exact",
+                ])]))
+            }
+            Command::SeekPercentFast(p) => {
+                if !p.is_finite() {
+                    return Some(Ok(Vec::new()));
+                }
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "seek",
+                    &p.clamp(0., 100.).to_string(),
+                    "absolute-percent+keyframes",
+                ])]))
+            }
             Command::FrameStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-step"])])),
             Command::FrameBackStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-back-step"])])),
             Command::ToggleMute => Some(Ok(vec![MpvOp::cmd_async(&["cycle", "mute"])])),

@@ -1,6 +1,6 @@
 //! Seek through ISO BMFF boxes without loading the image or its `mdat`/`idat` container.
 
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::Mirror;
 use super::containers::{ColourTag, Header, MAX_EXIF, MAX_ICC, add_mirror};
@@ -9,6 +9,94 @@ use super::icc::{be16, be32};
 
 const MAX_BOXES: usize = 4096;
 const MAX_ITEM_TABLE: usize = 1 << 20;
+const MAX_META_WINDOW: usize = 256 << 10;
+
+/// Serves random reads inside a preloaded byte window (`meta` box) directly from RAM,
+/// delegating out-of-window reads (e.g. EXIF extents inside `mdat`) to the underlying reader.
+struct WindowReader<'a, R> {
+    inner: &'a mut R,
+    base: u64,
+    data: Vec<u8>,
+    pos: u64,
+    inner_synced: bool,
+}
+
+impl<'a, R: Read + Seek> WindowReader<'a, R> {
+    fn from_current(inner: &'a mut R, base: u64, max_len: usize) -> Self {
+        let mut data = Vec::with_capacity(max_len.min(16 << 10));
+        let mut buf = [0u8; 8192];
+        while data.len() < max_len {
+            let want = (max_len - data.len()).min(buf.len());
+            match inner.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        Self {
+            inner,
+            base,
+            data,
+            pos: base,
+            inner_synced: false,
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for WindowReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some(off) = self.pos.checked_sub(self.base)
+            && let Ok(off) = usize::try_from(off)
+            && off < self.data.len()
+        {
+            let n = out.len().min(self.data.len() - off);
+            out[..n].copy_from_slice(&self.data[off..off + n]);
+            self.pos += n as u64;
+            self.inner_synced = false;
+            return Ok(n);
+        }
+        if !self.inner_synced {
+            self.inner.seek(SeekFrom::Start(self.pos))?;
+            self.inner_synced = true;
+        }
+        let n = self
+            .inner
+            .read(out)
+            .inspect_err(|_| self.inner_synced = false)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for WindowReader<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Start(p) => {
+                self.pos = p;
+                self.inner_synced = false;
+                Ok(p)
+            }
+            SeekFrom::Current(delta) => {
+                let next = self.pos.checked_add_signed(delta).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "seek position overflow")
+                })?;
+                self.pos = next;
+                self.inner_synced = false;
+                Ok(next)
+            }
+            SeekFrom::End(delta) => {
+                let next = self.inner.seek(SeekFrom::End(delta))?;
+                self.pos = next;
+                self.inner_synced = true;
+                Ok(next)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -83,33 +171,119 @@ fn find(atoms: &[Atom], kind: &[u8; 4]) -> Option<Span> {
     atoms.iter().find(|(k, _)| k == kind).map(|(_, span)| *span)
 }
 
-pub(super) fn probe<R: Read + Seek>(r: &mut R, h: &mut Header) -> Option<()> {
+pub(super) fn probe<R: Read + Seek>(
+    r: &mut R,
+    h: &mut Header,
+    orientation_only: bool,
+) -> Option<()> {
+    let end = r.seek(SeekFrom::End(0)).ok()?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    // Do not eagerly preload `meta` here: callers include `probe_remote`'s sparse HTTP
+    // Range reader (where preloading unread `meta`/`idat` bytes wastes Range requests)
+    // and `probe_bytes`'s in-memory `Cursor`.
+    probe_inner(r, end, h, orientation_only, false)
+}
+
+/// Probes local-file HEIF/AVIF starting from offset 0 when the caller already knows
+/// `file_len` (preserving `BufReader`'s initial prefix and preloading `meta` into RAM).
+pub(super) fn probe_with_len<R: Read + Seek>(
+    r: &mut R,
+    file_len: u64,
+    h: &mut Header,
+    orientation_only: bool,
+) -> Option<()> {
+    probe_inner(r, file_len, h, orientation_only, true)
+}
+
+fn probe_meta(
+    r: &mut (impl Read + Seek),
+    file: Span,
+    body: Span,
+    h: &mut Header,
+    orientation_only: bool,
+) -> Option<()> {
+    let meta = children(r, body.after(4)?);
+    let primary = find(&meta, b"pitm").and_then(|span| match span.prefix::<1>(r)?[0] {
+        0 => Some(u32::from(be16(&span.after(4)?.prefix::<2>(r)?))),
+        1 => Some(be32(&span.after(4)?.prefix::<4>(r)?)),
+        _ => None,
+    });
+    if let Some(iprp) = find(&meta, b"iprp") {
+        properties(r, iprp, primary, h, orientation_only);
+    }
+    if !orientation_only
+        && let Some(data) = exif_item(r, file, &meta, primary)
+        && let Some(offset) = data.get(..4).map(be32)
+        && let Some(tiff) = data.get(4..).and_then(|b| b.get(offset as usize..))
+    {
+        exif::tiff(&mut Cursor::new(tiff), h, exif::Mode::Summary);
+    }
+    Some(())
+}
+
+fn probe_inner<R: Read + Seek>(
+    r: &mut R,
+    file_len: u64,
+    h: &mut Header,
+    orientation_only: bool,
+    preload_meta: bool,
+) -> Option<()> {
     let file = Span {
         start: 0,
-        end: r.seek(SeekFrom::End(0)).ok()?,
+        end: file_len,
     };
-    let mut top = file;
-    for _ in 0..256 {
-        let (kind, body) = next_atom(r, &mut top)?;
+    let mut pos = 0u64;
+    for _ in 0..MAX_BOXES {
+        if file_len.saturating_sub(pos) < 8 {
+            return None;
+        }
+        let mut head_bytes = [0u8; 8];
+        r.read_exact(&mut head_bytes).ok()?;
+        let (head, raw_size) = match be32(&head_bytes) {
+            0 => (8u64, file_len - pos),
+            1 => {
+                if file_len.saturating_sub(pos) < 16 {
+                    return None;
+                }
+                let mut ext = [0u8; 8];
+                r.read_exact(&mut ext).ok()?;
+                (16u64, u64::from_be_bytes(ext))
+            }
+            n => (8u64, u64::from(n)),
+        };
+        if raw_size < head {
+            return None;
+        }
+        let kind: [u8; 4] = head_bytes[4..].try_into().ok()?;
+        let avail = file_len - pos;
+        let size = if &kind == b"meta" {
+            raw_size.min(avail)
+        } else if raw_size > avail {
+            return None;
+        } else {
+            raw_size
+        };
+        let body = Span {
+            start: pos + head,
+            end: pos + size,
+        };
+        pos += size;
         if &kind != b"meta" {
+            let skip = body.end - body.start;
+            if skip > 0 {
+                let skip_i64 = i64::try_from(skip).ok()?;
+                r.seek(SeekFrom::Current(skip_i64)).ok()?;
+            }
             continue;
         }
-        let meta = children(r, body.after(4)?);
-        let primary = find(&meta, b"pitm").and_then(|span| match span.prefix::<1>(r)?[0] {
-            0 => Some(u32::from(be16(&span.after(4)?.prefix::<2>(r)?))),
-            1 => Some(be32(&span.after(4)?.prefix::<4>(r)?)),
-            _ => None,
-        });
-        if let Some(iprp) = find(&meta, b"iprp") {
-            properties(r, iprp, primary, h);
+        if preload_meta {
+            let window_cap = usize::try_from(body.end - body.start)
+                .unwrap_or(MAX_META_WINDOW)
+                .min(MAX_META_WINDOW);
+            let mut wr = WindowReader::from_current(r, body.start, window_cap);
+            return probe_meta(&mut wr, file, body, h, orientation_only);
         }
-        if let Some(data) = exif_item(r, file, &meta, primary)
-            && let Some(offset) = data.get(..4).map(be32)
-            && let Some(tiff) = data.get(4..).and_then(|b| b.get(offset as usize..))
-        {
-            exif::tiff(&mut Cursor::new(tiff), h, exif::Mode::Summary);
-        }
-        return Some(());
+        return probe_meta(r, file, body, h, orientation_only);
     }
     None
 }
@@ -119,6 +293,7 @@ fn properties(
     iprp: Span,
     primary: Option<u32>,
     h: &mut Header,
+    orientation_only: bool,
 ) -> Option<()> {
     if iprp.end - iprp.start > 16 << 20 {
         return None;
@@ -144,14 +319,14 @@ fn properties(
             {
                 for i in indices {
                     if let Some(atom) = i.checked_sub(1).and_then(|i| props.get(i)) {
-                        property(r, *atom, h, true);
+                        property(r, *atom, h, true, orientation_only);
                     }
                 }
             }
         }
     } else if !has_ipma {
         for atom in props {
-            property(r, atom, h, false);
+            property(r, atom, h, false, orientation_only);
         }
     }
     Some(())
@@ -162,9 +337,10 @@ fn property(
     (kind, body): Atom,
     h: &mut Header,
     associated: bool,
+    orientation_only: bool,
 ) -> Option<()> {
     match &kind {
-        b"colr" => match &body.prefix::<4>(r)? {
+        b"colr" if !orientation_only => match &body.prefix::<4>(r)? {
             b"prof" | b"rICC" if !matches!(h.colour, Some(ColourTag::Icc(_))) => {
                 h.colour = Some(ColourTag::Icc(body.after(4)?.bytes(r, MAX_ICC)?));
             }
@@ -177,7 +353,7 @@ fn property(
             }
             _ => {}
         },
-        b"ispe" if associated || h.size.is_none() => {
+        b"ispe" if !orientation_only && (associated || h.size.is_none()) => {
             let size = body.after(4)?.prefix::<8>(r)?;
             h.size = Some((be32(&size), be32(&size[4..])));
         }
@@ -399,4 +575,128 @@ fn read_extents(
         return Some(out);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn window_reader_resyncs_inner_after_in_window_read() {
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        let mut cursor = Cursor::new(bytes.as_slice());
+        cursor.seek(SeekFrom::Start(64)).unwrap();
+        let mut wr = WindowReader::from_current(&mut cursor, 64, 64);
+
+        // Case 1: read immediately before window (sets inner_synced = true at 64),
+        // then read across the cached window [64..128), then read past the window without seeking.
+        wr.seek(SeekFrom::Start(50)).unwrap();
+        let mut before = [0u8; 14];
+        wr.read_exact(&mut before).unwrap();
+        assert_eq!(before, bytes[50..64]);
+
+        let mut inside = [0u8; 64];
+        wr.read_exact(&mut inside).unwrap();
+        assert_eq!(inside, bytes[64..128]);
+
+        let mut after = [0u8; 16];
+        wr.read_exact(&mut after).unwrap();
+        assert_eq!(after, bytes[128..144]);
+
+        // Case 2: SeekFrom::End lands at 64 (sets inner_synced = true), followed by
+        // an in-window read and an out-of-window read with no intervening seek.
+        wr.seek(SeekFrom::End(-192)).unwrap();
+        let mut inside2 = [0u8; 64];
+        wr.read_exact(&mut inside2).unwrap();
+        assert_eq!(inside2, bytes[64..128]);
+
+        let mut after2 = [0u8; 16];
+        wr.read_exact(&mut after2).unwrap();
+        assert_eq!(after2, bytes[128..144]);
+    }
+
+    #[test]
+    fn probe_does_not_eagerly_prefetch_unread_meta_bytes() {
+        struct CountingCursor<'a> {
+            inner: Cursor<&'a [u8]>,
+            bytes_read: usize,
+        }
+        impl Read for CountingCursor<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl Seek for CountingCursor<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        // Minimal HEIF with `ispe` (4000x3000) + `irot` (90° CW) followed by a 200 KiB
+        // unreferenced `idat` payload inside `meta` (e.g. embedded thumbnail bytes).
+        let ftyp = iso_box(b"ftyp", b"mif1\0\0\0\0mif1heic");
+        let pitm = iso_box(b"pitm", &[0, 0, 0, 0, 0, 1]);
+        let mut ispe_body = vec![0u8; 12];
+        ispe_body[4..8].copy_from_slice(&4000u32.to_be_bytes());
+        ispe_body[8..12].copy_from_slice(&3000u32.to_be_bytes());
+        let ispe = iso_box(b"ispe", &ispe_body);
+        // irot angle=3 -> 270° CCW = 90° CW
+        let irot = iso_box(b"irot", &[3]);
+        let mut ipco_body = Vec::new();
+        ipco_body.extend_from_slice(&ispe);
+        ipco_body.extend_from_slice(&irot);
+        let ipco = iso_box(b"ipco", &ipco_body);
+        // ipma v0: 1 item (id=1), 2 associations -> prop 1 (ispe), prop 2 (irot)
+        let ipma = iso_box(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 1, 2]);
+        let mut iprp_body = Vec::new();
+        iprp_body.extend_from_slice(&ipco);
+        iprp_body.extend_from_slice(&ipma);
+        let iprp = iso_box(b"iprp", &iprp_body);
+        let huge_idat = iso_box(b"idat", &vec![0xAAu8; 200 * 1024]);
+
+        let mut meta_body = vec![0u8; 4]; // FullBox version + flags
+        meta_body.extend_from_slice(&pitm);
+        meta_body.extend_from_slice(&iprp);
+        meta_body.extend_from_slice(&huge_idat);
+        let meta = iso_box(b"meta", &meta_body);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&meta);
+
+        // `probe()` (used by remote sparse Range reader and `probe_bytes`) must NOT
+        // preload the 200 KiB unread `idat` bytes.
+        let mut counting = CountingCursor {
+            inner: Cursor::new(&file),
+            bytes_read: 0,
+        };
+        let mut h = Header::default();
+        assert!(probe(&mut counting, &mut h, false).is_some());
+        assert_eq!(h.size, Some((4000, 3000)));
+        assert_eq!(h.rotate_cw, 90);
+        assert!(
+            counting.bytes_read < 4096,
+            "probe() eagerly read {} bytes instead of skipping unread 200 KiB idat",
+            counting.bytes_read
+        );
+
+        // Local-file `probe_with_len()` still decodes identically via `WindowReader`.
+        let mut h_local = Header::default();
+        let mut local_cursor = Cursor::new(file.as_slice());
+        assert!(
+            probe_with_len(&mut local_cursor, file.len() as u64, &mut h_local, false).is_some()
+        );
+        assert_eq!(h_local.size, Some((4000, 3000)));
+        assert_eq!(h_local.rotate_cw, 90);
+    }
 }

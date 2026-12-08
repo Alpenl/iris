@@ -292,25 +292,8 @@ pub(super) fn set_plugin_disabled(list: &mut Vec<String>, id: &str, disabled: bo
     }
 }
 
-fn is_bidi_or_control(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-        )
-}
-
 pub fn sanitize_preset_text(raw: &str, max_bytes: usize) -> String {
-    let cleaned: String = raw.chars().filter(|&c| !is_bidi_or_control(c)).collect();
-    let trimmed = cleaned.trim();
-    let mut out = String::with_capacity(trimmed.len().min(max_bytes));
-    for ch in trimmed.chars() {
-        if out.len() + ch.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(ch);
-    }
-    out.trim_end().to_owned()
+    crate::settings::sanitize_bounded_text(raw, max_bytes)
 }
 
 pub fn is_valid_custom_slug(id: &str) -> bool {
@@ -415,7 +398,7 @@ pub fn sanitize_preset(preset: &mut WorkspacePreset) {
         pl.disable_plugins.sort();
         pl.disable_plugins.dedup();
         pl.enable_plugins
-            .retain(|id| !pl.disable_plugins.contains(id));
+            .retain(|id| pl.disable_plugins.binary_search(id).is_err());
         pl.enable_plugins.truncate(MAX_PLUGIN_PATCH_ENTRIES);
         pl.disable_plugins.truncate(MAX_PLUGIN_PATCH_ENTRIES);
     }
@@ -636,7 +619,7 @@ impl PresetManager {
     }
 
     pub fn is_builtin_id(id: &str) -> bool {
-        Self::builtin_presets().iter().any(|p| p.id == id)
+        matches!(id, "default" | "cinema" | "minimal" | "study" | "compact")
     }
 
     fn allocate_custom_id(&self, preferred: &str, name: &str) -> String {
@@ -1370,5 +1353,67 @@ mod tests {
             })
             .collect();
         assert!(validate_custom_presets_list(huge_batch).is_err());
+    }
+
+    #[test]
+    fn is_builtin_id_matches_builtin_presets_and_fallback_theme_preserves_baseline() {
+        let builtins = PresetManager::builtin_presets();
+        for preset in &builtins {
+            assert!(PresetManager::is_builtin_id(&preset.id));
+        }
+        assert!(!PresetManager::is_builtin_id("custom-preset"));
+        assert!(!PresetManager::is_builtin_id(""));
+
+        // Regression: falling back a rejected preset theme to `"graphite"` when the user's
+        // baseline theme is another theme (e.g. an unavailable plugin theme) must NOT corrupt
+        // `baseline.theme_id` when the user edits an unrelated setting.
+        let dir = TestDir::new("presets-fallback-theme-baseline");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings {
+            theme_id: "plugin:my-daily-theme".into(),
+            seek_step: 10.0,
+            ..Settings::default()
+        };
+        settings.save_to(&settings_path).unwrap();
+        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let preset = WorkspacePreset {
+            id: "themed-custom".into(),
+            name: "Themed".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: Some(LayoutPatch {
+                theme_id: Some("plugin:missing-preset-theme".into()),
+                ..Default::default()
+            }),
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        rt.switch_to_preset(
+            "themed-custom",
+            Some(&preset),
+            &mut settings,
+            PresetLayout::default(),
+        );
+        assert_eq!(settings.theme_id, "plugin:missing-preset-theme");
+
+        rt.fallback_rejected_theme(&mut settings, "graphite");
+        assert_eq!(settings.theme_id, "graphite");
+        assert!(!rt.is_modified(&settings));
+
+        // User changes an unrelated field; baseline.theme_id must remain intact on disk.
+        settings.seek_step = 5.0;
+        rt.record_user_edit(&settings);
+        assert_eq!(rt.baseline().theme_id, "plugin:my-daily-theme");
+        assert_eq!(
+            Settings::load_from(&settings_path).theme_id,
+            "plugin:my-daily-theme"
+        );
+        assert_eq!(Settings::load_from(&settings_path).seek_step, 5.0);
+
+        // Switching back to default restores baseline.theme_id while keeping the seek_step edit.
+        rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
+        assert_eq!(settings.theme_id, "plugin:my-daily-theme");
+        assert_eq!(settings.seek_step, 5.0);
     }
 }

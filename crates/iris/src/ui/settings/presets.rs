@@ -24,12 +24,14 @@ fn render_active_card(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     active_preset: Option<&WorkspacePreset>,
+    modified: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
-    let active_name = m.active_preset_localized_name();
-    let modified = m.app.is_preset_modified();
+    let active_name = active_preset
+        .map(|p| p_str::preset_display_name(loc, p))
+        .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned());
     let is_custom = active_preset.is_some_and(WorkspacePreset::is_custom);
     let active_id = m.settings().active_preset.clone();
     let origin_badge = active_preset.map(|p| p_str::preset_origin_badge(loc, &p.origin));
@@ -114,12 +116,12 @@ fn render_preset_card(
     m: &WindowShell,
     preset: &WorkspacePreset,
     card_ix: usize,
+    modified: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
     let active = preset.id == m.settings().active_preset;
-    let modified = m.app.is_preset_modified();
     let name = p_str::preset_display_name(loc, preset);
     let desc = p_str::preset_display_description(loc, preset);
     let tags = p_str::preset_summary_tags(loc, preset);
@@ -129,8 +131,7 @@ fn render_preset_card(
     };
     let is_custom = preset.is_custom();
     let id = preset.id.clone();
-    let confirm_key = format!("delete-preset:{id}");
-    let confirming_delete = is_custom && m.is_confirming(&confirm_key);
+    let confirming_delete = is_custom && m.is_confirming_parts(&["delete-preset:", &id]);
 
     let mut actions = hstack(6.).flex_shrink_0().max_w_full().flex_wrap();
     if !active {
@@ -173,7 +174,7 @@ fn render_preset_card(
             })),
         );
         let del_id = id.clone();
-        let del_key = confirm_key.clone();
+        let del_key = format!("delete-preset:{id}");
         actions = actions.child(
             button(
                 SharedString::from(format!("preset-delete-{card_ix}")),
@@ -296,6 +297,7 @@ pub(super) fn render_presets_page(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_id = m.settings().active_preset.as_str();
+    let modified = m.app.is_preset_modified();
     let all = m.app.all_presets();
     let active_preset = all.iter().find(|p| p.id == active_id);
 
@@ -316,7 +318,7 @@ pub(super) fn render_presets_page(
             .map(|p| {
                 let ix = card_ix;
                 card_ix += 1;
-                render_preset_card(model, m, p, ix, t, cx)
+                render_preset_card(model, m, p, ix, modified, t, cx)
             })
             .collect()
     };
@@ -343,7 +345,7 @@ pub(super) fn render_presets_page(
                         .child(p_str::settings_hint(loc)),
                 ),
         )
-        .child(render_active_card(model, m, active_preset, t, cx))
+        .child(render_active_card(model, m, active_preset, modified, t, cx))
         .child(
             vstack(6.)
                 .w_full()

@@ -49,11 +49,18 @@ pub(crate) fn validate_path(name: &str) -> Result<(), ErrorCode> {
 }
 
 fn valid_stem(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
-    !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !(upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.as_bytes()[3].is_ascii_digit())
+    let bytes = stem.as_bytes();
+    if bytes.len() == 3 {
+        return !(bytes.eq_ignore_ascii_case(b"CON")
+            || bytes.eq_ignore_ascii_case(b"PRN")
+            || bytes.eq_ignore_ascii_case(b"AUX")
+            || bytes.eq_ignore_ascii_case(b"NUL"));
+    }
+    if bytes.len() == 4 && bytes[3].is_ascii_digit() {
+        return !(bytes[..3].eq_ignore_ascii_case(b"COM")
+            || bytes[..3].eq_ignore_ascii_case(b"LPT"));
+    }
+    true
 }
 
 impl Package {
@@ -359,7 +366,7 @@ pub(crate) fn file_limit(name: &str) -> usize {
 
 pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, ErrorCode> {
     let mut bytes = Vec::new();
-    let mut block = [0; 8192];
+    let mut block = [0u8; 65_536];
     loop {
         let len = reader.read(&mut block).map_err(|_| ErrorCode::IoError)?;
         if len == 0 {
@@ -380,7 +387,11 @@ pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8
         }
         bytes.extend_from_slice(&block[..len]);
     }
-    Ok(bytes.into_boxed_slice().into_vec())
+    if bytes.capacity().saturating_sub(bytes.len()) > 4096 {
+        Ok(bytes.into_boxed_slice().into_vec())
+    } else {
+        Ok(bytes)
+    }
 }
 
 fn preflight_zip(bytes: &[u8]) -> Result<(), ErrorCode> {

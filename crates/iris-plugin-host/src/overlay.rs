@@ -115,19 +115,22 @@ impl OverlayBank {
             self.tracks.clear();
         } else {
             for track in self.tracks.values_mut() {
+                let before = track.cues.len();
                 track.cues.retain(|_, cue| {
                     cue.value.start_ms.0 + cue.value.duration_ms.0 > next.start_ms.0
                         && cue.value.start_ms.0 < next.end_ms.0
                 });
-                track.ids = track
-                    .cues
-                    .values()
-                    .map(|cue| cue.value.id.clone())
-                    .collect();
-                track.bytes = track.cues.values().map(|cue| cue.bytes).sum();
-                track
-                    .lease
-                    .replace(&charges(track.cues.len(), track.bytes))?;
+                if track.cues.len() != before {
+                    track.ids = track
+                        .cues
+                        .values()
+                        .map(|cue| cue.value.id.clone())
+                        .collect();
+                    track.bytes = track.cues.values().map(|cue| cue.bytes).sum();
+                    track
+                        .lease
+                        .replace(&charges(track.cues.len(), track.bytes))?;
+                }
             }
             self.tracks.retain(|_, track| !track.cues.is_empty());
         }
@@ -317,49 +320,50 @@ impl OverlayBank {
         if !speed.is_finite() || speed <= 0. {
             return Err(ErrorCode::InvalidArgument);
         }
-        let visible = self
-            .tracks
-            .values()
-            .flat_map(|track| track.cues.values())
-            .filter(|cue| {
-                cue.value.start_ms.0 <= position_ms
-                    && position_ms < cue.value.start_ms.0 + cue.value.duration_ms.0
-            })
-            .take(512)
-            .count();
-        let memory = self.ledger.reserve(
-            "host-overlay-frames",
-            &[(Resource::HostBytes, visible as u64 * 32768)],
-        )?;
-        let mut frame = OverlayFrame {
-            cues: Vec::new(),
-            animate: false,
-            next_change: None,
-            omitted: 0,
-            _memory: memory,
-            ledger: self.ledger.clone(),
-        };
+        // Every validated cue satisfies `1 <= duration_ms <= MAX_DURATION`, so only cues
+        // with `start_ms` in `[position_ms - MAX_DURATION, position_ms]` can be active.
+        let min_start = position_ms.saturating_sub(MAX_DURATION);
+        let lower = (min_start, String::new());
+        let upper = position_ms
+            .checked_add(1)
+            .map(|next_ms| (next_ms, String::new()));
+
+        let mut visible = 0usize;
+        let mut omitted = 0usize;
+        let mut animate = false;
         let mut next = None::<u64>;
-        let mut owners = BTreeMap::<&str, usize>::new();
-        let mut rows = BTreeMap::<u8, usize>::new();
+        let mut rows = [0usize; 4];
+        let mut last_owner: Option<&str> = None;
+        let mut owner_count = 0usize;
+        let mut selected: Vec<(&str, &str, &TimedCue, f32, f32, f32)> = Vec::new();
+
         for ((owner, name), track) in &self.tracks {
-            for cue in track.cues.values() {
+            if last_owner != Some(owner.as_str()) {
+                last_owner = Some(owner.as_str());
+                owner_count = 0;
+            }
+            let end_bound = match &upper {
+                Some(upper_key) => std::ops::Bound::Excluded(upper_key),
+                None => std::ops::Bound::Unbounded,
+            };
+            for (_, cue) in track
+                .cues
+                .range::<(u64, String), _>((std::ops::Bound::Included(&lower), end_bound))
+            {
                 let start = cue.value.start_ms.0;
-                let end = start + cue.value.duration_ms.0;
-                if start > position_ms {
-                    next = Some(next.map_or(start, |n| n.min(start)));
-                    break;
-                }
+                let end = start.saturating_add(cue.value.duration_ms.0);
                 if end <= position_ms {
                     continue;
                 }
+                if visible < 512 {
+                    visible += 1;
+                }
                 next = Some(next.map_or(end, |n| n.min(end)));
-                let count = owners.entry(owner).or_default();
-                if *count >= 256 || frame.cues.len() >= 512 {
-                    frame.omitted += 1;
+                if owner_count >= 256 || selected.len() >= 512 {
+                    omitted += 1;
                     continue;
                 }
-                *count += 1;
+                owner_count += 1;
                 let progress = (position_ms - start) as f32 / cue.value.duration_ms.0 as f32;
                 let group = match cue.value.layout {
                     CueLayout::Scroll => 0,
@@ -367,36 +371,64 @@ impl OverlayBank {
                     CueLayout::Bottom => 2,
                     CueLayout::Positioned { .. } => 3,
                 };
-                let row = rows.entry(group).or_default();
-                let y = 0.05 + (*row % 12) as f32 * 0.07;
-                *row += 1;
+                let y = 0.05 + (rows[group] % 12) as f32 * 0.07;
+                rows[group] += 1;
                 let (x, y) = match cue.value.layout {
                     CueLayout::Scroll => {
-                        frame.animate |= !paused;
+                        animate |= !paused;
                         (1.05 - progress * 2.1, y)
                     }
                     CueLayout::Top => (0.5, y),
                     CueLayout::Bottom => (0.5, 1. - y),
                     CueLayout::Positioned { x, y } => (x, y),
                 };
-                frame.cues.push(PaintCue {
-                    owner: owner.clone(),
-                    track: name.clone(),
-                    cue: cue.value.clone(),
-                    x,
-                    y,
-                    progress,
-                });
+                selected.push((owner.as_str(), name.as_str(), &cue.value, x, y, progress));
+            }
+            if let Some(upper_key) = &upper
+                && let Some((_, future)) = track
+                    .cues
+                    .range::<(u64, String), _>((
+                        std::ops::Bound::Included(upper_key),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+            {
+                let start = future.value.start_ms.0;
+                next = Some(next.map_or(start, |n| n.min(start)));
             }
         }
-        if !paused {
-            frame.next_change = next.map(|ms| {
+        let memory = self.ledger.reserve(
+            "host-overlay-frames",
+            &[(Resource::HostBytes, visible as u64 * 32768)],
+        )?;
+        let mut cues = Vec::with_capacity(selected.len());
+        for (owner, name, cue, x, y, progress) in selected {
+            cues.push(PaintCue {
+                owner: owner.to_owned(),
+                track: name.to_owned(),
+                cue: cue.clone(),
+                x,
+                y,
+                progress,
+            });
+        }
+        let next_change = if !paused {
+            next.map(|ms| {
                 Duration::from_secs_f64(
                     (ms.saturating_sub(position_ms) as f64 / 1000. / speed).min(86400.),
                 )
-            });
-        }
-        Ok(frame)
+            })
+        } else {
+            None
+        };
+        Ok(OverlayFrame {
+            cues,
+            animate,
+            next_change,
+            omitted,
+            _memory: memory,
+            ledger: self.ledger.clone(),
+        })
     }
 }
 fn window(revision: Id, position: u64) -> OverlayWindow {

@@ -175,7 +175,6 @@ fn build_sidebar_presets_button(
     let presets_slot = m.chrome.probes.anchor_presets.clone();
     let presets_open = m.overlays.popover == Some(PopoverKind::Presets);
     let modified = m.app.is_preset_modified();
-    let active_name = m.active_preset_localized_name();
     let btn = if modal_open {
         icon_button_disabled(
             ("sb-presets", usize::from(presets_open)),
@@ -185,6 +184,7 @@ fn build_sidebar_presets_button(
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     } else {
+        let active_name = m.active_preset_localized_name();
         icon_button(
             ("sb-presets", usize::from(presets_open)),
             Icon::Layers,

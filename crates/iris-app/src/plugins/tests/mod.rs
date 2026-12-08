@@ -684,3 +684,132 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         },
     );
 }
+
+#[test]
+fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets_flag() {
+    use iris_core::player::{Chapter, Track, TrackKind};
+
+    let mut rig = AppRig::new("state-fast-path", Vec::new());
+    let now = Instant::now();
+    let local_path = rig.dir.0.join("sample.mkv");
+    rig.player.local_path = Some(local_path.clone());
+    rig.player.uri = Some(MediaUri::Local(local_path));
+    rig.player.state.loaded = true;
+    rig.player.state.duration = 600.0;
+    rig.player.state.time_pos = 10.0;
+    rig.player.state.cache_duration = 5.0;
+    rig.player.state.volume = 80.0;
+    rig.player.state.tracks = vec![Track {
+        id: 1,
+        kind: TrackKind::Sub,
+        title: "External Sub".into(),
+        lang: "en".into(),
+        codec: "srt".into(),
+        selected: true,
+        external: true,
+    }];
+    rig.player.state.chapters = vec![Chapter {
+        time: 0.0,
+        title: "Intro".into(),
+    }];
+
+    // Seed initial snapshot.
+    let _ = rig.ctrl.broadcast_state_changed(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+        },
+        now,
+    );
+    let seeded = rig.ctrl.last_state_snapshot.clone().unwrap();
+    assert!(rig.ctrl.last_state_media_uri.is_some());
+
+    // Position and cache_duration jitter must hit the zero-alloc fast path (snapshot unchanged).
+    rig.player.state.time_pos = 123.45;
+    rig.player.state.cache_duration = 99.0;
+    let _ = rig.ctrl.broadcast_state_changed(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+        },
+        now,
+    );
+    assert_eq!(rig.ctrl.last_state_snapshot.as_ref(), Some(&seeded));
+
+    // Mutating each meaningful field must invalidate the fast path and update `last_state_snapshot`.
+    let mut assert_detects_change = |label: &str, mutate: &dyn Fn(&mut AppRig)| {
+        let before = rig.ctrl.last_state_snapshot.clone().unwrap();
+        mutate(&mut rig);
+        let _ = rig.ctrl.broadcast_state_changed(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+            },
+            now,
+        );
+        let after = rig.ctrl.last_state_snapshot.clone().unwrap();
+        assert!(
+            super::dispatch::state_changed_meaningfully(&before, &after),
+            "fast path missed meaningful change: {label}"
+        );
+    };
+
+    assert_detects_change("paused", &|r| r.player.state.paused = true);
+    assert_detects_change("favorite", &|r| {
+        let u = r.player.uri.clone().unwrap();
+        r.store.toggle_favorite(&u);
+    });
+    assert_detects_change("track selected", &|r| {
+        r.player.state.tracks[0].selected = false
+    });
+    assert_detects_change("chapter title", &|r| {
+        r.player.state.chapters[0].title = "Opening".into();
+    });
+    assert_detects_change("private identity", &|r| r.player.share_identity = false);
+    assert_detects_change("fullscreen", &|r| r.ctrl.set_window_fullscreen(true));
+    assert_detects_change("queue_len", &|r| r.ctrl.workspace_meta_mut().queue_len = 3);
+    assert_detects_change("video_fps", &|r| {
+        r.ctrl.workspace_meta_mut().video_fps = Some(23.976);
+    });
+
+    // Clearing via broadcast_media_closed clears both snapshot and cached media URI.
+    let _ = rig.ctrl.broadcast_media_closed(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+        },
+        now,
+    );
+    assert!(rig.ctrl.last_state_snapshot.is_none());
+    assert!(rig.ctrl.last_state_media_uri.is_none());
+
+    // Notice::Uninstalled marks presets_changed = true and respects English locale toast.
+    rig.ctrl.set_locale(iris_core::locale::UiLocale::En);
+    let uninstall_report = iris_plugin_host::PollReport {
+        notices: vec![iris_plugin_host::Notice::Uninstalled("vendor.gone".into())],
+        ..Default::default()
+    };
+    let out = rig.ctrl.apply_poll_report(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+        },
+        uninstall_report,
+        now,
+    );
+    assert!(out.domain.presets_changed);
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        PluginSideEffect::ShowToast { message, .. } if message == "Removed plugin vendor.gone"
+    )));
+}

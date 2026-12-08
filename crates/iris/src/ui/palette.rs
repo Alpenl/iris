@@ -112,15 +112,14 @@ fn palette_matches_query(entry: &PaletteEntry, tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return true;
     }
-    let hay = format!(
-        "{} {} {} {} {}",
-        entry.title.to_lowercase(),
-        entry.badge.to_lowercase(),
-        entry.subtitle.as_deref().unwrap_or("").to_lowercase(),
-        entry.keywords.to_lowercase(),
-        entry.shortcut.as_deref().unwrap_or("").to_lowercase(),
-    );
-    tokens.iter().all(|tok| hay.contains(tok))
+    let fields = [
+        entry.title.as_str(),
+        entry.badge.as_str(),
+        entry.subtitle.as_deref().unwrap_or(""),
+        entry.keywords.as_str(),
+        entry.shortcut.as_deref().unwrap_or(""),
+    ];
+    super::fields_match_query_tokens(tokens, &fields)
 }
 
 impl WindowShell {
@@ -996,5 +995,39 @@ mod tests {
         assert_eq!(palette_selected_index(1, 4), Some(1));
         assert_eq!(palette_selected_index(10, 3), Some(2));
         assert_eq!(palette_selected_index(3, 3), Some(2));
+    }
+
+    #[test]
+    fn zero_alloc_query_matcher_handles_ascii_cjk_unicode_and_multi_field_tokens() {
+        use super::super::{contains_lowercased_needle, fields_match_query_tokens};
+
+        assert!(contains_lowercased_needle("Volume Up", "volume"));
+        assert!(contains_lowercased_needle("主题：Graphite", "graphite"));
+        assert!(!contains_lowercased_needle("Graphite", "obsidian"));
+        assert!(contains_lowercased_needle("切换快捷键设置", "快捷键"));
+        assert!(!contains_lowercased_needle("ascii only", "中文"));
+        assert!(contains_lowercased_needle("Café Studio", "café"));
+        assert!(!contains_lowercased_needle("Café Studio", "thé"));
+        // Unicode titlecase (`Lt`), dotted capital I (`İ`), and Kelvin sign (`K`) parity.
+        assert!(contains_lowercased_needle("ǅep", "ǆep"));
+        assert!(contains_lowercased_needle("ᾈδης", "ᾀδης"));
+        assert!(contains_lowercased_needle("İstanbul", "i"));
+        assert!(contains_lowercased_needle("İstanbul", "\u{0307}"));
+        assert!(contains_lowercased_needle("İstanbul", "i\u{0307}stanbul"));
+        assert!(contains_lowercased_needle("300K", "300k"));
+        assert!(!contains_lowercased_needle("300K", "300m"));
+
+        let tokens =
+            |q: &str| -> Vec<String> { q.split_whitespace().map(str::to_lowercase).collect() };
+        let fields = ["主题：切换到 Graphite", "Theme", "zhuti graphite", "⌘⇧T"];
+        assert!(fields_match_query_tokens(
+            &tokens("theme graphite"),
+            &fields
+        ));
+        assert!(fields_match_query_tokens(&tokens("切换 ⌘⇧t"), &fields));
+        assert!(!fields_match_query_tokens(
+            &tokens("theme missing"),
+            &fields
+        ));
     }
 }

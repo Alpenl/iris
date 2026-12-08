@@ -296,15 +296,7 @@ impl PluginController {
         }
     }
 
-    pub(super) fn on_plugin_installed_github(&mut self, plugin_id: &str) {
-        self.github.blocked_auto_updates.remove(plugin_id);
-        self.github.deferred_idle.remove(plugin_id);
-        self.github.in_flight_upgrade_meta.remove(plugin_id);
-        self.github.escalated.remove(plugin_id);
-        self.github.fetching_review.remove(plugin_id);
-    }
-
-    pub(super) fn on_plugin_uninstalled_github(&mut self, plugin_id: &str) {
+    pub(super) fn clear_plugin_github_state(&mut self, plugin_id: &str) {
         self.github.blocked_auto_updates.remove(plugin_id);
         self.github.deferred_idle.remove(plugin_id);
         self.github.in_flight_upgrade_meta.remove(plugin_id);

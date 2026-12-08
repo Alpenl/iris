@@ -294,9 +294,9 @@ impl Mailbox {
             &self.owner,
             &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
         )?;
-        let value: serde_json::Value =
-            iris_core::bounded_json::decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
-        let initialization = value.get("event").and_then(|v| v.as_str()) == Some("init");
+        let initialization = iris_core::bounded_json::decode::<IsInitEvent>(&bytes, MESSAGE_LIMIT)
+            .map_err(json_error)?
+            .0;
         let mut state = self.lock();
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
@@ -750,5 +750,150 @@ fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::RequestOrigin { .. } => "RequestOrigin",
         HostCommand::CopyToClipboard { .. } => "CopyToClipboard",
         HostCommand::Log { .. } => "Log",
+    }
+}
+
+/// Zero-allocation detector for `{"event":"init", ...}` that still accepts any
+/// valid JSON value (matching `serde_json::Value::get("event")`) while
+/// `bounded_json::decode` enforces byte/depth/duplicate-key invariants.
+struct IsInitEvent(bool);
+
+impl<'de> serde::Deserialize<'de> for IsInitEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InitVisitor;
+        impl<'de> serde::de::Visitor<'de> for InitVisitor {
+            type Value = IsInitEvent;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsInitEvent(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsInitEvent(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsInitEvent(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsInitEvent(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsInitEvent(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsInitEvent(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsInitEvent(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                struct IsInitValue(bool);
+                impl<'de> serde::Deserialize<'de> for IsInitValue {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct StrVisitor;
+                        impl<'de> serde::de::Visitor<'de> for StrVisitor {
+                            type Value = IsInitValue;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("any JSON value")
+                            }
+                            fn visit_str<E: serde::de::Error>(
+                                self,
+                                v: &str,
+                            ) -> Result<Self::Value, E> {
+                                Ok(IsInitValue(v == "init"))
+                            }
+                            fn visit_bool<E: serde::de::Error>(
+                                self,
+                                _: bool,
+                            ) -> Result<Self::Value, E> {
+                                Ok(IsInitValue(false))
+                            }
+                            fn visit_i64<E: serde::de::Error>(
+                                self,
+                                _: i64,
+                            ) -> Result<Self::Value, E> {
+                                Ok(IsInitValue(false))
+                            }
+                            fn visit_u64<E: serde::de::Error>(
+                                self,
+                                _: u64,
+                            ) -> Result<Self::Value, E> {
+                                Ok(IsInitValue(false))
+                            }
+                            fn visit_f64<E: serde::de::Error>(
+                                self,
+                                _: f64,
+                            ) -> Result<Self::Value, E> {
+                                Ok(IsInitValue(false))
+                            }
+                            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(IsInitValue(false))
+                            }
+                            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                                self,
+                                mut s: S,
+                            ) -> Result<Self::Value, S::Error> {
+                                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                                Ok(IsInitValue(false))
+                            }
+                            fn visit_map<M: serde::de::MapAccess<'de>>(
+                                self,
+                                mut m: M,
+                            ) -> Result<Self::Value, M::Error> {
+                                while m
+                                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                                    .is_some()
+                                {}
+                                Ok(IsInitValue(false))
+                            }
+                        }
+                        d.deserialize_any(StrVisitor)
+                    }
+                }
+                struct KeyIsEvent(bool);
+                impl<'de> serde::Deserialize<'de> for KeyIsEvent {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct KeyVisitor;
+                        impl serde::de::Visitor<'_> for KeyVisitor {
+                            type Value = KeyIsEvent;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("object key")
+                            }
+                            fn visit_str<E: serde::de::Error>(
+                                self,
+                                v: &str,
+                            ) -> Result<Self::Value, E> {
+                                Ok(KeyIsEvent(v == "event"))
+                            }
+                        }
+                        d.deserialize_str(KeyVisitor)
+                    }
+                }
+                let mut is_init = false;
+                while let Some(KeyIsEvent(is_event_key)) = map.next_key()? {
+                    if is_event_key {
+                        is_init = map.next_value::<IsInitValue>()?.0;
+                    } else {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(IsInitEvent(is_init))
+            }
+        }
+        deserializer.deserialize_any(InitVisitor)
     }
 }

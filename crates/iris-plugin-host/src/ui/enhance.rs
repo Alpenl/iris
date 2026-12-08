@@ -272,6 +272,7 @@ impl WindowSession {
                 )
             });
         grants.revoke();
+        let count = u32::try_from(uris.len()).ok()?;
         let selection = grants
             .approve(access.instance, access.generation.media, uris)
             .ok()?;
@@ -280,7 +281,7 @@ impl WindowSession {
             HostEvent::SelectionGranted {
                 selection,
                 media: access.generation.media,
-                count: 1,
+                count,
             },
         ))
     }
@@ -377,8 +378,8 @@ impl WindowSession {
             Ok(())
         };
 
-        match request.command().clone() {
-            HostCommand::SetTimelineMeta {
+        match request.command() {
+            &HostCommand::SetTimelineMeta {
                 media, generation, ..
             } => {
                 check_media(media, generation)?;
@@ -388,7 +389,7 @@ impl WindowSession {
                     index: request.index,
                 })))
             }
-            HostCommand::SetMonitorLut {
+            &HostCommand::SetMonitorLut {
                 media,
                 generation,
                 artifact,
@@ -425,8 +426,9 @@ impl WindowSession {
                 format,
                 resource,
             } => {
+                let (media, generation, format) = (*media, *generation, *format);
                 check_media(media, generation)?;
-                let inline_blob = match &resource {
+                let inline_blob = match resource {
                     iris_api::v2::enhance::EnhancementResource::Blob { blob } => Some(
                         request
                             .update
@@ -438,6 +440,8 @@ impl WindowSession {
                     ),
                     _ => None,
                 };
+                let (id, label, lang, resource) =
+                    (id.clone(), label.clone(), lang.clone(), resource.clone());
                 self.submit_enhancement_job(request, access, format!("track:{id}"), move |access| {
                     let track = access.prepare_attachment_for(
                         generation,
@@ -463,6 +467,7 @@ impl WindowSession {
                 lang,
                 resource,
             } => {
+                let (media, generation) = (*media, *generation);
                 check_media(media, generation)?;
                 if matches!(
                     resource,
@@ -470,6 +475,8 @@ impl WindowSession {
                 ) {
                     return Err((ErrorCode::Unsupported, false));
                 }
+                let (id, label, lang, resource) =
+                    (id.clone(), label.clone(), lang.clone(), resource.clone());
                 self.submit_enhancement_job(request, access, format!("track:{id}"), move |access| {
                     let track = access.prepare_attachment_for(
                         generation,
@@ -501,6 +508,8 @@ impl WindowSession {
                 window_revision,
                 cues,
             } => {
+                let (media, generation, window_revision, cues) =
+                    (*media, *generation, *window_revision, *cues);
                 check_overlay(media, generation)?;
                 let append = matches!(request.command(), HostCommand::AppendTimedCues { .. });
                 let bank = self.ensure_overlay_bank(&access, position_ms);
@@ -511,6 +520,7 @@ impl WindowSession {
                     .ok_or((ErrorCode::StaleHandle, false))?
                     .data
                     .clone();
+                let track = track.clone();
                 self.submit_enhancement_job(
                     request,
                     access,
@@ -536,8 +546,10 @@ impl WindowSession {
                 generation,
                 track,
             } => {
+                let (media, generation) = (*media, *generation);
                 check_overlay(media, generation)?;
                 let bank = self.ensure_overlay_bank(&access, position_ms);
+                let track = track.clone();
                 self.submit_enhancement_job(
                     request,
                     access,
@@ -555,7 +567,7 @@ impl WindowSession {
                 .map(|()| None)
                 .map_err(|e| (e, false))
             }
-            HostCommand::UpdateManifest {
+            &HostCommand::UpdateManifest {
                 session,
                 expected_revision,
                 format,
@@ -593,6 +605,7 @@ impl WindowSession {
                 expected_version,
                 context,
             } => {
+                let (session, expected_version) = (*session, *expected_version);
                 let current = self
                     .live_active_stream()
                     .filter(|s| s.session.id == session && s.owner == owner)
@@ -605,6 +618,7 @@ impl WindowSession {
                     .ok_or((ErrorCode::StaleHandle, false))?
                     .data
                     .clone();
+                let context = context.clone();
                 self.submit_enhancement_job(request, access, "stream-context".into(), move |_| {
                     current.refresh_context(expected_version, &context, blob)?;
                     Ok(WorkerPayload::Stream)
@@ -620,15 +634,15 @@ impl WindowSession {
                 .submit_plugin_annotation(
                     request,
                     access,
-                    request_id,
-                    selection,
-                    Some(edit),
+                    *request_id,
+                    *selection,
+                    Some(edit.clone()),
                     (0, 0),
                     annotation_target,
                 )
                 .map(|()| None)
                 .map_err(|e| (e, false)),
-            HostCommand::ReadAnnotation {
+            &HostCommand::ReadAnnotation {
                 request_id,
                 selection,
                 index,

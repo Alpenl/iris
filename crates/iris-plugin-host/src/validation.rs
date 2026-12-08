@@ -2,7 +2,7 @@
 mod ui;
 use iris_api::v2::{ErrorCode, HostCommand, source::SourcePage};
 use std::collections::BTreeSet;
-pub(crate) use ui::{overlay, overlay_with_limit, theme, widgets};
+pub(crate) use ui::{overlay, overlay_with_limit, theme, widgets, widgets_in_sections};
 
 fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
@@ -10,6 +10,15 @@ fn is_bidi_control(c: char) -> bool {
 pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
     if value.len() > limit {
         return Err(ErrorCode::QuotaExceeded);
+    }
+    if value.is_ascii() {
+        if value
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        return Ok(());
     }
     if value
         .chars()
@@ -22,6 +31,12 @@ pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
 pub(crate) fn single_line(value: &str, limit: usize) -> Result<(), ErrorCode> {
     if value.len() > limit {
         return Err(ErrorCode::QuotaExceeded);
+    }
+    if value.is_ascii() {
+        if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        return Ok(());
     }
     if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err(ErrorCode::InvalidArgument);
@@ -325,6 +340,15 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             if value.len() > 65_536 {
                 return Err(ErrorCode::QuotaExceeded);
             }
+            if value.is_ascii() {
+                if value
+                    .bytes()
+                    .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+                {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                return Ok(());
+            }
             if value
                 .chars()
                 .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_control(c))
@@ -348,12 +372,7 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
                 }
                 // IDs, nesting depth, and expanded widget/button/option counts apply
                 // across the entire panel, not independently per section.
-                let all: Vec<_> = panel
-                    .sections
-                    .iter()
-                    .flat_map(|s| s.widgets.iter().cloned())
-                    .collect();
-                widgets(&all)?;
+                widgets_in_sections(&panel.sections)?;
             }
             Ok(())
         }

@@ -90,7 +90,11 @@ impl Cookies for CookieJar {
         }
         let origin = Origin::of(url).ok()?.http_equivalent();
         let mut jar = self.jar.lock().unwrap_or_else(|e| e.into_inner());
-        jar.retain(|_, cookie| cookie.expires.is_none_or(|time| time > SystemTime::now()));
+        if jar.is_empty() {
+            return None;
+        }
+        let now = SystemTime::now();
+        jar.retain(|_, cookie| cookie.expires.is_none_or(|time| time > now));
         let mut matches: Vec<_> = jar
             .iter()
             .filter(|((scope, _, path), cookie)| {
@@ -99,6 +103,9 @@ impl Cookies for CookieJar {
                     && path_matches(url.path(), path)
             })
             .collect();
+        if matches.is_empty() {
+            return None;
+        }
         matches.sort_by_key(|((scope, name, path), _)| {
             (
                 std::cmp::Reverse(path.len()),
@@ -106,27 +113,38 @@ impl Cookies for CookieJar {
                 name.as_str(),
             )
         });
-        if matches.is_empty() {
-            return None;
+        let cap: usize = matches
+            .iter()
+            .map(|((_, name, _), cookie)| name.len() + cookie.value.len() + 3)
+            .sum();
+        let mut out = String::with_capacity(cap);
+        for (idx, ((_, name, _), cookie)) in matches.into_iter().enumerate() {
+            if idx > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(name);
+            out.push('=');
+            out.push_str(&cookie.value);
         }
-        Some(
-            matches
-                .into_iter()
-                .map(|((_, name, _), cookie)| format!("{name}={}", cookie.value))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        Some(out)
     }
     fn receive(&self, url: &Url, headers: &Headers) -> Result<(), ErrorCode> {
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        {
+            return Ok(());
+        }
         if let CookiePolicy::PublicSubdomain(grant) = &self.policy
             && !grant.allows_public_url(url)
         {
             return Ok(());
         }
         let origin = Origin::of(url)?.http_equivalent();
+        let now = SystemTime::now();
         let mut jar = self.jar.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = jar.clone();
-        next.retain(|_, cookie| cookie.expires.is_none_or(|time| time > SystemTime::now()));
+        next.retain(|_, cookie| cookie.expires.is_none_or(|time| time > now));
         let mut total_bytes: usize = next.iter().map(|(k, c)| cost(k, c)).sum();
         for (_, field) in headers
             .iter()
@@ -135,7 +153,8 @@ impl Cookies for CookieJar {
             if field.len() > 4096 {
                 return Err(ErrorCode::QuotaExceeded);
             }
-            let Some((scope, name, path, cookie)) = parse(url, &origin, &self.policy, field) else {
+            let Some((scope, name, path, cookie)) = parse(url, &origin, &self.policy, field, now)
+            else {
                 continue;
             };
             let key = (scope, name, path);
@@ -152,7 +171,7 @@ impl Cookies for CookieJar {
             {
                 continue;
             }
-            if cookie.expires.is_some_and(|time| time <= SystemTime::now()) {
+            if cookie.expires.is_some_and(|time| time <= now) {
                 if let Some(removed) = next.remove(&key) {
                     total_bytes -= cost(&key, &removed);
                 }
@@ -484,6 +503,7 @@ fn parse(
     origin: &Origin,
     policy: &CookiePolicy,
     field: &str,
+    now: SystemTime,
 ) -> Option<(CookieScope, String, String, Cookie)> {
     let mut parts = field.split(';');
     let (name, value) = parts.next()?.trim().split_once('=')?;
@@ -506,32 +526,31 @@ fn parse(
         expires: None,
         secure: false,
     };
-    let mut path = url
-        .path()
-        .rsplit_once('/')
-        .map(|(p, _)| if p.is_empty() { "/" } else { p })
-        .unwrap_or("/")
-        .to_owned();
+    let mut path_override: Option<&str> = None;
     let mut max_age = None;
     let mut samesite_none = false;
     let mut domain_attr: Option<&str> = None;
     let mut saw_domain_attr = false;
     for attribute in parts {
-        let (key, value) = attribute
-            .trim()
-            .split_once('=')
-            .unwrap_or((attribute.trim(), ""));
-        match key.to_ascii_lowercase().as_str() {
-            "domain" => {
-                saw_domain_attr = true;
-                domain_attr = Some(value.trim());
+        let trimmed = attribute.trim();
+        let (key, value) = trimmed.split_once('=').unwrap_or((trimmed, ""));
+        if key.eq_ignore_ascii_case("domain") {
+            saw_domain_attr = true;
+            domain_attr = Some(value.trim());
+        } else if key.eq_ignore_ascii_case("path") {
+            if value.starts_with('/') {
+                path_override = Some(value);
             }
-            "path" if value.starts_with('/') => path = value.to_owned(),
-            "secure" => cookie.secure = true,
-            "samesite" if value.trim().eq_ignore_ascii_case("none") => samesite_none = true,
-            "max-age" => max_age = value.parse::<i64>().ok(),
-            "expires" => cookie.expires = httpdate::parse_http_date(value).ok(),
-            _ => {}
+        } else if key.eq_ignore_ascii_case("secure") {
+            cookie.secure = true;
+        } else if key.eq_ignore_ascii_case("samesite") {
+            if value.trim().eq_ignore_ascii_case("none") {
+                samesite_none = true;
+            }
+        } else if key.eq_ignore_ascii_case("max-age") {
+            max_age = value.parse::<i64>().ok();
+        } else if key.eq_ignore_ascii_case("expires") {
+            cookie.expires = httpdate::parse_http_date(value).ok();
         }
     }
     if samesite_none && !cookie.secure {
@@ -541,20 +560,26 @@ fn parse(
         cookie.expires = Some(if age <= 0 {
             UNIX_EPOCH
         } else {
-            SystemTime::now().checked_add(Duration::from_secs(age as u64))?
+            now.checked_add(Duration::from_secs(age as u64))?
         });
     }
     if cookie.secure && !matches!(url.scheme(), "https" | "wss") {
         return None;
     }
+    let path_str = path_override.unwrap_or_else(|| {
+        url.path()
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("/")
+    });
     if name.starts_with("__Secure-") && !cookie.secure {
         return None;
     }
-    if name.starts_with("__Host-") && (!cookie.secure || path != "/" || saw_domain_attr) {
+    if name.starts_with("__Host-") && (!cookie.secure || path_str != "/" || saw_domain_attr) {
         return None;
     }
     let scope = resolve_scope(origin, policy, domain_attr)?;
-    Some((scope, name.into(), path, cookie))
+    Some((scope, name.into(), path_str.to_owned(), cookie))
 }
 
 #[cfg(test)]

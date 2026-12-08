@@ -80,7 +80,12 @@ impl Storage {
             }
             Err(_) => return Err(ErrorCode::IoError),
         };
-        let mut bytes = Vec::new();
+        let initial_cap = file
+            .metadata()
+            .ok()
+            .map(|m| (m.len() as usize).min(STATE_BYTES + 1))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
         file.take(STATE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| ErrorCode::IoError)?;
@@ -207,6 +212,18 @@ fn validate_prefix(prefix: &str) -> Result<(), ErrorCode> {
     }
     Ok(())
 }
+fn json_string_encoded_len(value: &str) -> usize {
+    let mut len = 2usize; // opening and closing quotes
+    for &b in value.as_bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
 fn validate_entry(key: &str, value: Option<&str>, max: usize) -> Result<(), ErrorCode> {
     if !iris_api::is_valid_id(key) || key.len() > 128 {
         return Err(ErrorCode::InvalidArgument);
@@ -214,8 +231,10 @@ fn validate_entry(key: &str, value: Option<&str>, max: usize) -> Result<(), Erro
     if value.is_some_and(|v| v.len() > max || v.contains('\0')) {
         return Err(ErrorCode::QuotaExceeded);
     }
-    if let Some(value) = value {
-        bounded_json::encode(&value, iris_api::v2::MESSAGE_LIMIT - 4096).map_err(json_error)?;
+    if let Some(value) = value
+        && json_string_encoded_len(value) > iris_api::v2::MESSAGE_LIMIT - 4096
+    {
+        return Err(ErrorCode::QuotaExceeded);
     }
     Ok(())
 }

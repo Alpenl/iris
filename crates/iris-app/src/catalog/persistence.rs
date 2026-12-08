@@ -275,7 +275,7 @@ impl CatalogController {
         }
     }
 
-    /// Toggles favorite status for `uri` in `Store` and atomically rebuilds catalog rows/counts.
+    /// Toggles favorite status for `uri` in `Store` and atomically synchronizes catalog counts/rows.
     pub fn toggle_favorite(
         &mut self,
         uri: &MediaUri,
@@ -285,7 +285,16 @@ impl CatalogController {
     ) -> bool {
         let added = self.store.toggle_favorite(uri);
         self.reconcile_plugin_store_edits();
-        self.rebuild_rows(plugins, current_uri, current_local);
+        if self.filter == iris_core::catalog::MediaFilter::FavoritesOnly {
+            self.rebuild_rows(plugins, current_uri, current_local);
+        } else {
+            self.sync_favorites_from_store();
+            let fallback_uri = current_uri
+                .is_none()
+                .then(|| current_local.map(|p| MediaUri::Local(p.to_path_buf())))
+                .flatten();
+            self.sync_current_selection(current_uri.or(fallback_uri.as_ref()));
+        }
         added
     }
 

@@ -240,8 +240,11 @@ pub fn apply_binary_patch(
             let old_start = old_pos as usize;
             let old_slice = &old[old_start..old_start + add_len];
             let diff_slice = &diff[diff_pos..next_diff];
-            for (&o, &d) in old_slice.iter().zip(diff_slice.iter()) {
-                out.push(o.wrapping_add(d));
+            let out_start = out.len();
+            out.resize(out_start + add_len, 0);
+            let dst = &mut out[out_start..out_start + add_len];
+            for ((dst_b, &o), &d) in dst.iter_mut().zip(old_slice).zip(diff_slice) {
+                *dst_b = o.wrapping_add(d);
             }
             old_pos = next_old;
             diff_pos = next_diff;
@@ -359,6 +362,7 @@ pub(super) fn reconstruct_from_delta_zip(
 
     let mut seen_paths = HashSet::with_capacity(doc.entries.len());
     let mut written_total: u64 = 0;
+    let mut io_buf = vec![0u8; 256 * 1024];
 
     for entry in &doc.entries {
         let rel_posix = normalize_manifest_rel_path(entry.raw_path())?;
@@ -395,7 +399,14 @@ pub(super) fn reconstruct_from_delta_zip(
                     .into());
                 }
                 let src = base_dir.join(&rel);
-                copy_verified_regular_file(&src, &dest, *size, &expected_sha, &rel_posix)?;
+                copy_verified_regular_file(
+                    &src,
+                    &dest,
+                    *size,
+                    &expected_sha,
+                    &rel_posix,
+                    &mut io_buf,
+                )?;
                 apply_unix_mode(&dest, *mode);
             }
             DeltaEntry::Patch {
@@ -483,6 +494,7 @@ pub(super) fn reconstruct_from_delta_zip(
                     *size,
                     &expected_sha,
                     &rel_posix,
+                    &mut io_buf,
                 )?;
                 apply_unix_mode(&dest, *mode);
             }
@@ -548,6 +560,7 @@ fn copy_verified_regular_file(
     expected_size: u64,
     expected_sha256: &str,
     rel_label: &str,
+    buf: &mut [u8],
 ) -> Result<()> {
     let meta = fs::symlink_metadata(src).map_err(|_| {
         StageError::InvalidArchive(format!(
@@ -570,10 +583,9 @@ fn copy_verified_regular_file(
     let mut input = File::open(src)?;
     let mut output = File::create(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
-    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = input.read(&mut buf)?;
+        let n = input.read(buf)?;
         if n == 0 {
             break;
         }
@@ -682,6 +694,7 @@ fn extract_verified_zip_blob(
     expected_size: u64,
     expected_sha256: &str,
     rel_label: &str,
+    buf: &mut [u8],
 ) -> Result<()> {
     let mut entry = zip.by_name(zip_name).map_err(|_| {
         StageError::InvalidArchive(format!(
@@ -696,10 +709,9 @@ fn extract_verified_zip_blob(
     }
     let mut output = File::create(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
-    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = entry.read(&mut buf)?;
+        let n = entry.read(buf)?;
         if n == 0 {
             break;
         }
@@ -745,13 +757,14 @@ fn apply_unix_mode(path: &Path, mode: Option<u32>) {
     let _ = (path, mode);
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
+pub(super) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    s
+    String::from_utf8(out).expect("ASCII hex")
 }
 
 /// Validates a path inside a `StagedUpdate` delete list before passing it to the OS swap helper.

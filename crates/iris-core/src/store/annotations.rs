@@ -268,7 +268,7 @@ impl AnnotationStore {
         }
     }
     pub fn get(&self, uri: &MediaUri) -> Option<&Annotations> {
-        self.records.get(&uri.to_uri_string())
+        uri.with_uri_str(|k| self.records.get(k))
     }
 }
 

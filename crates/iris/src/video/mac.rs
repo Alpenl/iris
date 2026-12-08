@@ -600,8 +600,6 @@ impl VideoSurfaceBackend for MacVideoSurface {
     /// coordinates (logical points, top-left origin). mpv's OSD and subtitles
     /// then live inside this rect, letterbox bars included.
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-        // Publish visibility without reading mutable layer geometry on CA threads.
-        self.state.drawable.store(false, Ordering::Release);
         if !x.is_finite()
             || !y.is_finite()
             || !w.is_finite()
@@ -609,8 +607,14 @@ impl VideoSurfaceBackend for MacVideoSurface {
             || w <= 0.
             || h <= 0.
         {
+            let was_drawable = self.state.drawable.swap(false, Ordering::AcqRel);
             unsafe {
-                let _: () = msg_send![self.view, setHidden: YES];
+                let is_hidden: BOOL = msg_send![self.view, isHidden];
+                if is_hidden == NO {
+                    let _: () = msg_send![self.view, setHidden: YES];
+                } else if !was_drawable {
+                    return;
+                }
             }
             self.request_redraw();
             return;
@@ -618,6 +622,7 @@ impl VideoSurfaceBackend for MacVideoSurface {
         unsafe {
             let superview: id = msg_send![self.view, superview];
             if superview == nil {
+                self.state.drawable.store(false, Ordering::Release);
                 return;
             }
             let bounds: NSRect = msg_send![superview, bounds];
@@ -628,10 +633,24 @@ impl VideoSurfaceBackend for MacVideoSurface {
                 bounds.size.height - (y + h)
             };
             if !ay.is_finite() {
+                self.state.drawable.store(false, Ordering::Release);
                 let _: () = msg_send![self.view, setHidden: YES];
                 self.request_redraw();
                 return;
             }
+            let cur_frame: NSRect = msg_send![self.view, frame];
+            let is_hidden: BOOL = msg_send![self.view, isHidden];
+            let unchanged = is_hidden == NO
+                && self.state.drawable.load(Ordering::Acquire)
+                && (cur_frame.origin.x - x).abs() <= f64::EPSILON
+                && (cur_frame.origin.y - ay).abs() <= f64::EPSILON
+                && (cur_frame.size.width - w).abs() <= f64::EPSILON
+                && (cur_frame.size.height - h).abs() <= f64::EPSILON;
+            if unchanged {
+                return;
+            }
+            // Publish visibility without reading mutable layer geometry on CA threads.
+            self.state.drawable.store(false, Ordering::Release);
             let frame = NSRect::new(
                 cocoa::foundation::NSPoint::new(x, ay),
                 cocoa::foundation::NSSize::new(w, h),
@@ -640,7 +659,9 @@ impl VideoSurfaceBackend for MacVideoSurface {
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
             let _: () = msg_send![self.view, setFrame: frame];
-            let _: () = msg_send![self.view, setHidden: NO];
+            if is_hidden == YES {
+                let _: () = msg_send![self.view, setHidden: NO];
+            }
             let _: () = msg_send![class!(CATransaction), commit];
         }
         self.state.drawable.store(true, Ordering::Release);

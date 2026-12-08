@@ -119,7 +119,7 @@ jobs:
               echo "Missing built media SDK archive: $src" >&2
               exit 1
             fi
-            cp -f "$src" "$STAGE/media-sdk-${target}.tar.gz"
+            ln -f "$src" "$STAGE/media-sdk-${target}.tar.gz" 2>/dev/null || cp -f "$src" "$STAGE/media-sdk-${target}.tar.gz"
           done
           python3 -B scripts/release/fetch-media-sdk.py write-lock \
             --release-tag "$SDK_TAG" \
@@ -130,11 +130,15 @@ jobs:
             --lock "$STAGE/media-sdk-prebuilt.lock.json"
           (
             cd "$STAGE"
-            sha256sum \
-              media-sdk-macos-arm64.tar.gz \
-              media-sdk-macos-x86_64.tar.gz \
-              media-sdk-windows-x86_64.tar.gz \
-              media-sdk-prebuilt.lock.json > SHA256SUMS.txt
+            python3 -B - <<'PY' > SHA256SUMS.txt
+          import hashlib, json
+          from pathlib import Path
+          doc = json.loads(Path("media-sdk-prebuilt.lock.json").read_text(encoding="utf-8"))
+          for target in ("macos-arm64", "macos-x86_64", "windows-x86_64"):
+              print(f"{doc['targets'][target]['sha256']}  media-sdk-{target}.tar.gz")
+          with Path("media-sdk-prebuilt.lock.json").open("rb") as fh:
+              print(f"{hashlib.file_digest(fh, 'sha256').hexdigest()}  media-sdk-prebuilt.lock.json")
+          PY
             sha256sum -c SHA256SUMS.txt
           )
           NOTES="$RUNNER_TEMP/release-notes.md"
