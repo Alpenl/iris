@@ -86,7 +86,7 @@ def _zig_matches_verified_archive(zig: Path, archive: Path, extension: str, memb
             with zipfile.ZipFile(archive) as source, source.open(member_name) as member:
                 expected = hashlib.file_digest(member, "sha256").hexdigest()
             return actual == expected
-        with tarfile.open(archive, "r|*") as source:
+        with tarfile.open(os.fspath(archive), "r|*") as source:
             for entry in source:
                 normalized = entry.name[2:] if entry.name.startswith("./") else entry.name
                 if normalized != member_name:
@@ -177,7 +177,7 @@ def ensure_zig(directory: Path, target: str) -> Path:
             with zipfile.ZipFile(archive) as source:
                 source.extractall(directory)
         else:
-            with tarfile.open(archive) as source:
+            with tarfile.open(os.fspath(archive)) as source:
                 source.extractall(directory, filter="data")
     except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError):
         archive.unlink(missing_ok=True)
@@ -188,7 +188,7 @@ def ensure_zig(directory: Path, target: str) -> Path:
             with zipfile.ZipFile(archive) as source:
                 source.extractall(directory)
         else:
-            with tarfile.open(archive) as source:
+            with tarfile.open(os.fspath(archive)) as source:
                 source.extractall(directory, filter="data")
 
     if not _zig_binary_valid(zig):
@@ -268,6 +268,9 @@ def build_contract_guests(zig: Path, target: Path) -> tuple[Path, Path]:
 
 
 def _build_examples_and_contracts(zig_dir: Path, contracts_dir: Path) -> tuple[Path, Path]:
+    # Pre-warm rustup serially so concurrent cargo builds never race installing rust-toolchain.toml components.
+    subprocess.run(["cargo", "--version"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+
     def _zig_and_c() -> Path:
         zig = ensure_zig(zig_dir, host_zig_target())
         return _build_c_contract_guest(zig, contracts_dir)

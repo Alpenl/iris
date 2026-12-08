@@ -214,7 +214,7 @@ def save_checkpoint(path, state):
 
 def verify_vendor_archive(path):
     expected, actual = {}, {}
-    with tarfile.open(path, mode="r|gz") as archive:
+    with tarfile.open(os.fspath(path), mode="r|gz") as archive:
         for member in archive:
             if not member.isfile():
                 if not member.isdir():

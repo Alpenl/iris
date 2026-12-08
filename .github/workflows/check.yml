@@ -229,6 +229,8 @@ jobs:
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal --no-self-update --target wasm32-unknown-unknown
           rustup default 1.100.0
+          TOOLCHAIN="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Cache Wasm fixture Cargo dependencies
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830

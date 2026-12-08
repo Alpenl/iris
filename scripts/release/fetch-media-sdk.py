@@ -12,6 +12,7 @@ import copy
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -225,8 +226,8 @@ def repack_test_runtime(full_archive: Path, output_archive: Path) -> None:
     has_import_lib = False
     try:
         with (
-            tarfile.open(full_archive, "r|gz") as src,
-            tarfile.open(output_archive, "w|gz", compresslevel=6) as dst,
+            tarfile.open(os.fspath(full_archive), "r|gz") as src,
+            tarfile.open(os.fspath(output_archive), "w|gz", compresslevel=6) as dst,
         ):
             for member in src:
                 if not _is_test_runtime_member(member.name):
