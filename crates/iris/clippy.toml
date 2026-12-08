@@ -7,6 +7,7 @@ disallowed-types = [
     { path = "iris_mpv::Value", reason = "UI must go through iris_core::player::Session" },
     { path = "iris_mpv::RenderHandle", reason = "RenderHandle is restricted to crates/iris/src/video/" },
     { path = "iris_mpv::render::RenderContext", reason = "RenderContext is restricted to crates/iris/src/video/" },
+    { path = "gpui::style::TextOverflow", reason = "gpui 0.2.2 mutates TextLayout runs across Taffy re-measures and panics on Windows DirectWrite; use crate::ui::kit::ellipsis_text" },
 ]
 
 disallowed-methods = [
