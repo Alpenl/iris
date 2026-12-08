@@ -6,6 +6,40 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.24] — 2026-12-08
+
+### Fixed
+- **Windows DirectWrite & macOS CoreText `text_ellipsis` UTF-8 Crash Fix (PR #188)**:
+  - Replaced `gpui 0.2.2`'s `.line_clamp(1).text_ellipsis()` (whose shared `TextLayout::layout` `runs` vector was mutated in place across Taffy narrow-to-wide measurement passes, panicking on multi-byte UTF-8 boundaries in both Windows DirectWrite and macOS CoreText `MacTextSystem::layout_line`, such as Chinese workspace preset descriptions) with a safe single-line `ui::kit::ellipsis_text` primitive that allocates fresh per-measurement `TextRun`s, flattens all 7 Unicode mandatory line breaks (`\n`, `\r`, `\x0B`, `\x0C`, `\u{0085}`, `\u{2028}`, `\u{2029}`) for DirectWrite safety, and preserves parent styles and alignment.
+  - Added UAX #29 grapheme-safe truncation (`snap_prefix_to_grapheme_boundary` preventing severed ZWJ emoji/combining clusters), a bounded 1-shot kerning/fallback underestimate clipping guard, interactive `.hover()` / `.active()` / `.group_hover()` text-color re-decoration in `paint()`, and zero spurious prepaint reshapes on fractional widths (`wrap_width = None` `LineLayoutCache` sharing + 2-pass Taffy measurement reuse).
+  - Migrated all 76 UI call sites across 32 files to `ellipsis_text` and added static `crates/iris/clippy.toml` guards disallowing `gpui::styled::Styled::{text_ellipsis, truncate, text_overflow}` and `gpui::style::TextOverflow`.
+- **Core, Network, Photo & Updater Reliability (PR #189)**:
+  - Bracketed IPv6 literal proxy hosts from macOS `scutil` and Linux KDE `kioslaverc`, validated RFC 1929 SOCKS5 subnegotiation version bytes, and ignored non-finite (`NaN`/`inf`) seek commands before reaching `libmpv`.
+  - Preserved personal `baseline.theme_id` when `fallback_rejected_theme` differs from the user baseline, fixed Unicode Titlecase (`Lt`) matching in catalog filters and UI search, and fixed `HEIF` `WindowReader` cursor resync while preventing `probe_remote` from eagerly prefetching unread `meta` bytes.
+  - Enforced `MAX_ZIP_ENTRIES`, strict cumulative `MAX_EXTRACTED_BYTES`, and 4096 B Unix symlink target limits in pure-Rust zip extraction, validated `ready.json` payload and delete paths before reuse, and properly classified `Interrupted`, cancelled, and timed-out download reads in `iris-updater`.
+- **Plugin Runtime, Orchestration & UI Fixes (PR #189)**:
+  - Fixed context-scoped `HostCommand::SetPresets` drops after media switches, exact URI counts in `HostEvent::SelectionGranted`, broadcast filtering for declarative-only or unsubscribed plugins, and a WebSocket close-vs-cancel race (`Socket::connect` child cancellation token and closed-error ordering).
+  - Fixed preset switches and plugin uninstalls clearing stale `pending_startup_open_source`, deferred preset `open_source` during async plugin enable/load, preserved fallback baseline plugin themes in `select_active_theme`, localized `"Default Workspace"` and player action error toasts, emitted `presets_changed` on plugin uninstall/GitHub update, fixed LRU thumbnail update eviction, and cleared stale track-OSD/speed-ramp state on media open.
+  - Fixed `EditPreset` rename failure handling, active preset row keyboard-focus highlight, centralized default preset naming in `ui/strings/presets.rs`, and shortcut display edge cases for uppercase single keys and non-ASCII chords.
+
+### Performance
+- **Core, Media Engine & Updater (`iris-base`, `iris-mpv`, `iris-core`, `iris-updater`, PR #189)**:
+  - Accelerated `PlayQueue` push/membership, `PresetManager::is_builtin_id`, `Store` favorite/progress lookups, `MediaUri` formatting, `keymap::find_conflict`, `is_slow_network_path`, `natural_cmp`, catalog filtering, HEIF header/EXIF probing, `coalesce_updates`, HLS playlist rewriting, log redaction, `NO_PROXY`/header validation, and loopback relay throughput (lock-free `WritableSignal` and vectored chunk writes).
+  - Reduced FFI and I/O overhead with stack-buffered `iris-mpv` command marshalling, lock-free `CancelToken` drop fast path, 64 KiB HTTP client buffers, and 256 KiB streaming / word-accelerated binary patch application in `iris-updater`.
+- **Plugin Host (`iris-plugin-host`, PR #189)**:
+  - Added a 256 MiB LRU idle Pulley64 module cache with in-flight compile deduplication, zero-allocation `CookieJar` no-op fast path, direct `match`-based widget and single-pass SVG validation, cached official plugin manifest/archive verification, `BTreeMap::range` timed overlay lookup, inline `Ledger` resource counters, and zero-copy/fast-path host-guest dispatch.
+- **App Orchestration & GPUI Frontend (`iris-app`, `iris`, PR #189)**:
+  - Added lazy `HashMap` catalog URI/playable indices, revision-cached source/row builds, cached `ActiveThemeSummary` and `Copy` `EffectiveShellConfig` (eliminating per-frame `UiThemeSpec` deep clones), O(1) `catalog_contains_current_photo` lookup, lock-free precomputed icon asset resolution, cache-first inline SVG lookup, zero-alloc `PopoverModel` keyboard bar and multi-field search matching, 60fps overlay glyph reuse, branchless Q23 RGBA→BGRA unpremultiply, pre-rotation remote thumbnail downscaling, and steady-state macOS menu/`NSView`/window-fit FFI elision.
+
+### CI & Tooling
+- **Checks, Release Pipeline & Static Gate Speedups (PR #189)**:
+  - Added a fail-closed `scripts_only` PR fast-path and `official_plugins_changed` gating in `check.yml`, wired `windows-media` to `changes`, added content-addressed `v2-wasm-fixtures` bundle caching and shared `iris-official-plugins-cargo-v1` Docker Cargo caching, and removed unused Windows toolchain components with explicit `RUSTUP_TOOLCHAIN` pinning on minimal toolchains.
+  - Accelerated `scripts/check-project.py` (single-pass caching, regex Rust scanner, parallel suites), `scripts/release/build-delta.py` (SWAR bytewise arithmetic + pipelined downloads/diffing), `scripts/release/package.py` (`--warm-cache-only`, pruned `os.walk`, parallel SHA-256, level-6 source archives), `scripts/release/fetch-media-sdk.py` (Python 3.12-safe streaming test-runtime repack), and `release-package.yml` / `release-build.yml` (Inno Setup caching, parallel tarball extraction, `compression-level: 0` transfers, hardlink staging, and `try...finally` private-key cleanup in `sign-latest-manifest.py`).
+- **Canonical Official Plugin Build Workflow (PR #189)**:
+  - Added read-only `.github/workflows/official-plugins-build.yml` (`workflow_dispatch`) to build and verify canonical `linux/amd64` `Resources/Plugins/` archives inside the pinned Rust container and upload them as an artifact for hosts without local Docker/Podman.
+
+---
+
 ## [v0.0.23] — 2026-12-08
 
 ### Added
