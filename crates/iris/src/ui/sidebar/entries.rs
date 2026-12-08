@@ -75,9 +75,9 @@ pub(super) fn can_merge_entries_into_controls_header(
         return false;
     }
     if is_macos {
-        sidebar_w >= macos_minimal_controls_width(control_h_md) + control_h_md + 10.0
+        sidebar_w >= macos_minimal_controls_width(control_h_md) + control_h_md + 12.0
     } else {
-        sidebar_w >= windows_minimal_controls_width(control_h_md) + 2.0 * control_h_md + 14.0
+        sidebar_w >= windows_minimal_controls_width(control_h_md) + 2.0 * control_h_md + 18.0
     }
 }
 
@@ -235,7 +235,9 @@ pub(super) fn render_minimal_controls_crown(
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .window_control_area(WindowControlArea::Drag),
+                        .when(!m.has_blocking_overlay(), |d| {
+                            d.window_control_area(WindowControlArea::Drag)
+                        }),
                 ),
             )
     }

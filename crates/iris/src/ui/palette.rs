@@ -379,7 +379,8 @@ impl WindowShell {
             );
         }
 
-        for bm in self.catalog().bookmarks() {
+        let bookmark_limit = if has_query { usize::MAX } else { 4 };
+        for bm in self.catalog().bookmarks().iter().take(bookmark_limit) {
             let title = match loc {
                 UiLocale::ZhHans => format!("书签：打开 {}", bm.name),
                 UiLocale::En => format!("Bookmark: Open {}", bm.name),
@@ -399,7 +400,13 @@ impl WindowShell {
             );
         }
 
-        for (pid, pname, src) in self.plugins().media_sources() {
+        let source_limit = if has_query { usize::MAX } else { 4 };
+        for (pid, pname, src) in self
+            .plugins()
+            .media_sources()
+            .into_iter()
+            .take(source_limit)
+        {
             let title = match loc {
                 UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", pname, src.name),
                 UiLocale::En => format!("Library: Browse {} · {}", pname, src.name),
@@ -418,6 +425,11 @@ impl WindowShell {
         }
 
         let pb = self.playback_view();
+        let chapter_dest = if has_query {
+            &mut *top_context
+        } else {
+            &mut *secondary_dynamic
+        };
         for (ix, ch) in pb.state().chapters.iter().enumerate() {
             let ts = format_time(ch.time);
             let ch_name = if ch.title.trim().is_empty() {
@@ -432,7 +444,7 @@ impl WindowShell {
                 UiLocale::ZhHans => format!("章节：{ch_name} ({ts})"),
                 UiLocale::En => format!("Chapter: {ch_name} ({ts})"),
             };
-            top_context.push(
+            chapter_dest.push(
                 PaletteEntry::new(
                     title,
                     loc.pick("章节", "Chapter"),
@@ -451,6 +463,11 @@ impl WindowShell {
                     .cmp(&b.position_ms)
                     .then_with(|| a.id.cmp(&b.id))
             });
+            let marker_dest = if has_query {
+                &mut *top_context
+            } else {
+                &mut *secondary_dynamic
+            };
             for marker in markers {
                 let secs = marker.position_ms as f64 / 1000.0;
                 let ts = format_time(secs);
@@ -463,7 +480,7 @@ impl WindowShell {
                     UiLocale::ZhHans => format!("标记：{label} ({ts})"),
                     UiLocale::En => format!("Marker: {label} ({ts})"),
                 };
-                top_context.push(
+                marker_dest.push(
                     PaletteEntry::new(
                         title,
                         loc.pick("标记", "Marker"),

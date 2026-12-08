@@ -20,8 +20,8 @@ use iris_core::settings::Side;
 use super::WindowShell;
 use super::actions::{
     ClearAbLoop, CycleAbLoop, CycleAspect, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
-    RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleInfo,
-    ToggleLoop, TogglePause,
+    RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop,
+    TogglePause,
 };
 use super::kit::hstack;
 use super::kit::list_row::with_kb_focus_ring;
@@ -938,9 +938,19 @@ impl WindowShell {
                             this.open_media_uri(&q.uri, Some(q.title), cx);
                         }
                         this.notify_ui(cx);
-                        let msg = match loc {
-                            UiLocale::ZhHans => format!("已追加 {added} 个目录媒体到播放队列"),
-                            UiLocale::En => format!("Added {added} folder item(s) to queue"),
+                        let msg = if added == 0 {
+                            loc.pick(
+                                "该目录媒体已在播放队列中",
+                                "Folder items are already in queue",
+                            )
+                            .to_owned()
+                        } else {
+                            match loc {
+                                UiLocale::ZhHans => {
+                                    format!("已追加 {added} 个目录媒体到播放队列")
+                                }
+                                UiLocale::En => format!("Added {added} folder item(s) to queue"),
+                            }
                         };
                         this.show_toast(msg, cx);
                     });
@@ -957,7 +967,7 @@ impl WindowShell {
             ContextAction::ToggleDirectory => {
                 self.catalog_ui.hovered_queue_row = None;
                 self.catalog_ui.hovered_recent_row = None;
-                self.toggle_directory(&ToggleDirectory, w, cx);
+                self.toggle_directory_with_kb(false, w, cx);
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);

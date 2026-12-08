@@ -267,6 +267,15 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_directory_with_kb(true, window, cx);
+    }
+
+    pub(in crate::ui) fn toggle_directory_with_kb(
+        &mut self,
+        activate_kb: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_active_modal() {
             return;
         }
@@ -277,7 +286,11 @@ impl WindowShell {
                 self.catalog_ui.sidebar_kb_active = false;
             } else {
                 self.overlays.dir_popup = DirectoryPopup::Manual;
-                self.activate_sidebar_kb_nav();
+                if activate_kb {
+                    self.activate_sidebar_kb_nav();
+                } else {
+                    self.catalog_ui.sidebar_kb_active = false;
+                }
             }
             self.sync_view_timer(cx);
             self.reconcile_input_focus(window, cx);
@@ -291,7 +304,11 @@ impl WindowShell {
         self.reconcile_input_focus(window, cx);
         if dir_open {
             self.scroll_directory_to_current();
-            self.activate_sidebar_kb_nav();
+            if activate_kb {
+                self.activate_sidebar_kb_nav();
+            } else {
+                self.catalog_ui.sidebar_kb_active = false;
+            }
         } else {
             self.catalog_ui.sidebar_kb_active = false;
             let loc = self.ui_locale();
@@ -512,13 +529,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen => {
-                if self.sidebar_kb_nav_active() {
-                    self.catalog_ui.sidebar_kb_active = false;
-                    self.focus.focus(window);
-                    self.wake_cursor(cx);
-                    self.notify_ui(cx);
-                    return;
-                }
+                self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
                 platform::toggle_fullscreen(window, self.settings().always_on_top);
             }

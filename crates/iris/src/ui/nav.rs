@@ -5,7 +5,6 @@
 use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window, point, px};
 use iris_app::{ActiveSource, DirRow};
 use iris_core::catalog::SidebarMode;
-use iris_core::library::Kind;
 
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
@@ -326,7 +325,8 @@ impl WindowShell {
         }
 
         if layer == RootNavLayer::Workspace
-            && self.sidebar_kb_nav_active()
+            && self.catalog_ui.sidebar_kb_active
+            && self.sidebar_is_visible()
             && is_settings_tab_shortcut_modifier(mods, crate::platform::IS_MACOS)
         {
             if self.handle_sidebar_tab_digit(key, window, cx) {
@@ -475,7 +475,12 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sidebar_kb_nav_active(&self) -> bool {
-        self.catalog_ui.sidebar_kb_active && self.sidebar_is_visible()
+        self.catalog_ui.sidebar_kb_active
+            && self.sidebar_is_visible()
+            && matches!(
+                self.catalog().sidebar_mode(),
+                SidebarMode::Files | SidebarMode::Queue
+            )
     }
 
     pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
@@ -612,41 +617,6 @@ impl WindowShell {
                 self.dispatch_action_id("toggle_search", window, cx);
                 return true;
             }
-            "space" => {
-                return match self.playback_view().kind() {
-                    Some(Kind::Video | Kind::Audio) => {
-                        self.dispatch_action_id("toggle_pause", window, cx);
-                        true
-                    }
-                    Some(Kind::Photo) => {
-                        self.dispatch_action_id("toggle_image_size", window, cx);
-                        true
-                    }
-                    None => false,
-                };
-            }
-            "left" | "right" => {
-                let forward = key == "right";
-                return match self.playback_view().kind() {
-                    Some(Kind::Video | Kind::Audio) => {
-                        self.dispatch_action_id(
-                            if forward { "seek_forward" } else { "seek_back" },
-                            window,
-                            cx,
-                        );
-                        true
-                    }
-                    Some(Kind::Photo) => {
-                        self.dispatch_action_id(
-                            if forward { "photo_next" } else { "photo_prev" },
-                            window,
-                            cx,
-                        );
-                        true
-                    }
-                    None => false,
-                };
-            }
             _ => {}
         }
 
@@ -754,7 +724,6 @@ impl WindowShell {
         let Some(row) = self.catalog().rows().get(ix).cloned() else {
             return;
         };
-        let keep_kb = self.catalog_ui.sidebar_kb_active;
         match row {
             DirRow::Up {
                 parent_local,
@@ -765,9 +734,6 @@ impl WindowShell {
                     self.open_path(&p, cx);
                 } else if let Some((pid, sid, fid)) = parent_plugin {
                     self.browse_plugin_source(&pid, &sid, fid, None, None, cx);
-                }
-                if keep_kb {
-                    self.sync_sidebar_kb_cursor();
                 }
             }
             DirRow::LoadMore {
@@ -786,14 +752,10 @@ impl WindowShell {
                 );
             }
             DirRow::Item(item) => {
-                let is_folder = item.is_folder();
-                if is_folder {
+                if item.is_folder() {
                     self.catalog_ui.dir_focus_index = None;
                 }
                 self.open_catalog_item(item, cx);
-                if is_folder && keep_kb {
-                    self.sync_sidebar_kb_cursor();
-                }
             }
         }
     }

@@ -26,7 +26,6 @@ use iris_core::settings::Side;
 use super::WindowShell;
 use super::actions::{
     OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, ToggleAlwaysOnTop,
-    ToggleDirectory,
 };
 use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
@@ -787,7 +786,7 @@ fn render_sidebar_button(
                 m.key_hint("toggle_directory"),
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_directory(&ToggleDirectory, w, cx);
+                this.toggle_directory_with_kb(false, w, cx);
             }))
     };
     div().relative().flex_none().child(btn).child(

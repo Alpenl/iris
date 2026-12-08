@@ -79,6 +79,7 @@ pub(in crate::ui) fn middle_ellipsis_title(title: SharedString, text_size: gpui:
         div()
             .flex_1()
             .min_w(px(0.))
+            .overflow_hidden()
             .flex()
             .items_center()
             .text_size(text_size)

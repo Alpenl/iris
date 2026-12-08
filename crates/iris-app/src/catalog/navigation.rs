@@ -317,25 +317,38 @@ impl CatalogController {
 
     /// Returns the bookmark `id` if the currently browsed local folder or plugin folder is pinned.
     pub fn current_location_bookmark_id(&self) -> Option<&str> {
-        let (uri, folder_id) = match &self.active_source {
+        match &self.active_source {
             ActiveSource::Local => {
                 let folder = self.local_dir.folder()?;
-                (MediaUri::Local(folder.to_path_buf()), None)
+                let uri = MediaUri::Local(folder.to_path_buf());
+                self.locations
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.uri == uri && b.folder_id.is_none())
+                    .map(|b| b.id.as_str())
             }
-            ActiveSource::Plugin(ps) => (
-                MediaUri::Plugin {
-                    plugin_id: ps.plugin_id.clone(),
-                    source_id: ps.source_id.clone(),
-                    entry_id: ps.folder_id.clone().unwrap_or_default(),
-                },
-                ps.folder_id.clone(),
-            ),
-        };
-        self.locations
-            .bookmarks
-            .iter()
-            .find(|b| b.uri == uri && b.folder_id == folder_id)
-            .map(|b| b.id.as_str())
+            ActiveSource::Plugin(ps) => self
+                .locations
+                .bookmarks
+                .iter()
+                .find(|b| match &b.uri {
+                    MediaUri::Plugin {
+                        plugin_id,
+                        source_id,
+                        entry_id,
+                    } => {
+                        let bm_folder = b
+                            .folder_id
+                            .as_deref()
+                            .or_else(|| (!entry_id.is_empty()).then_some(entry_id.as_str()));
+                        plugin_id == &ps.plugin_id
+                            && source_id == &ps.source_id
+                            && bm_folder == ps.folder_id.as_deref()
+                    }
+                    _ => false,
+                })
+                .map(|b| b.id.as_str()),
+        }
     }
 
     /// Pins the currently browsed local folder or plugin source folder to `locations.json`.

@@ -5,13 +5,13 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, svg, uniform_list,
+    MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
 use iris_api::v2::source::EntryActionSpec;
 use iris_app::{ActiveSource, DirRow, PluginSourceView, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
-use iris_core::library::Kind;
+use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
@@ -335,13 +335,16 @@ fn should_show_filter_chips(
     if filter != MediaFilter::All {
         return true;
     }
+    let [_, video, audio, photo, favorite] = counts;
+    if favorite > 0 {
+        return true;
+    }
     if !has_source_context {
         return false;
     }
-    let [_, video, audio, photo, favorite] = counts;
     let distinct_media_kinds =
         usize::from(video > 0) + usize::from(audio > 0) + usize::from(photo > 0);
-    distinct_media_kinds >= 2 || favorite > 0
+    distinct_media_kinds >= 2
 }
 
 fn filter_chips(
@@ -433,10 +436,13 @@ fn empty_list_box(
     is_error: bool,
     cta: Option<AnyElement>,
     t: ThemeTokens,
-) -> Div {
+) -> Stateful<Div> {
     div()
+        .id("sidebar-empty-box")
         .size_full()
+        .overflow_y_scroll()
         .px(px(14.))
+        .py(px(12.))
         .flex()
         .flex_col()
         .items_center()
@@ -574,6 +580,7 @@ fn folder_item_row(
         .children(action_btns)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
+            this.catalog_ui.sidebar_kb_active = false;
             this.open_catalog_item(item.clone(), cx);
         }))
         .into_any_element()
@@ -694,6 +701,7 @@ fn media_item_row(
         .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
+            this.catalog_ui.sidebar_kb_active = false;
             this.open_catalog_item(item.clone(), cx);
         }))
         .into_any_element()
@@ -1172,6 +1180,24 @@ pub(super) fn render_sidebar_files(
                                         col.child(section_label(loc.pick("最近播放", "Recent"), t))
                                             .children(quick_recents.into_iter().enumerate().map(
                                                 |(i, (uri, stored_title, label))| {
+                                                    let glyph = match &uri {
+                                                        MediaUri::Local(p) => {
+                                                            match library::kind_of(p) {
+                                                                Some(Kind::Video) => Icon::Video,
+                                                                Some(Kind::Photo) => Icon::Photo,
+                                                                Some(Kind::Audio) => Icon::Music,
+                                                                None => Icon::Folder,
+                                                            }
+                                                        }
+                                                        MediaUri::Plugin {
+                                                            plugin_id,
+                                                            source_id,
+                                                            ..
+                                                        } => m.plugin_source_icon(
+                                                            plugin_id, source_id,
+                                                        ),
+                                                        MediaUri::HttpUrl(_) => Icon::Link,
+                                                    };
                                                     div()
                                                         .id(("dir-empty-rec", i))
                                                         .w_full()
@@ -1183,7 +1209,7 @@ pub(super) fn render_sidebar_files(
                                                         .rounded(t.radius_sm)
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(t.hover))
-                                                        .child(icon(Icon::Video, 13., t.text_dim))
+                                                        .child(icon(glyph, 13., t.text_dim))
                                                         .child(
                                                             div()
                                                                 .flex_1()
@@ -1197,6 +1223,8 @@ pub(super) fn render_sidebar_files(
                                                         .on_click(model_listener(
                                                             model,
                                                             move |this, _, _, cx| {
+                                                                this.catalog_ui.sidebar_kb_active =
+                                                                    false;
                                                                 this.open_media_uri(
                                                                     &uri,
                                                                     stored_title.clone(),

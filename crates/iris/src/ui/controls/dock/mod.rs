@@ -12,7 +12,7 @@ use iris_core::player::format_time;
 use iris_core::settings::{ResolvedChromeStyle, Side};
 
 use super::super::WindowShell;
-use super::super::actions::{ToggleDirectory, ToggleFavorite, ToggleFullscreen, ToggleInfo};
+use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
 use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
 use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 use super::super::state::PopoverKind;
@@ -44,13 +44,19 @@ impl DockSlotOccupancy {
     };
 
     /// Normalized logical width reclaimed when optional plugin/stream slots are empty or sparse.
-    pub(in crate::ui) fn reclaimed_width(self) -> f32 {
+    /// Zero hidden slack: every occupied toolbar button, status badge, or stream variant
+    /// immediately reduces reclaimed width, and `Kind::Photo` never claims stream-variant credit.
+    pub(in crate::ui) fn reclaimed_width_for_kind(self, kind: Kind) -> f32 {
         let free_tb =
-            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
+            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 16.0;
         let free_status =
-            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 16.0;
-        let free_variant = if self.has_stream_variant { 0.0 } else { 28.0 };
-        let reclaimed = (free_tb + free_status + free_variant).min(104.0);
+            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 12.0;
+        let free_variant = if kind != Kind::Photo && !self.has_stream_variant {
+            18.0
+        } else {
+            0.0
+        };
+        let reclaimed = free_tb + free_status + free_variant;
         let extra_sidebar = if self.has_dock_sidebar_toggle {
             28.0
         } else {
@@ -162,11 +168,54 @@ impl DockVisibility {
         };
         let floating = style == ResolvedChromeStyle::Floating;
         let dual_row = style == ResolvedChromeStyle::DualRow;
-        // Keep compact spacing/readout tied to true geometric width so narrow docks stay crisp,
-        // while reclaiming unused plugin/variant slot budget (`w`) for secondary media controls.
-        let compact = raw_w < 620. || floating;
+        // Gate plugin toolbar/status strictly on true geometric width (`raw_w`) so empty slots
+        // never self-bootstrap plugin buttons onto a narrow dock and clip `More`/`Fullscreen`.
+        let (show_plugin_status, show_plugin_toolbar) = match kind {
+            Kind::Video => (
+                if floating {
+                    raw_w >= 660.
+                } else if dual_row {
+                    raw_w >= 900.
+                } else {
+                    raw_w >= 760.
+                },
+                if floating {
+                    raw_w >= 540.
+                } else {
+                    raw_w >= 620.
+                },
+            ),
+            Kind::Audio => (
+                if floating {
+                    raw_w >= 640.
+                } else {
+                    raw_w >= 720.
+                },
+                if floating {
+                    raw_w >= 520.
+                } else {
+                    raw_w >= 580.
+                },
+            ),
+            Kind::Photo => (
+                if floating {
+                    raw_w >= 660.
+                } else {
+                    raw_w >= 780.
+                },
+                if floating {
+                    raw_w >= 520.
+                } else {
+                    raw_w >= 560.
+                },
+            ),
+        };
+        // Keep compact spacing/readout tied to true geometric width so `HH:MM:SS` docks stay
+        // unclipped across the non-compact transition, while reclaiming unused plugin/variant
+        // slot budget (`w`) for secondary media controls.
+        let compact = raw_w < 680. || floating;
         let w = if raw_w >= 460. {
-            raw_w + slots.reclaimed_width()
+            raw_w + slots.reclaimed_width_for_kind(kind)
         } else {
             raw_w
         };
@@ -183,14 +232,8 @@ impl DockVisibility {
                 show_volume_bars: w >= 640.,
                 show_favorite: w >= if dual_row { 840. } else { 760. },
                 show_info: w >= if dual_row { 960. } else { 900. },
-                show_plugin_status: if floating {
-                    w >= 660.
-                } else if dual_row {
-                    w >= 900.
-                } else {
-                    w >= 760.
-                },
-                show_plugin_toolbar: if floating { w >= 540. } else { w >= 620. },
+                show_plugin_status,
+                show_plugin_toolbar,
                 show_stream_variant: w >= 560.,
                 show_photo_zoom_pct: false,
                 show_photo_fit: false,
@@ -211,8 +254,8 @@ impl DockVisibility {
                 show_volume_bars: w >= 600.,
                 show_favorite: w >= 700.,
                 show_info: w >= 840.,
-                show_plugin_status: if floating { w >= 640. } else { w >= 720. },
-                show_plugin_toolbar: if floating { w >= 520. } else { w >= 580. },
+                show_plugin_status,
+                show_plugin_toolbar,
                 show_stream_variant: w >= 540.,
                 show_photo_zoom_pct: false,
                 show_photo_fit: false,
@@ -233,8 +276,8 @@ impl DockVisibility {
                 show_volume_bars: false,
                 show_favorite: w >= 720.,
                 show_info: w >= 860.,
-                show_plugin_status: if floating { w >= 660. } else { w >= 780. },
-                show_plugin_toolbar: if floating { w >= 520. } else { w >= 560. },
+                show_plugin_status,
+                show_plugin_toolbar,
                 show_stream_variant: false,
                 show_photo_zoom_pct: w >= 540.,
                 show_photo_fit: w >= 560.,
@@ -659,7 +702,7 @@ pub(super) fn render_dock_sidebar_button(
         m.key_hint("toggle_directory"),
     ))
     .on_click(model_listener(model, |this, _, w, cx| {
-        this.toggle_directory(&ToggleDirectory, w, cx);
+        this.toggle_directory_with_kb(false, w, cx);
     }));
     anchor_wrap(slot, btn).into_any_element()
 }

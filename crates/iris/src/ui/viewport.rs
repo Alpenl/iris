@@ -117,9 +117,11 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_nav(
     zoomed: bool,
 ) -> KeyContext {
     let mut kc = KeyContext::default();
-    if has_blocking_overlay || dir_popup_open || sidebar_nav_active || text_input_focused {
+    if has_blocking_overlay || text_input_focused {
         kc.add("Overlay");
-        if sidebar_nav_active && !has_blocking_overlay && !text_input_focused {
+    } else if dir_popup_open {
+        kc.add("Overlay");
+        if sidebar_nav_active {
             kc.add("SidebarNav");
         }
     } else {
@@ -135,6 +137,9 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_nav(
         );
         if zoomed {
             kc.add("zoomed");
+        }
+        if sidebar_nav_active {
+            kc.add("SidebarNav");
         }
     }
     kc

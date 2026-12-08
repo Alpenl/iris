@@ -178,26 +178,21 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
 fn is_sidebar_nav_reserved_key(canonical_key: &str) -> bool {
     matches!(
         canonical_key,
-        "up" | "down"
-            | "left"
-            | "right"
-            | "home"
-            | "end"
-            | "enter"
-            | "backspace"
-            | "delete"
-            | "["
-            | "]"
-            | "/"
-            | "space"
+        "up" | "down" | "home" | "end" | "enter" | "backspace" | "delete" | "[" | "]" | "/"
     )
 }
 
 fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
-    if ctx == "Workspace && !TextInput && !Modal" && is_sidebar_nav_reserved_key(canonical_key) {
-        "Workspace && !TextInput && !Modal && !SidebarNav"
-    } else {
-        ctx
+    if !is_sidebar_nav_reserved_key(canonical_key) {
+        return ctx;
+    }
+    match ctx {
+        "Workspace && !TextInput && !Modal" => "Workspace && !TextInput && !Modal && !SidebarNav",
+        "Viewport" => "Viewport && !SidebarNav",
+        "Viewport && media == video" => "Viewport && media == video && !SidebarNav",
+        "Viewport && media == image" => "Viewport && media == image && !SidebarNav",
+        "Viewport && media == audio" => "Viewport && media == audio && !SidebarNav",
+        _ => ctx,
     }
 }
 

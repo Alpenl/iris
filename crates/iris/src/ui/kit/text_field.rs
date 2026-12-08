@@ -402,6 +402,11 @@ pub(in crate::ui) fn render_text_field(
 
     let drag_target = (slot_id, form_key_for_layout.clone());
     let drag_target_click = drag_target.clone();
+    let min_field_h = match &spec.kind {
+        TextFieldKind::Search | TextFieldKind::Palette => t.control_h_sm,
+        TextFieldKind::Form { key, .. } if settings_keys::is_transient(key) => t.control_h_sm,
+        TextFieldKind::Form { .. } => t.control_h_md,
+    };
     let kind_click = spec.kind.clone();
     let kind_clear = spec.kind.clone();
     let kind_key = spec.kind;
@@ -610,7 +615,7 @@ pub(in crate::ui) fn render_text_field(
             .child(icon(Icon::Close, 11., t.text_dim))
     });
 
-    let field_h = px(f32::from(spec.height).max(f32::from(t.control_h_sm)));
+    let field_h = px(f32::from(spec.height).max(f32::from(min_field_h)));
     let accent_ring =
         focused && !(slot_id == ActiveSlot::Search && shell.catalog_ui.dir_focus_index.is_some());
     let mut el = div()
@@ -643,6 +648,7 @@ pub(in crate::ui) fn render_text_field(
             let _ = weak_click.update(cx, |this, cx| {
                 let slot = match &kind_click {
                     TextFieldKind::Search => {
+                        this.catalog_ui.dir_focus_index = None;
                         this.text_inputs.search_focus.focus(w);
                         ActiveSlot::Search
                     }

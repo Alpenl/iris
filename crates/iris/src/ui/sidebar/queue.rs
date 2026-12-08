@@ -832,6 +832,7 @@ pub(super) fn render_sidebar_queue(
                                 .on_click(model_listener(
                                     &model,
                                     move |this, _, _, cx| {
+                                        this.catalog_ui.sidebar_kb_active = false;
                                         if let Some(item) = this.catalog().queue().get(ix).cloned()
                                         {
                                             this.open_media_uri(&item.uri, Some(item.title), cx);
