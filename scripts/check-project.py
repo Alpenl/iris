@@ -802,15 +802,26 @@ def run_python_unit_suite(unit_suite: str, *, cwd: Path = ROOT):
 
 
 def _run_cargo_metadata(cwd: Path) -> dict:
-    return json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"],
-            cwd=cwd,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
+    cmd = ["cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"]
+    completed = subprocess.run(
+        cmd,
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
     )
+    if completed.returncode != 0:
+        if completed.stderr:
+            with _STDERR_LOCK:
+                sys.stderr.write(f"=== cargo metadata failed (exit={completed.returncode}) ===\n")
+                sys.stderr.write(completed.stderr)
+                if not completed.stderr.endswith("\n"):
+                    sys.stderr.write("\n")
+                sys.stderr.flush()
+        raise subprocess.CalledProcessError(
+            completed.returncode, cmd, output=completed.stdout, stderr=completed.stderr
+        )
+    return json.loads(completed.stdout)
 
 
 def _check_official_plugins_bundle(cwd: Path):
@@ -872,6 +883,9 @@ def main():
         "scripts/test_iris_plugin_cli.py",
         "scripts/test_plugin_ui_harness.py",
     )
+
+    # Pre-warm rustup serially so concurrent `cargo metadata` and `cargo tree` never race on rust-toolchain.toml.
+    subprocess.run(["cargo", "--version"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
