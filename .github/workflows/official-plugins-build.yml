@@ -1,0 +1,56 @@
+name: Build canonical official Wasm plugins
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  CARGO_INCREMENTAL: '0'
+concurrency:
+  group: official-plugins-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Compute external dependency cache hashes
+        id: deps
+        shell: bash
+        run: python3 -B scripts/ci-deps-hash.py --github-output "$GITHUB_OUTPUT"
+      - name: Restore official plugin container Cargo dependencies
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/container-cargo-registry/index
+            target/container-cargo-registry/cache
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/wasm32-unknown-unknown/release/deps
+            target/wasm32-unknown-unknown/release/build
+            target/wasm32-unknown-unknown/release/.fingerprint
+          key: iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ steps.deps.outputs.wasm_deps_hash }}
+          restore-keys: |
+            iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Build and check official Wasm plugins in pinned linux/amd64 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build-official-plugins.py --container --output "$RUNNER_TEMP/official-plugins"
+          python3 -B scripts/build-official-plugins.py --check --output "$RUNNER_TEMP/official-plugins"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: official-plugins-linux-amd64
+          path: |
+            ${{ runner.temp }}/official-plugins/index.json
+            ${{ runner.temp }}/official-plugins/*.irisplugin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

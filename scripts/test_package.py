@@ -3731,6 +3731,18 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn('if [[ "$cache_ref" != "$TARGET_REF"', cleanup_wf)
         self.assertIn("--method DELETE", cleanup_wf)
 
+        # Manual canonical linux/amd64 official plugin builder: workflow_dispatch only, read-only, zero secrets.
+        official_build_wf = (root / ".github/workflows/official-plugins-build.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", official_build_wf)
+        self.assertNotIn("pull_request:", official_build_wf)
+        self.assertNotIn("push:", official_build_wf)
+        self.assertNotIn("secrets", official_build_wf)
+        self.assertNotIn(": write", official_build_wf)
+        self.assertIn("scripts/build-official-plugins.py --container --output", official_build_wf)
+        self.assertIn("scripts/build-official-plugins.py --check --output", official_build_wf)
+        self.assertIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830", official_build_wf)
+        self.assertNotIn("actions/cache/save@", official_build_wf)
+
     def test_check_project_run_python_unit_suite_emits_captured_output_on_failure(self):
         err_buf = io.StringIO()
         failing = subprocess.CompletedProcess(
