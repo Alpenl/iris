@@ -62,7 +62,7 @@ pub(super) fn render_sidebar_entries(
     let show_app_menu = !platform::IS_MACOS && !floating;
 
     let app_menu_btn = show_app_menu.then(|| {
-        let open = m.app_menu_visible() && m.chrome.app_menu_from_sidebar;
+        let open = m.app_menu_visible() && m.overlays.is_app_menu_from_sidebar();
         let slot = m.chrome.probes.anchor_sidebar_app_menu.clone();
         let btn = if modal_open {
             icon_button_disabled("sb-app-menu", Icon::Menu, false, t)
@@ -112,7 +112,6 @@ pub(super) fn render_sidebar_entries(
                 m.key_hint("open_settings"),
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.close_app_menu();
                 this.open_settings(&OpenSettings, w, cx);
             }))
         };

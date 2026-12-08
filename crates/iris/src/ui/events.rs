@@ -85,18 +85,19 @@ impl WindowShell {
                         .progress_bounds
                         .get()
                         .map_or(800., |b| f32::from(b.size.width).max(1.) as f64);
-                    ((t / report.duration).clamp(0., 1.) * logical_w * self.chrome.last_scale)
-                        .round() as i32
+                    ((t / report.duration).clamp(0., 1.)
+                        * logical_w
+                        * self.chrome.geometry.last_scale())
+                    .round() as i32
                 } else {
                     -1
                 };
-                let sec_changed = sec != self.chrome.last_render_sec;
-                let bar_moved = bar_px != self.chrome.last_render_bar_px
-                    && self.chrome.last_bar_tick.elapsed() >= MIN_BAR_TICK_INTERVAL;
-                if sec_changed || bar_moved {
-                    self.chrome.last_render_sec = sec;
-                    self.chrome.last_render_bar_px = bar_px;
-                    self.chrome.last_bar_tick = now;
+                if self.chrome.render.should_repaint_position(
+                    sec,
+                    bar_px,
+                    now,
+                    MIN_BAR_TICK_INTERVAL,
+                ) {
                     tick_dirty = true;
                 }
             }
@@ -133,12 +134,12 @@ impl WindowShell {
             let ratio = report
                 .cache_end
                 .map_or(0., |end| (end / report.duration).clamp(0., 1.));
-            let cache_px = (ratio * width * self.chrome.last_scale).round() as i32;
-            if cache_px != self.chrome.last_render_cache_px
-                && self.chrome.last_cache_tick.elapsed() >= MIN_BAR_TICK_INTERVAL
+            let cache_px = (ratio * width * self.chrome.geometry.last_scale()).round() as i32;
+            if self
+                .chrome
+                .render
+                .should_repaint_cache(cache_px, now, MIN_BAR_TICK_INTERVAL)
             {
-                self.chrome.last_render_cache_px = cache_px;
-                self.chrome.last_cache_tick = now;
                 tick_dirty = true;
             }
         }
@@ -234,9 +235,7 @@ impl WindowShell {
             vp.pending_win_drag_origin = None;
             vp.pending_click_origin = None;
         }
-        self.chrome.last_render_sec = -1;
-        self.chrome.last_render_bar_px = -1;
-        self.chrome.last_render_cache_px = -1;
+        self.chrome.render.reset();
         self.chrome.scrub.seeking = false;
         self.chrome.scrub.seek_preview_ratio = None;
         self.chrome.scrub.seek_preview_timeout = None;
@@ -412,7 +411,6 @@ impl WindowShell {
         if !self.advance_plugin_media(cx) {
             return;
         }
-        self.close_app_menu();
         self.overlays.close_menus();
         let (generation, cached) = self.app.begin_local_path_open(path);
         let target_path = path.to_path_buf();
@@ -441,7 +439,6 @@ impl WindowShell {
         if !self.advance_plugin_media(cx) {
             return;
         }
-        self.close_app_menu();
         self.overlays.close_menus();
         let generation = self.app.begin_local_batch_open(paths.first().cloned());
         let task = cx

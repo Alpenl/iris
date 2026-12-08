@@ -586,7 +586,6 @@ pub(super) fn render_dock_sidebar_button(
         m.key_hint("toggle_directory"),
     ))
     .on_click(model_listener(model, |this, _, w, cx| {
-        this.close_app_menu();
         this.toggle_directory(&ToggleDirectory, w, cx);
     }));
     anchor_wrap(slot, btn).into_any_element()
@@ -598,7 +597,7 @@ pub(super) fn render_fullscreen_button(
     t: ThemeTokens,
 ) -> AnyElement {
     let loc = m.ui_locale();
-    let fs = m.chrome.fullscreen;
+    let fs = m.is_fullscreen();
     icon_button(
         ("fs-dock", usize::from(fs)),
         if fs {

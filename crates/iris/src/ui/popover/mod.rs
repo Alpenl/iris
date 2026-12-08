@@ -1,5 +1,9 @@
 //! Floating menus anchored directly to their trigger buttons (`t.radius_lg`),
 //! plus playback speed, stream quality variant, and plugin toolbar overflow popovers.
+//!
+//! All six popover kinds derive both rendered rows and keyboard navigation entries (including
+//! direct DOM `scroll_child` indices) from the same [`PopoverModel`] sequence so visual order,
+//! labels, actions, and scroll targets cannot drift.
 
 mod more;
 mod tracks;
@@ -8,7 +12,8 @@ use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::player::{SPEED_STEPS, TrackKind};
+use iris_core::locale::UiLocale;
+use iris_core::player::SPEED_STEPS;
 
 use super::WindowShell;
 use super::actions::{
@@ -16,7 +21,7 @@ use super::actions::{
     ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleLoop,
     ToggleMute, ToggleSlideshow, ToggleVFlip,
 };
-use super::controls::{DockOverflowControl, MAX_VISIBLE_TOOLBAR_BUTTONS};
+use super::controls::MAX_VISIBLE_TOOLBAR_BUTTONS;
 use super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::kit::modal::menu_divider;
 use super::kit::tip;
@@ -28,7 +33,8 @@ use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
-enum PopoverAction {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PopoverAction {
     ToggleSubtitles,
     SelectSubtitle(i64),
     LoadExternalSubtitle,
@@ -66,10 +72,193 @@ enum PopoverAction {
     SelectChapter(usize),
 }
 
-struct PopoverEntry {
-    label: SharedString,
-    action: PopoverAction,
-    scroll_child: Option<usize>,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PopoverEntry {
+    pub(super) label: SharedString,
+    pub(super) action: PopoverAction,
+    pub(super) scroll_child: Option<usize>,
+}
+
+pub(super) struct FixedAction<A> {
+    pub(super) label: SharedString,
+    pub(super) action: PopoverAction,
+    pub(super) row: A,
+}
+
+pub(super) enum ScrollNode<S, A> {
+    Static(S),
+    Action {
+        label: SharedString,
+        action: PopoverAction,
+        row: A,
+    },
+}
+
+pub(super) struct RenderAction<A> {
+    pub(super) label: SharedString,
+    pub(super) action: PopoverAction,
+    pub(super) kb_focused: bool,
+    pub(super) row: A,
+}
+
+pub(super) enum RenderScrollNode<S, A> {
+    Static(S),
+    Action(RenderAction<A>),
+}
+
+pub(super) struct PopoverRenderParts<S, A> {
+    pub(super) leading: Vec<RenderAction<A>>,
+    pub(super) scroll: Vec<RenderScrollNode<S, A>>,
+    pub(super) trailing: Vec<RenderAction<A>>,
+}
+
+/// Single source of truth for a popover's fixed actions, scrollable DOM children, and
+/// keyboard navigation entries.
+///
+/// Separate `S` (non-interactive static block) and `A` (interactive row) type parameters let the
+/// compiler statically enforce exhaustive matching with zero `unreachable!()` branches.
+/// Entry order is strictly `leading_fixed -> Action nodes in scroll_nodes -> trailing_fixed`,
+/// and every scrolled `Action` automatically receives `scroll_child = Some(dom_index)` matching
+/// its exact index in `scroll_nodes`.
+pub(super) struct PopoverModel<S, A> {
+    pub(super) leading_fixed: Vec<FixedAction<A>>,
+    pub(super) scroll_nodes: Vec<ScrollNode<S, A>>,
+    pub(super) trailing_fixed: Vec<FixedAction<A>>,
+}
+
+impl<S, A> PopoverModel<S, A> {
+    pub(super) fn scroll_only(scroll_nodes: Vec<ScrollNode<S, A>>) -> Self {
+        Self {
+            leading_fixed: Vec::new(),
+            scroll_nodes,
+            trailing_fixed: Vec::new(),
+        }
+    }
+
+    pub(super) fn entries(&self) -> Vec<PopoverEntry> {
+        let mut out = Vec::new();
+        for item in &self.leading_fixed {
+            out.push(PopoverEntry {
+                label: item.label.clone(),
+                action: item.action.clone(),
+                scroll_child: None,
+            });
+        }
+        for (dom_ix, node) in self.scroll_nodes.iter().enumerate() {
+            if let ScrollNode::Action { label, action, .. } = node {
+                out.push(PopoverEntry {
+                    label: label.clone(),
+                    action: action.clone(),
+                    scroll_child: Some(dom_ix),
+                });
+            }
+        }
+        for item in &self.trailing_fixed {
+            out.push(PopoverEntry {
+                label: item.label.clone(),
+                action: item.action.clone(),
+                scroll_child: None,
+            });
+        }
+        out
+    }
+
+    pub(super) fn entry_count(&self) -> usize {
+        self.leading_fixed.len()
+            + self
+                .scroll_nodes
+                .iter()
+                .filter(|node| matches!(node, ScrollNode::Action { .. }))
+                .count()
+            + self.trailing_fixed.len()
+    }
+
+    pub(super) fn into_render_parts(self, focused_ix: Option<usize>) -> PopoverRenderParts<S, A> {
+        let focused_ix = ListCursor::clamp(focused_ix, self.entry_count());
+        let mut next_ix = 0usize;
+        let mut take_focus = || {
+            let focused = focused_ix == Some(next_ix);
+            next_ix += 1;
+            focused
+        };
+        let leading = self
+            .leading_fixed
+            .into_iter()
+            .map(|item| RenderAction {
+                label: item.label,
+                action: item.action,
+                kb_focused: take_focus(),
+                row: item.row,
+            })
+            .collect();
+        let scroll = self
+            .scroll_nodes
+            .into_iter()
+            .map(|node| match node {
+                ScrollNode::Static(row) => RenderScrollNode::Static(row),
+                ScrollNode::Action { label, action, row } => {
+                    RenderScrollNode::Action(RenderAction {
+                        label,
+                        action,
+                        kb_focused: take_focus(),
+                        row,
+                    })
+                }
+            })
+            .collect();
+        let trailing = self
+            .trailing_fixed
+            .into_iter()
+            .map(|item| RenderAction {
+                label: item.label,
+                action: item.action,
+                kb_focused: take_focus(),
+                row: item.row,
+            })
+            .collect();
+        PopoverRenderParts {
+            leading,
+            scroll,
+            trailing,
+        }
+    }
+}
+
+enum NeverStatic {}
+
+struct SpeedRow {
+    index: usize,
+    active: bool,
+}
+
+enum VariantStatic {
+    Empty,
+}
+
+struct VariantRow {
+    index: usize,
+    active: bool,
+}
+
+enum PluginOverflowStatic {
+    Header(&'static str),
+    Divider,
+    ReadOnlyStatus {
+        plugin_id: String,
+        badge: iris_api::StatusBadge,
+    },
+    Empty,
+}
+
+enum PluginOverflowAction {
+    Toolbar {
+        plugin_id: String,
+        button: iris_api::ToolbarButton,
+    },
+    Status {
+        plugin_id: String,
+        badge: iris_api::StatusBadge,
+    },
 }
 
 pub(super) fn popover_header(
@@ -114,6 +303,159 @@ pub(super) fn popover_header(
         })
 }
 
+fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, SpeedRow> {
+    let current = m.playback_view().state().speed;
+    let nodes = SPEED_STEPS
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, speed)| ScrollNode::Action {
+            label: format!("{speed:.2}×").into(),
+            action: PopoverAction::SetSpeed(speed),
+            row: SpeedRow {
+                index,
+                active: (current - speed).abs() < 0.02,
+            },
+        })
+        .collect();
+    PopoverModel::scroll_only(nodes)
+}
+
+fn build_variants_model(m: &WindowShell) -> PopoverModel<VariantStatic, VariantRow> {
+    let (variants, active_var) = match m.plugins().active_stream_meta() {
+        Some(meta) => (meta.variants.clone(), meta.active_variant.clone()),
+        None => (Vec::new(), None),
+    };
+    if variants.is_empty() {
+        return PopoverModel::scroll_only(vec![ScrollNode::Static(VariantStatic::Empty)]);
+    }
+    let nodes = variants
+        .into_iter()
+        .enumerate()
+        .map(|(index, v)| {
+            let active = match active_var.as_deref() {
+                Some(cur) => cur == v.id,
+                None => index == 0,
+            };
+            ScrollNode::Action {
+                label: v.label.clone().into(),
+                action: PopoverAction::SelectVariant {
+                    id: v.id,
+                    label: v.label,
+                },
+                row: VariantRow { index, active },
+            }
+        })
+        .collect();
+    PopoverModel::scroll_only(nodes)
+}
+
+fn build_plugin_overflow_model_from_items(
+    toolbar_items: Vec<(String, iris_api::ToolbarButton)>,
+    status_items: Vec<(String, iris_api::StatusBadge)>,
+    loc: UiLocale,
+) -> (
+    &'static str,
+    PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
+) {
+    let has_tb = !toolbar_items.is_empty();
+    let has_st = !status_items.is_empty();
+    let has_both = has_tb && has_st;
+
+    let header_title = match (has_tb, has_st) {
+        (true, true) => loc.pick("更多插件操作与状态", "More Plugin Actions & Status"),
+        (false, true) => loc.pick("插件状态", "Plugin Status"),
+        _ => loc.pick("更多插件操作", "More Plugin Actions"),
+    };
+
+    let mut nodes: Vec<ScrollNode<PluginOverflowStatic, PluginOverflowAction>> = Vec::new();
+    if has_tb {
+        if has_both {
+            nodes.push(ScrollNode::Static(PluginOverflowStatic::Header(
+                loc.pick("工具栏操作", "Toolbar Actions"),
+            )));
+        }
+        for (plugin_id, button) in toolbar_items {
+            nodes.push(ScrollNode::Action {
+                label: button.label.clone().into(),
+                action: PopoverAction::PluginToolbar {
+                    plugin_id: plugin_id.clone(),
+                    action_id: button.action_id.clone(),
+                },
+                row: PluginOverflowAction::Toolbar { plugin_id, button },
+            });
+        }
+    }
+    if has_both {
+        nodes.push(ScrollNode::Static(PluginOverflowStatic::Divider));
+    }
+    if has_st {
+        if has_both {
+            nodes.push(ScrollNode::Static(PluginOverflowStatic::Header(
+                loc.pick("插件状态", "Plugin Status"),
+            )));
+        }
+        for (plugin_id, badge) in status_items {
+            if let Some(action_id) = badge.action_id.clone() {
+                nodes.push(ScrollNode::Action {
+                    label: badge.text.clone().into(),
+                    action: PopoverAction::PluginToolbar {
+                        plugin_id: plugin_id.clone(),
+                        action_id,
+                    },
+                    row: PluginOverflowAction::Status { plugin_id, badge },
+                });
+            } else {
+                nodes.push(ScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus {
+                    plugin_id,
+                    badge,
+                }));
+            }
+        }
+    }
+    if nodes.is_empty() {
+        nodes.push(ScrollNode::Static(PluginOverflowStatic::Empty));
+    }
+    (header_title, PopoverModel::scroll_only(nodes))
+}
+
+fn build_plugin_overflow_model(
+    m: &WindowShell,
+    window: &Window,
+) -> (
+    &'static str,
+    PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
+) {
+    let norm_w = m.plugin_slot_norm_width(Some(window));
+    let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
+    let st_limit = visible_status_badge_limit(norm_w);
+    let toolbar_items = m
+        .plugins()
+        .toolbar_buttons()
+        .into_iter()
+        .skip(tb_limit)
+        .map(|(pid, b)| (pid.to_string(), b.clone()))
+        .collect();
+    let status_items = m
+        .plugins()
+        .status_badges()
+        .into_iter()
+        .skip(st_limit)
+        .map(|(pid, b)| (pid.to_string(), b.clone()))
+        .collect();
+    build_plugin_overflow_model_from_items(toolbar_items, status_items, m.ui_locale())
+}
+
+fn kb_bar_from_model<S, A>(
+    focused_ix: Option<usize>,
+    model: &PopoverModel<S, A>,
+) -> Option<(usize, usize, SharedString)> {
+    focused_ix?;
+    let entries = model.entries();
+    ListCursor::clamp(focused_ix, entries.len())
+        .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
+}
+
 pub(super) fn render_popover(
     model: &Entity<WindowShell>,
     kind: PopoverKind,
@@ -124,6 +466,7 @@ pub(super) fn render_popover(
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
+    let focused_ix = m.overlays.popover_index;
 
     let base_pop_w: f32 = match kind {
         PopoverKind::Speed => 172.,
@@ -191,27 +534,53 @@ pub(super) fn render_popover(
         (bottom, base_max_h.min((vh - bottom - 8.).max(96.)))
     };
 
-    let content = match kind {
-        PopoverKind::Subtitles => tracks::render_sub_popover(model, t, cx).into_any_element(),
-        PopoverKind::Audio => tracks::render_audio_popover(model, t, cx).into_any_element(),
-        PopoverKind::Speed => render_speed_popover(model, t, cx).into_any_element(),
-        PopoverKind::More => more::render_more_popover(model, t, window, cx).into_any_element(),
-        PopoverKind::Variants => render_variants_popover(model, t, cx).into_any_element(),
-        PopoverKind::PluginOverflow => {
-            render_plugin_overflow_popover(model, t, window, cx).into_any_element()
+    let (content, kb_bar) = match kind {
+        PopoverKind::Subtitles => {
+            let sub_model = tracks::build_sub_model(m);
+            let kb = kb_bar_from_model(focused_ix, &sub_model);
+            (
+                tracks::render_sub_popover(model, sub_model, t, cx).into_any_element(),
+                kb,
+            )
         }
-    };
-
-    let kb_bar = if matches!(
-        kind,
-        PopoverKind::Speed | PopoverKind::Variants | PopoverKind::PluginOverflow
-    ) || m.overlays.popover_index.is_none()
-    {
-        None
-    } else {
-        let entries = m.popover_entries(kind, window);
-        ListCursor::clamp(m.overlays.popover_index, entries.len())
-            .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
+        PopoverKind::Audio => {
+            let audio_model = tracks::build_audio_model(m);
+            let kb = kb_bar_from_model(focused_ix, &audio_model);
+            (
+                tracks::render_audio_popover(model, audio_model, t, cx).into_any_element(),
+                kb,
+            )
+        }
+        PopoverKind::Speed => {
+            let speed_model = build_speed_model(m);
+            (
+                render_speed_popover(model, speed_model, t, cx).into_any_element(),
+                None,
+            )
+        }
+        PopoverKind::More => {
+            let (is_visual, more_model) = more::build_more_model(m, window);
+            let kb = kb_bar_from_model(focused_ix, &more_model);
+            (
+                more::render_more_popover(model, is_visual, more_model, t, cx).into_any_element(),
+                kb,
+            )
+        }
+        PopoverKind::Variants => {
+            let variants_model = build_variants_model(m);
+            (
+                render_variants_popover(model, variants_model, t, cx).into_any_element(),
+                None,
+            )
+        }
+        PopoverKind::PluginOverflow => {
+            let (header_title, overflow_model) = build_plugin_overflow_model(m, window);
+            (
+                render_plugin_overflow_popover(model, header_title, overflow_model, t, cx)
+                    .into_any_element(),
+                None,
+            )
+        }
     };
 
     let mut base = div()
@@ -314,426 +683,17 @@ impl WindowShell {
     }
 
     fn popover_entries(&self, kind: PopoverKind, window: &Window) -> Vec<PopoverEntry> {
-        let loc = self.ui_locale();
-        let mut out = Vec::new();
         match kind {
-            PopoverKind::Subtitles => {
-                let session = self.playback_view();
-                let visible = session.state().subs_visible;
-                out.push(PopoverEntry {
-                    label: if visible {
-                        loc.pick("隐藏字幕", "Hide Subtitles")
-                    } else {
-                        loc.pick("字幕已关闭", "Subtitles Off")
-                    }
-                    .into(),
-                    action: PopoverAction::ToggleSubtitles,
-                    scroll_child: None,
-                });
-                for (i, tr) in session.tracks_of(TrackKind::Sub).into_iter().enumerate() {
-                    out.push(PopoverEntry {
-                        label: super::strings::chrome::track_label(loc, tr).into(),
-                        action: PopoverAction::SelectSubtitle(tr.id),
-                        scroll_child: Some(i),
-                    });
-                }
-                out.push(PopoverEntry {
-                    label: loc
-                        .pick("+ 加载外挂字幕…", "+ Load External Subtitle…")
-                        .into(),
-                    action: PopoverAction::LoadExternalSubtitle,
-                    scroll_child: None,
-                });
-            }
-            PopoverKind::Audio => {
-                let session = self.playback_view();
-                let tracks = session.tracks_of(TrackKind::Audio);
-                let track_slots = tracks.len().max(1);
-                for (i, tr) in tracks.into_iter().enumerate() {
-                    out.push(PopoverEntry {
-                        label: super::strings::chrome::track_label(loc, tr).into(),
-                        action: PopoverAction::SelectAudioTrack(tr.id),
-                        scroll_child: Some(i),
-                    });
-                }
-                // Direct children in `#audio-popover-scroll`: track rows (or empty placeholder),
-                // then Channels/EQ block (+0), Output Device header (+1), then device rows (+2..).
-                for (i, dev) in self.playback().audio_devices().iter().enumerate() {
-                    let label = super::strings::chrome::audio_device_label(loc, dev, false);
-                    out.push(PopoverEntry {
-                        label: label.clone().into(),
-                        action: PopoverAction::SelectAudioDevice {
-                            name: dev.name.clone(),
-                            osd_label: label,
-                        },
-                        scroll_child: Some(track_slots + 2 + i),
-                    });
-                }
-            }
-            PopoverKind::Speed => {
-                for (i, &speed) in SPEED_STEPS.iter().enumerate() {
-                    out.push(PopoverEntry {
-                        label: format!("{speed:.2}×").into(),
-                        action: PopoverAction::SetSpeed(speed),
-                        scroll_child: Some(i),
-                    });
-                }
-            }
-            PopoverKind::Variants => {
-                if let Some(meta) = self.plugins().active_stream_meta() {
-                    for (i, v) in meta.variants.iter().enumerate() {
-                        out.push(PopoverEntry {
-                            label: v.label.clone().into(),
-                            action: PopoverAction::SelectVariant {
-                                id: v.id.clone(),
-                                label: v.label.clone(),
-                            },
-                            scroll_child: Some(i),
-                        });
-                    }
-                }
-            }
-            PopoverKind::PluginOverflow => {
-                let norm_w = self.plugin_slot_norm_width(Some(window));
-                let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
-                let st_limit = visible_status_badge_limit(norm_w);
-                let overflow_tb: Vec<_> = self
-                    .plugins()
-                    .toolbar_buttons()
-                    .into_iter()
-                    .skip(tb_limit)
-                    .collect();
-                let overflow_st: Vec<_> = self
-                    .plugins()
-                    .status_badges()
-                    .into_iter()
-                    .skip(st_limit)
-                    .collect();
-                let st_actionable: Vec<bool> = overflow_st
-                    .iter()
-                    .map(|(_, b)| b.action_id.is_some())
-                    .collect();
-                let (tb_indices, st_indices) =
-                    plugin_overflow_scroll_indices(overflow_tb.len(), &st_actionable);
-                for ((pid, btn), scroll_ix) in overflow_tb.into_iter().zip(tb_indices) {
-                    out.push(PopoverEntry {
-                        label: btn.label.clone().into(),
-                        action: PopoverAction::PluginToolbar {
-                            plugin_id: pid.to_string(),
-                            action_id: btn.action_id.clone(),
-                        },
-                        scroll_child: Some(scroll_ix),
-                    });
-                }
-                for ((pid, badge), scroll_ix) in overflow_st.into_iter().zip(st_indices) {
-                    if let (Some(act), Some(child_ix)) = (badge.action_id.as_ref(), scroll_ix) {
-                        out.push(PopoverEntry {
-                            label: badge.text.clone().into(),
-                            action: PopoverAction::PluginToolbar {
-                                plugin_id: pid.to_string(),
-                                action_id: act.clone(),
-                            },
-                            scroll_child: Some(child_ix),
-                        });
-                    }
-                }
-            }
-            PopoverKind::More => {
-                let session = self.playback_view();
-                let state = session.state();
-                let layout = more::compute_more_layout(self, window);
-                let mut child_ix = 0usize;
-
-                if layout.has_overflow_rows {
-                    // Header child
-                    child_ix += 1;
-                    let is_fav = session
-                        .current_media_uri()
-                        .is_some_and(|u| self.catalog().store().is_favorite(&u));
-                    for &ctrl in &layout.overflow {
-                        match ctrl {
-                            DockOverflowControl::Subtitles => {
-                                out.push(PopoverEntry {
-                                    label: loc.pick("字幕与时间偏移…", "Subtitles & Delay…").into(),
-                                    action: PopoverAction::OpenPopover(PopoverKind::Subtitles),
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::AudioTrack => {
-                                out.push(PopoverEntry {
-                                    label: loc
-                                        .pick("音轨与输出设备…", "Audio Tracks & Output…")
-                                        .into(),
-                                    action: PopoverAction::OpenPopover(PopoverKind::Audio),
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::Speed => {
-                                out.push(PopoverEntry {
-                                    label: format!(
-                                        "{} ({:.2}×)…",
-                                        loc.pick("播放速度", "Playback Speed"),
-                                        state.speed
-                                    )
-                                    .into(),
-                                    action: PopoverAction::OpenPopover(PopoverKind::Speed),
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::StreamVariant => {
-                                if let Some(var_label) = more::active_stream_variant_label(self) {
-                                    out.push(PopoverEntry {
-                                        label: format!(
-                                            "{} ({var_label})…",
-                                            loc.pick("清晰度", "Quality")
-                                        )
-                                        .into(),
-                                        action: PopoverAction::OpenPopover(PopoverKind::Variants),
-                                        scroll_child: Some(child_ix),
-                                    });
-                                    child_ix += 1;
-                                }
-                            }
-                            DockOverflowControl::Volume => {
-                                let silent = state.muted || state.volume <= 0.5;
-                                out.push(PopoverEntry {
-                                    label: if silent {
-                                        loc.pick("取消静音", "Unmute")
-                                    } else {
-                                        loc.pick("静音", "Mute")
-                                    }
-                                    .into(),
-                                    action: PopoverAction::ToggleMute,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::Loop => {
-                                out.push(PopoverEntry {
-                                    label: if state.loop_file {
-                                        loc.pick("关闭单曲循环", "Disable Loop")
-                                    } else {
-                                        loc.pick("单曲循环", "Loop")
-                                    }
-                                    .into(),
-                                    action: PopoverAction::ToggleLoop,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::Favorite => {
-                                out.push(PopoverEntry {
-                                    label: if is_fav {
-                                        loc.pick("取消收藏", "Remove Favorite")
-                                    } else {
-                                        loc.pick("收藏", "Favorite")
-                                    }
-                                    .into(),
-                                    action: PopoverAction::ToggleFavorite,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::MediaInfo => {
-                                out.push(PopoverEntry {
-                                    label: super::strings::chrome::media_info_label(loc).into(),
-                                    action: PopoverAction::ToggleInfo,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::PluginToolbar => {
-                                for (pid, btn) in self.plugins().toolbar_buttons() {
-                                    out.push(PopoverEntry {
-                                        label: btn.label.clone().into(),
-                                        action: PopoverAction::PluginToolbar {
-                                            plugin_id: pid.to_string(),
-                                            action_id: btn.action_id.clone(),
-                                        },
-                                        scroll_child: Some(child_ix),
-                                    });
-                                    child_ix += 1;
-                                }
-                            }
-                            DockOverflowControl::PhotoFit => {
-                                out.push(PopoverEntry {
-                                    label: loc.pick("适应窗口", "Fit to Window").into(),
-                                    action: PopoverAction::FitImage,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::PhotoActualSize => {
-                                out.push(PopoverEntry {
-                                    label: loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
-                                    action: PopoverAction::ToggleImageSize,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::PhotoRotateCw => {
-                                out.push(PopoverEntry {
-                                    label: super::strings::actions::action_title(loc, "rotate_cw")
-                                        .into(),
-                                    action: PopoverAction::RotateCw,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::PhotoFlipH => {
-                                out.push(PopoverEntry {
-                                    label: super::strings::actions::action_title(
-                                        loc,
-                                        "toggle_hflip",
-                                    )
-                                    .into(),
-                                    action: PopoverAction::ToggleHFlip,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                            DockOverflowControl::PhotoFilmstrip => {
-                                let on = self.settings().photo_filmstrip;
-                                out.push(PopoverEntry {
-                                    label: if on {
-                                        loc.pick("隐藏缩略图条", "Hide Filmstrip")
-                                    } else {
-                                        loc.pick("显示缩略图条", "Show Filmstrip")
-                                    }
-                                    .into(),
-                                    action: PopoverAction::ToggleFilmstrip,
-                                    scroll_child: Some(child_ix),
-                                });
-                                child_ix += 1;
-                            }
-                        }
-                    }
-                    // Trailing divider child
-                    child_ix += 1;
-                }
-
-                if layout.is_video {
-                    // Aspect / Deinterlace block
-                    child_ix += 1;
-                }
-                if layout.is_photo {
-                    // Slideshow header child
-                    child_ix += 1;
-                    let active = self.catalog_ui.slideshow.is_active();
-                    out.push(PopoverEntry {
-                        label: if active {
-                            loc.pick("暂停幻灯片", "Pause Slideshow")
-                        } else {
-                            loc.pick("开始幻灯片", "Start Slideshow")
-                        }
-                        .into(),
-                        action: PopoverAction::ToggleSlideshow,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                    // Slideshow interval block
-                    child_ix += 1;
-                }
-                if layout.is_visual {
-                    // Video EQ block
-                    child_ix += 1;
-                }
-                if layout.show_lower_rot {
-                    out.push(PopoverEntry {
-                        label: super::strings::actions::action_title(loc, "rotate_cw").into(),
-                        action: PopoverAction::RotateCw,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                }
-                if layout.show_lower_hflip {
-                    out.push(PopoverEntry {
-                        label: super::strings::actions::action_title(loc, "toggle_hflip").into(),
-                        action: PopoverAction::ToggleHFlip,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                }
-                if layout.show_lower_vflip {
-                    out.push(PopoverEntry {
-                        label: super::strings::actions::action_title(loc, "toggle_vflip").into(),
-                        action: PopoverAction::ToggleVFlip,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                }
-                if layout.can_jump_time {
-                    out.push(PopoverEntry {
-                        label: super::strings::actions::action_title(loc, "jump_to_time").into(),
-                        action: PopoverAction::JumpToTime,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                    out.push(PopoverEntry {
-                        label: super::strings::actions::action_title(loc, "add_time_marker").into(),
-                        action: PopoverAction::AddTimeMarker,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                    let ab_both = state.ab_start.is_some() && state.ab_end.is_some();
-                    out.push(PopoverEntry {
-                        label: more::ab_loop_primary_label(loc, state.ab_start, state.ab_end)
-                            .into(),
-                        action: if ab_both {
-                            PopoverAction::ClearAbLoop
-                        } else {
-                            PopoverAction::CycleAbLoop
-                        },
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                    if state.ab_start.is_some() && state.ab_end.is_none() {
-                        out.push(PopoverEntry {
-                            label: super::strings::actions::action_title(loc, "clear_ab_loop")
-                                .into(),
-                            action: PopoverAction::ClearAbLoop,
-                            scroll_child: Some(child_ix),
-                        });
-                        child_ix += 1;
-                    }
-                }
-                if layout.show_lower_shot {
-                    out.push(PopoverEntry {
-                        label: super::strings::actions::action_title(loc, "take_screenshot").into(),
-                        action: PopoverAction::TakeScreenshot,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                }
-                if layout.show_lower_info {
-                    out.push(PopoverEntry {
-                        label: super::strings::chrome::media_info_label(loc).into(),
-                        action: PopoverAction::ToggleInfo,
-                        scroll_child: Some(child_ix),
-                    });
-                    child_ix += 1;
-                }
-                if !state.chapters.is_empty() {
-                    // Chapters header child
-                    child_ix += 1;
-                    for (i, ch) in state.chapters.iter().enumerate() {
-                        out.push(PopoverEntry {
-                            label: super::strings::chrome::chapter_title(loc, i, &ch.title).into(),
-                            action: PopoverAction::SelectChapter(i),
-                            scroll_child: Some(child_ix),
-                        });
-                        child_ix += 1;
-                    }
-                }
-            }
+            PopoverKind::Subtitles => tracks::build_sub_model(self).entries(),
+            PopoverKind::Audio => tracks::build_audio_model(self).entries(),
+            PopoverKind::Speed => build_speed_model(self).entries(),
+            PopoverKind::Variants => build_variants_model(self).entries(),
+            PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window).1.entries(),
+            PopoverKind::More => more::build_more_model(self, window).1.entries(),
         }
-        out
     }
 
-    fn execute_popover_action(
+    pub(super) fn execute_popover_action(
         &mut self,
         action: PopoverAction,
         window: &mut Window,
@@ -903,31 +863,35 @@ impl WindowShell {
     }
 }
 
-fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> impl IntoElement {
+fn render_speed_popover(
+    model: &Entity<WindowShell>,
+    speed_model: PopoverModel<NeverStatic, SpeedRow>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let current = m.playback_view().state().speed;
     let focused_ix = m.overlays.popover_index;
     let speed_hint = m.paired_key_hint("speed_down", "speed_up");
-    let rows = SPEED_STEPS.iter().copied().enumerate().map(|(i, speed)| {
-        let active = (current - speed).abs() < 0.02;
-        let kb_focus = focused_ix == Some(i);
-        select_row(
-            ("speed-opt", i),
-            format!("{speed:.2}×"),
-            None,
-            active,
-            kb_focus,
-            true,
-            t,
-            cx,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            let out = this.app.playback_mut().set_speed(speed);
-            this.dismiss_popover(cx);
-            this.apply_playback_action(out, cx);
-            this.notify_ui(cx);
-        }))
+    let scroll_nodes = speed_model.into_render_parts(focused_ix).scroll;
+    let rows = scroll_nodes.into_iter().map(|node| match node {
+        RenderScrollNode::Action(item) => {
+            let action = item.action;
+            select_row(
+                ("speed-opt", item.row.index),
+                item.label,
+                None,
+                item.row.active,
+                item.kb_focused,
+                true,
+                t,
+                cx,
+            )
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.execute_popover_action(action.clone(), w, cx);
+            }))
+        }
+        RenderScrollNode::Static(never) => match never {},
     });
 
     div()
@@ -959,43 +923,46 @@ fn render_speed_popover(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -
 
 fn render_variants_popover(
     model: &Entity<WindowShell>,
+    variants_model: PopoverModel<VariantStatic, VariantRow>,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let (variants, active_var) = match m.plugins().active_stream_meta() {
-        Some(meta) => (meta.variants.clone(), meta.active_variant.clone()),
-        None => (Vec::new(), None),
-    };
-    let has_variants = !variants.is_empty();
-
     let focused_ix = m.overlays.popover_index;
-    let rows = variants.into_iter().enumerate().map(|(i, v)| {
-        let active = match active_var.as_deref() {
-            Some(cur) => cur == v.id,
-            None => i == 0,
-        };
-        let kb_focus = focused_ix == Some(i);
-        let vid = v.id.clone();
-        let vlabel = v.label.clone();
-        select_row(
-            ("variant-opt", i),
-            vlabel.clone(),
-            None,
-            active,
-            kb_focus,
-            true,
-            t,
-            cx,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            let loc = this.ui_locale();
-            this.switch_stream_variant(&vid, cx);
-            this.show_osd(format!("{} · {vlabel}", loc.pick("清晰度", "Quality")), cx);
-            this.notify_ui(cx);
-        }))
-    });
+    let scroll_nodes = variants_model.into_render_parts(focused_ix).scroll;
+    let rows: Vec<AnyElement> = scroll_nodes
+        .into_iter()
+        .map(|node| match node {
+            RenderScrollNode::Action(item) => {
+                let action = item.action;
+                select_row(
+                    ("variant-opt", item.row.index),
+                    item.label,
+                    None,
+                    item.row.active,
+                    item.kb_focused,
+                    true,
+                    t,
+                    cx,
+                )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.execute_popover_action(action.clone(), w, cx);
+                }))
+                .into_any_element()
+            }
+            RenderScrollNode::Static(VariantStatic::Empty) => div()
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(loc.pick(
+                    "当前流没有可切换的清晰度档位",
+                    "No switchable quality variants for this stream",
+                ))
+                .into_any_element(),
+        })
+        .collect();
 
     div()
         .w_full()
@@ -1021,53 +988,8 @@ fn render_variants_popover(
                 .py(px(4.))
                 .flex()
                 .flex_col()
-                .children(rows)
-                .when(!has_variants, |d| {
-                    d.child(
-                        div()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .text_size(t.text_sm)
-                            .text_color(t.text_faint)
-                            .child(loc.pick(
-                                "当前流没有可切换的清晰度档位",
-                                "No switchable quality variants for this stream",
-                            )),
-                    )
-                }),
+                .children(rows),
         )
-}
-
-fn plugin_overflow_scroll_indices(
-    toolbar_count: usize,
-    status_actionable: &[bool],
-) -> (Vec<usize>, Vec<Option<usize>>) {
-    let has_both = toolbar_count > 0 && !status_actionable.is_empty();
-    let mut child_ix = 0usize;
-    let mut tb_indices = Vec::with_capacity(toolbar_count);
-    if toolbar_count > 0 {
-        if has_both {
-            child_ix += 1;
-        }
-        for _ in 0..toolbar_count {
-            tb_indices.push(child_ix);
-            child_ix += 1;
-        }
-    }
-    if has_both {
-        child_ix += 1;
-    }
-    let mut st_indices = Vec::with_capacity(status_actionable.len());
-    if !status_actionable.is_empty() {
-        if has_both {
-            child_ix += 1;
-        }
-        for &actionable in status_actionable {
-            st_indices.push(actionable.then_some(child_ix));
-            child_ix += 1;
-        }
-    }
-    (tb_indices, st_indices)
 }
 
 fn plugin_overflow_section_header(title: &'static str, t: ThemeTokens) -> AnyElement {
@@ -1084,175 +1006,151 @@ fn plugin_overflow_section_header(title: &'static str, t: ThemeTokens) -> AnyEle
 
 fn render_plugin_overflow_popover(
     model: &Entity<WindowShell>,
+    header_title: &'static str,
+    overflow_model: PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
     t: ThemeTokens,
-    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
-    let norm_w = m.plugin_slot_norm_width(Some(window));
-    let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
-    let st_limit = visible_status_badge_limit(norm_w);
-    let toolbar_items: Vec<(String, iris_api::ToolbarButton)> = m
-        .plugins()
-        .toolbar_buttons()
-        .into_iter()
-        .skip(tb_limit)
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
-    let status_items: Vec<(String, iris_api::StatusBadge)> = m
-        .plugins()
-        .status_badges()
-        .into_iter()
-        .skip(st_limit)
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
-    let has_tb = !toolbar_items.is_empty();
-    let has_st = !status_items.is_empty();
-    let has_both = has_tb && has_st;
+    let scroll_nodes = overflow_model.into_render_parts(focused_ix).scroll;
 
-    let header_title = match (has_tb, has_st) {
-        (true, true) => loc.pick("更多插件操作与状态", "More Plugin Actions & Status"),
-        (false, true) => loc.pick("插件状态", "Plugin Status"),
-        _ => loc.pick("更多插件操作", "More Plugin Actions"),
+    let render_status_base = |pid: &str, badge: &iris_api::StatusBadge| {
+        let custom_col = badge
+            .color
+            .as_ref()
+            .map(|c| resolve_overlay_color(c, 1.0, t));
+        let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
+        let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
+        let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
+            format!(
+                "{} · {} ({pid})",
+                loc.pick("插件状态", "Plugin Status"),
+                badge.text
+            )
+        });
+        let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
+        div()
+            .id(stable_id)
+            .h(t.row_h)
+            .w_full()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(t.radius_sm)
+            .font_family(mono_font.clone())
+            .text_size(t.text_sm)
+            .text_color(text_col)
+            .tooltip(tip(tip_str, None))
+            .child(div().flex_none().size(px(6.)).bg(dot_col))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .child(badge.text.clone()),
+            )
     };
 
-    let mut children: Vec<AnyElement> = Vec::new();
-    let mut entry_ix = 0usize;
-
-    if has_tb {
-        if has_both {
-            children.push(plugin_overflow_section_header(
-                loc.pick("工具栏操作", "Toolbar Actions"),
-                t,
-            ));
-        }
-        for (pid, btn) in toolbar_items {
-            let kb_focused = focused_ix == Some(entry_ix);
-            entry_ix += 1;
-            let active_accent = btn.active || btn.accent;
-            let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-            let text_col = custom_col.unwrap_or(if active_accent { t.accent } else { t.text });
-            let icon_col = custom_col.unwrap_or(if active_accent { t.accent } else { t.text_dim });
-            let icon_path = btn
-                .icon
-                .as_deref()
-                .and_then(crate::assets::custom_icon_path)
-                .unwrap_or_else(|| crate::assets::icon_path(Icon::Puzzle));
-            let stable_id = SharedString::from(format!("plugin-tb-ov:{pid}:{}", btn.id));
-            let act = btn.action_id;
-            let row = with_kb_focus_ring(
-                div()
-                    .id(stable_id)
-                    .h(t.row_h)
-                    .w_full()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .rounded(t.radius_sm)
-                    .cursor_pointer()
-                    .text_size(t.text_md)
-                    .text_color(text_col)
-                    .hover(|s| s.bg(t.hover))
-                    .active(|s| s.bg(t.selected))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when_some(btn.tooltip.filter(|s| !s.is_empty()), |d, tip_str| {
-                        d.tooltip(tip(tip_str, None))
-                    })
-                    .child(plugin_icon_svg(icon_path, 14., icon_col))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .line_clamp(1)
-                            .text_ellipsis()
-                            .child(btn.label),
-                    ),
-                kb_focused,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.dismiss_popover(cx);
-                this.invoke_plugin_action(&pid, &act, w, cx);
-            }));
-            children.push(row.into_any_element());
-        }
-    }
-
-    if has_both {
-        children.push(menu_divider(t).into_any_element());
-    }
-
-    if has_st {
-        if has_both {
-            children.push(plugin_overflow_section_header(
-                loc.pick("插件状态", "Plugin Status"),
-                t,
-            ));
-        }
-        for (pid, badge) in status_items {
-            let custom_col = badge
-                .color
-                .as_ref()
-                .map(|c| resolve_overlay_color(c, 1.0, t));
-            let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
-            let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
-            let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
-                format!(
-                    "{} · {} ({pid})",
-                    loc.pick("插件状态", "Plugin Status"),
-                    badge.text
-                )
-            });
-            let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
-            let base = div()
-                .id(stable_id)
-                .h(t.row_h)
-                .w_full()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(t.radius_sm)
-                .font_family(mono_font.clone())
-                .text_size(t.text_sm)
-                .text_color(text_col)
-                .tooltip(tip(tip_str, None))
-                .child(div().flex_none().size(px(6.)).bg(dot_col))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(badge.text),
-                );
-            if let Some(act) = badge.action_id {
-                let kb_focused = focused_ix == Some(entry_ix);
-                entry_ix += 1;
-                let row = with_kb_focus_ring(
-                    base.cursor_pointer()
-                        .hover(|s| s.bg(t.hover))
-                        .active(|s| s.bg(t.selected))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                    kb_focused,
-                    t,
-                )
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.dismiss_popover(cx);
-                    this.invoke_plugin_action(&pid, &act, w, cx);
-                }));
-                children.push(row.into_any_element());
-            } else {
-                children.push(base.cursor_default().into_any_element());
+    let children: Vec<AnyElement> = scroll_nodes
+        .into_iter()
+        .map(|node| match node {
+            RenderScrollNode::Static(PluginOverflowStatic::Header(title)) => {
+                plugin_overflow_section_header(title, t)
             }
-        }
-    }
-
-    let empty = children.is_empty();
+            RenderScrollNode::Static(PluginOverflowStatic::Divider) => {
+                menu_divider(t).into_any_element()
+            }
+            RenderScrollNode::Static(PluginOverflowStatic::Empty) => div()
+                .px(px(8.))
+                .py(px(8.))
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(loc.pick("没有更多插件项", "No overflow plugin items"))
+                .into_any_element(),
+            RenderScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus { plugin_id, badge }) => {
+                render_status_base(&plugin_id, &badge)
+                    .cursor_default()
+                    .into_any_element()
+            }
+            RenderScrollNode::Action(item) => {
+                let action = item.action;
+                match item.row {
+                    PluginOverflowAction::Toolbar { plugin_id, button } => {
+                        let active_accent = button.active || button.accent;
+                        let custom_col = button
+                            .color
+                            .as_ref()
+                            .map(|c| resolve_overlay_color(c, 1.0, t));
+                        let text_col =
+                            custom_col.unwrap_or(if active_accent { t.accent } else { t.text });
+                        let icon_col =
+                            custom_col.unwrap_or(if active_accent { t.accent } else { t.text_dim });
+                        let icon_path = button
+                            .icon
+                            .as_deref()
+                            .and_then(crate::assets::custom_icon_path)
+                            .unwrap_or_else(|| crate::assets::icon_path(Icon::Puzzle));
+                        let stable_id =
+                            SharedString::from(format!("plugin-tb-ov:{plugin_id}:{}", button.id));
+                        with_kb_focus_ring(
+                            div()
+                                .id(stable_id)
+                                .h(t.row_h)
+                                .w_full()
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .rounded(t.radius_sm)
+                                .cursor_pointer()
+                                .text_size(t.text_md)
+                                .text_color(text_col)
+                                .hover(|s| s.bg(t.hover))
+                                .active(|s| s.bg(t.selected))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when_some(
+                                    button.tooltip.filter(|s| !s.is_empty()),
+                                    |d, tip_str| d.tooltip(tip(tip_str, None)),
+                                )
+                                .child(plugin_icon_svg(icon_path, 14., icon_col))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .child(item.label),
+                                ),
+                            item.kb_focused,
+                            t,
+                        )
+                        .on_click(model_listener(model, move |this, _, w, cx| {
+                            this.execute_popover_action(action.clone(), w, cx);
+                        }))
+                        .into_any_element()
+                    }
+                    PluginOverflowAction::Status { plugin_id, badge } => with_kb_focus_ring(
+                        render_status_base(&plugin_id, &badge)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.hover))
+                            .active(|s| s.bg(t.selected))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                        item.kb_focused,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.execute_popover_action(action.clone(), w, cx);
+                    }))
+                    .into_any_element(),
+                }
+            }
+        })
+        .collect();
 
     div()
         .w_full()
@@ -1272,43 +1170,158 @@ fn render_plugin_overflow_popover(
                 .p(px(4.))
                 .flex()
                 .flex_col()
-                .children(children)
-                .when(empty, |d| {
-                    d.child(
-                        div()
-                            .px(px(8.))
-                            .py(px(8.))
-                            .text_size(t.text_sm)
-                            .text_color(t.text_faint)
-                            .child(loc.pick("没有更多插件项", "No overflow plugin items")),
-                    )
-                }),
+                .children(children),
         )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::plugin_overflow_scroll_indices;
+    use iris_api::{StatusBadge, ToolbarButton};
+    use iris_core::locale::UiLocale;
+
+    use super::{
+        FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode,
+        build_plugin_overflow_model_from_items,
+    };
+
+    fn dummy_button(id: &str) -> (String, ToolbarButton) {
+        (
+            "demo.plugin".into(),
+            ToolbarButton {
+                id: id.into(),
+                label: id.into(),
+                icon: None,
+                tooltip: None,
+                action_id: format!("act:{id}"),
+                active: false,
+                accent: false,
+                color: None,
+            },
+        )
+    }
+
+    fn dummy_badge(id: &str, actionable: bool) -> (String, StatusBadge) {
+        (
+            "demo.plugin".into(),
+            StatusBadge {
+                id: id.into(),
+                text: id.into(),
+                tooltip: None,
+                accent: false,
+                color: None,
+                action_id: actionable.then(|| format!("st:{id}")),
+            },
+        )
+    }
 
     #[test]
-    fn plugin_overflow_scroll_indices_align_with_direct_dom_children() {
+    fn popover_model_derives_consistent_entries_scroll_indices_and_focus_flags() {
+        let model = PopoverModel {
+            leading_fixed: vec![FixedAction {
+                label: "toggle".into(),
+                action: PopoverAction::ToggleSubtitles,
+                row: "leading",
+            }],
+            scroll_nodes: vec![
+                ScrollNode::Static("header"),
+                ScrollNode::Action {
+                    label: "track-1".into(),
+                    action: PopoverAction::SelectSubtitle(1),
+                    row: "t1",
+                },
+                ScrollNode::Static("divider"),
+                ScrollNode::Action {
+                    label: "track-2".into(),
+                    action: PopoverAction::SelectSubtitle(2),
+                    row: "t2",
+                },
+            ],
+            trailing_fixed: vec![FixedAction {
+                label: "load".into(),
+                action: PopoverAction::LoadExternalSubtitle,
+                row: "trailing",
+            }],
+        };
+
+        let entries = model.entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].scroll_child, None);
+        assert_eq!(entries[1].scroll_child, Some(1));
+        assert_eq!(entries[2].scroll_child, Some(3));
+        assert_eq!(entries[3].scroll_child, None);
+
+        let parts = model.into_render_parts(Some(2));
+        let (leading, scroll, trailing) = (parts.leading, parts.scroll, parts.trailing);
+        assert!(!leading[0].kb_focused);
+        assert!(matches!(scroll[0], RenderScrollNode::Static("header")));
+        assert!(matches!(&scroll[1], RenderScrollNode::Action(a) if !a.kb_focused));
+        assert!(matches!(scroll[2], RenderScrollNode::Static("divider")));
+        assert!(matches!(&scroll[3], RenderScrollNode::Action(a) if a.kb_focused));
+        assert!(!trailing[0].kb_focused);
+
+        // Out-of-range focus (e.g. after dynamic track/item shrink) clamps to the last action row.
+        let clamped_model = PopoverModel {
+            leading_fixed: vec![FixedAction {
+                label: "toggle".into(),
+                action: PopoverAction::ToggleSubtitles,
+                row: "leading",
+            }],
+            scroll_nodes: vec![ScrollNode::Static("header")],
+            trailing_fixed: vec![FixedAction {
+                label: "load".into(),
+                action: PopoverAction::LoadExternalSubtitle,
+                row: "trailing",
+            }],
+        };
+        let clamped = clamped_model.into_render_parts(Some(99));
+        assert!(!clamped.leading[0].kb_focused);
+        assert!(clamped.trailing[0].kb_focused);
+    }
+
+    #[test]
+    fn plugin_overflow_model_aligns_scroll_indices_with_direct_dom_children() {
         // Toolbar only: direct children 0..3.
-        assert_eq!(
-            plugin_overflow_scroll_indices(3, &[]),
-            (vec![0, 1, 2], vec![])
+        let (_, m) = build_plugin_overflow_model_from_items(
+            vec![dummy_button("a"), dummy_button("b"), dummy_button("c")],
+            Vec::new(),
+            UiLocale::En,
         );
+        let scroll_ix: Vec<Option<usize>> =
+            m.entries().into_iter().map(|e| e.scroll_child).collect();
+        assert_eq!(scroll_ix, vec![Some(0), Some(1), Some(2)]);
+
         // Statuses only (mixed clickable & read-only): children 0, 1, 2 -> actionable at 0 and 2.
-        assert_eq!(
-            plugin_overflow_scroll_indices(0, &[true, false, true]),
-            (vec![], vec![Some(0), None, Some(2)])
+        let (_, m) = build_plugin_overflow_model_from_items(
+            Vec::new(),
+            vec![
+                dummy_badge("s0", true),
+                dummy_badge("s1", false),
+                dummy_badge("s2", true),
+            ],
+            UiLocale::En,
         );
+        let scroll_ix: Vec<Option<usize>> =
+            m.entries().into_iter().map(|e| e.scroll_child).collect();
+        assert_eq!(scroll_ix, vec![Some(0), Some(2)]);
+
         // Both toolbar (2) and statuses (3):
         // 0: Toolbar header, 1..=2: toolbar rows, 3: divider, 4: Status header, 5..=7: status rows.
-        assert_eq!(
-            plugin_overflow_scroll_indices(2, &[false, true, true]),
-            (vec![1, 2], vec![None, Some(6), Some(7)])
+        let (_, m) = build_plugin_overflow_model_from_items(
+            vec![dummy_button("t0"), dummy_button("t1")],
+            vec![
+                dummy_badge("s0", false),
+                dummy_badge("s1", true),
+                dummy_badge("s2", true),
+            ],
+            UiLocale::En,
         );
-        // Empty.
-        assert_eq!(plugin_overflow_scroll_indices(0, &[]), (vec![], vec![]));
+        let scroll_ix: Vec<Option<usize>> =
+            m.entries().into_iter().map(|e| e.scroll_child).collect();
+        assert_eq!(scroll_ix, vec![Some(1), Some(2), Some(6), Some(7)]);
+
+        // Empty: static placeholder produces zero keyboard entries.
+        let (_, m) = build_plugin_overflow_model_from_items(Vec::new(), Vec::new(), UiLocale::En);
+        assert!(m.entries().is_empty());
+        assert_eq!(m.scroll_nodes.len(), 1);
     }
 }

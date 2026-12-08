@@ -69,7 +69,7 @@ impl WindowShell {
     }
 
     pub(super) fn sidebar_is_visible(&self) -> bool {
-        if self.chrome.fullscreen {
+        if self.is_fullscreen() {
             self.overlays.dir_popup.is_open()
         } else {
             self.settings().directory_open
@@ -124,11 +124,10 @@ impl WindowShell {
             let _ = cx.default_global::<InlineSvgCache>();
         }
         if d.close_overlays {
-            self.close_app_menu();
             self.overlays.close_all();
         }
         if self.has_host_consent() || self.plugins().active_modal().is_some() {
-            self.close_app_menu();
+            self.overlays.close_app_menu();
         }
         let clear_slider_drag = should_clear_slider_drag(
             self.plugin_ui.active_slider_drag.as_deref(),
@@ -152,6 +151,7 @@ impl WindowShell {
         }
         if d.theme_changed {
             self.sync_theme_tokens(cx);
+            self.reconcile_app_menu();
             self.sync_viewport_effects(cx);
         }
         if d.favorites_changed {
@@ -191,7 +191,7 @@ impl WindowShell {
                         self.app.set_sidebar_mode(mode);
                     }
                     if open == Some(false) {
-                        if self.chrome.fullscreen {
+                        if self.is_fullscreen() {
                             self.overlays.dir_popup = DirectoryPopup::Hidden;
                         } else if let Some(wb) =
                             self.app.workbench_mut().set_docked_directory_open(false)
@@ -199,7 +199,7 @@ impl WindowShell {
                             self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
                         }
                     } else if open == Some(true) || mode.is_some() {
-                        if self.chrome.fullscreen {
+                        if self.is_fullscreen() {
                             self.overlays.dir_popup = DirectoryPopup::Manual;
                             self.wake_cursor(cx);
                         } else if let Some(wb) =
@@ -457,7 +457,7 @@ impl WindowShell {
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
         if self.has_host_consent() {
-            self.close_app_menu();
+            self.overlays.close_app_menu();
             self.text_inputs.active_form_key = None;
             if !self.focus.is_focused(window) {
                 self.focus.focus(window);
@@ -468,7 +468,6 @@ impl WindowShell {
             return;
         }
         if self.app.plugins().active_modal().is_some() {
-            self.close_app_menu();
             self.overlays.close_all();
         }
         let modal = self.app.plugins().active_modal();

@@ -128,7 +128,7 @@ impl WindowShell {
         let pres = self.shell_presentation();
         super::chrome::compute_dock_available_width(
             f32::from(window.viewport_size().width),
-            self.chrome.fullscreen,
+            self.is_fullscreen(),
             self.settings().directory_open,
             self.effective_sidebar_width(),
             pres.dock_floating,

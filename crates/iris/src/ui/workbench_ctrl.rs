@@ -15,6 +15,7 @@ use iris_core::settings::{ChromeStylePreference, FitWindowToVideoPreference};
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
 use super::chrome::DirectoryPopup;
+use super::state::settings_keys;
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
@@ -37,6 +38,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn sync_shell_transitions(&mut self, cx: &mut Context<Self>) {
         self.sync_shell_sidebar_width_hint();
+        self.reconcile_app_menu();
         let now_hidden = self.effective_shell_config().titlebar == TitlebarMode::Hidden;
         let entered_hidden = !self.chrome.last_titlebar_hidden && now_hidden;
         self.chrome.last_titlebar_hidden = now_hidden;
@@ -87,6 +89,7 @@ impl WindowShell {
             if !self.auto_hide_chrome_active() || !self.dock_is_visible() {
                 self.chrome.chrome_visible = false;
             }
+            self.reconcile_app_menu();
             if platform::IS_MACOS {
                 self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
                 if let Some(w) = window.as_deref() {
@@ -163,18 +166,7 @@ impl WindowShell {
     pub(super) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_all();
         self.text_inputs.active_form_key = None;
-        self.text_inputs.form_fields.remove("settings:ui-font");
-        self.text_inputs.form_fields.remove("settings:mono-font");
-        self.text_inputs.form_fields.remove("settings:sub-font");
-        self.text_inputs
-            .form_fields
-            .remove("settings:global-search");
-        self.text_inputs
-            .form_fields
-            .remove("settings:shortcut-filter");
-        self.text_inputs
-            .form_fields
-            .remove("settings:plugin-dir-search");
+        settings_keys::clear_all(&mut self.text_inputs);
         self.focus.focus(window);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {
@@ -193,7 +185,7 @@ impl WindowShell {
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.app.set_sidebar_mode(mode);
-        if !self.chrome.fullscreen {
+        if !self.is_fullscreen() {
             if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
                 self.apply_workbench_changes(wb, None, cx);
             }

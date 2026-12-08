@@ -16,7 +16,7 @@ use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_fi
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hstack, section_label, vstack,
 };
-use super::super::state::{ShortcutConflictInfo, ShortcutFilter};
+use super::super::state::{ShortcutConflictInfo, ShortcutFilter, settings_keys};
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
 use crate::assets::Icon;
@@ -434,7 +434,7 @@ fn conflict_banner(
                                     this.overlays.shortcut_filter = ShortcutFilter::All;
                                     this.overlays.reset_settings_scroll();
                                     this.focus.focus(w);
-                                    this.set_form_value("settings:shortcut-filter", needle);
+                                    this.set_form_value(settings_keys::SHORTCUT_FILTER, needle);
                                     this.notify_ui(cx);
                                 }
                             },
@@ -526,7 +526,10 @@ pub(super) fn settings_shortcuts(
         .recording_shortcut
         .as_ref()
         .map(|(id, _)| id.clone());
-    let filter_raw = m.form_value("settings:shortcut-filter").trim().to_string();
+    let filter_raw = m
+        .form_value(settings_keys::SHORTCUT_FILTER)
+        .trim()
+        .to_string();
     let filter_tokens: Vec<String> = filter_raw
         .split_whitespace()
         .map(str::to_lowercase)
@@ -711,7 +714,7 @@ pub(super) fn settings_shortcuts(
             TextFieldSpec {
                 id: "shortcut-filter-input".into(),
                 kind: TextFieldKind::Form {
-                    key: "settings:shortcut-filter".into(),
+                    key: settings_keys::SHORTCUT_FILTER.into(),
                     seed: None,
                     secret: false,
                     on_enter: None,
@@ -728,7 +731,7 @@ pub(super) fn settings_shortcuts(
             d.child(
                 chip_button("clear-shortcut-filter", s_str::clear_label(loc), false, t).on_click(
                     model_listener(model, |this, _, _, cx| {
-                        this.set_form_value("settings:shortcut-filter", "");
+                        this.set_form_value(settings_keys::SHORTCUT_FILTER, "");
                         this.notify_ui(cx);
                     }),
                 ),

@@ -82,13 +82,7 @@ pub(in crate::ui) fn render_top_pill(
         top_margin
     };
 
-    if let Some((msg, is_toast, is_error)) = m
-        .chrome
-        .toast
-        .clone()
-        .map(|msg| (msg, true, m.chrome.toast_is_error))
-        .or_else(|| m.chrome.osd.clone().map(|msg| (msg, false, false)))
-    {
+    if let Some((msg, is_toast, is_error)) = m.chrome.feedback.active_banner() {
         let dot_color = if is_error { t.danger } else { t.accent };
         let border_color = if is_error { t.danger } else { t.line };
         let copy_msg = msg.to_string();
@@ -118,9 +112,7 @@ pub(in crate::ui) fn render_top_pill(
                                 cx,
                             );
                         } else {
-                            this.chrome.toast = None;
-                            this.chrome.toast_is_error = false;
-                            this.chrome.toast_seq += 1;
+                            this.chrome.feedback.dismiss_toast();
                             this.notify_ui(cx);
                         }
                     }))
@@ -319,6 +311,25 @@ impl WindowShell {
         !self.has_blocking_overlay() && !self.text_inputs.is_any_focused(window)
     }
 
+    pub(in crate::ui) fn has_pointer_hover_state(&self) -> bool {
+        self.chrome.mouse_pos.is_some()
+            || self.chrome.titlebar_hover
+            || self.chrome.scrub.timeline_hover
+            || self.catalog_ui.hovered_queue_row.is_some()
+            || self.catalog_ui.hovered_recent_row.is_some()
+            || self.overlays.dir_popup == DirectoryPopup::Hover
+    }
+
+    pub(in crate::ui) fn reconcile_pointer_inside_window(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_pointer_hover_state() && !platform::is_cursor_inside_window(window) {
+            self.on_window_pointer_exit(window, cx);
+        }
+    }
+
     pub(in crate::ui) fn on_window_pointer_exit(
         &mut self,
         window: &Window,
@@ -337,7 +348,7 @@ impl WindowShell {
             self.arm_chrome_hide(cx);
             dirty = true;
         } else if (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
-            || (self.chrome.fullscreen && self.chrome.cursor_visible)
+            || (self.is_fullscreen() && self.chrome.cursor_visible)
         {
             self.arm_chrome_hide(cx);
         }
@@ -362,7 +373,7 @@ impl WindowShell {
             self.chrome.last_pointer_pos = Some(ev.position);
         }
         let t = ThemeTokens::of(cx);
-        if self.chrome.fullscreen
+        if self.is_fullscreen()
             && ev.pressed_button.is_none()
             && self.directory_hover_allowed(window)
         {
@@ -397,7 +408,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
         }
-        let hot_h = if self.chrome.fullscreen {
+        let hot_h = if self.is_fullscreen() {
             f32::from(t.control_h_md) + FLOAT_GAP + 12.
         } else {
             f32::from(t.titlebar_h) + 8.
@@ -411,7 +422,7 @@ impl WindowShell {
             self.chrome.titlebar_hover = in_hot;
             if self.overlay_titlebar_enabled()
                 || self.windowed_titlebar_hidden()
-                || self.chrome.fullscreen
+                || self.is_fullscreen()
             {
                 self.notify_ui(cx);
             }

@@ -94,7 +94,6 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
-        self.close_app_menu();
         self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
     }
 
@@ -107,6 +106,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.overlays.close_app_menu();
         let (kind, loaded, is_live, duration) = {
             let view = self.playback_view();
             let st = view.state();
@@ -130,7 +130,6 @@ impl WindowShell {
             );
             return;
         }
-        self.close_app_menu();
         self.open_builtin_dialog(BuiltinDialog::JumpToTime, window, cx);
     }
 
@@ -143,6 +142,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.overlays.close_menus();
         self.invoke_plugin_command(&act.plugin_id, &act.command_id, window, cx);
     }
 
@@ -152,6 +152,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.overlays.close_app_menu();
         let (pinned, wb) = self.app.workbench_mut().toggle_always_on_top();
         self.apply_workbench_changes(wb, Some(window), cx);
         let loc = self.ui_locale();
@@ -270,7 +271,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        if self.chrome.fullscreen {
+        if self.is_fullscreen() {
             self.overlays.dir_popup = if self.overlays.dir_popup.is_open() {
                 DirectoryPopup::Hidden
             } else {
@@ -304,7 +305,8 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
-        if self.chrome.fullscreen {
+        self.overlays.close_menus();
+        if self.is_fullscreen() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
         } else if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
@@ -376,7 +378,6 @@ impl WindowShell {
         {
             return;
         }
-        self.close_app_menu();
         self.toggle_settings_panel();
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
@@ -396,7 +397,6 @@ impl WindowShell {
         {
             return;
         }
-        self.close_app_menu();
         if self.overlays.toggle_palette() {
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
@@ -414,11 +414,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.chrome.pending_initial_fullscreen = false;
-        self.chrome.pending_window_bounds = None;
-        if !window.is_fullscreen() {
+        self.overlays.close_menus();
+        let currently_fs = window.is_fullscreen();
+        if self
+            .chrome
+            .geometry
+            .prepare_manual_fullscreen_toggle(currently_fs)
+        {
             self.record_windowed_display(window, cx);
-            self.chrome.fit.last_aspect_lock = None;
             platform::sync_window_aspect_lock(window, None);
         }
         platform::toggle_fullscreen(window, self.settings().always_on_top);
@@ -444,15 +447,7 @@ impl WindowShell {
 
     /// Single unified `Esc` dismissal pipeline across workspace, modals, menus, and text inputs.
     pub(in crate::ui) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.app_menu_open {
-            let was_visible = self.app_menu_visible();
-            self.close_app_menu();
-            if was_visible {
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-                return;
-            }
-        }
+        self.reconcile_app_menu();
         if self.has_host_consent() {
             self.cancel_host_consent(window, cx);
             return;
@@ -470,6 +465,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             EscapeStep::CloseContextMenu
+            | EscapeStep::CloseAppMenu
             | EscapeStep::CloseInfo
             | EscapeStep::LeavePluginDetail => {
                 self.wake_cursor(cx);
@@ -506,8 +502,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen => {
-                self.chrome.pending_initial_fullscreen = false;
-                self.chrome.pending_window_bounds = None;
+                self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
                 platform::toggle_fullscreen(window, self.settings().always_on_top);
             }
             EscapeStep::Noop => {}
@@ -608,6 +603,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.overlays.close_menus();
         let loc = self.ui_locale();
         let mixed = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -635,6 +631,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.overlays.close_menus();
         let loc = self.ui_locale();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,

@@ -1,11 +1,12 @@
 //! "More" visual tools popover: dynamic narrow-window Overflow Controls section (synced
 //! with `DockVisibility::for_width`), aspect ratio & deinterlace, 4-channel video EQ,
-//! photo slideshow, transform/screenshot rows, and chapter list.
+//! photo slideshow, transform/screenshot rows, and chapter list, built from a single
+//! [`PopoverModel`] source of truth.
 
 mod sections;
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::playback::deinterlace_label_for;
@@ -17,21 +18,51 @@ use iris_core::player::{AspectMode, format_time};
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
 use super::super::WindowShell;
-use super::super::actions::{
-    AddTimeMarker, ClearAbLoop, CycleAbLoop, JumpToTime, RotateCw, TakeScreenshot, ToggleHFlip,
-    ToggleInfo, ToggleSlideshow, ToggleVFlip,
-};
+use super::super::actions::ToggleSlideshow;
 use super::super::controls::DockOverflowControl;
 use super::super::kit::form::segmented;
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::modal::menu_row;
 use super::super::kit::{badge_pill, hbetween, hstack, icon, vstack};
 use super::super::views::model_listener;
-use super::popover_header;
+use super::{PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
-pub(super) use sections::ab_loop_primary_label;
-use sections::{render_eq_section, render_overflow_rows};
+use sections::{
+    ab_loop_primary_label, build_overflow_nodes, render_eq_section, render_overflow_volume_row,
+    wrap_row,
+};
+
+pub(super) struct MoreActionRow {
+    pub(super) id: SharedString,
+    pub(super) icon: Option<Icon>,
+    pub(super) hint: Option<SharedString>,
+    pub(super) active: bool,
+    pub(super) pad_x: f32,
+}
+
+pub(super) enum MoreStatic {
+    OverflowHeader,
+    OverflowDivider,
+    VideoAspectAndDeinterlace,
+    SlideshowHeader,
+    SlideshowInterval,
+    VideoEq,
+    ChaptersHeader,
+}
+
+pub(super) enum MoreAction {
+    OverflowVolume {
+        muted: bool,
+        volume: f64,
+    },
+    Action(MoreActionRow),
+    Chapter {
+        index: usize,
+        time: f64,
+        active: bool,
+    },
+}
 
 pub(super) struct MoreLayout {
     pub(super) is_video: bool,
@@ -113,6 +144,192 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
         show_lower_shot,
         show_lower_info,
     }
+}
+
+pub(super) fn build_more_model(
+    m: &WindowShell,
+    window: &Window,
+) -> (bool, PopoverModel<MoreStatic, MoreAction>) {
+    let loc = m.ui_locale();
+    let session = m.playback_view();
+    let state = session.state();
+    let (hflip, vflip) = session.display_flips();
+    let (ab_start, ab_end) = (state.ab_start, state.ab_end);
+    let layout = compute_more_layout(m, window);
+    let mut nodes: Vec<ScrollNode<MoreStatic, MoreAction>> = Vec::new();
+
+    if layout.has_overflow_rows {
+        let ov_nodes = build_overflow_nodes(m, &layout.overflow, window);
+        if !ov_nodes.is_empty() {
+            nodes.push(ScrollNode::Static(MoreStatic::OverflowHeader));
+            nodes.extend(ov_nodes);
+            nodes.push(ScrollNode::Static(MoreStatic::OverflowDivider));
+        }
+    }
+
+    if layout.is_video {
+        nodes.push(ScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace));
+    }
+
+    if layout.is_photo {
+        let ss_active = m.catalog_ui.slideshow.is_active();
+        nodes.push(ScrollNode::Static(MoreStatic::SlideshowHeader));
+        nodes.push(ScrollNode::Action {
+            label: if ss_active {
+                loc.pick("暂停幻灯片", "Pause Slideshow")
+            } else {
+                loc.pick("开始幻灯片", "Start Slideshow")
+            }
+            .into(),
+            action: PopoverAction::ToggleSlideshow,
+            row: MoreAction::Action(MoreActionRow {
+                id: "more-slideshow-toggle".into(),
+                icon: Some(if ss_active { Icon::Pause } else { Icon::Play }),
+                hint: m.key_hint("toggle_slideshow"),
+                active: ss_active,
+                pad_x: 6.,
+            }),
+        });
+        nodes.push(ScrollNode::Static(MoreStatic::SlideshowInterval));
+    }
+
+    if layout.is_visual {
+        nodes.push(ScrollNode::Static(MoreStatic::VideoEq));
+    }
+
+    let push_lower = |nodes: &mut Vec<ScrollNode<MoreStatic, MoreAction>>,
+                      id: &'static str,
+                      label: SharedString,
+                      hint: Option<SharedString>,
+                      active: bool,
+                      action: PopoverAction| {
+        nodes.push(ScrollNode::Action {
+            label,
+            action,
+            row: MoreAction::Action(MoreActionRow {
+                id: id.into(),
+                icon: None,
+                hint,
+                active,
+                pad_x: 4.,
+            }),
+        });
+    };
+
+    if layout.show_lower_rot {
+        push_lower(
+            &mut nodes,
+            "more-rot",
+            super::super::strings::actions::action_title(loc, "rotate_cw").into(),
+            m.key_hint("rotate_cw"),
+            false,
+            PopoverAction::RotateCw,
+        );
+    }
+    if layout.show_lower_hflip {
+        push_lower(
+            &mut nodes,
+            "more-hflip",
+            super::super::strings::actions::action_title(loc, "toggle_hflip").into(),
+            m.key_hint("toggle_hflip"),
+            hflip,
+            PopoverAction::ToggleHFlip,
+        );
+    }
+    if layout.show_lower_vflip {
+        push_lower(
+            &mut nodes,
+            "more-vflip",
+            super::super::strings::actions::action_title(loc, "toggle_vflip").into(),
+            m.key_hint("toggle_vflip"),
+            vflip,
+            PopoverAction::ToggleVFlip,
+        );
+    }
+    if layout.can_jump_time {
+        push_lower(
+            &mut nodes,
+            "more-jump-time",
+            super::super::strings::actions::action_title(loc, "jump_to_time").into(),
+            m.key_hint("jump_to_time"),
+            false,
+            PopoverAction::JumpToTime,
+        );
+        push_lower(
+            &mut nodes,
+            "more-add-marker",
+            super::super::strings::actions::action_title(loc, "add_time_marker").into(),
+            m.key_hint("add_time_marker"),
+            false,
+            PopoverAction::AddTimeMarker,
+        );
+        let ab_both = ab_start.is_some() && ab_end.is_some();
+        let ab_hint = if ab_both {
+            m.key_hint("clear_ab_loop")
+                .or_else(|| m.key_hint("cycle_ab_loop"))
+        } else {
+            m.key_hint("cycle_ab_loop")
+        };
+        push_lower(
+            &mut nodes,
+            "more-ab-loop",
+            ab_loop_primary_label(loc, ab_start, ab_end).into(),
+            ab_hint,
+            ab_start.is_some(),
+            if ab_both {
+                PopoverAction::ClearAbLoop
+            } else {
+                PopoverAction::CycleAbLoop
+            },
+        );
+        if ab_start.is_some() && ab_end.is_none() {
+            push_lower(
+                &mut nodes,
+                "more-ab-clear",
+                super::super::strings::actions::action_title(loc, "clear_ab_loop").into(),
+                m.key_hint("clear_ab_loop"),
+                false,
+                PopoverAction::ClearAbLoop,
+            );
+        }
+    }
+    if layout.show_lower_shot {
+        push_lower(
+            &mut nodes,
+            "more-shot",
+            super::super::strings::actions::action_title(loc, "take_screenshot").into(),
+            m.key_hint("take_screenshot"),
+            false,
+            PopoverAction::TakeScreenshot,
+        );
+    }
+    if layout.show_lower_info {
+        push_lower(
+            &mut nodes,
+            "more-info",
+            super::super::strings::chrome::media_info_label(loc).into(),
+            m.key_hint("toggle_info"),
+            m.overlays.info_open,
+            PopoverAction::ToggleInfo,
+        );
+    }
+
+    if !state.chapters.is_empty() {
+        nodes.push(ScrollNode::Static(MoreStatic::ChaptersHeader));
+        for (i, ch) in state.chapters.iter().enumerate() {
+            nodes.push(ScrollNode::Action {
+                label: super::super::strings::chrome::chapter_title(loc, i, &ch.title).into(),
+                action: PopoverAction::SelectChapter(i),
+                row: MoreAction::Chapter {
+                    index: i,
+                    time: ch.time,
+                    active: state.current_chapter == i as i64,
+                },
+            });
+        }
+    }
+
+    (layout.is_visual, PopoverModel::scroll_only(nodes))
 }
 
 const EQ_ROW_IDS: [&str; 4] = ["eq-bri", "eq-con", "eq-sat", "eq-gam"];
@@ -295,19 +512,15 @@ impl WindowShell {
 
 pub(super) fn render_more_popover(
     model: &Entity<WindowShell>,
+    is_visual: bool,
+    more_model: PopoverModel<MoreStatic, MoreAction>,
     t: ThemeTokens,
-    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let session = m.playback_view();
-    let state = session.state();
+    let state = m.playback_view().state();
     let aspect = state.aspect;
-    let (hflip, vflip) = session.display_flips();
-    let (ab_start, ab_end) = (state.ab_start, state.ab_end);
-    let (chapters, current_ch) = (state.chapters.clone(), state.current_chapter);
-    let layout = compute_more_layout(m, window);
     let ss_active = m.catalog_ui.slideshow.is_active();
     let ss_interval = m.catalog_ui.slideshow.interval();
     let eq_dirty = EqChannel::ALL.iter().any(|ch| ch.value(state) != 0);
@@ -322,51 +535,33 @@ pub(super) fn render_more_popover(
         (EQ_ROW_IDS[i], ch, ch.value(state))
     });
     let deinterlace = m.settings().deinterlace;
-    let info_open = m.overlays.info_open;
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
-    let mut entry_ix = 0usize;
-    let mut scroll_children: Vec<AnyElement> = Vec::new();
-
-    if layout.has_overflow_rows {
-        let ov_rows = render_overflow_rows(
-            model,
-            &layout.overflow,
-            focused_ix,
-            &mut entry_ix,
-            t,
-            window,
-            cx,
-        );
-        if !ov_rows.is_empty() {
-            scroll_children.push(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .pb(px(2.))
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("折叠控制项", "Overflow Controls"))
-                    .into_any_element(),
-            );
-            scroll_children.extend(ov_rows);
-            scroll_children.push(
-                div()
-                    .w_full()
-                    .h(px(1.))
-                    .mt(px(4.))
-                    .bg(t.line)
-                    .into_any_element(),
-            );
-        }
-    }
-
     let aspect_opts = aspect_options(loc);
     let deinterlace_opts = deinterlace_options(loc);
-    if layout.is_video {
-        scroll_children.push(
-            vstack(6.)
+    let slideshow_opts = slideshow_options(loc);
+
+    let scroll_nodes = more_model.into_render_parts(focused_ix).scroll;
+
+    let scroll_children: Vec<AnyElement> = scroll_nodes
+        .into_iter()
+        .map(|node| match node {
+            RenderScrollNode::Static(MoreStatic::OverflowHeader) => div()
+                .w_full()
+                .px(px(10.))
+                .pt(px(6.))
+                .pb(px(2.))
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
+                .child(loc.pick("折叠控制项", "Overflow Controls"))
+                .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::OverflowDivider) => div()
+                .w_full()
+                .h(px(1.))
+                .mt(px(4.))
+                .bg(t.line)
+                .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace) => vstack(6.)
                 .w_full()
                 .px(px(10.))
                 .py(px(8.))
@@ -385,8 +580,8 @@ pub(super) fn render_more_popover(
                     aspect,
                     t,
                     model,
-                    |this, m, _, cx| {
-                        let out = this.app.playback_mut().set_aspect(m);
+                    |this, mode, _, cx| {
+                        let out = this.app.playback_mut().set_aspect(mode);
                         this.apply_playback_action(out, cx);
                         this.notify_ui(cx);
                     },
@@ -420,13 +615,7 @@ pub(super) fn render_more_popover(
                         )),
                 )
                 .into_any_element(),
-        );
-    }
-
-    let slideshow_opts = slideshow_options(loc);
-    if layout.is_photo {
-        scroll_children.push(
-            hbetween(6.)
+            RenderScrollNode::Static(MoreStatic::SlideshowHeader) => hbetween(6.)
                 .w_full()
                 .px(px(10.))
                 .pt(px(8.))
@@ -451,40 +640,7 @@ pub(super) fn render_more_popover(
                     d.child(badge_pill(loc.pick("运行中", "Active"), true, t, cx))
                 })
                 .into_any_element(),
-        );
-        let ss_kb = focused_ix == Some(entry_ix);
-        entry_ix += 1;
-        scroll_children.push(
-            div()
-                .w_full()
-                .px(px(6.))
-                .child(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "more-slideshow-toggle",
-                            Some(if ss_active { Icon::Pause } else { Icon::Play }),
-                            if ss_active {
-                                loc.pick("暂停幻灯片", "Pause Slideshow")
-                            } else {
-                                loc.pick("开始幻灯片", "Start Slideshow")
-                            },
-                            m.key_hint("toggle_slideshow"),
-                            ss_active,
-                            t,
-                            cx,
-                        ),
-                        ss_kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.dismiss_popover(cx);
-                        this.toggle_slideshow(&ToggleSlideshow, w, cx);
-                    })),
-                )
-                .into_any_element(),
-        );
-        scroll_children.push(
-            div()
+            RenderScrollNode::Static(MoreStatic::SlideshowInterval) => div()
                 .w_full()
                 .px(px(10.))
                 .pt(px(4.))
@@ -502,187 +658,10 @@ pub(super) fn render_more_popover(
                     },
                 ))
                 .into_any_element(),
-        );
-    }
-
-    if layout.is_visual {
-        scroll_children.push(render_eq_section(
-            model,
-            eq_rows,
-            eq_dirty,
-            active_eq_profile,
-            loc,
-            t,
-            cx,
-        ));
-    }
-
-    let make_action = |id: &'static str,
-                       lbl: &'static str,
-                       hint: &str,
-                       on: bool,
-                       entry_ix: &mut usize|
-     -> gpui::Stateful<gpui::Div> {
-        let kb = focused_ix == Some(*entry_ix);
-        *entry_ix += 1;
-        with_kb_focus_ring(menu_row(id, None, lbl, m.key_hint(hint), on, t, cx), kb, t)
-    };
-    let wrap_action = |row: gpui::Stateful<gpui::Div>| -> AnyElement {
-        div()
-            .w_full()
-            .px(px(4.))
-            .py(px(1.))
-            .child(row)
-            .into_any_element()
-    };
-
-    if layout.show_lower_rot {
-        let row = make_action(
-            "more-rot",
-            super::super::strings::actions::action_title(loc, "rotate_cw"),
-            "rotate_cw",
-            false,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.rotate_cw(&RotateCw, w, cx);
-        }));
-        scroll_children.push(wrap_action(row));
-    }
-    if layout.show_lower_hflip {
-        let row = make_action(
-            "more-hflip",
-            super::super::strings::actions::action_title(loc, "toggle_hflip"),
-            "toggle_hflip",
-            hflip,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_hflip(&ToggleHFlip, w, cx);
-        }));
-        scroll_children.push(wrap_action(row));
-    }
-    if layout.show_lower_vflip {
-        let row = make_action(
-            "more-vflip",
-            super::super::strings::actions::action_title(loc, "toggle_vflip"),
-            "toggle_vflip",
-            vflip,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_vflip(&ToggleVFlip, w, cx);
-        }));
-        scroll_children.push(wrap_action(row));
-    }
-    if layout.can_jump_time {
-        let jump_row = make_action(
-            "more-jump-time",
-            super::super::strings::actions::action_title(loc, "jump_to_time"),
-            "jump_to_time",
-            false,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.dismiss_popover(cx);
-            this.jump_to_time(&JumpToTime, w, cx);
-        }));
-        scroll_children.push(wrap_action(jump_row));
-        let marker_row = make_action(
-            "more-add-marker",
-            super::super::strings::actions::action_title(loc, "add_time_marker"),
-            "add_time_marker",
-            false,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.dismiss_popover(cx);
-            this.add_time_marker(&AddTimeMarker, w, cx);
-            this.notify_ui(cx);
-        }));
-        scroll_children.push(wrap_action(marker_row));
-        let ab_both = ab_start.is_some() && ab_end.is_some();
-        let ab_hint = if ab_both {
-            m.key_hint("clear_ab_loop")
-                .or_else(|| m.key_hint("cycle_ab_loop"))
-        } else {
-            m.key_hint("cycle_ab_loop")
-        };
-        let ab_kb = focused_ix == Some(entry_ix);
-        entry_ix += 1;
-        let ab_row = with_kb_focus_ring(
-            menu_row(
-                "more-ab-loop",
-                None,
-                ab_loop_primary_label(loc, ab_start, ab_end),
-                ab_hint,
-                ab_start.is_some(),
-                t,
-                cx,
-            ),
-            ab_kb,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.dismiss_popover(cx);
-            if ab_both {
-                this.clear_ab_loop(&ClearAbLoop, w, cx);
-            } else {
-                this.cycle_ab_loop(&CycleAbLoop, w, cx);
+            RenderScrollNode::Static(MoreStatic::VideoEq) => {
+                render_eq_section(model, eq_rows, eq_dirty, active_eq_profile, loc, t, cx)
             }
-            this.notify_ui(cx);
-        }));
-        scroll_children.push(wrap_action(ab_row));
-        if ab_start.is_some() && ab_end.is_none() {
-            let clear_ab_row = make_action(
-                "more-ab-clear",
-                super::super::strings::actions::action_title(loc, "clear_ab_loop"),
-                "clear_ab_loop",
-                false,
-                &mut entry_ix,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.dismiss_popover(cx);
-                this.clear_ab_loop(&ClearAbLoop, w, cx);
-                this.notify_ui(cx);
-            }));
-            scroll_children.push(wrap_action(clear_ab_row));
-        }
-    }
-    if layout.show_lower_shot {
-        let row = make_action(
-            "more-shot",
-            super::super::strings::actions::action_title(loc, "take_screenshot"),
-            "take_screenshot",
-            false,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.dismiss_popover(cx);
-            this.take_screenshot(&TakeScreenshot, w, cx);
-            this.notify_ui(cx);
-        }));
-        scroll_children.push(wrap_action(row));
-    }
-    if layout.show_lower_info {
-        let row = make_action(
-            "more-info",
-            super::super::strings::chrome::media_info_label(loc),
-            "toggle_info",
-            info_open,
-            &mut entry_ix,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.dismiss_popover(cx);
-            this.toggle_info(&ToggleInfo, w, cx);
-            this.notify_ui(cx);
-        }));
-        scroll_children.push(wrap_action(row));
-    }
-
-    if !chapters.is_empty() {
-        scroll_children.push(
-            div()
+            RenderScrollNode::Static(MoreStatic::ChaptersHeader) => div()
                 .w_full()
                 .mt(px(4.))
                 .border_t_1()
@@ -694,40 +673,70 @@ pub(super) fn render_more_popover(
                 .text_color(t.text_dim)
                 .child(loc.pick("章节", "Chapters"))
                 .into_any_element(),
-        );
-        for (i, ch) in chapters.into_iter().enumerate() {
-            let active = current_ch == i as i64;
-            let kb = focused_ix == Some(entry_ix);
-            entry_ix += 1;
-            scroll_children.push(
-                select_row(
-                    ("ch-row", i),
-                    super::super::strings::chrome::chapter_title(loc, i, &ch.title),
-                    Some(format_time(ch.time).into()),
-                    active,
-                    kb,
-                    false,
-                    t,
-                    cx,
-                )
-                .text_size(t.text_sm)
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    let out = this.app.playback_mut().select_chapter(i);
-                    this.dismiss_popover(cx);
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }))
-                .into_any_element(),
-            );
-        }
-    }
+            RenderScrollNode::Action(item) => {
+                let action = item.action;
+                match item.row {
+                    MoreAction::OverflowVolume { muted, volume } => render_overflow_volume_row(
+                        model,
+                        muted,
+                        volume,
+                        item.kb_focused,
+                        loc,
+                        t,
+                        cx,
+                    ),
+                    MoreAction::Action(row) => {
+                        let rendered = with_kb_focus_ring(
+                            menu_row(row.id, row.icon, item.label, row.hint, row.active, t, cx),
+                            item.kb_focused,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                this.execute_popover_action(action.clone(), w, cx);
+                            },
+                        ));
+                        if (row.pad_x - 4.).abs() < 0.01 {
+                            wrap_row(rendered)
+                        } else {
+                            div()
+                                .w_full()
+                                .px(px(row.pad_x))
+                                .child(rendered)
+                                .into_any_element()
+                        }
+                    }
+                    MoreAction::Chapter {
+                        index,
+                        time,
+                        active,
+                    } => select_row(
+                        ("ch-row", index),
+                        item.label,
+                        Some(format_time(time).into()),
+                        active,
+                        item.kb_focused,
+                        false,
+                        t,
+                        cx,
+                    )
+                    .text_size(t.text_sm)
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.execute_popover_action(action.clone(), w, cx);
+                    }))
+                    .into_any_element(),
+                }
+            }
+        })
+        .collect();
 
     vstack(0.)
         .w_full()
         .flex_1()
         .min_h(px(0.))
         .child(popover_header(
-            if layout.is_visual {
+            if is_visual {
                 loc.pick("画面与工具", "Video & Tools")
             } else {
                 loc.pick("更多与工具", "More & Tools")

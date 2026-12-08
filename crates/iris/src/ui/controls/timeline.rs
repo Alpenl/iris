@@ -142,6 +142,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.overlays.close_app_menu();
         let (kind, loaded, is_live, can_share, has_uri, time_pos) = {
             let view = self.playback_view();
             let st = view.state();
@@ -239,6 +240,7 @@ impl WindowShell {
         if self.has_active_modal() {
             return;
         }
+        self.overlays.close_app_menu();
         let (uri, cur_pos) = {
             let view = self.playback_view();
             let st = view.state();

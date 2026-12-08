@@ -345,15 +345,13 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let opening =
-            !(self.app_menu_visible() && self.chrome.app_menu_from_sidebar == from_sidebar);
-        self.overlays.close_menus();
-        self.chrome.app_menu_from_sidebar = from_sidebar;
-        self.app_menu_open = opening;
-        self.overlays.app_menu_index = None;
+            !(self.app_menu_visible() && self.overlays.is_app_menu_from_sidebar() == from_sidebar);
         if opening {
-            self.overlays.reset_menu_scroll();
+            self.overlays.open_app_menu(from_sidebar);
             self.text_inputs.active_form_key = None;
             self.focus.focus(window);
+        } else {
+            self.overlays.close_menus();
         }
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
@@ -366,7 +364,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_app_menu();
+        self.overlays.close_app_menu();
         match action {
             AppMenuAction::OpenFile => {
                 self.open_file(&OpenFile, window, cx);
@@ -414,15 +412,22 @@ impl WindowShell {
             return false;
         }
         let len = APP_MENU_LAYOUT.len();
+        let current_idx = self.overlays.app_menu.and_then(|menu| menu.index);
         match key {
+            "escape" => {
+                self.overlays.close_app_menu();
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+                true
+            }
             "up" | "down" => {
                 let delta = if key == "down" { 1 } else { -1 };
-                if let Some(idx) =
-                    ListCursor::skip_non_selectable(self.overlays.app_menu_index, delta, len, |i| {
-                        APP_MENU_LAYOUT[i].is_some()
-                    })
-                {
-                    self.overlays.app_menu_index = Some(idx);
+                if let Some(idx) = ListCursor::skip_non_selectable(current_idx, delta, len, |i| {
+                    APP_MENU_LAYOUT[i].is_some()
+                }) {
+                    if let Some(menu) = self.overlays.app_menu.as_mut() {
+                        menu.index = Some(idx);
+                    }
                     self.overlays.menu_scroll.scroll_to_item(idx);
                     self.notify_ui(cx);
                     return true;
@@ -433,7 +438,9 @@ impl WindowShell {
                 if let Some(idx) =
                     ListCursor::edge_selectable(key == "end", len, |i| APP_MENU_LAYOUT[i].is_some())
                 {
-                    self.overlays.app_menu_index = Some(idx);
+                    if let Some(menu) = self.overlays.app_menu.as_mut() {
+                        menu.index = Some(idx);
+                    }
                     self.overlays.menu_scroll.scroll_to_item(idx);
                     self.notify_ui(cx);
                     return true;
@@ -441,7 +448,7 @@ impl WindowShell {
                 false
             }
             "enter" | "space" => {
-                let Some(idx) = self.overlays.app_menu_index else {
+                let Some(idx) = current_idx else {
                     return key == "space";
                 };
                 if let Some(Some(action)) = APP_MENU_LAYOUT.get(idx).copied() {
@@ -468,7 +475,7 @@ pub(super) fn render_app_menu(
     let vp = window.viewport_size();
     let vw = f32::from(vp.width);
     let menu_w = (264. * t.ui_scale).min((vw - 12.).max(180.));
-    let anchor = if m.chrome.app_menu_from_sidebar {
+    let anchor = if m.overlays.is_app_menu_from_sidebar() {
         m.chrome
             .probes
             .anchor_sidebar_app_menu
@@ -488,7 +495,7 @@ pub(super) fn render_app_menu(
         f32::from(t.titlebar_h),
         m.windowed_titlebar_hidden(),
     );
-    let focused_idx = m.overlays.app_menu_index;
+    let focused_idx = m.overlays.app_menu.and_then(|menu| menu.index);
 
     let rows: Vec<AnyElement> = APP_MENU_LAYOUT
         .iter()
@@ -567,7 +574,7 @@ pub(super) fn render_app_menu(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, _, cx| {
-                this.close_app_menu();
+                this.overlays.close_app_menu();
                 cx.stop_propagation();
                 this.wake_cursor(cx);
                 this.notify_ui(cx);
@@ -576,7 +583,7 @@ pub(super) fn render_app_menu(
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, |this, _, _, cx| {
-                this.close_app_menu();
+                this.overlays.close_app_menu();
                 cx.stop_propagation();
                 this.wake_cursor(cx);
                 this.notify_ui(cx);
@@ -725,7 +732,7 @@ fn render_app_menu_button(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let open = m.app_menu_visible() && !m.chrome.app_menu_from_sidebar;
+    let open = m.app_menu_visible() && !m.overlays.is_app_menu_from_sidebar();
     let menu_slot = m.chrome.probes.anchor_titlebar_app_menu.clone();
     let btn = if modal_open {
         icon_button_disabled("tb-app-menu", Icon::Menu, false, t)
@@ -780,7 +787,6 @@ fn render_sidebar_button(
                 m.key_hint("toggle_directory"),
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.close_app_menu();
                 this.toggle_directory(&ToggleDirectory, w, cx);
             }))
     };
@@ -822,7 +828,6 @@ fn render_settings_button(
             m.key_hint("open_settings"),
         ))
         .on_click(model_listener(model, |this, _, w, cx| {
-            this.close_app_menu();
             this.open_settings(&OpenSettings, w, cx);
         }))
     };
@@ -880,7 +885,6 @@ pub(in crate::ui) fn render_pin_button(
                 })
                 .active(move |s| s.bg(t.selected))
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    this.close_app_menu();
                     this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
                 }))
         })
@@ -1107,7 +1111,7 @@ pub(in crate::ui) fn render_update_pill_for(
                 d.cursor_pointer()
                     .hover(|s| s.bg(t.hover).border_color(t.accent))
                     .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.close_app_menu();
+                        this.overlays.close_app_menu();
                         match action {
                             PillAction::Restart => this.apply_ready_update_and_restart(cx),
                             PillAction::Download => this.trigger_update_download(cx),

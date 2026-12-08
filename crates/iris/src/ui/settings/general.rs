@@ -359,7 +359,7 @@ pub(super) fn settings_general(
             .w_full()
             .child(render_backup_section(
                 model,
-                m.form_value("settings:backup-bookmarks") == "1",
+                m.overlays.backup_include_bookmarks,
                 loc,
                 t,
             ))

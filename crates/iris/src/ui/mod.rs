@@ -61,7 +61,7 @@ use iris_api::TitlebarMode;
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome,
     PlaybackController, PlaybackView, PluginController, StartupWorkbench,
-    WindowShutdownCoordinator, WindowStateSnapshot,
+    WindowShutdownCoordinator,
 };
 use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
@@ -97,7 +97,6 @@ pub(in crate::ui) struct WindowShell {
     sleep_preventer: SleepPreventer,
     _pinch_monitor: Option<PinchMonitor>,
     media_keys: Option<MediaKeyBridge>,
-    pub(in crate::ui) app_menu_open: bool,
     root_view: Option<WeakEntity<IrisWindow>>,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
@@ -188,9 +187,7 @@ impl WindowShell {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    let was_pending_fs = this.chrome.pending_initial_fullscreen;
-                    this.chrome.pending_initial_fullscreen = false;
-                    this.chrome.pending_initial_maximized = false;
+                    let was_pending_fs = this.chrome.geometry.finish_startup_grace();
                     if was_pending_fs
                         && platform::IS_MACOS
                         && !window.is_fullscreen()
@@ -404,7 +401,6 @@ impl WindowShell {
             sleep_preventer: SleepPreventer::new(),
             _pinch_monitor: pinch_monitor,
             media_keys,
-            app_menu_open: false,
             root_view: None,
             _subscriptions: subscriptions,
             _events: events,
@@ -497,7 +493,7 @@ impl WindowShell {
             && self.app.playback_mut().take_pending_photo_actual()
         {
             let (viewport, media) = self.image_geometry();
-            let scale = self.chrome.last_scale;
+            let scale = self.chrome.geometry.last_scale();
             self.active_mut()
                 .image
                 .toggle_actual_size(viewport, media, scale);
@@ -518,8 +514,8 @@ impl WindowShell {
             0.
         };
         let rect_h = self.active().rect.get().map(|r| r.0[3]).unwrap_or(0.);
-        let height = if self.chrome.fullscreen {
-            self.chrome.last_viewport_height.max(rect_h)
+        let height = if self.is_fullscreen() {
+            self.chrome.geometry.last_viewport_height().max(rect_h)
         } else {
             rect_h
         };
@@ -535,19 +531,19 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn close_app_menu(&mut self) {
-        self.app_menu_open = false;
-        self.overlays.app_menu_index = None;
-    }
-
-    fn has_stale_app_menu(&self) -> bool {
-        self.app_menu_open && !self.app_menu_visible()
+    pub(in crate::ui) fn reconcile_app_menu(&mut self) -> bool {
+        if self.overlays.app_menu.is_some() && !self.app_menu_visible() {
+            self.overlays.close_app_menu();
+            true
+        } else {
+            false
+        }
     }
 
     pub(in crate::ui) fn app_menu_visible(&self) -> bool {
         !platform::IS_MACOS
-            && self.app_menu_open
-            && !self.chrome.fullscreen
+            && self.overlays.app_menu.is_some()
+            && !self.is_fullscreen()
             && !self.has_active_modal()
             && self.overlays.popover.is_none()
             && self.overlays.context_menu.is_none()
@@ -640,16 +636,16 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.sync_fullscreen(window, cx);
-        if self.has_stale_app_menu() {
-            self.close_app_menu();
-        }
+        self.reconcile_app_menu();
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
-        self.chrome.last_viewport_height = f32::from(window.viewport_size().height) as f64;
+        self.chrome
+            .geometry
+            .set_viewport_height(f32::from(window.viewport_size().height) as f64);
         let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
-        self.chrome.last_scale = scale;
+        self.chrome.geometry.set_scale(scale);
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
             v.set_scale(scale);
         }
@@ -680,26 +676,7 @@ impl WindowShell {
             return;
         }
         self.catalog_ui.store_flush.take();
-        let (normal_origin, normal_size) =
-            if self.chrome.last_window_fullscreen || self.chrome.last_window_maximized {
-                match self.chrome.custom_window_bounds {
-                    Some(custom) => (
-                        custom.origin.or(self.chrome.last_window_origin),
-                        Some(custom.size),
-                    ),
-                    None => (self.chrome.last_window_origin, self.chrome.last_window_size),
-                }
-            } else if self.chrome.pending_window_bounds.is_none() {
-                (self.chrome.last_window_origin, self.chrome.last_window_size)
-            } else {
-                (self.chrome.last_window_origin, None)
-            };
-        let window_state_to_save = Some(WindowStateSnapshot {
-            normal_origin,
-            normal_size,
-            maximized: self.chrome.last_window_maximized,
-            fullscreen: self.chrome.last_window_fullscreen,
-        });
+        let window_state_to_save = Some(self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;
         let media_keys = &mut self.media_keys;
         let viewport = &self.viewport;
@@ -809,22 +786,10 @@ impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !platform::IS_MACOS
             && !window.is_window_hovered()
-            && !platform::is_cursor_inside_window(window)
+            && self.model.read(cx).has_pointer_hover_state()
         {
-            let needs_exit = {
-                let m = self.model.read(cx);
-                m.chrome.mouse_pos.is_some()
-                    || m.chrome.titlebar_hover
-                    || m.catalog_ui.hovered_queue_row.is_some()
-                    || m.catalog_ui.hovered_recent_row.is_some()
-            };
-            if needs_exit {
-                self.model
-                    .update(cx, |m, cx| m.on_window_pointer_exit(window, cx));
-            }
-        }
-        if self.model.read(cx).has_stale_app_menu() {
-            self.model.update(cx, |m, _| m.close_app_menu());
+            self.model
+                .update(cx, |m, cx| m.reconcile_pointer_inside_window(window, cx));
         }
 
         let t = ThemeTokens::of(cx);
@@ -908,11 +873,9 @@ impl Render for IrisWindow {
         }
 
         let m = self.model.read(cx);
-        m.chrome
-            .render_count
-            .set(m.chrome.render_count.get().saturating_add(1));
+        m.chrome.render.record_render();
 
-        let fullscreen = m.chrome.fullscreen;
+        let fullscreen = m.is_fullscreen();
         let pres = m.shell_presentation();
         let dock_bottom_docked = !fullscreen && pres.dock_visible && !pres.dock_floating;
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);

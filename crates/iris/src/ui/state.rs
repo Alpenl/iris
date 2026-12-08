@@ -15,6 +15,75 @@ use super::context_menu::ContextMenu;
 use super::kit::text_buffer::TextInputBuffers;
 use crate::platform::FileAssociationStatus;
 
+/// Centralized form-field keys for Settings text inputs (`TextInputBuffers::form_fields`).
+pub(in crate::ui) mod settings_keys {
+    use super::TextInputBuffers;
+
+    pub(in crate::ui) const PREFIX: &str = "settings:";
+    pub(in crate::ui) const GLOBAL_SEARCH: &str = "settings:global-search";
+    pub(in crate::ui) const UI_FONT: &str = "settings:ui-font";
+    pub(in crate::ui) const MONO_FONT: &str = "settings:mono-font";
+    pub(in crate::ui) const SUB_FONT: &str = "settings:sub-font";
+    pub(in crate::ui) const SHORTCUT_FILTER: &str = "settings:shortcut-filter";
+    pub(in crate::ui) const PLUGIN_DIR_SEARCH: &str = "settings:plugin-dir-search";
+
+    /// Transient search/filter inputs cleared whenever Settings opens or closes.
+    pub(in crate::ui) const TRANSIENT: &[&str] =
+        &[GLOBAL_SEARCH, SHORTCUT_FILTER, PLUGIN_DIR_SEARCH];
+
+    /// Font draft inputs cleared on backup restore or `ResetAppearance`.
+    pub(in crate::ui) const FONT_DRAFTS: &[&str] = &[UI_FONT, MONO_FONT, SUB_FONT];
+
+    pub(in crate::ui) fn is_transient(key: &str) -> bool {
+        TRANSIENT.contains(&key)
+    }
+
+    pub(in crate::ui) fn is_font_draft(key: &str) -> bool {
+        FONT_DRAFTS.contains(&key)
+    }
+
+    pub(in crate::ui) fn clear_transient(buffers: &mut TextInputBuffers) {
+        for key in TRANSIENT {
+            buffers.form_fields.remove(*key);
+        }
+        if buffers
+            .active_form_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(PREFIX))
+        {
+            buffers.active_form_key = None;
+        }
+    }
+
+    pub(in crate::ui) fn clear_font_drafts(buffers: &mut TextInputBuffers) -> bool {
+        for key in FONT_DRAFTS {
+            buffers.form_fields.remove(*key);
+        }
+        if buffers
+            .active_form_key
+            .as_deref()
+            .is_some_and(is_font_draft)
+        {
+            buffers.active_form_key = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::ui) fn clear_all(buffers: &mut TextInputBuffers) {
+        clear_transient(buffers);
+        let _ = clear_font_drafts(buffers);
+    }
+}
+
+/// State of the anchored Windows in-window App Menu popup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct AppMenuState {
+    pub(in crate::ui) from_sidebar: bool,
+    pub(in crate::ui) index: Option<usize>,
+}
+
 /// Cap in-memory decoded thumbnails to keep RAM usage tiny.
 pub(super) const MAX_THUMB_CACHE: usize = 80;
 /// Maximum simultaneous background thumbnail decode tasks.
@@ -123,6 +192,7 @@ pub(super) enum EscapeStep {
     CancelPluginModal,
     CloseBuiltinDialog,
     CloseContextMenu,
+    CloseAppMenu,
     ClosePalette,
     LeavePluginDetail,
     CloseSettings,
@@ -219,7 +289,7 @@ pub(super) struct OverlayState {
     pub(super) popover_index: Option<usize>,
     pub(super) context_menu: Option<ContextMenu>,
     pub(super) context_menu_index: Option<usize>,
-    pub(super) app_menu_index: Option<usize>,
+    pub(in crate::ui) app_menu: Option<AppMenuState>,
     pub(super) palette_open: bool,
     pub(super) palette_index: usize,
     pub(super) palette_scroll: ScrollHandle,
@@ -230,6 +300,7 @@ pub(super) struct OverlayState {
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
+    pub(super) backup_include_bookmarks: bool,
 }
 
 impl Default for OverlayState {
@@ -253,7 +324,7 @@ impl Default for OverlayState {
             popover_index: None,
             context_menu: None,
             context_menu_index: None,
-            app_menu_index: None,
+            app_menu: None,
             palette_open: false,
             palette_index: 0,
             palette_scroll: ScrollHandle::new(),
@@ -264,6 +335,7 @@ impl Default for OverlayState {
             shortcut_conflict: None,
             pending_confirm: None,
             file_association_status: None,
+            backup_include_bookmarks: false,
         }
     }
 }
@@ -274,6 +346,7 @@ impl OverlayState {
             || self.settings_open
             || self.palette_open
             || self.context_menu.is_some()
+            || self.app_menu.is_some()
             || self.dialog.is_some()
     }
 
@@ -281,12 +354,33 @@ impl OverlayState {
         self.settings_open && self.recording_shortcut.is_some() && focused
     }
 
+    pub(in crate::ui) fn close_app_menu(&mut self) -> bool {
+        self.app_menu.take().is_some()
+    }
+
+    pub(in crate::ui) fn open_app_menu(&mut self, from_sidebar: bool) {
+        self.close_menus();
+        self.palette_open = false;
+        self.close_settings();
+        self.dialog = None;
+        self.dialog_error = None;
+        self.reset_menu_scroll();
+        self.app_menu = Some(AppMenuState {
+            from_sidebar,
+            index: None,
+        });
+    }
+
+    pub(in crate::ui) fn is_app_menu_from_sidebar(&self) -> bool {
+        self.app_menu.is_some_and(|menu| menu.from_sidebar)
+    }
+
     pub(super) fn close_menus(&mut self) {
         self.popover = None;
         self.popover_index = None;
         self.context_menu = None;
         self.context_menu_index = None;
-        self.app_menu_index = None;
+        self.app_menu = None;
     }
 
     pub(super) fn close_variants_popover(&mut self) {
@@ -328,23 +422,23 @@ impl OverlayState {
         key: &str,
         global_search_active: bool,
     ) -> bool {
-        if key == "settings:global-search" {
+        if key == settings_keys::GLOBAL_SEARCH {
             return true;
         }
         if global_search_active {
             return false;
         }
         match key {
-            "settings:ui-font" | "settings:mono-font" => {
+            settings_keys::UI_FONT | settings_keys::MONO_FONT => {
                 self.settings_tab == SettingsTab::Appearance
                     && self.appearance_view == AppearanceView::ThemeFonts
             }
-            "settings:sub-font" => {
+            settings_keys::SUB_FONT => {
                 self.settings_tab == SettingsTab::Tracks
                     && self.tracks_view == TracksView::Subtitles
             }
-            "settings:shortcut-filter" => self.settings_tab == SettingsTab::Shortcuts,
-            "settings:plugin-dir-search" => {
+            settings_keys::SHORTCUT_FILTER => self.settings_tab == SettingsTab::Shortcuts,
+            settings_keys::PLUGIN_DIR_SEARCH => {
                 self.settings_tab == SettingsTab::Plugins
                     && self.plugins_view == PluginsView::Discover
             }
@@ -365,13 +459,9 @@ impl OverlayState {
 
     pub(super) fn close_all(&mut self) {
         self.dir_popup = DirectoryPopup::Hidden;
-        self.popover = None;
-        self.popover_index = None;
+        self.close_menus();
         self.close_settings();
         self.palette_open = false;
-        self.context_menu = None;
-        self.context_menu_index = None;
-        self.app_menu_index = None;
         self.dialog = None;
         self.dialog_error = None;
         self.pending_confirm = None;
@@ -414,16 +504,12 @@ impl OverlayState {
     }
 
     pub(super) fn toggle_popover(&mut self, kind: PopoverKind) {
-        self.context_menu = None;
-        self.context_menu_index = None;
-        self.app_menu_index = None;
+        let closing = self.popover == Some(kind);
+        self.close_menus();
         self.palette_open = false;
         self.dialog = None;
         self.dialog_error = None;
-        self.popover_index = None;
-        if self.popover == Some(kind) {
-            self.popover = None;
-        } else {
+        if !closing {
             self.popover = Some(kind);
             self.reset_menu_scroll();
             self.close_settings();
@@ -431,14 +517,11 @@ impl OverlayState {
     }
 
     pub(super) fn open_context_menu(&mut self, menu: ContextMenu) {
-        self.popover = None;
-        self.popover_index = None;
+        self.close_menus();
         self.palette_open = false;
         self.close_settings();
         self.dialog = None;
         self.dialog_error = None;
-        self.context_menu_index = None;
-        self.app_menu_index = None;
         self.reset_menu_scroll();
         self.context_menu = Some(menu);
     }
@@ -450,11 +533,7 @@ impl OverlayState {
     }
 
     pub(super) fn open_dialog_over_settings(&mut self, dialog: BuiltinDialog) {
-        self.popover = None;
-        self.popover_index = None;
-        self.context_menu = None;
-        self.context_menu_index = None;
-        self.app_menu_index = None;
+        self.close_menus();
         self.palette_open = false;
         self.recording_shortcut = None;
         self.dialog_error = None;
@@ -486,16 +565,14 @@ impl OverlayState {
             if let Some(key) = buffers
                 .active_form_key
                 .clone()
-                .filter(|k| k.starts_with("settings:"))
+                .filter(|k| k.starts_with(settings_keys::PREFIX))
             {
-                if (key == "settings:global-search"
-                    || key == "settings:shortcut-filter"
-                    || key == "settings:plugin-dir-search")
+                if settings_keys::is_transient(&key)
                     && let Some(st) = buffers.form_fields.get_mut(&key)
                     && !st.is_empty()
                 {
                     st.clear();
-                    if key == "settings:global-search" {
+                    if key == settings_keys::GLOBAL_SEARCH {
                         self.settings_search_index = None;
                         self.reset_settings_scroll();
                     }
@@ -504,10 +581,10 @@ impl OverlayState {
                 EscapeStep::BlurSidebarForm
             } else if buffers
                 .form_fields
-                .get("settings:global-search")
+                .get(settings_keys::GLOBAL_SEARCH)
                 .is_some_and(|st| !st.text().trim().is_empty())
             {
-                buffers.form_fields.remove("settings:global-search");
+                buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
                 self.settings_search_index = None;
                 self.reset_settings_scroll();
                 EscapeStep::BlurSidebarForm
@@ -519,14 +596,14 @@ impl OverlayState {
                 EscapeStep::LeavePluginDetail
             } else {
                 self.close_settings();
-                buffers.form_fields.remove("settings:global-search");
-                buffers.form_fields.remove("settings:shortcut-filter");
-                buffers.form_fields.remove("settings:plugin-dir-search");
+                settings_keys::clear_transient(buffers);
                 EscapeStep::CloseSettings
             }
         } else if self.context_menu.take().is_some() {
             self.context_menu_index = None;
             EscapeStep::CloseContextMenu
+        } else if self.app_menu.take().is_some() {
+            EscapeStep::CloseAppMenu
         } else if self.popover.take().is_some() {
             self.popover_index = None;
             EscapeStep::ClosePopover

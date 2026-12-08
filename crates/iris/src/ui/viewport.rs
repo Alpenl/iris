@@ -386,7 +386,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chrome.fullscreen
+        if !self.is_fullscreen()
             && !self.has_blocking_overlay()
             && (ev.modifiers.alt || ev.modifiers.secondary())
         {
@@ -626,7 +626,7 @@ pub(in crate::ui) fn render_viewport(
 
     let session = m.playback_view();
     let kind = session.kind();
-    let fullscreen = m.chrome.fullscreen;
+    let fullscreen = m.is_fullscreen();
     let chrome_visible = m.chrome.chrome_visible;
     let cursor_shown = m.cursor_shown();
     let pres = m.shell_presentation();

@@ -30,7 +30,7 @@ use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, hbetween, hstack, surface_card, vstack};
 use super::nav::ListCursor;
-use super::state::{SettingsSubView, SettingsTab, ShortcutFilter};
+use super::state::{SettingsSubView, SettingsTab, ShortcutFilter, settings_keys};
 use super::strings::settings::{self as s_str, SettingsSearchEntry};
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -217,7 +217,7 @@ fn render_global_search_results(
                     t,
                 )
                 .on_click(model_listener(model, |this, _, _, cx| {
-                    this.set_form_value("settings:global-search", "");
+                    this.set_form_value(settings_keys::GLOBAL_SEARCH, "");
                     this.overlays.settings_search_index = None;
                     this.notify_ui(cx);
                 })),
@@ -283,23 +283,7 @@ fn render_global_search_results(
 
 impl WindowShell {
     fn clear_settings_transient_fields(&mut self) {
-        self.text_inputs
-            .form_fields
-            .remove("settings:global-search");
-        self.text_inputs
-            .form_fields
-            .remove("settings:shortcut-filter");
-        self.text_inputs
-            .form_fields
-            .remove("settings:plugin-dir-search");
-        if self
-            .text_inputs
-            .active_form_key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("settings:"))
-        {
-            self.text_inputs.active_form_key = None;
-        }
+        settings_keys::clear_transient(&mut self.text_inputs);
     }
 
     fn scroll_settings_search_hit(&self, ix: usize) {
@@ -391,7 +375,10 @@ impl WindowShell {
         delta: isize,
         cx: &mut Context<Self>,
     ) -> bool {
-        let query = self.form_value("settings:global-search").trim().to_string();
+        let query = self
+            .form_value(settings_keys::GLOBAL_SEARCH)
+            .trim()
+            .to_string();
         let len = matching_settings_entries(&query).len();
         let Some(next) = ListCursor::move_by(self.overlays.settings_search_index, delta, len)
         else {
@@ -408,7 +395,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let query = self.form_value("settings:global-search").trim().to_string();
+        let query = self
+            .form_value(settings_keys::GLOBAL_SEARCH)
+            .trim()
+            .to_string();
         let matches = matching_settings_entries_with_target(self.ui_locale(), &query);
         if matches.is_empty() {
             return false;
@@ -453,7 +443,10 @@ impl WindowShell {
                 self.move_settings_search_focus(delta, cx)
             }
             "home" | "end" => {
-                let query = self.form_value("settings:global-search").trim().to_string();
+                let query = self
+                    .form_value(settings_keys::GLOBAL_SEARCH)
+                    .trim()
+                    .to_string();
                 let len = matching_settings_entries(&query).len();
                 let Some(next) = ListCursor::edge(key == "end", len) else {
                     return false;
@@ -486,7 +479,10 @@ pub(in crate::ui) fn render_settings(
     let recorder_focus = m.text_inputs.recorder_focus.clone();
     let header_hint = m.key_hint("open_settings");
     let blocked_configs = m.app.write_blocked_configs();
-    let global_query = m.form_value("settings:global-search").trim().to_string();
+    let global_query = m
+        .form_value(settings_keys::GLOBAL_SEARCH)
+        .trim()
+        .to_string();
     let search_focused_ix = m.overlays.settings_search_index;
     let tab_kb_focused = m.overlays.settings_tab_kb_focused;
 
@@ -520,7 +516,7 @@ pub(in crate::ui) fn render_settings(
             TextFieldSpec {
                 id: "settings-global-search".into(),
                 kind: TextFieldKind::Form {
-                    key: "settings:global-search".into(),
+                    key: settings_keys::GLOBAL_SEARCH.into(),
                     seed: None,
                     secret: false,
                     on_enter: Some(Rc::new(|this, w, cx| {

@@ -8,7 +8,7 @@ use iris_app::{ActiveSource, DirRow};
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
 use super::kit::text_field::TextFieldKind;
-use super::state::{BuiltinDialog, ScrollbarDrag, ScrollbarTarget};
+use super::state::{BuiltinDialog, ScrollbarDrag, ScrollbarTarget, settings_keys};
 
 /// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
 pub(in crate::ui) struct ListCursor;
@@ -300,22 +300,7 @@ impl WindowShell {
     ) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
-        if self.app_menu_open
-            && key == "escape"
-            && !mods.alt
-            && !mods.control
-            && !mods.platform
-            && !mods.shift
-        {
-            let was_visible = self.app_menu_visible();
-            self.close_app_menu();
-            if was_visible {
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-                cx.stop_propagation();
-                return;
-            }
-        }
+        self.reconcile_app_menu();
         let layer = resolve_root_nav_layer(RootNavSnapshot {
             recording_shortcut: self.overlays.recording_shortcut.is_some(),
             text_input_focused: self.text_inputs.is_any_focused(window),
@@ -415,7 +400,7 @@ impl WindowShell {
                 self.move_directory_search_focus(delta, cx);
                 true
             }
-            TextFieldKind::Form { key, .. } if key == "settings:global-search" => {
+            TextFieldKind::Form { key, .. } if key == settings_keys::GLOBAL_SEARCH => {
                 self.move_settings_search_focus(delta, cx)
             }
             TextFieldKind::Form { .. } => false,

@@ -16,13 +16,14 @@ use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{badge_pill, hbetween, hstack, vstack};
+use super::super::state::settings_keys;
 use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-const DIR_SEARCH_KEY: &str = "settings:plugin-dir-search";
+const DIR_SEARCH_KEY: &str = settings_keys::PLUGIN_DIR_SEARCH;
 
 /// `Permissions`: installed plugins grouped by high-signal capability; each plugin chip
 /// opens that plugin's detail page.
