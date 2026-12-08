@@ -18,8 +18,8 @@ use iris_plugin_host::{GithubSourceRecord, Installed, PluginInfo, PluginStatus, 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, toggle};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, icon, section_label,
-    surface_card, tab_strip_item, vstack,
+    ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, icon,
+    section_label, surface_card, tab_strip_item, vstack,
 };
 use super::super::state::{AppearanceView, BuiltinDialog, PluginsView, SettingsTab, settings_keys};
 use super::super::strings::chrome::capability_label;
@@ -255,14 +255,10 @@ fn render_installed(
     let toolbar = hbetween(8.)
         .w_full()
         .child(
-            div()
+            ellipsis_text(s_ws::plugins_summary(loc, facts.len(), enabled, failed))
                 .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
                 .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(s_ws::plugins_summary(loc, facts.len(), enabled, failed)),
+                .text_color(t.text_dim),
         )
         .child(
             hstack(6.)
@@ -409,14 +405,10 @@ fn render_plugin_row(
                     hstack(6.)
                         .w_full()
                         .child(
-                            div()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
+                            ellipsis_text(f.name.clone())
                                 .text_size(t.text_md)
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if enabled { t.text } else { t.text_muted })
-                                .child(f.name.clone()),
+                                .text_color(if enabled { t.text } else { t.text_muted }),
                         )
                         .when(!f.version().is_empty(), |d| {
                             d.child(
@@ -440,13 +432,9 @@ fn render_plugin_row(
                             f.origin_label(loc)
                         )))
                         .child(
-                            div()
+                            ellipsis_text(status)
                                 .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .when(f.failed, |d| d.text_color(t.danger))
-                                .child(status),
+                                .when(f.failed, |d| d.text_color(t.danger)),
                         ),
                 ),
         )
@@ -484,15 +472,11 @@ fn render_plugins_dir_row(loc: UiLocale, t: ThemeTokens, cx: &App) -> Option<Any
                     .child(s_ws::plugins_dir_label(loc)),
             )
             .child(
-                div()
+                ellipsis_text(shown)
                     .flex_1()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
                     .font_family(ThemeFonts::of(cx).mono)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(shown),
+                    .text_color(t.text_faint),
             )
             .child(
                 chip_button(
@@ -663,14 +647,10 @@ fn render_detail_header(
                             hstack(8.)
                                 .w_full()
                                 .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .line_clamp(1)
-                                        .text_ellipsis()
+                                    ellipsis_text(f.name.clone())
                                         .text_size(t.text_lg)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .child(f.name.clone()),
+                                        .text_color(t.text),
                                 )
                                 .when(!f.version().is_empty(), |d| {
                                     d.child(
@@ -685,15 +665,11 @@ fn render_detail_header(
                         )
                         .child(
                             hstack(0.).w_full().child(
-                                div()
+                                ellipsis_text(id_line)
                                     .flex_1()
-                                    .min_w(px(0.))
-                                    .line_clamp(1)
-                                    .text_ellipsis()
                                     .font_family(mono_font)
                                     .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .child(id_line),
+                                    .text_color(t.text_faint),
                             ),
                         )
                         .child(

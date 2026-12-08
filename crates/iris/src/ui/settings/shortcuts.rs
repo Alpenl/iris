@@ -14,7 +14,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, hstack, section_label, vstack,
+    ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hstack, section_label, vstack,
 };
 use super::super::state::{ShortcutConflictInfo, ShortcutFilter, settings_keys};
 use super::super::strings::presets as p_str;
@@ -302,15 +302,12 @@ fn scheme_header(
         .child(title_row)
         .child(switcher)
         .child(
-            div()
-                .w_full()
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child(super::super::strings::actions::keymap_scheme_description(
-                    loc, cur_scheme,
-                )),
+            ellipsis_text(super::super::strings::actions::keymap_scheme_description(
+                loc, cur_scheme,
+            ))
+            .w_full()
+            .text_size(t.text_xs)
+            .text_color(t.text_faint),
         )
 }
 
@@ -913,13 +910,9 @@ fn render_shortcut_recorder_row(
                 .items_center()
                 .gap(px(6.))
                 .child(
-                    div()
-                        .min_w(px(0.))
+                    ellipsis_text(title)
                         .text_size(t.text_md)
-                        .text_color(if is_recording { t.text } else { t.text_muted })
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(title),
+                        .text_color(if is_recording { t.text } else { t.text_muted }),
                 )
                 .when_some(scope_tag, |d, tag| d.child(badge_pill(tag, false, t, cx))),
         )

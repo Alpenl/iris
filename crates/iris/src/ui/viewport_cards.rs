@@ -13,7 +13,7 @@ use iris_core::player::format_time;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
-use super::kit::{badge_pill, bordered_button, hstack, icon};
+use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon};
 use super::state::BuiltinDialog;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -97,15 +97,11 @@ pub(super) fn render_audio_card(
                 )
                 .child(
                     hstack(0.).w_full().child(
-                        div()
+                        ellipsis_text(name)
                             .flex_1()
-                            .min_w(px(0.))
                             .text_center()
-                            .line_clamp(1)
-                            .text_ellipsis()
                             .text_size(t.text_lg)
-                            .text_color(t.text)
-                            .child(name),
+                            .text_color(t.text),
                     ),
                 )
                 .child(
@@ -182,15 +178,11 @@ pub(super) fn render_media_error_card(
                 )
                 .child(
                     hstack(0.).w_full().child(
-                        div()
+                        ellipsis_text(name)
                             .flex_1()
-                            .min_w(px(0.))
                             .text_center()
-                            .line_clamp(1)
-                            .text_ellipsis()
                             .text_size(t.text_md)
-                            .text_color(t.text_muted)
-                            .child(name),
+                            .text_color(t.text_muted),
                     ),
                 )
                 .child(
@@ -595,14 +587,7 @@ pub(super) fn render_empty_state(
                                                     13.,
                                                     if remote { t.accent } else { t.text_faint },
                                                 ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .line_clamp(1)
-                                                        .text_ellipsis()
-                                                        .child(label),
-                                                )
+                                                .child(ellipsis_text(label).flex_1())
                                                 .when_some(badge, |r, b| {
                                                     r.child(badge_pill(b, false, t, cx))
                                                 })

@@ -12,8 +12,8 @@ use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, section_label, surface_card,
-    tip, vstack,
+    ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, section_label,
+    surface_card, tip, vstack,
 };
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
@@ -165,17 +165,13 @@ pub(super) fn render_file_associations_section(
                     let full_tip = p.clone();
                     d.child(
                         hstack(0.).w_full().child(
-                            div()
+                            ellipsis_text(p)
                                 .id("file-assoc-other-path")
                                 .flex_1()
-                                .min_w(px(0.))
                                 .font_family(mono_font)
                                 .text_size(t.text_xs)
                                 .text_color(t.text_faint)
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .tooltip(tip(full_tip, None))
-                                .child(p),
+                                .tooltip(tip(full_tip, None)),
                         ),
                     )
                 })

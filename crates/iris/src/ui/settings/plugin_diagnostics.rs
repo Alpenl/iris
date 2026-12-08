@@ -13,7 +13,7 @@ use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
-use super::super::kit::{badge_pill, hbetween, hstack, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -83,14 +83,10 @@ fn render_quota_tile(
             hbetween(6.)
                 .w_full()
                 .child(
-                    div()
+                    ellipsis_text(s_ws::quota_item_label(loc, item.name))
                         .flex_1()
-                        .min_w(px(0.))
                         .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(s_ws::quota_item_label(loc, item.name)),
+                        .text_color(t.text_dim),
                 )
                 .child(
                     div()

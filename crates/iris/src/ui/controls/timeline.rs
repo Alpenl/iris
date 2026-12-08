@@ -14,6 +14,7 @@ use iris_core::store::{AnnotationEdit, TimeMarker};
 
 use super::super::WindowShell;
 use super::super::actions::{AddTimeMarker, NextTimeMarker, PrevTimeMarker};
+use super::super::kit::ellipsis_text;
 use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -601,27 +602,19 @@ fn render_timeline_impl(
                                         .bg(t.timeline_marker),
                                 )
                                 .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .line_clamp(1)
-                                        .text_ellipsis()
+                                    ellipsis_text(lbl)
                                         .font_family(fonts.ui.clone())
                                         .text_size(t.text_xs)
-                                        .text_color(t.timeline_marker)
-                                        .child(lbl),
+                                        .text_color(t.timeline_marker),
                                 ),
                         )
                     })
                     .when_some(chapter_title, |d, ch| {
                         d.child(
-                            div()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
+                            ellipsis_text(ch)
                                 .font_family(fonts.ui)
                                 .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(ch),
+                                .text_color(t.text_dim),
                         )
                     }),
             );

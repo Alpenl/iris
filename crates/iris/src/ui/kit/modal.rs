@@ -11,8 +11,8 @@ use gpui::{
 
 use super::super::WindowShell;
 use super::{
-    ButtonSize, ButtonVariant, bordered_button, button, button_disabled, icon, icon_button,
-    panel_header, tip,
+    ButtonSize, ButtonVariant, bordered_button, button, button_disabled, ellipsis_text, icon,
+    icon_button, panel_header, tip,
 };
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
@@ -353,13 +353,7 @@ pub(in crate::ui) fn menu_row(
                         if active_accent { t.accent } else { t.text_dim },
                     ))
                 })
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(label.into()),
-                ),
+                .child(ellipsis_text(label)),
         )
         .when_some(shortcut.filter(|s| !s.is_empty()), |d, key| {
             d.child(

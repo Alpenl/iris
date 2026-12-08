@@ -23,7 +23,7 @@ use super::super::controls::DockOverflowControl;
 use super::super::kit::form::segmented;
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::modal::menu_row;
-use super::super::kit::{badge_pill, hbetween, hstack, icon, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
 use super::super::views::model_listener;
 use super::{PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header};
 use crate::assets::Icon;
@@ -592,14 +592,11 @@ pub(super) fn render_more_popover(
                         .flex_wrap()
                         .pt(px(2.))
                         .child(
-                            div()
+                            ellipsis_text(loc.pick("去隔行", "Deinterlace"))
                                 .flex_1()
                                 .min_w(px(72.))
-                                .line_clamp(1)
-                                .text_ellipsis()
                                 .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(loc.pick("去隔行", "Deinterlace")),
+                                .text_color(t.text_dim),
                         )
                         .child(segmented(
                             "more-deinterlace",
@@ -627,14 +624,7 @@ pub(super) fn render_more_popover(
                         .text_size(t.text_xs)
                         .text_color(t.text_dim)
                         .child(icon(Icon::Photo, 12., t.text_faint))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .child(loc.pick("照片幻灯片", "Photo Slideshow")),
-                        ),
+                        .child(ellipsis_text(loc.pick("照片幻灯片", "Photo Slideshow")).flex_1()),
                 )
                 .when(ss_active, |d| {
                     d.child(badge_pill(loc.pick("运行中", "Active"), true, t, cx))

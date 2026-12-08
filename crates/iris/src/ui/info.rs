@@ -10,7 +10,7 @@ use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
 use super::WindowShell;
-use super::kit::{icon_button, panel_header, tip};
+use super::kit::{ellipsis_text, icon_button, panel_header, tip};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -273,15 +273,11 @@ pub(super) fn render_info_overlay(
                                         .child(k),
                                 )
                                 .child(
-                                    div()
+                                    ellipsis_text(v)
                                         .flex_1()
-                                        .min_w(px(0.))
                                         .text_right()
-                                        .line_clamp(1)
-                                        .text_ellipsis()
                                         .font_family(mono_font.clone())
-                                        .text_color(t.text)
-                                        .child(v),
+                                        .text_color(t.text),
                                 )
                         })),
                 )

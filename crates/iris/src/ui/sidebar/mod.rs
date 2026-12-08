@@ -27,7 +27,7 @@ use self::entries::{
 };
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{compact_icon_button, icon, nav_tab_item, tip};
+use super::kit::{compact_icon_button, ellipsis_text, icon, nav_tab_item, tip};
 use super::state::SettingsTab;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
@@ -235,14 +235,10 @@ fn files_action_bar(
                         if is_local { t.text_dim } else { t.accent },
                     ))
                     .child(
-                        div()
+                        ellipsis_text(title)
                             .flex_1()
-                            .min_w(px(0.))
-                            .line_clamp(1)
-                            .text_ellipsis()
                             .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(title),
+                            .text_color(t.text),
                     )
                     .child(
                         div()
@@ -358,13 +354,9 @@ fn plugins_action_bar(
                     this.notify_ui(cx);
                 }))
                 .child(icon(Icon::Settings, 12., t.text_dim))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(loc.pick("管理与发现插件…", "Manage & Discover Plugins…")),
-                ),
+                .child(ellipsis_text(
+                    loc.pick("管理与发现插件…", "Manage & Discover Plugins…"),
+                )),
         )
         .child(
             compact_icon_button("sb-pl-reload", Icon::Refresh, false, false, t)

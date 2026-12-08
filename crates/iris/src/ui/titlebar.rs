@@ -30,7 +30,7 @@ use super::actions::{
 use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
-use super::kit::{icon, icon_button, icon_button_disabled, tip};
+use super::kit::{ellipsis_text, icon, icon_button, icon_button_disabled, tip};
 use super::nav::ListCursor;
 use super::popover::presets::render_preset_icon;
 use super::state::{PopoverKind, SettingsTab};
@@ -930,26 +930,14 @@ fn render_title_breadcrumb(
             .text_size(t.text_sm)
             .when(show_folder, |d| {
                 d.child(
-                    div()
+                    ellipsis_text(folder)
                         .flex_shrink()
-                        .min_w(px(0.))
                         .max_w(px(folder_cap))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .text_color(if remote_badge { t.accent } else { t.text_dim })
-                        .child(folder),
+                        .text_color(if remote_badge { t.accent } else { t.text_dim }),
                 )
                 .child(div().flex_none().text_color(t.text_faint).child("/"))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .text_color(t.text)
-                    .child(file),
-            )
+            .child(ellipsis_text(file).flex_1().text_color(t.text))
             .into_any_element(),
     )
 }
@@ -1008,68 +996,63 @@ fn render_preset_pill(
     let interactive = !modal_open;
 
     let scale = t.ui_scale.max(1.0);
-    let pill = div()
-        .id(("win-preset-pill", usize::from(open)))
-        .flex_shrink()
-        .min_w(px(0.))
-        .max_w(px(if compact {
-            (52. * scale).round()
-        } else {
-            (148. * scale).round()
-        }))
-        .h(px((f32::from(t.control_h_sm) - 2.).max(22.)))
-        .px(px(if compact { 6. } else { 7. }))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .rounded(t.radius_md)
-        .border_1()
-        .border_color(if open {
-            t.accent
-        } else if non_default || modified {
-            t.line_strong
-        } else {
-            t.line
-        })
-        .bg(if open { t.selected } else { t.panel })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45).cursor_default())
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .tooltip(tip(tooltip_text, cycle_hint))
-                .hover(move |s| s.bg(t.hover).border_color(t.accent))
-                .active(move |s| s.bg(t.selected))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_popover(PopoverKind::Presets, w, cx);
-                }))
-        })
-        .child(icon_el)
-        .when(!compact, |d| {
-            d.child(
-                div()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .text_size(t.text_sm)
-                    .text_color(if open || non_default {
+    let pill =
+        div()
+            .id(("win-preset-pill", usize::from(open)))
+            .flex_shrink()
+            .min_w(px(0.))
+            .max_w(px(if compact {
+                (52. * scale).round()
+            } else {
+                (148. * scale).round()
+            }))
+            .h(px((f32::from(t.control_h_sm) - 2.).max(22.)))
+            .px(px(if compact { 6. } else { 7. }))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(t.radius_md)
+            .border_1()
+            .border_color(if open {
+                t.accent
+            } else if non_default || modified {
+                t.line_strong
+            } else {
+                t.line
+            })
+            .bg(if open { t.selected } else { t.panel })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .when(modal_open, |d| d.opacity(0.45).cursor_default())
+            .when(interactive, |d| {
+                d.cursor_pointer()
+                    .tooltip(tip(tooltip_text, cycle_hint))
+                    .hover(move |s| s.bg(t.hover).border_color(t.accent))
+                    .active(move |s| s.bg(t.selected))
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.toggle_popover(PopoverKind::Presets, w, cx);
+                    }))
+            })
+            .child(icon_el)
+            .when(!compact, |d| {
+                d.child(ellipsis_text(label).text_size(t.text_sm).text_color(
+                    if open || non_default {
                         t.text
                     } else {
                         t.text_muted
-                    })
-                    .child(label),
-            )
-        })
-        .when(modified, |d| {
-            d.child(div().size(px(5.)).flex_none().rounded_full().bg(t.accent))
-        })
-        .child(
-            div()
-                .flex_none()
-                .text_size(t.text_xs)
-                .text_color(if open { t.accent } else { t.text_faint })
-                .child("▾"),
-        );
+                    },
+                ))
+            })
+            .when(modified, |d| {
+                d.child(div().size(px(5.)).flex_none().rounded_full().bg(t.accent))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(t.text_xs)
+                    .text_color(if open { t.accent } else { t.text_faint })
+                    .child("▾"),
+            );
 
     div()
         .relative()
@@ -1247,13 +1230,9 @@ pub(in crate::ui) fn render_update_pill_for(
             })
             .child(icon(glyph, 11., t.accent))
             .child(
-                div()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
+                ellipsis_text(label)
                     .text_size(t.text_sm)
-                    .text_color(if highlight { t.text } else { t.text_muted })
-                    .child(label),
+                    .text_color(if highlight { t.text } else { t.text_muted }),
             )
             .into_any_element(),
     )

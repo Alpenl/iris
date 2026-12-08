@@ -15,7 +15,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{badge_pill, hbetween, hstack, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
 use super::super::state::settings_keys;
 use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
@@ -403,15 +403,11 @@ pub(super) fn render_plugin_directory(
             // `truncate()` (no-wrap) text, so long specs would be clipped mid-glyph.
             .child(
                 hstack(0.).w_full().child(
-                    div()
+                    ellipsis_text(entry.github_spec)
                         .flex_1()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
                         .font_family(mono_font.clone())
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(entry.github_spec),
+                        .text_color(t.text_faint),
                 ),
             )
             .when(!perm_pills.is_empty(), |d| {

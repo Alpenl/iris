@@ -17,7 +17,7 @@ use crate::ui::actions::ToggleMute;
 use crate::ui::controls::DockOverflowControl;
 use crate::ui::kit::form::{chip_button, stepper_for};
 use crate::ui::kit::list_row::with_kb_focus_ring;
-use crate::ui::kit::{hbetween, hstack, icon, vstack};
+use crate::ui::kit::{ellipsis_text, hbetween, hstack, icon, vstack};
 use crate::ui::popover::{PopoverAction, ScrollNode};
 use crate::ui::state::PopoverKind;
 use crate::ui::views::model_listener;
@@ -316,14 +316,7 @@ pub(super) fn render_overflow_volume_row(
                         13.,
                         if silent { t.accent } else { t.text_dim },
                     ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .line_clamp(1)
-                            .text_ellipsis()
-                            .child(loc.pick("音量", "Volume")),
-                    ),
+                    .child(ellipsis_text(loc.pick("音量", "Volume")).flex_1()),
             )
             .child(stepper_for(
                 "ov-vol",
@@ -365,14 +358,7 @@ pub(super) fn render_eq_section(
                 .text_size(t.text_xs)
                 .text_color(t.text_dim)
                 .child(icon(Icon::Sliders, 12., t.text_faint))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(loc.pick("画面均衡器", "Video Equalizer")),
-                ),
+                .child(ellipsis_text(loc.pick("画面均衡器", "Video Equalizer")).flex_1()),
         )
         .child(
             div()
@@ -424,14 +410,11 @@ pub(super) fn render_eq_section(
                 .flex_wrap()
                 .min_h(t.control_h_sm)
                 .child(
-                    div()
+                    ellipsis_text(ch.label_for(loc))
                         .flex_1()
                         .min_w(px(72.))
-                        .line_clamp(1)
-                        .text_ellipsis()
                         .text_size(t.text_sm)
-                        .text_color(if val != 0 { t.text } else { t.text_muted })
-                        .child(ch.label_for(loc)),
+                        .text_color(if val != 0 { t.text } else { t.text_muted }),
                 )
                 .child(stepper_for(
                     id,

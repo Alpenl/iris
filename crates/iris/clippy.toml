@@ -13,4 +13,7 @@ disallowed-methods = [
     { path = "iris_mpv::RenderHandle::new", reason = "RenderHandle may only be constructed for the video surface" },
     { path = "iris_core::player::Session::render_handle", reason = "Session::render_handle may only be called in crates/iris/src/video/" },
     { path = "iris_core::player::Session::video_recovery", reason = "Session::video_recovery may only be called in crates/iris/src/video/" },
+    { path = "gpui::styled::Styled::text_ellipsis", reason = "gpui 0.2.2 mutates TextLayout runs across Taffy re-measures and panics on Windows DirectWrite; use crate::ui::kit::ellipsis_text" },
+    { path = "gpui::styled::Styled::truncate", reason = "gpui 0.2.2 mutates TextLayout runs across Taffy re-measures and panics on Windows DirectWrite; use crate::ui::kit::ellipsis_text" },
+    { path = "gpui::styled::Styled::text_overflow", reason = "gpui 0.2.2 mutates TextLayout runs across Taffy re-measures and panics on Windows DirectWrite; use crate::ui::kit::ellipsis_text" },
 ]

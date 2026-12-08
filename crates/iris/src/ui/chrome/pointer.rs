@@ -14,6 +14,7 @@ use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome}
 use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
+use crate::ui::kit::ellipsis_text;
 use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
@@ -119,15 +120,11 @@ pub(in crate::ui) fn render_top_pill(
             })
             .child(div().flex_none().size(px(6.)).bg(dot_color))
             .child(
-                div()
+                ellipsis_text(msg)
                     .flex_1()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
                     .font_family(mono_font.clone())
                     .text_size(t.text_md)
-                    .text_color(t.text)
-                    .child(msg),
+                    .text_color(t.text),
             )
             .when(is_error, |d| {
                 d.child(

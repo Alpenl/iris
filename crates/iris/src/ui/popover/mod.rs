@@ -26,7 +26,7 @@ use super::actions::{
 use super::controls::MAX_VISIBLE_TOOLBAR_BUTTONS;
 use super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::kit::modal::menu_divider;
-use super::kit::tip;
+use super::kit::{ellipsis_text, tip};
 use super::nav::ListCursor;
 use super::plugin_ui::overlay::resolve_overlay_color;
 use super::plugin_ui::{plugin_icon_svg, visible_status_badge_limit, visible_toolbar_limit};
@@ -288,14 +288,10 @@ pub(super) fn popover_header(
         .border_b_1()
         .border_color(t.line)
         .child(
-            div()
+            ellipsis_text(title)
                 .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
                 .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(title),
+                .text_color(t.text_dim),
         )
         .when_some(hint, |d, hint| {
             d.child(
@@ -673,14 +669,10 @@ pub(super) fn render_popover(
                     .justify_between()
                     .gap(px(8.))
                     .child(
-                        div()
+                        ellipsis_text(format!("▸ {label}"))
                             .flex_1()
-                            .min_w(px(0.))
-                            .line_clamp(1)
-                            .text_ellipsis()
                             .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(format!("▸ {label}")),
+                            .text_color(t.text),
                     )
                     .child(
                         div()
@@ -1130,14 +1122,7 @@ fn render_plugin_overflow_popover(
             .text_color(text_col)
             .tooltip(tip(tip_str, None))
             .child(div().flex_none().size(px(6.)).bg(dot_col))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .child(badge.text.clone()),
-            )
+            .child(ellipsis_text(badge.text.clone()).flex_1())
     };
 
     let children: Vec<AnyElement> = scroll_nodes
@@ -1202,14 +1187,7 @@ fn render_plugin_overflow_popover(
                                     |d, tip_str| d.tooltip(tip(tip_str, None)),
                                 )
                                 .child(plugin_icon_svg(icon_path, 14., icon_col))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .line_clamp(1)
-                                        .text_ellipsis()
-                                        .child(item.label),
-                                ),
+                                .child(ellipsis_text(item.label).flex_1()),
                             item.kb_focused,
                             t,
                         )

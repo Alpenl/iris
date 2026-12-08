@@ -23,9 +23,9 @@ use super::actions::{
     RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop,
     TogglePause,
 };
-use super::kit::hstack;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
+use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
 use super::state::BuiltinDialog;
 use super::views::model_listener;
@@ -172,14 +172,10 @@ pub(super) fn render_context_menu(
                 .px(px(8.))
                 .py(px(3.))
                 .child(
-                    div()
+                    ellipsis_text(name)
                         .flex_1()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(name),
+                        .text_color(t.text_faint),
                 )
                 .into_any_element(),
             ContextEntry::Item {

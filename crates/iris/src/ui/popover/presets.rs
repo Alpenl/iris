@@ -21,7 +21,7 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::modal::menu_divider;
-use crate::ui::kit::{badge_pill, hstack, icon};
+use crate::ui::kit::{badge_pill, ellipsis_text, hstack, icon};
 use crate::ui::strings::presets as p_str;
 use crate::ui::views::model_listener;
 
@@ -211,14 +211,10 @@ fn footer_action_row(
             .active(move |s| s.bg(t.selected))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
+                ellipsis_text(label)
                     .flex_1()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
                     .text_size(t.text_sm)
-                    .text_color(if accent { t.accent } else { t.text_muted })
-                    .child(label),
+                    .text_color(if accent { t.accent } else { t.text_muted }),
             ),
         kb_focused,
         t,
@@ -279,13 +275,9 @@ fn render_preset_row(
                         hstack(5.)
                             .w_full()
                             .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .line_clamp(1)
-                                    .text_ellipsis()
+                                ellipsis_text(label)
                                     .text_size(t.text_md)
-                                    .text_color(if active { t.text } else { t.text_muted })
-                                    .child(label),
+                                    .text_color(if active { t.text } else { t.text_muted }),
                             )
                             .when_some(plugin_badge, |d, pname| {
                                 d.child(
@@ -300,14 +292,10 @@ fn render_preset_row(
                     )
                     .when(!desc.trim().is_empty(), |d| {
                         d.child(
-                            div()
+                            ellipsis_text(desc)
                                 .w_full()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
                                 .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(desc),
+                                .text_color(t.text_faint),
                         )
                     }),
             )

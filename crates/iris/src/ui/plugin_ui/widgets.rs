@@ -15,7 +15,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::FormEnterCallback;
-use super::super::kit::{hbetween, hstack, surface_card, tip, vstack};
+use super::super::kit::{ellipsis_text, hbetween, hstack, surface_card, tip, vstack};
 use super::super::views::model_listener;
 use super::overlay::resolve_overlay_color;
 use super::plugin_icon_svg;
@@ -116,10 +116,7 @@ fn txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
 }
 
 fn trunc_txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
-    txt(s, size, col)
-        .min_w(px(0.))
-        .line_clamp(1)
-        .text_ellipsis()
+    ellipsis_text(s).text_size(size).text_color(col)
 }
 
 fn row_box(id: impl Into<ElementId>, bg: Rgba, border: Rgba, t: ThemeTokens) -> Stateful<Div> {
@@ -218,13 +215,7 @@ fn icon_pill_button(
         .when_some(icon_path, |d, path| {
             d.child(plugin_icon_svg(path, 12., icon_col))
         })
-        .child(
-            div()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(label.into()),
-        )
+        .child(ellipsis_text(label))
 }
 
 /// ISO/IEC 18004 requires at least 4 modules of pure-white quiet zone on every side.

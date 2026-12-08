@@ -19,8 +19,8 @@ use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::form::chip_button;
 use super::super::kit::list_row::{middle_ellipsis_title, row_action_icon};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, compact_icon_button, hbetween, hstack, icon,
-    section_label, tip, vstack,
+    ButtonSize, ButtonVariant, badge_pill, button, compact_icon_button, ellipsis_text, hbetween,
+    hstack, icon, section_label, tip, vstack,
 };
 use super::super::state::BuiltinDialog;
 use super::super::views::model_listener;
@@ -117,14 +117,10 @@ fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
         .gap(px(6.))
         .child(icon(glyph, 13., t.accent))
         .child(
-            div()
+            ellipsis_text(title)
                 .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
                 .text_size(t.text_md)
-                .text_color(t.text)
-                .child(title),
+                .text_color(t.text),
         )
 }
 
@@ -414,14 +410,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                         .border_color(t.line)
                                         .bg(t.window_bg)
                                         .child(
-                                            div()
-                                                .min_w(px(0.))
-                                                .line_clamp(1)
-                                                .text_ellipsis()
+                                            ellipsis_text(b)
                                                 .font_family(mono_font.clone())
                                                 .text_size(t.text_xs)
-                                                .text_color(t.text_dim)
-                                                .child(b),
+                                                .text_color(t.text_dim),
                                         ),
                                 )
                             }),
@@ -703,14 +695,10 @@ fn remote_sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     .px(px(2.))
                     .child(
                         hstack(0.).flex_1().min_w(px(0.)).child(
-                            div()
+                            ellipsis_text(pname)
                                 .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
                                 .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(pname),
+                                .text_color(t.text_dim),
                         ),
                     )
                     .when(count > 1, |d| {
@@ -837,28 +825,20 @@ fn source_row(
                 .min_w(px(0.))
                 .child(
                     hstack(0.).w_full().child(
-                        div()
+                        ellipsis_text(desc.name)
                             .flex_1()
-                            .min_w(px(0.))
-                            .line_clamp(1)
-                            .text_ellipsis()
                             .text_size(t.text_sm)
-                            .text_color(if is_active { t.text } else { t.text_muted })
-                            .child(desc.name),
+                            .text_color(if is_active { t.text } else { t.text_muted }),
                     ),
                 )
                 .when_some(subtitle, |d, sub| {
                     d.child(
                         hstack(0.).w_full().child(
-                            div()
+                            ellipsis_text(sub)
                                 .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
                                 .font_family(mono_font)
                                 .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(sub),
+                                .text_color(t.text_faint),
                         ),
                     )
                 }),

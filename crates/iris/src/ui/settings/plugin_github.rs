@@ -11,7 +11,7 @@ use iris_plugin_host::GithubSourceRecord;
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
-use super::super::kit::{badge_pill, hbetween, hstack, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -122,28 +122,20 @@ pub(super) fn render_plugin_github_row(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| cx.open_url(&repo_url))
         .child(
-            div()
+            ellipsis_text(spec_label)
                 .flex_1()
-                .min_w(px(0.))
-                .font_family(mono_font.clone())
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(spec_label),
+                .font_family(mono_font.clone()),
         );
 
     let mut left = vstack(3.).flex_1().min_w(px(140.)).child(repo_link);
     if !is_pinned && let Some(tag) = release_tag {
         left = left.child(
             hstack(0.).w_full().child(
-                div()
+                ellipsis_text(s_ws::plugin_gh_release_label(&tag))
                     .flex_1()
-                    .min_w(px(0.))
                     .font_family(mono_font)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .child(s_ws::plugin_gh_release_label(&tag)),
+                    .text_color(t.text_faint),
             ),
         );
     }
