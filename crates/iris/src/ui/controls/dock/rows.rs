@@ -1,8 +1,8 @@
 //! Typed Video/Audio and Photo transport token builders for the bottom dock.
 
 use gpui::{
-    AnyElement, App, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
 use iris_core::player::{TrackKind, format_time};
@@ -326,18 +326,44 @@ pub(super) fn build_photo_tokens(
     toks.push(DockToken::Item(
         step_button(model, "prev", -1, t, cx).into_any_element(),
     ));
-    let (pos_str, total_str) = m.catalog().photo_counter_strings(
-        cur_uri.as_ref(),
-        session.current().is_some(),
-        session.current_uri().is_some(),
-    );
+    let photo_paths = m.catalog().photo_paths();
+    let in_photo_strip = !m.catalog().is_queue_active(cur_uri.as_ref())
+        && !photo_paths.is_empty()
+        && session
+            .current()
+            .is_some_and(|cur| photo_paths.iter().any(|p| p == cur));
+    let (pos_str, total_str, counter_tip) = if in_photo_strip {
+        let photo_total = photo_paths.len();
+        let photo_pos = m.catalog().filmstrip_index().min(photo_total - 1) + 1;
+        let playable_total = m.catalog().playable_count();
+        let tip_text = (playable_total > photo_total).then(|| match loc {
+            iris_core::locale::UiLocale::ZhHans => {
+                format!("照片 {photo_pos} / {photo_total}（当前目录共 {playable_total} 项媒体）")
+            }
+            iris_core::locale::UiLocale::En => {
+                format!(
+                    "Photo {photo_pos} / {photo_total} ({playable_total} total items in folder)"
+                )
+            }
+        });
+        (photo_pos.to_string(), photo_total.to_string(), tip_text)
+    } else {
+        let (p, tot) = m.catalog().photo_counter_strings(
+            cur_uri.as_ref(),
+            session.current().is_some(),
+            session.current_uri().is_some(),
+        );
+        (p, tot, None)
+    };
     toks.push(DockToken::Item(
         hstack(if vis.compact { 4. } else { 6. })
+            .id("photo-counter")
             .flex_none()
             .whitespace_nowrap()
             .px(px(if vis.compact { 4. } else { 6. }))
             .font_family(ThemeFonts::of(cx).mono)
             .text_size(t.text_md)
+            .when_some(counter_tip, |d, text| d.tooltip(tip(text, None)))
             .child(div().text_color(t.text).child(pos_str))
             .child(div().text_color(t.text_faint).child("/"))
             .child(div().text_color(t.text_dim).child(total_str))

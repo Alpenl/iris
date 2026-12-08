@@ -90,6 +90,7 @@ fn probe_surface_delta(
     )
 }
 
+#[cfg(test)]
 pub(in crate::ui) fn build_viewport_key_context(
     has_blocking_overlay: bool,
     dir_popup_open: bool,
@@ -97,9 +98,30 @@ pub(in crate::ui) fn build_viewport_key_context(
     kind: Option<Kind>,
     zoomed: bool,
 ) -> KeyContext {
+    build_viewport_key_context_with_sidebar_nav(
+        has_blocking_overlay,
+        dir_popup_open,
+        false,
+        text_input_focused,
+        kind,
+        zoomed,
+    )
+}
+
+pub(in crate::ui) fn build_viewport_key_context_with_sidebar_nav(
+    has_blocking_overlay: bool,
+    dir_popup_open: bool,
+    sidebar_nav_active: bool,
+    text_input_focused: bool,
+    kind: Option<Kind>,
+    zoomed: bool,
+) -> KeyContext {
     let mut kc = KeyContext::default();
-    if has_blocking_overlay || dir_popup_open || text_input_focused {
+    if has_blocking_overlay || dir_popup_open || sidebar_nav_active || text_input_focused {
         kc.add("Overlay");
+        if sidebar_nav_active && !has_blocking_overlay && !text_input_focused {
+            kc.add("SidebarNav");
+        }
     } else {
         kc.add("Viewport");
         kc.set(
@@ -339,6 +361,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.catalog_ui.sidebar_kb_active {
+            self.catalog_ui.sidebar_kb_active = false;
+            self.notify_ui(cx);
+        }
         if let Some(cmd) =
             input::resolve_pointer_input(PointerInput::MiddleClick, self.input_context())
         {
@@ -371,6 +397,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.catalog_ui.sidebar_kb_active = false;
         self.overlays.open_context_menu(ContextMenu {
             pos: ev.position,
             target: ContextTarget::Viewport,
@@ -386,6 +413,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.catalog_ui.sidebar_kb_active {
+            self.catalog_ui.sidebar_kb_active = false;
+            self.notify_ui(cx);
+        }
         if !self.is_fullscreen()
             && !self.has_blocking_overlay()
             && (ev.modifiers.alt || ev.modifiers.secondary())
@@ -650,9 +681,10 @@ pub(in crate::ui) fn render_viewport(
     let dir_popup_open = m.overlays.dir_popup.is_open();
     let focus = m.focus.clone();
 
-    let kc = build_viewport_key_context(
+    let kc = build_viewport_key_context_with_sidebar_nav(
         m.has_blocking_overlay(),
         dir_popup_open,
+        m.sidebar_kb_nav_active(),
         m.text_inputs.is_any_focused(window),
         kind,
         vp.image.zoomed(),

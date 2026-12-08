@@ -14,12 +14,51 @@ use iris_core::settings::{ResolvedChromeStyle, Side};
 use super::super::WindowShell;
 use super::super::actions::{ToggleDirectory, ToggleFavorite, ToggleFullscreen, ToggleInfo};
 use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
+use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
+use super::fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
 use super::timeline::render_timeline_inline;
 use super::{anchor_wrap, dock_sep};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+/// Live occupancy of optional plugin/stream slots on the bottom dock so empty slots do not
+/// reserve phantom width and starve core controls (`Volume`, `Speed`, `Audio`, `Loop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct DockSlotOccupancy {
+    pub(in crate::ui) toolbar_buttons: usize,
+    pub(in crate::ui) status_badges: usize,
+    pub(in crate::ui) has_stream_variant: bool,
+    pub(in crate::ui) has_dock_sidebar_toggle: bool,
+}
+
+impl DockSlotOccupancy {
+    /// Conservative worst-case slot occupancy used by static baseline `for_width`.
+    #[cfg(test)]
+    pub(in crate::ui) const WORST_CASE: Self = Self {
+        toolbar_buttons: MAX_VISIBLE_TOOLBAR_BUTTONS,
+        status_badges: MAX_VISIBLE_STATUS_BADGES,
+        has_stream_variant: true,
+        has_dock_sidebar_toggle: false,
+    };
+
+    /// Normalized logical width reclaimed when optional plugin/stream slots are empty or sparse.
+    pub(in crate::ui) fn reclaimed_width(self) -> f32 {
+        let free_tb =
+            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
+        let free_status =
+            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 16.0;
+        let free_variant = if self.has_stream_variant { 0.0 } else { 28.0 };
+        let reclaimed = (free_tb + free_status + free_variant).min(104.0);
+        let extra_sidebar = if self.has_dock_sidebar_toggle {
+            28.0
+        } else {
+            0.0
+        };
+        (reclaimed - extra_sidebar).max(0.0)
+    }
+}
 
 /// Every secondary dock control that can overflow into `MoreMenu` when window width narrows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,11 +105,28 @@ pub(in crate::ui) struct DockVisibility {
 }
 
 impl DockVisibility {
+    #[cfg(test)]
     pub(in crate::ui) fn for_scaled_width(
         avail_w: f32,
         ui_scale: f32,
         kind: Kind,
         style: ResolvedChromeStyle,
+    ) -> Self {
+        Self::for_scaled_width_with_slots(
+            avail_w,
+            ui_scale,
+            kind,
+            style,
+            DockSlotOccupancy::WORST_CASE,
+        )
+    }
+
+    pub(in crate::ui) fn for_scaled_width_with_slots(
+        avail_w: f32,
+        ui_scale: f32,
+        kind: Kind,
+        style: ResolvedChromeStyle,
+        slots: DockSlotOccupancy,
     ) -> Self {
         let scale = if ui_scale.is_finite() {
             ui_scale.clamp(
@@ -85,23 +141,40 @@ impl DockVisibility {
         } else {
             0.
         };
-        Self::for_width(norm_w, kind, style)
+        Self::for_width_with_slots(norm_w, kind, style, slots)
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn for_width(avail_w: f32, kind: Kind, style: ResolvedChromeStyle) -> Self {
-        let w = if avail_w.is_finite() {
+        Self::for_width_with_slots(avail_w, kind, style, DockSlotOccupancy::WORST_CASE)
+    }
+
+    pub(in crate::ui) fn for_width_with_slots(
+        avail_w: f32,
+        kind: Kind,
+        style: ResolvedChromeStyle,
+        slots: DockSlotOccupancy,
+    ) -> Self {
+        let raw_w = if avail_w.is_finite() {
             avail_w.max(0.)
         } else {
             0.
         };
         let floating = style == ResolvedChromeStyle::Floating;
         let dual_row = style == ResolvedChromeStyle::DualRow;
-        let compact = w < 620. || floating;
+        // Keep compact spacing/readout tied to true geometric width so narrow docks stay crisp,
+        // while reclaiming unused plugin/variant slot budget (`w`) for secondary media controls.
+        let compact = raw_w < 620. || floating;
+        let w = if raw_w >= 460. {
+            raw_w + slots.reclaimed_width()
+        } else {
+            raw_w
+        };
         match kind {
             Kind::Video => Self {
                 compact,
                 show_time_total: w >= 540. || floating,
-                show_dual_extras: dual_row && w >= 780.,
+                show_dual_extras: dual_row && raw_w >= 780.,
                 show_subtitles: w >= 520.,
                 show_audio_track: w >= 560.,
                 show_audio_lang: w >= if dual_row { 920. } else { 860. } && !floating,

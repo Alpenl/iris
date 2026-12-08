@@ -315,6 +315,29 @@ impl CatalogController {
         Some(self.browse_plugin_source(plugins, &pid, &sid, folder, None, query, now))
     }
 
+    /// Returns the bookmark `id` if the currently browsed local folder or plugin folder is pinned.
+    pub fn current_location_bookmark_id(&self) -> Option<&str> {
+        let (uri, folder_id) = match &self.active_source {
+            ActiveSource::Local => {
+                let folder = self.local_dir.folder()?;
+                (MediaUri::Local(folder.to_path_buf()), None)
+            }
+            ActiveSource::Plugin(ps) => (
+                MediaUri::Plugin {
+                    plugin_id: ps.plugin_id.clone(),
+                    source_id: ps.source_id.clone(),
+                    entry_id: ps.folder_id.clone().unwrap_or_default(),
+                },
+                ps.folder_id.clone(),
+            ),
+        };
+        self.locations
+            .bookmarks
+            .iter()
+            .find(|b| b.uri == uri && b.folder_id == folder_id)
+            .map(|b| b.id.as_str())
+    }
+
     /// Pins the currently browsed local folder or plugin source folder to `locations.json`.
     pub fn pin_current_location(&mut self) -> Result<PinnedBookmark, &'static str> {
         let (name, uri, folder_id) = match &self.active_source {

@@ -190,7 +190,7 @@ pub const fn audio_eq_preset_label(locale: UiLocale, preset: AudioEqPreset) -> &
 pub const fn sidebar_mode_heading(locale: UiLocale, mode: SidebarMode) -> &'static str {
     match mode {
         SidebarMode::Files => locale.pick("本地目录", "Local Folder"),
-        SidebarMode::Sources => locale.pick("数据源与书签", "Sources & Bookmarks"),
+        SidebarMode::Sources => locale.pick("媒体库", "Library"),
         SidebarMode::Queue => locale.pick("独立播放队列", "Play Queue"),
         SidebarMode::Plugins => locale.pick("插件工作台", "Plugins"),
     }

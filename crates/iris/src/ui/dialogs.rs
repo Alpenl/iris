@@ -693,8 +693,9 @@ pub(super) fn render_builtin_dialog(
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
     let scrim_top = f32::from(m.modal_scrim_top(t));
-    let modal_w = (f32::from(vp.width) - 32.).clamp(0., 460.);
-    let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., 520.);
+    let scale = t.ui_scale.max(1.0);
+    let modal_w = (f32::from(vp.width) - 32.).clamp(0., (460. * scale).round());
+    let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
 
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.overlays.dialog = None;

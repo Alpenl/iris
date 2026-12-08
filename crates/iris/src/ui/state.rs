@@ -220,10 +220,13 @@ pub(in crate::ui) struct AutoLoadMoreKey {
 
 /// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
 /// `gpui::Task`s) paired with [`iris_app::CatalogController`].
+#[derive(Default)]
 pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
+    pub(in crate::ui) queue_focus_index: Option<usize>,
+    pub(in crate::ui) sidebar_kb_active: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
     pub(in crate::ui) queue_scroll: UniformListScrollHandle,
     pub(in crate::ui) hovered_queue_row: Option<usize>,
@@ -235,27 +238,6 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
-}
-
-impl Default for CatalogUiState {
-    fn default() -> Self {
-        Self {
-            thumbs: ThumbCache::default(),
-            dir_scroll: UniformListScrollHandle::default(),
-            dir_focus_index: None,
-            auto_load_more_key: None,
-            queue_scroll: UniformListScrollHandle::default(),
-            hovered_queue_row: None,
-            hovered_recent_row: None,
-            recent_history_collapsed: true,
-            slideshow: iris_app::SlideshowState::default(),
-            slideshow_task: None,
-            favorite_scan: None,
-            directory_refresh: None,
-            remote_load: None,
-            store_flush: None,
-        }
-    }
 }
 
 /// Structured shortcut recording conflict kept alive until dismissed or resolved.

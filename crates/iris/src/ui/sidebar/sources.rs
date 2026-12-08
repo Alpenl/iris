@@ -1,6 +1,5 @@
-//! Single canonical Data Sources & Bookmarks sidebar panel: quick open actions,
-//! dynamic `plugins.source_providers()` `+ 添加…` buttons, pinned bookmarks,
-//! and `plugins.media_sources()` instance cards (`Configure` / `Remove`).
+//! Media Library (`媒体库` / `Library`) sidebar panel: frequency-ordered Pinned Bookmarks,
+//! Recent Playback History (expanded by default), and Remote / Network Stream connections.
 
 use gpui::{
     App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
@@ -16,18 +15,37 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
-use super::super::actions::{OpenFile, OpenFolder};
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::form::chip_button;
-use super::super::kit::list_row::row_action_icon;
+use super::super::kit::list_row::{middle_ellipsis_title, row_action_icon};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hbetween, hstack, icon,
-    icon_button, section_label, surface_card, tip, vstack,
+    ButtonSize, ButtonVariant, badge_pill, button, compact_icon_button, hbetween, hstack, icon,
+    section_label, tip, vstack,
 };
 use super::super::state::BuiltinDialog;
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+/// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
+/// vs `+ 添加百度网盘`).
+fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
+    let trimmed = provider_label.trim();
+    match loc {
+        UiLocale::ZhHans => {
+            if trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                format!("+ 添加 {trimmed}")
+            } else {
+                format!("+ 添加{trimmed}")
+            }
+        }
+        UiLocale::En => format!("+ Add {trimmed}"),
+    }
+}
 
 pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> impl IntoElement {
     let t = ThemeTokens::of(cx);
@@ -49,13 +67,12 @@ pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> i
         .flex()
         .flex_col()
         .gap(px(14.))
-        .child(quick_open_section(model, t, cx))
-        .child(sources_section(model, t, cx))
         .child(bookmarks_section(model, t, cx))
         .child(recent_history_section(model, t, cx))
+        .child(remote_sources_section(model, t, cx))
 }
 
-/// Section with a title, a count badge and a placeholder card when empty.
+/// Section with a title, an optional non-zero count badge, and a lightweight single-line hint when empty.
 fn counted_section(
     title: &'static str,
     count: usize,
@@ -76,13 +93,15 @@ fn counted_section(
                 .justify_between()
                 .gap(px(6.))
                 .child(section_label(title, t))
-                .child(badge_pill(count.to_string(), false, t, cx)),
+                .when(count > 0, |d| {
+                    d.child(badge_pill(count.to_string(), false, t, cx))
+                }),
         )
         .when(count == 0, |d| {
             d.child(
-                surface_card(0., t)
-                    .p(px(8.))
-                    .text_size(t.text_sm)
+                div()
+                    .px(px(2.))
+                    .text_size(t.text_xs)
                     .text_color(t.text_faint)
                     .child(empty_hint),
             )
@@ -109,85 +128,7 @@ fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
         )
 }
 
-/// Quick open actions plus one `+ 添加…` button per plugin source provider.
-fn quick_open_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let can_select_mixed = cx.can_select_mixed_files_and_dirs();
-    let providers = m.plugins().source_providers();
-    let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
-        let cmd = spec.add_command_id;
-        let label = match loc {
-            UiLocale::ZhHans => format!("+ 添加{}", spec.label),
-            UiLocale::En => format!("+ Add {}", spec.label),
-        };
-        bordered_button(("src-provider-add", i), label, true, t).on_click(model_listener(
-            model,
-            move |this, _, w, cx| {
-                this.invoke_plugin_command(&pid, &cmd, w, cx);
-            },
-        ))
-    });
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(section_label(
-            loc.pick("快速打开与连接创建", "Quick Open & Connections"),
-            t,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    bordered_button(
-                        "src-open-local",
-                        if can_select_mixed {
-                            loc.pick("本地文件 / 目录…", "Local File / Folder…")
-                        } else {
-                            loc.pick("本地文件…", "Local File…")
-                        },
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.open_file(&OpenFile, w, cx);
-                    })),
-                )
-                .when(!can_select_mixed, |d| {
-                    d.child(
-                        bordered_button(
-                            "src-open-folder",
-                            loc.pick("本地文件夹…", "Local Folder…"),
-                            false,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            |this, _, w, cx| {
-                                this.open_folder(&OpenFolder, w, cx);
-                            },
-                        )),
-                    )
-                })
-                .child(
-                    bordered_button(
-                        "src-open-http",
-                        loc.pick("网络流 URL…", "Network Stream URL…"),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-                    })),
-                )
-                .children(provider_buttons),
-        )
-}
-
-/// Collapsible 20-item Recent History drawer accessible even while playing media.
+/// Collapsible 20-item Recent History drawer (expanded by default; destructive actions hidden when collapsed).
 fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
@@ -234,7 +175,9 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         .child(if collapsed { "▸" } else { "▾" }),
                 )
                 .child(section_label(loc.pick("最近播放", "Recent"), t))
-                .child(badge_pill(count.to_string(), false, t, cx))
+                .when(count > 0, |d| {
+                    d.child(badge_pill(count.to_string(), false, t, cx))
+                })
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.catalog_ui.recent_history_collapsed =
                         !this.catalog_ui.recent_history_collapsed;
@@ -244,7 +187,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     this.notify_ui(cx);
                 })),
         )
-        .when(count > 0, |d| {
+        .when(count > 0 && !collapsed, |d| {
             d.child(
                 div()
                     .flex_none()
@@ -337,13 +280,13 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     }
     if recents.is_empty() {
         return sec.child(
-            surface_card(0., t)
-                .p(px(8.))
-                .text_size(t.text_sm)
+            div()
+                .px(px(2.))
+                .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .child(loc.pick(
-                    "最近播放的本地媒体、网络流与插件条目会显示在此处（最多 20 条）",
-                    "Recently played local media, streams, and plugin items appear here (up to 20).",
+                    "播放过的本地媒体、网络流与远程条目会记录在此处（最多 20 条）",
+                    "Recently played local files, streams, and remote items appear here (up to 20).",
                 )),
         );
     }
@@ -534,14 +477,8 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                             },
                         ))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .text_size(t.text_sm)
-                                .text_color(if is_current { t.text } else { t.text_muted })
-                                .child(label),
+                            middle_ellipsis_title(label.into(), t.text_sm)
+                                .text_color(if is_current { t.text } else { t.text_muted }),
                         ),
                 )
                 .children(trailing)
@@ -640,7 +577,7 @@ fn bookmark_card(
         )
         .on_click(on_remove)
     } else {
-        icon_button(("bm-del", i), Icon::Close, false, t)
+        compact_icon_button(("bm-del", i), Icon::Close, false, false, t)
             .tooltip(tip(loc.pick("移除书签", "Remove Bookmark"), None))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_remove)
@@ -675,8 +612,8 @@ struct PluginSourceGroup {
     entries: Vec<(usize, SourceDescriptor)>,
 }
 
-/// Connected `MediaSource` instances grouped by owning plugin into compact clickable rows.
-fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+/// Connected `MediaSource` instances grouped by owning plugin plus secondary remote/network actions.
+fn remote_sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_plugin_source: Option<(String, String)> = match m.catalog().active_source() {
@@ -700,12 +637,47 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
         }
     }
 
+    let providers = m.plugins().source_providers();
+    let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
+        let cmd = spec.add_command_id;
+        let label = format_add_provider_label(loc, &spec.label);
+        button(
+            ("src-provider-add", i),
+            label,
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.invoke_plugin_command(&pid, &cmd, w, cx);
+        }))
+    });
+
+    let actions_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.))
+        .children(provider_buttons)
+        .child(
+            button(
+                "src-open-http",
+                loc.pick("打开网络流 URL…", "Open Network Stream…"),
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+            })),
+        );
+
     counted_section(
-        loc.pick("已连接数据源", "Connected Sources"),
+        loc.pick("远程数据源与网络流", "Remote Sources & Streams"),
         total_sources,
         loc.pick(
-            "尚未添加远程存储或云盘连接",
-            "No remote storage or cloud sources added yet.",
+            "尚未连接远程存储或云盘数据源",
+            "No remote storage or cloud sources connected yet.",
         ),
         t,
         cx,
@@ -756,6 +728,7 @@ fn sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div
                     .children(rows),
             )
     }))
+    .child(actions_row)
 }
 
 fn source_row(
@@ -793,7 +766,7 @@ fn source_row(
         let pid_cfg = pid.to_string();
         let sid_cfg = desc.id.clone();
         actions = actions.child(
-            icon_button(("src-cfg", i), Icon::Settings, false, t)
+            compact_icon_button(("src-cfg", i), Icon::Settings, false, false, t)
                 .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
@@ -829,7 +802,7 @@ fn source_row(
             );
         } else {
             actions = actions.child(
-                icon_button(("src-rm", i), Icon::Close, false, t)
+                compact_icon_button(("src-rm", i), Icon::Close, false, false, t)
                     .tooltip(tip(loc.pick("移除数据源", "Remove Source"), None))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(on_remove),
@@ -900,4 +873,27 @@ fn source_row(
                     .child("›"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::locale::UiLocale;
+
+    use super::format_add_provider_label;
+
+    #[test]
+    fn add_provider_label_inserts_space_before_ascii_and_omits_before_cjk() {
+        assert_eq!(
+            format_add_provider_label(UiLocale::ZhHans, "WebDAV 远程存储"),
+            "+ 添加 WebDAV 远程存储"
+        );
+        assert_eq!(
+            format_add_provider_label(UiLocale::ZhHans, "百度网盘"),
+            "+ 添加百度网盘"
+        );
+        assert_eq!(
+            format_add_provider_label(UiLocale::En, "WebDAV Storage"),
+            "+ Add WebDAV Storage"
+        );
+    }
 }

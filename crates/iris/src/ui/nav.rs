@@ -4,6 +4,8 @@
 
 use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window, point, px};
 use iris_app::{ActiveSource, DirRow};
+use iris_core::catalog::SidebarMode;
+use iris_core::library::Kind;
 
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
@@ -323,6 +325,16 @@ impl WindowShell {
             return;
         }
 
+        if layer == RootNavLayer::Workspace
+            && self.sidebar_kb_nav_active()
+            && is_settings_tab_shortcut_modifier(mods, crate::platform::IS_MACOS)
+        {
+            if self.handle_sidebar_tab_digit(key, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if matches!(layer, RootNavLayer::PluginModal | RootNavLayer::Settings)
             && key == "tab"
             && !mods.alt
@@ -339,7 +351,10 @@ impl WindowShell {
         }
 
         let handled = match layer {
-            RootNavLayer::Blocked | RootNavLayer::Palette | RootNavLayer::Workspace => false,
+            RootNavLayer::Blocked | RootNavLayer::Palette => false,
+            RootNavLayer::Workspace => {
+                self.sidebar_kb_nav_active() && self.handle_sidebar_workspace_key(key, window, cx)
+            }
             RootNavLayer::HostConsent if key == "enter" => {
                 self.approve_host_consent(window, cx);
                 true
@@ -459,10 +474,287 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn sidebar_kb_nav_active(&self) -> bool {
+        self.catalog_ui.sidebar_kb_active && self.sidebar_is_visible()
+    }
+
+    pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
+        self.catalog_ui.sidebar_kb_active = true;
+        self.sync_sidebar_kb_cursor();
+    }
+
+    pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self) {
+        match self.catalog().sidebar_mode() {
+            SidebarMode::Files => {
+                let len = self.catalog().rows().len();
+                if len == 0 {
+                    self.catalog_ui.dir_focus_index = None;
+                } else {
+                    let cur = self.playback_view().current_media_uri();
+                    let ix = self
+                        .catalog()
+                        .current_row_index(cur.as_ref())
+                        .or_else(|| ListCursor::clamp(self.catalog_ui.dir_focus_index, len))
+                        .unwrap_or(0);
+                    self.catalog_ui.dir_focus_index = Some(ix);
+                    self.catalog_ui
+                        .dir_scroll
+                        .scroll_to_item(ix, ScrollStrategy::Center);
+                }
+            }
+            SidebarMode::Queue => {
+                let len = self.catalog().queue().len();
+                if len == 0 {
+                    self.catalog_ui.queue_focus_index = None;
+                } else {
+                    let cur = self.playback_view().current_media_uri();
+                    let cur_ix = cur
+                        .as_ref()
+                        .and_then(|u| self.catalog().queue().position_of(u));
+                    let ix = cur_ix
+                        .or_else(|| ListCursor::clamp(self.catalog_ui.queue_focus_index, len))
+                        .unwrap_or(0);
+                    self.catalog_ui.queue_focus_index = Some(ix);
+                    self.catalog_ui
+                        .queue_scroll
+                        .scroll_to_item(ix, ScrollStrategy::Center);
+                }
+            }
+            SidebarMode::Sources | SidebarMode::Plugins => {}
+        }
+    }
+
+    fn switch_visible_sidebar_mode(
+        &mut self,
+        target_mode: SidebarMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog_ui.hovered_queue_row = None;
+        self.catalog_ui.hovered_recent_row = None;
+        self.plugin_ui.active_slider_drag = None;
+        self.app.set_sidebar_mode(target_mode);
+        self.sync_sidebar_kb_cursor();
+        self.sync_view_timer(cx);
+        self.reconcile_input_focus(window, cx);
+        self.broadcast_workspace_changed_now(Some(window), cx);
+        self.notify_ui(cx);
+    }
+
+    fn handle_sidebar_tab_digit(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let idx = match key {
+            "1" => 0,
+            "2" => 1,
+            "3" => 2,
+            "4" => 3,
+            _ => return false,
+        };
+        let tabs = self.app.effective_sidebar_tabs();
+        let Some(&target_mode) = tabs.get(idx) else {
+            return false;
+        };
+        self.switch_visible_sidebar_mode(target_mode, window, cx);
+        true
+    }
+
+    fn cycle_visible_sidebar_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tabs = self.app.effective_sidebar_tabs();
+        if tabs.len() < 2 {
+            return false;
+        }
+        let cur = tabs
+            .iter()
+            .position(|&m| m == self.catalog().sidebar_mode())
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.switch_visible_sidebar_mode(tabs[next], window, cx);
+        true
+    }
+
+    fn move_queue_focus(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.catalog().queue().len();
+        let Some(next) = ListCursor::move_by(self.catalog_ui.queue_focus_index, delta, len) else {
+            self.catalog_ui.queue_focus_index = None;
+            return;
+        };
+        self.catalog_ui.queue_focus_index = Some(next);
+        let strategy = if next == 0 {
+            ScrollStrategy::Top
+        } else if next + 1 == len || delta > 0 {
+            ScrollStrategy::Bottom
+        } else {
+            ScrollStrategy::Top
+        };
+        self.catalog_ui.queue_scroll.scroll_to_item(next, strategy);
+        self.notify_ui(cx);
+    }
+
+    fn handle_sidebar_workspace_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match key {
+            "[" => return self.cycle_visible_sidebar_tab(-1, window, cx),
+            "]" => return self.cycle_visible_sidebar_tab(1, window, cx),
+            "/" => {
+                self.dispatch_action_id("toggle_search", window, cx);
+                return true;
+            }
+            "space" => {
+                return match self.playback_view().kind() {
+                    Some(Kind::Video | Kind::Audio) => {
+                        self.dispatch_action_id("toggle_pause", window, cx);
+                        true
+                    }
+                    Some(Kind::Photo) => {
+                        self.dispatch_action_id("toggle_image_size", window, cx);
+                        true
+                    }
+                    None => false,
+                };
+            }
+            "left" | "right" => {
+                let forward = key == "right";
+                return match self.playback_view().kind() {
+                    Some(Kind::Video | Kind::Audio) => {
+                        self.dispatch_action_id(
+                            if forward { "seek_forward" } else { "seek_back" },
+                            window,
+                            cx,
+                        );
+                        true
+                    }
+                    Some(Kind::Photo) => {
+                        self.dispatch_action_id(
+                            if forward { "photo_next" } else { "photo_prev" },
+                            window,
+                            cx,
+                        );
+                        true
+                    }
+                    None => false,
+                };
+            }
+            _ => {}
+        }
+
+        match self.catalog().sidebar_mode() {
+            SidebarMode::Files => {
+                let len = self.catalog().rows().len();
+                match key {
+                    "up" => {
+                        self.move_directory_search_focus(-1, cx);
+                        true
+                    }
+                    "down" => {
+                        self.move_directory_search_focus(1, cx);
+                        true
+                    }
+                    "home" | "end" => {
+                        if let Some(next) = ListCursor::edge(key == "end", len) {
+                            self.catalog_ui.dir_focus_index = Some(next);
+                            self.catalog_ui.dir_scroll.scroll_to_item(
+                                next,
+                                if key == "end" {
+                                    ScrollStrategy::Bottom
+                                } else {
+                                    ScrollStrategy::Top
+                                },
+                            );
+                            self.notify_ui(cx);
+                        }
+                        true
+                    }
+                    "enter" => {
+                        if let Some(ix) = ListCursor::clamp(self.catalog_ui.dir_focus_index, len)
+                            .or_else(|| (len > 0).then_some(0))
+                        {
+                            self.activate_dir_row(ix, cx);
+                        }
+                        true
+                    }
+                    "backspace" => {
+                        if matches!(self.catalog().rows().first(), Some(DirRow::Up { .. })) {
+                            self.activate_dir_row(0, cx);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            SidebarMode::Queue => {
+                let len = self.catalog().queue().len();
+                match key {
+                    "up" => {
+                        self.move_queue_focus(-1, cx);
+                        true
+                    }
+                    "down" => {
+                        self.move_queue_focus(1, cx);
+                        true
+                    }
+                    "home" | "end" => {
+                        if let Some(next) = ListCursor::edge(key == "end", len) {
+                            self.catalog_ui.queue_focus_index = Some(next);
+                            self.catalog_ui.queue_scroll.scroll_to_item(
+                                next,
+                                if key == "end" {
+                                    ScrollStrategy::Bottom
+                                } else {
+                                    ScrollStrategy::Top
+                                },
+                            );
+                            self.notify_ui(cx);
+                        }
+                        true
+                    }
+                    "enter" => {
+                        if let Some(ix) = ListCursor::clamp(self.catalog_ui.queue_focus_index, len)
+                            .or_else(|| (len > 0).then_some(0))
+                            && let Some(item) = self.catalog().queue().get(ix).cloned()
+                        {
+                            self.open_media_uri(&item.uri, Some(item.title), cx);
+                        }
+                        true
+                    }
+                    "backspace" | "delete" => {
+                        if let Some(ix) = ListCursor::clamp(self.catalog_ui.queue_focus_index, len)
+                        {
+                            self.app.remove_queue_at(ix);
+                            let new_len = self.catalog().queue().len();
+                            self.catalog_ui.queue_focus_index =
+                                ListCursor::clamp(Some(ix), new_len);
+                            self.catalog_ui.hovered_queue_row =
+                                self.catalog_ui.hovered_queue_row.filter(|&h| h < new_len);
+                            self.broadcast_queue_changed_now(Some(window), cx);
+                            self.notify_ui(cx);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            SidebarMode::Sources | SidebarMode::Plugins => false,
+        }
+    }
+
     fn activate_dir_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(row) = self.catalog().rows().get(ix).cloned() else {
             return;
         };
+        let keep_kb = self.catalog_ui.sidebar_kb_active;
         match row {
             DirRow::Up {
                 parent_local,
@@ -473,6 +765,9 @@ impl WindowShell {
                     self.open_path(&p, cx);
                 } else if let Some((pid, sid, fid)) = parent_plugin {
                     self.browse_plugin_source(&pid, &sid, fid, None, None, cx);
+                }
+                if keep_kb {
+                    self.sync_sidebar_kb_cursor();
                 }
             }
             DirRow::LoadMore {
@@ -491,10 +786,14 @@ impl WindowShell {
                 );
             }
             DirRow::Item(item) => {
-                if item.is_folder() {
+                let is_folder = item.is_folder();
+                if is_folder {
                     self.catalog_ui.dir_focus_index = None;
                 }
                 self.open_catalog_item(item, cx);
+                if is_folder && keep_kb {
+                    self.sync_sidebar_kb_cursor();
+                }
             }
         }
     }

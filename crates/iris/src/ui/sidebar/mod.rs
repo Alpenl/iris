@@ -15,16 +15,20 @@ use gpui::{
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
-use iris_core::catalog::SidebarMode;
+use iris_app::ActiveSource;
+use iris_core::catalog::{MediaFilter, SidebarMode};
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
 use self::entries::{
-    SidebarEntriesPosition, render_sidebar_entries, resolve_sidebar_entries_position,
+    SidebarEntriesPosition, can_merge_entries_into_controls_header, render_minimal_controls_crown,
+    render_sidebar_entries, resolve_sidebar_entries_position,
 };
-use super::actions::{OpenFile, OpenFolder};
-use super::kit::{icon_button, tab_strip_item, tip};
+use super::context_menu::{ContextMenu, ContextTarget};
+use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
+use super::kit::{compact_icon_button, icon, nav_tab_item, tip};
+use super::state::SettingsTab;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
@@ -57,16 +61,96 @@ fn sidebar_needs_window_controls_header(
     }
 }
 
+fn open_sidebar_folder_menu(
+    this: &mut WindowShell,
+    ev: &MouseDownEvent,
+    w: &mut Window,
+    cx: &mut Context<WindowShell>,
+) {
+    if matches!(
+        this.overlays.context_menu.as_ref().map(|m| &m.target),
+        Some(ContextTarget::SidebarFolder)
+    ) {
+        this.overlays.context_menu = None;
+        this.overlays.context_menu_index = None;
+    } else {
+        this.overlays.open_context_menu(ContextMenu {
+            pos: ev.position,
+            target: ContextTarget::SidebarFolder,
+        });
+    }
+    this.reconcile_input_focus(w, cx);
+    cx.stop_propagation();
+    this.notify_ui(cx);
+}
+
 fn files_action_bar(
     model: &Entity<WindowShell>,
+    window: &Window,
     hide_dividers: bool,
     t: ThemeTokens,
     cx: &App,
-) -> Div {
+) -> Option<Div> {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    let is_local = m.catalog().active_source().is_local();
+    let has_local_folder = m.catalog().local_dir().folder().is_some();
+    let search_open = m.text_inputs.search_open;
+    if is_local && !has_local_folder && !search_open && m.catalog().filter() == MediaFilter::All {
+        return None;
+    }
+
+    let bar_h = f32::from(t.control_h_sm) + 8.;
+    if search_open {
+        let remote_searchable = matches!(
+            m.catalog().active_source(),
+            ActiveSource::Plugin(ps) if ps.supports_search
+        );
+        let placeholder = if remote_searchable {
+            loc.pick("筛选（Enter 远程搜索）…", "Filter (Enter remote)…")
+        } else {
+            loc.pick("筛选当前列表…", "Filter list…")
+        };
+        return Some(
+            div()
+                .w_full()
+                .min_h(px(bar_h))
+                .flex_none()
+                .px(px(6.))
+                .py(px(3.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
+                .child(div().flex_1().min_w(px(0.)).child(render_text_field(
+                    model,
+                    TextFieldSpec {
+                        id: "sidebar-search-input".into(),
+                        kind: TextFieldKind::Search,
+                        placeholder: placeholder.into(),
+                        height: t.control_h_sm,
+                        leading_icon: Some(Icon::Search),
+                        borderless: false,
+                    },
+                    Some(window),
+                    cx,
+                )))
+                .child(
+                    compact_icon_button("sb-search-close", Icon::Close, false, false, t)
+                        .tooltip(tip(
+                            loc.pick("退出筛选", "Close Filter"),
+                            Some("Esc".into()),
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(model_listener(model, |this, _, w, cx| {
+                            this.toggle_search(&super::actions::ToggleSearch, w, cx);
+                        })),
+                ),
+        );
+    }
+
     let active_sort = m.catalog().active_sort();
-    let sort_active = if m.catalog().active_source().is_local() {
+    let sort_active = if is_local {
         active_sort.is_some_and(|sort| sort != (SortBy::Name, SortOrder::Asc))
     } else {
         active_sort.is_some()
@@ -98,104 +182,142 @@ fn files_action_bar(
             )
             .to_string(),
     };
-    let search_open = m.text_inputs.search_open;
+    let is_bookmarked = m.catalog().current_location_bookmark_id().is_some();
+    let folder_menu_open = matches!(
+        m.overlays.context_menu.as_ref().map(|cm| &cm.target),
+        Some(ContextTarget::SidebarFolder)
+    );
     let title = m.catalog().sidebar_header_title();
     let hint_search = m.key_hint("toggle_search");
-    let hint_refresh = m.key_hint("refresh_directory");
-    let hint_open = m.key_hint("open_file");
-    let split_open = !cx.can_select_mixed_files_and_dirs();
-    let hint_open_folder = if split_open {
-        m.key_hint("open_folder")
-    } else {
-        None
-    };
 
-    div()
-        .w_full()
-        .min_h(px(f32::from(t.control_h_sm) + 6.))
-        .flex_none()
-        .pl(px(10.))
-        .pr(px(6.))
-        .py(px(2.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_sm)
-                .text_color(t.text_muted)
-                .child(title),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(
-                    icon_button("sb-search", Icon::Search, search_open, t)
-                        .tooltip(tip(
-                            super::strings::actions::action_title(loc, "toggle_search"),
-                            hint_search,
-                        ))
-                        .on_click(model_listener(model, |this, _, w, cx| {
-                            this.toggle_search(&super::actions::ToggleSearch, w, cx);
-                        })),
-                )
-                .child(
-                    icon_button("sb-sort", Icon::Sort, sort_active, t)
-                        .tooltip(tip(sort_tip, None))
-                        .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx))),
-                )
-                .child(
-                    icon_button("sb-pin", Icon::Bookmark, false, t)
-                        .tooltip(tip(
-                            loc.pick("收藏当前目录为书签", "Bookmark Current Folder"),
-                            None,
-                        ))
-                        .on_click(model_listener(model, |this, _, _, cx| {
-                            this.pin_current_location(cx);
-                        })),
-                )
-                .child(
-                    icon_button("sb-refresh", Icon::Refresh, false, t)
-                        .tooltip(tip(
-                            super::strings::actions::action_title(loc, "refresh_directory"),
-                            hint_refresh,
-                        ))
-                        .on_click(model_listener(model, |this, _, w, cx| {
-                            this.refresh_directory(&super::actions::RefreshDirectory, w, cx);
-                        })),
-                )
-                .child(
-                    icon_button("sb-open", Icon::FolderOpen, false, t)
-                        .tooltip(tip(
-                            super::strings::actions::action_title(loc, "open_file"),
-                            hint_open,
-                        ))
-                        .on_click(model_listener(model, |this, _, w, cx| {
-                            this.open_file(&OpenFile, w, cx);
-                        })),
-                )
-                .when(split_open, |d| {
-                    d.child(
-                        icon_button("sb-open-folder", Icon::Folder, false, t)
+    Some(
+        div()
+            .w_full()
+            .min_h(px(bar_h))
+            .flex_none()
+            .pl(px(6.))
+            .pr(px(6.))
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
+            .child(
+                div()
+                    .id("sb-folder-switcher")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(t.control_h_sm)
+                    .px(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .when(folder_menu_open, |d| d.bg(t.selected))
+                    .when(!folder_menu_open, |d| d.hover(|s| s.bg(t.hover)))
+                    .tooltip(tip(
+                        loc.pick("目录操作与常驻书签切换", "Folder Actions & Bookmarks"),
+                        None,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        model_listener(model, open_sidebar_folder_menu),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(model, open_sidebar_folder_menu),
+                    )
+                    .child(icon(
+                        if is_local { Icon::Folder } else { Icon::Globe },
+                        13.,
+                        if is_local { t.text_dim } else { t.accent },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .text_size(t.text_sm)
+                            .text_color(t.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint)
+                            .child("▾"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        compact_icon_button("sb-search", Icon::Search, false, false, t)
                             .tooltip(tip(
-                                super::strings::actions::action_title(loc, "open_folder"),
-                                hint_open_folder,
+                                super::strings::actions::action_title(loc, "toggle_search"),
+                                hint_search,
                             ))
                             .on_click(model_listener(model, |this, _, w, cx| {
-                                this.open_folder(&OpenFolder, w, cx);
+                                this.toggle_search(&super::actions::ToggleSearch, w, cx);
                             })),
                     )
-                }),
-        )
+                    .child(
+                        compact_icon_button("sb-sort", Icon::Sort, sort_active, true, t)
+                            .tooltip(tip(sort_tip, None))
+                            .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx))),
+                    )
+                    .child(
+                        compact_icon_button(
+                            ("sb-pin", usize::from(is_bookmarked)),
+                            Icon::Bookmark,
+                            is_bookmarked,
+                            true,
+                            t,
+                        )
+                        .tooltip(tip(
+                            if is_bookmarked {
+                                loc.pick("已固定为书签（点击移除）", "Bookmarked (click to remove)")
+                            } else {
+                                loc.pick("固定当前目录到常驻书签", "Pin Folder to Bookmarks")
+                            },
+                            None,
+                        ))
+                        .on_click(model_listener(
+                            model,
+                            |this, _, _, cx| {
+                                this.toggle_current_location_bookmark(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "sb-folder-more",
+                            Icon::More,
+                            folder_menu_open,
+                            false,
+                            t,
+                        )
+                        .tooltip(tip(
+                            loc.pick(
+                                "刷新 / 打开文件或目录 / 在文件管理器中显示",
+                                "Refresh / Open File or Folder / Reveal",
+                            ),
+                            None,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            model_listener(model, open_sidebar_folder_menu),
+                        ),
+                    ),
+            ),
+    )
 }
 
 fn plugins_action_bar(
@@ -206,11 +328,11 @@ fn plugins_action_bar(
 ) -> Div {
     div()
         .w_full()
-        .min_h(px(f32::from(t.control_h_sm) + 6.))
+        .min_h(px(f32::from(t.control_h_sm) + 8.))
         .flex_none()
-        .pl(px(10.))
+        .pl(px(6.))
         .pr(px(6.))
-        .py(px(2.))
+        .py(px(3.))
         .flex()
         .items_center()
         .justify_between()
@@ -218,16 +340,34 @@ fn plugins_action_bar(
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         .child(
             div()
-                .flex_1()
+                .id("sb-pl-manage")
+                .h(t.control_h_sm)
+                .px(px(6.))
                 .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_sm)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(t.radius_sm)
+                .cursor_pointer()
+                .text_size(t.text_xs)
                 .text_color(t.text_muted)
-                .child(loc.pick("插件面板", "Plugin Panels")),
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.open_settings_tab(Some(SettingsTab::Plugins));
+                    this.reconcile_input_focus(w, cx);
+                    this.notify_ui(cx);
+                }))
+                .child(icon(Icon::Settings, 12., t.text_dim))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(loc.pick("管理与发现插件…", "Manage & Discover Plugins…")),
+                ),
         )
         .child(
-            icon_button("sb-pl-reload", Icon::Refresh, false, t)
+            compact_icon_button("sb-pl-reload", Icon::Refresh, false, false, t)
                 .tooltip(tip(loc.pick("重新扫描插件", "Reload Plugins"), None))
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.reload_plugins(cx);
@@ -265,30 +405,43 @@ pub(in crate::ui) fn render_sidebar(
         floating,
         side,
     );
-    let controls_header_spacer = needs_controls_header.then(|| {
-        div()
-            .id("sidebar-window-controls-spacer")
-            .w_full()
-            .h(t.titlebar_h)
-            .flex_none()
-            .when(platform::IS_MACOS, |d| {
-                d.on_mouse_down(
-                    MouseButton::Left,
-                    model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if this.has_blocking_overlay() {
-                            return;
-                        }
-                        if ev.click_count >= 2 {
-                            this.active_mut().pending_win_drag_origin = None;
-                            platform::titlebar_double_click(window);
-                        } else {
-                            this.active_mut().pending_win_drag_origin = Some(ev.position);
-                        }
-                    }),
-                )
-            })
-    });
+    let merge_entries_into_crown = can_merge_entries_into_controls_header(
+        platform::IS_MACOS,
+        shell,
+        needs_controls_header,
+        width,
+        f32::from(t.control_h_md),
+    );
+    let controls_header_spacer = if merge_entries_into_crown {
+        Some(render_minimal_controls_crown(model, width, window, cx))
+    } else if needs_controls_header {
+        Some(
+            div()
+                .id("sidebar-window-controls-spacer")
+                .w_full()
+                .h(t.titlebar_h)
+                .flex_none()
+                .when(platform::IS_MACOS, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Left,
+                        model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if this.has_blocking_overlay() {
+                                return;
+                            }
+                            if ev.click_count >= 2 {
+                                this.active_mut().pending_win_drag_origin = None;
+                                platform::titlebar_double_click(window);
+                            } else {
+                                this.active_mut().pending_win_drag_origin = Some(ev.position);
+                            }
+                        }),
+                    )
+                }),
+        )
+    } else {
+        None
+    };
 
     let mode_strip = {
         let app: &App = cx;
@@ -296,8 +449,7 @@ pub(in crate::ui) fn render_sidebar(
             .min_h(px(f32::from(t.control_h_sm) + 6.))
             .h(px(strip_h))
             .flex_none()
-            .px(px(6.))
-            .py(px(3.))
+            .px(px(4.))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -306,7 +458,7 @@ pub(in crate::ui) fn render_sidebar(
                 let active = target_mode == mode;
                 let badge = (target_mode == SidebarMode::Queue && queue_len > 0)
                     .then(|| queue_len.to_string().into());
-                tab_strip_item(
+                nav_tab_item(
                     ("sb-mode", i),
                     super::strings::chrome::sidebar_mode_label(loc, target_mode),
                     badge,
@@ -319,6 +471,9 @@ pub(in crate::ui) fn render_sidebar(
                     this.catalog_ui.hovered_recent_row = None;
                     this.plugin_ui.active_slider_drag = None;
                     this.app.set_sidebar_mode(target_mode);
+                    if this.catalog_ui.sidebar_kb_active {
+                        this.sync_sidebar_kb_cursor();
+                    }
                     this.sync_view_timer(cx);
                     this.reconcile_input_focus(w, cx);
                     this.notify_ui(cx);
@@ -333,22 +488,23 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let mode_actions = match mode {
-        SidebarMode::Files => Some(files_action_bar(model, hide_dividers, t, cx)),
+        SidebarMode::Files => files_action_bar(model, window, hide_dividers, t, cx),
         SidebarMode::Queue => Some(queue::queue_action_bar(model, t, cx)),
         SidebarMode::Plugins => Some(plugins_action_bar(model, hide_dividers, loc, t)),
         SidebarMode::Sources => None,
     };
 
-    let top_entries = if entries_pos == SidebarEntriesPosition::Top {
+    let top_entries = if !merge_entries_into_crown && entries_pos == SidebarEntriesPosition::Top {
         Some(render_sidebar_entries(model, true, floating, width, cx))
     } else {
         None
     };
-    let bottom_entries = if entries_pos == SidebarEntriesPosition::Bottom {
-        Some(render_sidebar_entries(model, false, floating, width, cx))
-    } else {
-        None
-    };
+    let bottom_entries =
+        if !merge_entries_into_crown && entries_pos == SidebarEntriesPosition::Bottom {
+            Some(render_sidebar_entries(model, false, floating, width, cx))
+        } else {
+            None
+        };
 
     let body = match mode {
         SidebarMode::Files => {
