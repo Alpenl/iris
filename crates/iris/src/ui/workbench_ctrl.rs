@@ -38,6 +38,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn sync_shell_transitions(&mut self, cx: &mut Context<Self>) {
         self.sync_shell_sidebar_width_hint();
+        self.reconcile_app_menu();
         let now_hidden = self.effective_shell_config().titlebar == TitlebarMode::Hidden;
         let entered_hidden = !self.chrome.last_titlebar_hidden && now_hidden;
         self.chrome.last_titlebar_hidden = now_hidden;

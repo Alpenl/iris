@@ -151,6 +151,7 @@ impl WindowShell {
         }
         if d.theme_changed {
             self.sync_theme_tokens(cx);
+            self.reconcile_app_menu();
             self.sync_viewport_effects(cx);
         }
         if d.favorites_changed {

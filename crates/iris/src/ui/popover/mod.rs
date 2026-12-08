@@ -163,7 +163,18 @@ impl<S, A> PopoverModel<S, A> {
         out
     }
 
+    pub(super) fn entry_count(&self) -> usize {
+        self.leading_fixed.len()
+            + self
+                .scroll_nodes
+                .iter()
+                .filter(|node| matches!(node, ScrollNode::Action { .. }))
+                .count()
+            + self.trailing_fixed.len()
+    }
+
     pub(super) fn into_render_parts(self, focused_ix: Option<usize>) -> PopoverRenderParts<S, A> {
+        let focused_ix = ListCursor::clamp(focused_ix, self.entry_count());
         let mut next_ix = 0usize;
         let mut take_focus = || {
             let focused = focused_ix == Some(next_ix);
@@ -435,11 +446,12 @@ fn build_plugin_overflow_model(
     build_plugin_overflow_model_from_items(toolbar_items, status_items, m.ui_locale())
 }
 
-fn kb_bar_from_entries(
+fn kb_bar_from_model<S, A>(
     focused_ix: Option<usize>,
-    entries: &[PopoverEntry],
+    model: &PopoverModel<S, A>,
 ) -> Option<(usize, usize, SharedString)> {
     focused_ix?;
+    let entries = model.entries();
     ListCursor::clamp(focused_ix, entries.len())
         .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
 }
@@ -525,7 +537,7 @@ pub(super) fn render_popover(
     let (content, kb_bar) = match kind {
         PopoverKind::Subtitles => {
             let sub_model = tracks::build_sub_model(m);
-            let kb = kb_bar_from_entries(focused_ix, &sub_model.entries());
+            let kb = kb_bar_from_model(focused_ix, &sub_model);
             (
                 tracks::render_sub_popover(model, sub_model, t, cx).into_any_element(),
                 kb,
@@ -533,7 +545,7 @@ pub(super) fn render_popover(
         }
         PopoverKind::Audio => {
             let audio_model = tracks::build_audio_model(m);
-            let kb = kb_bar_from_entries(focused_ix, &audio_model.entries());
+            let kb = kb_bar_from_model(focused_ix, &audio_model);
             (
                 tracks::render_audio_popover(model, audio_model, t, cx).into_any_element(),
                 kb,
@@ -548,7 +560,7 @@ pub(super) fn render_popover(
         }
         PopoverKind::More => {
             let (is_visual, more_model) = more::build_more_model(m, window);
-            let kb = kb_bar_from_entries(focused_ix, &more_model.entries());
+            let kb = kb_bar_from_model(focused_ix, &more_model);
             (
                 more::render_more_popover(model, is_visual, more_model, t, cx).into_any_element(),
                 kb,
@@ -1246,6 +1258,24 @@ mod tests {
         assert!(matches!(scroll[2], RenderScrollNode::Static("divider")));
         assert!(matches!(&scroll[3], RenderScrollNode::Action(a) if a.kb_focused));
         assert!(!trailing[0].kb_focused);
+
+        // Out-of-range focus (e.g. after dynamic track/item shrink) clamps to the last action row.
+        let clamped_model = PopoverModel {
+            leading_fixed: vec![FixedAction {
+                label: "toggle".into(),
+                action: PopoverAction::ToggleSubtitles,
+                row: "leading",
+            }],
+            scroll_nodes: vec![ScrollNode::Static("header")],
+            trailing_fixed: vec![FixedAction {
+                label: "load".into(),
+                action: PopoverAction::LoadExternalSubtitle,
+                row: "trailing",
+            }],
+        };
+        let clamped = clamped_model.into_render_parts(Some(99));
+        assert!(!clamped.leading[0].kb_focused);
+        assert!(clamped.trailing[0].kb_focused);
     }
 
     #[test]

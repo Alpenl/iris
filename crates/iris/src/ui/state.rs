@@ -360,6 +360,10 @@ impl OverlayState {
 
     pub(in crate::ui) fn open_app_menu(&mut self, from_sidebar: bool) {
         self.close_menus();
+        self.palette_open = false;
+        self.close_settings();
+        self.dialog = None;
+        self.dialog_error = None;
         self.reset_menu_scroll();
         self.app_menu = Some(AppMenuState {
             from_sidebar,

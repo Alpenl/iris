@@ -1447,7 +1447,18 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     overlay.open_app_menu(true);
     overlay.open_settings(Some(SettingsTab::General));
     assert!(overlay.app_menu.is_none());
-    overlay.close_settings();
+
+    // Opening AppMenu while Settings or a Dialog is open closes those modals symmetrically.
+    overlay.open_app_menu(false);
+    assert!(overlay.app_menu.is_some());
+    assert!(!overlay.settings_open);
+    overlay.open_dialog(BuiltinDialog::OpenUrl);
+    assert!(overlay.app_menu.is_none());
+    assert!(overlay.dialog.is_some());
+    overlay.open_app_menu(true);
+    assert!(overlay.app_menu.is_some());
+    assert!(overlay.dialog.is_none());
+    overlay.close_app_menu();
 
     // Esc peels AppMenu before Popover/MediaInfo and after ContextMenu.
     overlay.open_app_menu(true);
