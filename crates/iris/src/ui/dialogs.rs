@@ -21,7 +21,7 @@ use super::kit::text_field::{
     render_text_field,
 };
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::{AppearanceView, BuiltinDialog, SettingsTab};
+use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -139,22 +139,25 @@ impl WindowShell {
                 && self.overlays.dialog.is_none()
                 && self.overlays.settings_tab == SettingsTab::Appearance
                 && self.overlays.appearance_view == AppearanceView::ThemeFonts
-                && self.form_value("settings:global-search").trim().is_empty()
-                && self.text_inputs.active_form_key.as_deref() != Some("settings:global-search")
+                && self
+                    .form_value(settings_keys::GLOBAL_SEARCH)
+                    .trim()
+                    .is_empty()
+                && self.text_inputs.active_form_key.as_deref() != Some(settings_keys::GLOBAL_SEARCH)
             {
                 let ui_seed = self.settings().ui_font.clone();
                 let mono_seed = self.settings().mono_font.clone();
                 self.text_inputs
                     .form_fields
-                    .entry("settings:ui-font".into())
+                    .entry(settings_keys::UI_FONT.into())
                     .or_insert_with(|| TextInputState::with_text(ui_seed));
                 self.text_inputs
                     .form_fields
-                    .entry("settings:mono-font".into())
+                    .entry(settings_keys::MONO_FONT.into())
                     .or_insert_with(|| TextInputState::with_text(mono_seed));
                 vec![
-                    ("settings:ui-font".into(), None),
-                    ("settings:mono-font".into(), None),
+                    (settings_keys::UI_FONT.into(), None),
+                    (settings_keys::MONO_FONT.into(), None),
                 ]
             } else {
                 Vec::new()

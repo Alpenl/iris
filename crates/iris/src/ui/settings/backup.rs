@@ -19,11 +19,11 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::{checkbox, chip_button};
 use super::super::kit::{ButtonSize, ButtonVariant, button, hstack, surface_card, vstack};
+use super::super::state::settings_keys;
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use crate::theme::ThemeTokens;
 
-const BOOKMARKS_TOGGLE_KEY: &str = "settings:backup-bookmarks";
 const CONFIRM_IMPORT_FILE_KEY: &str = "backup-import-file";
 const CONFIRM_IMPORT_CLIPBOARD_KEY: &str = "backup-import-clipboard";
 
@@ -57,7 +57,7 @@ fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 impl WindowShell {
     fn backup_include_bookmarks(&self) -> bool {
-        self.form_value(BOOKMARKS_TOGGLE_KEY) == "1"
+        self.overlays.backup_include_bookmarks
     }
 
     fn apply_imported_backup(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
@@ -69,23 +69,9 @@ impl WindowShell {
             Ok((outcome, plugin_out)) => {
                 self.overlays.recording_shortcut = None;
                 self.overlays.shortcut_conflict = None;
-                if self
-                    .text_inputs
-                    .active_form_key
-                    .as_deref()
-                    .is_some_and(|k| {
-                        matches!(
-                            k,
-                            "settings:ui-font" | "settings:mono-font" | "settings:sub-font"
-                        )
-                    })
-                {
-                    self.text_inputs.active_form_key = None;
+                if settings_keys::clear_font_drafts(&mut self.text_inputs) {
                     self.focus.focus(window);
                 }
-                self.text_inputs.form_fields.remove("settings:ui-font");
-                self.text_inputs.form_fields.remove("settings:mono-font");
-                self.text_inputs.form_fields.remove("settings:sub-font");
                 self.apply_workbench_changes(outcome.workbench, Some(window), cx);
                 self.apply_plugin_outcome(plugin_out, Some(window), cx);
                 let loc = self.ui_locale();
@@ -261,12 +247,8 @@ impl RenderOnce for BackupSection {
                 s_bk::include_bookmarks_label(loc),
                 t,
                 model_listener(&model, |this, _, _, cx| {
-                    let next = if this.backup_include_bookmarks() {
-                        ""
-                    } else {
-                        "1"
-                    };
-                    this.set_form_value(BOOKMARKS_TOGGLE_KEY, next);
+                    this.overlays.backup_include_bookmarks =
+                        !this.overlays.backup_include_bookmarks;
                     this.notify_ui(cx);
                 }),
             ))

@@ -1409,3 +1409,109 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
     assert_eq!(photo_filmstrip_window_len(900.), 11);
     assert_eq!(photo_filmstrip_window_len(1920.), 11);
 }
+
+#[test]
+fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_escape() {
+    let mut overlay = OverlayState::default();
+    let mut buffers = TextInputBuffers::default();
+
+    overlay.open_app_menu(true);
+    assert!(overlay.app_menu.is_some());
+    assert!(overlay.is_app_menu_from_sidebar());
+    assert!(overlay.has_menu_or_modal());
+
+    // Opening a popover closes AppMenu automatically.
+    overlay.toggle_popover(PopoverKind::Speed);
+    assert!(overlay.app_menu.is_none());
+    assert!(!overlay.is_app_menu_from_sidebar());
+    assert_eq!(overlay.popover, Some(PopoverKind::Speed));
+
+    // Re-opening AppMenu closes popover and resets sidebar anchor flag.
+    overlay.open_app_menu(false);
+    assert!(overlay.app_menu.is_some());
+    assert!(!overlay.is_app_menu_from_sidebar());
+    assert_eq!(overlay.popover, None);
+
+    // Context menu supersedes AppMenu cleanly.
+    overlay.open_context_menu(ContextMenu {
+        target: ContextTarget::Viewport,
+        pos: Point::new(px(12.), px(24.)),
+    });
+    assert!(overlay.app_menu.is_none());
+    assert!(overlay.context_menu.is_some());
+
+    // Opening palette or settings closes AppMenu via close_all().
+    overlay.open_app_menu(true);
+    assert!(overlay.toggle_palette());
+    assert!(overlay.app_menu.is_none());
+    overlay.open_app_menu(true);
+    overlay.open_settings(Some(SettingsTab::General));
+    assert!(overlay.app_menu.is_none());
+    overlay.close_settings();
+
+    // Esc peels AppMenu before Popover/MediaInfo and after ContextMenu.
+    overlay.open_app_menu(true);
+    overlay.info_open = true;
+    assert_eq!(
+        overlay.dismiss_next_escape(&mut buffers, false, false),
+        EscapeStep::CloseAppMenu
+    );
+    assert!(overlay.app_menu.is_none());
+    assert!(overlay.info_open);
+    assert_eq!(
+        overlay.dismiss_next_escape(&mut buffers, false, false),
+        EscapeStep::CloseInfo
+    );
+}
+
+#[test]
+fn settings_keys_clear_helpers_preserve_non_settings_and_font_draft_boundaries() {
+    use super::state::settings_keys;
+
+    let mut buffers = TextInputBuffers::default();
+    for key in [
+        settings_keys::GLOBAL_SEARCH,
+        settings_keys::SHORTCUT_FILTER,
+        settings_keys::PLUGIN_DIR_SEARCH,
+        settings_keys::UI_FONT,
+        settings_keys::MONO_FONT,
+        settings_keys::SUB_FONT,
+        "sb:plugin:filter",
+    ] {
+        buffers
+            .form_fields
+            .insert(key.to_string(), TextInputState::with_text("value"));
+    }
+
+    settings_keys::clear_transient(&mut buffers);
+    for key in settings_keys::TRANSIENT {
+        assert!(!buffers.form_fields.contains_key(*key));
+    }
+    for key in settings_keys::FONT_DRAFTS {
+        assert!(buffers.form_fields.contains_key(*key));
+    }
+    assert!(buffers.form_fields.contains_key("sb:plugin:filter"));
+
+    settings_keys::clear_font_drafts(&mut buffers);
+    for key in settings_keys::FONT_DRAFTS {
+        assert!(!buffers.form_fields.contains_key(*key));
+    }
+    assert!(buffers.form_fields.contains_key("sb:plugin:filter"));
+
+    buffers.form_fields.insert(
+        settings_keys::GLOBAL_SEARCH.to_string(),
+        TextInputState::with_text("query"),
+    );
+    buffers.form_fields.insert(
+        settings_keys::UI_FONT.to_string(),
+        TextInputState::with_text("Inter"),
+    );
+    settings_keys::clear_all(&mut buffers);
+    assert!(
+        !buffers
+            .form_fields
+            .keys()
+            .any(|k| k.starts_with(settings_keys::PREFIX))
+    );
+    assert!(buffers.form_fields.contains_key("sb:plugin:filter"));
+}

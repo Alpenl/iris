@@ -18,6 +18,7 @@ use iris_core::catalog::SidebarMode;
 
 use super::super::WindowShell;
 use super::super::actions::{OsCopy, OsCut, OsPaste, OsSelectAll};
+use super::super::state::settings_keys;
 use super::super::views::model_listener;
 use super::text_buffer::compute_scroll_x;
 pub(in crate::ui) use super::text_buffer::{TextInputBuffers, TextInputState};
@@ -227,7 +228,7 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
             shell.overlays.palette_scroll.scroll_to_item(0);
         }
         ActiveSlot::Form => {
-            if shell.text_inputs.active_form_key.as_deref() == Some("settings:global-search") {
+            if shell.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH) {
                 shell.overlays.settings_search_index = None;
             }
             shell.app.clear_plugin_modal_error();
@@ -242,7 +243,7 @@ fn supports_clear_button(kind: &TextFieldKind) -> bool {
         TextFieldKind::Palette => true,
         TextFieldKind::Form { key, .. } => matches!(
             key.as_str(),
-            "settings:global-search" | "settings:plugin-dir-search" | "url"
+            settings_keys::GLOBAL_SEARCH | settings_keys::PLUGIN_DIR_SEARCH | "url"
         ),
         TextFieldKind::Search => false,
     }
@@ -915,13 +916,16 @@ impl WindowShell {
                 && self.catalog().sidebar_mode() == SidebarMode::Plugins
                 && !modal_visible
                 && !self.overlays.has_menu_or_modal()
-        } else if key.starts_with("settings:") {
+        } else if key.starts_with(settings_keys::PREFIX) {
             self.overlays.settings_open
                 && !modal_visible
                 && self.overlays.dialog.is_none()
                 && self.overlays.is_settings_form_key_visible(
                     key,
-                    !self.form_value("settings:global-search").trim().is_empty(),
+                    !self
+                        .form_value(settings_keys::GLOBAL_SEARCH)
+                        .trim()
+                        .is_empty(),
                 )
         } else {
             self.overlays.dialog.is_some() && !modal_visible

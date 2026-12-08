@@ -600,8 +600,12 @@ impl WindowShell {
             .filter(|w| w.is_finite() && *w > 0.)
             .or_else(|| window.map(|w| self.dock_available_width(w)))
             .unwrap_or_else(|| {
-                let total = self.chrome.last_window_size.map_or(960., |(w, _)| w);
-                let base = if !self.chrome.fullscreen && self.settings().directory_open {
+                let total = self
+                    .chrome
+                    .geometry
+                    .last_window_size()
+                    .map_or(960., |(w, _)| w);
+                let base = if !self.is_fullscreen() && self.settings().directory_open {
                     (total - self.settings().directory_width).max(0.)
                 } else {
                     total

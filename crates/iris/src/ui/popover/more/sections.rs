@@ -1,5 +1,5 @@
 //! Dynamic narrow-window overflow controls and 4-channel video EQ sections for the
-//! "More" popover.
+//! "More" popover, sharing a single [`ScrollNode<MoreStatic, MoreAction>`] model with keyboard navigation.
 
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -9,28 +9,20 @@ use iris_app::playback::video_eq_profile_label_for;
 use iris_app::{EqChannel, UiLocale};
 use iris_core::settings::VideoEqProfile;
 
+use super::{MoreAction, MoreActionRow, MoreStatic};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 use crate::ui::WindowShell;
-use crate::ui::actions::{
-    FitImage, RotateCw, ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    ToggleLoop, ToggleMute,
-};
+use crate::ui::actions::ToggleMute;
 use crate::ui::controls::DockOverflowControl;
 use crate::ui::kit::form::{chip_button, stepper_for};
 use crate::ui::kit::list_row::with_kb_focus_ring;
-use crate::ui::kit::modal::menu_row;
 use crate::ui::kit::{hbetween, hstack, icon, vstack};
+use crate::ui::popover::{PopoverAction, ScrollNode};
 use crate::ui::state::PopoverKind;
 use crate::ui::views::model_listener;
 
-fn take_kb_focus(focused_ix: Option<usize>, entry_ix: &mut usize) -> bool {
-    let cur = *entry_ix;
-    *entry_ix += 1;
-    focused_ix == Some(cur)
-}
-
-fn wrap_row(row: impl IntoElement) -> AnyElement {
+pub(super) fn wrap_row(row: impl IntoElement) -> AnyElement {
     div()
         .w_full()
         .px(px(4.))
@@ -60,19 +52,14 @@ pub(in super::super) fn ab_loop_primary_label(
     }
 }
 
-pub(super) fn render_overflow_rows(
-    model: &Entity<WindowShell>,
+pub(super) fn build_overflow_nodes(
+    m: &WindowShell,
     overflow: &[DockOverflowControl],
-    focused_ix: Option<usize>,
-    entry_ix: &mut usize,
-    t: ThemeTokens,
     window: &Window,
-    cx: &App,
-) -> Vec<AnyElement> {
+) -> Vec<ScrollNode<MoreStatic, MoreAction>> {
     if overflow.is_empty() {
         return Vec::new();
     }
-    let m = model.read(cx);
     let loc = m.ui_locale();
     let session = m.playback_view();
     let state = session.state();
@@ -80,404 +67,284 @@ pub(super) fn render_overflow_rows(
     let is_fav = session
         .current_media_uri()
         .is_some_and(|u| m.catalog().store().is_favorite(&u));
-    let mut rows: Vec<AnyElement> = Vec::with_capacity(overflow.len());
+    let mut nodes = Vec::with_capacity(overflow.len());
+
+    let push_menu = |nodes: &mut Vec<ScrollNode<MoreStatic, MoreAction>>,
+                     id: SharedString,
+                     glyph: Option<Icon>,
+                     label: SharedString,
+                     hint: Option<SharedString>,
+                     active: bool,
+                     action: PopoverAction| {
+        nodes.push(ScrollNode::Action {
+            label,
+            action,
+            row: MoreAction::Action(MoreActionRow {
+                id,
+                icon: glyph,
+                hint,
+                active,
+                pad_x: 4.,
+            }),
+        });
+    };
 
     for &ctrl in overflow {
         match ctrl {
-            DockOverflowControl::Subtitles => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-subs",
-                            Some(Icon::Subtitles),
-                            loc.pick("字幕与时间偏移…", "Subtitles & Delay…"),
-                            m.key_hint("cycle_sub"),
-                            state.subs_visible,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.overlays.popover = Some(PopoverKind::Subtitles);
-                        this.overlays.popover_index = None;
-                        this.overlays.reset_menu_scroll();
-                        this.notify_ui(cx);
-                    })),
-                ));
-            }
-            DockOverflowControl::AudioTrack => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-audio",
-                            Some(Icon::Audio),
-                            loc.pick("音轨与输出设备…", "Audio Tracks & Output…"),
-                            m.key_hint("cycle_audio"),
-                            false,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.overlays.popover = Some(PopoverKind::Audio);
-                        this.overlays.popover_index = None;
-                        this.overlays.reset_menu_scroll();
-                        this.notify_ui(cx);
-                    })),
-                ));
-            }
-            DockOverflowControl::Speed => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                let lbl = format!(
+            DockOverflowControl::Subtitles => push_menu(
+                &mut nodes,
+                "ov-subs".into(),
+                Some(Icon::Subtitles),
+                loc.pick("字幕与时间偏移…", "Subtitles & Delay…").into(),
+                m.key_hint("cycle_sub"),
+                state.subs_visible,
+                PopoverAction::OpenPopover(PopoverKind::Subtitles),
+            ),
+            DockOverflowControl::AudioTrack => push_menu(
+                &mut nodes,
+                "ov-audio".into(),
+                Some(Icon::Audio),
+                loc.pick("音轨与输出设备…", "Audio Tracks & Output…").into(),
+                m.key_hint("cycle_audio"),
+                false,
+                PopoverAction::OpenPopover(PopoverKind::Audio),
+            ),
+            DockOverflowControl::Speed => push_menu(
+                &mut nodes,
+                "ov-speed".into(),
+                Some(Icon::Sliders),
+                format!(
                     "{} ({:.2}×)…",
                     loc.pick("播放速度", "Playback Speed"),
                     state.speed
-                );
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-speed",
-                            Some(Icon::Sliders),
-                            lbl,
-                            m.paired_key_hint("speed_down", "speed_up"),
-                            (state.speed - 1.0).abs() > 0.001,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.overlays.popover = Some(PopoverKind::Speed);
-                        this.overlays.popover_index = None;
-                        this.overlays.reset_menu_scroll();
-                        this.notify_ui(cx);
-                    })),
-                ));
-            }
+                )
+                .into(),
+                m.paired_key_hint("speed_down", "speed_up"),
+                (state.speed - 1.0).abs() > 0.001,
+                PopoverAction::OpenPopover(PopoverKind::Speed),
+            ),
             DockOverflowControl::StreamVariant => {
                 if let Some(var_label) = super::active_stream_variant_label(m) {
-                    let kb = take_kb_focus(focused_ix, entry_ix);
-                    let lbl = format!("{} ({var_label})…", loc.pick("清晰度", "Quality"));
-                    rows.push(wrap_row(
-                        with_kb_focus_ring(
-                            menu_row("ov-variants", Some(Icon::Layers), lbl, None, false, t, cx),
-                            kb,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            |this, _, _, cx| {
-                                this.overlays.popover = Some(PopoverKind::Variants);
-                                this.overlays.popover_index = None;
-                                this.overlays.reset_menu_scroll();
-                                this.notify_ui(cx);
-                            },
-                        )),
-                    ));
+                    push_menu(
+                        &mut nodes,
+                        "ov-variants".into(),
+                        Some(Icon::Layers),
+                        format!("{} ({var_label})…", loc.pick("清晰度", "Quality")).into(),
+                        None,
+                        false,
+                        PopoverAction::OpenPopover(PopoverKind::Variants),
+                    );
                 }
             }
             DockOverflowControl::Volume => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                let muted = state.muted;
-                let silent = muted || state.volume <= 0.5;
-                let disp = if muted {
-                    loc.pick("静音", "Muted").to_string()
+                let silent = state.muted || state.volume <= 0.5;
+                let label: SharedString = if silent {
+                    loc.pick("取消静音", "Unmute")
                 } else {
-                    format!("{:.0}%", state.volume)
-                };
-                rows.push(wrap_row(with_kb_focus_ring(
-                    hbetween(8.)
-                        .id("ov-vol-row")
-                        .w_full()
-                        .flex_wrap()
-                        .rounded(t.radius_sm)
-                        .px(px(6.))
-                        .py(px(3.))
-                        .child(
-                            hstack(6.)
-                                .flex_1()
-                                .min_w(px(64.))
-                                .text_size(t.text_sm)
-                                .text_color(t.text_muted)
-                                .child(icon(
-                                    if silent {
-                                        Icon::VolumeMute
-                                    } else {
-                                        Icon::Volume
-                                    },
-                                    13.,
-                                    if silent { t.accent } else { t.text_dim },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .line_clamp(1)
-                                        .text_ellipsis()
-                                        .child(loc.pick("音量", "Volume")),
-                                ),
-                        )
-                        .child(stepper_for(
-                            "ov-vol",
-                            disp,
-                            silent,
-                            loc,
-                            t,
-                            cx,
-                            model_listener(model, |this, _, _, cx| {
-                                this.adjust_volume_by(-5., cx);
-                            }),
-                            model_listener(model, |this, _, _, cx| {
-                                this.adjust_volume_by(5., cx);
-                            }),
-                            model_listener(model, |this, _, w, cx| {
-                                this.toggle_mute(&ToggleMute, w, cx);
-                            }),
-                        )),
-                    kb,
-                    t,
-                )));
+                    loc.pick("静音", "Mute")
+                }
+                .into();
+                nodes.push(ScrollNode::Action {
+                    label,
+                    action: PopoverAction::ToggleMute,
+                    row: MoreAction::OverflowVolume {
+                        muted: state.muted,
+                        volume: state.volume,
+                    },
+                });
             }
-            DockOverflowControl::Loop => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-loop",
-                            Some(Icon::Repeat),
-                            if state.loop_file {
-                                loc.pick("关闭单曲循环", "Disable Loop")
-                            } else {
-                                loc.pick("单曲循环", "Loop")
-                            },
-                            m.key_hint("toggle_loop"),
-                            state.loop_file,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_loop(&ToggleLoop, w, cx);
-                    })),
-                ));
-            }
-            DockOverflowControl::Favorite => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-fav",
-                            Some(if is_fav { Icon::StarFill } else { Icon::Star }),
-                            if is_fav {
-                                loc.pick("取消收藏", "Remove Favorite")
-                            } else {
-                                loc.pick("收藏", "Favorite")
-                            },
-                            m.key_hint("toggle_favorite"),
-                            is_fav,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_favorite(&ToggleFavorite, w, cx);
-                    })),
-                ));
-            }
-            DockOverflowControl::MediaInfo => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-info",
-                            Some(Icon::Info),
-                            crate::ui::strings::chrome::media_info_label(loc),
-                            m.key_hint("toggle_info"),
-                            m.overlays.info_open,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.dismiss_popover(cx);
-                        this.toggle_info(&ToggleInfo, w, cx);
-                        this.notify_ui(cx);
-                    })),
-                ));
-            }
+            DockOverflowControl::Loop => push_menu(
+                &mut nodes,
+                "ov-loop".into(),
+                Some(Icon::Repeat),
+                if state.loop_file {
+                    loc.pick("关闭单曲循环", "Disable Loop")
+                } else {
+                    loc.pick("单曲循环", "Loop")
+                }
+                .into(),
+                m.key_hint("toggle_loop"),
+                state.loop_file,
+                PopoverAction::ToggleLoop,
+            ),
+            DockOverflowControl::Favorite => push_menu(
+                &mut nodes,
+                "ov-fav".into(),
+                Some(if is_fav { Icon::StarFill } else { Icon::Star }),
+                if is_fav {
+                    loc.pick("取消收藏", "Remove Favorite")
+                } else {
+                    loc.pick("收藏", "Favorite")
+                }
+                .into(),
+                m.key_hint("toggle_favorite"),
+                is_fav,
+                PopoverAction::ToggleFavorite,
+            ),
+            DockOverflowControl::MediaInfo => push_menu(
+                &mut nodes,
+                "ov-info".into(),
+                Some(Icon::Info),
+                crate::ui::strings::chrome::media_info_label(loc).into(),
+                m.key_hint("toggle_info"),
+                m.overlays.info_open,
+                PopoverAction::ToggleInfo,
+            ),
             DockOverflowControl::PluginToolbar => {
-                let buttons: Vec<(String, iris_api::ToolbarButton)> = m
-                    .plugins()
-                    .toolbar_buttons()
-                    .into_iter()
-                    .map(|(pid, b)| (pid.to_string(), b.clone()))
-                    .collect();
-                for (pid, btn) in buttons {
-                    let kb = take_kb_focus(focused_ix, entry_ix);
+                for (pid, btn) in m.plugins().toolbar_buttons() {
                     let glyph = btn
                         .icon
                         .as_deref()
                         .and_then(Icon::from_name)
                         .or(Some(Icon::Puzzle));
-                    let stable_id = SharedString::from(format!("ov-plugin-tb:{pid}:{}", btn.id));
-                    let act = btn.action_id;
-                    rows.push(wrap_row(
-                        with_kb_focus_ring(
-                            menu_row(
-                                stable_id,
-                                glyph,
-                                btn.label,
-                                None,
-                                btn.active || btn.accent,
-                                t,
-                                cx,
-                            ),
-                            kb,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
-                                this.dismiss_popover(cx);
-                                this.invoke_plugin_action(&pid, &act, w, cx);
-                            },
-                        )),
-                    ));
+                    push_menu(
+                        &mut nodes,
+                        SharedString::from(format!("ov-plugin-tb:{pid}:{}", btn.id)),
+                        glyph,
+                        btn.label.clone().into(),
+                        None,
+                        btn.active || btn.accent,
+                        PopoverAction::PluginToolbar {
+                            plugin_id: pid.to_string(),
+                            action_id: btn.action_id.clone(),
+                        },
+                    );
                 }
             }
-            DockOverflowControl::PhotoFit => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-fit",
-                            Some(Icon::Fit),
-                            loc.pick("适应窗口", "Fit to Window"),
-                            m.key_hint("fit_image"),
-                            !m.active().image.zoomed(),
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.fit_image(&FitImage, w, cx);
-                    })),
-                ));
-            }
+            DockOverflowControl::PhotoFit => push_menu(
+                &mut nodes,
+                "ov-fit".into(),
+                Some(Icon::Fit),
+                loc.pick("适应窗口", "Fit to Window").into(),
+                m.key_hint("fit_image"),
+                !m.active().image.zoomed(),
+                PopoverAction::FitImage,
+            ),
             DockOverflowControl::PhotoActualSize => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
                 let scale_factor = window.scale_factor() as f64;
                 let (viewport, media) = m.image_geometry();
                 let is_actual =
                     (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
                         .then(|| m.active().image.pixel_scale(viewport, media, scale_factor))
                         .is_some_and(|s| (s - 1.0).abs() < 0.02);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-actual",
-                            None,
-                            loc.pick("原始大小 (1:1)", "Actual Size (1:1)"),
-                            m.key_hint("toggle_image_size"),
-                            is_actual,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_image_size(&ToggleImageSize, w, cx);
-                    })),
-                ));
+                push_menu(
+                    &mut nodes,
+                    "ov-actual".into(),
+                    None,
+                    loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
+                    m.key_hint("toggle_image_size"),
+                    is_actual,
+                    PopoverAction::ToggleImageSize,
+                );
             }
-            DockOverflowControl::PhotoRotateCw => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-rot",
-                            Some(Icon::Rotate),
-                            crate::ui::strings::actions::action_title(loc, "rotate_cw"),
-                            m.key_hint("rotate_cw"),
-                            false,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.rotate_cw(&RotateCw, w, cx);
-                    })),
-                ));
-            }
-            DockOverflowControl::PhotoFlipH => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-hflip",
-                            Some(Icon::FlipH),
-                            crate::ui::strings::actions::action_title(loc, "toggle_hflip"),
-                            m.key_hint("toggle_hflip"),
-                            hflip,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_hflip(&ToggleHFlip, w, cx);
-                    })),
-                ));
-            }
+            DockOverflowControl::PhotoRotateCw => push_menu(
+                &mut nodes,
+                "ov-rot".into(),
+                Some(Icon::Rotate),
+                crate::ui::strings::actions::action_title(loc, "rotate_cw").into(),
+                m.key_hint("rotate_cw"),
+                false,
+                PopoverAction::RotateCw,
+            ),
+            DockOverflowControl::PhotoFlipH => push_menu(
+                &mut nodes,
+                "ov-hflip".into(),
+                Some(Icon::FlipH),
+                crate::ui::strings::actions::action_title(loc, "toggle_hflip").into(),
+                m.key_hint("toggle_hflip"),
+                hflip,
+                PopoverAction::ToggleHFlip,
+            ),
             DockOverflowControl::PhotoFilmstrip => {
-                let kb = take_kb_focus(focused_ix, entry_ix);
                 let on = m.settings().photo_filmstrip;
-                rows.push(wrap_row(
-                    with_kb_focus_ring(
-                        menu_row(
-                            "ov-filmstrip",
-                            Some(Icon::Filmstrip),
-                            if on {
-                                loc.pick("隐藏缩略图条", "Hide Filmstrip")
-                            } else {
-                                loc.pick("显示缩略图条", "Show Filmstrip")
-                            },
-                            m.key_hint("toggle_filmstrip"),
-                            on,
-                            t,
-                            cx,
-                        ),
-                        kb,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
-                    })),
-                ));
+                push_menu(
+                    &mut nodes,
+                    "ov-filmstrip".into(),
+                    Some(Icon::Filmstrip),
+                    if on {
+                        loc.pick("隐藏缩略图条", "Hide Filmstrip")
+                    } else {
+                        loc.pick("显示缩略图条", "Show Filmstrip")
+                    }
+                    .into(),
+                    m.key_hint("toggle_filmstrip"),
+                    on,
+                    PopoverAction::ToggleFilmstrip,
+                );
             }
         }
     }
 
-    rows
+    nodes
+}
+
+pub(super) fn render_overflow_volume_row(
+    model: &Entity<WindowShell>,
+    muted: bool,
+    volume: f64,
+    kb_focused: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let silent = muted || volume <= 0.5;
+    let disp = if muted {
+        loc.pick("静音", "Muted").to_string()
+    } else {
+        format!("{volume:.0}%")
+    };
+    wrap_row(with_kb_focus_ring(
+        hbetween(8.)
+            .id("ov-vol-row")
+            .w_full()
+            .flex_wrap()
+            .rounded(t.radius_sm)
+            .px(px(6.))
+            .py(px(3.))
+            .child(
+                hstack(6.)
+                    .flex_1()
+                    .min_w(px(64.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(icon(
+                        if silent {
+                            Icon::VolumeMute
+                        } else {
+                            Icon::Volume
+                        },
+                        13.,
+                        if silent { t.accent } else { t.text_dim },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .child(loc.pick("音量", "Volume")),
+                    ),
+            )
+            .child(stepper_for(
+                "ov-vol",
+                disp,
+                silent,
+                loc,
+                t,
+                cx,
+                model_listener(model, |this, _, _, cx| {
+                    this.adjust_volume_by(-5., cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    this.adjust_volume_by(5., cx);
+                }),
+                model_listener(model, |this, _, w, cx| {
+                    this.toggle_mute(&ToggleMute, w, cx);
+                }),
+            )),
+        kb_focused,
+        t,
+    ))
 }
 
 pub(super) fn render_eq_section(

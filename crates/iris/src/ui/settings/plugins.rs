@@ -21,7 +21,7 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, icon, section_label,
     surface_card, tab_strip_item, vstack,
 };
-use super::super::state::{AppearanceView, BuiltinDialog, PluginsView, SettingsTab};
+use super::super::state::{AppearanceView, BuiltinDialog, PluginsView, SettingsTab, settings_keys};
 use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
@@ -871,7 +871,7 @@ fn render_contributions(
             )
             .on_click(model_listener(model, move |this, _, w, cx| {
                 this.switch_settings_tab(SettingsTab::Shortcuts, false, Some(w), cx);
-                this.set_form_value("settings:shortcut-filter", plugin_filter.clone());
+                this.set_form_value(settings_keys::SHORTCUT_FILTER, plugin_filter.clone());
                 this.notify_ui(cx);
             }))
             .into_any_element()

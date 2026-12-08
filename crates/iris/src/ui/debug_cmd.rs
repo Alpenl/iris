@@ -315,7 +315,7 @@ impl WindowShell {
                     )),
                     snap.filter,
                     snap.favorite,
-                    self.chrome.render_count.get(),
+                    self.chrome.render.render_count(),
                     f32::from(vp_size.width),
                     f32::from(vp_size.height),
                 );
@@ -349,8 +349,8 @@ impl WindowShell {
                     snap.modal_open,
                     snap.consent_open,
                     snap.sources_len,
-                    self.chrome.osd,
-                    self.chrome.toast,
+                    self.chrome.feedback.osd(),
+                    self.chrome.feedback.toast(),
                 );
             }
             "ui_json" => {
@@ -370,7 +370,7 @@ impl WindowShell {
                 let titlebar_hidden = !titlebar_visible;
                 let sidebar_entries_visible =
                     self.sidebar_is_visible() && shell.shows_sidebar_entries();
-                let bounds_app_menu = if self.chrome.app_menu_from_sidebar {
+                let bounds_app_menu = if self.overlays.is_app_menu_from_sidebar() {
                     probes
                         .anchor_sidebar_app_menu
                         .get()
@@ -397,7 +397,7 @@ impl WindowShell {
                     chrome_visible: self.chrome_shown(),
                     consent_open: snap.consent_open,
                     installed_plugins: &snap.installed_plugins,
-                    renders: self.chrome.render_count.get(),
+                    renders: self.chrome.render.render_count(),
                     window_w: f32::from(vp_size.width),
                     window_h: f32::from(vp_size.height),
                     tokens,

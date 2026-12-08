@@ -281,7 +281,7 @@ impl WindowShell {
     pub(in crate::ui) fn shell_presentation(&self) -> ShellPresentation {
         resolve_shell_presentation(
             self.effective_shell_config(),
-            self.chrome.fullscreen,
+            self.is_fullscreen(),
             self.playback_view().kind().is_some(),
             self.settings().directory_open,
         )
@@ -326,7 +326,7 @@ impl WindowShell {
     pub(in crate::ui) fn show_minimal_window_controls(&self) -> bool {
         should_show_minimal_window_controls(
             self.shell_presentation(),
-            self.chrome.fullscreen,
+            self.is_fullscreen(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
             self.settings().directory_open,
         )
@@ -335,7 +335,7 @@ impl WindowShell {
     pub(in crate::ui) fn should_show_macos_traffic_lights(&self) -> bool {
         should_show_macos_traffic_lights(
             self.shell_presentation(),
-            self.chrome.fullscreen,
+            self.is_fullscreen(),
             self.show_overlay_titlebar(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
             self.settings().directory_open,

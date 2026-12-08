@@ -262,7 +262,6 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_app_menu();
         self.reset_appearance(window, cx);
     }
 
@@ -382,40 +381,16 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_loop))
         .on_action(model_listener(model, WindowShell::cycle_ab_loop))
         .on_action(model_listener(model, WindowShell::clear_ab_loop))
-        .on_action(model_listener(
-            model,
-            |this, act: &ToggleDirectory, w, cx| {
-                this.close_app_menu();
-                this.toggle_directory(act, w, cx);
-            },
-        ))
-        .on_action(model_listener(model, |this, act: &ToggleSearch, w, cx| {
-            this.close_app_menu();
-            this.toggle_search(act, w, cx);
-        }))
+        .on_action(model_listener(model, WindowShell::toggle_directory))
+        .on_action(model_listener(model, WindowShell::toggle_search))
         .on_action(model_listener(model, WindowShell::refresh_directory))
-        .on_action(model_listener(model, |this, act: &OpenSettings, w, cx| {
-            this.close_app_menu();
-            this.open_settings(act, w, cx);
-        }))
-        .on_action(model_listener(
-            model,
-            |this, act: &OpenCommandPalette, w, cx| {
-                this.close_app_menu();
-                this.open_command_palette(act, w, cx);
-            },
-        ))
+        .on_action(model_listener(model, WindowShell::open_settings))
+        .on_action(model_listener(model, WindowShell::open_command_palette))
         .on_action(model_listener(model, WindowShell::toggle_always_on_top))
         .on_action(model_listener(model, WindowShell::toggle_info))
         .on_action(model_listener(model, WindowShell::take_screenshot))
         .on_action(model_listener(model, WindowShell::cycle_aspect))
-        .on_action(model_listener(
-            model,
-            |this, act: &ToggleFullscreen, w, cx| {
-                this.close_app_menu();
-                this.toggle_fullscreen(act, w, cx);
-            },
-        ))
+        .on_action(model_listener(model, WindowShell::toggle_fullscreen))
         .on_action(model_listener(model, WindowShell::cycle_window_size))
         .on_action(model_listener(model, WindowShell::exit_fullscreen))
         .on_action(model_listener(model, WindowShell::toggle_subs))
@@ -432,14 +407,8 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::load_subtitle))
         .on_action(model_listener(model, WindowShell::prev_chapter))
         .on_action(model_listener(model, WindowShell::next_chapter))
-        .on_action(model_listener(model, |this, act: &JumpToTime, w, cx| {
-            this.close_app_menu();
-            this.jump_to_time(act, w, cx);
-        }))
-        .on_action(model_listener(model, |this, act: &AddTimeMarker, w, cx| {
-            this.close_app_menu();
-            this.add_time_marker(act, w, cx);
-        }))
+        .on_action(model_listener(model, WindowShell::jump_to_time))
+        .on_action(model_listener(model, WindowShell::add_time_marker))
         .on_action(model_listener(model, WindowShell::prev_time_marker))
         .on_action(model_listener(model, WindowShell::next_time_marker))
         .on_action(model_listener(model, WindowShell::toggle_image_size))
@@ -454,24 +423,12 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_slideshow))
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
-        .on_action(model_listener(model, |this, act: &OpenFile, w, cx| {
-            this.close_app_menu();
-            this.open_file(act, w, cx);
-        }))
-        .on_action(model_listener(model, |this, act: &OpenFolder, w, cx| {
-            this.close_app_menu();
-            this.open_folder(act, w, cx);
-        }))
-        .on_action(model_listener(model, |this, act: &OpenStreamUrl, w, cx| {
-            this.close_app_menu();
-            this.open_stream_url_action(act, w, cx);
-        }))
+        .on_action(model_listener(model, WindowShell::open_file))
+        .on_action(model_listener(model, WindowShell::open_folder))
+        .on_action(model_listener(model, WindowShell::open_stream_url_action))
         .on_action(model_listener(
             model,
-            |this, act: &TriggerPluginCommand, w, cx| {
-                this.close_app_menu();
-                this.trigger_plugin_command_action(act, w, cx);
-            },
+            WindowShell::trigger_plugin_command_action,
         ))
         .on_action(model_listener(model, WindowShell::reset_appearance_action))
         .on_action(model_listener(model, WindowShell::toggle_favorite))

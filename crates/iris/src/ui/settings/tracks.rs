@@ -19,7 +19,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for, toggle};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{hbetween, hstack, icon, section_label, tab_strip_item, vstack};
-use super::super::state::TracksView;
+use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use crate::assets::Icon;
@@ -90,14 +90,14 @@ fn apply_sub_font_field(this: &mut WindowShell, cx: &mut Context<WindowShell>) {
     let raw = this
         .text_inputs
         .form_fields
-        .get("settings:sub-font")
+        .get(settings_keys::SUB_FONT)
         .map_or_else(
             || this.settings().sub_font.clone(),
             |st| st.text().to_owned(),
         );
     let (out, wb) = this.app.set_sub_font(&raw);
     let clean = this.settings().sub_font.clone();
-    this.set_form_value("settings:sub-font", clean);
+    this.set_form_value(settings_keys::SUB_FONT, clean);
     this.apply_playback_action(out, cx);
     this.apply_workbench_changes(wb, None, cx);
     let loc = this.ui_locale();
@@ -151,7 +151,7 @@ fn sub_style_section(
                         .on_click(model_listener(
                             model,
                             |this, _, _, cx| {
-                                this.set_form_value("settings:sub-font", "");
+                                this.set_form_value(settings_keys::SUB_FONT, "");
                                 let (out, wb) = this.app.reset_sub_style();
                                 this.apply_playback_action(out, cx);
                                 this.apply_workbench_changes(wb, None, cx);
@@ -206,7 +206,7 @@ fn sub_style_section(
                                         )
                                         .on_click(
                                             model_listener(model, |this, _, _, cx| {
-                                                this.set_form_value("settings:sub-font", "");
+                                                this.set_form_value(settings_keys::SUB_FONT, "");
                                                 let (out, wb) = this.app.set_sub_font("");
                                                 this.apply_playback_action(out, cx);
                                                 this.apply_workbench_changes(wb, None, cx);
@@ -226,7 +226,7 @@ fn sub_style_section(
                     TextFieldSpec {
                         id: "settings-sub-font".into(),
                         kind: TextFieldKind::Form {
-                            key: "settings:sub-font".into(),
+                            key: settings_keys::SUB_FONT.into(),
                             seed: Some(font_seed),
                             secret: false,
                             on_enter: Some(Rc::new(|this, w, cx| {

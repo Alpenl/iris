@@ -23,7 +23,7 @@ use super::super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
 };
 use super::super::kit::{badge_pill, hbetween, hstack, icon, tab_strip_item, vstack};
-use super::super::state::AppearanceView;
+use super::super::state::{AppearanceView, settings_keys};
 use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
@@ -346,7 +346,7 @@ fn apply_custom_font_fields(this: &mut WindowShell, cx: &mut Context<WindowShell
     let ui_raw = this
         .text_inputs
         .form_fields
-        .get("settings:ui-font")
+        .get(settings_keys::UI_FONT)
         .map_or_else(
             || this.settings().ui_font.clone(),
             |st| st.text().to_owned(),
@@ -354,7 +354,7 @@ fn apply_custom_font_fields(this: &mut WindowShell, cx: &mut Context<WindowShell
     let mono_raw = this
         .text_inputs
         .form_fields
-        .get("settings:mono-font")
+        .get(settings_keys::MONO_FONT)
         .map_or_else(
             || this.settings().mono_font.clone(),
             |st| st.text().to_owned(),
@@ -363,8 +363,8 @@ fn apply_custom_font_fields(this: &mut WindowShell, cx: &mut Context<WindowShell
     wb.merge(this.app.workbench_mut().set_mono_font(&mono_raw));
     let clean_ui = this.settings().ui_font.clone();
     let clean_mono = this.settings().mono_font.clone();
-    this.set_form_value("settings:ui-font", clean_ui);
-    this.set_form_value("settings:mono-font", clean_mono);
+    this.set_form_value(settings_keys::UI_FONT, clean_ui);
+    this.set_form_value(settings_keys::MONO_FONT, clean_mono);
     this.apply_workbench_changes(wb, None, cx);
     let cur = this.ui_locale();
     this.show_toast(s_str::fonts_applied_toast(cur), cx);
@@ -540,8 +540,8 @@ fn custom_fonts_section(
                             d.child(
                                 chip_button("reset-fonts-btn", s_str::reset_default(loc), false, t)
                                     .on_click(model_listener(model, |this, _, _, cx| {
-                                        this.set_form_value("settings:ui-font", "");
-                                        this.set_form_value("settings:mono-font", "");
+                                        this.set_form_value(settings_keys::UI_FONT, "");
+                                        this.set_form_value(settings_keys::MONO_FONT, "");
                                         let mut wb = this.app.workbench_mut().set_ui_font("");
                                         wb.merge(this.app.workbench_mut().set_mono_font(""));
                                         this.apply_workbench_changes(wb, None, cx);
@@ -571,7 +571,7 @@ fn custom_fonts_section(
                             TextFieldSpec {
                                 id: "settings-ui-font".into(),
                                 kind: TextFieldKind::Form {
-                                    key: "settings:ui-font".into(),
+                                    key: settings_keys::UI_FONT.into(),
                                     seed: Some(ui_seed),
                                     secret: false,
                                     on_enter: Some(enter_apply.clone()),
@@ -600,7 +600,7 @@ fn custom_fonts_section(
                             TextFieldSpec {
                                 id: "settings-mono-font".into(),
                                 kind: TextFieldKind::Form {
-                                    key: "settings:mono-font".into(),
+                                    key: settings_keys::MONO_FONT.into(),
                                     seed: Some(mono_seed),
                                     secret: false,
                                     on_enter: Some(enter_apply),
