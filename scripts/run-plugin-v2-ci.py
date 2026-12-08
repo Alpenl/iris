@@ -357,14 +357,15 @@ def run_workspace_v2_tests(
     rust_guest: Path,
     examples_dir: Path,
     *,
-    official_dir: Path = ROOT / "target/plugin-v2/official",
+    official_dir: Path | None = None,
     build_iris_binary: bool = False,
 ):
     bins = resolve_workspace_test_executables(base_env)
-    guides = official_dir / "iris.guides.irisplugin"
-    webdav = official_dir / "iris.webdav.irisplugin"
+    resolved_official_dir = (ROOT / "target/plugin-v2/official") if official_dir is None else official_dir
+    guides = resolved_official_dir / "iris.guides.irisplugin"
+    webdav = resolved_official_dir / "iris.webdav.irisplugin"
     if not guides.is_file() or not webdav.is_file():
-        raise SystemExit(f"Official packages missing in {official_dir}")
+        raise SystemExit(f"Official packages missing in {resolved_official_dir}")
 
     host_dir = ROOT / "crates/iris-plugin-host"
     common_env = dict(base_env, CARGO_MANIFEST_DIR=str(host_dir))
