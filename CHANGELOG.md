@@ -6,6 +6,28 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.22] — 2026-12-08
+
+### Changed
+- **Redesigned Workbench Sidebar, Smart Dock Slot Reclamation & Scaled Overlays (PR #183)**:
+  - Redesigned the `Tab` workbench sidebar with two-layer navigation chrome (renaming the Sources tab to **Library** / **媒体库**), an in-place filter/search bar, smart media-type capsule chips, middle-ellipsis filenames with overflow clipping, and a local folder queue context action.
+  - Merged Minimal-mode sidebar fallback entries (`☰` App Menu on Windows, Settings, UpdatePill, and a blocking-overlay-gated Win32 drag zone) directly into the top frameless `titlebar_h` crown whenever width permits.
+  - Added `DockSlotOccupancy::reclaimed_width_for_kind` to reclaim unused plugin toolbar/status and stream-variant reservations for core playback controls (`Volume`, `Speed`, `Audio`, `Subtitles`) while gating plugin slots on true geometric width so narrow docks remain unclipped.
+  - Scaled popovers, context menus, command palette, dialogs, and Settings cleanly with `ui_font_scale`, clamping bottom-dock popovers within the player pane so they never cross the sidebar divider.
+  - Added keyboard list navigation in `Files` and `Queue` (`SidebarNav` layered alongside `Viewport` so playback/photo/user keymap shortcuts remain active, with async folder cursor synchronization and normalized legacy plugin bookmark matching).
+- **Unified UI State, Popover Model & Window Geometry State Machine (PR #184)**:
+  - Unified Windows `AppMenu` state inside `OverlayState` with symmetric mutual exclusion, `EscapeStep::CloseAppMenu`, and explicit `reconcile_app_menu()` reconciliation across window, workbench, input, and plugin theme transitions (removing render-time state mutation).
+  - Centralized `settings:*` text-input keys under `ui::state::settings_keys` and extracted `OverlayState.backup_include_bookmarks: bool`.
+  - Unified all six bottom-dock popovers (`Subtitles`, `Audio`, `Speed`, `Variants`, `PluginOverflow`, `More`) onto a single `PopoverModel<S, A>` source of truth with clamped keyboard focus and zero-allocation idle mouse rendering.
+  - Decomposed `WindowChromeState` into `WindowGeometryState` (mutually exclusive `WindowTransition` enum with atomic `FitTracker` baseline updates), `FeedbackState`, and `RenderThrottleState`, and unified off-window pointer-exit checks.
+
+### CI & Tooling
+- **Release Cargo Cache Warming, PR Cache Reclamation & macOS Intel Test-Flake Fixes (PR #181)**:
+  - Added `.github/workflows/release-cache-warm.yml` to warm missing `iris-release-cargo-v3` caches on `main`, `.github/workflows/cleanup-pr-caches.yml` to reclaim closed-PR caches, and refreshed `check.yml` Cargo caches to `iris-cargo-v4`.
+  - Stabilized `crates/iris-plugin-host/src/ui/tests.rs` readiness waits, surfaced captured Python `unittest` output on failure in `scripts/check-project.py`, and tuned `plugin-ui-harness.py` / `test_plugin_ui_harness.py` startup timeouts and concurrency for 3-core macOS Intel runners.
+
+---
+
 ## [v0.0.21] — 2026-12-07
 
 ### Changed
