@@ -357,13 +357,15 @@ def run_workspace_v2_tests(
     rust_guest: Path,
     examples_dir: Path,
     *,
+    official_dir: Path | None = None,
     build_iris_binary: bool = False,
 ):
     bins = resolve_workspace_test_executables(base_env)
-    guides = ROOT / "target/plugin-v2/official/iris.guides.irisplugin"
-    webdav = ROOT / "target/plugin-v2/official/iris.webdav.irisplugin"
+    resolved_official_dir = (ROOT / "target/plugin-v2/official") if official_dir is None else official_dir
+    guides = resolved_official_dir / "iris.guides.irisplugin"
+    webdav = resolved_official_dir / "iris.webdav.irisplugin"
     if not guides.is_file() or not webdav.is_file():
-        raise SystemExit("Official packages missing in target/plugin-v2/official")
+        raise SystemExit(f"Official packages missing in {resolved_official_dir}")
 
     host_dir = ROOT / "crates/iris-plugin-host"
     common_env = dict(base_env, CARGO_MANIFEST_DIR=str(host_dir))
@@ -420,11 +422,26 @@ def main(argv: list[str] | None = None):
     reuse_workspace_tests = os.environ.get("IRIS_V2_REUSE_WORKSPACE_TESTS", "").strip() == "1"
     env = configure_mpv_env(os.environ.copy())
 
-    subprocess.run(
-        [sys.executable, "-B", str(ROOT / "scripts/build-official-plugins.py"), "--verify-embedded"],
-        cwd=ROOT,
-        check=True,
-    )
+    verified_official_raw = os.environ.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip()
+    skip_native_official = os.environ.get("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD", "").strip() == "1"
+    build_official_cmd = [
+        sys.executable,
+        "-B",
+        str(ROOT / "scripts/build-official-plugins.py"),
+        "--verify-embedded",
+    ]
+    if skip_native_official:
+        if not verified_official_raw or not (prebuilt_raw or reuse_workspace_tests):
+            raise SystemExit(
+                "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 requires IRIS_VERIFIED_OFFICIAL_PLUGINS "
+                "and workspace-test reuse or prebuilt fixtures"
+            )
+        build_official_cmd.append("--no-build")
+        official_dir = Path(verified_official_raw)
+    else:
+        official_dir = ROOT / "target/plugin-v2/official"
+
+    subprocess.run(build_official_cmd, cwd=ROOT, check=True)
 
     iris_built = False
     if prebuilt_raw:
@@ -436,7 +453,14 @@ def main(argv: list[str] | None = None):
             raise SystemExit(f"Prebuilt example fixtures missing in {examples_dir}")
         if not c_guest.is_file() or not rust_guest.is_file():
             raise SystemExit(f"Prebuilt contract Wasm fixtures missing in {prebuilt / 'contracts'}")
-        run_workspace_v2_tests(env, c_guest, rust_guest, examples_dir, build_iris_binary=True)
+        run_workspace_v2_tests(
+            env,
+            c_guest,
+            rust_guest,
+            examples_dir,
+            official_dir=official_dir,
+            build_iris_binary=True,
+        )
         iris_built = True
     elif reuse_workspace_tests:
         zig = ensure_zig(directory, host_zig_target())
@@ -446,7 +470,14 @@ def main(argv: list[str] | None = None):
             check=True,
         )
         c_guest, rust_guest = build_contract_guests(zig, ROOT / "target/v2-contracts")
-        run_workspace_v2_tests(env, c_guest, rust_guest, ROOT / "target/plugin-v2/examples", build_iris_binary=True)
+        run_workspace_v2_tests(
+            env,
+            c_guest,
+            rust_guest,
+            ROOT / "target/plugin-v2/examples",
+            official_dir=official_dir,
+            build_iris_binary=True,
+        )
         iris_built = True
     else:
         zig = ensure_zig(directory, host_zig_target())

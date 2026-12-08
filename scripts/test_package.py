@@ -3565,8 +3565,25 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("name: verified-rust-source", publish_job)
         self.assertIn("SHARED_RUST_SOURCE=", publish_job)
 
-        # check.yml retains macos-15-intel, caches relocated LGPL prebuilt libmpv with Homebrew fallback, computes external-deps hashes, and hardens cargo-deny install.
+        # check.yml retains macos-15-intel (fast PR skip on ubuntu-24.04; slim native Intel runtime on main/release),
+        # caches relocated LGPL prebuilt libmpv with Homebrew fallback, computes external-deps hashes, and hardens cargo-deny install.
         self.assertIn("macos-15-intel", check_wf)
+        mac_job = job_block(check_wf, "macos")
+        self.assertIn(
+            "runs-on: ${{ (matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && 'ubuntu-24.04' || matrix.runner }}",
+            mac_job,
+        )
+        self.assertIn(
+            "iris-cargo-intel-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}",
+            mac_job,
+        )
+        self.assertIn(
+            "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ matrix.runner == 'macos-15-intel' && '1' || '0' }}",
+            mac_job,
+        )
+        # Ensure PR skip only matches pull_request so push/workflow_dispatch/schedule always run native macos-15-intel.
+        self.assertIn("matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request'", mac_job)
+        self.assertIn("matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'", mac_job)
         self.assertIn("iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}", check_wf)
         self.assertIn("--stage-test-dir", check_wf)
         self.assertIn("scripts/ci-deps-hash.py --github-output", check_wf)
@@ -3688,6 +3705,25 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         emitted = err_buf.getvalue()
         self.assertIn("scripts/fake_suite.py failed (exit=1)", emitted)
         self.assertIn("AssertionError: boom", emitted)
+
+    def test_run_plugin_v2_ci_skip_native_official_fails_closed_without_verified_dir(self):
+        script = Path(__file__).resolve().with_name("run-plugin-v2-ci.py")
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("IRIS_VERIFIED_OFFICIAL_PLUGINS", "IRIS_V2_PREBUILT_FIXTURES", "IRIS_V2_REUSE_WORKSPACE_TESTS")
+        }
+        env["IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD"] = "1"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script)],
+            cwd=script.parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 requires", proc.stderr)
 
     def test_defer_official_plugins_fail_closed_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:
