@@ -1665,3 +1665,192 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
         assert!(matches_ctx(&ExitFullscreen, &sidebar_nav_ctx));
     }
 }
+
+#[test]
+fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() {
+    use gpui::{Action, KeyContext, Keystroke};
+    use iris_app::PluginDomainChanges;
+    use iris_core::keymap::Keymap;
+    use iris_core::library::Kind;
+    use iris_core::locale::UiLocale;
+    use iris_plugin_host::DirtySlots;
+
+    use super::actions::{ActivatePreset, CyclePreset, runtime_bindings};
+    use super::build_root_key_context;
+    use super::settings::matching_settings_entries_for;
+    use super::state::{AppearanceView, PopoverKind, settings_keys};
+    use super::viewport::build_viewport_key_context_with_sidebar_nav;
+    use super::views::should_repaint_plugin_outcome;
+
+    let mut km = Keymap::default();
+    km.overrides.insert("preset:cinema".into(), "alt-1".into());
+    km.overrides.insert("preset:minimal".into(), "enter".into());
+    let bindings = runtime_bindings(&km);
+
+    let cycle_binding = bindings
+        .iter()
+        .find(|b| CyclePreset.partial_eq(b.action()))
+        .expect("cycle_preset must be bound");
+    assert_eq!(
+        cycle_binding.match_keystrokes(&[Keystroke::parse("alt-w").unwrap()]),
+        Some(false)
+    );
+    let direct_binding = bindings
+        .iter()
+        .find(|b| {
+            ActivatePreset {
+                id: "cinema".into(),
+            }
+            .partial_eq(b.action())
+        })
+        .expect("preset:cinema must bind ActivatePreset");
+    assert_eq!(
+        direct_binding.match_keystrokes(&[Keystroke::parse("alt-1").unwrap()]),
+        Some(false)
+    );
+    let enter_preset_binding = bindings
+        .iter()
+        .find(|b| {
+            ActivatePreset {
+                id: "minimal".into(),
+            }
+            .partial_eq(b.action())
+        })
+        .expect("preset:minimal must bind ActivatePreset");
+
+    let modal_ctx = [
+        KeyContext::parse("Workspace").unwrap(),
+        KeyContext::parse("Modal").unwrap(),
+    ];
+    let typing_ctx = [
+        KeyContext::parse("Workspace").unwrap(),
+        KeyContext::parse("TextInput").unwrap(),
+    ];
+    let sidebar_nav_ctx = [
+        build_root_key_context(false, false, false),
+        build_viewport_key_context_with_sidebar_nav(
+            false,
+            false,
+            true,
+            false,
+            Some(Kind::Video),
+            false,
+        ),
+    ];
+    assert!(
+        cycle_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&modal_ctx)
+            .is_none()
+    );
+    assert!(
+        cycle_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&typing_ctx)
+            .is_none()
+    );
+    assert!(
+        cycle_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&sidebar_nav_ctx)
+            .is_some()
+    );
+    assert!(
+        direct_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&modal_ctx)
+            .is_none()
+    );
+    assert!(
+        direct_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&typing_ctx)
+            .is_none()
+    );
+    assert!(
+        enter_preset_binding
+            .predicate()
+            .unwrap()
+            .depth_of(&sidebar_nav_ctx)
+            .is_none(),
+        "preset shortcut bound to SidebarNav-reserved key must be suppressed during SidebarNav"
+    );
+
+    // Appearance -> Presets sub-tab hides ThemeFonts font inputs from form-focus visibility.
+    let mut ov = OverlayState {
+        settings_open: true,
+        settings_tab: SettingsTab::Appearance,
+        appearance_view: AppearanceView::Presets,
+        ..Default::default()
+    };
+    assert!(!ov.is_settings_form_key_visible(settings_keys::UI_FONT, false));
+    assert!(!ov.is_settings_form_key_visible(settings_keys::MONO_FONT, false));
+
+    // PopoverKind::Presets is mutually exclusive with AppMenu/Settings/ContextMenu and
+    // dismisses on Escape cleanly.
+    ov.open_app_menu(false);
+    assert!(ov.app_menu.is_some());
+    ov.toggle_popover(PopoverKind::Presets);
+    assert_eq!(ov.popover, Some(PopoverKind::Presets));
+    assert!(ov.app_menu.is_none());
+    assert!(!ov.settings_open);
+    let mut buffers = TextInputBuffers::default();
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buffers, false, false),
+        EscapeStep::ClosePopover
+    );
+    assert!(ov.popover.is_none());
+    ov.open_dialog_over_settings(BuiltinDialog::SavePreset {
+        scope: iris_core::preset::PresetCaptureScope::default(),
+    });
+    assert!(ov.dialog.is_some());
+    buffers.active_form_key = Some("preset_name".into());
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buffers, false, false),
+        EscapeStep::CloseBuiltinDialog
+    );
+    assert!(ov.dialog.is_none());
+    assert!(buffers.active_form_key.is_none());
+
+    let zh_hits = matching_settings_entries_for(UiLocale::ZhHans, "预设");
+    assert!(
+        zh_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Appearance && badge.contains("工作区预设")),
+        "expected zh preset search hit: {zh_hits:?}"
+    );
+    let en_hits = matching_settings_entries_for(UiLocale::En, "preset");
+    assert!(
+        en_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Appearance && badge.contains("Presets")),
+        "expected en preset search hit: {en_hits:?}"
+    );
+
+    let empty = PluginDomainChanges::default();
+    assert!(should_repaint_plugin_outcome(
+        DirtySlots {
+            presets: true,
+            ..Default::default()
+        },
+        false,
+        &empty,
+        false,
+        false,
+    ));
+    assert!(should_repaint_plugin_outcome(
+        DirtySlots::default(),
+        false,
+        &PluginDomainChanges {
+            presets_changed: true,
+            ..Default::default()
+        },
+        false,
+        false,
+    ));
+}

@@ -31,10 +31,12 @@ pub(in crate::ui) const fn should_repaint_plugin_outcome(
         || dirty.overlay
         || dirty.modal
         || dirty.sources
+        || dirty.presets
         || (dirty.sidebar && sidebar_plugins_visible)
         || ((dirty.status || dirty.toolbar) && dock_visible)
         || status_changed
         || domain.theme_changed
+        || domain.presets_changed
         || domain.close_overlays
         || domain.uninstalled_changed
         || domain.stream_meta_cleared

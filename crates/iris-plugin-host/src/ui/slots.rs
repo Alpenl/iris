@@ -1,13 +1,15 @@
 use crate::actor::Update;
 use crate::hub::Binding;
 use iris_api::{
-    Color, OverlayNode, PluginModal, SidebarPanel, StatusBadge, ToolbarButton, UiThemeSpec,
+    Color, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge, ToolbarButton,
+    UiThemeSpec,
     v2::{Capability, HostCommand},
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MIN_THEME_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+const MIN_PRESET_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirtySlots {
@@ -16,6 +18,7 @@ pub struct DirtySlots {
     pub toolbar: bool,
     pub overlay: bool,
     pub theme: bool,
+    pub presets: bool,
     pub modal: bool,
     pub sources: bool,
 }
@@ -27,6 +30,7 @@ impl DirtySlots {
             toolbar: true,
             overlay: true,
             theme: true,
+            presets: true,
             modal: true,
             sources: true,
         }
@@ -37,6 +41,7 @@ impl DirtySlots {
         self.toolbar |= o.toolbar;
         self.overlay |= o.overlay;
         self.theme |= o.theme;
+        self.presets |= o.presets;
         self.modal |= o.modal;
         self.sources |= o.sources;
     }
@@ -47,6 +52,7 @@ impl DirtySlots {
             self.overlay
                 || self.modal
                 || self.theme
+                || self.presets
                 || self.sources
                 || self.status
                 || self.toolbar
@@ -68,6 +74,11 @@ enum ThemeSlotState {
     Runtime(Slot),
     Cleared,
 }
+enum PresetSlotState {
+    Manifest,
+    Runtime(Slot),
+    Cleared,
+}
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
     sidebar: Option<Slot>,
@@ -77,6 +88,8 @@ pub(super) struct Slots {
     modal: Option<Slot>,
     theme: ThemeSlotState,
     last_theme_update: Option<Instant>,
+    presets: PresetSlotState,
+    last_preset_update: Option<Instant>,
     pub modal_order: u64,
 }
 impl Slots {
@@ -90,6 +103,8 @@ impl Slots {
             modal: None,
             theme: ThemeSlotState::Manifest,
             last_theme_update: None,
+            presets: PresetSlotState::Manifest,
+            last_preset_update: None,
             modal_order: 0,
         }
     }
@@ -141,6 +156,16 @@ impl Slots {
                 _ => None,
             },
             ThemeSlotState::Cleared => None,
+        }
+    }
+    pub(crate) fn presets(&self) -> &[PresetSpec] {
+        match &self.presets {
+            PresetSlotState::Manifest => &self.binding.manifest.presets,
+            PresetSlotState::Runtime(slot) => match slot.command() {
+                HostCommand::SetPresets { presets } => presets,
+                _ => &[],
+            },
+            PresetSlotState::Cleared => &[],
         }
     }
     pub(crate) fn dismiss_modal(&mut self) {
@@ -232,6 +257,28 @@ impl Slots {
                     ThemeSlotState::Cleared
                 };
             }
+            HostCommand::SetPresets { presets } => {
+                if self.presets() != presets.as_slice() {
+                    let now = Instant::now();
+                    if self
+                        .last_preset_update
+                        .is_some_and(|prev| now.duration_since(prev) < MIN_PRESET_UPDATE_INTERVAL)
+                    {
+                        log::warn!(
+                            "rate-limiting rapid SetPresets updates from plugin {}",
+                            self.binding.manifest.id
+                        );
+                        return true;
+                    }
+                    self.last_preset_update = Some(now);
+                    dirty.presets = true;
+                }
+                self.presets = if presets.is_empty() {
+                    PresetSlotState::Cleared
+                } else {
+                    PresetSlotState::Runtime(slot())
+                };
+            }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.
             HostCommand::TogglePlayback
@@ -306,6 +353,7 @@ impl Slots {
             | HostCommand::ReadAnnotation { .. }
             | HostCommand::RequestOrigin { .. }
             | HostCommand::CopyToClipboard { .. }
+            | HostCommand::ActivatePreset { .. }
             | HostCommand::Log { .. } => return false,
         }
         true

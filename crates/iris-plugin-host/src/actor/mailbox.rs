@@ -642,6 +642,12 @@ impl Mailbox {
                     "CopyToClipboard 仅允许在用户主动交互事件中调用".to_owned(),
                 ));
             }
+            if matches!(command, HostCommand::ActivatePreset { .. }) && !user_initiated {
+                return Err((
+                    ErrorCode::Denied,
+                    "ActivatePreset 仅允许在用户主动交互事件中调用".to_owned(),
+                ));
+            }
             if !command.authorized(&self.grants) {
                 return Err((
                     ErrorCode::Denied,
@@ -723,6 +729,8 @@ fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::OpenModal { .. } => "OpenModal",
         HostCommand::CloseModal { .. } => "CloseModal",
         HostCommand::SetTheme { .. } => "SetTheme",
+        HostCommand::SetPresets { .. } => "SetPresets",
+        HostCommand::ActivatePreset { .. } => "ActivatePreset",
         HostCommand::SetSources { .. } => "SetSources",
         HostCommand::RefreshSource { .. } => "RefreshSource",
         HostCommand::ProvideSourcePage { .. } => "ProvideSourcePage",

@@ -24,7 +24,8 @@ pub use catalog::{
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
-    AppModel, EffectiveShellConfig, MediaOpenCommit, ResetAppearanceOutcome, ThemeSelectError,
+    AppModel, EffectiveShellConfig, MediaOpenCommit, PresetDeleteOutcome, PresetSaveOutcome,
+    PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
@@ -57,9 +58,10 @@ pub use plugins::{
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{
     BackupImportOutcome, FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE,
-    ResizeEdge, ShortcutRecordOutcome, StartupWorkbench, WindowFitAnchor, WindowStateSnapshot,
-    WorkRect, WorkbenchController, WorkbenchDomainChanges, apply_appearance_reset_defaults,
-    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
+    PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ResizeEdge, ShortcutRecordOutcome,
+    StartupWorkbench, WindowFitAnchor, WindowStateSnapshot, WorkRect, WorkbenchController,
+    WorkbenchDomainChanges, apply_appearance_reset_defaults, compute_fitted_window_rect,
+    compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
     effective_video_display_size, fit_video_viewport_size, initial_window_size,
     initial_window_state,
 };

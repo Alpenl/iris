@@ -1,9 +1,10 @@
 //! Headless workbench vertical slice (`crates/iris-app/src/workbench/`).
 //!
-//! Single authoritative owner of [`Settings`] (with Fail-Closed write protection)
-//! and [`Keymap`].
+//! Single authoritative owner of [`Settings`] (with `1B+` clean-baseline protection),
+//! [`PresetManager`], [`PresetRuntime`], and [`Keymap`].
 
 mod backup;
+mod presets;
 mod settings_ops;
 mod shortcuts;
 mod window_fit;
@@ -12,9 +13,13 @@ use std::path::PathBuf;
 
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
+use iris_core::preset::{
+    PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
+};
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
 
 pub use backup::BackupImportOutcome;
+pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
 pub use settings_ops::apply_appearance_reset_defaults;
 pub use shortcuts::ShortcutRecordOutcome;
 pub use window_fit::{
@@ -38,6 +43,8 @@ pub struct WorkbenchDomainChanges {
     pub locale_changed: bool,
     /// Target native `always_on_top` window attribute when changed.
     pub always_on_top_changed: Option<bool>,
+    /// Target logical window size `(width, height)` requested by a preset switch.
+    pub window_resize: Option<(f32, f32)>,
 }
 
 impl WorkbenchDomainChanges {
@@ -49,6 +56,7 @@ impl WorkbenchDomainChanges {
             keymap_changed: false,
             locale_changed: false,
             always_on_top_changed: None,
+            window_resize: None,
         }
     }
 
@@ -92,6 +100,9 @@ impl WorkbenchDomainChanges {
         self.locale_changed |= other.locale_changed;
         if other.always_on_top_changed.is_some() {
             self.always_on_top_changed = other.always_on_top_changed;
+        }
+        if other.window_resize.is_some() {
+            self.window_resize = other.window_resize;
         }
     }
 }
@@ -169,24 +180,46 @@ pub struct StartupWorkbench {
 }
 
 impl StartupWorkbench {
-    /// Loads `Keymap` and `Settings` from default user config paths with Fail-Closed protection.
+    /// Loads `Keymap`, `Settings`, and `PresetManager` from default user config paths
+    /// with Fail-Closed protection.
     pub fn load() -> Self {
         let keymap = Keymap::load();
         let loaded_settings = Settings::load_checked();
         let settings_path = iris_core::settings::path();
-        Self {
-            workbench: WorkbenchController::from_loaded(loaded_settings, keymap, settings_path),
-        }
-    }
-
-    /// Deterministic constructor using explicit backing paths.
-    pub fn from_paths(settings_path: PathBuf, keymap_path: PathBuf) -> Self {
-        let keymap = Keymap::load_from(&keymap_path);
-        let loaded_settings = Settings::load_from_checked(&settings_path);
+        let presets = PresetManager::load();
         Self {
             workbench: WorkbenchController::from_loaded(
                 loaded_settings,
                 keymap,
+                presets,
+                settings_path,
+            ),
+        }
+    }
+
+    /// Deterministic constructor using explicit backing paths (`presets.json` co-located
+    /// beside `settings_path`).
+    pub fn from_paths(settings_path: PathBuf, keymap_path: PathBuf) -> Self {
+        let presets_path = settings_path
+            .parent()
+            .map_or_else(|| PathBuf::from("presets.json"), |p| p.join("presets.json"));
+        Self::from_paths_with_presets(settings_path, keymap_path, presets_path)
+    }
+
+    /// Deterministic constructor with explicit backing paths for all three config files.
+    pub fn from_paths_with_presets(
+        settings_path: PathBuf,
+        keymap_path: PathBuf,
+        presets_path: PathBuf,
+    ) -> Self {
+        let keymap = Keymap::load_from(&keymap_path);
+        let loaded_settings = Settings::load_from_checked(&settings_path);
+        let presets = PresetManager::load_from(&presets_path);
+        Self {
+            workbench: WorkbenchController::from_loaded(
+                loaded_settings,
+                keymap,
+                presets,
                 Some(settings_path),
             ),
         }
@@ -201,19 +234,36 @@ impl StartupWorkbench {
     }
 
     pub fn initial_window_state(&self) -> InitialWindowState {
-        initial_window_state(self.workbench.settings())
+        let mut st = initial_window_state(self.workbench.settings());
+        if let Some((w, h)) = self
+            .workbench
+            .startup_preset_transition
+            .as_ref()
+            .and_then(|t| t.window_size)
+        {
+            st.size = (w.clamp(480., 7680.), h.clamp(300., 4320.));
+        }
+        st
     }
 
     pub fn initial_window_size(&self) -> (f32, f32) {
-        initial_window_size(self.workbench.settings())
+        self.initial_window_state().size
     }
 }
 
-/// Single authoritative owner of `Settings` and `Keymap`.
+/// Single authoritative owner of `Settings`, `PresetManager`, `PresetRuntime`, and `Keymap`.
 pub struct WorkbenchController {
     pub(crate) settings: Settings,
     pub(crate) settings_path: Option<PathBuf>,
     pub(crate) settings_write_blocked: bool,
+    pub(crate) presets: PresetManager,
+    pub(crate) preset_rt: PresetRuntime,
+    /// Deferred `"plugin:<pid>:<id>"` preset persisted in `settings.conf` awaiting plugin ready.
+    pub(crate) pending_startup_preset: Option<String>,
+    /// Transition emitted by a built-in/custom preset replayed during cold startup.
+    pub(crate) startup_preset_transition: Option<PresetTransition>,
+    /// Optional `(plugin_id, source_id)` deferred from a cold-startup custom preset until plugins initialize.
+    pub(crate) pending_startup_open_source: Option<(String, String)>,
     pub(crate) keymap: Keymap,
     pub(crate) locale: UiLocale,
 }
@@ -221,10 +271,16 @@ pub struct WorkbenchController {
 impl WorkbenchController {
     /// In-memory workbench controller (no disk writes to user config directories).
     pub fn new(settings: Settings, keymap: Keymap) -> Self {
+        let preset_rt = PresetRuntime::new(settings.clone(), None, false);
         Self {
             settings,
             settings_path: None,
             settings_write_blocked: false,
+            presets: PresetManager::in_memory(),
+            preset_rt,
+            pending_startup_preset: None,
+            startup_preset_transition: None,
+            pending_startup_open_source: None,
             keymap,
             locale: UiLocale::default(),
         }
@@ -233,30 +289,80 @@ impl WorkbenchController {
     pub(crate) fn from_loaded(
         loaded: SettingsLoad,
         keymap: Keymap,
+        presets: PresetManager,
         settings_path: Option<PathBuf>,
     ) -> Self {
+        let mut settings = loaded.settings;
+        let mut preset_rt = PresetRuntime::new(
+            settings.clone(),
+            settings_path.clone(),
+            loaded.write_blocked,
+        );
+        let mut pending_startup_preset = None;
+        let mut startup_preset_transition = None;
+        let mut pending_startup_open_source = None;
+        let wanted = settings.active_preset.trim().to_owned();
+        if wanted.is_empty() || wanted == "default" {
+            settings.active_preset = "default".into();
+        } else if is_plugin_preset_id(&wanted) {
+            pending_startup_preset = Some(wanted);
+        } else if let Some(preset) = presets.get(&wanted).cloned() {
+            let initial_layout = PresetLayout {
+                window_size: settings.window_width.zip(settings.window_height),
+                speed: settings.speed.unwrap_or(1.0),
+                ..PresetLayout::default()
+            };
+            let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
+            pending_startup_open_source = tr.open_source.clone();
+            startup_preset_transition = Some(tr);
+        } else {
+            settings.active_preset = "default".into();
+        }
         Self {
-            settings: loaded.settings,
+            settings,
             settings_path,
             settings_write_blocked: loaded.write_blocked,
+            presets,
+            preset_rt,
+            pending_startup_preset,
+            startup_preset_transition,
+            pending_startup_open_source,
             keymap,
             locale: UiLocale::default(),
         }
     }
 
-    pub(crate) fn save_settings(&self) {
-        if self.settings_write_blocked {
-            return;
-        }
-        if let Some(ref path) = self.settings_path
-            && let Err(e) = self.settings.save_to(path)
-        {
-            log::error!("saving settings to {} failed: {e}", path.display());
-        }
+    pub(crate) fn save_settings(&mut self) {
+        self.preset_rt.record_user_edit(&self.settings);
+    }
+
+    pub(crate) fn save_settings_with_forced_plugin(&mut self, plugin_id: &str) {
+        self.preset_rt
+            .record_user_edit_with_forced(&self.settings, Some(plugin_id));
     }
 
     pub fn is_settings_write_blocked(&self) -> bool {
         self.settings_write_blocked
+    }
+
+    pub fn is_presets_write_blocked(&self) -> bool {
+        self.presets.is_write_blocked()
+    }
+
+    pub fn presets(&self) -> &PresetManager {
+        &self.presets
+    }
+
+    pub fn is_preset_modified(&self) -> bool {
+        self.preset_rt.is_modified(&self.settings)
+    }
+
+    pub fn baseline_settings(&self) -> &Settings {
+        self.preset_rt.baseline()
+    }
+
+    pub fn pending_startup_preset(&self) -> Option<&str> {
+        self.pending_startup_preset.as_deref()
     }
 
     pub fn ui_locale(&self, system_tag: Option<&str>) -> UiLocale {
@@ -302,6 +408,9 @@ impl WorkbenchController {
         if self.keymap.is_write_blocked() {
             blocked.push("keymap.json");
         }
+        if self.presets.is_write_blocked() {
+            blocked.push("presets.json");
+        }
         blocked
     }
 
@@ -314,13 +423,14 @@ impl WorkbenchController {
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         self.settings.volume = Some(volume.clamp(0., self.settings.max_volume()));
-        if self.settings.remember_speed {
+        if self.settings.remember_speed && !self.preset_rt.owns_speed() {
             self.settings.speed = Some(speed.clamp(MIN_SPEED, MAX_SPEED));
         }
         if self.settings.remember_window_size
             && let Some(snap) = window_state_to_save
         {
-            if let Some((w, h)) = snap.normal_size
+            if !self.preset_rt.owns_window_size()
+                && let Some((w, h)) = snap.normal_size
                 && w.is_finite()
                 && h.is_finite()
                 && w >= 480.

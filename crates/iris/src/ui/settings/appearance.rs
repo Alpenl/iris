@@ -30,7 +30,11 @@ use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{BUILTIN_THEMES, BuiltinThemeInfo, ThemeTokens, theme_preview_colors};
 
-const VIEWS: [AppearanceView; 2] = [AppearanceView::ThemeFonts, AppearanceView::LayoutOverlays];
+const VIEWS: [AppearanceView; 3] = [
+    AppearanceView::ThemeFonts,
+    AppearanceView::LayoutOverlays,
+    AppearanceView::Presets,
+];
 
 impl WindowShell {
     pub(super) fn show_appearance_view(
@@ -658,6 +662,7 @@ pub(super) fn settings_appearance(
                 .into_any_element()
         }
         AppearanceView::LayoutOverlays => render_layout_overlays_page(model, s, loc, t, cx),
+        AppearanceView::Presets => super::presets::render_presets_page(model, t, cx),
     };
 
     vstack(14.)

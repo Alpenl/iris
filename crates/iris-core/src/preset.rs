@@ -1,0 +1,1374 @@
+//! Sparse `1B+` workspace presets (`LayoutPatch`, `PlaybackPatch`, `PluginPatch`)
+//! and reversible personal-baseline runtime (`PresetRuntime`).
+//!
+//! Aligned with `Theme × ChromeStylePreference × FitWindowToVideoPreference`:
+//! supports built-in presets, persisted user custom presets (`presets.json`,
+//! Fail-Closed), and runtime plugin-contributed presets via unified
+//! `WorkspacePreset` evaluation without depending on `iris-api`.
+
+mod runtime;
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::SidebarMode;
+use crate::fs_util;
+use crate::player::AspectMode;
+use crate::settings::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH,
+    DEFAULT_UI_FONT_SCALE, DeinterlaceMode, FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH,
+    MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE,
+    MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE,
+    OnEof, OsdAnchor, PhotoDefault, Settings, Side, sanitize_sub_font,
+};
+
+pub use runtime::PresetRuntime;
+
+/// Maximum persisted custom presets in `presets.json` or portable backup bundles.
+pub const MAX_CUSTOM_PRESETS: usize = 64;
+
+/// Maximum plugin IDs allowed in each `PluginPatch` list (`enable_plugins` / `disable_plugins`).
+pub const MAX_PLUGIN_PATCH_ENTRIES: usize = 64;
+
+/// Maximum serialized size of `presets.json` (`512 KiB`).
+pub const MAX_PRESETS_FILE_BYTES: usize = 512 * 1024;
+
+/// Builds the canonical global ID for a plugin-contributed preset: `"plugin:<plugin_id>:<preset_id>"`.
+pub fn plugin_preset_id(plugin_id: &str, preset_id: &str) -> String {
+    format!("plugin:{plugin_id}:{preset_id}")
+}
+
+/// Parses `"plugin:<plugin_id>:<preset_id>"` into `(plugin_id, preset_id)`.
+pub fn parse_plugin_preset_id(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix("plugin:")?;
+    let (plugin_id, preset_id) = rest.split_once(':')?;
+    (!plugin_id.is_empty() && !preset_id.is_empty() && !preset_id.contains(':'))
+        .then_some((plugin_id, preset_id))
+}
+
+/// Returns whether `id` uses the `"plugin:<plugin_id>:<preset_id>"` namespace.
+pub fn is_plugin_preset_id(id: &str) -> bool {
+    parse_plugin_preset_id(id).is_some()
+}
+
+/// Scope mask controlling which dimensions are captured when saving or updating a custom preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetCaptureScope {
+    /// Theme, chrome style, fit-to-video, sidebar layout, pin, filmstrip, OSD anchor, UI scale.
+    pub layout: bool,
+    /// Explicitly record current windowed `(width, height)` (opt-in; default `false`).
+    #[serde(default)]
+    pub window_size: bool,
+    /// Playback speed, EOF, seek step, subtitle/audio/video policies, aspect, photo default.
+    pub playback: bool,
+    /// Explicit plugin enable/disable delta relative to personal baseline plus active plugin source.
+    pub plugins: bool,
+}
+
+impl Default for PresetCaptureScope {
+    fn default() -> Self {
+        Self {
+            layout: true,
+            window_size: false,
+            playback: true,
+            plugins: true,
+        }
+    }
+}
+
+/// Origin metadata distinguishing built-in, user custom, and plugin-contributed presets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PresetOrigin {
+    Builtin,
+    #[default]
+    Custom,
+    Plugin {
+        plugin_id: String,
+        plugin_name: String,
+        icon: Option<String>,
+    },
+}
+
+/// Sparse appearance, shell chrome, sidebar, and optional window-size patch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutPatch {
+    pub theme_id: Option<String>,
+    pub chrome_style: Option<ChromeStylePreference>,
+    pub fit_window_to_video: Option<FitWindowToVideoPreference>,
+    pub directory_side: Option<Side>,
+    pub directory_width: Option<f32>,
+    pub directory_open: Option<bool>,
+    pub sidebar_mode: Option<SidebarMode>,
+    pub window_size: Option<(f32, f32)>,
+    pub always_on_top: Option<bool>,
+    pub photo_filmstrip: Option<bool>,
+    pub osd_anchor: Option<OsdAnchor>,
+    pub ui_font_scale: Option<f32>,
+}
+
+/// Sparse playback, subtitle, audio, and photo policy patch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackPatch {
+    pub speed: Option<f64>,
+    pub on_eof: Option<OnEof>,
+    pub seek_step: Option<f64>,
+    pub sub_scale: Option<f64>,
+    pub sub_pos: Option<i64>,
+    pub sub_font: Option<String>,
+    pub sub_border_size: Option<f64>,
+    pub sub_shadow_offset: Option<f64>,
+    pub sub_back_opacity: Option<u8>,
+    pub sub_ass_override: Option<AssOverride>,
+    pub deinterlace: Option<DeinterlaceMode>,
+    pub audio_channels: Option<AudioChannelsMode>,
+    pub audio_eq_preset: Option<AudioEqPreset>,
+    pub volume_boost: Option<bool>,
+    pub audio_pitch_correction: Option<bool>,
+    pub aspect: Option<AspectMode>,
+    pub photo_default: Option<PhotoDefault>,
+    pub single_click_pause: Option<bool>,
+}
+
+/// Explicit plugin enable/disable delta (used only by built-in and user custom presets).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginPatch {
+    pub enable_plugins: Vec<String>,
+    pub disable_plugins: Vec<String>,
+}
+
+/// Named sparse workspace preset (`1B+` model).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkspacePreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(skip)]
+    pub origin: PresetOrigin,
+    #[serde(default)]
+    pub layout: Option<LayoutPatch>,
+    #[serde(default)]
+    pub playback: Option<PlaybackPatch>,
+    #[serde(default)]
+    pub plugins: Option<PluginPatch>,
+    /// Optional `(plugin_id, source_id)` to browse automatically when this preset activates.
+    #[serde(default)]
+    pub open_source: Option<(String, String)>,
+}
+
+impl WorkspacePreset {
+    pub fn is_builtin(&self) -> bool {
+        matches!(self.origin, PresetOrigin::Builtin)
+    }
+
+    pub fn is_custom(&self) -> bool {
+        matches!(self.origin, PresetOrigin::Custom)
+    }
+
+    pub fn is_plugin(&self) -> bool {
+        matches!(self.origin, PresetOrigin::Plugin { .. })
+    }
+
+    pub fn plugin_origin(&self) -> Option<(&str, &str, Option<&str>)> {
+        match &self.origin {
+            PresetOrigin::Plugin {
+                plugin_id,
+                plugin_name,
+                icon,
+            } => Some((plugin_id.as_str(), plugin_name.as_str(), icon.as_deref())),
+            _ => None,
+        }
+    }
+}
+
+/// Live transient window/playback state captured before entering a preset so switching back
+/// restores transient dimensions not stored in `settings.conf`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetLayout {
+    pub sidebar_mode: SidebarMode,
+    pub window_size: Option<(f32, f32)>,
+    pub speed: f64,
+    pub aspect: AspectMode,
+    pub active_source: Option<(String, String)>,
+}
+
+impl Default for PresetLayout {
+    fn default() -> Self {
+        Self {
+            sidebar_mode: SidebarMode::Files,
+            window_size: None,
+            speed: 1.0,
+            aspect: AspectMode::Original,
+            active_source: None,
+        }
+    }
+}
+
+/// Side-effect description emitted by [`PresetRuntime::switch_to_preset`] for the app orchestrator.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresetTransition {
+    pub sidebar_mode: Option<SidebarMode>,
+    pub window_size: Option<(f32, f32)>,
+    pub speed: Option<f64>,
+    pub aspect: Option<AspectMode>,
+    pub open_source: Option<(String, String)>,
+    /// True when exiting a preset that opened a plugin source back to a preset that does not,
+    /// and the user was browsing local files before entering.
+    pub restore_local_source: bool,
+    pub enable_plugins: Vec<String>,
+    pub disable_plugins: Vec<String>,
+}
+
+macro_rules! def_preset_bits {
+    ($(($idx:expr, $name:ident, $eq:expr, $cp:expr)),+ $(,)?) => {
+        pub(super) mod mask { $(pub const $name: u64 = 1u64 << $idx;)+ }
+        pub(super) const ALL_BITS: &[u64] = &[$(mask::$name),+];
+        pub(super) fn field_matches(bit: u64, a: &Settings, b: &Settings) -> bool {
+            match bit { $(mask::$name => ($eq as fn(&Settings, &Settings) -> bool)(a, b),)+ _ => true }
+        }
+        pub(super) fn copy_masked_fields(bits: u64, dst: &mut Settings, src: &Settings) {
+            $(if bits & mask::$name != 0 { ($cp as fn(&mut Settings, &Settings))(dst, src); })+
+        }
+    };
+}
+
+fn opt_f32_matches(a: Option<f32>, b: Option<f32>, tol: f32) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= tol,
+        _ => a == b,
+    }
+}
+
+fn opt_f64_matches(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= tol,
+        _ => a == b,
+    }
+}
+
+def_preset_bits! {
+    (0, DIR_SIDE, |a, b| a.directory_side == b.directory_side, |d, s| d.directory_side = s.directory_side),
+    (1, DIR_WIDTH, |a, b| (a.directory_width - b.directory_width).abs() <= 0.5, |d, s| d.directory_width = s.directory_width),
+    (2, DIR_OPEN, |a, b| a.directory_open == b.directory_open, |d, s| d.directory_open = s.directory_open),
+    (3, WIN_SIZE, |a, b| opt_f32_matches(a.window_width, b.window_width, 1.0) && opt_f32_matches(a.window_height, b.window_height, 1.0), |d, s| { d.window_width = s.window_width; d.window_height = s.window_height; }),
+    (4, ON_TOP, |a, b| a.always_on_top == b.always_on_top, |d, s| d.always_on_top = s.always_on_top),
+    (5, FILMSTRIP, |a, b| a.photo_filmstrip == b.photo_filmstrip, |d, s| d.photo_filmstrip = s.photo_filmstrip),
+    (6, THEME, |a, b| a.theme_id == b.theme_id, |d, s| d.theme_id.clone_from(&s.theme_id)),
+    (7, CHROME_STYLE, |a, b| a.chrome_style == b.chrome_style, |d, s| d.chrome_style = s.chrome_style),
+    (8, FIT_WINDOW, |a, b| a.fit_window_to_video == b.fit_window_to_video, |d, s| d.fit_window_to_video = s.fit_window_to_video),
+    (9, OSD_ANCHOR, |a, b| a.osd_anchor == b.osd_anchor, |d, s| d.osd_anchor = s.osd_anchor),
+    (10, UI_FONT_SCALE, |a, b| (a.ui_font_scale - b.ui_font_scale).abs() <= 0.005, |d, s| d.ui_font_scale = s.ui_font_scale),
+    (11, SPEED, |a, b| opt_f64_matches(a.speed, b.speed, 0.005), |d, s| d.speed = s.speed),
+    (12, ON_EOF, |a, b| a.on_eof == b.on_eof, |d, s| d.on_eof = s.on_eof),
+    (13, SEEK_STEP, |a, b| (a.seek_step - b.seek_step).abs() <= 0.01, |d, s| d.seek_step = s.seek_step),
+    (14, SUB_SCALE, |a, b| (a.sub_scale - b.sub_scale).abs() <= 0.005, |d, s| d.sub_scale = s.sub_scale),
+    (15, SUB_POS, |a, b| a.sub_pos == b.sub_pos, |d, s| d.sub_pos = s.sub_pos),
+    (16, SUB_FONT, |a, b| a.sub_font == b.sub_font, |d, s| d.sub_font.clone_from(&s.sub_font)),
+    (17, SUB_BORDER, |a, b| (a.sub_border_size - b.sub_border_size).abs() <= 0.01, |d, s| d.sub_border_size = s.sub_border_size),
+    (18, SUB_SHADOW, |a, b| (a.sub_shadow_offset - b.sub_shadow_offset).abs() <= 0.01, |d, s| d.sub_shadow_offset = s.sub_shadow_offset),
+    (19, SUB_BACK_OPACITY, |a, b| a.sub_back_opacity == b.sub_back_opacity, |d, s| d.sub_back_opacity = s.sub_back_opacity),
+    (20, SUB_ASS_OVERRIDE, |a, b| a.sub_ass_override == b.sub_ass_override, |d, s| d.sub_ass_override = s.sub_ass_override),
+    (21, DEINTERLACE, |a, b| a.deinterlace == b.deinterlace, |d, s| d.deinterlace = s.deinterlace),
+    (22, AUDIO_CHANNELS, |a, b| a.audio_channels == b.audio_channels, |d, s| d.audio_channels = s.audio_channels),
+    (23, AUDIO_EQ, |a, b| a.audio_eq_preset == b.audio_eq_preset, |d, s| d.audio_eq_preset = s.audio_eq_preset),
+    (24, VOLUME_BOOST, |a, b| a.volume_boost == b.volume_boost, |d, s| d.volume_boost = s.volume_boost),
+    (25, AUDIO_PITCH, |a, b| a.audio_pitch_correction == b.audio_pitch_correction, |d, s| d.audio_pitch_correction = s.audio_pitch_correction),
+    (26, PHOTO_DEFAULT, |a, b| a.photo_default == b.photo_default, |d, s| d.photo_default = s.photo_default),
+    (27, SINGLE_CLICK_PAUSE, |a, b| a.single_click_pause == b.single_click_pause, |d, s| d.single_click_pause = s.single_click_pause),
+}
+
+pub(super) fn set_plugin_disabled(list: &mut Vec<String>, id: &str, disabled: bool) {
+    if disabled {
+        if !list.iter().any(|x| x == id) {
+            list.push(id.to_owned());
+        }
+    } else {
+        list.retain(|x| x != id);
+    }
+}
+
+fn is_bidi_or_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+pub fn sanitize_preset_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw.chars().filter(|&c| !is_bidi_or_control(c)).collect();
+    let trimmed = cleaned.trim();
+    let mut out = String::with_capacity(trimmed.len().min(max_bytes));
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim_end().to_owned()
+}
+
+pub fn is_valid_custom_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with("plugin:")
+        && !id.contains(':')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_plugin_ref(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn slugify_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "custom".into()
+    } else {
+        trimmed
+    }
+}
+
+/// Sanitizes and clamps all fields of a [`WorkspacePreset`] in place.
+pub fn sanitize_preset(preset: &mut WorkspacePreset) {
+    preset.name = sanitize_preset_text(&preset.name, 64);
+    if preset.name.is_empty() {
+        preset.name = preset.id.clone();
+    }
+    preset.description = sanitize_preset_text(&preset.description, 160);
+    if let Some(layout) = &mut preset.layout {
+        layout.theme_id = layout
+            .theme_id
+            .as_deref()
+            .map(|s| sanitize_preset_text(s, 128))
+            .filter(|s| !s.is_empty());
+        layout.directory_width = layout
+            .directory_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH));
+        layout.window_size = layout
+            .window_size
+            .filter(|(w, h)| w.is_finite() && h.is_finite())
+            .map(|(w, h)| (w.clamp(480., 7680.), h.clamp(300., 4320.)));
+        layout.ui_font_scale = layout
+            .ui_font_scale
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE));
+    }
+    if let Some(pb) = &mut preset.playback {
+        pb.speed = pb
+            .speed
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(MIN_SPEED, MAX_SPEED));
+        pb.seek_step = pb
+            .seek_step
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(1.0, 60.0));
+        pb.sub_scale = pb
+            .sub_scale
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE));
+        pb.sub_pos = pb.sub_pos.map(|p| p.clamp(MIN_SUB_POS, MAX_SUB_POS));
+        pb.sub_font = pb.sub_font.as_deref().map(sanitize_sub_font);
+        pb.sub_border_size = pb
+            .sub_border_size
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE));
+        pb.sub_shadow_offset = pb
+            .sub_shadow_offset
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET));
+        pb.sub_back_opacity = pb
+            .sub_back_opacity
+            .map(|v| v.clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY));
+    }
+    if let Some(pl) = &mut preset.plugins {
+        pl.enable_plugins.retain(|id| is_valid_plugin_ref(id));
+        pl.disable_plugins.retain(|id| is_valid_plugin_ref(id));
+        pl.enable_plugins.sort();
+        pl.enable_plugins.dedup();
+        pl.disable_plugins.sort();
+        pl.disable_plugins.dedup();
+        pl.enable_plugins
+            .retain(|id| !pl.disable_plugins.contains(id));
+        pl.enable_plugins.truncate(MAX_PLUGIN_PATCH_ENTRIES);
+        pl.disable_plugins.truncate(MAX_PLUGIN_PATCH_ENTRIES);
+    }
+    preset.open_source = preset
+        .open_source
+        .take()
+        .filter(|(pid, sid)| is_valid_plugin_ref(pid) && is_valid_plugin_ref(sid));
+}
+
+/// Returns the default user presets file path (`IRIS_PRESETS` or `<data_dir>/presets.json`).
+pub fn presets_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("IRIS_PRESETS") {
+        return Some(PathBuf::from(p));
+    }
+    fs_util::data_dir().map(|d| d.join("presets.json"))
+}
+
+/// Manages built-in and persisted custom workspace presets (`presets.json`) with Fail-Closed
+/// write protection when disk loading/parsing fails.
+#[derive(Clone, Debug)]
+pub struct PresetManager {
+    presets: Vec<WorkspacePreset>,
+    backing_path: Option<PathBuf>,
+    write_blocked: bool,
+}
+
+impl Default for PresetManager {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl PresetManager {
+    pub fn in_memory() -> Self {
+        Self {
+            presets: Self::builtin_presets(),
+            backing_path: None,
+            write_blocked: false,
+        }
+    }
+
+    pub fn load() -> Self {
+        match presets_path() {
+            Some(path) => Self::load_from(&path),
+            None => Self::in_memory(),
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut presets = Self::builtin_presets();
+        let text = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Self {
+                    presets,
+                    backing_path: Some(path.to_path_buf()),
+                    write_blocked: false,
+                };
+            }
+            Err(e) => {
+                log::warn!(
+                    "reading presets from {} failed ({e}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                return Self {
+                    presets,
+                    backing_path: Some(path.to_path_buf()),
+                    write_blocked: true,
+                };
+            }
+        };
+        if text.len() > MAX_PRESETS_FILE_BYTES {
+            log::warn!(
+                "presets file {} exceeds {} byte limit; blocking writes",
+                path.display(),
+                MAX_PRESETS_FILE_BYTES
+            );
+            return Self {
+                presets,
+                backing_path: Some(path.to_path_buf()),
+                write_blocked: true,
+            };
+        }
+        let parsed = match parse_persisted_custom_presets(text.as_bytes()) {
+            Ok(list) => list,
+            Err(err) => {
+                log::warn!(
+                    "parsing presets from {} failed ({err}); keeping file intact and blocking writes",
+                    path.display()
+                );
+                return Self {
+                    presets,
+                    backing_path: Some(path.to_path_buf()),
+                    write_blocked: true,
+                };
+            }
+        };
+        for mut preset in parsed {
+            if !is_valid_custom_slug(&preset.id) || presets.iter().any(|p| p.id == preset.id) {
+                continue;
+            }
+            preset.origin = PresetOrigin::Custom;
+            sanitize_preset(&mut preset);
+            presets.push(preset);
+            if presets.iter().filter(|p| p.is_custom()).count() >= MAX_CUSTOM_PRESETS {
+                break;
+            }
+        }
+        Self {
+            presets,
+            backing_path: Some(path.to_path_buf()),
+            write_blocked: false,
+        }
+    }
+
+    /// The 5 built-in presets aligned with `Theme × ChromeStyle × FitWindowToVideo`.
+    pub fn builtin_presets() -> Vec<WorkspacePreset> {
+        vec![
+            WorkspacePreset {
+                id: "default".into(),
+                name: "默认工作区".into(),
+                description: "恢复你的个人日常基线配置".into(),
+                origin: PresetOrigin::Builtin,
+                layout: None,
+                playback: None,
+                plugins: None,
+                open_source: None,
+            },
+            WorkspacePreset {
+                id: "cinema".into(),
+                name: "沉浸观影".into(),
+                description: "纯黑 OLED 主题 · 悬浮底栏 · 收起侧栏".into(),
+                origin: PresetOrigin::Builtin,
+                layout: Some(LayoutPatch {
+                    theme_id: Some("oled".into()),
+                    chrome_style: Some(ChromeStylePreference::Floating),
+                    directory_open: Some(false),
+                    osd_anchor: Some(OsdAnchor::TopCenter),
+                    ..Default::default()
+                }),
+                playback: Some(PlaybackPatch {
+                    on_eof: Some(OnEof::Pause),
+                    ..Default::default()
+                }),
+                plugins: None,
+                open_source: None,
+            },
+            WorkspacePreset {
+                id: "minimal".into(),
+                name: "极简无边框".into(),
+                description: "隐藏标题栏 · 画面贴合窗口 · 底部悬停控制".into(),
+                origin: PresetOrigin::Builtin,
+                layout: Some(LayoutPatch {
+                    chrome_style: Some(ChromeStylePreference::Minimal),
+                    fit_window_to_video: Some(FitWindowToVideoPreference::On),
+                    directory_open: Some(false),
+                    ..Default::default()
+                }),
+                playback: None,
+                plugins: None,
+                open_source: None,
+            },
+            WorkspacePreset {
+                id: "study".into(),
+                name: "精听学习".into(),
+                description: "3 秒快进步长 · 放大字幕 · 变速不变调".into(),
+                origin: PresetOrigin::Builtin,
+                layout: None,
+                playback: Some(PlaybackPatch {
+                    seek_step: Some(3.0),
+                    on_eof: Some(OnEof::Pause),
+                    sub_scale: Some(1.15),
+                    single_click_pause: Some(true),
+                    audio_pitch_correction: Some(true),
+                    ..Default::default()
+                }),
+                plugins: None,
+                open_source: None,
+            },
+            WorkspacePreset {
+                id: "compact".into(),
+                name: "小窗置顶".into(),
+                description: "640×360 无边框窗口置顶 · 贴合画面比例".into(),
+                origin: PresetOrigin::Builtin,
+                layout: Some(LayoutPatch {
+                    chrome_style: Some(ChromeStylePreference::Minimal),
+                    fit_window_to_video: Some(FitWindowToVideoPreference::On),
+                    directory_open: Some(false),
+                    always_on_top: Some(true),
+                    window_size: Some((640., 360.)),
+                    ..Default::default()
+                }),
+                playback: None,
+                plugins: None,
+                open_source: None,
+            },
+        ]
+    }
+
+    pub fn is_write_blocked(&self) -> bool {
+        self.write_blocked
+    }
+
+    pub fn list(&self) -> &[WorkspacePreset] {
+        &self.presets
+    }
+
+    pub fn custom_presets(&self) -> Vec<WorkspacePreset> {
+        self.presets
+            .iter()
+            .filter(|p| p.is_custom())
+            .cloned()
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&WorkspacePreset> {
+        self.presets.iter().find(|p| p.id == id)
+    }
+
+    pub fn is_builtin_id(id: &str) -> bool {
+        Self::builtin_presets().iter().any(|p| p.id == id)
+    }
+
+    fn allocate_custom_id(&self, preferred: &str, name: &str) -> String {
+        let base = if is_valid_custom_slug(preferred) && !Self::is_builtin_id(preferred) {
+            preferred.to_owned()
+        } else {
+            slugify_name(name)
+        };
+        if !self.presets.iter().any(|p| p.id == base) && !Self::is_builtin_id(&base) {
+            return base;
+        }
+        // Reserve 5 bytes (`-9999`) so every suffixed slug stays <= 64 bytes (`is_valid_custom_slug`).
+        let prefix = base[..base.len().min(59)].trim_end_matches('-');
+        let prefix = if prefix.is_empty() { "custom" } else { prefix };
+        for suffix in 2..=9999 {
+            let candidate = format!("{prefix}-{suffix}");
+            if !self.presets.iter().any(|p| p.id == candidate) && !Self::is_builtin_id(&candidate) {
+                return candidate;
+            }
+        }
+        format!("custom-{}", self.presets.len() + 1)
+    }
+
+    /// Captures the current live workspace state into a [`WorkspacePreset`] according to `scope`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_from_current(
+        id: &str,
+        name: &str,
+        description: String,
+        scope: PresetCaptureScope,
+        active: &Settings,
+        runtime: &PresetRuntime,
+        layout_snap: &PresetLayout,
+        target_existing: Option<&WorkspacePreset>,
+    ) -> WorkspacePreset {
+        let layout = (scope.layout || scope.window_size).then(|| {
+            let mut lp = LayoutPatch::default();
+            if scope.layout {
+                lp.theme_id = Some(active.theme_id.clone());
+                lp.chrome_style = Some(active.chrome_style);
+                lp.fit_window_to_video = Some(active.fit_window_to_video);
+                lp.directory_side = Some(active.directory_side);
+                lp.directory_width = Some(
+                    active
+                        .directory_width
+                        .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
+                );
+                lp.directory_open = Some(active.directory_open);
+                lp.sidebar_mode = Some(layout_snap.sidebar_mode);
+                lp.always_on_top = Some(active.always_on_top);
+                lp.photo_filmstrip = Some(active.photo_filmstrip);
+                lp.osd_anchor = Some(active.osd_anchor);
+                lp.ui_font_scale = Some(
+                    active
+                        .ui_font_scale
+                        .clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE),
+                );
+            }
+            if scope.window_size {
+                lp.window_size = layout_snap
+                    .window_size
+                    .or_else(|| active.window_width.zip(active.window_height))
+                    .map(|(w, h)| (w.clamp(480., 7680.), h.clamp(300., 4320.)));
+            }
+            lp
+        });
+
+        let playback = scope.playback.then(|| PlaybackPatch {
+            speed: Some(layout_snap.speed.clamp(MIN_SPEED, MAX_SPEED)),
+            on_eof: Some(active.on_eof),
+            seek_step: Some(active.seek_step.clamp(1.0, 60.0)),
+            sub_scale: Some(active.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)),
+            sub_pos: Some(active.sub_pos.clamp(MIN_SUB_POS, MAX_SUB_POS)),
+            sub_font: Some(sanitize_sub_font(&active.sub_font)),
+            sub_border_size: Some(
+                active
+                    .sub_border_size
+                    .clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE),
+            ),
+            sub_shadow_offset: Some(
+                active
+                    .sub_shadow_offset
+                    .clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET),
+            ),
+            sub_back_opacity: Some(
+                active
+                    .sub_back_opacity
+                    .clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY),
+            ),
+            sub_ass_override: Some(active.sub_ass_override),
+            deinterlace: Some(active.deinterlace),
+            audio_channels: Some(active.audio_channels),
+            audio_eq_preset: Some(active.audio_eq_preset),
+            volume_boost: Some(active.volume_boost),
+            audio_pitch_correction: Some(active.audio_pitch_correction),
+            aspect: Some(layout_snap.aspect),
+            photo_default: Some(active.photo_default),
+            single_click_pause: Some(active.single_click_pause),
+        });
+
+        let plugins = scope
+            .plugins
+            .then(|| runtime.capture_plugin_patch_for(active, target_existing));
+        let open_source = scope
+            .plugins
+            .then(|| layout_snap.active_source.clone())
+            .flatten();
+
+        let mut preset = WorkspacePreset {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description,
+            origin: PresetOrigin::Custom,
+            layout,
+            playback,
+            plugins,
+            open_source,
+        };
+        sanitize_preset(&mut preset);
+        preset
+    }
+
+    /// Saves a new custom preset and persists `presets.json`. Returns the assigned slug ID.
+    pub fn save_custom(&mut self, mut preset: WorkspacePreset) -> Result<String, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        if self.presets.iter().filter(|p| p.is_custom()).count() >= MAX_CUSTOM_PRESETS {
+            return Err(format!(
+                "custom preset limit ({MAX_CUSTOM_PRESETS}) reached"
+            ));
+        }
+        preset.origin = PresetOrigin::Custom;
+        preset.id = self.allocate_custom_id(&preset.id, &preset.name);
+        sanitize_preset(&mut preset);
+        let id = preset.id.clone();
+        self.presets.push(preset);
+        if let Err(err) = self.save() {
+            self.presets.pop();
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    /// Overwrites an existing custom preset's patches from live state, keeping its ID/name/description.
+    pub fn update_from_current(
+        &mut self,
+        id: &str,
+        scope: PresetCaptureScope,
+        active: &Settings,
+        runtime: &PresetRuntime,
+        layout_snap: &PresetLayout,
+    ) -> Result<bool, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let Some(ix) = self
+            .presets
+            .iter()
+            .position(|p| p.id == id && p.is_custom())
+        else {
+            return Ok(false);
+        };
+        let existing = &self.presets[ix];
+        let mut updated = Self::capture_from_current(
+            &existing.id,
+            &existing.name,
+            existing.description.clone(),
+            scope,
+            active,
+            runtime,
+            layout_snap,
+            Some(existing),
+        );
+        updated.origin = PresetOrigin::Custom;
+        let prev = std::mem::replace(&mut self.presets[ix], updated);
+        if let Err(err) = self.save() {
+            self.presets[ix] = prev;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Updates a custom preset's display name and description.
+    pub fn rename_custom(
+        &mut self,
+        id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<bool, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let clean_name = sanitize_preset_text(name, 64);
+        if clean_name.is_empty() {
+            return Err("preset name cannot be empty".into());
+        }
+        let clean_desc = sanitize_preset_text(description, 160);
+        let Some(ix) = self
+            .presets
+            .iter()
+            .position(|p| p.id == id && p.is_custom())
+        else {
+            return Ok(false);
+        };
+        let prev_name = std::mem::replace(&mut self.presets[ix].name, clean_name);
+        let prev_desc = std::mem::replace(&mut self.presets[ix].description, clean_desc);
+        if let Err(err) = self.save() {
+            self.presets[ix].name = prev_name;
+            self.presets[ix].description = prev_desc;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Clones any preset (built-in, plugin, or custom) into a new editable custom preset.
+    pub fn duplicate_as_custom(
+        &mut self,
+        source: &WorkspacePreset,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let mut cloned = source.clone();
+        cloned.id.clear();
+        cloned.name = new_name.to_owned();
+        cloned.origin = PresetOrigin::Custom;
+        self.save_custom(cloned)
+    }
+
+    /// Deletes a custom preset by ID. Built-in presets cannot be deleted.
+    pub fn delete_custom(&mut self, id: &str) -> Result<bool, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let Some(ix) = self
+            .presets
+            .iter()
+            .position(|p| p.id == id && p.is_custom())
+        else {
+            return Ok(false);
+        };
+        let removed = self.presets.remove(ix);
+        if let Err(err) = self.save() {
+            self.presets.insert(ix, removed);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Atomically replaces all custom presets (used by portable backup restore).
+    pub fn replace_custom_presets(
+        &mut self,
+        incoming: Vec<WorkspacePreset>,
+    ) -> Result<usize, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let validated = validate_custom_presets_list(incoming)?;
+        let mut next = Self::builtin_presets();
+        let count = validated.len();
+        next.extend(validated);
+        let prev = std::mem::replace(&mut self.presets, next);
+        if let Err(err) = self.save() {
+            self.presets = prev;
+            return Err(err);
+        }
+        Ok(count)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let Some(ref path) = self.backing_path else {
+            return Ok(());
+        };
+        let custom: Vec<&WorkspacePreset> = self.presets.iter().filter(|p| p.is_custom()).collect();
+        let json = serde_json::to_string_pretty(&custom).map_err(|e| e.to_string())?;
+        if json.len() > MAX_PRESETS_FILE_BYTES {
+            return Err(format!(
+                "presets.json exceeds {MAX_PRESETS_FILE_BYTES} bytes"
+            ));
+        }
+        fs_util::atomic_write(path, &json).map_err(|e| e.to_string())
+    }
+}
+
+/// Validates and sanitizes a batch of custom presets (for backup import / replacement).
+pub fn validate_custom_presets_list(
+    incoming: Vec<WorkspacePreset>,
+) -> Result<Vec<WorkspacePreset>, String> {
+    if incoming.len() > MAX_CUSTOM_PRESETS {
+        return Err(format!(
+            "custom preset count {} exceeds limit {MAX_CUSTOM_PRESETS}",
+            incoming.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(incoming.len());
+    for mut preset in incoming {
+        let id = preset.id.trim().to_owned();
+        if !is_valid_custom_slug(&id) {
+            return Err(format!("invalid preset id: {id:?}"));
+        }
+        if PresetManager::is_builtin_id(&id) || !seen.insert(id.clone()) {
+            return Err(format!("duplicate or built-in preset id: {id}"));
+        }
+        preset.id = id;
+        preset.origin = PresetOrigin::Custom;
+        sanitize_preset(&mut preset);
+        out.push(preset);
+    }
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    if json.len() > MAX_PRESETS_FILE_BYTES {
+        return Err(format!(
+            "presets.json exceeds {MAX_PRESETS_FILE_BYTES} bytes"
+        ));
+    }
+    Ok(out)
+}
+
+/// Parses `presets.json`, migrating retired legacy layout keys (`hide_titlebar` / `floating_dock`)
+/// into `chrome_style` when `chrome_style` is absent so pre-A1+B2 files load with zero errors.
+fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, String> {
+    let raw_items: Vec<serde_json::Value> =
+        crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let legacy_chrome = item.get("layout").and_then(|layout| {
+            if layout.get("chrome_style").is_some_and(|v| !v.is_null()) {
+                return None;
+            }
+            if layout.get("hide_titlebar").and_then(|v| v.as_bool()) == Some(true) {
+                Some(ChromeStylePreference::Minimal)
+            } else if layout.get("floating_dock").and_then(|v| v.as_bool()) == Some(true) {
+                Some(ChromeStylePreference::Floating)
+            } else {
+                None
+            }
+        });
+        let mut preset: WorkspacePreset =
+            serde_json::from_value(item).map_err(|e| e.to_string())?;
+        if let (Some(style), Some(layout)) = (legacy_chrome, preset.layout.as_mut()) {
+            layout.chrome_style = Some(style);
+        }
+        out.push(preset);
+    }
+    Ok(out)
+}
+
+/// Helper used by tests and defaults.
+pub(super) const fn default_ui_font_scale() -> f32 {
+    DEFAULT_UI_FONT_SCALE
+}
+
+pub(super) const fn default_directory_width() -> f32 {
+    DEFAULT_DIRECTORY_WIDTH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        LayoutPatch, PlaybackPatch, PresetCaptureScope, PresetLayout, PresetManager, PresetOrigin,
+        PresetRuntime, WorkspacePreset, is_plugin_preset_id, parse_plugin_preset_id,
+        plugin_preset_id,
+    };
+    use crate::catalog::SidebarMode;
+    use crate::player::AspectMode;
+    use crate::settings::{
+        AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DeinterlaceMode,
+        FitWindowToVideoPreference, OnEof, Settings, Side,
+    };
+    use crate::test_util::TestDir;
+
+    #[test]
+    fn corrupt_presets_file_blocks_writes_instead_of_overwriting() {
+        let dir = TestDir::new("presets-corrupt");
+        let file = dir.join("presets.json");
+        let corrupt = r#"[{ "id": "mine", broken json "#;
+        std::fs::write(&file, corrupt).unwrap();
+
+        let mut mgr = PresetManager::load_from(&file);
+        assert!(mgr.is_write_blocked());
+        assert!(mgr.list().iter().all(WorkspacePreset::is_builtin));
+        let err = mgr
+            .save_custom(WorkspacePreset {
+                id: "new-one".into(),
+                name: "New".into(),
+                description: String::new(),
+                origin: PresetOrigin::Custom,
+                layout: None,
+                playback: None,
+                plugins: None,
+                open_source: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("write-blocked"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn legacy_presets_json_migrates_retired_chrome_keys_without_error() {
+        let dir = TestDir::new("presets-legacy-migrate");
+        let file = dir.join("presets.json");
+        std::fs::write(
+            &file,
+            r#"[
+                {
+                    "id": "old-theater",
+                    "name": "Old Theater",
+                    "builtin": false,
+                    "layout": {
+                        "theme_id": "oled",
+                        "floating_dock": true,
+                        "compact_controls": true,
+                        "layout_template": "iina_floating",
+                        "shell_layout": { "version": 1 }
+                    },
+                    "playback": { "speed": 1.25 }
+                },
+                {
+                    "id": "old-frameless",
+                    "name": "Old Frameless",
+                    "layout": { "hide_titlebar": true }
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let mgr = PresetManager::load_from(&file);
+        assert!(!mgr.is_write_blocked());
+        let theater = mgr.get("old-theater").expect("loaded old-theater");
+        assert!(theater.is_custom());
+        assert_eq!(
+            theater.layout.as_ref().unwrap().chrome_style,
+            Some(ChromeStylePreference::Floating)
+        );
+        assert_eq!(theater.playback.as_ref().unwrap().speed, Some(1.25));
+        let frameless = mgr.get("old-frameless").expect("loaded old-frameless");
+        assert_eq!(
+            frameless.layout.as_ref().unwrap().chrome_style,
+            Some(ChromeStylePreference::Minimal)
+        );
+    }
+
+    #[test]
+    fn preset_runtime_1b_plus_reverts_builtin_custom_and_plugin_presets_cleanly() {
+        let dir = TestDir::new("presets-1b-plus");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings {
+            theme_id: "graphite".into(),
+            chrome_style: ChromeStylePreference::Standard,
+            fit_window_to_video: FitWindowToVideoPreference::Off,
+            directory_side: Side::Left,
+            directory_open: true,
+            seek_step: 10.0,
+            on_eof: OnEof::Pause,
+            sub_pos: 92,
+            volume_boost: false,
+            ..Settings::default()
+        };
+        settings.save_to(&settings_path).unwrap();
+
+        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+
+        // 1. Activate plugin preset ("B站模式").
+        let bili_id = plugin_preset_id("community.bilibili", "bilibili_mode");
+        assert!(is_plugin_preset_id(&bili_id));
+        assert_eq!(
+            parse_plugin_preset_id(&bili_id),
+            Some(("community.bilibili", "bilibili_mode"))
+        );
+        let bili = WorkspacePreset {
+            id: bili_id.clone(),
+            name: "B站模式".into(),
+            description: "B站弹幕与分区".into(),
+            origin: PresetOrigin::Plugin {
+                plugin_id: "community.bilibili".into(),
+                plugin_name: "哔哩哔哩".into(),
+                icon: Some("layers".into()),
+            },
+            layout: Some(LayoutPatch {
+                theme_id: Some("plugin:community.bilibili".into()),
+                chrome_style: Some(ChromeStylePreference::Floating),
+                directory_side: Some(Side::Right),
+                directory_open: Some(true),
+                sidebar_mode: Some(SidebarMode::Plugins),
+                ..Default::default()
+            }),
+            playback: Some(PlaybackPatch {
+                on_eof: Some(OnEof::Next),
+                seek_step: Some(5.0),
+                sub_pos: Some(85),
+                volume_boost: Some(true),
+                aspect: Some(AspectMode::Ratio16x9),
+                ..Default::default()
+            }),
+            plugins: None,
+            open_source: Some(("community.bilibili".into(), "bili".into())),
+        };
+
+        let cur_layout = PresetLayout {
+            sidebar_mode: SidebarMode::Files,
+            window_size: Some((1280., 800.)),
+            speed: 1.0,
+            aspect: AspectMode::Original,
+            active_source: None,
+        };
+        let tr = rt.switch_to_preset(&bili_id, Some(&bili), &mut settings, cur_layout);
+        assert_eq!(settings.active_preset, bili_id);
+        assert_eq!(settings.theme_id, "plugin:community.bilibili");
+        assert_eq!(settings.chrome_style, ChromeStylePreference::Floating);
+        assert_eq!(settings.directory_side, Side::Right);
+        assert_eq!(settings.on_eof, OnEof::Next);
+        assert_eq!(settings.seek_step, 5.0);
+        assert_eq!(settings.sub_pos, 85);
+        assert!(settings.volume_boost);
+        assert_eq!(tr.sidebar_mode, Some(SidebarMode::Plugins));
+        assert_eq!(tr.aspect, Some(AspectMode::Ratio16x9));
+        assert_eq!(
+            tr.open_source,
+            Some(("community.bilibili".into(), "bili".into()))
+        );
+        assert!(!rt.is_modified(&settings));
+
+        // On disk, personal baseline stays clean (only `active_preset` points to B站模式).
+        let persisted = Settings::load_from(&settings_path);
+        assert_eq!(persisted.active_preset, bili_id);
+        assert_eq!(persisted.theme_id, "graphite");
+        assert_eq!(persisted.seek_step, 10.0);
+        assert_eq!(persisted.sub_pos, 92);
+        assert!(!persisted.volume_boost);
+
+        // 2. User tweaks `seek_step` while in B站模式 -> baseline updates and preset becomes modified.
+        settings.seek_step = 7.0;
+        rt.record_user_edit(&settings);
+        assert!(rt.is_modified(&settings));
+        assert_eq!(Settings::load_from(&settings_path).seek_step, 7.0);
+
+        // 3. Switch back to default -> all untouched fields revert to baseline, user's 7.0 stays!
+        let tr_back = rt.switch_to_preset(
+            "default",
+            None,
+            &mut settings,
+            PresetLayout {
+                sidebar_mode: SidebarMode::Plugins,
+                window_size: Some((1280., 800.)),
+                speed: 1.0,
+                aspect: AspectMode::Ratio16x9,
+                active_source: Some(("community.bilibili".into(), "bili".into())),
+            },
+        );
+        assert_eq!(settings.active_preset, "default");
+        assert_eq!(settings.theme_id, "graphite");
+        assert_eq!(settings.chrome_style, ChromeStylePreference::Standard);
+        assert_eq!(settings.directory_side, Side::Left);
+        assert_eq!(settings.on_eof, OnEof::Pause);
+        assert_eq!(settings.seek_step, 7.0);
+        assert_eq!(settings.sub_pos, 92);
+        assert!(!settings.volume_boost);
+        assert_eq!(tr_back.sidebar_mode, Some(SidebarMode::Files));
+        assert_eq!(tr_back.aspect, Some(AspectMode::Original));
+        assert!(tr_back.restore_local_source);
+        assert!(!rt.is_modified(&settings));
+    }
+
+    #[test]
+    fn capture_scope_window_size_defaults_off_and_sanitizes_fields() {
+        let scope = PresetCaptureScope::default();
+        assert!(scope.layout && scope.playback && scope.plugins);
+        assert!(!scope.window_size);
+
+        let settings = Settings {
+            sub_font: "  Inter\u{202E}\nBold  ".into(),
+            sub_border_size: 99.0,
+            sub_shadow_offset: -3.0,
+            sub_back_opacity: 250,
+            sub_pos: 200,
+            sub_ass_override: AssOverride::Strip,
+            deinterlace: DeinterlaceMode::No,
+            audio_channels: AudioChannelsMode::Mono,
+            audio_eq_preset: AudioEqPreset::BassBoost,
+            ..Settings::default()
+        };
+        let rt = PresetRuntime::new(settings.clone(), None, false);
+        let snap = PresetLayout {
+            window_size: Some((900., 600.)),
+            ..PresetLayout::default()
+        };
+
+        let captured = PresetManager::capture_from_current(
+            "",
+            "Night",
+            "desc".into(),
+            scope,
+            &settings,
+            &rt,
+            &snap,
+            None,
+        );
+        assert_eq!(captured.layout.as_ref().unwrap().window_size, None);
+        let pb = captured.playback.as_ref().unwrap();
+        assert_eq!(pb.sub_font.as_deref(), Some("InterBold"));
+        assert_eq!(pb.sub_border_size, Some(6.0));
+        assert_eq!(pb.sub_shadow_offset, Some(0.0));
+        assert_eq!(pb.sub_back_opacity, Some(100));
+        assert_eq!(pb.sub_pos, Some(100));
+
+        // Opt-in window_size records clamped dimensions.
+        let with_win = PresetManager::capture_from_current(
+            "",
+            "Mini",
+            String::new(),
+            PresetCaptureScope {
+                window_size: true,
+                ..scope
+            },
+            &settings,
+            &rt,
+            &snap,
+            None,
+        );
+        assert_eq!(
+            with_win.layout.as_ref().unwrap().window_size,
+            Some((900., 600.))
+        );
+    }
+
+    #[test]
+    fn preset_manager_rolls_back_crud_on_save_failure_and_caps_slugs_and_plugin_patches() {
+        use super::{
+            MAX_PLUGIN_PATCH_ENTRIES, PluginPatch, is_valid_custom_slug,
+            validate_custom_presets_list,
+        };
+
+        // 1. Colliding 64-byte preferred slug must stay <= 64 bytes and pass is_valid_custom_slug.
+        let dir = TestDir::new("presets-crud-rollback");
+        let file = dir.join("presets.json");
+        let mut mgr = PresetManager::load_from(&file);
+        let long_slug = "a".repeat(64);
+        let mk = |id: &str, name: &str| WorkspacePreset {
+            id: id.into(),
+            name: name.into(),
+            description: "desc".into(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: Some(PluginPatch {
+                enable_plugins: (0..100).map(|i| format!("vendor.en-{i:03}")).collect(),
+                disable_plugins: (0..100).map(|i| format!("vendor.dis-{i:03}")).collect(),
+            }),
+            open_source: None,
+        };
+        let first_id = mgr.save_custom(mk(&long_slug, "First")).unwrap();
+        let second_id = mgr.save_custom(mk(&long_slug, "Second")).unwrap();
+        assert_eq!(first_id, long_slug);
+        assert!(is_valid_custom_slug(&second_id));
+        assert!(second_id.len() <= 64);
+        assert_ne!(first_id, second_id);
+
+        // PluginPatch lists are capped at MAX_PLUGIN_PATCH_ENTRIES.
+        let saved_first = mgr.get(&first_id).unwrap();
+        assert_eq!(
+            saved_first.plugins.as_ref().unwrap().enable_plugins.len(),
+            MAX_PLUGIN_PATCH_ENTRIES
+        );
+        assert_eq!(
+            saved_first.plugins.as_ref().unwrap().disable_plugins.len(),
+            MAX_PLUGIN_PATCH_ENTRIES
+        );
+        // Reloading from disk preserves both slugs cleanly.
+        let reloaded = PresetManager::load_from(&file);
+        assert!(reloaded.get(&first_id).is_some());
+        assert!(reloaded.get(&second_id).is_some());
+
+        // 2. Replace backing path with an unwritable directory so every CRUD save() fails and
+        //    must roll back in-memory mutations identically.
+        let bad_dir = dir.join("not-a-file-dir");
+        std::fs::create_dir(&bad_dir).unwrap();
+        let mut failing = PresetManager {
+            presets: mgr.presets.clone(),
+            backing_path: Some(bad_dir),
+            write_blocked: false,
+        };
+        let before = failing.presets.clone();
+        assert!(failing.save_custom(mk("third", "Third")).is_err());
+        assert_eq!(failing.presets, before);
+
+        assert!(
+            failing
+                .rename_custom(&first_id, "Renamed", "NewDesc")
+                .is_err()
+        );
+        assert_eq!(failing.presets, before);
+
+        let rt = PresetRuntime::new(Settings::default(), None, false);
+        assert!(
+            failing
+                .update_from_current(
+                    &first_id,
+                    PresetCaptureScope::default(),
+                    &Settings::default(),
+                    &rt,
+                    &PresetLayout::default(),
+                )
+                .is_err()
+        );
+        assert_eq!(failing.presets, before);
+
+        assert!(failing.delete_custom(&first_id).is_err());
+        assert_eq!(failing.presets, before);
+
+        // 3. validate_custom_presets_list rejects batches exceeding MAX_PRESETS_FILE_BYTES early.
+        let huge_plugins: Vec<String> = (0..MAX_PLUGIN_PATCH_ENTRIES)
+            .map(|i| format!("{}.{i:03}", "x".repeat(120)))
+            .collect();
+        let huge_batch: Vec<WorkspacePreset> = (0..super::MAX_CUSTOM_PRESETS)
+            .map(|i| WorkspacePreset {
+                id: format!("huge-{i:02}"),
+                name: "Huge".into(),
+                description: "d".repeat(160),
+                origin: PresetOrigin::Custom,
+                layout: None,
+                playback: None,
+                plugins: Some(PluginPatch {
+                    enable_plugins: huge_plugins.clone(),
+                    disable_plugins: (0..MAX_PLUGIN_PATCH_ENTRIES)
+                        .map(|j| format!("{}.{j:03}", "y".repeat(120)))
+                        .collect(),
+                }),
+                open_source: None,
+            })
+            .collect();
+        assert!(validate_custom_presets_list(huge_batch).is_err());
+    }
+}

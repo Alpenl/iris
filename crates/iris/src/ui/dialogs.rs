@@ -11,6 +11,7 @@ use gpui::{
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
+use iris_core::preset::PresetCaptureScope;
 use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
 
 use super::WindowShell;
@@ -22,6 +23,7 @@ use super::kit::text_field::{
 };
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
+use super::strings::presets as p_str;
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -122,6 +124,28 @@ impl WindowShell {
                 self.text_inputs.active_form_key = None;
                 self.focus.focus(window);
             }
+            BuiltinDialog::SavePreset { .. } => {
+                self.set_form_value("preset_name", "");
+                self.set_form_value("preset_desc", "");
+                self.text_inputs.active_form_key = Some("preset_name".into());
+                self.text_inputs.form_focus.focus(window);
+                self.overlays.open_dialog_over_settings(dialog);
+            }
+            BuiltinDialog::EditPreset { id } => {
+                let (name, desc) = self
+                    .app
+                    .find_preset(id)
+                    .map(|p| (p.name, p.description))
+                    .unwrap_or_default();
+                self.set_form_value("preset_name", name);
+                self.set_form_value("preset_desc", desc);
+                if let Some(st) = self.text_inputs.form_fields.get_mut("preset_name") {
+                    st.select_all();
+                }
+                self.text_inputs.active_form_key = Some("preset_name".into());
+                self.text_inputs.form_focus.focus(window);
+                self.overlays.open_dialog_over_settings(dialog);
+            }
         }
         self.notify_ui(cx);
     }
@@ -135,6 +159,11 @@ impl WindowShell {
         let targets: Vec<(String, Option<usize>)> =
             if let Some((pid, modal)) = self.plugins().active_modal() {
                 TextInputBuffers::modal_input_targets(pid, modal)
+            } else if matches!(
+                self.overlays.dialog,
+                Some(BuiltinDialog::SavePreset { .. } | BuiltinDialog::EditPreset { .. })
+            ) {
+                vec![("preset_name".into(), None), ("preset_desc".into(), None)]
             } else if self.overlays.settings_open
                 && self.overlays.dialog.is_none()
                 && self.overlays.settings_tab == SettingsTab::Appearance
@@ -348,6 +377,78 @@ impl WindowShell {
                 self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
                 self.uninstall_plugin(&plugin_id, keep_data, cx);
+            }
+            BuiltinDialog::SavePreset { scope } => {
+                let name = self.form_value("preset_name").trim().to_string();
+                let desc = self.form_value("preset_desc").trim().to_string();
+                if let Some(err) = validate_preset_form(loc, &name, &desc, Some(scope)) {
+                    self.overlays.dialog_error = Some(err.into());
+                    self.notify_ui(cx);
+                    return;
+                }
+                let win_size = self.current_window_size_for_preset(Some(w));
+                let default_name = p_str::default_new_preset_name(loc);
+                match self.app.save_current_as_preset(
+                    name,
+                    desc,
+                    scope,
+                    default_name,
+                    win_size,
+                    Instant::now(),
+                ) {
+                    Ok(saved) => {
+                        self.overlays.dialog = None;
+                        self.overlays.dialog_error = None;
+                        self.text_inputs.active_form_key = None;
+                        self.focus.focus(w);
+                        self.apply_preset_switch_outcome(
+                            saved.switched,
+                            Some(w),
+                            cx,
+                            Some(p_str::saved_toast(loc, &saved.saved_name)),
+                        );
+                        self.touch_dock_if_visible(cx);
+                    }
+                    Err(_) => {
+                        let msg = if self.app.workbench().is_presets_write_blocked() {
+                            p_str::write_blocked_error(loc)
+                        } else {
+                            p_str::save_preset_failed_error(loc)
+                        };
+                        self.overlays.dialog_error = Some(msg.into());
+                        self.notify_ui(cx);
+                    }
+                }
+            }
+            BuiltinDialog::EditPreset { id } => {
+                let name = self.form_value("preset_name").trim().to_string();
+                let desc = self.form_value("preset_desc").trim().to_string();
+                if let Some(err) = validate_preset_form(loc, &name, &desc, None) {
+                    self.overlays.dialog_error = Some(err.into());
+                    self.notify_ui(cx);
+                    return;
+                }
+                match self.app.rename_custom_preset(&id, &name, &desc) {
+                    Ok(_) => {
+                        let saved_name = self.app.find_preset(&id).map(|p| p.name).unwrap_or(name);
+                        self.overlays.dialog = None;
+                        self.overlays.dialog_error = None;
+                        self.text_inputs.active_form_key = None;
+                        self.focus.focus(w);
+                        self.show_toast(p_str::renamed_toast(loc, &saved_name), cx);
+                        self.touch_dock_if_visible(cx);
+                        self.notify_ui(cx);
+                    }
+                    Err(_) => {
+                        let msg = if self.app.workbench().is_presets_write_blocked() {
+                            p_str::write_blocked_error(loc)
+                        } else {
+                            p_str::save_preset_failed_error(loc)
+                        };
+                        self.overlays.dialog_error = Some(msg.into());
+                        self.notify_ui(cx);
+                    }
+                }
             }
         }
     }
@@ -674,6 +775,159 @@ impl DialogCx<'_> {
             content,
         )
     }
+
+    fn save_preset(
+        &self,
+        scope: PresetCaptureScope,
+        cur_win_size: Option<(f32, f32)>,
+    ) -> DialogParts {
+        let (loc, t) = (self.loc, self.t);
+        let name_inp = self.input(
+            "dlg-preset-name",
+            "preset_name",
+            p_str::name_placeholder(loc),
+        );
+        let desc_inp = self.input(
+            "dlg-preset-desc",
+            "preset_desc",
+            p_str::desc_placeholder(loc),
+        );
+        let update_scope = |next: PresetCaptureScope| {
+            model_listener(self.model, move |this, _, _, cx| {
+                this.overlays.dialog = Some(BuiltinDialog::SavePreset { scope: next });
+                this.overlays.dialog_error = None;
+                this.notify_ui(cx);
+            })
+        };
+        let content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(p_str::name_label(loc), t.text_xs, t.text_dim))
+            .child(name_inp)
+            .child(note(p_str::desc_label(loc), t.text_xs, t.text_dim))
+            .child(desc_inp)
+            .child(note(p_str::scope_heading(loc), t.text_xs, t.text_dim).pt(px(2.)))
+            .child(checkbox(
+                "preset-scope-layout",
+                scope.layout,
+                p_str::scope_layout_label(loc),
+                t,
+                update_scope(PresetCaptureScope {
+                    layout: !scope.layout,
+                    ..scope
+                }),
+            ))
+            .child(checkbox(
+                "preset-scope-window-size",
+                scope.window_size,
+                p_str::scope_window_size_label(loc, cur_win_size),
+                t,
+                update_scope(PresetCaptureScope {
+                    window_size: !scope.window_size,
+                    ..scope
+                }),
+            ))
+            .child(checkbox(
+                "preset-scope-playback",
+                scope.playback,
+                p_str::scope_playback_label(loc),
+                t,
+                update_scope(PresetCaptureScope {
+                    playback: !scope.playback,
+                    ..scope
+                }),
+            ))
+            .child(checkbox(
+                "preset-scope-plugins",
+                scope.plugins,
+                p_str::scope_plugins_label(loc),
+                t,
+                update_scope(PresetCaptureScope {
+                    plugins: !scope.plugins,
+                    ..scope
+                }),
+            ))
+            .into_any_element();
+        (
+            p_str::save_dialog_title(loc),
+            p_str::save_dialog_submit(loc),
+            content,
+        )
+    }
+
+    fn edit_preset(&self) -> DialogParts {
+        let (loc, t) = (self.loc, self.t);
+        let name_inp = self.input(
+            "dlg-preset-name",
+            "preset_name",
+            p_str::name_placeholder(loc),
+        );
+        let desc_inp = self.input(
+            "dlg-preset-desc",
+            "preset_desc",
+            p_str::desc_placeholder(loc),
+        );
+        let content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(p_str::name_label(loc), t.text_xs, t.text_dim))
+            .child(name_inp)
+            .child(note(p_str::desc_label(loc), t.text_xs, t.text_dim))
+            .child(desc_inp)
+            .into_any_element();
+        (
+            p_str::edit_dialog_title(loc),
+            p_str::edit_dialog_submit(loc),
+            content,
+        )
+    }
+}
+
+fn validate_preset_form(
+    loc: UiLocale,
+    name: &str,
+    desc: &str,
+    scope: Option<PresetCaptureScope>,
+) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some(p_str::name_empty_error(loc));
+    }
+    if name.len() > 64 {
+        return Some(p_str::name_too_long_error(loc));
+    }
+    if desc.len() > 160 {
+        return Some(p_str::desc_too_long_error(loc));
+    }
+    let has_disallowed = |s: &str| {
+        s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                        | '\u{FEFF}'
+                )
+        })
+    };
+    if has_disallowed(name) || has_disallowed(desc) {
+        return Some(p_str::text_control_error(loc));
+    }
+    if let Some(sc) = scope
+        && !sc.layout
+        && !sc.window_size
+        && !sc.playback
+        && !sc.plugins
+    {
+        return Some(p_str::scope_empty_error(loc));
+    }
+    None
 }
 
 /// One line of dialog copy at the given size and colour.
@@ -731,7 +985,10 @@ pub(super) fn render_builtin_dialog(
         BuiltinDialog::ConfirmUninstallPlugin { plugin_id, .. } => {
             format!("confirm-uninstall:{plugin_id}").into()
         }
+        BuiltinDialog::SavePreset { .. } => "save-preset".into(),
+        BuiltinDialog::EditPreset { id } => format!("edit-preset:{id}").into(),
     };
+    let cur_win_size = m.current_window_size_for_preset(Some(window));
     let (title, submit_label, body) = match dialog {
         BuiltinDialog::OpenUrl => dcx.open_url(),
         BuiltinDialog::JumpToTime => dcx.jump_to_time(cur_pos, cur_dur, m.form_value("jump_time")),
@@ -749,6 +1006,8 @@ pub(super) fn render_builtin_dialog(
             plugin_name,
             keep_data,
         } => dcx.confirm_uninstall(plugin_id, plugin_name, keep_data),
+        BuiltinDialog::SavePreset { scope } => dcx.save_preset(scope, cur_win_size),
+        BuiltinDialog::EditPreset { .. } => dcx.edit_preset(),
     };
 
     Some(modal_shell(

@@ -335,8 +335,10 @@ impl WindowShell {
             return;
         }
 
-        if matches!(layer, RootNavLayer::PluginModal | RootNavLayer::Settings)
-            && key == "tab"
+        if matches!(
+            layer,
+            RootNavLayer::PluginModal | RootNavLayer::BuiltinDialog | RootNavLayer::Settings
+        ) && key == "tab"
             && !mods.alt
             && !mods.control
             && !mods.platform

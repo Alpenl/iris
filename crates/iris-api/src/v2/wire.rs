@@ -4,77 +4,15 @@ use super::{
     source::{PlaybackSnapshot, PlaylistEntry, ResolvedMedia, SourceDescriptor, SourcePage},
     stream::{ManifestFormat, StreamContext},
 };
+pub use crate::workbench::{
+    AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, QueueOrder, SidebarTab,
+};
 use crate::{
-    OverlayNode, PluginModal, SidebarPanel, SourceManageAction, StatusBadge, ToolbarButton,
-    UiThemeSpec,
+    OverlayNode, PluginModal, PresetSpec, SidebarPanel, SourceManageAction, StatusBadge,
+    ToolbarButton, UiThemeSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Typed aspect-ratio mode for `HostCommand::SetAspect` (never raw mpv strings).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AspectMode {
-    #[default]
-    Original,
-    Ratio16x9,
-    Ratio4x3,
-    Ratio21x9,
-    FillCrop,
-}
-
-/// Typed playback queue ordering policy for `HostCommand::SetQueueOrder` and `HostEvent::QueueChanged`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueueOrder {
-    #[default]
-    Sequential,
-    RepeatAll,
-    Shuffle,
-}
-
-/// Typed sidebar navigation tab for `HostCommand::FocusSidebar` and `HostEvent::WorkspaceChanged`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SidebarTab {
-    #[default]
-    Files,
-    Sources,
-    Queue,
-    Plugins,
-}
-
-/// Typed safe audio EQ preset for `HostCommand::SetAudioEqPreset`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioEqPreset {
-    #[default]
-    Flat,
-    Voice,
-    BassBoost,
-    Cinema,
-    LateNight,
-}
-
-/// Typed speaker channel downmix policy for `HostCommand::SetAudioChannels`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioChannelsMode {
-    #[default]
-    AutoSafe,
-    Stereo,
-    Mono,
-}
-
-/// Typed video deinterlacing mode for `HostCommand::SetDeinterlace`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeinterlaceMode {
-    #[default]
-    Auto,
-    Yes,
-    No,
-}
 
 /// T is the versioned completed-task result. Hosts serialize only results defined
 /// by the submitted operation; guests deserialize typed structs from `task_result`.
@@ -260,6 +198,14 @@ pub enum HostEvent<T> {
         entry_id: String,
         action_id: String,
     },
+    /// Dispatched exclusively to the owning plugin when one of its presets becomes active.
+    PresetActivated {
+        preset_id: String,
+    },
+    /// Dispatched exclusively to the owning plugin when its active preset is exited.
+    PresetDeactivated {
+        preset_id: String,
+    },
     Shutdown,
     /// Forward-compatibility fallback for future host events unknown to older guests.
     #[serde(other)]
@@ -442,6 +388,16 @@ pub enum HostCommand {
     },
     SetTheme {
         theme: Option<Box<UiThemeSpec>>,
+    },
+    /// Dynamically replaces this plugin's contributed workspace presets (empty clears runtime list).
+    SetPresets {
+        #[serde(default)]
+        presets: Vec<PresetSpec>,
+    },
+    /// Switches to one of this plugin's own presets (`Some(id)`) or exits its own active preset
+    /// back to `"default"` (`None`). Strictly requires a user-initiated event turn.
+    ActivatePreset {
+        preset_id: Option<String>,
     },
     SetSources {
         #[serde(default)]
@@ -652,7 +608,10 @@ impl HostCommand {
             Self::EditAnnotation { .. } | Self::ReadAnnotation { .. } => {
                 grants.contains(&Capability::Annotations)
             }
-            Self::CopyToClipboard { .. } | Self::Log { .. } => true,
+            Self::CopyToClipboard { .. }
+            | Self::Log { .. }
+            | Self::SetPresets { .. }
+            | Self::ActivatePreset { .. } => true,
         }
     }
 
@@ -753,6 +712,8 @@ impl HostCommand {
             | Self::OpenModal { .. }
             | Self::CloseModal { .. }
             | Self::SetTheme { .. }
+            | Self::SetPresets { .. }
+            | Self::ActivatePreset { .. }
             | Self::SetSources { .. }
             | Self::RefreshSource { .. }
             | Self::ProvideSourcePage { .. }

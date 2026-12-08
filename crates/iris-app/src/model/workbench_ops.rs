@@ -287,10 +287,24 @@ impl<S> AppModel<S> {
             Ok(spec) => spec,
             Err(err) => {
                 log::warn!(
-                    "active theme `{theme_id}` rejected by plugin host ({err:?}); falling back to graphite"
+                    "active theme `{theme_id}` rejected by plugin host ({err:?}); falling back"
                 );
-                let _ = self.plugins.select_theme("graphite");
-                let _ = self.workbench.set_theme_id("graphite");
+                if self
+                    .workbench
+                    .preset_rt
+                    .owns_theme(&self.workbench.settings)
+                {
+                    let base = self.workbench.baseline_settings().theme_id.clone();
+                    if base != theme_id && self.plugins.select_theme(&base).is_ok() {
+                        self.workbench.fallback_rejected_preset_theme(&base);
+                    } else {
+                        let _ = self.plugins.select_theme("graphite");
+                        self.workbench.fallback_rejected_preset_theme("graphite");
+                    }
+                } else {
+                    let _ = self.plugins.select_theme("graphite");
+                    let _ = self.workbench.set_theme_id("graphite");
+                }
                 None
             }
         };
@@ -441,18 +455,59 @@ impl<S: SessionPort> AppModel<S> {
         (playback_out, changes)
     }
 
-    /// Guardrail #3: disables all active `UiTheme` plugins, dismisses plugin modals, clears
-    /// active plugin theme selection, and restores the default Graphite appearance.
+    /// Guardrail #3: exits any active plugin preset, reverts non-appearance preset overrides
+    /// back to personal baseline (so they are never baked into `settings.conf`), disables all
+    /// active `UiTheme` plugins, dismisses plugin modals, clears active plugin theme selection,
+    /// restores Graphite appearance + `"default"` preset, and pushes restored settings to playback.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
+        let mut plugin_outcome = PluginBatchOutcome::default();
+        if let Some((pid, local_id)) =
+            iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
+        {
+            let pid = pid.to_owned();
+            let local_id = local_id.to_owned();
+            let out = self.with_plugin_ctx(|ctrl, ctx| {
+                ctrl.send_preset_deactivated(ctx, &pid, &local_id, now)
+            });
+            plugin_outcome.merge(out);
+        }
+        self.plugins.clear_deferred_preset_activation();
+        // Revert untouched preset-owned fields BEFORE disabling offending theme plugins so
+        // non-appearance overrides (`window_size`, `seek_step`, `sub_scale`, `on_eof`, etc.)
+        // are restored to the user's clean baseline while emergency plugin disables still win.
+        let reverted_tr = self.workbench.revert_active_preset_for_appearance_reset();
         let plugins = &mut self.plugins;
         let player = self.playback.session_mut();
         let settings = &mut self.workbench.settings;
-        let (cleared_sidebar_plugins, mut plugin_outcome) =
+        let (cleared_sidebar_plugins, reset_out) =
             self.catalog.with_plugin_parts(|store, active_source| {
                 plugins.reset_theme_plugins_and_modals(player, store, settings, active_source, now)
             });
+        plugin_outcome.merge(reset_out);
+        let workbench = self
+            .workbench
+            .finish_appearance_reset(Some(reverted_tr.clone()));
+        let active_settings = self.workbench.settings.clone();
+        self.playback.session_mut().apply_settings(&active_settings);
+        if let Some(speed) = reverted_tr.speed {
+            let _ = self
+                .playback
+                .session_mut()
+                .execute(Command::SetSpeed(speed));
+        }
+        if let Some(aspect) = reverted_tr.aspect {
+            let _ = self
+                .playback
+                .session_mut()
+                .execute(Command::SetAspect(aspect));
+        }
+        if reverted_tr.restore_local_source && !self.catalog.active_source().is_local() {
+            plugin_outcome.merge(self.browse_local_source());
+        }
+        if let Some(mode) = reverted_tr.sidebar_mode {
+            self.set_sidebar_mode(mode);
+        }
         self.reconcile_plugin_outcome(&mut plugin_outcome);
-        let workbench = self.workbench.reset_appearance();
         ResetAppearanceOutcome {
             cleared_sidebar_plugins,
             plugin_outcome,
@@ -462,7 +517,7 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Atomically validates and restores selected configuration sections from a portable backup
     /// bundle, reconciling playback settings, locale, catalog sort order, plugin enablement,
-    /// auto-update policy, and plugin themes.
+    /// auto-update policy, plugin themes, and active workspace preset state.
     pub fn import_profile_bundle_bytes(
         &mut self,
         bytes: &[u8],
@@ -470,6 +525,7 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> Result<(BackupImportOutcome, PluginBatchOutcome), BackupError> {
         let prev_auto_update = self.workbench.settings.auto_update;
+        let prev_active_preset = self.workbench.settings.active_preset.clone();
         let mut outcome = self.workbench.import_profile_bundle_bytes(
             bytes,
             selection,
@@ -477,6 +533,17 @@ impl<S: SessionPort> AppModel<S> {
         )?;
         let mut plugin_outcome = PluginBatchOutcome::default();
         if outcome.settings_changed {
+            if let Some((old_pid, old_local_id)) =
+                iris_core::preset::parse_plugin_preset_id(&prev_active_preset)
+            {
+                let old_pid = old_pid.to_owned();
+                let old_local_id = old_local_id.to_owned();
+                let out = self.with_plugin_ctx(|ctrl, ctx| {
+                    ctrl.send_preset_deactivated(ctx, &old_pid, &old_local_id, now)
+                });
+                plugin_outcome.merge(out);
+            }
+            self.plugins.clear_deferred_preset_activation();
             if outcome.workbench.locale_changed {
                 let tag = self.system_locale_tag.clone();
                 let _ = self.set_system_locale_tag(tag);
@@ -553,6 +620,49 @@ impl<S: SessionPort> AppModel<S> {
                     let _ = self.plugins.select_theme("graphite");
                     let _ = self.workbench.set_theme_id("graphite");
                     outcome.workbench.theme_changed = true;
+                }
+            }
+            // Reconcile imported `active_preset` onto `PresetRuntime` and live settings.
+            let wanted = self.workbench.settings.active_preset.trim().to_owned();
+            if wanted.is_empty() || wanted == "default" {
+                if self.workbench.settings.active_preset != "default" {
+                    self.workbench
+                        .preset_rt
+                        .reset_active_preset_to_default(&mut self.workbench.settings);
+                }
+            } else if iris_core::preset::is_plugin_preset_id(&wanted) {
+                self.workbench.pending_startup_preset = Some(wanted);
+                if let Some(sw) = self.reconcile_plugin_presets(None, now) {
+                    plugin_outcome.merge(sw.plugin_outcome);
+                    outcome.workbench.merge(sw.workbench);
+                }
+            } else if let Some(preset) = self.workbench.presets().get(&wanted).cloned() {
+                let initial_layout = self.capture_current_layout_snap(None);
+                let step = self
+                    .workbench
+                    .apply_resolved_startup_preset(&preset, initial_layout);
+                let sw = self.finish_preset_switch_step(&wanted, preset.name, step, false, now);
+                plugin_outcome.merge(sw.plugin_outcome);
+                outcome.workbench.merge(sw.workbench);
+            } else {
+                self.workbench
+                    .preset_rt
+                    .reset_active_preset_to_default(&mut self.workbench.settings);
+            }
+        } else if outcome.presets_changed {
+            let cur_active = self.workbench.settings.active_preset.clone();
+            if cur_active != "default"
+                && !iris_core::preset::is_plugin_preset_id(&cur_active)
+                && !iris_core::preset::PresetManager::is_builtin_id(&cur_active)
+            {
+                let target_id = if self.workbench.presets().get(&cur_active).is_some() {
+                    cur_active.as_str()
+                } else {
+                    "default"
+                };
+                if let Some(sw) = self.switch_preset(target_id, None, now) {
+                    plugin_outcome.merge(sw.plugin_outcome);
+                    outcome.workbench.merge(sw.workbench);
                 }
             }
         }

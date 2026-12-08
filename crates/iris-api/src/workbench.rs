@@ -117,12 +117,80 @@ pub enum SidebarEntryPlacement {
     Hidden,
 }
 
+/// Typed aspect-ratio mode for `HostCommand::SetAspect` and `PresetPlaybackSpec` (never raw mpv strings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectMode {
+    #[default]
+    Original,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio21x9,
+    FillCrop,
+}
+
+/// Typed playback queue ordering policy for `HostCommand::SetQueueOrder` and `HostEvent::QueueChanged`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueOrder {
+    #[default]
+    Sequential,
+    RepeatAll,
+    Shuffle,
+}
+
+/// Typed sidebar navigation tab for `HostCommand::FocusSidebar`, `HostEvent::WorkspaceChanged`,
+/// and `PresetLayoutSpec`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    #[default]
+    Files,
+    Sources,
+    Queue,
+    Plugins,
+}
+
+/// Typed safe audio EQ preset for `HostCommand::SetAudioEqPreset` and `PresetPlaybackSpec`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEqPreset {
+    #[default]
+    Flat,
+    Voice,
+    BassBoost,
+    Cinema,
+    LateNight,
+}
+
+/// Typed speaker channel downmix policy for `HostCommand::SetAudioChannels` and `PresetPlaybackSpec`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioChannelsMode {
+    #[default]
+    AutoSafe,
+    Stereo,
+    Mono,
+}
+
+/// Typed video deinterlacing mode for `HostCommand::SetDeinterlace` and `PresetPlaybackSpec`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeinterlaceMode {
+    #[default]
+    Auto,
+    Yes,
+    No,
+}
+
 /// `serde`-only forward-compatible optional enum deserializer:
 /// - `null` or omitted -> `Ok(None)`
 /// - known variant string -> `Ok(Some(v))`
 /// - unknown future string -> `Ok(None)` (degrades safely without failing theme load)
 /// - non-string JSON value (number/bool/array/object) -> `Err`
-fn deserialize_opt_enum_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_opt_enum_or_none<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: for<'a> Deserialize<'a>,

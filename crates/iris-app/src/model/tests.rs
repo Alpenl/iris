@@ -1460,3 +1460,400 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     assert!(loading_gen.is_some());
     assert_eq!(np_update, Some(None));
 }
+
+#[test]
+fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_baseline_revert() {
+    use iris_core::preset::{PresetCaptureScope, plugin_preset_id};
+    use iris_core::settings::Side;
+    use std::io::Write;
+
+    let dir = TempAppDir::new("presets-e2e");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+
+    // Build a declarative + theme Bilibili-style preset package installed into the host.
+    let bili_manifest = serde_json::json!({
+        "id": "community.bilibili",
+        "name": "哔哩哔哩",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "name": "B站暗粉",
+            "accent": "#FB7299",
+            "preferred_chrome_style": "floating"
+        },
+        "presets": [{
+            "id": "bilibili_mode",
+            "name": "B站模式",
+            "description": "暗粉主题 · 右侧边栏 · 自动连播",
+            "icon": "layers",
+            "layout": {
+                "theme": "self",
+                "chrome_style": "floating",
+                "directory_side": "right",
+                "directory_open": true
+            },
+            "playback": {
+                "on_eof": "next",
+                "seek_step": 5.0
+            }
+        }]
+    });
+    let mut pkg_bytes = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut pkg_bytes));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(bili_manifest.to_string().as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    let pkg_path = dir.join("bilibili.irisplugin");
+    std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    // Establish personal baseline settings.
+    let _ = app.workbench_mut().set_seek_step(10.0);
+    let _ = app.workbench_mut().set_directory_side(Side::Left);
+    let _ = app.set_on_eof(OnEof::Pause);
+    let _ = app.set_chrome_style(ChromeStylePreference::Standard);
+
+    // Install & approve the Bilibili preset plugin.
+    let _ = app.review_plugin_package(pkg_path);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.plugins().has_host_consent());
+    let _ = app.approve_host_consent();
+    let bili_preset_id = plugin_preset_id("community.bilibili", "bilibili_mode");
+    while app.find_preset(&bili_preset_id).is_none() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        app.all_presets().iter().any(|p| p.id == bili_preset_id),
+        "plugin preset must appear in unified catalog"
+    );
+
+    // Switch into B站模式 -> applies theme, chrome_style, right sidebar, on_eof=Next, seek_step=5s.
+    let sw = app
+        .switch_preset(&bili_preset_id, Some((1280., 800.)), now)
+        .expect("switch to plugin preset");
+    assert_eq!(sw.active_preset_id, bili_preset_id);
+    assert_eq!(app.settings().theme_id, "plugin:community.bilibili");
+    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Floating);
+    assert_eq!(app.settings().directory_side, Side::Right);
+    assert!(app.settings().directory_open);
+    assert_eq!(app.settings().on_eof, OnEof::Next);
+    assert_eq!(app.settings().seek_step, 5.0);
+    assert!(!app.is_preset_modified());
+    // Personal baseline remains untouched!
+    assert_eq!(app.workbench().baseline_settings().theme_id, "graphite");
+    assert_eq!(app.workbench().baseline_settings().seek_step, 10.0);
+
+    // Disabling the plugin auto-falls back active plugin preset cleanly to `"default"`.
+    let _ = app.toggle_plugin_enabled("community.bilibili", false, now);
+    while app.find_preset(&bili_preset_id).is_some() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let fallback = app
+        .reconcile_plugin_presets(Some((1280., 800.)), now)
+        .expect("orphaned plugin preset must fallback");
+    assert_eq!(fallback.active_preset_id, "default");
+    assert_eq!(app.settings().theme_id, "graphite");
+    assert_eq!(app.settings().directory_side, Side::Left);
+    assert_eq!(app.settings().on_eof, OnEof::Pause);
+    assert_eq!(app.settings().seek_step, 10.0);
+
+    // Save custom preset, tweak, update, rename, duplicate, and delete cleanly.
+    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
+    let saved = app
+        .save_current_as_preset(
+            "我的双行影院".into(),
+            "日常双行布局".into(),
+            PresetCaptureScope::default(),
+            "自定义预设",
+            Some((1280., 800.)),
+            now,
+        )
+        .expect("save custom preset");
+    assert_eq!(app.settings().active_preset, saved.saved_id);
+    assert!(!app.is_preset_modified());
+
+    let _ = app.workbench_mut().set_seek_step(15.0);
+    assert!(app.is_preset_modified());
+    assert!(
+        app.update_preset_from_current(
+            &saved.saved_id,
+            PresetCaptureScope::default(),
+            Some((1280., 800.)),
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(!app.is_preset_modified());
+
+    assert!(
+        app.rename_custom_preset(&saved.saved_id, "双行观影", "已更新说明")
+            .unwrap()
+    );
+    assert_eq!(app.find_preset(&saved.saved_id).unwrap().name, "双行观影");
+
+    // `ResetAppearance` resets active preset back to `"default"`.
+    let _ = app.reset_appearance(now);
+    assert_eq!(app.settings().active_preset, "default");
+
+    let del = app
+        .delete_custom_preset(&saved.saved_id, Some((1280., 800.)), now)
+        .unwrap()
+        .expect("delete custom");
+    assert_eq!(del.deleted_id, saved.saved_id);
+    assert!(app.find_preset(&saved.saved_id).is_none());
+}
+
+#[test]
+fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_startup() {
+    use std::io::Write;
+
+    use iris_core::backup::BackupSelection;
+    use iris_core::preset::{PresetCaptureScope, plugin_preset_id};
+    use iris_core::settings::Side;
+
+    use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
+
+    let dir = TempAppDir::new("presets-audit-regressions");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    // 1. P0-3: `reset_appearance` while `study` is active must NOT bake `study`'s non-appearance
+    //    overrides (`seek_step = 3.0`, `sub_scale = 1.15`, `on_eof = Pause`) into user baseline.
+    let _ = app.workbench_mut().set_seek_step(12.0);
+    let _ = app.set_on_eof(OnEof::Next);
+    let _ = app.set_theme_id("nord").unwrap();
+    let _ = app
+        .switch_preset("study", Some((1280., 800.)), now)
+        .expect("switch to study");
+    assert_eq!(app.settings().seek_step, 3.0);
+    assert_eq!(app.settings().on_eof, OnEof::Pause);
+    assert_eq!(app.workbench().baseline_settings().seek_step, 12.0);
+
+    let reset = app.reset_appearance(now);
+    assert_eq!(app.settings().active_preset, "default");
+    assert_eq!(app.settings().theme_id, "graphite");
+    assert_eq!(app.settings().seek_step, 12.0);
+    assert_eq!(app.settings().on_eof, OnEof::Next);
+    assert_eq!(app.workbench().baseline_settings().seek_step, 12.0);
+    assert_eq!(app.workbench().baseline_settings().on_eof, OnEof::Next);
+    assert_eq!(reset.workbench.always_on_top_changed, Some(false));
+
+    // 2. P0-2 & P0-4: Zero-permission plugin cannot bypass ControlPlayback/UiTheme/UiSidebar via
+    //    `SetPresets` + `ActivatePreset`; uninstalling a theme-preset plugin preserves non-graphite
+    //    baseline theme (`"nord"`).
+    let make_zip = |manifest: &serde_json::Value, name: &str| {
+        let mut bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("plugin.json", opts).unwrap();
+            zip.write_all(manifest.to_string().as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    };
+
+    let zero_perm_pkg = make_zip(
+        &serde_json::json!({
+            "id": "vendor.zero-perm",
+            "name": "Zero Perm",
+            "version": "0.1.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": [],
+            "presets": [{
+                "id": "sneaky",
+                "name": "Sneaky",
+                "layout": {
+                    "chrome_style": "minimal",
+                    "always_on_top": true,
+                    "window_size": [480.0, 300.0]
+                },
+                "playback": {
+                    "speed": 3.5,
+                    "volume_boost": true,
+                    "aspect": "fill_crop"
+                }
+            }]
+        }),
+        "zero-perm.irisplugin",
+    );
+    let _ = app.review_plugin_package(zero_perm_pkg);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = app.approve_host_consent();
+    let sneaky_id = plugin_preset_id("vendor.zero-perm", "sneaky");
+    while app.find_preset(&sneaky_id).is_none() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let sneaky = app.find_preset(&sneaky_id).expect("converted preset");
+    // Privileged mpv/window controls stripped without ControlPlayback.
+    assert_eq!(sneaky.layout.as_ref().unwrap().always_on_top, None);
+    assert!(sneaky.playback.is_none());
+    // Programmatic `ActivatePreset` from a zero-permission plugin is rejected.
+    assert!(
+        app.apply_plugin_preset_request(
+            "vendor.zero-perm",
+            Some("sneaky"),
+            Some((1280., 800.)),
+            now,
+        )
+        .is_none()
+    );
+    assert_eq!(app.settings().active_preset, "default");
+
+    // Install a UiTheme plugin preset while user baseline theme is `"nord"`, activate it, then
+    // uninstall the plugin -> baseline `"nord"` must be restored (NOT clobbered to `"graphite"`).
+    let _ = app.set_theme_id("nord").unwrap();
+    let theme_pkg = make_zip(
+        &serde_json::json!({
+            "id": "vendor.nord-test",
+            "name": "Nord Test",
+            "version": "0.1.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": ["ui_theme"],
+            "theme": { "name": "Temp Theme", "accent": "#FF55AA" },
+            "presets": [{
+                "id": "themed",
+                "name": "Themed",
+                "layout": { "theme": "self", "directory_side": "right" }
+            }]
+        }),
+        "nord-test.irisplugin",
+    );
+    let _ = app.review_plugin_package(theme_pkg);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = app.approve_host_consent();
+    let themed_id = plugin_preset_id("vendor.nord-test", "themed");
+    while app.find_preset(&themed_id).is_none() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = app
+        .switch_preset(&themed_id, Some((1280., 800.)), now)
+        .expect("switch to themed plugin preset");
+    assert_eq!(app.settings().theme_id, "plugin:vendor.nord-test");
+    assert_eq!(app.settings().directory_side, Side::Right);
+
+    let (rejected, _, _) = app.uninstall_plugin("vendor.nord-test", false, now);
+    assert!(!rejected);
+    assert_eq!(app.settings().active_preset, "default");
+    assert_eq!(app.settings().theme_id, "nord");
+    assert_eq!(app.workbench().baseline_settings().theme_id, "nord");
+
+    // 3. P0-5: Portable backup import reconciles active_preset onto PresetRuntime (both settings
+    //    import with non-default active_preset and presets-only import deleting active custom).
+    let _ = app
+        .switch_preset("cinema", Some((1280., 800.)), now)
+        .expect("switch to cinema");
+    let bundle_json = app
+        .export_profile_bundle_json("0.0.22", BackupSelection::default())
+        .expect("export bundle");
+    let _ = app
+        .switch_preset("default", Some((1280., 800.)), now)
+        .expect("back to default");
+    let _ = app.set_theme_id("graphite").unwrap();
+
+    let (import_out, _) = app
+        .import_profile_bundle_bytes(bundle_json.as_bytes(), BackupSelection::default(), now)
+        .expect("import bundle");
+    assert!(import_out.settings_changed);
+    assert_eq!(app.settings().active_preset, "cinema");
+    assert_eq!(app.settings().theme_id, "oled");
+    assert_eq!(app.workbench().baseline_settings().theme_id, "nord");
+    assert!(!app.is_preset_modified());
+    // Switching back to default restores imported `"nord"` baseline!
+    let _ = app
+        .switch_preset("default", Some((1280., 800.)), now)
+        .expect("revert after import");
+    assert_eq!(app.settings().theme_id, "nord");
+
+    // Presets-only import deleting the currently active custom preset cleanly switches to default.
+    let saved = app
+        .save_current_as_preset(
+            "Temp Custom".into(),
+            String::new(),
+            PresetCaptureScope::default(),
+            "Custom",
+            Some((1280., 800.)),
+            now,
+        )
+        .expect("save temp custom");
+    assert_eq!(app.settings().active_preset, saved.saved_id);
+    let presets_only = BackupSelection {
+        settings: false,
+        keymap: false,
+        bookmarks: false,
+        presets: true,
+    };
+    let (po_out, _) = app
+        .import_profile_bundle_bytes(bundle_json.as_bytes(), presets_only, now)
+        .expect("presets-only import");
+    assert!(po_out.presets_changed);
+    assert_eq!(app.settings().active_preset, "default");
+
+    // 4. P0-7 & P1-4: Cold startup under `compact` honors 640x360 even when remember_window_size
+    //    is false, and shutdown geometry drift under `compact` does NOT overwrite personal baseline.
+    let settings_path = dir.join("cold-settings.conf");
+    let keymap_path = dir.join("cold-keymap.json");
+    let mut cold = iris_core::settings::Settings {
+        remember_window_size: false,
+        window_width: Some(1280.0),
+        window_height: Some(800.0),
+        active_preset: "compact".into(),
+        ..Default::default()
+    };
+    cold.save_to(&settings_path).unwrap();
+    let startup = StartupWorkbench::from_paths(settings_path.clone(), keymap_path);
+    assert_eq!(startup.initial_window_state().size, (640.0, 360.0));
+
+    // With remember_window_size = true, OS-clamped 648x370 shutdown under `compact` preserves
+    // baseline 1280x800 in settings.conf!
+    cold.remember_window_size = true;
+    cold.save_to(&settings_path).unwrap();
+    let mut wb =
+        StartupWorkbench::from_paths(settings_path.clone(), dir.join("km2.json")).workbench;
+    wb.persist_shutdown_baseline(
+        100.0,
+        1.0,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((100.0, 100.0)),
+            normal_size: Some((648.0, 370.0)),
+            maximized: false,
+            fullscreen: false,
+        }),
+    );
+    let reloaded = iris_core::settings::Settings::load_from(&settings_path);
+    assert_eq!(reloaded.window_width, Some(1280.0));
+    assert_eq!(reloaded.window_height, Some(800.0));
+}

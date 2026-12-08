@@ -3,16 +3,23 @@
 mod integer;
 pub mod manifest;
 pub mod overlay;
+pub mod preset;
 pub mod source;
 pub mod v2;
 pub mod workbench;
 pub use manifest::{CommandSpec, SourceProviderSpec, is_valid_id};
 pub use overlay::{OverlayNode, TextAlign};
+pub use preset::{
+    BUILTIN_THEME_IDS, MAX_PLUGIN_PRESETS, PresetAssOverride, PresetChromeStyle, PresetFitWindow,
+    PresetLayoutSpec, PresetOnEof, PresetOsdAnchor, PresetPhotoDefault, PresetPlaybackSpec,
+    PresetSide, PresetSpec, PresetThemeSpec,
+};
 pub use source::{MediaKind, RemoteResource, SourceEntryKind, SourceManageAction, StreamVariant};
 pub use workbench::{
-    ButtonSpec, ChromeStyle, Color, ControlDensity, DockMode, PluginModal, SelectOption,
-    SidebarEntryPlacement, SidebarPanel, SidebarSection, StatusBadge, ThemeMode, TitlebarMode,
-    ToolbarButton, UiShellSpec, UiThemeSpec, ViewTimer, Widget, is_valid_hex_color,
+    AspectMode, AudioChannelsMode, AudioEqPreset, ButtonSpec, ChromeStyle, Color, ControlDensity,
+    DeinterlaceMode, DockMode, PluginModal, QueueOrder, SelectOption, SidebarEntryPlacement,
+    SidebarPanel, SidebarSection, SidebarTab, StatusBadge, ThemeMode, TitlebarMode, ToolbarButton,
+    UiShellSpec, UiThemeSpec, ViewTimer, Widget, is_valid_hex_color,
 };
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;

@@ -229,6 +229,18 @@ fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession
             assert_eq!(shell.viewport_drag_window, Some(true));
             assert_eq!(shell.fit_window_to_video, Some(true));
             assert_eq!(shell.dock_margin, Some(0.0));
+            let presets = manager.presets();
+            let focus = presets
+                .iter()
+                .find(|(pid, _, spec)| *pid == "example.slate-minimal" && spec.id == "focus")
+                .expect(
+                    "slate-minimal declarative preset should be exposed in WindowSession::presets",
+                );
+            assert_eq!(
+                focus.2.layout.as_ref().and_then(|l| l.theme.as_ref()),
+                Some(&iris_api::PresetThemeSpec::SelfTheme),
+                "slate-minimal focus preset must declare layout.theme = \"self\""
+            );
         }
         other => panic!("unexpected theme example {other}"),
     }
@@ -511,6 +523,49 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 manager
                     .active_modal()
                     .is_some_and(|(_, m)| m.id == "watch_stats_settings" && m.width == Some(440.0))
+            });
+
+            // Presets v1 lifecycle: manifest preset discovery, user-initiated ActivatePreset,
+            // PresetActivated (enables HUD overlay), and PresetDeactivated (clears HUD overlay).
+            assert!(
+                manager
+                    .presets()
+                    .iter()
+                    .any(|(pid, _, spec)| *pid == id && spec.id == "hud_review")
+            );
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Action {
+                    id: "toggle_hud_preset".into(),
+                    value: None,
+                    snapshot: None,
+                },
+            );
+            let mut saw_activate_preset = false;
+            wait(|| {
+                for act in manager.poll().actions {
+                    if let ActionKind::ActivatePreset { preset_id } = act.kind
+                        && preset_id.as_deref() == Some("hud_review")
+                    {
+                        saw_activate_preset = true;
+                    }
+                }
+                saw_activate_preset
+            });
+            let _ = manager.send_preset_deactivated(&id, "hud_review");
+            wait(|| {
+                manager.poll();
+                manager.overlay_nodes().next().is_none()
+            });
+            let _ = manager.send_preset_activated(&id, "hud_review");
+            wait(|| {
+                manager.poll();
+                manager.overlay_nodes().next().is_some()
+            });
+            let _ = manager.send_preset_deactivated(&id, "hud_review");
+            wait(|| {
+                manager.poll();
+                manager.overlay_nodes().next().is_none()
             });
         } else {
             wait(|| {

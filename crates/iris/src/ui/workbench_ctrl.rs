@@ -6,16 +6,18 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_api::TitlebarMode;
-use iris_app::WorkbenchDomainChanges;
+use iris_app::{PresetSwitchOutcome, WorkbenchDomainChanges};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
+use iris_core::preset::PresetCaptureScope;
 use iris_core::settings::{ChromeStylePreference, FitWindowToVideoPreference};
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
 use super::chrome::DirectoryPopup;
-use super::state::settings_keys;
+use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
+use super::strings::presets as p_str;
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
@@ -57,7 +59,7 @@ impl WindowShell {
     pub(in crate::ui) fn apply_workbench_changes(
         &mut self,
         changes: WorkbenchDomainChanges,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if changes.keymap_changed {
@@ -99,12 +101,16 @@ impl WindowShell {
             if self.titlebar_hover_poll_active() {
                 self.arm_chrome_hide(cx);
             }
-            if let Some(w) = window.as_deref() {
+            if let Some(size) = changes.window_resize {
+                self.apply_preset_window_resize(size, window.as_deref_mut(), cx);
+            } else if let Some(w) = window.as_deref() {
                 self.sync_window_fit(w, cx);
             } else {
                 self.schedule_sync_window_fit(cx);
             }
             self.sync_viewport_effects(cx);
+        } else if let Some(size) = changes.window_resize {
+            self.apply_preset_window_resize(size, window.as_deref_mut(), cx);
         }
         if changes.locale_changed
             || changes.theme_changed
@@ -171,8 +177,7 @@ impl WindowShell {
         self.focus.focus(window);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {
-            self.text_inputs.clear_plugin_sidebar_fields(pid);
-            self.evict_plugin_inline_svgs(pid, Some(window), cx);
+            self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
         }
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(outcome.workbench, Some(window), cx);
@@ -232,5 +237,280 @@ impl WindowShell {
             None => format!("{prefix} · {}", loc.pick("默认顺序", "Source Order")),
         };
         self.show_toast(label, cx);
+    }
+
+    pub(in crate::ui) fn current_window_size_for_preset(
+        &self,
+        window: Option<&Window>,
+    ) -> Option<(f32, f32)> {
+        if let Some(w) = window
+            && !w.is_fullscreen()
+            && !platform::is_window_maximized(w)
+        {
+            let b = w.bounds();
+            let (width, height) = (f32::from(b.size.width), f32::from(b.size.height));
+            if width.is_finite() && height.is_finite() && width >= 480. && height >= 300. {
+                return Some((width, height));
+            }
+        }
+        self.chrome.geometry.last_window_size()
+    }
+
+    pub(in crate::ui) fn active_preset_localized_name(&self) -> String {
+        let loc = self.ui_locale();
+        let active_id = self.settings().active_preset.as_str();
+        self.app
+            .find_preset(active_id)
+            .map(|p| p_str::preset_display_name(loc, &p))
+            .unwrap_or_else(|| loc.pick("默认工作区", "Default").to_owned())
+    }
+
+    pub(in crate::ui) fn apply_preset_switch_outcome(
+        &mut self,
+        outcome: PresetSwitchOutcome,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        toast: Option<String>,
+    ) {
+        self.overlays.close_menus();
+        for pid in &outcome.cleared_sidebar_plugins {
+            self.clear_plugin_sidebar_runtime(pid, window.as_deref_mut(), cx);
+        }
+        let _ = settings_keys::clear_font_drafts(&mut self.text_inputs);
+        for err in &outcome.command_errors {
+            log::warn!("preset playback command failed: {err:#}");
+        }
+        self.apply_plugin_outcome(outcome.plugin_outcome, window.as_deref_mut(), cx);
+        self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
+        if !self.sidebar_is_visible() {
+            self.catalog_ui.sidebar_kb_active = false;
+        } else if self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
+        self.sync_view_timer(cx);
+        self.ensure_filmstrip_thumbnails(cx);
+        if let Some(w) = window {
+            self.reconcile_input_focus(w, cx);
+        } else {
+            self.chrome.pending_focus_reconcile = true;
+        }
+        if let Some(msg) = toast {
+            self.show_toast(msg, cx);
+        }
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn activate_preset(
+        &mut self,
+        id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let win_size = self.current_window_size_for_preset(window.as_deref());
+        let Some(outcome) = self.app.switch_preset(id, win_size, Instant::now()) else {
+            return;
+        };
+        let loc = self.ui_locale();
+        let name = self
+            .app
+            .find_preset(&outcome.active_preset_id)
+            .map(|p| p_str::preset_display_name(loc, &p))
+            .unwrap_or_else(|| outcome.active_preset_name.clone());
+        self.apply_preset_switch_outcome(
+            outcome,
+            window,
+            cx,
+            Some(p_str::switched_toast(loc, &name)),
+        );
+    }
+
+    pub(in crate::ui) fn cycle_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_id = self.app.next_preset_id();
+        self.activate_preset(&next_id, Some(window), cx);
+    }
+
+    pub(in crate::ui) fn reapply_active_preset(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let win_size = self.current_window_size_for_preset(window.as_deref());
+        let Some(outcome) = self.app.reapply_active_preset(win_size, Instant::now()) else {
+            return;
+        };
+        let loc = self.ui_locale();
+        let name = self
+            .app
+            .find_preset(&outcome.active_preset_id)
+            .map(|p| p_str::preset_display_name(loc, &p))
+            .unwrap_or_else(|| outcome.active_preset_name.clone());
+        self.apply_preset_switch_outcome(
+            outcome,
+            window,
+            cx,
+            Some(p_str::reapplied_toast(loc, &name)),
+        );
+    }
+
+    pub(in crate::ui) fn update_preset_from_current(
+        &mut self,
+        id: &str,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let Some(existing) = self.app.find_preset(id) else {
+            return;
+        };
+        let scope = PresetCaptureScope {
+            layout: existing.layout.is_some()
+                || (existing.playback.is_none() && existing.plugins.is_none()),
+            window_size: existing
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.window_size.is_some()),
+            playback: existing.playback.is_some(),
+            plugins: existing.plugins.is_some(),
+        };
+        let win_size = self.current_window_size_for_preset(window);
+        match self.app.update_preset_from_current(id, scope, win_size) {
+            Ok(Some(wb)) => {
+                self.apply_workbench_changes(wb, None, cx);
+                self.show_toast(p_str::updated_toast(loc, &existing.name), cx);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let msg = if self.app.workbench().is_presets_write_blocked() {
+                    p_str::write_blocked_error(loc)
+                } else {
+                    p_str::save_preset_failed_error(loc)
+                };
+                self.show_error_toast(msg, cx);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn duplicate_preset_as_custom(
+        &mut self,
+        source_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let Some(source) = self.app.find_preset(source_id) else {
+            return;
+        };
+        let src_name = p_str::preset_display_name(loc, &source);
+        let new_name = p_str::duplicate_copy_name(loc, &src_name);
+        let win_size = self.current_window_size_for_preset(window.as_deref());
+        match self
+            .app
+            .duplicate_preset_as_custom(source_id, &new_name, win_size, Instant::now())
+        {
+            Ok(saved) => {
+                self.apply_preset_switch_outcome(
+                    saved.switched,
+                    window,
+                    cx,
+                    Some(p_str::duplicated_toast(loc, &saved.saved_name)),
+                );
+            }
+            Err(_) => {
+                let msg = if self.app.workbench().is_presets_write_blocked() {
+                    p_str::write_blocked_error(loc)
+                } else {
+                    p_str::save_preset_failed_error(loc)
+                };
+                self.show_error_toast(msg, cx);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn delete_custom_preset(
+        &mut self,
+        id: &str,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let deleted_name = self
+            .app
+            .find_preset(id)
+            .map(|p| p_str::preset_display_name(loc, &p))
+            .unwrap_or_else(|| id.to_owned());
+        let win_size = self.current_window_size_for_preset(window.as_deref());
+        match self.app.delete_custom_preset(id, win_size, Instant::now()) {
+            Ok(Some(outcome)) => {
+                self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
+                if let Some(fallback) = outcome.fallback_switch {
+                    self.apply_preset_switch_outcome(fallback, window, cx, None);
+                }
+                self.show_toast(p_str::deleted_toast(loc, &deleted_name), cx);
+                self.notify_ui(cx);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let msg = if self.app.workbench().is_presets_write_blocked() {
+                    p_str::write_blocked_error(loc)
+                } else {
+                    p_str::save_preset_failed_error(loc)
+                };
+                self.show_error_toast(msg, cx);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn reconcile_plugin_presets(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let win_size = self.current_window_size_for_preset(window.as_deref());
+        let Some(outcome) = self.app.reconcile_plugin_presets(win_size, Instant::now()) else {
+            return;
+        };
+        let loc = self.ui_locale();
+        let toast = (outcome.active_preset_id == "default")
+            .then(|| p_str::fallback_default_toast(loc).to_owned());
+        self.apply_preset_switch_outcome(outcome, window, cx, toast);
+    }
+
+    pub(in crate::ui) fn open_save_preset_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_app_menu();
+        self.open_builtin_dialog(
+            BuiltinDialog::SavePreset {
+                scope: PresetCaptureScope::default(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::ui) fn open_edit_preset_dialog(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_app_menu();
+        self.open_builtin_dialog(BuiltinDialog::EditPreset { id: id.to_owned() }, window, cx);
+    }
+
+    pub(in crate::ui) fn open_presets_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_app_menu();
+        self.overlays.appearance_view = AppearanceView::Presets;
+        self.open_settings_tab(Some(SettingsTab::Appearance));
+        self.focus.focus(window);
+        self.reconcile_input_focus(window, cx);
+        self.wake_cursor(cx);
+        self.notify_ui(cx);
     }
 }

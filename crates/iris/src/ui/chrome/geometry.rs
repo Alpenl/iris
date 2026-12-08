@@ -397,6 +397,37 @@ pub(super) enum WindowCyclePlan {
     EnterFullscreen,
 }
 
+/// Inputs sampled from the live window for a preset-driven window resize.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PresetResizeInput {
+    pub(super) desired: (f32, f32),
+    pub(super) fullscreen: bool,
+    pub(super) maximized: bool,
+    pub(super) bounds: WindowRect,
+    pub(super) raw_display: platform::DisplayWorkBounds,
+    pub(super) fit_enabled: bool,
+    pub(super) active_video: Option<ActiveVideoFit>,
+    pub(super) chrome_insets: (f32, f32),
+}
+
+/// Side effects emitted by [`WindowGeometryState::plan_preset_resize`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PresetResizePlan {
+    /// `Some(lock)` means the platform aspect-ratio lock changed and must be synchronized.
+    pub(super) aspect_lock: Option<Option<platform::WindowAspectLock>>,
+    /// `Some(rect)` means the caller should schedule an async window-bounds update to `rect`.
+    pub(super) schedule_bounds: Option<WindowRect>,
+}
+
+impl PresetResizePlan {
+    const fn noop() -> Self {
+        Self {
+            aspect_lock: None,
+            schedule_bounds: None,
+        }
+    }
+}
+
 /// Context needed when completing a fullscreen exit that has a queued post-exit bounds restore.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FullscreenExitContext {
@@ -810,6 +841,115 @@ impl WindowGeometryState {
         }
     }
 
+    /// Plans a preset-driven window resize, clamping strictly within `display.usable_work_rect()`,
+    /// atomically synchronizing `FitTracker` baseline state so follow-up `plan_window_fit` passes
+    /// never fight the resize, and deferring via `AwaitingFullscreenExit` while fullscreen.
+    pub(super) fn plan_preset_resize(
+        &mut self,
+        input: PresetResizeInput,
+        now: Instant,
+    ) -> PresetResizePlan {
+        let (dw, dh) = input.desired;
+        if !dw.is_finite() || !dh.is_finite() || dw < 480. || dh < 300. {
+            return PresetResizePlan::noop();
+        }
+        let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
+        let work = display.usable_work_rect();
+        let (cw, ch) = input.chrome_insets;
+        let w = dw.clamp(480., work.w.max(480.));
+        let h = dh.clamp(300., work.h.max(300.));
+        let base_rect =
+            if input.fullscreen || input.maximized || !input.bounds.has_positive_geometry() {
+                WindowRect {
+                    x: work.x + ((work.w - w) * 0.5).max(0.),
+                    y: work.y + ((work.h - h) * 0.5).max(0.),
+                    w,
+                    h,
+                }
+            } else {
+                let cur_cx = input.bounds.x + input.bounds.w * 0.5;
+                let cur_cy = input.bounds.y + input.bounds.h * 0.5;
+                let min_x = work.x;
+                let max_x = (work.x + work.w - w).max(min_x);
+                let min_y = work.y;
+                let max_y = (work.y + work.h - h).max(min_y);
+                WindowRect {
+                    x: (cur_cx - w * 0.5).clamp(min_x, max_x),
+                    y: (cur_cy - h * 0.5).clamp(min_y, max_y),
+                    w,
+                    h,
+                }
+            };
+        let target = if input.fit_enabled
+            && let Some(video) = input.active_video
+        {
+            let desired_video = ((w - cw).max(1.0), (h - ch).max(1.0));
+            WindowRect::from_fit(compute_fitted_window_rect(
+                video.size,
+                Some(desired_video),
+                (cw, ch),
+                work,
+                MIN_WINDOW_SIZE,
+                WindowFitAnchor::KeepCenter(base_rect.to_fit()),
+            ))
+        } else {
+            base_rect
+        };
+
+        self.clear_pending_startup();
+        self.fit.settle_task = None;
+        self.fit.user_desired_video_size =
+            Some(((target.w - cw).max(1.0), (target.h - ch).max(1.0)));
+        self.fit.fitted_video = input.active_video.map(|v| v.key);
+        self.fit.applied_sidebar_w = cw;
+        self.fit.applied_chrome_h = ch;
+        self.fit.last_enabled = input.fit_enabled;
+
+        let desired_lock = if input.fit_enabled && !input.fullscreen && !input.maximized {
+            input.active_video.map(|video| platform::WindowAspectLock {
+                aspect: video.size.0 / video.size.1,
+                chrome_w: cw,
+                chrome_h: ch,
+            })
+        } else {
+            None
+        };
+
+        if input.fullscreen {
+            self.transition =
+                WindowTransition::AwaitingFullscreenExit(PendingWindowBounds::Exact(target));
+            self.extend_ignore_custom_bounds(now, Duration::from_millis(800));
+            let aspect_lock = self.take_aspect_lock_update(None);
+            return PresetResizePlan {
+                aspect_lock,
+                schedule_bounds: None,
+            };
+        }
+
+        let needs_resize = input.maximized || !input.bounds.approx_eq_within(target, 1.0);
+        if needs_resize {
+            let aspect_lock = if self.fit.last_aspect_lock.is_some() {
+                self.fit.last_aspect_lock = None;
+                Some(None)
+            } else {
+                None
+            };
+            PresetResizePlan {
+                aspect_lock,
+                schedule_bounds: Some(target),
+            }
+        } else {
+            if self.fit.pending_bounds_target.is_some() {
+                self.cancel_pending_bounds_apply();
+            }
+            let aspect_lock = self.take_aspect_lock_update(desired_lock);
+            PresetResizePlan {
+                aspect_lock,
+                schedule_bounds: None,
+            }
+        }
+    }
+
     /// Plans the `Enter` 3-state window cycle (`DefaultCentered -> LastCustom -> Fullscreen`,
     /// strictly excluding `Maximized` and skipping any duplicate states).
     pub(super) fn plan_window_cycle(
@@ -1074,10 +1214,11 @@ mod tests {
 
     use super::{
         ActiveVideoFit, CurrentWindowPresentation, CustomWindowBounds, FullscreenExitContext,
-        FullscreenTransitionAction, WindowBoundsApplyAction, WindowCycleInput, WindowCyclePlan,
-        WindowCycleTarget, WindowFitInput, WindowGeometryState, WindowRect, WindowSnapshotInput,
-        centered_rect_in_display, next_window_cycle_target, resolve_custom_rect,
-        resolve_custom_rect_for_fit, resolve_window_bounds_apply, resolve_windowed_display_bounds,
+        FullscreenTransitionAction, PresetResizeInput, PresetResizePlan, WindowBoundsApplyAction,
+        WindowCycleInput, WindowCyclePlan, WindowCycleTarget, WindowFitInput, WindowGeometryState,
+        WindowRect, WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
+        resolve_custom_rect, resolve_custom_rect_for_fit, resolve_window_bounds_apply,
+        resolve_windowed_display_bounds,
     };
     use crate::platform::DisplayWorkBounds;
 
@@ -1795,5 +1936,159 @@ mod tests {
         // only when entering fullscreen.
         assert!(geom.prepare_manual_fullscreen_toggle(false));
         assert!(!geom.prepare_manual_fullscreen_toggle(true));
+    }
+
+    #[test]
+    fn preset_resize_clamps_to_usable_work_rect_syncs_fit_and_defers_across_fullscreen() {
+        let t0 = Instant::now();
+        let desktop = DisplayWorkBounds {
+            x: 0.,
+            y: 0.,
+            w: 1470.,
+            h: 956.,
+            top_inset: 34.,
+            left_inset: 48.,
+            right_inset: 0.,
+            bottom_inset: 76.,
+        };
+        let work = desktop.usable_work_rect();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        geom.record_windowed_display(false, || desktop, t0);
+
+        // 1. Non-fitted resize near bottom-left edge must stay inside usable_work_rect (respecting
+        //    left Dock / bottom Taskbar insets) rather than sliding behind system chrome.
+        let near_edge = WindowRect {
+            x: 0.,
+            y: 780.,
+            w: 500.,
+            h: 320.,
+        };
+        let plan = geom.plan_preset_resize(
+            PresetResizeInput {
+                desired: (640., 360.),
+                fullscreen: false,
+                maximized: false,
+                bounds: near_edge,
+                raw_display: desktop,
+                fit_enabled: false,
+                active_video: None,
+                chrome_insets: (0., 0.),
+            },
+            t0,
+        );
+        let target = plan
+            .schedule_bounds
+            .expect("normal preset resize must schedule bounds");
+        assert!(target.x >= work.x - 0.01);
+        assert!(target.y >= work.y - 0.01);
+        assert!(target.x + target.w <= work.x + work.w + 0.01);
+        assert!(target.y + target.h <= work.y + work.h + 0.01);
+
+        // 2. Fitted preset resize updates FitTracker baseline atomically so an immediate follow-up
+        //    `plan_window_fit` at the resized bounds produces zero second resize.
+        let video = ActiveVideoFit {
+            size: (1920., 1080.),
+            key: (7, 1920, 1080),
+        };
+        let fit_plan = geom.plan_preset_resize(
+            PresetResizeInput {
+                desired: (640., 360.),
+                fullscreen: false,
+                maximized: false,
+                bounds: WindowRect {
+                    x: 200.,
+                    y: 120.,
+                    w: 1100.,
+                    h: 700.,
+                },
+                raw_display: desktop,
+                fit_enabled: true,
+                active_video: Some(video),
+                chrome_insets: (0., 0.),
+            },
+            t0 + Duration::from_millis(10),
+        );
+        let fitted = fit_plan.schedule_bounds.expect("fitted preset target");
+        assert!((fitted.w - 640.).abs() <= 2.0);
+        assert!((fitted.h - 360.).abs() <= 2.0);
+        let followup = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: true,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                sidebar_on_left: true,
+                active_video: Some(video),
+                actual_bounds: fitted,
+            },
+            || desktop,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(followup.schedule_bounds, None);
+
+        // 3. Fullscreen preset resize queues AwaitingFullscreenExit(Exact) and applies on exit.
+        assert!(geom.begin_fullscreen_sync(true));
+        assert_eq!(
+            geom.finish_fullscreen_sync(
+                || unreachable!("entering fullscreen never reads exit_ctx"),
+                t0 + Duration::from_millis(30)
+            ),
+            FullscreenTransitionAction::EnteredFullscreen
+        );
+        let fs_plan = geom.plan_preset_resize(
+            PresetResizeInput {
+                desired: (640., 360.),
+                fullscreen: true,
+                maximized: false,
+                bounds: WindowRect {
+                    x: 0.,
+                    y: 0.,
+                    w: 1470.,
+                    h: 956.,
+                },
+                raw_display: macos_fullscreen_space_display(),
+                fit_enabled: true,
+                active_video: Some(video),
+                chrome_insets: (0., 0.),
+            },
+            t0 + Duration::from_millis(40),
+        );
+        assert_eq!(fs_plan.schedule_bounds, None);
+        assert!(geom.begin_fullscreen_sync(false));
+        let exit_action = geom.finish_fullscreen_sync(
+            || FullscreenExitContext {
+                raw_display: macos_fullscreen_space_display(),
+                fit_enabled: true,
+                active_video: Some(video),
+                chrome_insets: (0., 0.),
+            },
+            t0 + Duration::from_millis(50),
+        );
+        match exit_action {
+            FullscreenTransitionAction::ExitedScheduleBounds(rect) => {
+                assert!((rect.w - 640.).abs() <= 2.0);
+                assert!((rect.h - 360.).abs() <= 2.0);
+            }
+            other => panic!("expected queued preset bounds on fullscreen exit, got {other:?}"),
+        }
+
+        // 4. Invalid / undersized desired sizes are ignored cleanly.
+        assert_eq!(
+            geom.plan_preset_resize(
+                PresetResizeInput {
+                    desired: (200., 200.),
+                    fullscreen: false,
+                    maximized: false,
+                    bounds: near_edge,
+                    raw_display: desktop,
+                    fit_enabled: false,
+                    active_video: None,
+                    chrome_insets: (0., 0.),
+                },
+                t0 + Duration::from_millis(60),
+            ),
+            PresetResizePlan::noop()
+        );
     }
 }

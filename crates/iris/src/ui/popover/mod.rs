@@ -1,11 +1,12 @@
 //! Floating menus anchored directly to their trigger buttons (`t.radius_lg`),
-//! plus playback speed, stream quality variant, and plugin toolbar overflow popovers.
+//! plus playback speed, stream quality variant, workspace presets, and plugin toolbar overflow popovers.
 //!
-//! All six popover kinds derive both rendered rows and keyboard navigation entries (including
+//! All seven popover kinds derive both rendered rows and keyboard navigation entries (including
 //! direct DOM `scroll_child` indices) from the same [`PopoverModel`] sequence so visual order,
 //! labels, actions, and scroll targets cannot drift.
 
 mod more;
+pub(in crate::ui) mod presets;
 mod tracks;
 
 use gpui::{
@@ -71,6 +72,11 @@ pub(super) enum PopoverAction {
     TakeScreenshot,
     ToggleInfo,
     SelectChapter(usize),
+    ActivatePreset(String),
+    SaveNewPreset,
+    UpdateActivePreset(String),
+    ReapplyActivePreset,
+    ManagePresets,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -495,11 +501,12 @@ pub(super) fn render_popover(
         PopoverKind::Variants => 204.,
         PopoverKind::PluginOverflow => 236.,
         PopoverKind::More => 276.,
+        PopoverKind::Presets => 286.,
         PopoverKind::Subtitles | PopoverKind::Audio => 284.,
     } * pop_scale)
         .round();
     let base_max_h: f32 = (match kind {
-        PopoverKind::More | PopoverKind::Audio => 440.,
+        PopoverKind::More | PopoverKind::Audio | PopoverKind::Presets => 440.,
         PopoverKind::Subtitles => 400.,
         PopoverKind::PluginOverflow => 320.,
         _ => 360.,
@@ -530,7 +537,7 @@ pub(super) fn render_popover(
         let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
         center_y < vh * 0.5
     });
-    let player_span = (!is_top_anchored)
+    let player_span = (!is_top_anchored && kind != PopoverKind::Presets)
         .then_some(docked_sidebar_w)
         .flatten()
         .map(|sb_w| match dir_side {
@@ -538,8 +545,19 @@ pub(super) fn render_popover(
             Side::Right => (0., (vw - sb_w).max(0.)),
         });
     let left_px = anchor.map(|ab| {
-        let btn_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
-        clamp_popover_left(vw, pop_w, btn_cx, player_span)
+        if kind == PopoverKind::Presets {
+            let max_l = (vw - pop_w - 8.).max(8.);
+            let anchor_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
+            if anchor_cx >= vw * 0.5 {
+                let right_aligned = f32::from(ab.origin.x) + f32::from(ab.size.width) - pop_w;
+                right_aligned.clamp(8., max_l)
+            } else {
+                f32::from(ab.origin.x).clamp(8., max_l)
+            }
+        } else {
+            let btn_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
+            clamp_popover_left(vw, pop_w, btn_cx, player_span)
+        }
     });
     let (margin_v, max_h) = if is_top_anchored {
         let top = anchor.map_or_else(
@@ -612,6 +630,14 @@ pub(super) fn render_popover(
                 render_plugin_overflow_popover(model, header_title, overflow_model, t, cx)
                     .into_any_element(),
                 None,
+            )
+        }
+        PopoverKind::Presets => {
+            let presets_model = presets::build_presets_model(m);
+            let kb = kb_bar_from_model(focused_ix, &presets_model);
+            (
+                presets::render_presets_popover(model, presets_model, t, cx).into_any_element(),
+                kb,
             )
         }
     };
@@ -727,6 +753,7 @@ impl WindowShell {
             PopoverKind::Variants => build_variants_model(self).entries(),
             PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window).1.entries(),
             PopoverKind::More => more::build_more_model(self, window).1.entries(),
+            PopoverKind::Presets => presets::build_presets_model(self).entries(),
         }
     }
 
@@ -846,6 +873,26 @@ impl WindowShell {
                 self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
+            }
+            PopoverAction::ActivatePreset(id) => {
+                self.dismiss_popover(cx);
+                self.activate_preset(&id, Some(window), cx);
+            }
+            PopoverAction::SaveNewPreset => {
+                self.dismiss_popover(cx);
+                self.open_save_preset_dialog(window, cx);
+            }
+            PopoverAction::UpdateActivePreset(id) => {
+                self.dismiss_popover(cx);
+                self.update_preset_from_current(&id, Some(window), cx);
+            }
+            PopoverAction::ReapplyActivePreset => {
+                self.dismiss_popover(cx);
+                self.reapply_active_preset(Some(window), cx);
+            }
+            PopoverAction::ManagePresets => {
+                self.dismiss_popover(cx);
+                self.open_presets_settings(window, cx);
             }
         }
     }

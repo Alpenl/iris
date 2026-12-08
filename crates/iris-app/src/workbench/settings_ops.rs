@@ -73,17 +73,10 @@ impl WorkbenchController {
     }
 
     /// Resets all appearance fields (`theme_id`, `chrome_style`, `osd_anchor`, `always_on_top`,
-    /// `ui_font_scale`, `ui_font`, `mono_font`) back to Graphite defaults and persists `settings.conf`.
+    /// `ui_font_scale`, `ui_font`, `mono_font`) back to Graphite defaults, resets `active_preset`
+    /// to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
-        apply_appearance_reset_defaults(&mut self.settings);
-        self.save_settings();
-        WorkbenchDomainChanges {
-            changed: true,
-            theme_changed: true,
-            layout_changed: true,
-            always_on_top_changed: Some(false),
-            ..WorkbenchDomainChanges::empty()
-        }
+        self.finish_appearance_reset(None)
     }
 
     pub fn step_ui_font_scale(&mut self, delta: f32) -> WorkbenchDomainChanges {
@@ -391,31 +384,53 @@ impl WorkbenchController {
             false
         };
         if changed {
-            self.save_settings();
+            self.save_settings_with_forced_plugin(id);
         }
     }
 
-    /// Clears a plugin's disabled entry and falls back to `"graphite"` if that plugin owned `theme_id`.
+    /// Clears a plugin's disabled entry and falls back if that plugin owned `theme_id`.
+    /// When the active preset owned `theme_id`, avoids clobbering `baseline.theme_id`.
     pub(crate) fn on_plugin_uninstalled(&mut self, id: &str) -> WorkbenchDomainChanges {
         self.set_plugin_enabled_preference(id, true);
         if self.settings.theme_id == format!("plugin:{id}") {
-            self.settings.theme_id = "graphite".into();
-            self.save_settings();
+            if self.preset_rt.owns_theme(&self.settings) {
+                let fallback = self.preset_rt.baseline().theme_id.clone();
+                let target = if fallback == format!("plugin:{id}") {
+                    "graphite".to_owned()
+                } else {
+                    fallback
+                };
+                self.preset_rt
+                    .fallback_rejected_theme(&mut self.settings, &target);
+            } else {
+                self.settings.theme_id = "graphite".into();
+                self.save_settings();
+            }
             return WorkbenchDomainChanges::theme();
         }
         WorkbenchDomainChanges::changed()
     }
 
-    /// Ensures `settings.theme_id` falls back to `"graphite"` if its backing `plugin:<id>` is missing.
-    pub(crate) fn ensure_valid_plugin_theme(
-        &mut self,
-        has_plugin: impl FnOnce(&str) -> bool,
-    ) -> bool {
+    /// Ensures `settings.theme_id` falls back if its backing `plugin:<id>` is missing.
+    /// Preserves `baseline.theme_id` when the missing theme came from an active preset overlay.
+    pub(crate) fn ensure_valid_plugin_theme(&mut self, has_plugin: impl Fn(&str) -> bool) -> bool {
         if let Some(pid) = self.settings.theme_id.strip_prefix("plugin:")
             && !has_plugin(pid)
         {
-            self.settings.theme_id = "graphite".into();
-            self.save_settings();
+            if self.preset_rt.owns_theme(&self.settings) {
+                let base_theme = self.preset_rt.baseline().theme_id.clone();
+                let base_valid = base_theme.strip_prefix("plugin:").is_none_or(&has_plugin);
+                let target = if base_valid {
+                    base_theme
+                } else {
+                    "graphite".to_owned()
+                };
+                self.preset_rt
+                    .fallback_rejected_theme(&mut self.settings, &target);
+            } else {
+                self.settings.theme_id = "graphite".into();
+                self.save_settings();
+            }
             return true;
         }
         false

@@ -18,6 +18,7 @@ use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, hstack};
 use super::state::{BuiltinDialog, SettingsTab};
+use super::strings::presets as p_str;
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
@@ -44,6 +45,8 @@ enum PaletteTarget {
     Host(&'static str),
     ResetAppearance,
     Theme(String),
+    ActivatePreset(String),
+    SavePreset,
     OpenUrl,
     BrowsePluginSource {
         plugin_id: String,
@@ -210,6 +213,13 @@ impl WindowShell {
                 PaletteTarget::PinLocation,
             )
             .kw("pin bookmark sq shuqian"),
+            PaletteEntry::new(
+                p_str::palette_save_preset_title(loc),
+                p_str::preset_shortcut_badge(loc),
+                PaletteTarget::SavePreset,
+            )
+            .sub(p_str::palette_save_preset_sub(loc))
+            .kw("preset save workspace mode ys yushe baocun"),
         ]);
 
         for action in keymap::actions() {
@@ -543,6 +553,28 @@ impl WindowShell {
             );
         }
 
+        for preset in self.app.all_presets() {
+            let active = self.settings().active_preset == preset.id;
+            let name = p_str::preset_display_name(loc, &preset);
+            let desc = p_str::preset_display_description(loc, &preset);
+            let badge = p_str::preset_origin_badge(loc, &preset.origin);
+            let bound = self.live_key(&format!("preset:{}", preset.id));
+            let mut entry = PaletteEntry::new(
+                p_str::palette_preset_title(loc, &name, active),
+                badge,
+                PaletteTarget::ActivatePreset(preset.id.clone()),
+            )
+            .keys(bound)
+            .kw(format!(
+                "preset workspace mode ys yushe moshi {}",
+                preset.id
+            ));
+            if !desc.trim().is_empty() {
+                entry = entry.sub(desc);
+            }
+            secondary_dynamic.push(entry);
+        }
+
         for th in BUILTIN_THEMES {
             let cur = if self.settings().theme_id.eq_ignore_ascii_case(th.id) {
                 active_tag
@@ -726,6 +758,12 @@ impl WindowShell {
             PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),
             PaletteTarget::Theme(id) => {
                 self.select_theme_id(&id, Some(window), cx);
+            }
+            PaletteTarget::ActivatePreset(id) => {
+                self.activate_preset(&id, Some(window), cx);
+            }
+            PaletteTarget::SavePreset => {
+                self.open_save_preset_dialog(window, cx);
             }
             PaletteTarget::OpenUrl => {
                 self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);

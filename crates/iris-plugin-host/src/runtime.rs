@@ -171,6 +171,7 @@ impl Control {
                     "state_list".into(),
                     "subdomain_cookies".into(),
                     "settings_command".into(),
+                    "presets_v1".into(),
                 ]),
                 snapshot: None,
             };
@@ -198,7 +199,7 @@ impl Control {
             setup.resources.diagnostics.record_warning(
                 &installed.plugin_id,
                 &format!(
-                    "清单中存在未识别的主题扩展字段，已忽略: {}",
+                    "清单中存在未识别的主题或预设扩展字段，已忽略: {}",
                     package.skipped_keys.join(", ")
                 ),
             );

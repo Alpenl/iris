@@ -1,5 +1,5 @@
 use super::source::SourceDescriptor;
-use crate::{CommandSpec, SourceProviderSpec, UiThemeSpec};
+use crate::{CommandSpec, PresetSpec, SourceProviderSpec, UiThemeSpec};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -82,6 +82,9 @@ pub struct Manifest {
     /// Optional declared command ID surfaced as a "Settings" button in Settings → Plugins.
     #[serde(default)]
     pub settings_command_id: Option<String>,
+    /// Optional declarative workspace presets contributed by this plugin (max 16).
+    #[serde(default)]
+    pub presets: Vec<PresetSpec>,
 }
 
 impl Manifest {
@@ -104,8 +107,8 @@ impl Manifest {
         {
             return Err("entry must be plugin.wasm");
         }
-        if self.entry.is_none() && self.theme.is_none() {
-            return Err("missing module or declarative theme");
+        if self.entry.is_none() && self.theme.is_none() && self.presets.is_empty() {
+            return Err("missing module, declarative theme, or presets");
         }
         let unique: std::collections::BTreeSet<_> = self.permissions.iter().collect();
         if unique.len() != self.permissions.len() {
@@ -161,6 +164,7 @@ impl Manifest {
         {
             return Err("invalid settings command");
         }
+        PresetSpec::validate_all(&self.presets)?;
         Ok(())
     }
 }

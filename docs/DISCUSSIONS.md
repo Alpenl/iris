@@ -90,4 +90,17 @@
    - **加固 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）防砖逃生网**：除禁用 `UiTheme` 插件、关闭插件弹窗与还原内置 `"graphite"` 外，同步清空全部静态 `UiOverlay` 与时间轴 `TimedOverlay`，并自动禁用持有大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件，彻底杜绝 `Tick`/`ViewTimer` 重绘死循环把视口重新盖死（同时保留 `iris.guides` 这类良性构图辅助线启用）；所有宿主安全审核弹窗（`HostConsent`）继续固定在内置 `"graphite"` 令牌渲染，永不受插件主题干扰。
 3. **不放松任何真正的安全红线，且保持 `protocol: 2 / ABI: 2` 双向兼容**：
    - `pulley64` 零 JIT 解释执行、10 导入零 WASI、`Ledger` 防 DoS 账本、`OriginGrant` / 私网拦截 / TLS 守卫、`CredentialVault` 分桶隔离、只读本地媒体与私有 `TempRoot`、类型化 `MpvOp` 零注入全部 100% 保持严格；拒绝放开局域网明文 `http://` OAuth 回调，私网 `CookieJar` 保持严格同源，仅在公网 `NetworkExecutor` 启用受 `NetworkGrant` 与非公共后缀约束的 RFC 6265 子域 Cookie；`CopyToClipboard` 强制校验用户真实交互回合标志（禁止 `Tick`/`ViewTimer` 静默劫持剪贴板）。
-   - 通过 `decode_exact_with_open_keys`（放行 `theme` 下未知视觉键并写诊断警告，防夹带到其他顶层命令/安全字段）、可选视觉枚举未知值安全降级为 `None`、`HostEvent::Unknown`、`Init.features` 运行期特性发现与 opt-in `Manifest.subscribe_events`，确保旧版已编译 Wasm 插件零破坏，新版插件也可在旧宿主上优雅降级。
+   - 通过 `decode_exact_with_open_keys`（放行 `theme` 与 `presets` 下未知视觉/预设键并写诊断警告，防夹带到其他顶层命令/安全字段）、可选视觉枚举未知值安全降级为 `None`、`HostEvent::Unknown`、`Init.features` 运行期特性发现与 opt-in `Manifest.subscribe_events`，确保旧版已编译 Wasm 插件零破坏，新版插件也可在旧宿主上优雅降级。
+
+---
+
+## 7. 工作区预设重归与插件模式能力开放（2026-12-08）
+
+### 背景与问题
+A1 + B2 壳层收口阶段为剥离碎片化的 `layout.json` / `layout_editor` 与 4 个冗余布尔外框键而一并移除了工作区预设。实际使用中，用户仍需要把当前调整好的主题、壳层样式、侧栏、播放偏好等保存为命名场景并在标题栏右上角下拉菜单中一键切换；同时，社区内容源插件（如 Bilibili 插件定义「B站模式」）也需要提供一种将“专属外观主题 + 壳层布局 + 自动打开自身数据源 + 进入/退出回调（如开关弹幕叠层）”打包为一体的标准方式。
+
+### 关键取舍
+1. **基于 `Theme × ChromeStyle` 重建，零复活历史债务**：彻底抛弃 `layout.json`、`layout_editor` 与旧布尔键（继续留在 `RETIRED_KEYS`），以现代 `ChromeStylePreference`、`FitWindowToVideoPreference` 等强类型字段构建稀疏补丁（`1B+` 模型）；切换预设始终在干净的个人基线快照上叠加，切回「默认工作区」100% 恢复用户原本的 `settings.conf`。
+2. **插件预设严格单向安全边界**：插件预设可声明 `theme: "self"`（受 `Capability::UiTheme` 门禁）或 6 套内置主题、`layout`/`playback` 稀疏补丁与 `open_source_id`（受 `Capability::MediaSource` 门禁且严格限定自身数据源），但在类型结构上彻底禁止启停其他插件或引用其他插件的主题。
+3. **静态清单与运行期双通道 + 交互门禁**：支持 `Manifest.presets`（纯声明式主题/预设包零 Wasm 即可提供预设）与 `HostCommand::SetPresets`（500ms 限流，3 态 `Manifest`/`Runtime`/`Cleared` 槽位）；插件侧通过 `HostCommand::ActivatePreset` 主动切换自身预设或退回默认时强制校验 `user_initiated == true`（与 `CopyToClipboard` 同级门禁），杜绝后台定时器劫持用户工作区；切入/切出时宿主向所属插件单播 `HostEvent::{PresetActivated, PresetDeactivated}`。
+4. **窗口尺寸显式勾选与信息架构收敛**：保存自定义预设对话框将「同时记住当前窗口尺寸」设为独立复选框且默认关闭，避免日常微调主题/字幕时误锁窗口尺寸；完整预设管理作为第 3 子页收敛在「设置 → 外观 → 工作区预设」，不膨胀 6 标签主导航栏。

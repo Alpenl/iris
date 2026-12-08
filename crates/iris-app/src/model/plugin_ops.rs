@@ -420,9 +420,34 @@ impl<S: SessionPort> AppModel<S> {
             self.reconcile_plugin_outcome(&mut out);
             return (true, out, WorkbenchDomainChanges::empty());
         }
-        let wb = self.workbench.on_plugin_uninstalled(id);
+        let mut wb = WorkbenchDomainChanges::empty();
+        // If the uninstalled plugin owned the active (or pending startup) plugin preset, fall back
+        // to `"default"` BEFORE `on_plugin_uninstalled` checks `settings.theme_id` so the user's
+        // personal `baseline.theme_id` (e.g. `"nord"`) is restored cleanly instead of being
+        // overwritten with `"graphite"`.
+        let owned_active =
+            iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
+                .is_some_and(|(owner, _)| owner == id);
+        let owned_pending = self
+            .workbench
+            .pending_startup_preset
+            .as_deref()
+            .and_then(iris_core::preset::parse_plugin_preset_id)
+            .is_some_and(|(owner, _)| owner == id);
+        if owned_active || owned_pending {
+            self.workbench.pending_startup_preset = None;
+            if let Some(fallback) = self.switch_preset("default", None, now) {
+                out.merge(fallback.plugin_outcome);
+                wb.merge(fallback.workbench);
+            }
+        }
+        let uninstall_wb = self.workbench.on_plugin_uninstalled(id);
+        wb.merge(uninstall_wb);
         if wb.theme_changed {
-            let _ = self.plugins.select_theme("graphite");
+            let cur_theme = self.workbench.settings.theme_id.clone();
+            if self.plugins.select_theme(&cur_theme).is_err() {
+                let _ = self.plugins.select_theme("graphite");
+            }
             out.domain.theme_changed = true;
         }
         self.reconcile_plugin_outcome(&mut out);

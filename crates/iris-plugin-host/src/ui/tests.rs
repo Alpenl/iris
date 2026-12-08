@@ -1705,3 +1705,224 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     drop((ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
 }
+
+#[test]
+fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiated_activate_gate() {
+    use iris_api::{
+        PresetChromeStyle, PresetLayoutSpec, PresetOnEof, PresetPlaybackSpec, PresetSpec,
+        PresetThemeSpec,
+        v2::{HostCommand, Reply},
+    };
+    use std::io::Write;
+
+    let dir = TestDir::new("plugin-presets-slots");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+
+    let decl_preset = PresetSpec {
+        id: "zen".into(),
+        name: "Zen Mode".into(),
+        description: Some("Declarative preset without wasm".into()),
+        icon: Some("layers".into()),
+        layout: Some(PresetLayoutSpec {
+            chrome_style: Some(PresetChromeStyle::Minimal),
+            ..Default::default()
+        }),
+        playback: None,
+        open_source_id: None,
+    };
+
+    // 1. Declarative-only preset package (no `plugin.wasm` entry).
+    let decl_manifest = serde_json::json!({
+        "id": "test.decl-preset",
+        "name": "Decl Preset Pack",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": [],
+        "presets": [decl_preset]
+    });
+    let mut decl_zip = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut decl_zip));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(decl_manifest.to_string().as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    install_approved(&mut installer, &decl_zip);
+
+    // 2. Wasm plugin with manifest preset, runtime `SetPresets`, and `ActivatePreset`.
+    let bili_manifest_preset = PresetSpec {
+        id: "bili_mode".into(),
+        name: "B站模式".into(),
+        description: Some("Manifest Bilibili mode".into()),
+        icon: None,
+        layout: Some(PresetLayoutSpec {
+            theme: Some(PresetThemeSpec::SelfTheme),
+            chrome_style: Some(PresetChromeStyle::Floating),
+            ..Default::default()
+        }),
+        playback: Some(PresetPlaybackSpec {
+            on_eof: Some(PresetOnEof::Next),
+            seek_step: Some(5.0),
+            ..Default::default()
+        }),
+        open_source_id: None,
+    };
+    let bili_runtime_preset = PresetSpec {
+        id: "bili_live".into(),
+        name: "B站直播".into(),
+        description: Some("Dynamic runtime preset".into()),
+        icon: None,
+        layout: None,
+        playback: None,
+        open_source_id: None,
+    };
+    let reply_a = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetPresets {
+                presets: vec![bili_runtime_preset.clone()],
+            },
+            HostCommand::ActivatePreset {
+                preset_id: Some("bili_live".into()),
+            },
+        ],
+    })
+    .unwrap();
+    let reply_b = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetPresets {
+            presets: Vec::new(),
+        }],
+    })
+    .unwrap();
+
+    let bili_wasm = wat::parse_str(command_two_reply_wat(&reply_a, &reply_b)).unwrap();
+    let bili_manifest = serde_json::json!({
+        "id": "test.bili-preset",
+        "name": "Bilibili Demo",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["read_state", "ui_theme"],
+        "commands": [
+            {"id": "a", "title": "Update & Activate"},
+            {"id": "b", "title": "Clear"}
+        ],
+        "presets": [bili_manifest_preset]
+    });
+    let mut bili_zip = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bili_zip));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(bili_manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", opts).unwrap();
+        zip.write_all(&bili_wasm).unwrap();
+        zip.finish().unwrap();
+    }
+    install_approved(&mut installer, &bili_zip);
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+
+    wait(|| {
+        ws.poll();
+        ws.enabled("test.decl-preset") && ws.enabled("test.bili-preset") && ws.presets().len() == 2
+    });
+    while wake_rx.try_recv().is_ok() {}
+    let _ = ws.poll();
+
+    // Declarative plugin skips lifecycle events silently with zero error notices.
+    assert!(
+        ws.send_preset_activated("test.decl-preset", "zen")
+            .notices
+            .is_empty()
+    );
+    assert!(
+        ws.send_preset_deactivated("test.decl-preset", "zen")
+            .notices
+            .is_empty()
+    );
+
+    // User-initiated command allows `SetPresets` + `ActivatePreset`.
+    assert!(
+        ws.send_user_event(
+            "test.bili-preset",
+            HostEvent::Command {
+                id: "a".into(),
+                snapshot: None,
+            },
+        )
+        .notices
+        .is_empty()
+    );
+    let mut saw_activate = false;
+    let mut saw_presets_dirty = false;
+    wait(|| {
+        let rep = ws.poll();
+        saw_presets_dirty |= rep.dirty.presets;
+        if rep.actions.iter().any(|a| {
+            matches!(
+                &a.kind,
+                ActionKind::ActivatePreset {
+                    preset_id: Some(id)
+                } if id == "bili_live"
+            )
+        }) {
+            saw_activate = true;
+        }
+        saw_activate && saw_presets_dirty
+    });
+    assert!(
+        ws.presets()
+            .iter()
+            .any(|(pid, _, p)| *pid == "test.bili-preset" && p.id == "bili_live")
+    );
+    assert!(
+        !ws.presets()
+            .iter()
+            .any(|(pid, _, p)| *pid == "test.bili-preset" && p.id == "bili_mode")
+    );
+
+    // Non-user-initiated command attempting `ActivatePreset` is rejected by `user_initiated` gate.
+    assert!(
+        ws.send_to(
+            "test.bili-preset",
+            HostEvent::Command {
+                id: "a".into(),
+                snapshot: None,
+            },
+        )
+        .notices
+        .is_empty()
+    );
+    wait(|| {
+        ws.poll();
+        ws.list()
+            .iter()
+            .find(|p| p.id == "test.bili-preset")
+            .is_some_and(|p| p.status == crate::hub::PluginStatus::Failed(ErrorCode::Denied))
+    });
+
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}

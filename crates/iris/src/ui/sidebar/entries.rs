@@ -16,6 +16,8 @@ use iris_app::EffectiveShellConfig;
 use super::super::WindowShell;
 use super::super::actions::OpenSettings;
 use super::super::kit::{icon_button, icon_button_disabled, tip};
+use super::super::state::PopoverKind;
+use super::super::strings::presets as p_str;
 use super::super::titlebar::{
     macos_minimal_controls_width, render_pin_button, render_update_pill_for,
     windows_minimal_controls_width,
@@ -45,22 +47,28 @@ pub(super) fn resolve_sidebar_entries_position(
 }
 
 /// Computes the maximum width budget for the conditional update pill so narrow `160px..220px`
-/// sidebars always keep `Pin` (when shown), `Settings`, and Windows `☰` App Menu unclipped.
+/// sidebars always keep `Presets` (when shown), `Pin` (when shown), `Settings`, and Windows `☰`
+/// App Menu unclipped, hiding the optional pill when remaining width drops below `44px`.
 fn update_pill_width_budget(
     sidebar_w: f32,
     show_app_menu: bool,
     show_pin: bool,
+    show_presets: bool,
     control_h_md: f32,
-) -> f32 {
-    let btn_count = 1.0 + f32::from(u8::from(show_app_menu)) + f32::from(u8::from(show_pin));
+) -> Option<f32> {
+    let btn_count = 1.0
+        + f32::from(u8::from(show_app_menu))
+        + f32::from(u8::from(show_pin))
+        + f32::from(u8::from(show_presets));
     let reserved = 12.0 + btn_count * control_h_md + (btn_count + 1.0) * 4.0;
-    (sidebar_w - reserved).clamp(44.0, 168.0)
+    let avail = sidebar_w - reserved;
+    (avail >= 44.0).then(|| avail.min(168.0))
 }
 
 /// Returns whether a matching-side windowed `Minimal` sidebar (`needs_controls_header`) has
 /// enough horizontal clearance alongside the corner window controls (`minimal-*-controls`) to
-/// host the missing app-level entries (`☰` on Windows, `⚙ Settings`, and optional `UpdatePill`)
-/// directly inside the `t.titlebar_h` top crown — eliminating the redundant bottom bar.
+/// host the missing app-level entries (`☰` on Windows, `Presets`, `⚙ Settings`, and optional
+/// `UpdatePill`) directly inside the `t.titlebar_h` top crown — eliminating the redundant bottom bar.
 pub(super) fn can_merge_entries_into_controls_header(
     is_macos: bool,
     shell: EffectiveShellConfig,
@@ -75,9 +83,9 @@ pub(super) fn can_merge_entries_into_controls_header(
         return false;
     }
     if is_macos {
-        sidebar_w >= macos_minimal_controls_width(control_h_md) + control_h_md + 12.0
+        sidebar_w >= macos_minimal_controls_width(control_h_md) + 2.0 * control_h_md + 16.0
     } else {
-        sidebar_w >= windows_minimal_controls_width(control_h_md) + 2.0 * control_h_md + 18.0
+        sidebar_w >= windows_minimal_controls_width(control_h_md) + 3.0 * control_h_md + 22.0
     }
 }
 
@@ -157,9 +165,74 @@ fn build_sidebar_settings_button(
     )
 }
 
+fn build_sidebar_presets_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> Div {
+    let loc = m.ui_locale();
+    let presets_slot = m.chrome.probes.anchor_presets.clone();
+    let presets_open = m.overlays.popover == Some(PopoverKind::Presets);
+    let modified = m.app.is_preset_modified();
+    let active_name = m.active_preset_localized_name();
+    let btn = if modal_open {
+        icon_button_disabled(
+            ("sb-presets", usize::from(presets_open)),
+            Icon::Layers,
+            presets_open,
+            t,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    } else {
+        icon_button(
+            ("sb-presets", usize::from(presets_open)),
+            Icon::Layers,
+            presets_open || m.settings().active_preset != "default",
+            t,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(tip(
+            p_str::pill_tooltip(loc, &active_name, modified),
+            m.key_hint("cycle_preset"),
+        ))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_popover(PopoverKind::Presets, w, cx);
+        }))
+    };
+    div()
+        .relative()
+        .flex_none()
+        .child(btn)
+        .when(modified, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(3.))
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(t.accent),
+            )
+        })
+        .child(
+            canvas(
+                move |b, _, _| {
+                    if presets_slot.get().is_none() {
+                        presets_slot.set(Some(b));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+}
+
 /// Renders the unified `t.titlebar_h` top crown for a matching-side windowed `Minimal` sidebar,
-/// co-locating app entries (`☰` on Windows, `⚙ Settings`, optional `UpdatePill`, plus drag area)
-/// in the unoccupied half opposite `render_minimal_window_controls` (`Pin` + OS window controls).
+/// co-locating app entries (`☰` on Windows, `Presets`, `⚙ Settings`, optional `UpdatePill`, plus
+/// drag area) in the unoccupied half opposite `render_minimal_window_controls` (`Pin` + OS window controls).
 pub(super) fn render_minimal_controls_crown(
     model: &Entity<WindowShell>,
     sidebar_w: f32,
@@ -170,11 +243,12 @@ pub(super) fn render_minimal_controls_crown(
     let t = ThemeTokens::of(cx);
     let modal_open = m.has_active_modal();
     let ctrl_h = f32::from(t.control_h_md);
+    let presets_btn = build_sidebar_presets_button(model, m, modal_open, t);
     let settings_btn = build_sidebar_settings_button(model, m, modal_open, t);
 
     if platform::IS_MACOS {
         let left_reserve = macos_minimal_controls_width(ctrl_h) + 2.0;
-        let pill_room = sidebar_w - left_reserve - ctrl_h - 14.0;
+        let pill_room = sidebar_w - left_reserve - 2.0 * ctrl_h - 18.0;
         let update_pill: Option<AnyElement> = (pill_room >= 52.0)
             .then(|| render_update_pill_for(model, m, modal_open, t, "sb", pill_room.min(168.0)))
             .flatten();
@@ -205,11 +279,12 @@ pub(super) fn render_minimal_controls_crown(
             )
             .child(div().flex_1().min_w(px(0.)).h_full())
             .children(update_pill)
+            .child(presets_btn)
             .child(settings_btn)
     } else {
         let right_reserve = windows_minimal_controls_width(ctrl_h) + 4.0;
         let app_menu_btn = build_sidebar_app_menu_button(model, m, modal_open, t);
-        let pill_room = sidebar_w - right_reserve - 2.0 * ctrl_h - 18.0;
+        let pill_room = sidebar_w - right_reserve - 3.0 * ctrl_h - 22.0;
         let update_pill: Option<AnyElement> = (pill_room >= 52.0)
             .then(|| render_update_pill_for(model, m, modal_open, t, "sb", pill_room.min(168.0)))
             .flatten();
@@ -226,6 +301,7 @@ pub(super) fn render_minimal_controls_crown(
             .gap(px(4.))
             .child(app_menu_btn)
             .child(settings_btn)
+            .child(presets_btn)
             .children(update_pill)
             .child(
                 div().relative().flex_1().min_w(px(0.)).h_full().child(
@@ -257,6 +333,7 @@ pub(super) fn render_sidebar_entries(
     let show_app_menu = !platform::IS_MACOS && !floating;
     let show_pin =
         floating || (!m.shell_presentation().docked_titlebar && !m.show_minimal_window_controls());
+    let show_presets = !m.shell_presentation().docked_titlebar;
 
     let app_menu_btn =
         show_app_menu.then(|| build_sidebar_app_menu_button(model, m, modal_open, t));
@@ -265,10 +342,13 @@ pub(super) fn render_sidebar_entries(
         sidebar_w,
         show_app_menu,
         show_pin,
+        show_presets,
         f32::from(t.control_h_md),
     );
-    let update_pill = render_update_pill_for(model, m, modal_open, t, "sb", pill_max_w);
+    let update_pill =
+        pill_max_w.and_then(|max_w| render_update_pill_for(model, m, modal_open, t, "sb", max_w));
 
+    let presets_btn = show_presets.then(|| build_sidebar_presets_button(model, m, modal_open, t));
     let pin_btn = show_pin.then(|| render_pin_button(model, m, "sb-win-pin", modal_open, false, t));
     let settings_btn = build_sidebar_settings_button(model, m, modal_open, t);
 
@@ -304,6 +384,7 @@ pub(super) fn render_sidebar_entries(
                 .flex()
                 .items_center()
                 .gap(px(4.))
+                .children(presets_btn)
                 .children(pin_btn)
                 .child(settings_btn),
         )
@@ -370,31 +451,54 @@ mod tests {
 
     #[test]
     fn update_pill_budget_and_minimal_crown_merge_fit_narrow_and_standard_sidebars() {
-        for width in [160.0_f32, 220.0] {
-            let mac_w = update_pill_width_budget(width, false, true, 28.0);
-            let win_w = update_pill_width_budget(width, true, true, 28.0);
-            assert!((44.0..=168.0).contains(&mac_w));
-            assert!((44.0..=168.0).contains(&win_w));
-            assert!(mac_w > win_w);
-            assert!(mac_w + 12.0 + 2.0 * 28.0 + 12.0 <= width + 0.01);
-            assert!(win_w + 12.0 + 3.0 * 28.0 + 16.0 <= width + 0.01);
-        }
+        // On ultra-narrow 160px Windows sidebar with all 4 buttons (AppMenu, Presets, Pin, Settings),
+        // the optional update pill yields cleanly (`None`) instead of clipping any action button.
+        assert_eq!(
+            update_pill_width_budget(160.0, true, true, true, 28.0),
+            None
+        );
+        let mac_narrow = update_pill_width_budget(160.0, false, true, true, 28.0)
+            .expect("macOS 160px sidebar fits 3 buttons + update pill");
+        assert!((44.0..=168.0).contains(&mac_narrow));
+        assert!(mac_narrow + 12.0 + 3.0 * 28.0 + 16.0 <= 160.0 + 0.01);
+
+        let mac_std = update_pill_width_budget(220.0, false, true, true, 28.0).unwrap();
+        let win_std = update_pill_width_budget(220.0, true, true, true, 28.0).unwrap();
+        assert!((44.0..=168.0).contains(&mac_std));
+        assert!((44.0..=168.0).contains(&win_std));
+        assert!(mac_std > win_std);
+        assert!(mac_std + 12.0 + 3.0 * 28.0 + 16.0 <= 220.0 + 0.01);
+        assert!(win_std + 12.0 + 4.0 * 28.0 + 20.0 <= 220.0 + 0.01);
 
         let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
-        // Windows right sidebar merges into top crown at >= 245px (1.0x) / >= 275px (1.35x),
-        // falling back cleanly without overlapping `minimal-win-controls` on ultra-narrow 180px.
+        // Windows right sidebar merges into top crown at >= 281px (1.0x) / >= 321px (1.35x),
+        // falling back cleanly to the bottom strip on narrower widths without colliding with
+        // `minimal-win-controls`.
         assert!(!can_merge_entries_into_controls_header(
-            false, minimal, true, 180.0, 28.0
+            false, minimal, true, 220.0, 28.0
         ));
-        assert!(can_merge_entries_into_controls_header(
+        assert!(!can_merge_entries_into_controls_header(
             false, minimal, true, 280.0, 28.0
         ));
         assert!(can_merge_entries_into_controls_header(
-            false, minimal, true, 280.0, 38.0
+            false, minimal, true, 288.0, 28.0
         ));
-        // macOS left sidebar merges into top crown even at narrow widths.
+        assert!(!can_merge_entries_into_controls_header(
+            false, minimal, true, 288.0, 38.0
+        ));
+        assert!(can_merge_entries_into_controls_header(
+            false, minimal, true, 324.0, 38.0
+        ));
+        // macOS left sidebar merges into top crown at >= 176px (1.0x) / >= 206px (1.35x)
+        // (both well below MIN_DIRECTORY_WIDTH = 220px).
+        assert!(!can_merge_entries_into_controls_header(
+            true, minimal, true, 160.0, 28.0
+        ));
         assert!(can_merge_entries_into_controls_header(
             true, minimal, true, 180.0, 28.0
+        ));
+        assert!(can_merge_entries_into_controls_header(
+            true, minimal, true, 220.0, 38.0
         ));
         // Opposite-side sidebars (`needs_controls_header = false`) keep their entry strip.
         assert!(!can_merge_entries_into_controls_header(

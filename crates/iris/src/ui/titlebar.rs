@@ -32,8 +32,9 @@ use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::kit::{icon, icon_button, icon_button_disabled, tip};
 use super::nav::ListCursor;
-use super::state::SettingsTab;
-use super::strings::{actions::action_title, chrome};
+use super::popover::presets::render_preset_icon;
+use super::state::{PopoverKind, SettingsTab};
+use super::strings::{actions::action_title, chrome, presets as p_str};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform;
@@ -132,6 +133,8 @@ pub(super) fn render_titlebar(
     let mut pin_btn =
         Some(render_pin_button(model, m, "win-pin", modal_open, false, t).into_any_element());
     let update_pill = render_update_pill(model, m, modal_open, t);
+    let compact_preset = win_w / t.ui_scale.max(1.0) < 680.;
+    let preset_pill = render_preset_pill(model, m, modal_open, compact_preset, t);
 
     let hide_dividers = m.hide_shell_dividers();
     let bar = div()
@@ -167,6 +170,7 @@ pub(super) fn render_titlebar(
             .gap(px(4.))
             .pr(px(10.))
             .children(update_pill)
+            .child(preset_pill)
             .children(right_tool_elements);
 
         bar.child(
@@ -198,6 +202,7 @@ pub(super) fn render_titlebar(
             .gap(px(4.))
             .pr(px(4.))
             .children(update_pill)
+            .child(preset_pill)
             .children(right_tool_elements);
 
         bar.child(
@@ -956,6 +961,128 @@ fn render_update_pill(
     t: ThemeTokens,
 ) -> Option<AnyElement> {
     render_update_pill_for(model, m, modal_open, t, "win", 168.)
+}
+
+fn render_preset_pill(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    compact: bool,
+    t: ThemeTokens,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let active_id = m.settings().active_preset.as_str();
+    let active_preset = m.app.find_preset(active_id);
+    let label = m.active_preset_localized_name();
+    let modified = m.app.is_preset_modified();
+    let open = m.overlays.popover == Some(PopoverKind::Presets);
+    let non_default = active_id != "default";
+    let icon_el = active_preset.as_ref().map_or_else(
+        || {
+            icon(
+                Icon::Layers,
+                12.,
+                if open || non_default {
+                    t.accent
+                } else {
+                    t.text_dim
+                },
+            )
+            .into_any_element()
+        },
+        |p| {
+            render_preset_icon(
+                &p.origin,
+                12.,
+                if open || non_default {
+                    t.accent
+                } else {
+                    t.text_dim
+                },
+            )
+        },
+    );
+    let tooltip_text = p_str::pill_tooltip(loc, &label, modified);
+    let cycle_hint = m.key_hint("cycle_preset");
+    let slot = m.chrome.probes.anchor_presets.clone();
+    let interactive = !modal_open;
+
+    let scale = t.ui_scale.max(1.0);
+    let pill = div()
+        .id(("win-preset-pill", usize::from(open)))
+        .flex_shrink()
+        .min_w(px(0.))
+        .max_w(px(if compact {
+            (52. * scale).round()
+        } else {
+            (148. * scale).round()
+        }))
+        .h(px((f32::from(t.control_h_sm) - 2.).max(22.)))
+        .px(px(if compact { 6. } else { 7. }))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(if open {
+            t.accent
+        } else if non_default || modified {
+            t.line_strong
+        } else {
+            t.line
+        })
+        .bg(if open { t.selected } else { t.panel })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .when(modal_open, |d| d.opacity(0.45).cursor_default())
+        .when(interactive, |d| {
+            d.cursor_pointer()
+                .tooltip(tip(tooltip_text, cycle_hint))
+                .hover(move |s| s.bg(t.hover).border_color(t.accent))
+                .active(move |s| s.bg(t.selected))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_popover(PopoverKind::Presets, w, cx);
+                }))
+        })
+        .child(icon_el)
+        .when(!compact, |d| {
+            d.child(
+                div()
+                    .min_w(px(0.))
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .text_size(t.text_sm)
+                    .text_color(if open || non_default {
+                        t.text
+                    } else {
+                        t.text_muted
+                    })
+                    .child(label),
+            )
+        })
+        .when(modified, |d| {
+            d.child(div().size(px(5.)).flex_none().rounded_full().bg(t.accent))
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_size(t.text_xs)
+                .text_color(if open { t.accent } else { t.text_faint })
+                .child("▾"),
+        );
+
+    div()
+        .relative()
+        .flex_shrink()
+        .min_w(px(0.))
+        .child(pill)
+        .child(
+            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+                .size_full(),
+        )
+        .into_any_element()
 }
 
 pub(in crate::ui) fn render_update_pill_for(

@@ -10,6 +10,7 @@ mod plugin_diagnostics;
 mod plugin_directory;
 mod plugin_github;
 mod plugins;
+mod presets;
 mod shortcuts;
 mod tracks;
 mod updates;

@@ -8,6 +8,7 @@ mod catalog_ops;
 mod debug;
 mod playback_ops;
 mod plugin_ops;
+mod presets_ops;
 mod workbench_ops;
 
 use std::time::Instant;
@@ -32,6 +33,7 @@ use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchControlle
 pub use catalog_ops::MediaOpenCommit;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
+pub use presets_ops::{PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome};
 pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
 
 /// Unified headless application model for a single player window.
@@ -71,8 +73,13 @@ impl AppModel<Session> {
             Vec::new(),
             now,
         );
+        let startup_sidebar_mode = workbench
+            .startup_preset_transition
+            .as_ref()
+            .and_then(|t| t.sidebar_mode)
+            .unwrap_or(SidebarMode::Files);
         let catalog = CatalogController::load(
-            SidebarMode::Files,
+            startup_sidebar_mode,
             workbench.settings.sort_by,
             workbench.settings.sort_order,
             now,
@@ -223,10 +230,11 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
-    /// Applies restored startup settings, audio output device, volume, and remembered speed
-    /// onto the underlying playback session.
+    /// Applies restored startup settings, audio output device, volume, remembered speed,
+    /// and any cold-startup preset transition (`speed` / `aspect`) onto the playback session.
     pub fn apply_startup_session_settings(&mut self) {
         let settings = self.workbench.settings.clone();
+        let startup_tr = self.workbench.startup_preset_transition.take();
         let session = self.playback.session_mut();
         session.apply_settings(&settings);
         if settings.audio_device != "auto" && !settings.audio_device.is_empty() {
@@ -235,10 +243,15 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(vol) = settings.volume {
             let _ = session.execute(Command::SetVolume(vol));
         }
-        if settings.remember_speed
+        if let Some(speed) = startup_tr.as_ref().and_then(|t| t.speed) {
+            let _ = session.execute(Command::SetSpeed(speed));
+        } else if settings.remember_speed
             && let Some(speed) = settings.speed
         {
             let _ = session.execute(Command::SetSpeed(speed));
+        }
+        if let Some(aspect) = startup_tr.as_ref().and_then(|t| t.aspect) {
+            let _ = session.execute(Command::SetAspect(aspect));
         }
     }
 
