@@ -49,5 +49,17 @@
       "title": "观影统计设置",
       "context_menu": false
     }
+  ],
+  "presets": [
+    {
+      "id": "hud_review",
+      "name": "观影计时 HUD 模式",
+      "description": "展开插件侧栏并自动启用视口矢量波形 HUD，退出预设时自动还原",
+      "icon": "layers",
+      "layout": {
+        "directory_open": true,
+        "sidebar_mode": "plugins"
+      }
+    }
   ]
 }

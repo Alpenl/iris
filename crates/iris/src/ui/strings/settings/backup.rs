@@ -10,8 +10,8 @@ pub(in crate::ui) const fn backup_section_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn backup_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "便携导出或导入设置、快捷键与常驻书签（严格排除凭据库、插件密钥与观看历史）",
-        "Export or restore settings, shortcuts, and pinned bookmarks (strictly excludes credentials, plugin secrets, and watch history)",
+        "便携导出或导入设置、自定义预设、快捷键与常驻书签（严格排除凭据库、插件密钥与观看历史）",
+        "Export or restore settings, custom presets, shortcuts, and pinned bookmarks (strictly excludes credentials, plugin secrets, and watch history)",
     )
 }
 
@@ -41,13 +41,13 @@ pub(in crate::ui) const fn confirm_restore_warning(
 ) -> &'static str {
     if include_bookmarks {
         loc.pick(
-            "再次点击将覆盖当前的设置、快捷键与常驻书签",
-            "Click again to overwrite your current settings, shortcuts, and bookmarks",
+            "再次点击将覆盖当前的设置、自定义预设、快捷键与常驻书签",
+            "Click again to overwrite your current settings, custom presets, shortcuts, and bookmarks",
         )
     } else {
         loc.pick(
-            "再次点击将覆盖当前的设置与快捷键（保留现有书签）",
-            "Click again to overwrite your current settings and shortcuts (existing bookmarks kept)",
+            "再次点击将覆盖当前的设置、自定义预设与快捷键（保留现有书签）",
+            "Click again to overwrite your current settings, custom presets, and shortcuts (existing bookmarks kept)",
         )
     }
 }
@@ -89,6 +89,12 @@ pub(in crate::ui) fn restored_summary_toast(loc: UiLocale, summary: &BackupSumma
             UiLocale::En => format!("keymap ({n} override(s))"),
         });
     }
+    if let Some(n) = summary.preset_count {
+        parts.push(match loc {
+            UiLocale::ZhHans => format!("{n} 个自定义预设"),
+            UiLocale::En => format!("{n} custom preset(s)"),
+        });
+    }
     if let Some(n) = summary.bookmark_count {
         parts.push(match loc {
             UiLocale::ZhHans => format!("{n} 个书签"),
@@ -128,6 +134,9 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
             .to_owned(),
         BackupError::InvalidKeymap(_) => loc
             .pick("备份中的快捷键配置无效", "Invalid keymap section in backup")
+            .to_owned(),
+        BackupError::InvalidPresets(_) => loc
+            .pick("备份中的预设内容无效", "Invalid presets section in backup")
             .to_owned(),
         BackupError::InvalidBookmarks(_) => loc
             .pick(

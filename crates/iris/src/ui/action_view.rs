@@ -10,11 +10,11 @@ use iris_core::library::Kind;
 
 use super::WindowShell;
 use super::actions::{
-    CycleAspect, CycleWindowSize, ExitFullscreen, FitImage, JumpToTime, OpenCommandPalette,
-    OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, RefreshDirectory, RotateCcw, RotateCw,
-    TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
-    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleSearch, ToggleVFlip,
-    TriggerPluginCommand, ZoomIn, ZoomOut,
+    ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
+    JumpToTime, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
+    RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
+    ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
+    ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
@@ -144,6 +144,32 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         self.invoke_plugin_command(&act.plugin_id, &act.command_id, window, cx);
+    }
+
+    pub(super) fn cycle_preset_action(
+        &mut self,
+        _: &CyclePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        self.overlays.close_menus();
+        self.cycle_preset(window, cx);
+    }
+
+    pub(super) fn activate_preset_action(
+        &mut self,
+        act: &ActivatePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        self.overlays.close_menus();
+        self.activate_preset(&act.id, Some(window), cx);
     }
 
     pub(super) fn toggle_always_on_top(

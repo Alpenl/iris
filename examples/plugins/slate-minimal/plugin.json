@@ -51,5 +51,19 @@
       "fit_window_to_video": true,
       "dock_margin": 0.0
     }
-  }
+  },
+  "presets": [
+    {
+      "id": "focus",
+      "name": "石板无框观影",
+      "description": "启用石板极简无边框主题，收起侧栏并自动贴合视频窗口比例",
+      "icon": "layers",
+      "theme": "self",
+      "layout": {
+        "chrome_style": "minimal",
+        "fit_window_to_video": "on",
+        "directory_open": false
+      }
+    }
+  ]
 }

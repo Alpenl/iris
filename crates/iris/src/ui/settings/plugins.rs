@@ -23,6 +23,7 @@ use super::super::kit::{
 };
 use super::super::state::{AppearanceView, BuiltinDialog, PluginsView, SettingsTab, settings_keys};
 use super::super::strings::chrome::capability_label;
+use super::super::strings::presets as p_str;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::assets::Icon;
@@ -567,7 +568,7 @@ fn render_plugin_detail(
         .when(f.failed, |d| {
             d.child(render_failure_banner(model, &f, diag_open, loc, t))
         })
-        .when_some(render_contributions(model, &f, loc, t, cx), |d, el| {
+        .when_some(render_contributions(model, m, &f, loc, t, cx), |d, el| {
             d.child(el)
         })
         .when_some(updates, |d, el| d.child(el))
@@ -788,6 +789,7 @@ fn render_failure_banner(
 
 fn render_contributions(
     model: &Entity<WindowShell>,
+    m: &WindowShell,
     f: &PluginFacts<'_>,
     loc: UiLocale,
     t: ThemeTokens,
@@ -859,6 +861,47 @@ fn render_contributions(
         ));
     }
 
+    let active_presets = m.plugins().presets_for_plugin(&f.info.id);
+    let preset_count = if enabled {
+        active_presets.len()
+    } else {
+        f.manifest.map_or(0, |mf| mf.presets.len())
+    };
+    if preset_count > 0 {
+        let action = (enabled && !active_presets.is_empty()).then(|| {
+            let active_id = m.settings().active_preset.as_str();
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(4.))
+                .children(active_presets.into_iter().enumerate().map(|(pi, preset)| {
+                    let is_active = preset.id == active_id;
+                    let target_id = preset.id.clone();
+                    chip_button(
+                        SharedString::from(format!("plugin-detail-preset-{pi}")),
+                        preset.name,
+                        is_active,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.close_settings_panel();
+                        this.focus.focus(w);
+                        this.activate_preset(&target_id, Some(w), cx);
+                        this.touch_dock_if_visible(cx);
+                    }))
+                }))
+                .into_any_element()
+        });
+        rows.push(contribution_row(
+            p_str::plugin_contrib_presets_title(loc),
+            p_str::plugin_contrib_presets_desc(loc, preset_count, enabled),
+            action,
+            rows.is_empty(),
+            t,
+        ));
+    }
+
     let commands = f.manifest.map_or(0, |mf| mf.commands.len());
     if commands > 0 {
         let plugin_filter = f.name.clone();
@@ -912,13 +955,15 @@ fn contribution_row(
 ) -> AnyElement {
     hbetween(10.)
         .w_full()
+        .flex_wrap()
+        .gap_y(px(6.))
         .px(px(10.))
         .py(px(8.))
         .when(!first, |d| d.border_t_1().border_color(t.line))
         .child(
             vstack(2.)
                 .flex_1()
-                .min_w(px(0.))
+                .min_w(px(160.))
                 .child(div().text_size(t.text_sm).text_color(t.text).child(title))
                 .child(
                     div()

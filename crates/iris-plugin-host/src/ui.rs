@@ -23,8 +23,8 @@ use iris_api::v2::{
     source::{PlaybackSnapshot, SourceDescriptor},
 };
 use iris_api::{
-    CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec, StatusBadge,
-    ToolbarButton, UiThemeSpec,
+    CommandSpec, OverlayNode, PluginModal, PresetSpec, SidebarPanel, SourceProviderSpec,
+    StatusBadge, ToolbarButton, UiThemeSpec,
 };
 use iris_core::player::PlaybackSnapshotInput;
 pub use overlay_rt::ThumbnailReceiver;
@@ -425,9 +425,43 @@ impl WindowSession {
     }
 
     /// Dispatches a user-initiated interactive event (`Command`, clicked `Action`,
-    /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard`.
+    /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard` / `ActivatePreset`.
     pub fn send_user_event(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
         Self::sent(Some(plugin), self.client.send_user_event(plugin, event))
+    }
+
+    /// Dispatches `HostEvent::PresetActivated` exclusively to the owning plugin.
+    /// Pure declarative plugins without `plugin.wasm` are silently skipped.
+    pub fn send_preset_activated(&self, plugin: &str, preset_id: &str) -> PollReport {
+        if self
+            .binding(plugin)
+            .is_none_or(|b| b.manifest.entry.is_none())
+        {
+            return PollReport::default();
+        }
+        self.send_to(
+            plugin,
+            HostEvent::PresetActivated {
+                preset_id: preset_id.to_owned(),
+            },
+        )
+    }
+
+    /// Dispatches `HostEvent::PresetDeactivated` exclusively to the owning plugin.
+    /// Pure declarative plugins without `plugin.wasm` are silently skipped.
+    pub fn send_preset_deactivated(&self, plugin: &str, preset_id: &str) -> PollReport {
+        if self
+            .binding(plugin)
+            .is_none_or(|b| b.manifest.entry.is_none())
+        {
+            return PollReport::default();
+        }
+        self.send_to(
+            plugin,
+            HostEvent::PresetDeactivated {
+                preset_id: preset_id.to_owned(),
+            },
+        )
     }
 
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
@@ -570,6 +604,32 @@ impl WindowSession {
                         .iter()
                         .map(move |c| (p.id.as_str(), b.manifest.name.as_str(), c))
                 })
+            })
+            .collect()
+    }
+
+    /// Lists all active presets contributed by enabled plugins (runtime `SetPresets` overrides
+    /// static `Manifest.presets`; declarative-only packages work without `plugin.wasm`).
+    pub fn presets(&self) -> Vec<(&str, &str, &PresetSpec)> {
+        self.catalog
+            .plugins
+            .iter()
+            .filter(|p| self.enabled(&p.id))
+            .flat_map(|p| {
+                let plugin_name = p
+                    .binding
+                    .as_ref()
+                    .map_or(p.id.as_str(), |b| b.manifest.name.as_str());
+                let slice: &[PresetSpec] = if let Some(slot) = self.slots.get(&p.id) {
+                    slot.presets()
+                } else if let Some(binding) = p.binding.as_ref() {
+                    &binding.manifest.presets
+                } else {
+                    &[]
+                };
+                slice
+                    .iter()
+                    .map(move |spec| (p.id.as_str(), plugin_name, spec))
             })
             .collect()
     }

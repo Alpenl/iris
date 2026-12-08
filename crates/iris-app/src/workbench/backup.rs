@@ -20,6 +20,7 @@ pub struct BackupImportOutcome {
     pub workbench: WorkbenchDomainChanges,
     pub settings_changed: bool,
     pub bookmarks_changed: bool,
+    pub presets_changed: bool,
 }
 
 impl WorkbenchController {
@@ -30,12 +31,14 @@ impl WorkbenchController {
         selection: BackupSelection,
         bookmarks: &[PinnedBookmark],
     ) -> Result<String, BackupError> {
+        let custom_presets = self.presets.custom_presets();
         let bundle = export_profile_bundle(
             app_version,
             selection,
-            &self.settings,
+            self.preset_rt.baseline(),
             &self.keymap,
             bookmarks,
+            &custom_presets,
         )?;
         serialize_profile_bundle(&bundle)
     }
@@ -58,8 +61,9 @@ impl WorkbenchController {
         let want_settings = selection.settings && parsed.settings.is_some();
         let want_keymap = selection.keymap && parsed.keymap.is_some();
         let want_bookmarks = selection.bookmarks && parsed.bookmarks.is_some();
+        let want_presets = selection.presets && parsed.presets.is_some();
 
-        if !(want_settings || want_keymap || want_bookmarks) {
+        if !(want_settings || want_keymap || want_bookmarks || want_presets) {
             return Err(BackupError::EmptyBundle);
         }
 
@@ -74,6 +78,9 @@ impl WorkbenchController {
         if want_bookmarks && locations.is_write_blocked() {
             blocked.push("locations.json");
         }
+        if want_presets && self.presets.is_write_blocked() {
+            blocked.push("presets.json");
+        }
         if !blocked.is_empty() {
             return Err(BackupError::WriteBlocked(blocked));
         }
@@ -81,6 +88,7 @@ impl WorkbenchController {
         let next_settings = parsed.settings.filter(|_| want_settings);
         let next_keymap = parsed.keymap.filter(|_| want_keymap);
         let next_bookmarks = parsed.bookmarks.filter(|_| want_bookmarks);
+        let next_presets = parsed.presets.filter(|_| want_presets);
 
         // Persist ALL targeted stores BEFORE committing any in-memory mutation.
         // If a later write fails, roll back earlier writes best-effort so neither
@@ -102,7 +110,7 @@ impl WorkbenchController {
                 Err(err) => {
                     if settings_written
                         && let Some(ref path) = self.settings_path
-                        && let Err(rb_err) = self.settings.save_to(path)
+                        && let Err(rb_err) = self.preset_rt.baseline().save_to(path)
                     {
                         log::warn!(
                             "rolling back settings.conf after keymap write failure failed: {rb_err}"
@@ -127,7 +135,7 @@ impl WorkbenchController {
                 Err(io_err) => {
                     if settings_written
                         && let Some(ref path) = self.settings_path
-                        && let Err(rb_err) = self.settings.save_to(path)
+                        && let Err(rb_err) = self.preset_rt.baseline().save_to(path)
                     {
                         log::warn!(
                             "rolling back settings.conf after bookmarks write failure failed: {rb_err}"
@@ -141,15 +149,43 @@ impl WorkbenchController {
             }
         }
 
+        let mut staged_presets: Option<(iris_core::preset::PresetManager, usize)> = None;
+        if let Some(incoming_presets) = next_presets {
+            let mut candidate = self.presets.clone();
+            match candidate.replace_custom_presets(incoming_presets) {
+                Ok(count) => staged_presets = Some((candidate, count)),
+                Err(err) => {
+                    if settings_written
+                        && let Some(ref path) = self.settings_path
+                        && let Err(rb_err) = self.preset_rt.baseline().save_to(path)
+                    {
+                        log::warn!(
+                            "rolling back settings.conf after presets write failure failed: {rb_err}"
+                        );
+                    }
+                    if staged_keymap.is_some() {
+                        self.keymap.save();
+                    }
+                    if staged_locations.is_some() {
+                        let _ = locations.replace_bookmarks(locations.bookmarks.clone());
+                    }
+                    return Err(BackupError::Io(err));
+                }
+            }
+        }
+
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top;
         let mut changes = WorkbenchDomainChanges::empty();
         let mut summary = BackupSummary::default();
         let mut settings_changed = false;
         let mut bookmarks_changed = false;
+        let mut presets_changed = false;
 
         if let Some(s) = next_settings {
             self.settings = s;
+            self.preset_rt.reset_baseline_from_import(&self.settings);
+            self.pending_startup_preset = None;
             summary.has_settings = true;
             settings_changed = true;
             changes.changed = true;
@@ -177,11 +213,19 @@ impl WorkbenchController {
             changes.changed = true;
         }
 
+        if let Some((mgr, count)) = staged_presets {
+            self.presets = mgr;
+            summary.preset_count = Some(count);
+            presets_changed = true;
+            changes.changed = true;
+        }
+
         Ok(BackupImportOutcome {
             summary,
             workbench: changes,
             settings_changed,
             bookmarks_changed,
+            presets_changed,
         })
     }
 }

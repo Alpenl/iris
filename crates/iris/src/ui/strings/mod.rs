@@ -4,4 +4,5 @@
 pub(crate) mod actions;
 pub(crate) mod chrome;
 pub(in crate::ui) mod errors;
+pub(in crate::ui) mod presets;
 pub(in crate::ui) mod settings;

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
 use crate::keymap::{Keymap, KeymapScheme};
+use crate::preset::{WorkspacePreset, validate_custom_presets_list};
 use crate::settings::Settings;
 
 /// Current portable configuration backup schema version.
@@ -32,6 +33,7 @@ pub struct BackupSelection {
     pub settings: bool,
     pub keymap: bool,
     pub bookmarks: bool,
+    pub presets: bool,
 }
 
 impl Default for BackupSelection {
@@ -40,6 +42,7 @@ impl Default for BackupSelection {
             settings: true,
             keymap: true,
             bookmarks: false,
+            presets: true,
         }
     }
 }
@@ -50,11 +53,12 @@ impl BackupSelection {
             settings: true,
             keymap: true,
             bookmarks: true,
+            presets: true,
         }
     }
 
     pub const fn any(&self) -> bool {
-        self.settings || self.keymap || self.bookmarks
+        self.settings || self.keymap || self.bookmarks || self.presets
     }
 }
 
@@ -79,11 +83,16 @@ pub struct BackupSections {
     pub keymap_json: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bookmarks: Option<Vec<PinnedBookmark>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presets: Option<Vec<WorkspacePreset>>,
 }
 
 impl BackupSections {
     pub fn is_empty(&self) -> bool {
-        self.settings_conf.is_none() && self.keymap_json.is_none() && self.bookmarks.is_none()
+        self.settings_conf.is_none()
+            && self.keymap_json.is_none()
+            && self.bookmarks.is_none()
+            && self.presets.is_none()
     }
 }
 
@@ -93,6 +102,7 @@ pub struct BackupSummary {
     pub has_settings: bool,
     pub keymap_override_count: Option<usize>,
     pub bookmark_count: Option<usize>,
+    pub preset_count: Option<usize>,
 }
 
 impl BackupSummary {
@@ -100,6 +110,7 @@ impl BackupSummary {
         usize::from(self.has_settings)
             + usize::from(self.keymap_override_count.is_some())
             + usize::from(self.bookmark_count.is_some())
+            + usize::from(self.preset_count.is_some())
     }
 }
 
@@ -110,6 +121,7 @@ pub struct ValidatedBundle {
     pub settings: Option<Settings>,
     pub keymap: Option<(KeymapScheme, BTreeMap<String, String>)>,
     pub bookmarks: Option<Vec<PinnedBookmark>>,
+    pub presets: Option<Vec<WorkspacePreset>>,
     pub summary: BackupSummary,
 }
 
@@ -123,6 +135,7 @@ pub enum BackupError {
     InvalidSettings(String),
     InvalidKeymap(String),
     InvalidBookmarks(String),
+    InvalidPresets(String),
     WriteBlocked(Vec<&'static str>),
     Io(String),
 }
@@ -139,6 +152,7 @@ impl fmt::Display for BackupError {
             Self::InvalidSettings(msg) => write!(f, "invalid settings section: {msg}"),
             Self::InvalidKeymap(msg) => write!(f, "invalid keymap section: {msg}"),
             Self::InvalidBookmarks(msg) => write!(f, "invalid bookmarks section: {msg}"),
+            Self::InvalidPresets(msg) => write!(f, "invalid presets section: {msg}"),
             Self::WriteBlocked(files) => {
                 write!(f, "config files are write-blocked: {}", files.join(", "))
             }
@@ -176,6 +190,7 @@ pub fn export_profile_bundle(
     baseline_settings: &Settings,
     keymap: &Keymap,
     bookmarks: &[PinnedBookmark],
+    custom_presets: &[WorkspacePreset],
 ) -> Result<ProfileBundle, BackupError> {
     if !selection.any() {
         return Err(BackupError::EmptyBundle);
@@ -210,10 +225,22 @@ pub fn export_profile_bundle(
         None
     };
 
+    let exported_presets = if selection.presets {
+        let list: Vec<WorkspacePreset> = custom_presets
+            .iter()
+            .filter(|p| p.is_custom())
+            .cloned()
+            .collect();
+        Some(list)
+    } else {
+        None
+    };
+
     let sections = BackupSections {
         settings_conf,
         keymap_json,
         bookmarks: exported_bookmarks,
+        presets: exported_presets,
     };
     if sections.is_empty() {
         return Err(BackupError::EmptyBundle);
@@ -334,10 +361,18 @@ pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupErro
         None => None,
     };
 
+    let presets = match &bundle.sections.presets {
+        Some(list) => {
+            Some(validate_custom_presets_list(list.clone()).map_err(BackupError::InvalidPresets)?)
+        }
+        None => None,
+    };
+
     let summary = BackupSummary {
         has_settings: settings.is_some(),
         keymap_override_count: keymap.as_ref().map(|(_, ovr)| ovr.len()),
         bookmark_count: bookmarks.as_ref().map(Vec::len),
+        preset_count: presets.as_ref().map(Vec::len),
     };
 
     Ok(ValidatedBundle {
@@ -345,6 +380,7 @@ pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupErro
         settings,
         keymap,
         bookmarks,
+        presets,
         summary,
     })
 }
@@ -391,13 +427,14 @@ mod tests {
             },
         ];
 
-        // Default selection omits bookmarks.
+        // Default selection omits bookmarks and includes custom presets.
         let bundle = export_profile_bundle(
             "0.0.11",
             BackupSelection::default(),
             &settings,
             &keymap,
             &bookmarks,
+            &[],
         )
         .expect("export default");
         assert_eq!(bundle.schema_version, BACKUP_SCHEMA_VERSION);
@@ -410,7 +447,8 @@ mod tests {
         assert!(parsed.settings.as_ref().unwrap().screenshot_dir.is_empty());
         assert_eq!(parsed.summary.keymap_override_count, Some(1));
         assert_eq!(parsed.summary.bookmark_count, None);
-        assert_eq!(parsed.summary.section_count(), 2);
+        assert_eq!(parsed.summary.preset_count, Some(0));
+        assert_eq!(parsed.summary.section_count(), 3);
 
         // Full selection includes only non-private bookmarks.
         let full = export_profile_bundle(
@@ -419,12 +457,14 @@ mod tests {
             &settings,
             &keymap,
             &bookmarks,
+            &[],
         )
         .expect("export all");
         let full_json = serialize_profile_bundle(&full).expect("serialize full");
         let full_parsed = inspect_backup_bundle(full_json.as_bytes()).expect("inspect full");
         assert_eq!(full_parsed.summary.bookmark_count, Some(1));
-        assert_eq!(full_parsed.summary.section_count(), 3);
+        assert_eq!(full_parsed.summary.preset_count, Some(0));
+        assert_eq!(full_parsed.summary.section_count(), 4);
         assert_eq!(full_parsed.bookmarks.as_ref().unwrap()[0].id, "bm-1");
     }
 

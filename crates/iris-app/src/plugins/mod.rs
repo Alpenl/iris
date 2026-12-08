@@ -12,6 +12,7 @@ mod github;
 mod lifecycle;
 mod modal;
 mod ports;
+mod presets;
 mod sources;
 mod thumbnails;
 
@@ -115,6 +116,7 @@ pub struct PluginController {
     window: WindowSession,
     last_tick: Instant,
     deferred: Vec<(String, String)>,
+    deferred_preset_activation: Option<(String, String)>,
     browse: BrowseState,
     stream: StreamPlaybackState,
     consent: HostConsentState,
@@ -150,6 +152,7 @@ impl PluginController {
                 window,
                 last_tick: now,
                 deferred,
+                deferred_preset_activation: None,
                 browse: BrowseState::default(),
                 stream: StreamPlaybackState::default(),
                 consent: HostConsentState::default(),
@@ -222,6 +225,21 @@ impl PluginController {
 
     pub fn commands(&self) -> Vec<(&str, &str, &CommandSpec)> {
         self.window.commands()
+    }
+
+    /// Returns all sanitized, capability-enforced workspace presets contributed by enabled plugins.
+    pub fn plugin_presets(&self) -> Vec<iris_core::preset::WorkspacePreset> {
+        presets::plugin_presets_as_workspace(&self.window)
+    }
+
+    /// Raw manifest/runtime preset specifications contributed by `plugin_id` (if enabled).
+    pub fn presets_for_plugin(&self, plugin_id: &str) -> Vec<iris_api::PresetSpec> {
+        self.window
+            .presets()
+            .into_iter()
+            .filter(|(pid, _, _)| *pid == plugin_id)
+            .map(|(_, _, spec)| spec.clone())
+            .collect()
     }
 
     pub fn url_resolvers(&self, url: Option<&str>) -> Vec<(String, String)> {

@@ -8,6 +8,7 @@ mod catalog_ops;
 mod debug;
 mod playback_ops;
 mod plugin_ops;
+mod presets_ops;
 mod workbench_ops;
 
 use std::time::Instant;
@@ -32,6 +33,7 @@ use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchControlle
 pub use catalog_ops::MediaOpenCommit;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
+pub use presets_ops::{PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome};
 pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
 
 /// Unified headless application model for a single player window.

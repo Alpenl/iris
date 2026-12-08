@@ -296,6 +296,32 @@ pub(in crate::ui) fn render_host_consent(
             body = body.child(net_box);
         }
 
+        if !review.manifest.presets.is_empty() {
+            let mut preset_box = vstack(4.)
+                .w_full()
+                .min_w(px(0.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(t.line)
+                .child(section_label(
+                    super::super::strings::presets::consent_presets_heading(loc),
+                    t,
+                ));
+            for preset in &review.manifest.presets {
+                let summary = match preset
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(desc) => format!("• {} — {desc}", preset.name),
+                    None => format!("• {}", preset.name),
+                };
+                preset_box = preset_box.child(line(summary));
+            }
+            body = body.child(preset_box);
+        }
+
         if let Some(previous) = &review.previous {
             let review_id = review.id;
             let replace_line = match loc {

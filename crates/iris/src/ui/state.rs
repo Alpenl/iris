@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use gpui::{RenderImage, ScrollHandle, SharedString, UniformListScrollHandle};
 use iris_core::keymap::{ActionCategory, ConflictTarget};
+use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
 use super::chrome::DirectoryPopup;
@@ -96,6 +97,7 @@ pub(crate) enum PopoverKind {
     More,
     PluginOverflow,
     Variants,
+    Presets,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -120,6 +122,7 @@ pub(crate) enum GeneralView {
 pub(crate) enum AppearanceView {
     ThemeFonts,
     LayoutOverlays,
+    Presets,
 }
 
 /// Sub-page of Settings -> Playback.
@@ -153,6 +156,7 @@ pub(crate) enum ShortcutFilter {
     All,
     Modified,
     Category(ActionCategory),
+    Presets,
     Plugins,
 }
 
@@ -182,6 +186,12 @@ pub(crate) enum BuiltinDialog {
         plugin_id: String,
         plugin_name: String,
         keep_data: bool,
+    },
+    SavePreset {
+        scope: PresetCaptureScope,
+    },
+    EditPreset {
+        id: String,
     },
 }
 

@@ -269,6 +269,9 @@ impl PluginController {
         if dirty.theme {
             out.domain.theme_changed = true;
         }
+        if dirty.presets {
+            out.domain.presets_changed = true;
+        }
         if dirty.sources {
             out.merge(self.reconcile_active_source(ctx.active_source));
             if !ctx.active_source.is_local() {
@@ -457,6 +460,12 @@ impl PluginController {
             }
             ActionKind::CopyToClipboard { text } => {
                 out.effects.push(PluginSideEffect::CopyToClipboard { text });
+            }
+            ActionKind::ActivatePreset { preset_id } => {
+                out.effects.push(PluginSideEffect::ActivatePluginPreset {
+                    plugin_id: pid,
+                    preset_id,
+                });
             }
             ActionKind::RefreshSource { source_id } => {
                 out.effects.push(PluginSideEffect::RefreshSource {

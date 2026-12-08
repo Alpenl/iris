@@ -1460,3 +1460,160 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     assert!(loading_gen.is_some());
     assert_eq!(np_update, Some(None));
 }
+
+#[test]
+fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_baseline_revert() {
+    use iris_core::preset::{PresetCaptureScope, plugin_preset_id};
+    use iris_core::settings::Side;
+    use std::io::Write;
+
+    let dir = TempAppDir::new("presets-e2e");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+
+    // Build a declarative + theme Bilibili-style preset package installed into the host.
+    let bili_manifest = serde_json::json!({
+        "id": "community.bilibili",
+        "name": "哔哩哔哩",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "name": "B站暗粉",
+            "accent": "#FB7299",
+            "preferred_chrome_style": "floating"
+        },
+        "presets": [{
+            "id": "bilibili_mode",
+            "name": "B站模式",
+            "description": "暗粉主题 · 右侧边栏 · 自动连播",
+            "icon": "layers",
+            "layout": {
+                "theme": "self",
+                "chrome_style": "floating",
+                "directory_side": "right",
+                "directory_open": true
+            },
+            "playback": {
+                "on_eof": "next",
+                "seek_step": 5.0
+            }
+        }]
+    });
+    let mut pkg_bytes = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut pkg_bytes));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(bili_manifest.to_string().as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    let pkg_path = dir.join("bilibili.irisplugin");
+    std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    // Establish personal baseline settings.
+    let _ = app.workbench_mut().set_seek_step(10.0);
+    let _ = app.workbench_mut().set_directory_side(Side::Left);
+    let _ = app.set_on_eof(OnEof::Pause);
+    let _ = app.set_chrome_style(ChromeStylePreference::Standard);
+
+    // Install & approve the Bilibili preset plugin.
+    let _ = app.review_plugin_package(pkg_path);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !app.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.plugins().has_host_consent());
+    let _ = app.approve_host_consent();
+    let bili_preset_id = plugin_preset_id("community.bilibili", "bilibili_mode");
+    while app.find_preset(&bili_preset_id).is_none() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        app.all_presets().iter().any(|p| p.id == bili_preset_id),
+        "plugin preset must appear in unified catalog"
+    );
+
+    // Switch into B站模式 -> applies theme, chrome_style, right sidebar, on_eof=Next, seek_step=5s.
+    let sw = app
+        .switch_preset(&bili_preset_id, Some((1280., 800.)), now)
+        .expect("switch to plugin preset");
+    assert_eq!(sw.active_preset_id, bili_preset_id);
+    assert_eq!(app.settings().theme_id, "plugin:community.bilibili");
+    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Floating);
+    assert_eq!(app.settings().directory_side, Side::Right);
+    assert!(app.settings().directory_open);
+    assert_eq!(app.settings().on_eof, OnEof::Next);
+    assert_eq!(app.settings().seek_step, 5.0);
+    assert!(!app.is_preset_modified());
+    // Personal baseline remains untouched!
+    assert_eq!(app.workbench().baseline_settings().theme_id, "graphite");
+    assert_eq!(app.workbench().baseline_settings().seek_step, 10.0);
+
+    // Disabling the plugin auto-falls back active plugin preset cleanly to `"default"`.
+    let _ = app.toggle_plugin_enabled("community.bilibili", false, now);
+    while app.find_preset(&bili_preset_id).is_some() && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let fallback = app
+        .reconcile_plugin_presets(Some((1280., 800.)), now)
+        .expect("orphaned plugin preset must fallback");
+    assert_eq!(fallback.active_preset_id, "default");
+    assert_eq!(app.settings().theme_id, "graphite");
+    assert_eq!(app.settings().directory_side, Side::Left);
+    assert_eq!(app.settings().on_eof, OnEof::Pause);
+    assert_eq!(app.settings().seek_step, 10.0);
+
+    // Save custom preset, tweak, update, rename, duplicate, and delete cleanly.
+    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
+    let saved = app
+        .save_current_as_preset(
+            "我的双行影院".into(),
+            "日常双行布局".into(),
+            PresetCaptureScope::default(),
+            "自定义预设",
+            Some((1280., 800.)),
+            now,
+        )
+        .expect("save custom preset");
+    assert_eq!(app.settings().active_preset, saved.saved_id);
+    assert!(!app.is_preset_modified());
+
+    let _ = app.workbench_mut().set_seek_step(15.0);
+    assert!(app.is_preset_modified());
+    assert!(
+        app.update_preset_from_current(
+            &saved.saved_id,
+            PresetCaptureScope::default(),
+            Some((1280., 800.)),
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(!app.is_preset_modified());
+
+    assert!(
+        app.rename_custom_preset(&saved.saved_id, "双行观影", "已更新说明")
+            .unwrap()
+    );
+    assert_eq!(app.find_preset(&saved.saved_id).unwrap().name, "双行观影");
+
+    // `ResetAppearance` resets active preset back to `"default"`.
+    let _ = app.reset_appearance(now);
+    assert_eq!(app.settings().active_preset, "default");
+
+    let del = app
+        .delete_custom_preset(&saved.saved_id, Some((1280., 800.)), now)
+        .unwrap()
+        .expect("delete custom");
+    assert_eq!(del.deleted_id, saved.saved_id);
+    assert!(app.find_preset(&saved.saved_id).is_none());
+}

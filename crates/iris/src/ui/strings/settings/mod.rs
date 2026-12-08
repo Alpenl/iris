@@ -54,6 +54,7 @@ pub(in crate::ui) const fn appearance_view_label(
     match view {
         AppearanceView::ThemeFonts => loc.pick("主题与字体", "Theme & Fonts"),
         AppearanceView::LayoutOverlays => loc.pick("布局与悬浮层", "Layout & Overlays"),
+        AppearanceView::Presets => loc.pick("工作区预设", "Presets"),
     }
 }
 
@@ -173,6 +174,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "OSD 提示位置与自动隐藏延迟",
         title_en: "OSD Position & Auto-Hide Delay",
         keywords: "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::Presets)),
+        title_zh: "工作区预设与插件模式（保存 / 切换 / 管理）",
+        title_en: "Workspace Presets & Plugin Modes (Save / Switch / Manage)",
+        keywords: "预设 工作区 模式 场景 保存 切换 沉浸 极简 精听 小窗 插件 preset workspace mode save switch cinema minimal study compact plugin",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -779,7 +787,11 @@ mod tests {
                 "missing search target for {view:?}"
             );
         }
-        for view in [AppearanceView::ThemeFonts, AppearanceView::LayoutOverlays] {
+        for view in [
+            AppearanceView::ThemeFonts,
+            AppearanceView::LayoutOverlays,
+            AppearanceView::Presets,
+        ] {
             let zh = appearance_view_label(UiLocale::ZhHans, view);
             let en = appearance_view_label(UiLocale::En, view);
             assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));

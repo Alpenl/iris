@@ -46,6 +46,7 @@ pub struct PluginDomainChanges {
     pub catalog_changed: bool,
     pub favorites_changed: bool,
     pub theme_changed: bool,
+    pub presets_changed: bool,
     pub modal_changed: bool,
     pub consent_changed: bool,
     pub close_overlays: bool,
@@ -66,6 +67,7 @@ impl PluginDomainChanges {
             catalog_changed: self.catalog_changed || other.catalog_changed,
             favorites_changed: self.favorites_changed || other.favorites_changed,
             theme_changed: self.theme_changed || other.theme_changed,
+            presets_changed: self.presets_changed || other.presets_changed,
             modal_changed: self.modal_changed || other.modal_changed,
             consent_changed: self.consent_changed || other.consent_changed,
             close_overlays: self.close_overlays || other.close_overlays,
@@ -97,6 +99,10 @@ pub enum PluginSideEffect {
     },
     CopyToClipboard {
         text: String,
+    },
+    ActivatePluginPreset {
+        plugin_id: String,
+        preset_id: Option<String>,
     },
     SetAlwaysOnTop {
         enabled: bool,

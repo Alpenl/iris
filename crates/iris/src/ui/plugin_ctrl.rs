@@ -386,7 +386,40 @@ impl WindowShell {
                 PluginSideEffect::ResetThumbnails => {
                     self.plugin_ui.thumbnails.reset();
                 }
+                PluginSideEffect::ActivatePluginPreset {
+                    plugin_id,
+                    preset_id,
+                } => {
+                    let win_size = self.current_window_size_for_preset(window.as_deref());
+                    if let Some(switch_out) = self.app.apply_plugin_preset_request(
+                        &plugin_id,
+                        preset_id.as_deref(),
+                        win_size,
+                        now,
+                    ) {
+                        let loc = self.ui_locale();
+                        let name = self
+                            .app
+                            .find_preset(&switch_out.active_preset_id)
+                            .map(|p| super::strings::presets::preset_display_name(loc, &p))
+                            .unwrap_or_else(|| switch_out.active_preset_name.clone());
+                        self.apply_preset_switch_outcome(
+                            switch_out,
+                            window.as_deref_mut(),
+                            cx,
+                            Some(super::strings::presets::switched_toast(loc, &name)),
+                        );
+                        dirty = true;
+                    }
+                }
             }
+        }
+        if outcome.dirty_slots.presets
+            || outcome.status_changed
+            || d.uninstalled_changed
+            || d.presets_changed
+        {
+            self.reconcile_plugin_presets(window.as_deref_mut(), cx);
         }
         if outcome.status_changed
             || outcome.dirty_slots.sidebar
@@ -587,39 +620,14 @@ impl WindowShell {
         self.apply_plugin_outcome(out, Some(window), cx);
     }
 
-    pub(super) fn toggle_plugin_enabled(
+    pub(super) fn clear_plugin_sidebar_runtime(
         &mut self,
         id: &str,
-        enabled: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !enabled {
-            self.text_inputs.clear_plugin_sidebar_fields(id);
-            self.evict_plugin_inline_svgs(id, None, cx);
-            if self
-                .plugin_ui
-                .active_slider_drag
-                .as_deref()
-                .and_then(sidebar_slider_drag_owner)
-                == Some(id)
-            {
-                self.plugin_ui.active_slider_drag = None;
-            }
-        }
-        let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
-        self.apply_plugin_outcome(out, None, cx);
-        self.apply_workbench_changes(wb, None, cx);
-        self.notify_ui(cx);
-    }
-
-    pub(super) fn uninstall_plugin(&mut self, id: &str, keep_data: bool, cx: &mut Context<Self>) {
-        let (rejected, out, wb) = self.app.uninstall_plugin(id, keep_data, Instant::now());
-        if rejected {
-            self.apply_plugin_outcome(out, None, cx);
-            return;
-        }
         self.text_inputs.clear_plugin_sidebar_fields(id);
-        self.evict_plugin_inline_svgs(id, None, cx);
+        self.evict_plugin_inline_svgs(id, window, cx);
         if self
             .plugin_ui
             .active_slider_drag
@@ -629,11 +637,37 @@ impl WindowShell {
         {
             self.plugin_ui.active_slider_drag = None;
         }
+    }
+
+    pub(super) fn toggle_plugin_enabled(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !enabled {
+            self.clear_plugin_sidebar_runtime(id, None, cx);
+        }
+        let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
+        self.apply_plugin_outcome(out, None, cx);
+        self.apply_workbench_changes(wb, None, cx);
+        self.reconcile_plugin_presets(None, cx);
+        self.notify_ui(cx);
+    }
+
+    pub(super) fn uninstall_plugin(&mut self, id: &str, keep_data: bool, cx: &mut Context<Self>) {
+        let (rejected, out, wb) = self.app.uninstall_plugin(id, keep_data, Instant::now());
+        if rejected {
+            self.apply_plugin_outcome(out, None, cx);
+            return;
+        }
+        self.clear_plugin_sidebar_runtime(id, None, cx);
         if self.overlays.plugin_detail.as_deref() == Some(id) {
             self.overlays.plugin_detail = None;
         }
         self.apply_plugin_outcome(out, None, cx);
         self.apply_workbench_changes(wb, None, cx);
+        self.reconcile_plugin_presets(None, cx);
         self.notify_ui(cx);
     }
 
@@ -642,6 +676,7 @@ impl WindowShell {
         self.plugin_ui.active_slider_drag = None;
         self.clear_all_inline_svgs(None, cx);
         self.apply_plugin_outcome(out, None, cx);
+        self.reconcile_plugin_presets(None, cx);
         self.text_inputs
             .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
         let detail_missing = self

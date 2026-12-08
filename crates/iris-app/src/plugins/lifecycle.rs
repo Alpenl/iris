@@ -250,12 +250,62 @@ impl PluginController {
         self.run_deferred_commands_ref(&mut ctx, now)
     }
 
+    pub fn send_preset_activated<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        plugin_id: &str,
+        preset_id: &str,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        if self.window.is_ready(plugin_id) {
+            self.deferred_preset_activation = None;
+            let report = self.window.send_preset_activated(plugin_id, preset_id);
+            self.apply_poll_report_ref(&mut ctx, report, now)
+        } else {
+            self.deferred_preset_activation = Some((plugin_id.to_owned(), preset_id.to_owned()));
+            PluginBatchOutcome::default()
+        }
+    }
+
+    pub fn send_preset_deactivated<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        plugin_id: &str,
+        preset_id: &str,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        if self
+            .deferred_preset_activation
+            .as_ref()
+            .is_some_and(|(p, id)| p == plugin_id && id == preset_id)
+        {
+            self.deferred_preset_activation = None;
+            return PluginBatchOutcome::default();
+        }
+        let report = self.window.send_preset_deactivated(plugin_id, preset_id);
+        self.apply_poll_report_ref(&mut ctx, report, now)
+    }
+
     pub(super) fn run_deferred_commands_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
+        if let Some((plugin, preset_id)) = self.deferred_preset_activation.take() {
+            if self.window.is_ready(&plugin) {
+                let report = self.window.send_preset_activated(&plugin, &preset_id);
+                out.merge(self.apply_poll_report_ref(ctx, report, now));
+            } else if self
+                .window
+                .list()
+                .iter()
+                .find(|p| p.id == plugin)
+                .is_none_or(|p| p.enabled && !matches!(p.status, PluginStatus::Failed(_)))
+            {
+                self.deferred_preset_activation = Some((plugin, preset_id));
+            }
+        }
         let pending = std::mem::take(&mut self.deferred);
         for (plugin, command) in pending {
             if self.window.is_ready(&plugin) {

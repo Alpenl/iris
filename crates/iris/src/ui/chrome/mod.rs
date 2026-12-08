@@ -19,8 +19,9 @@ use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 use self::geometry::{
-    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, WindowCycleInput,
-    WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect, WindowSnapshotInput,
+    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
+    WindowCycleInput, WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect,
+    WindowSnapshotInput,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
@@ -191,6 +192,7 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) anchor_presets: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sidebar_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_titlebar_app_menu: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -212,6 +214,7 @@ impl LayoutProbes {
         self.anchor_more.set(None);
         self.anchor_variants.set(None);
         self.anchor_plugin_overflow.set(None);
+        self.anchor_presets.set(None);
         self.anchor_settings.set(None);
         self.anchor_sidebar_toggle.set(None);
         self.anchor_titlebar_app_menu.set(None);
@@ -226,6 +229,7 @@ impl LayoutProbes {
             PopoverKind::More => self.anchor_more.get(),
             PopoverKind::Variants => self.anchor_variants.get(),
             PopoverKind::PluginOverflow => self.anchor_plugin_overflow.get(),
+            PopoverKind::Presets => self.anchor_presets.get(),
         }
     }
 }
@@ -453,10 +457,10 @@ impl WindowShell {
     ) {
         self.overlays.toggle_popover(kind);
         self.reconcile_input_focus(window, cx);
-        if self.overlays.popover.is_some() {
-            self.reveal_dock(cx);
-        } else {
-            self.touch_dock_if_visible(cx);
+        match self.overlays.popover {
+            Some(PopoverKind::Presets) => self.wake_cursor(cx),
+            Some(_) => self.reveal_dock(cx),
+            None => self.touch_dock_if_visible(cx),
         }
         self.notify_ui(cx);
     }
@@ -606,6 +610,53 @@ impl WindowShell {
         .detach();
     }
 
+    pub(in crate::ui) fn apply_preset_window_resize(
+        &mut self,
+        desired: (f32, f32),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !desired.0.is_finite() || !desired.1.is_finite() || desired.0 < 480. || desired.1 < 300.
+        {
+            return;
+        }
+        let Some(window) = window else {
+            let window_handle = self.window_handle;
+            cx.spawn(async move |this, cx| {
+                let _ = window_handle.update(cx, |_, window, app| {
+                    let _ = this.update(app, |this, cx| {
+                        this.apply_preset_window_resize(desired, Some(window), cx);
+                    });
+                });
+            })
+            .detach();
+            return;
+        };
+        let fs = window.is_fullscreen();
+        let max = !fs
+            && (platform::is_window_maximized(window)
+                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let input = PresetResizeInput {
+            desired,
+            fullscreen: fs,
+            maximized: max,
+            bounds: bounds_to_window_rect(window.bounds()),
+            raw_display: active_display_work_bounds(window, cx),
+            fit_enabled: self.effective_shell_config().fit_window_to_video,
+            active_video: self.active_video_with_key(),
+            chrome_insets: self.fit_chrome_insets(cx),
+        };
+        let plan = self
+            .chrome
+            .geometry
+            .plan_preset_resize(input, Instant::now());
+        if let Some(lock) = plan.aspect_lock {
+            platform::sync_window_aspect_lock(window, lock);
+        }
+        if let Some(target) = plan.schedule_bounds {
+            self.schedule_set_window_bounds(window, target, cx);
+        }
+    }
     pub(super) fn record_windowed_display(&mut self, window: &Window, cx: &App) {
         self.chrome.geometry.record_windowed_display(
             window.is_fullscreen(),

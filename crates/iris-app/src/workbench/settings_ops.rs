@@ -73,17 +73,10 @@ impl WorkbenchController {
     }
 
     /// Resets all appearance fields (`theme_id`, `chrome_style`, `osd_anchor`, `always_on_top`,
-    /// `ui_font_scale`, `ui_font`, `mono_font`) back to Graphite defaults and persists `settings.conf`.
+    /// `ui_font_scale`, `ui_font`, `mono_font`) back to Graphite defaults, resets `active_preset`
+    /// to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
-        apply_appearance_reset_defaults(&mut self.settings);
-        self.save_settings();
-        WorkbenchDomainChanges {
-            changed: true,
-            theme_changed: true,
-            layout_changed: true,
-            always_on_top_changed: Some(false),
-            ..WorkbenchDomainChanges::empty()
-        }
+        self.finish_appearance_reset()
     }
 
     pub fn step_ui_font_scale(&mut self, delta: f32) -> WorkbenchDomainChanges {
@@ -391,7 +384,7 @@ impl WorkbenchController {
             false
         };
         if changed {
-            self.save_settings();
+            self.save_settings_with_forced_plugin(id);
         }
     }
 

@@ -41,6 +41,7 @@ actions!(
         OpenCommandPalette,
         ToggleAlwaysOnTop,
         ToggleInfo,
+        CyclePreset,
         TakeScreenshot,
         CycleAspect,
         ToggleSubs,
@@ -97,6 +98,12 @@ pub(super) struct TriggerPluginCommand {
     pub(super) command_id: String,
 }
 
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = iris, no_json)]
+pub(super) struct ActivatePreset {
+    pub(super) id: String,
+}
+
 fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ctx: &'static str) {
     if key.is_empty() {
         return;
@@ -131,6 +138,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "open_palette" => KeyBinding::new(key, OpenCommandPalette, Some(ctx)),
         "toggle_always_on_top" => KeyBinding::new(key, ToggleAlwaysOnTop, Some(ctx)),
         "toggle_info" => KeyBinding::new(key, ToggleInfo, Some(ctx)),
+        "cycle_preset" => KeyBinding::new(key, CyclePreset, Some(ctx)),
         "take_screenshot" => KeyBinding::new(key, TakeScreenshot, Some(ctx)),
         "cycle_aspect" => KeyBinding::new(key, CycleAspect, Some(ctx)),
         "toggle_subs" => KeyBinding::new(key, ToggleSubs, Some(ctx)),
@@ -270,6 +278,22 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
         }
     }
 
+    for (preset_id, key) in keymap.preset_bindings() {
+        if keymap::reserved_shortcut(key).is_none()
+            && let Some(binding) = keymap::gpui_binding(key)
+            && gpui::Keystroke::parse(&binding).is_ok()
+            && let Some(ctx) = keymap::effective_gpui_context("Workspace", key)
+        {
+            bindings.push(KeyBinding::new(
+                &binding,
+                ActivatePreset {
+                    id: preset_id.to_string(),
+                },
+                Some(with_sidebar_nav_firewall(ctx, key)),
+            ));
+        }
+    }
+
     bindings
 }
 
@@ -323,6 +347,7 @@ impl WindowShell {
             "open_palette" => self.open_command_palette(&OpenCommandPalette, window, cx),
             "toggle_always_on_top" => self.toggle_always_on_top(&ToggleAlwaysOnTop, window, cx),
             "toggle_info" => self.toggle_info(&ToggleInfo, window, cx),
+            "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
             "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
             "cycle_aspect" => self.cycle_aspect(&CycleAspect, window, cx),
             "toggle_fullscreen" => self.toggle_fullscreen(&ToggleFullscreen, window, cx),
@@ -371,6 +396,18 @@ impl WindowShell {
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => cx.quit(),
             _ => {
+                if let Some(preset_id) = action_id.strip_prefix("preset:")
+                    && !preset_id.is_empty()
+                {
+                    self.activate_preset_action(
+                        &ActivatePreset {
+                            id: preset_id.to_owned(),
+                        },
+                        window,
+                        cx,
+                    );
+                    return true;
+                }
                 if let Some(rest) = action_id.strip_prefix("plugin:")
                     && let Some((pid, cid)) = rest.split_once(':')
                     && !pid.is_empty()
@@ -414,6 +451,8 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::open_command_palette))
         .on_action(model_listener(model, WindowShell::toggle_always_on_top))
         .on_action(model_listener(model, WindowShell::toggle_info))
+        .on_action(model_listener(model, WindowShell::cycle_preset_action))
+        .on_action(model_listener(model, WindowShell::activate_preset_action))
         .on_action(model_listener(model, WindowShell::take_screenshot))
         .on_action(model_listener(model, WindowShell::cycle_aspect))
         .on_action(model_listener(model, WindowShell::toggle_fullscreen))
@@ -561,6 +600,7 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
 
     let mut view_items = vec![
         MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
+        MenuItem::action(action_title(locale, "cycle_preset"), CyclePreset),
         MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
         MenuItem::separator(),
         MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),

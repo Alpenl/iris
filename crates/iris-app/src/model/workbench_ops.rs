@@ -441,16 +441,29 @@ impl<S: SessionPort> AppModel<S> {
         (playback_out, changes)
     }
 
-    /// Guardrail #3: disables all active `UiTheme` plugins, dismisses plugin modals, clears
-    /// active plugin theme selection, and restores the default Graphite appearance.
+    /// Guardrail #3: exits any active plugin preset, disables all active `UiTheme` plugins,
+    /// dismisses plugin modals, clears active plugin theme selection, and restores the default
+    /// Graphite appearance and `"default"` preset.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
+        let mut plugin_outcome = PluginBatchOutcome::default();
+        if let Some((pid, local_id)) =
+            iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
+        {
+            let pid = pid.to_owned();
+            let local_id = local_id.to_owned();
+            let out = self.with_plugin_ctx(|ctrl, ctx| {
+                ctrl.send_preset_deactivated(ctx, &pid, &local_id, now)
+            });
+            plugin_outcome.merge(out);
+        }
         let plugins = &mut self.plugins;
         let player = self.playback.session_mut();
         let settings = &mut self.workbench.settings;
-        let (cleared_sidebar_plugins, mut plugin_outcome) =
+        let (cleared_sidebar_plugins, reset_out) =
             self.catalog.with_plugin_parts(|store, active_source| {
                 plugins.reset_theme_plugins_and_modals(player, store, settings, active_source, now)
             });
+        plugin_outcome.merge(reset_out);
         self.reconcile_plugin_outcome(&mut plugin_outcome);
         let workbench = self.workbench.reset_appearance();
         ResetAppearanceOutcome {

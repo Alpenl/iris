@@ -427,6 +427,7 @@ impl WindowShell {
         self.chrome.last_titlebar_hidden = init_shell.titlebar == TitlebarMode::Hidden;
         self.chrome.last_shell_sidebar_width = init_shell.sidebar_width;
         self.chrome.startup_synced = true;
+        self.reconcile_plugin_presets(Some(window), cx);
         self.app.rebuild_directory_rows();
         self.sync_favorite_scan_handle();
         self.open_paths_in(initial, Some(window), cx);
@@ -555,7 +556,9 @@ impl WindowShell {
     pub(in crate::ui) fn show_overlay_titlebar(&self) -> bool {
         self.overlay_titlebar_enabled()
             && !self.has_active_modal()
-            && (self.chrome.titlebar_hover || self.app_menu_visible())
+            && (self.chrome.titlebar_hover
+                || self.app_menu_visible()
+                || self.overlays.popover == Some(state::PopoverKind::Presets))
     }
 
     pub(in crate::ui) fn desired_window_title(&self) -> String {

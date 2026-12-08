@@ -166,7 +166,7 @@ impl Package {
             iris_core::bounded_json::decode_exact_with_open_keys(
                 files.get("plugin.json").ok_or(ErrorCode::InvalidArgument)?,
                 MESSAGE_LIMIT,
-                &["theme"],
+                &["theme", "presets"],
             )
             .map_err(super::json_error)?;
         manifest

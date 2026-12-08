@@ -1,0 +1,252 @@
+//! Translates plugin-contributed [`iris_api::PresetSpec`] entries into host
+//! [`iris_core::preset::WorkspacePreset`] items while enforcing `Capability::UiTheme`
+//! and `Capability::MediaSource` boundaries.
+
+use iris_api::v2::{Capability, SidebarTab as ApiSidebarTab};
+use iris_api::{
+    AspectMode as ApiAspectMode, AudioChannelsMode as ApiAudioChannelsMode,
+    AudioEqPreset as ApiAudioEqPreset, DeinterlaceMode as ApiDeinterlaceMode, PresetAssOverride,
+    PresetChromeStyle, PresetFitWindow, PresetLayoutSpec, PresetOnEof, PresetOsdAnchor,
+    PresetPhotoDefault, PresetPlaybackSpec, PresetSide, PresetSpec, PresetThemeSpec,
+};
+use iris_core::catalog::SidebarMode;
+use iris_core::player::AspectMode;
+use iris_core::preset::{
+    LayoutPatch, PlaybackPatch, PresetOrigin, WorkspacePreset, plugin_preset_id, sanitize_preset,
+};
+use iris_core::settings::{
+    AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DeinterlaceMode,
+    FitWindowToVideoPreference, OnEof, OsdAnchor, PhotoDefault, Side,
+};
+use iris_plugin_host::{PluginInfo, WindowSession};
+
+fn map_chrome_style(style: PresetChromeStyle) -> ChromeStylePreference {
+    match style {
+        PresetChromeStyle::Auto => ChromeStylePreference::Auto,
+        PresetChromeStyle::Standard => ChromeStylePreference::Standard,
+        PresetChromeStyle::Floating => ChromeStylePreference::Floating,
+        PresetChromeStyle::DualRow => ChromeStylePreference::DualRow,
+        PresetChromeStyle::Minimal => ChromeStylePreference::Minimal,
+    }
+}
+
+fn map_fit_window(fit: PresetFitWindow) -> FitWindowToVideoPreference {
+    match fit {
+        PresetFitWindow::Auto => FitWindowToVideoPreference::Auto,
+        PresetFitWindow::On => FitWindowToVideoPreference::On,
+        PresetFitWindow::Off => FitWindowToVideoPreference::Off,
+    }
+}
+
+fn map_side(side: PresetSide) -> Side {
+    match side {
+        PresetSide::Left => Side::Left,
+        PresetSide::Right => Side::Right,
+    }
+}
+
+fn map_sidebar_tab(tab: ApiSidebarTab) -> SidebarMode {
+    match tab {
+        ApiSidebarTab::Files => SidebarMode::Files,
+        ApiSidebarTab::Sources => SidebarMode::Sources,
+        ApiSidebarTab::Queue => SidebarMode::Queue,
+        ApiSidebarTab::Plugins => SidebarMode::Plugins,
+    }
+}
+
+fn map_osd_anchor(anchor: PresetOsdAnchor) -> OsdAnchor {
+    match anchor {
+        PresetOsdAnchor::TopCenter => OsdAnchor::TopCenter,
+        PresetOsdAnchor::TopLeft => OsdAnchor::TopLeft,
+        PresetOsdAnchor::TopRight => OsdAnchor::TopRight,
+        PresetOsdAnchor::BottomCenter => OsdAnchor::BottomCenter,
+    }
+}
+
+fn map_on_eof(eof: PresetOnEof) -> OnEof {
+    match eof {
+        PresetOnEof::Pause => OnEof::Pause,
+        PresetOnEof::Next => OnEof::Next,
+        PresetOnEof::Loop => OnEof::Loop,
+    }
+}
+
+fn map_ass_override(mode: PresetAssOverride) -> AssOverride {
+    match mode {
+        PresetAssOverride::No => AssOverride::No,
+        PresetAssOverride::Scale => AssOverride::Scale,
+        PresetAssOverride::Force => AssOverride::Force,
+        PresetAssOverride::Strip => AssOverride::Strip,
+    }
+}
+
+fn map_deinterlace(mode: ApiDeinterlaceMode) -> DeinterlaceMode {
+    match mode {
+        ApiDeinterlaceMode::Auto => DeinterlaceMode::Auto,
+        ApiDeinterlaceMode::Yes => DeinterlaceMode::Yes,
+        ApiDeinterlaceMode::No => DeinterlaceMode::No,
+    }
+}
+
+fn map_audio_channels(mode: ApiAudioChannelsMode) -> AudioChannelsMode {
+    match mode {
+        ApiAudioChannelsMode::AutoSafe => AudioChannelsMode::AutoSafe,
+        ApiAudioChannelsMode::Stereo => AudioChannelsMode::Stereo,
+        ApiAudioChannelsMode::Mono => AudioChannelsMode::Mono,
+    }
+}
+
+fn map_audio_eq(preset: ApiAudioEqPreset) -> AudioEqPreset {
+    match preset {
+        ApiAudioEqPreset::Flat => AudioEqPreset::Flat,
+        ApiAudioEqPreset::Voice => AudioEqPreset::Voice,
+        ApiAudioEqPreset::BassBoost => AudioEqPreset::BassBoost,
+        ApiAudioEqPreset::Cinema => AudioEqPreset::Cinema,
+        ApiAudioEqPreset::LateNight => AudioEqPreset::LateNight,
+    }
+}
+
+fn map_aspect(aspect: ApiAspectMode) -> AspectMode {
+    match aspect {
+        ApiAspectMode::Original => AspectMode::Original,
+        ApiAspectMode::Ratio16x9 => AspectMode::Ratio16x9,
+        ApiAspectMode::Ratio4x3 => AspectMode::Ratio4x3,
+        ApiAspectMode::Ratio21x9 => AspectMode::Ratio21x9,
+        ApiAspectMode::FillCrop => AspectMode::FillCrop,
+    }
+}
+
+fn map_photo_default(mode: PresetPhotoDefault) -> PhotoDefault {
+    match mode {
+        PresetPhotoDefault::Fit => PhotoDefault::Fit,
+        PresetPhotoDefault::Actual => PhotoDefault::Actual,
+    }
+}
+
+fn convert_layout_spec(
+    plugin_id: &str,
+    info: Option<&PluginInfo>,
+    spec: &PresetLayoutSpec,
+) -> LayoutPatch {
+    let theme_id = match &spec.theme {
+        Some(PresetThemeSpec::SelfTheme) => {
+            if info.is_some_and(PluginInfo::has_ui_theme_grant) {
+                Some(format!("plugin:{plugin_id}"))
+            } else {
+                log::warn!(
+                    "plugin preset on `{plugin_id}` requested `theme: self` without Capability::UiTheme; ignoring theme"
+                );
+                None
+            }
+        }
+        Some(PresetThemeSpec::Builtin(id))
+            if iris_api::BUILTIN_THEME_IDS.contains(&id.as_str()) =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    };
+    LayoutPatch {
+        theme_id,
+        chrome_style: spec.chrome_style.map(map_chrome_style),
+        fit_window_to_video: spec.fit_window_to_video.map(map_fit_window),
+        directory_side: spec.directory_side.map(map_side),
+        directory_width: spec.directory_width,
+        directory_open: spec.directory_open,
+        sidebar_mode: spec.sidebar_mode.map(map_sidebar_tab),
+        window_size: spec.window_size.map(|[w, h]| (w, h)),
+        always_on_top: spec.always_on_top,
+        photo_filmstrip: spec.photo_filmstrip,
+        osd_anchor: spec.osd_anchor.map(map_osd_anchor),
+        ui_font_scale: None,
+    }
+}
+
+fn convert_playback_spec(spec: &PresetPlaybackSpec) -> PlaybackPatch {
+    PlaybackPatch {
+        speed: spec.speed,
+        on_eof: spec.on_eof.map(map_on_eof),
+        seek_step: spec.seek_step,
+        sub_scale: spec.sub_scale,
+        sub_pos: spec.sub_pos,
+        sub_font: None,
+        sub_border_size: spec.sub_border_size,
+        sub_shadow_offset: spec.sub_shadow_offset,
+        sub_back_opacity: spec.sub_back_opacity,
+        sub_ass_override: spec.sub_ass_override.map(map_ass_override),
+        deinterlace: spec.deinterlace.map(map_deinterlace),
+        audio_channels: spec.audio_channels.map(map_audio_channels),
+        audio_eq_preset: spec.audio_eq_preset.map(map_audio_eq),
+        volume_boost: spec.volume_boost,
+        audio_pitch_correction: spec.audio_pitch_correction,
+        aspect: spec.aspect.map(map_aspect),
+        photo_default: spec.photo_default.map(map_photo_default),
+        single_click_pause: spec.single_click_pause,
+    }
+}
+
+fn resolve_open_source(
+    window: &WindowSession,
+    plugin_id: &str,
+    info: Option<&PluginInfo>,
+    source_id: Option<&str>,
+) -> Option<(String, String)> {
+    let sid = source_id?.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let has_grant = info.is_some_and(|p| p.has_capability(Capability::MediaSource));
+    if !has_grant {
+        log::warn!(
+            "plugin preset on `{plugin_id}` requested `open_source_id: {sid}` without Capability::MediaSource; ignoring"
+        );
+        return None;
+    }
+    let declared_live = window
+        .media_sources()
+        .iter()
+        .any(|(pid, _, src)| *pid == plugin_id && src.id == sid);
+    let declared_manifest = info
+        .and_then(|p| p.binding.as_ref())
+        .is_some_and(|b| b.manifest.sources.iter().any(|s| s.id == sid));
+    (declared_live || declared_manifest).then(|| (plugin_id.to_owned(), sid.to_owned()))
+}
+
+pub(super) fn convert_plugin_preset(
+    window: &WindowSession,
+    plugin_id: &str,
+    plugin_name: &str,
+    spec: &PresetSpec,
+) -> WorkspacePreset {
+    let info = window.list().iter().find(|p| p.id == plugin_id);
+    let mut preset = WorkspacePreset {
+        id: plugin_preset_id(plugin_id, &spec.id),
+        name: spec.name.clone(),
+        description: spec.description.clone().unwrap_or_default(),
+        origin: PresetOrigin::Plugin {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: plugin_name.to_owned(),
+            icon: spec.icon.clone(),
+        },
+        layout: spec
+            .layout
+            .as_ref()
+            .map(|l| convert_layout_spec(plugin_id, info, l)),
+        playback: spec.playback.as_ref().map(convert_playback_spec),
+        // Plugin presets can NEVER enable/disable other plugins.
+        plugins: None,
+        open_source: resolve_open_source(window, plugin_id, info, spec.open_source_id.as_deref()),
+    };
+    sanitize_preset(&mut preset);
+    preset
+}
+
+/// Converts all active plugin-contributed presets on `window` into sanitized,
+/// capability-enforced [`WorkspacePreset`] items.
+pub(super) fn plugin_presets_as_workspace(window: &WindowSession) -> Vec<WorkspacePreset> {
+    window
+        .presets()
+        .into_iter()
+        .map(|(pid, pname, spec)| convert_plugin_preset(window, pid, pname, spec))
+        .collect()
+}

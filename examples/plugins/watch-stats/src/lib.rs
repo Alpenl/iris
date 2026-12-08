@@ -13,6 +13,7 @@ use iris_plugin_sdk::{
         },
     },
     client::{Host, Init},
+    preset,
     serde_json::Value,
     ui::{
         ModalBuilder, OverlayBuilder, SectionBuilder, SidebarBuilder, StatusBadgeBuilder,
@@ -26,6 +27,7 @@ const MAX_AB_HORIZON_SECS: f64 = 7.0 * 86_400.0;
 const AB_LOOP_WINDOW_SECS: f64 = 15.0;
 const MAX_PACE_SAMPLES: usize = 16;
 const SETTINGS_MODAL_ID: &str = "watch_stats_settings";
+const HUD_PRESET_ID: &str = "hud_review";
 
 #[derive(Default)]
 pub struct Stats {
@@ -49,6 +51,7 @@ struct WindowState {
     snapshot: Option<PlaybackSnapshot>,
     workspace: Option<WorkspaceInfo>,
     hud_enabled: bool,
+    hud_preset_active: bool,
     osd_feedback: bool,
     pace_samples: Vec<f32>,
 }
@@ -61,6 +64,7 @@ impl Default for WindowState {
             snapshot: None,
             workspace: None,
             hud_enabled: false,
+            hud_preset_active: false,
             osd_feedback: true,
             pace_samples: Vec::new(),
         }
@@ -118,6 +122,7 @@ impl WindowState {
             snap,
             self.workspace.as_ref(),
             self.hud_enabled,
+            self.hud_preset_active,
             init,
         )
         .into_command();
@@ -292,6 +297,16 @@ fn handle_window_event(
             Ok(cmds)
         }
         HostEvent::ModalCancel { .. } => Ok(Vec::new()),
+        HostEvent::PresetActivated { preset_id } if preset_id == HUD_PRESET_ID => {
+            state.hud_preset_active = true;
+            state.hud_enabled = true;
+            Ok(state.render_ui(init, true))
+        }
+        HostEvent::PresetDeactivated { preset_id } if preset_id == HUD_PRESET_ID => {
+            state.hud_preset_active = false;
+            state.hud_enabled = false;
+            Ok(state.render_ui(init, true))
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -395,6 +410,18 @@ fn handle_action(
                     "已关闭视口矢量 HUD"
                 },
             ));
+        }
+        "toggle_hud_preset" => {
+            if init.has_feature("presets_v1") {
+                if state.hud_preset_active {
+                    cmds.push(preset::deactivate_preset());
+                } else {
+                    cmds.push(preset::activate_preset(HUD_PRESET_ID));
+                }
+            } else {
+                state.hud_enabled = !state.hud_enabled;
+                sync_overlay = true;
+            }
         }
         "copy_summary" => {
             let summary = format_clipboard_summary(
@@ -573,6 +600,7 @@ fn build_sidebar(
     snapshot: Option<&PlaybackSnapshot>,
     workspace: Option<&WorkspaceInfo>,
     hud_enabled: bool,
+    hud_preset_active: bool,
     init: &Init,
 ) -> SidebarBuilder {
     let status_label = match snapshot {
@@ -751,6 +779,18 @@ fn build_sidebar(
         ]);
 
     let mut util_buttons = Vec::new();
+    if init.has_feature("presets_v1") {
+        util_buttons.push(icon_button_spec(
+            if hud_preset_active {
+                "退出 HUD 模式"
+            } else {
+                "HUD 预设"
+            },
+            "toggle_hud_preset",
+            "layers",
+            hud_preset_active,
+        ));
+    }
     if init.has_feature("clipboard") {
         util_buttons.push(icon_button_spec("复制摘要", "copy_summary", "link", false));
     }
@@ -870,7 +910,7 @@ iris_plugin_sdk::export_typed_plugin!(Stats, |app, event| {
 
 #[cfg(test)]
 mod tests {
-    use super::Stats;
+    use super::{HUD_PRESET_ID, Stats};
     use iris_plugin_sdk::{
         api::{
             MediaKind, OverlayNode, SidebarPanel, Widget,
@@ -940,6 +980,7 @@ mod tests {
                 "workspace_events",
                 "clipboard",
                 "settings_command",
+                "presets_v1",
             ] {
                 features.insert(feat.into());
             }
@@ -1478,5 +1519,69 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn hud_preset_lifecycle_toggles_overlay_and_requests_activation() {
+        let mut host = MockHost::default();
+        let mut stats = Stats::default();
+        let gen0 = Generation {
+            context: Id(1),
+            media: Id(0),
+            seek: Id(0),
+        };
+        let _ = stats.event(init_with_full_features(), &mut host).unwrap();
+        let cmds = stats
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::Action {
+                        id: "toggle_hud_preset".into(),
+                        value: None,
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::ActivatePreset { preset_id: Some(id) } if id == HUD_PRESET_ID
+        )));
+
+        let enter_cmds = stats
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::PresetActivated {
+                        preset_id: HUD_PRESET_ID.into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(enter_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::SetOverlay { nodes } if !nodes.is_empty()
+        )));
+
+        let exit_cmds = stats
+            .event(
+                scoped(
+                    1,
+                    gen0,
+                    HostEvent::PresetDeactivated {
+                        preset_id: HUD_PRESET_ID.into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(exit_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::SetOverlay { nodes } if nodes.is_empty()
+        )));
     }
 }

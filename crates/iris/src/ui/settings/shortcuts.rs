@@ -17,6 +17,7 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, hstack, section_label, vstack,
 };
 use super::super::state::{ShortcutConflictInfo, ShortcutFilter, settings_keys};
+use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
 use crate::assets::Icon;
@@ -120,6 +121,11 @@ fn recording_label(m: &WindowShell, rec: &str) -> String {
     let loc = m.ui_locale();
     if keymap::find_action(rec).is_some() {
         super::super::strings::actions::action_title(loc, rec).to_string()
+    } else if let Some(preset_id) = rec.strip_prefix("preset:") {
+        m.app
+            .find_preset(preset_id)
+            .map(|p| p_str::preset_display_name(loc, &p))
+            .unwrap_or_else(|| rec.to_owned())
     } else if let Some(rest) = rec.strip_prefix("plugin:") {
         m.plugins()
             .commands()
@@ -427,6 +433,11 @@ fn conflict_banner(
                                             .to_string()
                                     }
                                     ConflictTarget::Plugin(pref) => pref.clone(),
+                                    ConflictTarget::Preset(pid) => this
+                                        .app
+                                        .find_preset(pid)
+                                        .map(|p| p_str::preset_display_name(cur, &p))
+                                        .unwrap_or_else(|| pid.clone()),
                                     ConflictTarget::Other(other) => other.clone(),
                                     ConflictTarget::Reserved(_) => String::new(),
                                 };
@@ -538,6 +549,16 @@ pub(super) fn settings_shortcuts(
         .collect();
 
     let all_groups = grouped_actions();
+    let all_preset_rows: Vec<(String, String)> = m
+        .app
+        .all_presets()
+        .into_iter()
+        .map(|p| {
+            let title = p_str::preset_display_name(loc, &p);
+            (format!("preset:{}", p.id), title)
+        })
+        .collect();
+    let has_presets = !all_preset_rows.is_empty();
     let all_plugin_rows: Vec<(String, String)> = m
         .plugins()
         .commands()
@@ -555,12 +576,40 @@ pub(super) fn settings_shortcuts(
         .flat_map(|(_, entries)| entries.iter())
         .filter(|entry| m.keymap().is_overridden(entry.id))
         .count()
+        + all_preset_rows
+            .iter()
+            .filter(|(id, _)| m.keymap().is_overridden(id))
+            .count()
         + all_plugin_rows
             .iter()
             .filter(|(id, _)| m.keymap().is_overridden(id))
             .count();
 
-    let plugin_rows: Vec<(String, String)> = if matches!(cur_filter, ShortcutFilter::Category(_)) {
+    let preset_rows: Vec<(String, String)> = if matches!(
+        cur_filter,
+        ShortcutFilter::Category(_) | ShortcutFilter::Plugins
+    ) {
+        Vec::new()
+    } else {
+        all_preset_rows
+            .into_iter()
+            .filter(|(id, title)| {
+                (cur_filter != ShortcutFilter::Modified || m.keymap().is_overridden(id))
+                    && matches_shortcut_filter(
+                        &filter_tokens,
+                        id,
+                        title,
+                        p_str::PRESET_SHORTCUT_KEYWORDS,
+                        &m.keymap().effective_key(id),
+                    )
+            })
+            .collect()
+    };
+
+    let plugin_rows: Vec<(String, String)> = if matches!(
+        cur_filter,
+        ShortcutFilter::Category(_) | ShortcutFilter::Presets
+    ) {
         Vec::new()
     } else {
         all_plugin_rows
@@ -644,6 +693,23 @@ pub(super) fn settings_shortcuts(
                 this.notify_ui(cx);
             }))
         }))
+        .when(has_presets, |d| {
+            d.child(
+                chip_button(
+                    "sc-filter-presets",
+                    p_str::preset_shortcut_filter_chip(loc),
+                    cur_filter == ShortcutFilter::Presets,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.overlays.shortcut_filter = ShortcutFilter::Presets;
+                    this.text_inputs.active_form_key = None;
+                    this.focus.focus(w);
+                    this.overlays.reset_settings_scroll();
+                    this.notify_ui(cx);
+                })),
+            )
+        })
         .when(has_plugins, |d| {
             d.child(
                 chip_button(
@@ -665,8 +731,10 @@ pub(super) fn settings_shortcuts(
     let category_sections: Vec<_> = all_groups
         .into_iter()
         .filter_map(|(cat, entries)| {
-            if cur_filter == ShortcutFilter::Plugins
-                || matches!(cur_filter, ShortcutFilter::Category(c) if c != cat)
+            if matches!(
+                cur_filter,
+                ShortcutFilter::Plugins | ShortcutFilter::Presets
+            ) || matches!(cur_filter, ShortcutFilter::Category(c) if c != cat)
             {
                 return None;
             }
@@ -707,7 +775,8 @@ pub(super) fn settings_shortcuts(
             )
         })
         .collect();
-    let no_matches = category_sections.is_empty() && plugin_rows.is_empty();
+    let no_matches =
+        category_sections.is_empty() && preset_rows.is_empty() && plugin_rows.is_empty();
 
     let filter_bar = hstack(6.)
         .w_full()
@@ -764,6 +833,17 @@ pub(super) fn settings_shortcuts(
             )
         })
         .children(category_sections)
+        .when(!preset_rows.is_empty(), |d| {
+            d.child(
+                rows_section(p_str::preset_shortcuts_section(loc), t)
+                    .pt(px(4.))
+                    .children(
+                        preset_rows
+                            .into_iter()
+                            .map(custom_row(p_str::preset_shortcut_badge(loc))),
+                    ),
+            )
+        })
         .when(!plugin_rows.is_empty(), |d| {
             d.child(
                 rows_section(s_ws::plugin_shortcuts_section(loc), t)
