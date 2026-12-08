@@ -6,6 +6,21 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.23] — 2026-12-08
+
+### Added
+- **Workspace Presets Switcher & Plugin Presets API (`presets_v1`, PR #185)**:
+  - Added built-in workspace presets alongside declarative and dynamic plugin-provided presets (`presets_v1`), backed by a reversible personal-baseline runtime that snapshots user layout/theme/chrome preferences before entering a preset, keeps direct user edits synced cleanly, and restores the personal baseline on exit or when a plugin preset is disabled/uninstalled.
+  - Added a `PopoverModel`-backed `Presets` switcher popover, Minimal-mode crown entry, Settings controls, Command Palette commands, hotkeys, and full config/profile backup, reset, and cold-startup integration.
+  - Enforced capability checks (`ui_theme` for theme-binding presets, `media_source` for `open_source` presets) across manifest validation, dynamic registration, and activation, with atomic preset activation and rollback-safe theme switching.
+
+### CI & Tooling
+- **Plan B CI Optimization for `macos-15-intel` (PR #186)**:
+  - Fast-pathed `macos (macos-15-intel)` on `pull_request` via a ~5s `ubuntu-24.04` job (preserving check-name parity for branch protection) while retaining native Intel macOS runtime verification on `main`, `workflow_dispatch`, and scheduled runs.
+  - Slimmed native `macos-15-intel` `main` runs with a minimal Rust toolchain, dedicated `iris-cargo-intel-v1` debug cache, and targeted runtime tests (`cargo test` + `run-plugin-v2-ci.py`), keeping macOS `x86_64` release builds unchanged.
+
+---
+
 ## [v0.0.22] — 2026-12-08
 
 ### Changed
