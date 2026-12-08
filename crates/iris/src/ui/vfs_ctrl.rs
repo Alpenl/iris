@@ -84,6 +84,21 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
     }
 
+    pub(super) fn toggle_current_location_bookmark(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .catalog()
+            .current_location_bookmark_id()
+            .map(str::to_owned)
+        {
+            self.app.remove_bookmark(&id);
+            self.notify_ui(cx);
+            let loc = self.ui_locale();
+            self.show_toast(loc.pick("已移除常驻书签", "Bookmark removed"), cx);
+        } else {
+            self.pin_current_location(cx);
+        }
+    }
+
     pub(super) fn pin_current_location(&mut self, cx: &mut Context<Self>) {
         match self.app.pin_current_location() {
             Ok(bm) => {

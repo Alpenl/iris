@@ -240,12 +240,11 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
 
 fn supports_clear_button(kind: &TextFieldKind) -> bool {
     match kind {
-        TextFieldKind::Palette => true,
+        TextFieldKind::Palette | TextFieldKind::Search => true,
         TextFieldKind::Form { key, .. } => matches!(
             key.as_str(),
             settings_keys::GLOBAL_SEARCH | settings_keys::PLUGIN_DIR_SEARCH | "url"
         ),
-        TextFieldKind::Search => false,
     }
 }
 
@@ -403,6 +402,11 @@ pub(in crate::ui) fn render_text_field(
 
     let drag_target = (slot_id, form_key_for_layout.clone());
     let drag_target_click = drag_target.clone();
+    let min_field_h = match &spec.kind {
+        TextFieldKind::Search | TextFieldKind::Palette => t.control_h_sm,
+        TextFieldKind::Form { key, .. } if settings_keys::is_transient(key) => t.control_h_sm,
+        TextFieldKind::Form { .. } => t.control_h_md,
+    };
     let kind_click = spec.kind.clone();
     let kind_clear = spec.kind.clone();
     let kind_key = spec.kind;
@@ -590,7 +594,7 @@ pub(in crate::ui) fn render_text_field(
                     TextFieldKind::Search => {
                         this.text_inputs.search_input.clear();
                         this.text_inputs.search_focus.focus(w);
-                        on_slot_edited(this, ActiveSlot::Search, cx);
+                        this.clear_directory_search(cx);
                     }
                     TextFieldKind::Palette => {
                         this.text_inputs.palette_input.clear();
@@ -611,14 +615,16 @@ pub(in crate::ui) fn render_text_field(
             .child(icon(Icon::Close, 11., t.text_dim))
     });
 
-    let field_h = px(f32::from(spec.height).max(f32::from(t.control_h_md)));
+    let field_h = px(f32::from(spec.height).max(f32::from(min_field_h)));
+    let accent_ring =
+        focused && !(slot_id == ActiveSlot::Search && shell.catalog_ui.dir_focus_index.is_some());
     let mut el = div()
         .id(spec.id)
         .relative()
         .h(field_h)
         .w_full()
         .min_w(px(0.))
-        .px(px(9.))
+        .px(px(8.))
         .flex()
         .items_center()
         .gap(px(6.))
@@ -627,17 +633,22 @@ pub(in crate::ui) fn render_text_field(
             d.rounded(t.radius_md)
                 .bg(t.window_bg)
                 .border_1()
-                .border_color(if focused { t.accent } else { t.line_strong })
-                .hover(|s| s.border_color(if focused { t.accent } else { t.text_faint }))
+                .border_color(if accent_ring { t.accent } else { t.line_strong })
+                .hover(|s| s.border_color(if accent_ring { t.accent } else { t.text_faint }))
         })
         .when_some(spec.leading_icon, |d, g| {
-            d.child(icon(g, 14., if focused { t.accent } else { t.text_dim }))
+            d.child(icon(
+                g,
+                13.,
+                if accent_ring { t.accent } else { t.text_dim },
+            ))
         })
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
             let layout = click_layout.borrow().clone();
             let _ = weak_click.update(cx, |this, cx| {
                 let slot = match &kind_click {
                     TextFieldKind::Search => {
+                        this.catalog_ui.dir_focus_index = None;
                         this.text_inputs.search_focus.focus(w);
                         ActiveSlot::Search
                     }

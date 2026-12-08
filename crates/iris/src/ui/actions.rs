@@ -175,6 +175,27 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
     out.push(b);
 }
 
+fn is_sidebar_nav_reserved_key(canonical_key: &str) -> bool {
+    matches!(
+        canonical_key,
+        "up" | "down" | "home" | "end" | "enter" | "backspace" | "delete" | "[" | "]" | "/"
+    )
+}
+
+fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
+    if !is_sidebar_nav_reserved_key(canonical_key) {
+        return ctx;
+    }
+    match ctx {
+        "Workspace && !TextInput && !Modal" => "Workspace && !TextInput && !Modal && !SidebarNav",
+        "Viewport" => "Viewport && !SidebarNav",
+        "Viewport && media == video" => "Viewport && media == video && !SidebarNav",
+        "Viewport && media == image" => "Viewport && media == image && !SidebarNav",
+        "Viewport && media == audio" => "Viewport && media == audio && !SidebarNav",
+        _ => ctx,
+    }
+}
+
 /// Clears and re-applies all active keyboard bindings from `keymap` at runtime.
 pub(crate) fn rebind_keys(cx: &mut App, keymap: &Keymap) {
     cx.clear_key_bindings();
@@ -207,7 +228,12 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
             continue;
         };
         for &ctx in entry.gpui_contexts(&key) {
-            push_action_binding(&mut bindings, entry.id, &binding, ctx);
+            push_action_binding(
+                &mut bindings,
+                entry.id,
+                &binding,
+                with_sidebar_nav_firewall(ctx, &key),
+            );
         }
     }
 
@@ -239,7 +265,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                     plugin_id: plugin_id.to_string(),
                     command_id: cmd_id.to_string(),
                 },
-                Some(ctx),
+                Some(with_sidebar_nav_firewall(ctx, key)),
             ));
         }
     }

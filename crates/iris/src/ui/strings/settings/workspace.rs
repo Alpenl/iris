@@ -214,15 +214,15 @@ pub(in crate::ui) const fn plugin_contrib_sources_title(loc: UiLocale) -> &'stat
 
 pub(in crate::ui) fn plugin_sources_desc(loc: UiLocale, count: usize) -> String {
     match (loc, count) {
-        (UiLocale::ZhHans, 0) => "可在侧栏「数据源」中添加并浏览".to_owned(),
-        (UiLocale::ZhHans, n) => format!("已添加 {n} 个数据源，可在侧栏「数据源」中浏览"),
-        (UiLocale::En, 0) => "Add and browse sources from the Sources sidebar".to_owned(),
-        (UiLocale::En, n) => format!("{n} source(s) added; browse them in the Sources sidebar"),
+        (UiLocale::ZhHans, 0) => "可在侧栏「媒体库」中添加并浏览".to_owned(),
+        (UiLocale::ZhHans, n) => format!("已添加 {n} 个数据源，可在侧栏「媒体库」中浏览"),
+        (UiLocale::En, 0) => "Add and browse sources from the Library sidebar".to_owned(),
+        (UiLocale::En, n) => format!("{n} source(s) added; browse them in the Library sidebar"),
     }
 }
 
 pub(in crate::ui) const fn plugin_open_sources_btn(loc: UiLocale) -> &'static str {
-    loc.pick("数据源侧栏管理 →", "Sources Sidebar →")
+    loc.pick("媒体库侧栏管理 →", "Library Sidebar →")
 }
 
 pub(in crate::ui) const fn plugin_contrib_commands_title(loc: UiLocale) -> &'static str {

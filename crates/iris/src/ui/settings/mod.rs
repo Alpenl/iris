@@ -472,8 +472,12 @@ pub(in crate::ui) fn render_settings(
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
     let scrim_top = f32::from(m.modal_scrim_top(t));
-    let modal_w = (f32::from(vp.width) - 24.).clamp(0., 740.);
-    let modal_h = (f32::from(vp.height) - scrim_top - 24.).clamp(0., 560.);
+    let scale = t.ui_scale.max(1.0);
+    let max_modal_w = (740. * scale).round().clamp(740., 940.);
+    let max_modal_h = (560. * scale).round().clamp(560., 700.);
+    let rail_w = (156. * scale).round().clamp(156., 204.);
+    let modal_w = (f32::from(vp.width) - 24.).clamp(0., max_modal_w);
+    let modal_h = (f32::from(vp.height) - scrim_top - 24.).clamp(0., max_modal_h);
     let is_recording = m.overlays.recording_shortcut.is_some();
     let cur_tab = m.overlays.settings_tab;
     let recorder_focus = m.text_inputs.recorder_focus.clone();
@@ -528,7 +532,7 @@ pub(in crate::ui) fn render_settings(
                     })),
                 },
                 placeholder: s_str::search_placeholder(loc).into(),
-                height: px(28.),
+                height: t.control_h_sm,
                 leading_icon: Some(Icon::Search),
                 borderless: false,
             },
@@ -538,7 +542,7 @@ pub(in crate::ui) fn render_settings(
 
     let nav_rail = div()
         .id("settings-nav-rail")
-        .w(px(156.))
+        .w(px(rail_w))
         .min_w(px(110.))
         .max_w(gpui::relative(0.32))
         .flex_none()

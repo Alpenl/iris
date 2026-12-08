@@ -629,8 +629,8 @@ pub(in crate::ui) const fn recent_history_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn recent_history_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "管理欢迎页与侧栏「数据源 → 最近」中的历史记录，支持清理失效本地条目或全部清除",
-        "Manage recent items shown on the welcome screen and Sources sidebar; prune missing local files or clear all",
+        "管理欢迎页与侧栏「媒体库 → 最近」中的历史记录，支持清理失效本地条目或全部清除",
+        "Manage recent items shown on the welcome screen and Library sidebar; prune missing local files or clear all",
     )
 }
 

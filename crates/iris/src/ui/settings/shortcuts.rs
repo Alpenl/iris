@@ -211,23 +211,13 @@ fn scheme_header(
         .items_center()
         .justify_between()
         .gap(px(8.))
-        .gap_y(px(6.))
+        .gap_y(px(4.))
         .child(
             div()
-                .flex_1()
-                .min_w(px(180.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(s_ws::shortcuts_heading(loc)),
-                )
-                .child(div().text_size(t.text_sm).text_color(t.text_faint).child(
-                    super::super::strings::actions::keymap_scheme_description(loc, cur_scheme),
-                )),
+                .flex_none()
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(s_ws::shortcuts_heading(loc)),
         )
         .child(
             hstack(6.)
@@ -299,12 +289,23 @@ fn scheme_header(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .pb(px(12.))
+        .gap(px(6.))
+        .pb(px(8.))
         .border_b_1()
         .border_color(t.line)
         .child(title_row)
         .child(switcher)
+        .child(
+            div()
+                .w_full()
+                .line_clamp(1)
+                .text_ellipsis()
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+                .child(super::super::strings::actions::keymap_scheme_description(
+                    loc, cur_scheme,
+                )),
+        )
 }
 
 fn recording_banner(
@@ -593,9 +594,10 @@ pub(super) fn settings_shortcuts(
             )
         }
     };
-    let filter_chips = hstack(6.)
+    let filter_chips = hstack(4.)
         .w_full()
         .flex_wrap()
+        .gap_y(px(4.))
         .child(
             chip_button(
                 "sc-filter-all",
@@ -720,7 +722,7 @@ pub(super) fn settings_shortcuts(
                     on_enter: None,
                 },
                 placeholder: s_ws::shortcut_filter_placeholder(loc, IS_MACOS).into(),
-                height: px(28.),
+                height: t.control_h_sm,
                 leading_icon: Some(Icon::Search),
                 borderless: false,
             },
@@ -742,7 +744,7 @@ pub(super) fn settings_shortcuts(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(10.))
         .child(scheme_header(
             model,
             cur_scheme,
@@ -751,7 +753,7 @@ pub(super) fn settings_shortcuts(
             loc,
             t,
         ))
-        .child(vstack(8.).w_full().child(filter_bar).child(filter_chips))
+        .child(vstack(6.).w_full().child(filter_bar).child(filter_chips))
         .when(no_matches, |d| {
             d.child(
                 div()

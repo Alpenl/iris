@@ -26,7 +26,6 @@ use iris_core::settings::Side;
 use super::WindowShell;
 use super::actions::{
     OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, ToggleAlwaysOnTop,
-    ToggleDirectory,
 };
 use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
@@ -63,13 +62,13 @@ enum MinimalControlsBackdrop {
 
 /// Logical width of the macOS Minimal-mode top-left 4-control cluster
 /// (`70px traffic-light spacer + Pin + 6px trailing pad`).
-fn macos_minimal_controls_width(control_h_md: f32) -> f32 {
+pub(in crate::ui) fn macos_minimal_controls_width(control_h_md: f32) -> f32 {
     MACOS_TRAFFIC_LIGHT_SPACER_W + control_h_md + 6.0
 }
 
 /// Logical width of the Windows Minimal-mode top-right 4-control cluster
 /// (`4px left pad + Pin + 5px divider/gap + 3 × 46px Win11 caption buttons`).
-fn windows_minimal_controls_width(control_h_md: f32) -> f32 {
+pub(in crate::ui) fn windows_minimal_controls_width(control_h_md: f32) -> f32 {
     4.0 + control_h_md + 5.0 + WIN_CAPTION_BTN_W * 3.0
 }
 
@@ -787,7 +786,7 @@ fn render_sidebar_button(
                 m.key_hint("toggle_directory"),
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_directory(&ToggleDirectory, w, cx);
+                this.toggle_directory_with_kb(false, w, cx);
             }))
     };
     div().relative().flex_none().child(btn).child(

@@ -10,15 +10,17 @@ use gpui::{
     px,
 };
 use iris_api::DockMode;
+use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
-use iris_core::library::Kind;
+use iris_core::library::{self, Kind};
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::actions::{
     ClearAbLoop, CycleAbLoop, CycleAspect, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
-    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleInfo, ToggleLoop,
+    RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop,
     TogglePause,
 };
 use super::kit::hstack;
@@ -34,6 +36,7 @@ use crate::theme::ThemeTokens;
 #[derive(Clone, Debug)]
 pub(super) enum ContextTarget {
     Viewport,
+    SidebarFolder,
     Media {
         uri: MediaUri,
         title: String,
@@ -61,6 +64,10 @@ enum ContextAction {
     OpenFile,
     OpenFolder,
     OpenUrl,
+    RefreshDirectory,
+    AppendCatalogToQueue,
+    QueueLocalFolder(PathBuf),
+    OpenBookmark(PinnedBookmark),
     OpenCommandPalette,
     ToggleDirectory,
     ToggleAlwaysOnTop,
@@ -141,7 +148,7 @@ pub(super) fn render_context_menu(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    const MENU_W: f32 = 236.;
+    const BASE_MENU_W: f32 = 268.;
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
     let entries = build_context_entries(
@@ -197,8 +204,10 @@ pub(super) fn render_context_menu(
         })
         .collect();
 
-    let menu_w = MENU_W.min((vw - 16.).max(140.));
-    let max_h = (vh - 16.).clamp(96., 420.);
+    let scaled_w = (BASE_MENU_W * t.ui_scale.max(1.0)).round();
+    let scaled_cap_h = (460. * t.ui_scale.max(1.0)).round();
+    let menu_w = scaled_w.min((vw - 16.).max(140.));
+    let max_h = (vh - 16.).clamp(96., scaled_cap_h);
     let est_h = (items.len() as f32 * f32::from(t.row_h) + 8.).clamp(96., max_h);
     let x = f32::from(menu.pos.x).clamp(8., (vw - menu_w - 8.).max(8.));
     let y = f32::from(menu.pos.y).clamp(8., (vh - est_h - 8.).max(8.));
@@ -255,6 +264,7 @@ fn build_context_entries(
 ) -> Vec<ContextEntry> {
     let mut entries = match target {
         ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed),
+        ContextTarget::SidebarFolder => sidebar_folder_context_entries(m, can_select_mixed),
         ContextTarget::Media {
             uri,
             title,
@@ -510,7 +520,7 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
             loc.pick("展开侧栏", "Show Sidebar")
         },
         m.key_hint("toggle_directory"),
-        sidebar_open,
+        false,
         ContextAction::ToggleDirectory,
     ));
     out.push(ContextEntry::item(
@@ -535,6 +545,104 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
             false,
             ContextAction::RevealLocal(p),
         ));
+    }
+    out
+}
+
+fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<ContextEntry> {
+    let loc = m.ui_locale();
+    let mut out = Vec::new();
+    if !can_select_mixed {
+        out.push(ContextEntry::item(
+            "cm-sbf-open-folder",
+            Some(Icon::Folder),
+            super::strings::actions::action_title(loc, "open_folder"),
+            m.key_hint("open_folder"),
+            false,
+            ContextAction::OpenFolder,
+        ));
+    }
+    out.push(ContextEntry::item(
+        "cm-sbf-open-file",
+        Some(Icon::FolderOpen),
+        super::strings::actions::action_title(loc, "open_file"),
+        m.key_hint("open_file"),
+        false,
+        ContextAction::OpenFile,
+    ));
+    out.push(ContextEntry::item(
+        "cm-sbf-open-url",
+        Some(Icon::Globe),
+        super::strings::chrome::open_stream_label(loc),
+        m.key_hint("open_url"),
+        false,
+        ContextAction::OpenUrl,
+    ));
+
+    let local_folder = m
+        .catalog()
+        .active_source()
+        .is_local()
+        .then(|| {
+            m.catalog()
+                .local_dir()
+                .folder()
+                .map(std::path::Path::to_path_buf)
+        })
+        .flatten();
+    let has_active_dir = local_folder.is_some() || !m.catalog().active_source().is_local();
+    let has_playable_items = m.catalog().items().iter().any(|item| !item.is_folder());
+
+    if has_active_dir {
+        out.push(ContextEntry::Divider);
+        out.push(ContextEntry::item(
+            "cm-sbf-refresh",
+            Some(Icon::Refresh),
+            super::strings::actions::action_title(loc, "refresh_directory"),
+            m.key_hint("refresh_directory"),
+            false,
+            ContextAction::RefreshDirectory,
+        ));
+        if has_playable_items {
+            out.push(ContextEntry::item(
+                "cm-sbf-queue-all",
+                Some(Icon::Plus),
+                loc.pick("加入当前目录全部媒体到队列", "Add Folder Media to Queue"),
+                None,
+                false,
+                ContextAction::AppendCatalogToQueue,
+            ));
+        }
+        if let Some(p) = local_folder {
+            out.push(ContextEntry::item(
+                "cm-sbf-reveal",
+                Some(Icon::Folder),
+                reveal_in_file_manager_label(loc),
+                None,
+                false,
+                ContextAction::RevealLocal(p),
+            ));
+        }
+    }
+
+    let bookmarks = m.catalog().bookmarks();
+    if !bookmarks.is_empty() {
+        out.push(ContextEntry::Divider);
+        out.push(ContextEntry::Header(
+            loc.pick("切换常驻书签", "Switch Bookmark").to_string(),
+        ));
+        let cur_bm_id = m.catalog().current_location_bookmark_id();
+        for (i, bm) in bookmarks.iter().take(8).enumerate() {
+            let is_cur = cur_bm_id == Some(bm.id.as_str());
+            out.push(ContextEntry::item(
+                format!("cm-sbf-bm-{i}"),
+                Some(Icon::Bookmark),
+                bm.name.clone(),
+                None,
+                is_cur,
+                ContextAction::OpenBookmark(bm.clone()),
+            ));
+        }
     }
     out
 }
@@ -589,7 +697,29 @@ fn media_context_entries(
                 in_queue,
             },
         ));
+        out.push(ContextEntry::item(
+            "cm-m-fav",
+            Some(if is_fav { Icon::StarFill } else { Icon::Star }),
+            if is_fav {
+                loc.pick("取消收藏", "Remove Favorite")
+            } else {
+                loc.pick("加入收藏", "Add to Favorites")
+            },
+            None,
+            is_fav,
+            ContextAction::MediaToggleFavorite(uri.clone()),
+        ));
     } else {
+        if let Some(dir_path) = uri.as_local_path().map(std::path::Path::to_path_buf) {
+            out.push(ContextEntry::item(
+                "cm-m-queue-dir",
+                Some(Icon::Plus),
+                loc.pick("加入播放队列", "Add Folder to Queue"),
+                None,
+                false,
+                ContextAction::QueueLocalFolder(dir_path),
+            ));
+        }
         out.push(ContextEntry::item(
             "cm-m-bm",
             Some(Icon::Bookmark),
@@ -603,19 +733,6 @@ fn media_context_entries(
             },
         ));
     }
-
-    out.push(ContextEntry::item(
-        "cm-m-fav",
-        Some(if is_fav { Icon::StarFill } else { Icon::Star }),
-        if is_fav {
-            loc.pick("取消收藏", "Remove Favorite")
-        } else {
-            loc.pick("加入收藏", "Add to Favorites")
-        },
-        None,
-        is_fav,
-        ContextAction::MediaToggleFavorite(uri.clone()),
-    ));
 
     if has_prog {
         out.push(ContextEntry::item(
@@ -773,13 +890,84 @@ impl WindowShell {
             ContextAction::OpenUrl => {
                 self.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
             }
+            ContextAction::RefreshDirectory => {
+                self.notify_ui(cx);
+                self.refresh_directory(&RefreshDirectory, w, cx);
+            }
+            ContextAction::AppendCatalogToQueue => {
+                let loc = self.ui_locale();
+                let added = self.app.extend_queue_from_catalog();
+                self.broadcast_queue_changed_now(Some(w), cx);
+                self.notify_ui(cx);
+                let msg = match loc {
+                    UiLocale::ZhHans => format!("已加入 {added} 个目录条目"),
+                    UiLocale::En => format!("Added {added} folder item(s)"),
+                };
+                self.show_toast(msg, cx);
+            }
+            ContextAction::QueueLocalFolder(dir_path) => {
+                cx.spawn(async move |this, cx| {
+                    let items: Vec<QueueItem> = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let resolved = library::safe_resolve_path(&dir_path);
+                            library::scan_local_or_share(&resolved)
+                                .entries
+                                .into_iter()
+                                .map(|e| QueueItem::from_local_entry(&e))
+                                .collect()
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let loc = this.ui_locale();
+                        if items.is_empty() {
+                            this.show_toast(
+                                loc.pick(
+                                    "该文件夹内没有可加入队列的媒体",
+                                    "No playable media found in folder",
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let idle = this.playback_view().current_media_uri().is_none()
+                            && !this.media_load_pending();
+                        let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
+                        this.broadcast_queue_changed_now(None, cx);
+                        if let Some(q) = auto_open {
+                            this.open_media_uri(&q.uri, Some(q.title), cx);
+                        }
+                        this.notify_ui(cx);
+                        let msg = if added == 0 {
+                            loc.pick(
+                                "该目录媒体已在播放队列中",
+                                "Folder items are already in queue",
+                            )
+                            .to_owned()
+                        } else {
+                            match loc {
+                                UiLocale::ZhHans => {
+                                    format!("已追加 {added} 个目录媒体到播放队列")
+                                }
+                                UiLocale::En => format!("Added {added} folder item(s) to queue"),
+                            }
+                        };
+                        this.show_toast(msg, cx);
+                    });
+                })
+                .detach();
+            }
+            ContextAction::OpenBookmark(bm) => {
+                self.notify_ui(cx);
+                self.open_bookmark(&bm, cx);
+            }
             ContextAction::OpenCommandPalette => {
                 self.open_command_palette(&OpenCommandPalette, w, cx);
             }
             ContextAction::ToggleDirectory => {
                 self.catalog_ui.hovered_queue_row = None;
                 self.catalog_ui.hovered_recent_row = None;
-                self.toggle_directory(&ToggleDirectory, w, cx);
+                self.toggle_directory_with_kb(false, w, cx);
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);

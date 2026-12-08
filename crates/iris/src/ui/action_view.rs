@@ -267,16 +267,31 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_directory_with_kb(true, window, cx);
+    }
+
+    pub(in crate::ui) fn toggle_directory_with_kb(
+        &mut self,
+        activate_kb: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_active_modal() {
             return;
         }
         self.overlays.close_menus();
         if self.is_fullscreen() {
-            self.overlays.dir_popup = if self.overlays.dir_popup.is_open() {
-                DirectoryPopup::Hidden
+            if self.overlays.dir_popup.is_open() {
+                self.overlays.dir_popup = DirectoryPopup::Hidden;
+                self.catalog_ui.sidebar_kb_active = false;
             } else {
-                DirectoryPopup::Manual
-            };
+                self.overlays.dir_popup = DirectoryPopup::Manual;
+                if activate_kb {
+                    self.activate_sidebar_kb_nav();
+                } else {
+                    self.catalog_ui.sidebar_kb_active = false;
+                }
+            }
             self.sync_view_timer(cx);
             self.reconcile_input_focus(window, cx);
             self.wake_cursor(cx);
@@ -289,7 +304,13 @@ impl WindowShell {
         self.reconcile_input_focus(window, cx);
         if dir_open {
             self.scroll_directory_to_current();
+            if activate_kb {
+                self.activate_sidebar_kb_nav();
+            } else {
+                self.catalog_ui.sidebar_kb_active = false;
+            }
         } else {
+            self.catalog_ui.sidebar_kb_active = false;
             let loc = self.ui_locale();
             self.show_toast(loc.pick("侧栏已收起", "Sidebar Hidden"), cx);
         }
@@ -483,8 +504,14 @@ impl WindowShell {
             EscapeStep::CloseBuiltinDialog
             | EscapeStep::ClosePalette
             | EscapeStep::CloseSettings
-            | EscapeStep::CloseDirPopup
             | EscapeStep::BlurSidebarForm => {
+                self.sync_view_timer(cx);
+                self.focus.focus(window);
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            EscapeStep::CloseDirPopup => {
+                self.catalog_ui.sidebar_kb_active = false;
                 self.sync_view_timer(cx);
                 self.focus.focus(window);
                 self.wake_cursor(cx);
@@ -502,10 +529,18 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen => {
+                self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
                 platform::toggle_fullscreen(window, self.settings().always_on_top);
             }
-            EscapeStep::Noop => {}
+            EscapeStep::Noop => {
+                if self.sidebar_kb_nav_active() {
+                    self.catalog_ui.sidebar_kb_active = false;
+                    self.focus.focus(window);
+                    self.wake_cursor(cx);
+                    self.notify_ui(cx);
+                }
+            }
         }
     }
 

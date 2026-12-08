@@ -463,6 +463,7 @@ impl WindowShell {
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.overlays.close_all();
+        self.catalog_ui.sidebar_kb_active = false;
         self.sync_view_timer(cx);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
@@ -829,6 +830,7 @@ impl WindowShell {
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
         self.overlays.dir_popup = DirectoryPopup::Hidden;
+        self.catalog_ui.sidebar_kb_active = false;
         self.sync_view_timer(cx);
         let pos = window.mouse_position();
         self.chrome.mouse_pos = Some(pos);

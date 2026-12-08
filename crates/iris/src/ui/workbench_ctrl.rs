@@ -165,6 +165,7 @@ impl WindowShell {
     /// chrome style overrides, and restores the default Graphite appearance.
     pub(super) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_all();
+        self.catalog_ui.sidebar_kb_active = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
         self.focus.focus(window);

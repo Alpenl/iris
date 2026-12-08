@@ -82,6 +82,47 @@ pub(super) fn icon_button(
     ))
 }
 
+/// Compact `control_h_sm` square ghost button holding a 14px icon for dense secondary toolbars.
+pub(in crate::ui) fn compact_icon_button(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    on: bool,
+    accent_when_on: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let fg = if on && accent_when_on {
+        t.accent
+    } else if on {
+        t.text
+    } else {
+        t.text_dim
+    };
+    div()
+        .id(id)
+        .group(GHOST)
+        .h(t.control_h_sm)
+        .min_w(t.control_h_sm)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .when(on, |d| d.bg(t.selected).text_color(fg))
+        .when(!on, |d| {
+            d.text_color(t.text_dim)
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+        })
+        .active(|s| s.bg(t.selected))
+        .child(icon(glyph, 14., fg).group_hover(GHOST, move |s| {
+            s.text_color(if on && accent_when_on {
+                t.accent
+            } else {
+                t.text
+            })
+        }))
+}
+
 /// Non-interactive muted icon button for boundary/disabled toolbar states.
 pub(super) fn icon_button_disabled(
     id: impl Into<ElementId>,
@@ -306,20 +347,73 @@ pub(in crate::ui) fn section_label(text: impl Into<SharedString>, t: ThemeTokens
         .child(text.into())
 }
 
-/// Horizontal tab strip container for sidebar mode and media filter switches.
-pub(in crate::ui) fn tab_strip(hide_dividers: bool, t: ThemeTokens) -> Div {
+/// Primary Level-1 navigation tab item with crisp bottom `2px` `t.accent` active underline
+/// and compact borderless count pill so top-level modes stand cleanly above content filters.
+pub(in crate::ui) fn nav_tab_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    badge: Option<SharedString>,
+    active: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Stateful<Div> {
+    let mono_font = ThemeFonts::of(cx).mono;
     div()
-        .min_h(px(f32::from(t.control_h_sm) + 6.))
-        .flex_none()
-        .px(px(6.))
-        .py(px(3.))
+        .id(id)
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .px(px(SPACE_XS))
         .flex()
         .items_center()
-        .gap(px(2.))
-        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
+        .justify_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .text_size(t.text_sm)
+        .when(active, |d| {
+            d.font_weight(FontWeight::MEDIUM).text_color(t.text)
+        })
+        .when(!active, |d| {
+            d.text_color(t.text_dim)
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+        })
+        .child(
+            div()
+                .min_w(px(0.))
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(label.into()),
+        )
+        .when_some(badge, |d, b| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(px(4.))
+                    .rounded(t.radius_sm)
+                    .bg(if active { t.selected } else { t.panel })
+                    .font_family(mono_font)
+                    .text_size(t.text_xs)
+                    .text_color(if active { t.accent } else { t.text_dim })
+                    .whitespace_nowrap()
+                    .child(b),
+            )
+        })
+        .when(active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(2.))
+                    .rounded(px(1.))
+                    .bg(t.accent),
+            )
+        })
 }
 
-/// Shrink-safe truncated tab item inside [`tab_strip`].
+/// Shrink-safe truncated tab item inside sub-view strips.
 pub(in crate::ui) fn tab_strip_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

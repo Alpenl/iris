@@ -5,24 +5,24 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, svg, uniform_list,
+    MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
 use iris_api::v2::source::EntryActionSpec;
 use iris_app::{ActiveSource, DirRow, PluginSourceView, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
-use iris_core::library::Kind;
+use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
-use super::super::actions::OpenFolder;
+use super::super::actions::{OpenFile, OpenFolder};
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
     MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
 };
-use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    badge_pill, bordered_button, hstack, icon, icon_button, tab_strip, tab_strip_item, tip,
+    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hstack, icon, section_label,
+    tip, vstack,
 };
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
@@ -30,7 +30,7 @@ use super::super::state::{AutoLoadMoreKey, ScrollbarTarget};
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::{Icon, custom_icon_path, icon_path};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 struct DirRowCtx<'a> {
     cur_uri: Option<&'a MediaUri>,
@@ -315,61 +315,6 @@ fn source_banner(
         .when(!ps.authenticated, |d| d.child(auth_row))
 }
 
-fn search_bar(
-    model: &Entity<WindowShell>,
-    window: &Window,
-    hide_dividers: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    let m = model.read(cx);
-    let has_remote_query = matches!(
-        m.catalog().active_source(),
-        ActiveSource::Plugin(ps) if ps.remote_search_query.is_some()
-    );
-    let show_clear = !m.text_inputs.search_input.is_empty() || has_remote_query;
-    div()
-        .w_full()
-        .flex_none()
-        .p(px(6.))
-        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .child(
-            div().flex_1().min_w(px(0.)).child(render_text_field(
-                model,
-                TextFieldSpec {
-                    id: "sidebar-search-input".into(),
-                    kind: TextFieldKind::Search,
-                    placeholder: loc
-                        .pick(
-                            "筛选当前列表（远程源按 Enter 搜索）…",
-                            "Filter list (Enter to search remote)…",
-                        )
-                        .into(),
-                    height: px(28.),
-                    leading_icon: Some(Icon::Search),
-                    borderless: false,
-                },
-                Some(window),
-                cx,
-            )),
-        )
-        .when(show_clear, |d| {
-            d.child(
-                icon_button("sb-search-clear", Icon::Close, false, t)
-                    .tooltip(tip(loc.pick("清空搜索", "Clear Search"), None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.text_inputs.search_input.clear();
-                        this.clear_directory_search(cx);
-                    })),
-            )
-        })
-}
-
 fn format_tab_count(count: usize) -> Option<String> {
     match count {
         0 => None,
@@ -379,17 +324,41 @@ fn format_tab_count(count: usize) -> Option<String> {
     }
 }
 
-fn filter_tabs(
+/// Option A smart filter visibility: hides the media filter strip when no folder is open or when
+/// the current listing only contains <= 1 media category and 0 favorites (unless a non-`All`
+/// filter is currently active so the user can always reset it).
+fn should_show_filter_chips(
+    counts: [usize; 5],
+    filter: MediaFilter,
+    has_source_context: bool,
+) -> bool {
+    if filter != MediaFilter::All {
+        return true;
+    }
+    let [_, video, audio, photo, favorite] = counts;
+    if favorite > 0 {
+        return true;
+    }
+    if !has_source_context {
+        return false;
+    }
+    let distinct_media_kinds =
+        usize::from(video > 0) + usize::from(audio > 0) + usize::from(photo > 0);
+    distinct_media_kinds >= 2
+}
+
+fn filter_chips(
     model: &Entity<WindowShell>,
     filter: MediaFilter,
     counts: [usize; 5],
-    hide_dividers: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
     let [all, video, audio, photo, favorite] = counts;
-    let tabs = [
+    let mono_font = ThemeFonts::of(cx).mono;
+    let chip_h = (f32::from(t.control_h_sm) - 2.).max(20.);
+    let candidates = [
         (loc.pick("全部", "All"), all, MediaFilter::All),
         (loc.pick("视频", "Video"), video, MediaFilter::Video),
         (loc.pick("音频", "Audio"), audio, MediaFilter::Audio),
@@ -400,21 +369,66 @@ fn filter_tabs(
             MediaFilter::FavoritesOnly,
         ),
     ];
-    tab_strip(hide_dividers, t).children(tabs.into_iter().enumerate().map(|(i, (lbl, cnt, f))| {
-        let label = match format_tab_count(cnt) {
-            Some(compact) => format!("{lbl} {compact}"),
-            None => lbl.to_string(),
-        };
-        tab_strip_item(("dir-ftab", i), label, None, f == filter, t, cx)
-            .tooltip(tip(format!("{lbl} ({cnt})"), None))
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.catalog_ui.dir_focus_index = None;
-                this.app.set_filter(f);
-                this.reset_directory_scroll();
-                this.scan_visible_favorites(cx);
-                this.notify_ui(cx);
-            }))
-    }))
+    div()
+        .w_full()
+        .flex_none()
+        .px(px(8.))
+        .pt(px(5.))
+        .pb(px(3.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.))
+        .children(
+            candidates
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, cnt, f))| *f == MediaFilter::All || *cnt > 0 || *f == filter)
+                .map(|(i, (lbl, cnt, f))| {
+                    let active = f == filter;
+                    let count_str = format_tab_count(cnt);
+                    div()
+                        .id(("dir-ftab", i))
+                        .h(px(chip_h))
+                        .px(px(8.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(99.))
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(t.text_xs)
+                        .when(active, |d| {
+                            d.bg(t.selected).border_color(t.accent).text_color(t.text)
+                        })
+                        .when(!active, |d| {
+                            d.bg(t.panel)
+                                .border_color(t.line)
+                                .text_color(t.text_dim)
+                                .hover(|s| {
+                                    s.bg(t.hover).border_color(t.line_strong).text_color(t.text)
+                                })
+                        })
+                        .tooltip(tip(format!("{lbl} ({cnt})"), None))
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            this.catalog_ui.dir_focus_index = None;
+                            this.app.set_filter(f);
+                            this.reset_directory_scroll();
+                            this.scan_visible_favorites(cx);
+                            this.notify_ui(cx);
+                        }))
+                        .child(lbl)
+                        .when_some(count_str, |d, compact| {
+                            d.child(
+                                div()
+                                    .font_family(mono_font.clone())
+                                    .text_color(if active { t.accent } else { t.text_faint })
+                                    .child(compact),
+                            )
+                        })
+                }),
+        )
 }
 
 fn empty_list_box(
@@ -422,10 +436,13 @@ fn empty_list_box(
     is_error: bool,
     cta: Option<AnyElement>,
     t: ThemeTokens,
-) -> Div {
+) -> Stateful<Div> {
     div()
+        .id("sidebar-empty-box")
         .size_full()
+        .overflow_y_scroll()
         .px(px(14.))
+        .py(px(12.))
         .flex()
         .flex_col()
         .items_center()
@@ -563,6 +580,7 @@ fn folder_item_row(
         .children(action_btns)
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
+            this.catalog_ui.sidebar_kb_active = false;
             this.open_catalog_item(item.clone(), cx);
         }))
         .into_any_element()
@@ -683,6 +701,7 @@ fn media_item_row(
         .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
+            this.catalog_ui.sidebar_kb_active = false;
             this.open_catalog_item(item.clone(), cx);
         }))
         .into_any_element()
@@ -845,6 +864,10 @@ pub(super) fn render_sidebar_files(
     let has_source_filters = !m.plugins().source_filters().is_empty();
     let hide_dividers = m.hide_shell_dividers();
 
+    let has_source_context = match m.catalog().active_source() {
+        ActiveSource::Local => m.catalog().local_dir().folder().is_some(),
+        ActiveSource::Plugin(_) => true,
+    };
     let banner = match m.catalog().active_source() {
         ActiveSource::Local => None,
         ActiveSource::Plugin(ps) => Some(source_banner(
@@ -857,10 +880,8 @@ pub(super) fn render_sidebar_files(
             cx,
         )),
     };
-    let search = m
-        .text_inputs
-        .search_open
-        .then(|| search_bar(model, window, hide_dividers, loc, t, cx));
+    let filters = should_show_filter_chips(tab_counts, filter, has_source_context)
+        .then(|| filter_chips(model, filter, tab_counts, loc, t, cx));
 
     let dragging_scroll = m
         .chrome
@@ -890,7 +911,7 @@ pub(super) fn render_sidebar_files(
             let cur_uri = m.playback_view().current_media_uri();
             let total_rows = m.catalog().rows().len();
             let range_end = range.end;
-            let focused_ix = if m.text_inputs.search_open {
+            let focused_ix = if m.text_inputs.search_open || m.catalog_ui.sidebar_kb_active {
                 ListCursor::clamp(m.catalog_ui.dir_focus_index, total_rows)
             } else {
                 None
@@ -1045,20 +1066,182 @@ pub(super) fn render_sidebar_files(
             }
             ActiveSource::Local => {
                 if m.catalog().local_dir().folder().is_none() {
-                    let open_btn = bordered_button(
-                        "dir-empty-open",
-                        loc.pick("打开文件夹…", "Open Folder…"),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.open_folder(&OpenFolder, w, cx);
-                    }))
-                    .into_any_element();
+                    let can_mixed = cx.can_select_mixed_files_and_dirs();
+                    let actions_row = hstack(6.)
+                        .flex_wrap()
+                        .justify_center()
+                        .when(!can_mixed, |d| {
+                            d.child(
+                                button(
+                                    "dir-empty-open-folder",
+                                    loc.pick("打开文件夹…", "Open Folder…"),
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Md,
+                                    t,
+                                )
+                                .on_click(model_listener(
+                                    model,
+                                    |this, _, w, cx| {
+                                        this.open_folder(&OpenFolder, w, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            button(
+                                "dir-empty-open-file",
+                                if can_mixed {
+                                    loc.pick("打开文件 / 目录…", "Open File / Folder…")
+                                } else {
+                                    loc.pick("打开文件…", "Open File…")
+                                },
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, w, cx| {
+                                    this.open_file(&OpenFile, w, cx);
+                                },
+                            )),
+                        );
+
+                    let quick_bookmarks: Vec<_> =
+                        m.catalog().bookmarks().iter().take(3).cloned().collect();
+                    let store = m.catalog().store();
+                    let quick_recents: Vec<_> = store
+                        .recent()
+                        .iter()
+                        .take(3)
+                        .map(|u| {
+                            (
+                                u.clone(),
+                                store.recent_title(u).map(str::to_owned),
+                                store.recent_display_name(u),
+                            )
+                        })
+                        .collect();
+                    let has_quick = !quick_bookmarks.is_empty() || !quick_recents.is_empty();
+                    let cta = vstack(12.)
+                        .w_full()
+                        .max_w(px(340.))
+                        .items_center()
+                        .child(actions_row)
+                        .when(has_quick, |d| {
+                            d.child(
+                                vstack(6.)
+                                    .w_full()
+                                    .pt(px(6.))
+                                    .border_t_1()
+                                    .border_color(t.line)
+                                    .when(!quick_bookmarks.is_empty(), |col| {
+                                        col.child(section_label(
+                                            loc.pick("常驻书签", "Bookmarks"),
+                                            t,
+                                        ))
+                                        .children(
+                                            quick_bookmarks.into_iter().enumerate().map(
+                                                |(i, bm)| {
+                                                    let name = bm.name.clone();
+                                                    div()
+                                                        .id(("dir-empty-bm", i))
+                                                        .w_full()
+                                                        .min_h(t.control_h_md)
+                                                        .px(px(8.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .rounded(t.radius_sm)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(t.hover))
+                                                        .child(icon(Icon::Bookmark, 13., t.accent))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .line_clamp(1)
+                                                                .text_ellipsis()
+                                                                .text_size(t.text_sm)
+                                                                .text_color(t.text)
+                                                                .child(name),
+                                                        )
+                                                        .on_click(model_listener(
+                                                            model,
+                                                            move |this, _, _, cx| {
+                                                                this.open_bookmark(&bm, cx);
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        )
+                                    })
+                                    .when(!quick_recents.is_empty(), |col| {
+                                        col.child(section_label(loc.pick("最近播放", "Recent"), t))
+                                            .children(quick_recents.into_iter().enumerate().map(
+                                                |(i, (uri, stored_title, label))| {
+                                                    let glyph = match &uri {
+                                                        MediaUri::Local(p) => {
+                                                            match library::kind_of(p) {
+                                                                Some(Kind::Video) => Icon::Video,
+                                                                Some(Kind::Photo) => Icon::Photo,
+                                                                Some(Kind::Audio) => Icon::Music,
+                                                                None => Icon::Folder,
+                                                            }
+                                                        }
+                                                        MediaUri::Plugin {
+                                                            plugin_id,
+                                                            source_id,
+                                                            ..
+                                                        } => m.plugin_source_icon(
+                                                            plugin_id, source_id,
+                                                        ),
+                                                        MediaUri::HttpUrl(_) => Icon::Link,
+                                                    };
+                                                    div()
+                                                        .id(("dir-empty-rec", i))
+                                                        .w_full()
+                                                        .min_h(t.control_h_md)
+                                                        .px(px(8.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .rounded(t.radius_sm)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(t.hover))
+                                                        .child(icon(glyph, 13., t.text_dim))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .line_clamp(1)
+                                                                .text_ellipsis()
+                                                                .text_size(t.text_sm)
+                                                                .text_color(t.text_muted)
+                                                                .child(label),
+                                                        )
+                                                        .on_click(model_listener(
+                                                            model,
+                                                            move |this, _, _, cx| {
+                                                                this.catalog_ui.sidebar_kb_active =
+                                                                    false;
+                                                                this.open_media_uri(
+                                                                    &uri,
+                                                                    stored_title.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            ))
+                                    }),
+                            )
+                        })
+                        .into_any_element();
                     empty_list_box(
                         loc.pick("尚未打开本地文件夹", "No folder open"),
                         false,
-                        Some(open_btn),
+                        Some(cta),
                         t,
                     )
                 } else if filter != MediaFilter::All || has_search {
@@ -1089,16 +1272,7 @@ pub(super) fn render_sidebar_files(
         .flex()
         .flex_col()
         .children(banner)
-        .children(search)
-        .child(filter_tabs(
-            model,
-            filter,
-            tab_counts,
-            hide_dividers,
-            loc,
-            t,
-            cx,
-        ))
+        .children(filters)
         .child(
             div()
                 .relative()
@@ -1112,11 +1286,62 @@ pub(super) fn render_sidebar_files(
 
 #[cfg(test)]
 mod tests {
-    use iris_core::catalog::{CatalogItem, CatalogItemKind};
+    use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
     use iris_core::library::Kind;
     use iris_core::media_uri::MediaUri;
 
-    use super::{format_tab_count, item_meta, item_meta_with_description};
+    use super::{
+        format_tab_count, item_meta, item_meta_with_description, should_show_filter_chips,
+    };
+
+    #[test]
+    fn filter_chips_auto_hide_for_empty_or_single_category_and_show_for_mixed_or_active_filter() {
+        // Empty folder / fresh launch: hidden unless an explicit filter is active.
+        assert!(!should_show_filter_chips(
+            [0, 0, 0, 0, 0],
+            MediaFilter::All,
+            false
+        ));
+        assert!(!should_show_filter_chips(
+            [0, 0, 0, 0, 0],
+            MediaFilter::All,
+            true
+        ));
+        assert!(should_show_filter_chips(
+            [0, 0, 0, 0, 0],
+            MediaFilter::FavoritesOnly,
+            false
+        ));
+
+        // Single media category with 0 favorites: hidden under All, shown if filtered.
+        assert!(!should_show_filter_chips(
+            [12, 12, 0, 0, 0],
+            MediaFilter::All,
+            true
+        ));
+        assert!(!should_show_filter_chips(
+            [8, 0, 0, 8, 0],
+            MediaFilter::All,
+            true
+        ));
+        assert!(should_show_filter_chips(
+            [12, 12, 0, 0, 0],
+            MediaFilter::Video,
+            true
+        ));
+
+        // Single media category + favorites, or >= 2 media categories: shown.
+        assert!(should_show_filter_chips(
+            [12, 12, 0, 0, 2],
+            MediaFilter::All,
+            true
+        ));
+        assert!(should_show_filter_chips(
+            [7, 3, 1, 3, 0],
+            MediaFilter::All,
+            true
+        ));
+    }
 
     #[test]
     fn format_tab_count_omits_zero_and_compacts_large_counts() {

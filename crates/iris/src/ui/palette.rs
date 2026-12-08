@@ -23,7 +23,20 @@ use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens};
 
-const EMPTY_QUERY_RECENT_CAP: usize = 3;
+const EMPTY_QUERY_RECENT_CAP: usize = 4;
+
+fn format_zh_prefix_label(prefix: &str, label: &str, suffix: &str) -> String {
+    let trimmed = label.trim();
+    let needs_space = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    if needs_space {
+        format!("{prefix} {trimmed}{suffix}")
+    } else {
+        format!("{prefix}{trimmed}{suffix}")
+    }
+}
 
 #[derive(Clone, Debug)]
 enum PaletteTarget {
@@ -112,8 +125,9 @@ impl WindowShell {
         self.key_hint(id).map(|s| s.to_string())
     }
 
-    /// Fixed host entries plus every bindable core action from `keymap::actions()`.
-    fn builtin_palette_entries(&self) -> Vec<PaletteEntry> {
+    /// High-frequency daily actions plus bindable core actions, followed by low-frequency
+    /// maintenance & emergency recovery entries (which still match immediately when searching).
+    fn builtin_palette_entries(&self) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
         use super::strings::actions::{
             action_category_label, action_search_keywords, action_title,
         };
@@ -146,7 +160,26 @@ impl WindowShell {
             UiLocale::ZhHans => format!("当前侧栏视图：{sb_cur}"),
             UiLocale::En => format!("Current sidebar view: {sb_cur}"),
         };
-        let mut entries = vec![
+
+        let mut primary = Vec::with_capacity(72);
+        for priority_id in ["open_file", "open_folder"] {
+            if let Some(action) = keymap::find_action(priority_id) {
+                primary.push(
+                    PaletteEntry::new(
+                        action_title(loc, action.id),
+                        action_category_label(loc, action.category),
+                        PaletteTarget::Action(action.id.to_string()),
+                    )
+                    .keys(self.live_key(action.id))
+                    .kw(format!(
+                        "{} {}",
+                        action.id,
+                        action_search_keywords(action.id)
+                    )),
+                );
+            }
+        }
+        primary.extend([
             PaletteEntry::new(
                 chrome::open_stream_label(loc),
                 loc.pick("网络", "Network"),
@@ -159,52 +192,15 @@ impl WindowShell {
             .keys(self.live_key("open_url"))
             .kw(format!("open_url {}", action_search_keywords("open_url"))),
             PaletteEntry::new(
-                reset_title,
-                loc.pick("安全", "Safety"),
-                PaletteTarget::ResetAppearance,
-            )
-            .sub(loc.pick(
-                "一键停用异常外观插件、恢复标题栏与默认石墨配色",
-                "Disable theme plugins and restore the titlebar and default Graphite theme",
-            ))
-            .kw("reset appearance theme restore huifu waiguan"),
-            PaletteEntry::new(
-                loc.pick("检查客户端更新", "Check for App Updates"),
-                loc.pick("更新", "Update"),
-                Host("check_updates"),
-            )
-            .sub(update_sub)
-            .kw("update release version gx gengxin"),
-            PaletteEntry::new(
-                loc.pick("从 GitHub 安装插件…", "Install Plugin from GitHub…"),
-                loc.pick("插件", "Plugin"),
-                Host("install_github_plugin"),
-            )
-            .sub(loc.pick(
-                "输入 npm 风格简写（owner/repo、#tag）或 GitHub 链接安装社区插件",
-                "Install a community plugin by owner/repo, #tag, or GitHub URL",
-            ))
-            .kw("install github plugin az chajian"),
-            PaletteEntry::new(
-                loc.pick("检查 GitHub 插件更新", "Check GitHub Plugin Updates"),
-                loc.pick("插件", "Plugin"),
-                Host("check_plugin_updates"),
-            )
-            .sub(loc.pick(
-                "巡检全部从 GitHub 安装且未锁版本的插件是否有新版本",
-                "Check all unpinned GitHub-installed plugins for updates",
-            ))
-            .kw("plugin update github gx chajian"),
-            PaletteEntry::new(
                 loc.pick(
-                    "切换侧栏视图（目录 / 数据源 / 队列 / 插件）",
-                    "Cycle Sidebar View (Files / Sources / Queue / Plugins)",
+                    "切换侧栏视图（文件 / 媒体库 / 队列 / 插件）",
+                    "Cycle Sidebar View (Files / Library / Queue / Plugins)",
                 ),
                 loc.pick("工作区", "Workspace"),
                 Host("toggle_sidebar_mode"),
             )
             .sub(sb_sub)
-            .kw("sidebar mode files sources queue plugins cl"),
+            .kw("sidebar mode files library sources queue plugins cl meitiku sjy"),
             PaletteEntry::new(
                 loc.pick(
                     "书签：固定当前目录到常驻书签",
@@ -214,19 +210,29 @@ impl WindowShell {
                 PaletteTarget::PinLocation,
             )
             .kw("pin bookmark sq shuqian"),
-            PaletteEntry::new(
-                loc.pick("管理快捷键方案与按键录制…", "Manage Shortcuts & Keymap…"),
-                loc.pick("设置", "Settings"),
-                Host("shortcuts"),
-            )
-            .kw("shortcuts keymap kjj kuaijiejian"),
-            PaletteEntry::new(
-                loc.pick("管理插件…", "Manage Plugins…"),
-                loc.pick("插件", "Plugin"),
-                Host("plugins"),
-            )
-            .kw("plugins manage cj chajian"),
-        ];
+        ]);
+
+        for action in keymap::actions() {
+            if matches!(
+                action.id,
+                "open_file" | "open_folder" | "open_url" | "open_palette"
+            ) {
+                continue;
+            }
+            primary.push(
+                PaletteEntry::new(
+                    action_title(loc, action.id),
+                    action_category_label(loc, action.category),
+                    PaletteTarget::Action(action.id.to_string()),
+                )
+                .keys(self.live_key(action.id))
+                .kw(format!(
+                    "{} {}",
+                    action.id,
+                    action_search_keywords(action.id)
+                )),
+            );
+        }
 
         for (id, badge, sub) in [
             (
@@ -262,7 +268,7 @@ impl WindowShell {
                 ),
             ),
         ] {
-            entries.push(
+            primary.push(
                 PaletteEntry::new(
                     action_title(loc, id),
                     badge,
@@ -273,34 +279,157 @@ impl WindowShell {
             );
         }
 
-        for action in keymap::actions() {
-            if matches!(action.id, "open_url" | "open_palette") {
-                continue;
-            }
-            entries.push(
+        primary.extend([
+            PaletteEntry::new(
+                loc.pick("管理快捷键方案与按键录制…", "Manage Shortcuts & Keymap…"),
+                loc.pick("设置", "Settings"),
+                Host("shortcuts"),
+            )
+            .kw("shortcuts keymap kjj kuaijiejian"),
+            PaletteEntry::new(
+                loc.pick("管理插件…", "Manage Plugins…"),
+                loc.pick("插件", "Plugin"),
+                Host("plugins"),
+            )
+            .kw("plugins manage cj chajian"),
+        ]);
+
+        let maintenance = vec![
+            PaletteEntry::new(
+                loc.pick("检查客户端更新", "Check for App Updates"),
+                loc.pick("更新", "Update"),
+                Host("check_updates"),
+            )
+            .sub(update_sub)
+            .kw("update release version gx gengxin"),
+            PaletteEntry::new(
+                loc.pick("从 GitHub 安装插件…", "Install Plugin from GitHub…"),
+                loc.pick("插件", "Plugin"),
+                Host("install_github_plugin"),
+            )
+            .sub(loc.pick(
+                "输入 npm 风格简写（owner/repo、#tag）或 GitHub 链接安装社区插件",
+                "Install a community plugin by owner/repo, #tag, or GitHub URL",
+            ))
+            .kw("install github plugin az chajian"),
+            PaletteEntry::new(
+                loc.pick("检查 GitHub 插件更新", "Check GitHub Plugin Updates"),
+                loc.pick("插件", "Plugin"),
+                Host("check_plugin_updates"),
+            )
+            .sub(loc.pick(
+                "巡检全部从 GitHub 安装且未锁版本的插件是否有新版本",
+                "Check all unpinned GitHub-installed plugins for updates",
+            ))
+            .kw("plugin update github gx chajian"),
+            PaletteEntry::new(
+                reset_title,
+                loc.pick("安全", "Safety"),
+                PaletteTarget::ResetAppearance,
+            )
+            .sub(loc.pick(
+                "一键停用异常外观插件、恢复标题栏与默认石墨配色",
+                "Disable theme plugins and restore the titlebar and default Graphite theme",
+            ))
+            .kw("reset appearance theme restore huifu waiguan"),
+        ];
+
+        (primary, maintenance)
+    }
+
+    /// Context-first live entries (recent media, bookmarks, connected sources, chapters,
+    /// time markers) surfaced at the top on empty query, plus secondary dynamic entries
+    /// (source providers, themes, plugin commands) appended after primary commands.
+    fn dynamic_palette_entries(
+        &self,
+        top_context: &mut Vec<PaletteEntry>,
+        secondary_dynamic: &mut Vec<PaletteEntry>,
+        has_query: bool,
+    ) {
+        let loc = self.ui_locale();
+        let active_tag = loc.pick(" [当前]", " [Active]");
+
+        let store = self.catalog().store();
+        let recent_limit = if has_query {
+            usize::MAX
+        } else {
+            EMPTY_QUERY_RECENT_CAP
+        };
+        for uri in store.recent().iter().take(recent_limit) {
+            let sub = match uri {
+                MediaUri::Local(p) => p.display().to_string(),
+                other => other.to_uri_string(),
+            };
+            let name = store.recent_display_name(uri);
+            let title = match loc {
+                UiLocale::ZhHans => format!("最近：{name}"),
+                UiLocale::En => format!("Recent: {name}"),
+            };
+            top_context.push(
                 PaletteEntry::new(
-                    action_title(loc, action.id),
-                    action_category_label(loc, action.category),
-                    PaletteTarget::Action(action.id.to_string()),
+                    title,
+                    loc.pick("最近", "Recent"),
+                    PaletteTarget::RecentMedia {
+                        uri: uri.clone(),
+                        title: store.recent_title(uri).map(str::to_owned),
+                    },
                 )
-                .keys(self.live_key(action.id))
-                .kw(format!(
-                    "{} {}",
-                    action.id,
-                    action_search_keywords(action.id)
-                )),
+                .sub(sub)
+                .kw("recent history zj zuijin lishi"),
             );
         }
 
-        entries
-    }
+        let bookmark_limit = if has_query { usize::MAX } else { 4 };
+        for bm in self.catalog().bookmarks().iter().take(bookmark_limit) {
+            let title = match loc {
+                UiLocale::ZhHans => format!("书签：打开 {}", bm.name),
+                UiLocale::En => format!("Bookmark: Open {}", bm.name),
+            };
+            let sub = match &bm.uri {
+                MediaUri::Local(p) => p.display().to_string(),
+                other => other.to_uri_string(),
+            };
+            top_context.push(
+                PaletteEntry::new(
+                    title,
+                    loc.pick("书签", "Bookmark"),
+                    PaletteTarget::Bookmark(bm.clone()),
+                )
+                .sub(sub)
+                .kw("bookmark sq shuqian"),
+            );
+        }
 
-    /// Entries derived from live state: chapters, markers, plugin sources, themes,
-    /// bookmarks, recent media, and plugin commands, appended after the built-ins.
-    fn dynamic_palette_entries(&self, entries: &mut Vec<PaletteEntry>, has_query: bool) {
-        let loc = self.ui_locale();
-        let active_tag = loc.pick(" [当前]", " [Active]");
+        let source_limit = if has_query { usize::MAX } else { 4 };
+        for (pid, pname, src) in self
+            .plugins()
+            .media_sources()
+            .into_iter()
+            .take(source_limit)
+        {
+            let title = match loc {
+                UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", pname, src.name),
+                UiLocale::En => format!("Library: Browse {} · {}", pname, src.name),
+            };
+            let mut entry = PaletteEntry::new(
+                title,
+                pname,
+                PaletteTarget::BrowsePluginSource {
+                    plugin_id: pid.to_string(),
+                    source_id: src.id.clone(),
+                },
+            )
+            .kw(format!("library source {pid} {} meitiku sjy", src.id));
+            entry.subtitle = src.subtitle.clone();
+            top_context.push(entry);
+        }
+
         let pb = self.playback_view();
+        let chapter_dest = if has_query {
+            &mut *top_context
+        } else {
+            &mut *secondary_dynamic
+        };
         for (ix, ch) in pb.state().chapters.iter().enumerate() {
             let ts = format_time(ch.time);
             let ch_name = if ch.title.trim().is_empty() {
@@ -315,7 +444,7 @@ impl WindowShell {
                 UiLocale::ZhHans => format!("章节：{ch_name} ({ts})"),
                 UiLocale::En => format!("Chapter: {ch_name} ({ts})"),
             };
-            entries.push(
+            chapter_dest.push(
                 PaletteEntry::new(
                     title,
                     loc.pick("章节", "Chapter"),
@@ -334,6 +463,11 @@ impl WindowShell {
                     .cmp(&b.position_ms)
                     .then_with(|| a.id.cmp(&b.id))
             });
+            let marker_dest = if has_query {
+                &mut *top_context
+            } else {
+                &mut *secondary_dynamic
+            };
             for marker in markers {
                 let secs = marker.position_ms as f64 / 1000.0;
                 let ts = format_time(secs);
@@ -346,7 +480,7 @@ impl WindowShell {
                     UiLocale::ZhHans => format!("标记：{label} ({ts})"),
                     UiLocale::En => format!("Marker: {label} ({ts})"),
                 };
-                entries.push(
+                marker_dest.push(
                     PaletteEntry::new(
                         title,
                         loc.pick("标记", "Marker"),
@@ -356,134 +490,6 @@ impl WindowShell {
                     .kw("marker bookmark time biaoji mk"),
                 );
             }
-        }
-        for (pid, spec) in self.plugins().source_providers() {
-            let title = match loc {
-                UiLocale::ZhHans => format!("数据源：添加{}…", spec.label),
-                UiLocale::En => format!("Source: Add {}…", spec.label),
-            };
-            entries.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("数据源", "Source"),
-                    PaletteTarget::Plugin {
-                        plugin_id: pid,
-                        command_id: spec.add_command_id,
-                    },
-                )
-                .kw("source provider add sjy"),
-            );
-        }
-
-        for th in BUILTIN_THEMES {
-            let cur = if self.settings().theme_id.eq_ignore_ascii_case(th.id) {
-                active_tag
-            } else {
-                ""
-            };
-            let tname = th.display_name(loc);
-            let title = match loc {
-                UiLocale::ZhHans => format!("主题：切换到 {tname}{cur}"),
-                UiLocale::En => format!("Theme: Switch to {tname}{cur}"),
-            };
-            entries.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("主题", "Theme"),
-                    PaletteTarget::Theme(th.id.to_string()),
-                )
-                .sub(th.display_description(loc))
-                .kw(format!("theme {} zt zhuti", th.id)),
-            );
-        }
-
-        for opt in self.app.selectable_plugin_themes() {
-            let cur = if self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id) {
-                active_tag
-            } else {
-                ""
-            };
-            let title = match loc {
-                UiLocale::ZhHans => format!("插件主题：切换到 {}{cur}", opt.display_name),
-                UiLocale::En => format!("Plugin Theme: Switch to {}{cur}", opt.display_name),
-            };
-            let sub = match loc {
-                UiLocale::ZhHans => format!("由插件 {} 提供的界面外观", opt.plugin_id),
-                UiLocale::En => format!("Appearance provided by plugin {}", opt.plugin_id),
-            };
-            entries.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("主题", "Theme"),
-                    PaletteTarget::Theme(opt.theme_id),
-                )
-                .sub(sub)
-                .kw(format!("plugin theme {} zt zhuti", opt.plugin_id)),
-            );
-        }
-
-        for (pid, pname, src) in self.plugins().media_sources() {
-            let title = match loc {
-                UiLocale::ZhHans => format!("数据源：浏览 {} · {}", pname, src.name),
-                UiLocale::En => format!("Source: Browse {} · {}", pname, src.name),
-            };
-            let mut entry = PaletteEntry::new(
-                title,
-                pname,
-                PaletteTarget::BrowsePluginSource {
-                    plugin_id: pid.to_string(),
-                    source_id: src.id.clone(),
-                },
-            )
-            .kw(format!("source {pid} {} sjy", src.id));
-            entry.subtitle = src.subtitle.clone();
-            entries.push(entry);
-        }
-
-        for bm in self.catalog().bookmarks() {
-            let title = match loc {
-                UiLocale::ZhHans => format!("书签：打开 {}", bm.name),
-                UiLocale::En => format!("Bookmark: Open {}", bm.name),
-            };
-            entries.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("书签", "Bookmark"),
-                    PaletteTarget::Bookmark(bm.clone()),
-                )
-                .sub(bm.uri.to_uri_string())
-                .kw("bookmark sq shuqian"),
-            );
-        }
-
-        let store = self.catalog().store();
-        let recent_limit = if has_query {
-            usize::MAX
-        } else {
-            EMPTY_QUERY_RECENT_CAP
-        };
-        for uri in store.recent().iter().take(recent_limit) {
-            let sub = match uri {
-                MediaUri::Local(p) => p.display().to_string(),
-                other => other.to_uri_string(),
-            };
-            let name = store.recent_display_name(uri);
-            let title = match loc {
-                UiLocale::ZhHans => format!("最近：{name}"),
-                UiLocale::En => format!("Recent: {name}"),
-            };
-            entries.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("最近", "Recent"),
-                    PaletteTarget::RecentMedia {
-                        uri: uri.clone(),
-                        title: store.recent_title(uri).map(str::to_owned),
-                    },
-                )
-                .sub(sub)
-                .kw("recent history zj zuijin lishi"),
-            );
         }
 
         for (pid, pname, cmd) in self.plugins().commands() {
@@ -516,13 +522,96 @@ impl WindowShell {
             .keys(bound)
             .kw(format!("plugin {pid} {}", cmd.id));
             entry.subtitle = subtitle;
-            entries.push(entry);
+            secondary_dynamic.push(entry);
+        }
+
+        for (pid, spec) in self.plugins().source_providers() {
+            let title = match loc {
+                UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
+                UiLocale::En => format!("Library: Add {}…", spec.label),
+            };
+            secondary_dynamic.push(
+                PaletteEntry::new(
+                    title,
+                    loc.pick("媒体库", "Library"),
+                    PaletteTarget::Plugin {
+                        plugin_id: pid,
+                        command_id: spec.add_command_id,
+                    },
+                )
+                .kw("library source provider add meitiku sjy"),
+            );
+        }
+
+        for th in BUILTIN_THEMES {
+            let cur = if self.settings().theme_id.eq_ignore_ascii_case(th.id) {
+                active_tag
+            } else {
+                ""
+            };
+            let tname = th.display_name(loc);
+            let title = match loc {
+                UiLocale::ZhHans => format!("主题：切换到 {tname}{cur}"),
+                UiLocale::En => format!("Theme: Switch to {tname}{cur}"),
+            };
+            secondary_dynamic.push(
+                PaletteEntry::new(
+                    title,
+                    loc.pick("主题", "Theme"),
+                    PaletteTarget::Theme(th.id.to_string()),
+                )
+                .sub(th.display_description(loc))
+                .kw(format!("theme {} zt zhuti", th.id)),
+            );
+        }
+
+        for opt in self.app.selectable_plugin_themes() {
+            let cur = if self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id) {
+                active_tag
+            } else {
+                ""
+            };
+            let title = match loc {
+                UiLocale::ZhHans => format!("插件主题：切换到 {}{cur}", opt.display_name),
+                UiLocale::En => format!("Plugin Theme: Switch to {}{cur}", opt.display_name),
+            };
+            let sub = match loc {
+                UiLocale::ZhHans => format!("由插件 {} 提供的界面外观", opt.plugin_id),
+                UiLocale::En => format!("Appearance provided by plugin {}", opt.plugin_id),
+            };
+            secondary_dynamic.push(
+                PaletteEntry::new(
+                    title,
+                    loc.pick("主题", "Theme"),
+                    PaletteTarget::Theme(opt.theme_id),
+                )
+                .sub(sub)
+                .kw(format!("plugin theme {} zt zhuti", opt.plugin_id)),
+            );
         }
     }
 
     fn palette_entries(&self) -> Vec<PaletteEntry> {
-        let mut entries = self.builtin_palette_entries();
+        let tokens: Vec<String> = self
+            .text_inputs
+            .palette_input
+            .text()
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (primary_builtins, maintenance) = self.builtin_palette_entries();
+        let mut top_context = Vec::new();
+        let mut secondary_dynamic = Vec::new();
+        self.dynamic_palette_entries(&mut top_context, &mut secondary_dynamic, !tokens.is_empty());
 
+        let mut entries = Vec::with_capacity(
+            top_context.len()
+                + primary_builtins.len()
+                + secondary_dynamic.len()
+                + maintenance.len()
+                + 1,
+        );
         let loc = self.ui_locale();
         if let UpdaterState::ReadyToRestart {
             info,
@@ -534,8 +623,7 @@ impl WindowShell {
                 UiLocale::ZhHans => format!("立即重启并更新至 Iris v{}", info.version),
                 UiLocale::En => format!("Restart and Update to Iris v{}", info.version),
             };
-            entries.insert(
-                0,
+            entries.push(
                 PaletteEntry::new(
                     title,
                     loc.pick("更新", "Update"),
@@ -549,15 +637,10 @@ impl WindowShell {
             );
         }
 
-        let tokens: Vec<String> = self
-            .text_inputs
-            .palette_input
-            .text()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.dynamic_palette_entries(&mut entries, !tokens.is_empty());
+        entries.extend(top_context);
+        entries.extend(primary_builtins);
+        entries.extend(secondary_dynamic);
+        entries.extend(maintenance);
 
         if !tokens.is_empty() {
             entries.retain(|e| palette_matches_query(e, &tokens));
@@ -690,9 +773,10 @@ pub(super) fn render_command_palette(
     let scrim_top = m.modal_scrim_top(t);
     let avail_h = (f32::from(viewport.height) - f32::from(scrim_top)).max(0.);
     let margin = 12.;
-    let top = (avail_h * 0.1).clamp(margin, 64.);
-    let width = (f32::from(viewport.width) - 2. * margin).clamp(0., 540.);
-    let height = (avail_h - top - margin).clamp(0., 420.);
+    let scale = t.ui_scale.max(1.0);
+    let top = (avail_h * 0.08).clamp(margin, 56.);
+    let width = (f32::from(viewport.width) - 2. * margin).clamp(0., (560. * scale).round());
+    let height = (avail_h - top - margin).clamp(0., (440. * scale).round());
 
     div()
         .id("palette-backdrop")
@@ -753,8 +837,8 @@ pub(super) fn render_command_palette(
                                     kind: TextFieldKind::Palette,
                                     placeholder: loc
                                         .pick(
-                                            "输入命令、主题、数据源或插件动作…",
-                                            "Type a command, theme, source, or plugin action…",
+                                            "输入命令、最近媒体、书签、主题或插件动作…",
+                                            "Type a command, recent item, bookmark, theme, or plugin action…",
                                         )
                                         .into(),
                                     height: px((f32::from(t.control_h_md) + 6.).max(34.)),
@@ -775,8 +859,10 @@ pub(super) fn render_command_palette(
                         .overflow_y_scroll()
                         .track_scroll(&scroll_handle)
                         .p(px(6.))
+                        .pb(px(8.))
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .when(entries.is_empty(), |d| {
                             d.child(
                                 div()

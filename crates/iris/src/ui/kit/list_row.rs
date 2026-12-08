@@ -45,6 +45,64 @@ pub(in crate::ui) fn kind_glyph(kind: Kind) -> Icon {
     }
 }
 
+/// Splits a long media filename into `(truncatable_prefix, fixed_tail)` so narrow sidebars
+/// middle-truncate `prefix` with `…` while preserving the trailing distinguishing suffix and
+/// file extension (e.g. `_v2.mp4`, `-01.mkv`, `bit.wav`) at any container width or font scale.
+pub(in crate::ui) fn split_filename_tail(title: &str) -> (&str, Option<&str>) {
+    let Some(dot_idx) = title.rfind('.').filter(|&idx| idx > 0) else {
+        return (title, None);
+    };
+    let ext = &title[dot_idx + 1..];
+    if ext.is_empty() || ext.len() > 5 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return (title, None);
+    }
+    let stem = &title[..dot_idx];
+    let stem_chars = stem.chars().count();
+    if stem_chars <= 10 {
+        return (title, None);
+    }
+    let Some((split_at, _)) = stem.char_indices().rev().nth(2) else {
+        return (title, None);
+    };
+    if split_at == 0 {
+        return (title, None);
+    }
+    (&title[..split_at], Some(&title[split_at..]))
+}
+
+/// Renders a single-line title that preserves trailing suffix + `.ext` when truncated.
+pub(in crate::ui) fn middle_ellipsis_title(title: SharedString, text_size: gpui::Pixels) -> Div {
+    let raw = title.as_ref();
+    if let (prefix, Some(tail)) = split_filename_tail(raw) {
+        let prefix_str = SharedString::from(prefix.to_owned());
+        let tail_str = SharedString::from(tail.to_owned());
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .text_size(text_size)
+            .child(
+                div()
+                    .flex_shrink()
+                    .min_w(px(0.))
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .child(prefix_str),
+            )
+            .child(div().flex_none().whitespace_nowrap().child(tail_str))
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .line_clamp(1)
+            .text_ellipsis()
+            .text_size(text_size)
+            .child(title)
+    }
+}
+
 /// Single-line selectable list row with unified right-side `t.accent` checkmark.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn select_row(
@@ -192,7 +250,7 @@ pub(in crate::ui) fn media_row(
     cx: &App,
 ) -> Stateful<Div> {
     let mono_font = ThemeFonts::of(cx).mono;
-    let glyph = if spec.is_current {
+    let glyph = if spec.is_current && spec.kind != Kind::Photo {
         Icon::Play
     } else {
         kind_glyph(spec.kind)
@@ -253,15 +311,7 @@ pub(in crate::ui) fn media_row(
                 .into_any_element(),
             None => icon(glyph, 14., glyph_color).into_any_element(),
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_md)
-                .child(spec.title),
-        )
+        .child(middle_ellipsis_title(spec.title, t.text_md))
         .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t, cx)))
         .when_some(
             spec.meta.filter(|m| !m.is_empty() && !spec.is_live),
@@ -516,7 +566,42 @@ pub(in crate::ui) fn thumb_hit_test(
 
 #[cfg(test)]
 mod tests {
-    use super::{ThumbHit, scrollbar_geometry, scrollbar_offset_for_pointer, thumb_hit_test};
+    use iris_core::library::Kind;
+
+    use super::{
+        ThumbHit, kind_glyph, scrollbar_geometry, scrollbar_offset_for_pointer,
+        split_filename_tail, thumb_hit_test,
+    };
+
+    #[test]
+    fn split_filename_tail_preserves_suffix_and_extension_for_long_cjk_and_ascii_names() {
+        assert_eq!(
+            split_filename_tail("[4K 60fps] 2026年度冰岛极光航拍粗剪_DirectorCut_v2.mp4"),
+            (
+                "[4K 60fps] 2026年度冰岛极光航拍粗剪_DirectorCut",
+                Some("_v2.mp4")
+            )
+        );
+        assert_eq!(
+            split_filename_tail("03-ambient-soundtrack-master-48khz-24bit.wav"),
+            ("03-ambient-soundtrack-master-48khz-24", Some("bit.wav"))
+        );
+        // Multi-byte UTF-8 characters right before `.ext` split strictly on char boundaries.
+        assert_eq!(
+            split_filename_tail("2026年春季旅行纪录片最终调色母版第02集.mkv"),
+            ("2026年春季旅行纪录片最终调色母版第", Some("02集.mkv"))
+        );
+        // Short filenames and non-extension titles stay intact.
+        assert_eq!(
+            split_filename_tail("sample_01.mp4"),
+            ("sample_01.mp4", None)
+        );
+        assert_eq!(
+            split_filename_tail("NHK World Live"),
+            ("NHK World Live", None)
+        );
+        assert_eq!(kind_glyph(Kind::Photo), crate::assets::Icon::Photo);
+    }
 
     #[test]
     fn short_scroll_tracks_fit_the_thumb_at_both_ends() {

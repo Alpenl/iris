@@ -16,7 +16,7 @@ use gpui::{
 use iris_core::library::Kind;
 use iris_core::settings::ResolvedChromeStyle;
 
-pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility};
+pub(in crate::ui) use dock::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
 #[cfg(test)]
 pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
 pub(in crate::ui) use fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
@@ -136,15 +136,41 @@ impl WindowShell {
         )
     }
 
-    pub(in crate::ui) fn current_dock_visibility(&self, window: &Window) -> Option<DockVisibility> {
-        let kind = self.playback_view().kind()?;
+    pub(in crate::ui) fn dock_slot_occupancy(&self) -> DockSlotOccupancy {
+        let has_stream_variant = self.plugins().active_stream_meta().is_some_and(|meta| {
+            !meta.variants.is_empty()
+                && self.playback_view().current_media_uri().is_some()
+                && meta
+                    .plugin_id
+                    .as_deref()
+                    .is_none_or(|pid| self.plugins().is_ready(pid))
+        });
+        DockSlotOccupancy {
+            toolbar_buttons: self.plugins().toolbar_buttons().len(),
+            status_badges: self.plugins().status_badges().len(),
+            has_stream_variant,
+            has_dock_sidebar_toggle: self.windowed_titlebar_hidden(),
+        }
+    }
+
+    pub(in crate::ui) fn dock_visibility_for_kind(
+        &self,
+        kind: Kind,
+        window: &Window,
+    ) -> DockVisibility {
         let avail_w = self.dock_available_width(window);
-        Some(DockVisibility::for_scaled_width(
+        DockVisibility::for_scaled_width_with_slots(
             avail_w,
             self.settings().ui_font_scale,
             kind,
             self.app.effective_chrome_style(),
-        ))
+            self.dock_slot_occupancy(),
+        )
+    }
+
+    pub(in crate::ui) fn current_dock_visibility(&self, window: &Window) -> Option<DockVisibility> {
+        let kind = self.playback_view().kind()?;
+        Some(self.dock_visibility_for_kind(kind, window))
     }
 }
 
@@ -158,8 +184,7 @@ pub(in crate::ui) fn render_dock(
     let t = ThemeTokens::of(cx);
     let kind = m.playback_view().kind().unwrap_or(Kind::Video);
     let style = m.app.effective_chrome_style();
-    let avail_w = m.dock_available_width(window);
-    let vis = DockVisibility::for_scaled_width(avail_w, t.ui_scale, kind, style);
+    let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
     let capsule = floating && pres.floating_dock.capsule;

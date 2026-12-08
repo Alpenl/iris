@@ -161,6 +161,9 @@ impl WindowShell {
             self.sync_favorite_scan_handle();
             self.ensure_filmstrip_thumbnails(cx);
         }
+        if d.catalog_changed && self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
 
         let now = Instant::now();
         let mut workspace_dirty = d.theme_changed;

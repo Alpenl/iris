@@ -14,6 +14,7 @@ use gpui::{
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::SPEED_STEPS;
+use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::actions::{
@@ -456,6 +457,26 @@ fn kb_bar_from_model<S, A>(
         .map(|ix| (ix, entries.len(), entries[ix].label.clone()))
 }
 
+/// Clamps an anchored popover's horizontal `left` coordinate inside `player_span` (when a docked
+/// sidebar is open and the player pane is wide enough) so bottom-dock popovers (`⋯ More`, `Speed`,
+/// `Audio`, `Subtitles`) never bleed across the sidebar divider.
+pub(in crate::ui) fn clamp_popover_left(
+    vw: f32,
+    pop_w: f32,
+    anchor_cx: f32,
+    player_span: Option<(f32, f32)>,
+) -> f32 {
+    if let Some((span_l, span_r)) = player_span {
+        let min_l = span_l + 8.;
+        let max_l = span_r - pop_w - 8.;
+        if max_l >= min_l {
+            return (anchor_cx - pop_w * 0.5).clamp(min_l, max_l);
+        }
+    }
+    let max_l = (vw - pop_w - 8.).max(8.);
+    (anchor_cx - pop_w * 0.5).clamp(8., max_l)
+}
+
 pub(super) fn render_popover(
     model: &Entity<WindowShell>,
     kind: PopoverKind,
@@ -467,24 +488,30 @@ pub(super) fn render_popover(
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
+    let pop_scale = t.ui_scale.max(1.0);
 
-    let base_pop_w: f32 = match kind {
+    let base_pop_w: f32 = (match kind {
         PopoverKind::Speed => 172.,
         PopoverKind::Variants => 204.,
         PopoverKind::PluginOverflow => 236.,
         PopoverKind::More => 276.,
         PopoverKind::Subtitles | PopoverKind::Audio => 284.,
-    };
-    let base_max_h: f32 = match kind {
+    } * pop_scale)
+        .round();
+    let base_max_h: f32 = (match kind {
         PopoverKind::More | PopoverKind::Audio => 440.,
         PopoverKind::Subtitles => 400.,
         PopoverKind::PluginOverflow => 320.,
         _ => 360.,
-    };
+    } * pop_scale)
+        .round();
 
     let win_sz = window.viewport_size();
     let vw = f32::from(win_sz.width);
     let vh = f32::from(win_sz.height);
+    let docked_sidebar_w = (!fullscreen && m.settings().directory_open)
+        .then(|| m.effective_sidebar_width().min((vw - 220.).max(180.)));
+    let dir_side = m.settings().directory_side;
     let pop_w = base_pop_w.min((vw - 16.).max(140.));
 
     let anchor = if kind == PopoverKind::PluginOverflow && m.plugin_ui.overflow_from_status {
@@ -503,10 +530,16 @@ pub(super) fn render_popover(
         let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
         center_y < vh * 0.5
     });
+    let player_span = (!is_top_anchored)
+        .then_some(docked_sidebar_w)
+        .flatten()
+        .map(|sb_w| match dir_side {
+            Side::Left => (sb_w, vw),
+            Side::Right => (0., (vw - sb_w).max(0.)),
+        });
     let left_px = anchor.map(|ab| {
         let btn_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
-        let max_l = (vw - pop_w - 8.).max(8.);
-        (btn_cx - pop_w * 0.5).clamp(8., max_l)
+        clamp_popover_left(vw, pop_w, btn_cx, player_span)
     });
     let (margin_v, max_h) = if is_top_anchored {
         let top = anchor.map_or_else(
@@ -647,7 +680,11 @@ pub(super) fn render_popover(
         if let Some(left) = left_px {
             base.left(px(left))
         } else {
-            base.right(px(12.))
+            let fallback_right = match (docked_sidebar_w, dir_side) {
+                (Some(sb_w), Side::Right) if vw - sb_w >= pop_w + 20. => sb_w + 12.,
+                _ => 12.,
+            };
+            base.right(px(fallback_right))
         }
     };
 

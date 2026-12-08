@@ -1526,3 +1526,142 @@ fn settings_keys_clear_helpers_preserve_non_settings_and_font_draft_boundaries()
     );
     assert!(buffers.form_fields.contains_key("sb:plugin:filter"));
 }
+
+#[test]
+fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_scaled_ui() {
+    use gpui::{Action, KeyContext};
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::library::Kind;
+    use iris_core::settings::ResolvedChromeStyle;
+
+    use super::actions::{
+        CycleWindowSize, ExitFullscreen, OpenCommandPalette, OpenFile, RotateCw, SeekForwardExact,
+        SpeedDown, ToggleDirectory, ToggleFullscreen, ToggleMute, TogglePause, ToggleSearch,
+        ToggleSubs, VolumeUp, runtime_bindings,
+    };
+    use super::build_root_key_context;
+    use super::controls::{DockSlotOccupancy, DockVisibility};
+    use super::popover::clamp_popover_left;
+    use super::viewport::build_viewport_key_context_with_sidebar_nav;
+
+    // 1. Reclaimed dock width has zero hidden slack, never gives Photo stream-variant credit,
+    //    never self-bootstraps plugin toolbar onto narrow docks, and at 135% UI scale + 744pt
+    //    player width keeps Volume/Speed visible while `visible ⊕ overflow` stays disjoint.
+    let empty_slots = DockSlotOccupancy {
+        toolbar_buttons: 0,
+        status_badges: 0,
+        has_stream_variant: false,
+        has_dock_sidebar_toggle: false,
+    };
+    let one_tb_slots = DockSlotOccupancy {
+        toolbar_buttons: 1,
+        ..empty_slots
+    };
+    let two_tb_slots = DockSlotOccupancy {
+        toolbar_buttons: 2,
+        ..empty_slots
+    };
+    assert_eq!(empty_slots.reclaimed_width_for_kind(Kind::Video), 106.0);
+    assert_eq!(
+        DockSlotOccupancy::WORST_CASE.reclaimed_width_for_kind(Kind::Video),
+        0.0
+    );
+    assert!(
+        one_tb_slots.reclaimed_width_for_kind(Kind::Video)
+            < empty_slots.reclaimed_width_for_kind(Kind::Video)
+    );
+    assert!(
+        two_tb_slots.reclaimed_width_for_kind(Kind::Video)
+            < one_tb_slots.reclaimed_width_for_kind(Kind::Video)
+    );
+    assert_eq!(
+        empty_slots.reclaimed_width_for_kind(Kind::Photo),
+        DockSlotOccupancy {
+            has_stream_variant: true,
+            ..empty_slots
+        }
+        .reclaimed_width_for_kind(Kind::Photo)
+    );
+    let narrow_with_two_tb = DockVisibility::for_width_with_slots(
+        536.0,
+        Kind::Video,
+        ResolvedChromeStyle::Standard,
+        two_tb_slots,
+    );
+    assert!(!narrow_with_two_tb.show_plugin_toolbar);
+
+    let vis_reclaimed = DockVisibility::for_scaled_width_with_slots(
+        744.0,
+        1.35,
+        Kind::Video,
+        ResolvedChromeStyle::Standard,
+        one_tb_slots,
+    );
+    assert!(vis_reclaimed.show_volume_bars);
+    assert!(vis_reclaimed.show_speed);
+    assert!(vis_reclaimed.show_audio_track);
+    assert!(vis_reclaimed.show_subtitles);
+    assert!(!vis_reclaimed.show_plugin_toolbar);
+    let visible = vis_reclaimed.visible_secondary_controls(Kind::Video);
+    let overflow = vis_reclaimed.overflow_controls(Kind::Video);
+    assert_eq!(visible.len() + overflow.len(), 9);
+    for ctrl in &visible {
+        assert!(!overflow.contains(ctrl));
+    }
+
+    // 2. Anchored bottom-dock popovers clamp strictly inside the player pane on both right and left
+    //    docked sidebars so they never bleed across the sidebar divider.
+    // Right sidebar (`player_span = [0, 744]`), `⋯` anchor near right edge of dock (`x = 706`).
+    let right_clamped = clamp_popover_left(1264.0, 373.0, 706.0, Some((0.0, 744.0)));
+    assert!(right_clamped >= 8.0 && right_clamped + 373.0 <= 744.0 - 8.0 + 1e-3);
+    // Left sidebar (`player_span = [520, 1264]`), anchor near left edge of player (`x = 550`).
+    let left_clamped = clamp_popover_left(1264.0, 373.0, 550.0, Some((520.0, 1264.0)));
+    assert!(left_clamped >= 528.0 - 1e-3 && left_clamped + 373.0 <= 1264.0 - 8.0 + 1e-3);
+
+    // 3. `Tab` sidebar keyboard navigation (`[Workspace, Viewport media=video SidebarNav]`) suppresses
+    //    only sidebar-nav reserved keys (`Enter`, `Up`/`Down`, `[`/`]`, etc.), while preserving
+    //    playback/media `Viewport` shortcuts (`Space`, `Left`/`Right`, `m`, `v`, `r`, etc.) as well
+    //    as `Tab` (`ToggleDirectory`), `Ctrl+P`, `Ctrl+F`, `Ctrl+O`, and `Esc`.
+    let sidebar_nav_ctx = [
+        build_root_key_context(false, false, false),
+        build_viewport_key_context_with_sidebar_nav(
+            false,
+            false,
+            true,
+            false,
+            Some(Kind::Video),
+            false,
+        ),
+    ];
+    for scheme in [KeymapScheme::IrisDefault, KeymapScheme::PotPlayer] {
+        let mut km = Keymap::default();
+        km.scheme = scheme;
+        let bindings = runtime_bindings(&km);
+        let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
+            bindings
+                .iter()
+                .filter(|b| action.partial_eq(b.action()))
+                .any(|b| b.predicate().is_none_or(|p| p.depth_of(ctx).is_some()))
+        };
+        assert!(matches_ctx(&TogglePause, &sidebar_nav_ctx));
+        assert!(matches_ctx(&SeekForwardExact, &sidebar_nav_ctx));
+        assert!(matches_ctx(&ToggleMute, &sidebar_nav_ctx));
+        assert!(matches_ctx(&ToggleSubs, &sidebar_nav_ctx));
+        assert!(matches_ctx(&RotateCw, &sidebar_nav_ctx));
+        assert!(!matches_ctx(&VolumeUp, &sidebar_nav_ctx));
+        if scheme == KeymapScheme::IrisDefault {
+            assert!(!matches_ctx(&CycleWindowSize, &sidebar_nav_ctx));
+            assert!(!matches_ctx(&SpeedDown, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
+        } else {
+            // PotPlayer binds `Enter` to `ToggleFullscreen` and `F7` to `ToggleDirectory`.
+            assert!(!matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+        }
+        assert!(matches_ctx(&OpenCommandPalette, &sidebar_nav_ctx));
+        assert!(matches_ctx(&ToggleSearch, &sidebar_nav_ctx));
+        assert!(matches_ctx(&OpenFile, &sidebar_nav_ctx));
+        assert!(matches_ctx(&ExitFullscreen, &sidebar_nav_ctx));
+    }
+}
