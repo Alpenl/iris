@@ -17,6 +17,7 @@ use iris_core::settings::Side;
 
 use super::chrome::FloatingDockGeometry;
 use super::context_menu::{ContextMenu, ContextTarget};
+use super::kit::ellipsis_text;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::platform;
@@ -570,15 +571,7 @@ fn fullscreen_name_chip(
         .bg(t.overlay)
         .border_1()
         .border_color(t.line)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_md)
-                .child(name),
-        )
+        .child(ellipsis_text(name).flex_1().text_size(t.text_md))
         .when_some(info, |d, info| {
             d.child(
                 div()

@@ -16,7 +16,7 @@ use iris_core::player::format_time;
 use super::WindowShell;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, hstack};
+use super::kit::{badge_pill, ellipsis_text, hstack};
 use super::state::{BuiltinDialog, SettingsTab};
 use super::strings::presets as p_str;
 use super::views::model_listener;
@@ -942,27 +942,19 @@ pub(super) fn render_command_palette(
                                         .gap(px(2.))
                                         .child(
                                             hstack(0.).w_full().child(
-                                                div()
+                                                ellipsis_text(entry.title)
                                                     .flex_1()
-                                                    .min_w(px(0.))
-                                                    .line_clamp(1)
-                                                    .text_ellipsis()
                                                     .text_size(t.text_md)
-                                                    .text_color(t.text)
-                                                    .child(entry.title),
+                                                    .text_color(t.text),
                                             ),
                                         )
                                         .when_some(entry.subtitle, |d, sub| {
                                             d.child(
                                                 hstack(0.).w_full().child(
-                                                    div()
+                                                    ellipsis_text(sub)
                                                         .flex_1()
-                                                        .min_w(px(0.))
-                                                        .line_clamp(1)
-                                                        .text_ellipsis()
                                                         .text_size(t.text_xs)
-                                                        .text_color(t.text_dim)
-                                                        .child(sub),
+                                                        .text_color(t.text_dim),
                                                 ),
                                             )
                                         }),

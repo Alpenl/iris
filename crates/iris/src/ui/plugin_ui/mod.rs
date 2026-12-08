@@ -21,7 +21,7 @@ use iris_core::settings::ResolvedChromeStyle;
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
-use super::kit::{panel_header, surface_card, tip};
+use super::kit::{ellipsis_text, panel_header, surface_card, tip};
 use super::state::PopoverKind;
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -739,14 +739,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
                     .when_some(dot_col, |d, col| {
                         d.child(div().flex_none().size(px(5.)).bg(col))
                     })
-                    .child(
-                        div()
-                            .max_w(px((160. * t.ui_scale).round()))
-                            .min_w(px(0.))
-                            .line_clamp(1)
-                            .text_ellipsis()
-                            .child(label),
-                    )
+                    .child(ellipsis_text(label).max_w(px((160. * t.ui_scale).round())))
             }))
             .when_some(overflow_tip, |d, tip_str| {
                 let btn = div()
@@ -870,14 +863,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
                             );
                         }))
                         .child(if is_collapsed { "▸" } else { "▾" })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .child(title),
-                        )
+                        .child(ellipsis_text(title).flex_1())
                         .into_any_element(),
                 )
             } else if !section.heading.is_empty() {

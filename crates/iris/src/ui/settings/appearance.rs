@@ -22,7 +22,9 @@ use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for};
 use super::super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
 };
-use super::super::kit::{badge_pill, hbetween, hstack, icon, tab_strip_item, vstack};
+use super::super::kit::{
+    badge_pill, ellipsis_text, hbetween, hstack, icon, tab_strip_item, vstack,
+};
 use super::super::state::{AppearanceView, settings_keys};
 use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
@@ -125,28 +127,20 @@ fn render_theme_card(
                 .w_full()
                 .child(
                     hstack(6.).flex_1().min_w(px(0.)).child(swatch).child(
-                        div()
+                        ellipsis_text(th.display_name(loc))
                             .flex_1()
-                            .min_w(px(0.))
                             .text_size(t.text_md)
-                            .text_color(t.text)
-                            .line_clamp(1)
-                            .text_ellipsis()
-                            .child(th.display_name(loc)),
+                            .text_color(t.text),
                     ),
                 )
                 .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
         )
         .child(
             hstack(0.).w_full().child(
-                div()
+                ellipsis_text(th.display_description(loc))
                     .flex_1()
-                    .min_w(px(0.))
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .child(th.display_description(loc)),
+                    .text_color(t.text_faint),
             ),
         )
         .into_any_element()

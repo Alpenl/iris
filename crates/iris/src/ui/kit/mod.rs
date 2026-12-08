@@ -1,11 +1,14 @@
 //! Shared GPUI component kit: icons, buttons, badges, cards, headers, tab strips,
 //! separators, tooltips, text inputs, form controls, virtualized list rows, and modal shells.
 
+mod ellipsis;
 pub(super) mod form;
 pub(super) mod list_row;
 pub(super) mod modal;
 pub(super) mod text_buffer;
 pub(super) mod text_field;
+
+pub(in crate::ui) use ellipsis::ellipsis_text;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight,
@@ -304,14 +307,10 @@ pub(in crate::ui) fn panel_header(
                 .gap(px(SPACE_SM))
                 .child(div().size(px(6.)).flex_none().bg(t.accent))
                 .child(
-                    div()
-                        .min_w(px(0.))
+                    ellipsis_text(title)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(t.text_lg)
-                        .text_color(t.text)
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(title.into()),
+                        .text_color(t.text),
                 )
                 .when_some(hint.filter(|h| !h.is_empty()), |d, hint| {
                     d.child(
@@ -378,13 +377,7 @@ pub(in crate::ui) fn nav_tab_item(
             d.text_color(t.text_dim)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(
-            div()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(label.into()),
-        )
+        .child(ellipsis_text(label))
         .when_some(badge, |d, b| {
             d.child(
                 div()
@@ -440,13 +433,7 @@ pub(in crate::ui) fn tab_strip_item(
             d.text_color(t.text_dim)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(
-            div()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(label.into()),
-        )
+        .child(ellipsis_text(label))
         .when_some(badge, |d, b| d.child(badge_pill(b, active, t, cx)))
 }
 

@@ -8,7 +8,7 @@ use gpui::{
 };
 use iris_core::library::Kind;
 
-use super::{badge_pill, icon};
+use super::{badge_pill, ellipsis_text, icon};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -83,23 +83,10 @@ pub(in crate::ui) fn middle_ellipsis_title(title: SharedString, text_size: gpui:
             .flex()
             .items_center()
             .text_size(text_size)
-            .child(
-                div()
-                    .flex_shrink()
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .child(prefix_str),
-            )
+            .child(ellipsis_text(prefix_str).flex_shrink())
             .child(div().flex_none().whitespace_nowrap().child(tail_str))
     } else {
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .line_clamp(1)
-            .text_ellipsis()
-            .text_size(text_size)
-            .child(title)
+        ellipsis_text(title).flex_1().text_size(text_size)
     }
 }
 
@@ -142,14 +129,7 @@ pub(in crate::ui) fn select_row(
             d.text_color(t.text_muted)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(label.into()),
-        )
+        .child(ellipsis_text(label).flex_1())
         .child(
             div()
                 .flex_none()
@@ -205,27 +185,15 @@ pub(in crate::ui) fn folder_row(
         })
         .active(|s| s.bg(t.selected))
         .child(icon(glyph, 14., if is_up { t.text_dim } else { t.accent }))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .text_size(t.text_md)
-                .child(title.into()),
-        )
+        .child(ellipsis_text(title).flex_1().text_size(t.text_md))
         .when_some(subtitle.filter(|s| !s.is_empty()), |d, sub| {
             d.child(
-                div()
+                ellipsis_text(sub)
                     .flex_shrink()
                     .max_w(px(110.))
-                    .min_w(px(0.))
-                    .line_clamp(1)
-                    .text_ellipsis()
                     .font_family(mono_font)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(sub),
+                    .text_color(t.text_faint),
             )
         })
 }
@@ -317,16 +285,12 @@ pub(in crate::ui) fn media_row(
             spec.meta.filter(|m| !m.is_empty() && !spec.is_live),
             |d, meta| {
                 d.child(
-                    div()
+                    ellipsis_text(meta)
                         .flex_shrink()
                         .max_w(px(110.))
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
                         .font_family(mono_font)
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(meta),
+                        .text_color(t.text_faint),
                 )
             },
         )

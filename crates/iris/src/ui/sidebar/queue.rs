@@ -21,7 +21,7 @@ use super::super::kit::list_row::{
     MediaRowSpec, interactive_scrollbar, media_row, row_action_icon,
 };
 use super::super::kit::{
-    ButtonSize, ButtonVariant, button, compact_icon_button, hstack, icon, tip,
+    ButtonSize, ButtonVariant, button, compact_icon_button, ellipsis_text, hstack, icon, tip,
 };
 use super::super::nav::ListCursor;
 use super::super::state::ScrollbarTarget;
@@ -378,13 +378,7 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
             13.,
             if order_active { t.accent } else { t.text_dim },
         ))
-        .child(
-            div()
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(order_label),
-        );
+        .child(ellipsis_text(order_label));
 
     let clear_btn = if confirm_clear_queue {
         div()

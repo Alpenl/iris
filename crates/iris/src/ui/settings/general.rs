@@ -16,8 +16,8 @@ use iris_core::settings::path as settings_path;
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, bordered_button, button, hbetween, hstack, section_label,
-    tab_strip_item, vstack,
+    ButtonSize, ButtonVariant, bordered_button, button, ellipsis_text, hbetween, hstack,
+    section_label, tab_strip_item, vstack,
 };
 use super::super::state::GeneralView;
 use super::super::strings::settings as s_str;
@@ -171,15 +171,11 @@ fn reveal_path_row(
         )
         .child(
             hstack(0.).w_full().child(
-                div()
+                ellipsis_text(display_path)
                     .flex_1()
-                    .min_w(px(0.))
                     .font_family(mono)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .child(display_path),
+                    .text_color(t.text_faint),
             ),
         )
         .into_any_element()

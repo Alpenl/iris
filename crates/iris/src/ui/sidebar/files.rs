@@ -21,8 +21,8 @@ use super::super::kit::list_row::{
     MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
 };
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, hstack, icon, section_label,
-    tip, vstack,
+    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, ellipsis_text, hstack, icon,
+    section_label, tip, vstack,
 };
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
@@ -159,14 +159,10 @@ fn source_banner(
                 .gap(px(6.))
                 .child(icon(Icon::Globe, 12., t.accent))
                 .child(
-                    div()
+                    ellipsis_text(badge)
                         .flex_1()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
                         .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .child(badge),
+                        .text_color(t.text),
                 ),
         )
         .child(
@@ -238,14 +234,10 @@ fn source_banner(
             }
             if pos == last_pos {
                 row = row.child(
-                    div()
+                    ellipsis_text(label)
                         .max_w(px(140.))
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
                         .text_size(t.text_xs)
-                        .text_color(t.text)
-                        .child(label),
+                        .text_color(t.text),
                 );
             } else {
                 let pid = pid_bc.clone();
@@ -274,13 +266,7 @@ fn source_banner(
                                 cx,
                             );
                         }))
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .child(label),
-                        ),
+                        .child(ellipsis_text(label)),
                 );
             }
         }
@@ -788,14 +774,7 @@ fn render_dir_row(
                     13.,
                     if loading { t.accent } else { t.text_dim },
                 ))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .text_size(t.text_sm)
-                        .child(label),
-                )
+                .child(ellipsis_text(label).text_size(t.text_sm))
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     if matches!(
                         this.catalog().active_source(),
@@ -1157,14 +1136,10 @@ pub(super) fn render_sidebar_files(
                                                         .hover(|s| s.bg(t.hover))
                                                         .child(icon(Icon::Bookmark, 13., t.accent))
                                                         .child(
-                                                            div()
+                                                            ellipsis_text(name)
                                                                 .flex_1()
-                                                                .min_w(px(0.))
-                                                                .line_clamp(1)
-                                                                .text_ellipsis()
                                                                 .text_size(t.text_sm)
-                                                                .text_color(t.text)
-                                                                .child(name),
+                                                                .text_color(t.text),
                                                         )
                                                         .on_click(model_listener(
                                                             model,
@@ -1211,14 +1186,10 @@ pub(super) fn render_sidebar_files(
                                                         .hover(|s| s.bg(t.hover))
                                                         .child(icon(glyph, 13., t.text_dim))
                                                         .child(
-                                                            div()
+                                                            ellipsis_text(label)
                                                                 .flex_1()
-                                                                .min_w(px(0.))
-                                                                .line_clamp(1)
-                                                                .text_ellipsis()
                                                                 .text_size(t.text_sm)
-                                                                .text_color(t.text_muted)
-                                                                .child(label),
+                                                                .text_color(t.text_muted),
                                                         )
                                                         .on_click(model_listener(
                                                             model,

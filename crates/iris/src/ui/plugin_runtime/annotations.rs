@@ -1,7 +1,7 @@
 use super::super::{WindowShell, state::BuiltinDialog, views::model_listener};
 use crate::{
     theme::ThemeTokens,
-    ui::kit::{form::chip_button, hstack, tip, vstack},
+    ui::kit::{ellipsis_text, form::chip_button, hstack, tip, vstack},
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -271,14 +271,10 @@ pub(in crate::ui) fn render_personal_annotations(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .tooltip(tip(seek_text.clone(), None))
                     .child(
-                        hstack(0.).w_full().min_w(px(0.)).child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .child(seek_text),
-                        ),
+                        hstack(0.)
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(ellipsis_text(seek_text).flex_1()),
                     )
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         let out = this.app.playback_mut().seek_absolute(time);

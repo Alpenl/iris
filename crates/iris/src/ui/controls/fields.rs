@@ -3,12 +3,14 @@
 
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, prelude::FluentBuilder, px,
 };
 
 use super::super::WindowShell;
 use super::super::actions::ToggleLoop;
-use super::super::kit::{ghost, hstack, icon, icon_button, icon_button_disabled, text_button, tip};
+use super::super::kit::{
+    ellipsis_text, ghost, hstack, icon, icon_button, icon_button_disabled, text_button, tip,
+};
 use super::super::plugin_ui::overlay::resolve_overlay_color;
 use super::super::plugin_ui::{plugin_icon_svg, visible_toolbar_limit};
 use super::super::state::PopoverKind;
@@ -95,14 +97,10 @@ pub(super) fn render_plugin_toolbar_slot(
             _ => t.text_muted,
         });
         let glyph_col = custom_col.unwrap_or(if hi { t.accent } else { t.text_faint });
-        let lbl = div()
+        let lbl = ellipsis_text(btn.label)
             .max_w(px(88.))
-            .min_w(px(0.))
-            .line_clamp(1)
-            .text_ellipsis()
             .text_size(t.text_sm)
-            .text_color(col)
-            .child(btn.label);
+            .text_color(col);
         base.px(px(if compact { 5. } else { 7. }))
             .gap(px(4.))
             .child(icon(Icon::Puzzle, 12., glyph_col))
@@ -190,14 +188,7 @@ pub(super) fn render_variant_selector(
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::Variants, w, cx);
         }))
-        .child(
-            div()
-                .max_w(px((96. * t.ui_scale).round()))
-                .min_w(px(0.))
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(label),
-        );
+        .child(ellipsis_text(label).max_w(px((96. * t.ui_scale).round())));
     Some(anchor_wrap(slot, btn))
 }
 

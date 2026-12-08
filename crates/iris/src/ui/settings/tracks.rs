@@ -18,7 +18,9 @@ use iris_core::settings::{
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for, toggle};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{hbetween, hstack, icon, section_label, tab_strip_item, vstack};
+use super::super::kit::{
+    ellipsis_text, hbetween, hstack, icon, section_label, tab_strip_item, vstack,
+};
 use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -531,32 +533,24 @@ fn render_audio_page(
                                         .min_w(px(0.))
                                         .child(
                                             hstack(0.).w_full().child(
-                                                div()
+                                                ellipsis_text(label_txt)
                                                     .flex_1()
-                                                    .min_w(px(0.))
                                                     .text_size(t.text_md)
                                                     .text_color(if active {
                                                         t.text
                                                     } else {
                                                         t.text_muted
-                                                    })
-                                                    .line_clamp(1)
-                                                    .text_ellipsis()
-                                                    .child(label_txt),
+                                                    }),
                                             ),
                                         )
                                         .when(dev.name != "auto", |d| {
                                             d.child(
                                                 hstack(0.).w_full().child(
-                                                    div()
+                                                    ellipsis_text(dev.name)
                                                         .flex_1()
-                                                        .min_w(px(0.))
                                                         .font_family(mono_font.clone())
                                                         .text_size(t.text_xs)
-                                                        .text_color(t.text_faint)
-                                                        .line_clamp(1)
-                                                        .text_ellipsis()
-                                                        .child(dev.name),
+                                                        .text_color(t.text_faint),
                                                 ),
                                             )
                                         }),
