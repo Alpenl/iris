@@ -2,7 +2,7 @@
 //! chrome across all `ResolvedChromeStyle` modes and media kinds.
 //!
 //! macOS (`IS_MACOS`):
-//! - Left: ~70px native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)
+//! - Left: runtime-sized native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)
 //! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
 //! - Right: `[UpdatePill?]` `[Pin]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
@@ -37,11 +37,29 @@ use super::state::{PopoverKind, SettingsTab};
 use super::strings::{actions::action_title, chrome, presets as p_str};
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::platform;
+use crate::platform::{self, NativeLightSlot};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-/// Horizontal inset reserved for native macOS traffic lights (`x = 12` + 3 buttons + gap).
-const MACOS_TRAFFIC_LIGHT_SPACER_W: f32 = 70.;
+// macOS 27 measured fallback: 12 + 3 × 23 + 7 = 88 window points.
+const MACOS_FALLBACK_LIGHT_SLOT: NativeLightSlot = NativeLightSlot {
+    center_x: 88.0,
+    // Default 36px titlebar center; overridden at runtime.
+    center_y: 18.0,
+    diameter: 14.0,
+};
+const MACOS_LIGHTS_TRAILING_PAD: f32 = 12.0;
+const MAC_LIGHTS_GROUP: &str = "mac-traffic-lights";
+
+fn macos_light_slot(window: &Window, titlebar_h: f32) -> NativeLightSlot {
+    platform::next_traffic_light_slot(window).unwrap_or(NativeLightSlot {
+        center_y: titlebar_h / 2.0,
+        ..MACOS_FALLBACK_LIGHT_SLOT
+    })
+}
+
+fn macos_lights_cluster_width(slot: NativeLightSlot) -> f32 {
+    slot.center_x + slot.diameter / 2.0 + MACOS_LIGHTS_TRAILING_PAD
+}
 /// Width of each Windows 11 OS caption button (`Minimize`, `Maximize/Restore`, `Close`).
 const WIN_CAPTION_BTN_W: f32 = 46.;
 
@@ -62,9 +80,9 @@ enum MinimalControlsBackdrop {
 }
 
 /// Logical width of the macOS Minimal-mode top-left 4-control cluster
-/// (`70px traffic-light spacer + Pin + 6px trailing pad`).
-pub(in crate::ui) fn macos_minimal_controls_width(control_h_md: f32) -> f32 {
-    MACOS_TRAFFIC_LIGHT_SPACER_W + control_h_md + 6.0
+/// (native traffic lights + fourth Pin light + trailing pad).
+pub(in crate::ui) fn macos_minimal_controls_width() -> f32 {
+    macos_lights_cluster_width(MACOS_FALLBACK_LIGHT_SLOT)
 }
 
 /// Logical width of the Windows Minimal-mode top-right 4-control cluster
@@ -85,7 +103,7 @@ fn resolve_minimal_controls_backdrop(
     if is_macos {
         if directory_open
             && directory_side == Side::Left
-            && sidebar_w >= macos_minimal_controls_width(control_h_md)
+            && sidebar_w >= macos_minimal_controls_width()
         {
             MinimalControlsBackdrop::SeamlessOverSidebar
         } else {
@@ -162,6 +180,7 @@ pub(super) fn render_titlebar(
             .collect();
 
     if platform::IS_MACOS {
+        let slot = macos_light_slot(window, f32::from(t.titlebar_h));
         let right_tools = div()
             .flex_shrink()
             .min_w(px(0.))
@@ -175,7 +194,7 @@ pub(super) fn render_titlebar(
 
         bar.child(
             div()
-                .w(px(MACOS_TRAFFIC_LIGHT_SPACER_W))
+                .w(px(slot.center_x - slot.diameter / 2.0))
                 .h_full()
                 .flex_none(),
         )
@@ -232,7 +251,7 @@ pub(super) fn render_titlebar(
 
 /// Renders frameless Minimal-mode (`TitlebarMode::Hidden`, windowed) corner window controls:
 /// - macOS (`IS_MACOS`): Always-on-Top `Pin` button at top-left right beside the 3 native
-///   `NSWindow` traffic lights (`x = 70`, vertically centered within `t.titlebar_h`), backed
+///   `NSWindow` traffic lights (runtime geometry, vertically centered within `t.titlebar_h`), backed
 ///   by a subtle floating corner surface over video and transparent over an open left sidebar.
 /// - Windows (`!IS_MACOS`): compact top-right 4-button cluster (`Pin` + native `Min`/`Max`/`Close`
 ///   via `WindowControlArea`, preserving Win11 Snap Layouts & 4px unmaximized `HTTOP` resize inset),
@@ -261,24 +280,23 @@ pub(super) fn render_minimal_window_controls(
     );
     let floating_backdrop = backdrop == MinimalControlsBackdrop::FloatingOverlay;
     let corner_r = px(f32::from(t.radius_md).max(6.));
-    let pin_btn = render_pin_button(model, m, "win-pin", modal_open, blocking_overlay, t);
 
     if platform::IS_MACOS {
+        let slot = macos_light_slot(window, f32::from(t.titlebar_h));
+        let pill = floating_backdrop && !m.show_minimal_top_bar();
         div()
             .id("minimal-mac-controls")
+            .group(MAC_LIGHTS_GROUP)
             .absolute()
             .top_0()
             .h(t.titlebar_h)
-            .pr(px(6.))
-            .flex()
-            .items_center()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .when(floating_backdrop, |d| {
-                d.left_0()
-                    .pl(px(MACOS_TRAFFIC_LIGHT_SPACER_W))
+            .left_0()
+            .w(px(macos_lights_cluster_width(slot)))
+            .when(pill, |d| {
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .bg(t.overlay)
                     .rounded_br(corner_r)
                     .overflow_hidden()
@@ -286,10 +304,15 @@ pub(super) fn render_minimal_window_controls(
                         d.border_b_1().border_r_1().border_color(t.line)
                     })
             })
-            .when(!floating_backdrop, |d| {
-                d.left(px(MACOS_TRAFFIC_LIGHT_SPACER_W))
-            })
-            .child(pin_btn)
+            .child(render_pin_light(
+                model,
+                m,
+                slot,
+                modal_open,
+                blocking_overlay,
+                window,
+                t,
+            ))
     } else {
         div()
             .id("minimal-win-controls")
@@ -302,7 +325,7 @@ pub(super) fn render_minimal_window_controls(
             .items_center()
             .occlude()
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .when(floating_backdrop, |d| {
+            .when(floating_backdrop && !m.show_minimal_top_bar(), |d| {
                 d.bg(t.overlay)
                     .rounded_bl(corner_r)
                     .overflow_hidden()
@@ -310,7 +333,14 @@ pub(super) fn render_minimal_window_controls(
                         d.border_b_1().border_l_1().border_color(t.line)
                     })
             })
-            .child(pin_btn)
+            .child(render_pin_button(
+                model,
+                m,
+                "win-pin",
+                modal_open,
+                blocking_overlay,
+                t,
+            ))
             .child(titlebar_divider(hide_dividers, t, 2.))
             .child(win_controls(m, window, modal_open, !blocking_overlay, t))
     }
@@ -846,6 +876,198 @@ fn render_settings_button(
             .inset_0()
             .size_full(),
     )
+}
+
+pub(in crate::ui) fn render_minimal_top_bar(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let t = ThemeTokens::of(cx);
+    let win_w = f32::from(window.viewport_size().width);
+    let ctrl_h = f32::from(t.control_h_md);
+    let controls_over_bar = resolve_minimal_controls_backdrop(
+        platform::IS_MACOS,
+        m.settings().directory_open,
+        m.settings().directory_side,
+        m.effective_sidebar_width_for(win_w, false),
+        ctrl_h,
+    ) == MinimalControlsBackdrop::FloatingOverlay;
+    let left_pad = if platform::IS_MACOS && controls_over_bar {
+        macos_lights_cluster_width(macos_light_slot(window, f32::from(t.titlebar_h)))
+    } else {
+        12.
+    };
+    let right_pad = if !platform::IS_MACOS && controls_over_bar {
+        windows_minimal_controls_width(ctrl_h) + 8.
+    } else {
+        12.
+    };
+    div()
+        .id("minimal-top-bar")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(t.titlebar_h)
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .pl(px(left_pad))
+        .pr(px(right_pad))
+        .bg(if t.dock_bg.a < 0.99 {
+            t.dock_bg
+        } else {
+            t.overlay
+        })
+        .border_b_1()
+        .border_color(if m.hide_shell_dividers() {
+            t.line
+        } else {
+            t.line_strong
+        })
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .when(platform::IS_MACOS, |d| {
+            d.on_mouse_down(
+                MouseButton::Left,
+                model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if this.has_blocking_overlay() {
+                        return;
+                    }
+                    if ev.click_count >= 2 {
+                        this.active_mut().pending_win_drag_origin = None;
+                        platform::titlebar_double_click(window);
+                    } else {
+                        this.active_mut().pending_win_drag_origin = Some(ev.position);
+                    }
+                }),
+            )
+        })
+        .when(!platform::IS_MACOS, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(if platform::is_window_maximized(window) {
+                        px(0.)
+                    } else {
+                        px(4.)
+                    })
+                    .left_0()
+                    .right(px(if controls_over_bar { right_pad } else { 0. }))
+                    .bottom_0()
+                    .when(!m.has_blocking_overlay(), |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    }),
+            )
+        })
+        .children(render_title_breadcrumb(m, win_w, t, cx))
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .font_family(ThemeFonts::of(cx).mono)
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
+                .children(m.playback().media_info()),
+        )
+}
+
+// Colors measured from macOS 27 native traffic lights: bright dark-mode edges, darker light-mode edges, and darker tops fading to lighter bottoms in both.
+fn pin_light_shade(dark: bool) -> (Rgba, gpui::Background) {
+    use gpui::{linear_color_stop, linear_gradient};
+
+    if dark {
+        (
+            rgb(0x99C4FF),
+            linear_gradient(
+                180.,
+                linear_color_stop(rgb(0x3388FF), 0.35),
+                linear_color_stop(rgb(0x5CA0FF), 1.),
+            ),
+        )
+    } else {
+        (
+            rgb(0x2B74D9),
+            linear_gradient(
+                180.,
+                linear_color_stop(rgb(0x4794FF), 0.),
+                linear_color_stop(rgb(0x7AB2FF), 1.),
+            ),
+        )
+    }
+}
+
+fn render_pin_light(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    slot: NativeLightSlot,
+    modal_open: bool,
+    disabled: bool,
+    window: &Window,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let pinned = m.settings().always_on_top;
+    let colored = pinned || window.is_window_active();
+    let (blue_border, blue_fill) = pin_light_shade(t.is_dark());
+    let (border, fill) = if colored {
+        (blue_border, blue_fill)
+    } else if t.is_dark() {
+        // Measured against native inactive traffic lights on the default dark theme titlebar.
+        (rgb(0x7A7A7C), rgb(0x3A3D3E).into())
+    } else {
+        // Measured against native inactive traffic lights on the default light theme titlebar.
+        (rgb(0xB5B6BA), rgb(0xE4E5E7).into())
+    };
+    let d = slot.diameter;
+    let loc = m.ui_locale();
+    div()
+        .id(("mac-pin-light", usize::from(pinned)))
+        .absolute()
+        .left(px(slot.center_x - d / 2.))
+        .top(px(slot.center_y - d / 2.))
+        .size(px(d))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(border)
+        .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_border))
+        // Do not occlude: blocking hit tests here prevents the parent group's hover state.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .when(modal_open, |d| d.opacity(0.45))
+        .when(!modal_open && !disabled, |d| {
+            d.tooltip(tip(
+                if pinned {
+                    loc.pick("取消窗口置顶", "Disable Always on Top")
+                } else {
+                    loc.pick("窗口置顶", "Always on Top")
+                },
+                m.key_hint("toggle_always_on_top"),
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+            }))
+        })
+        .child(
+            div()
+                .size(px(d - 1.))
+                .rounded_full()
+                .bg(fill)
+                .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_fill))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(Icon::Pin, (d * 0.7).round(), rgb(0xFFFFFF)).when(!pinned, |ic| {
+                        ic.opacity(0.)
+                            .group_hover(MAC_LIGHTS_GROUP, |s| s.opacity(1.))
+                    }),
+                ),
+        )
 }
 
 pub(in crate::ui) fn render_pin_button(
@@ -1412,11 +1634,11 @@ mod tests {
     #[test]
     fn minimal_window_controls_backdrop_and_widths_match_macos_and_windows_geometry() {
         // Default 1.0x UI scale (`control_h_md = 28`):
-        // - macOS: 70px traffic lights + 28px Pin + 6px pad = 104px (fits even minimum 160px sidebar)
+        // - macOS: center 88px + radius 7px + pad 12px = 107px
         // - Windows: 4px pad + 28px Pin + 5px divider + 3 * 46px captions = 175px
-        assert_eq!(macos_minimal_controls_width(28.0), 104.0);
+        assert_eq!(macos_minimal_controls_width(), 107.0);
         assert_eq!(windows_minimal_controls_width(28.0), 175.0);
-        assert!(macos_minimal_controls_width(38.0) <= 160.0);
+        assert!(macos_minimal_controls_width() <= 160.0);
 
         // macOS blends seamlessly only over an open left sidebar; floats over video when closed
         // or when the sidebar is docked on the right.

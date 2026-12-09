@@ -96,6 +96,10 @@ pub(super) fn known_screenshot_dir() -> Option<PathBuf> {
         })
 }
 
+pub(crate) fn next_traffic_light_slot(_window: &gpui::Window) -> Option<super::NativeLightSlot> {
+    None
+}
+
 pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
 
 pub(crate) fn mark_app_menus_dirty() {}
