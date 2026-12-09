@@ -14,11 +14,13 @@ use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
+use iris_core::settings::SidebarRowDensity;
 
 use super::super::actions::{OpenFile, OpenFolder};
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
-    MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon, with_kb_focus_ring,
+    MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon,
+    sidebar_row_height, with_kb_focus_ring,
 };
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, bordered_button, button, ellipsis_text, hstack, icon,
@@ -37,6 +39,8 @@ struct DirRowCtx<'a> {
     focused_ix: Option<usize>,
     plugin_loading: bool,
     plugin_has_error: bool,
+    density: SidebarRowDensity,
+    row_h: f32,
     loc: UiLocale,
     t: ThemeTokens,
 }
@@ -469,11 +473,13 @@ fn context_menu_listener(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn folder_item_row(
     model: &Entity<WindowShell>,
     ix: usize,
     item: CatalogItem,
     kb_focused: bool,
+    density: SidebarRowDensity,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -559,17 +565,35 @@ fn folder_item_row(
         t,
     );
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
-    folder_row(("dir-folder", ix), false, title, sub, kb_focused, t, cx)
-        .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
-        .children(badge_el)
-        .children(play_btn)
-        .children(action_btns)
-        .on_mouse_down(MouseButton::Right, on_menu)
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.catalog_ui.sidebar_kb_active = false;
-            this.open_catalog_item(item.clone(), cx);
-        }))
-        .into_any_element()
+    folder_row(
+        ("dir-folder", ix),
+        false,
+        title,
+        sub,
+        kb_focused,
+        density,
+        t,
+        cx,
+    )
+    .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
+    .children(badge_el)
+    .children(play_btn)
+    .children(action_btns)
+    .when(density.is_comfortable(), |d| {
+        d.child(
+            div()
+                .flex_none()
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child("›"),
+        )
+    })
+    .on_mouse_down(MouseButton::Right, on_menu)
+    .on_click(model_listener(model, move |this, _, _, cx| {
+        this.catalog_ui.sidebar_kb_active = false;
+        this.open_catalog_item(item.clone(), cx);
+    }))
+    .into_any_element()
 }
 
 fn favorite_star(
@@ -680,6 +704,7 @@ fn media_item_row(
         is_live: item.is_live,
         progress: store.progress_ratio(&item.uri).or(entry_watched),
         trailing: Some(trailing),
+        density: ctx.density,
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
@@ -712,6 +737,7 @@ fn render_dir_row(
             ctx.loc.pick(".. 返回上级", ".. Parent Folder"),
             None,
             kb_focused,
+            ctx.density,
             ctx.t,
             cx,
         )
@@ -752,7 +778,7 @@ fn render_dir_row(
             let row = div()
                 .id(("dir-more", ix))
                 .relative()
-                .h(t.row_h)
+                .h(px(ctx.row_h))
                 .w_full()
                 .px(px(10.))
                 .flex()
@@ -795,7 +821,7 @@ fn render_dir_row(
             with_kb_focus_ring(row, kb_focused, t).into_any_element()
         }
         DirRow::Item(item) if item.is_folder() => {
-            folder_item_row(model, ix, item, kb_focused, ctx.loc, ctx.t, cx)
+            folder_item_row(model, ix, item, kb_focused, ctx.density, ctx.loc, ctx.t, cx)
         }
         DirRow::Item(item) => media_item_row(model, ix, item, ctx, missing_thumbs, cx),
     }
@@ -899,11 +925,15 @@ pub(super) fn render_sidebar_files(
                 ActiveSource::Plugin(ps) => (ps.loading, ps.error.is_some()),
                 ActiveSource::Local => (false, false),
             };
+            let density = m.settings().sidebar_row_density;
+            let row_h = sidebar_row_height(t, density);
             let row_ctx = DirRowCtx {
                 cur_uri: cur_uri.as_ref(),
                 focused_ix,
                 plugin_loading,
                 plugin_has_error,
+                density,
+                row_h,
                 loc: m.ui_locale(),
                 t,
             };
@@ -912,7 +942,7 @@ pub(super) fn render_sidebar_files(
             let elements: Vec<AnyElement> = range
                 .map(|ix| match m.catalog().rows().get(ix).cloned() {
                     Some(row) => render_dir_row(&model, ix, row, &row_ctx, &mut missing_thumbs, cx),
-                    None => div().into_any_element(),
+                    None => div().h(px(row_h)).into_any_element(),
                 })
                 .collect();
 

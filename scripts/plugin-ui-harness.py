@@ -746,8 +746,11 @@ def validate_ui_snapshot(
         more_rect = bounds.get("more_menu")
         app_menu_rect = bounds.get("app_menu")
 
+        titlebar_mode = shell.get("titlebar_mode") if isinstance(shell, dict) else None
         settings_required = (not titlebar_hidden) or sidebar_entries_visible
-        sidebar_toggle_required = (not titlebar_hidden) or (snapshot["dock_visible"] is True)
+        sidebar_toggle_required = (not titlebar_hidden) or (
+            titlebar_mode == "hidden" and snapshot["dock_visible"] is True
+        )
 
         if settings_rect is None:
             if settings_required:
@@ -968,7 +971,7 @@ def validate_reset_appearance_recovery(
         expected_minimal=False,
         expected_titlebar_mode="docked",
         expect_titlebar_hidden=False,
-        expected_dock_mode="docked",
+        expected_dock_mode="bottom_hover",
         expect_hide_dividers=False,
         expect_viewport_drag_window=False,
         max_overlay_nodes=0,
@@ -1464,7 +1467,7 @@ def expected_shell_contract(theme_id: str, chrome_style_pref: str) -> dict[str, 
             "minimal": False,
             "titlebar_mode": "docked",
             "titlebar_hidden": False,
-            "dock_mode": "docked",
+            "dock_mode": "bottom_hover",
             "hide_dividers": False,
             "sidebar_entries": "auto",
             "viewport_drag_window": False,
@@ -1989,6 +1992,24 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         iris.pause_playback()
         if settle_s > 0:
             time.sleep(min(0.3, settle_s * 2.5))
+        initial_snap = iris.query_ui_json()
+        win_info = initial_snap.get("window") if isinstance(initial_snap, dict) else None
+        init_w = (
+            float(win_info["w"])
+            if isinstance(win_info, dict) and isinstance(win_info.get("w"), (int, float))
+            else 1280.0
+        )
+        init_h = (
+            float(win_info["h"])
+            if isinstance(win_info, dict) and isinstance(win_info.get("h"), (int, float))
+            else 800.0
+        )
+        cx_init = max(20.0, init_w / 2.0)
+        cy_init = max(20.0, init_h - 10.0)
+        iris.move_mouse(max(20.0, cx_init - 12.0), cy_init)
+        iris.move_mouse(cx_init, cy_init)
+        if settle_s > 0:
+            time.sleep(settle_s)
         playback_snap = iris.query_ui_json()
         playback_errors = validate_ui_snapshot(
             playback_snap,
@@ -2007,6 +2028,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         _select_theme_with_retry(iris, "graphite", timeout=args.timeout, settle_s=settle_s)
         iris.set_chrome_style("auto", settle_s=settle_s)
         iris.resize(1440, 900, settle_s=resize_settle_s)
+        iris.move_mouse(720.0, 450.0)
         iris.wait_for_toast_clear(max_wait=2.0)
 
         baseline_img: ImageBuffer | None = None
@@ -2119,12 +2141,13 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     if not ok_style:
                         cell_errors.append(f"set_chrome_style {style!r} rejected: {reply}")
                     if expected_eff == "floating":
-                        # Wake floating dock via bottom reveal zone (with >2px travel), then wake overlay titlebar.
+                        # Wake floating dock via bottom reveal zone (with >2px travel) first.
+                        # Moving to the top overlay-titlebar hotzone immediately hides the dock,
+                        # so probe dock visibility at bottom and titlebar visibility at top separately.
                         cx = max(20.0, width / 2.0)
                         cy_bot = max(20.0, height - 10.0)
                         iris.move_mouse(max(20.0, cx - 12.0), cy_bot)
                         iris.move_mouse(cx, cy_bot)
-                        iris.move_mouse(cx, 12.0)
                         time.sleep(settle_s)
                     elif shell_expect["dock_mode"] == "bottom_hover":
                         # Wake bottom-hover dock inside the bottom reveal zone with >2px travel (titlebar stays hidden).
@@ -2134,6 +2157,11 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         iris.move_mouse(cx, cy_bot)
                         time.sleep(settle_s)
                     snap = iris.query_ui_json()
+                    expect_tb_hidden_at_dock = (
+                        True
+                        if expected_eff == "floating" and snap.get("directory_open") is not True
+                        else shell_expect["titlebar_hidden"]
+                    )
                     cell_errors.extend(
                         validate_ui_snapshot(
                             snap,
@@ -2147,7 +2175,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             expect_borderless_line=expect_borderless,
                             expected_minimal=shell_expect["minimal"],
                             expected_titlebar_mode=shell_expect["titlebar_mode"],
-                            expect_titlebar_hidden=shell_expect["titlebar_hidden"],
+                            expect_titlebar_hidden=expect_tb_hidden_at_dock,
                             expected_dock_mode=shell_expect["dock_mode"],
                             expect_hide_dividers=shell_expect["hide_dividers"],
                             expected_sidebar_entries=shell_expect["sidebar_entries"],
@@ -2156,6 +2184,33 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             bounds_tolerance=bounds_tolerance,
                         )
                     )
+                    if expected_eff == "floating":
+                        cx = max(20.0, width / 2.0)
+                        iris.move_mouse(cx, 12.0)
+                        time.sleep(settle_s)
+                        top_snap = iris.query_ui_json()
+                        cell_errors.extend(
+                            validate_ui_snapshot(
+                                top_snap,
+                                expect_dock_visible=False,
+                                expected_theme_id=theme_id,
+                                expect_active_plugin_theme_loaded=is_plugin_theme,
+                                expected_colors=expected_colors,
+                                expected_chrome_style_pref=style,
+                                expected_effective_chrome_style=expected_eff,
+                                expect_translucent_dock=expect_translucent,
+                                expect_borderless_line=expect_borderless,
+                                expected_minimal=shell_expect["minimal"],
+                                expected_titlebar_mode=shell_expect["titlebar_mode"],
+                                expect_titlebar_hidden=False,
+                                expected_dock_mode=shell_expect["dock_mode"],
+                                expect_hide_dividers=shell_expect["hide_dividers"],
+                                expected_sidebar_entries=shell_expect["sidebar_entries"],
+                                expect_viewport_drag_window=shell_expect["viewport_drag_window"],
+                                expected_dock_margin=shell_expect["dock_margin"],
+                                bounds_tolerance=bounds_tolerance,
+                            )
+                        )
                     if (
                         not args.skip_snap
                         and changed_img is None
@@ -2245,6 +2300,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         iris.send_key("tab")
         if settle_s > 0:
             time.sleep(max(settle_s, 0.12))
+        # Probe 1: hover video bottom reveal zone -> window bottom dock visible alongside open sidebar.
         iris.move_mouse(708.0, 890.0)
         iris.move_mouse(720.0, 890.0)
         if settle_s > 0:
@@ -2268,13 +2324,52 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 expected_dock_mode="bottom_hover",
                 expect_hide_dividers=True,
                 expected_sidebar_entries=minimal_contract["sidebar_entries"],
+                expect_viewport_drag_window=True,
+                expected_dock_margin=minimal_contract["dock_margin"],
+                bounds_tolerance=bounds_tolerance,
+            )
+        )
+        # Probe 2: hover inside sidebar bottom hotzone -> hover-revealed sidebar-entries-bottom
+        # (or crown/top entries) exposes bounds.settings while window bottom dock hides immediately.
+        sb_shell = minimal_open.get("shell") if isinstance(minimal_open, dict) else None
+        sb_w = (
+            float(sb_shell["effective_sidebar_width"])
+            if isinstance(sb_shell, dict)
+            and _is_real_number(sb_shell.get("effective_sidebar_width"))
+            and float(sb_shell["effective_sidebar_width"]) > 40.0
+            else 256.0
+        )
+        sb_x = max(24.0, min(sb_w * 0.5, 120.0))
+        iris.move_mouse(max(10.0, sb_x - 12.0), 890.0)
+        iris.move_mouse(sb_x, 890.0)
+        if settle_s > 0:
+            time.sleep(settle_s)
+        minimal_open_sidebar = iris.query_ui_json()
+        minimal_errors.extend(
+            validate_ui_snapshot(
+                minimal_open_sidebar,
+                expect_dock_visible=False,
+                expect_directory_open=True,
+                expected_theme_id=minimal_theme,
+                expect_active_plugin_theme_loaded=slate_loaded,
+                expected_colors=minimal_expected_colors,
+                expected_chrome_style_pref=minimal_pref,
+                expected_effective_chrome_style="minimal",
+                expect_translucent_dock=slate_loaded,
+                expect_borderless_line=slate_loaded,
+                expected_minimal=True,
+                expected_titlebar_mode="hidden",
+                expect_titlebar_hidden=True,
+                expected_dock_mode="bottom_hover",
+                expect_hide_dividers=True,
+                expected_sidebar_entries=minimal_contract["sidebar_entries"],
                 expect_sidebar_entries_visible=True,
                 expect_viewport_drag_window=True,
                 expected_dock_margin=minimal_contract["dock_margin"],
                 bounds_tolerance=bounds_tolerance,
             )
         )
-        if minimal_open.get("directory_open") is True:
+        if minimal_open_sidebar.get("directory_open") is True:
             iris.send_key("tab")
             if settle_s > 0:
                 time.sleep(settle_s)
@@ -2295,6 +2390,10 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         handled_reset = iris.send_key("secondary-alt-shift-r")
         if resize_settle_s > 0:
             time.sleep(resize_settle_s)
+        iris.move_mouse(708.0, 890.0)
+        iris.move_mouse(720.0, 890.0)
+        if settle_s > 0:
+            time.sleep(settle_s)
         restored_snap = iris.query_ui_json()
         if not handled_reset:
             reset_errors.append("key 'secondary-alt-shift-r' (reset_appearance) was not handled")
@@ -2306,6 +2405,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
         )
         if not args.skip_snap:
+            iris.move_mouse(720.0, 450.0)
             iris.wait_for_toast_clear(max_wait=4.0)
             restored_path = snap_root / "restored-graphite.png"
             if baseline_img is None:
@@ -2331,11 +2431,18 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         # Stage 6: Plugin counts & hidden-panel redraw-storm check (2s idle renders delta == 0).
         iris.set_chrome_style("standard", settle_s=settle_s)
-        iris.move_mouse(720.0, 450.0)
+        iris.move_mouse(708.0, 890.0)
+        iris.move_mouse(720.0, 890.0)
+        if settle_s > 0:
+            time.sleep(settle_s)
         plugin_check_snap = iris.query_ui_json()
         if plugin_check_snap.get("directory_open") is True:
             iris.send_key("tab")
             time.sleep(0.25)
+            iris.move_mouse(708.0, 890.0)
+            iris.move_mouse(720.0, 890.0)
+            if settle_s > 0:
+                time.sleep(settle_s)
             plugin_check_snap = iris.query_ui_json()
 
         plugin_errors = validate_ui_snapshot(
@@ -2346,6 +2453,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             min_status_total=1 if watch_stats_loaded else None,
             bounds_tolerance=bounds_tolerance,
         )
+        iris.move_mouse(720.0, 450.0)
         iris.wait_for_toast_clear(max_wait=3.0)
         if settle_s > 0:
             time.sleep(min(0.4, settle_s * 3.5))

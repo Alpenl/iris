@@ -1386,7 +1386,8 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
             .show_dual_extras
     );
 
-    // Floating dock capsule shows plugin UiStatus badges across all media kinds at max width.
+    // Floating dock capsule shows plugin UiStatus badges and normal (non-compact) spacing/readout
+    // across all media kinds at max width (760px >= 680px), staying compact below 680px.
     for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
         let floating = DockVisibility::for_scaled_width(
             FLOATING_DOCK_MAX_W,
@@ -1398,6 +1399,13 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
             floating.show_plugin_status,
             "Floating dock at FLOATING_DOCK_MAX_W should show UiStatus for {kind:?}"
         );
+        assert!(
+            !floating.compact,
+            "Floating dock at 760px should use normal spacing/readout for {kind:?}"
+        );
+        let narrow_floating =
+            DockVisibility::for_scaled_width(640., 1.0, kind, ResolvedChromeStyle::Floating);
+        assert!(narrow_floating.compact);
     }
 
     // Dynamic photo filmstrip thumbnail window clamps cleanly to [3, 11] across viewport widths.
@@ -1561,7 +1569,21 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
         toolbar_buttons: 2,
         ..empty_slots
     };
-    assert_eq!(empty_slots.reclaimed_width_for_kind(Kind::Video), 106.0);
+    let one_status_slots = DockSlotOccupancy {
+        status_badges: 1,
+        ..empty_slots
+    };
+    assert_eq!(empty_slots.reclaimed_width_for_kind(Kind::Video), 178.0);
+    assert_eq!(
+        empty_slots.reclaimed_width_for_kind(Kind::Video)
+            - one_tb_slots.reclaimed_width_for_kind(Kind::Video),
+        24.0
+    );
+    assert_eq!(
+        empty_slots.reclaimed_width_for_kind(Kind::Video)
+            - one_status_slots.reclaimed_width_for_kind(Kind::Video),
+        32.0
+    );
     assert_eq!(
         DockSlotOccupancy::WORST_CASE.reclaimed_width_for_kind(Kind::Video),
         0.0

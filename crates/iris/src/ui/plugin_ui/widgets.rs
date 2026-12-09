@@ -778,10 +778,14 @@ pub(super) fn render_widget_node(
                 WidgetSurface::Modal {
                     window, modal_w, ..
                 } => (*window, (*modal_w - 64.0).clamp(160.0, 320.0)),
-                WidgetSurface::Sidebar { window, .. } => (
-                    *window,
-                    (model.read(cx).settings().directory_width - 64.0).clamp(140.0, 256.0),
-                ),
+                WidgetSurface::Sidebar { window, .. } => {
+                    let m = model.read(cx);
+                    let sb_w = m.effective_sidebar_width_for(
+                        f32::from(window.viewport_size().width),
+                        m.is_fullscreen(),
+                    );
+                    (*window, (sb_w - 64.0).clamp(140.0, 256.0))
+                }
             };
             render_pixel_grid_widget(
                 model,

@@ -9,8 +9,9 @@
 use std::time::{Duration, Instant};
 
 use iris_app::{
-    FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE, WindowFitAnchor,
-    WindowStateSnapshot, compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
+    FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE,
+    WindowFitAnchor, WindowStateSnapshot, aspect_within_deadband, compute_fitted_window_rect,
+    compute_sidebar_adjusted_window_rect,
 };
 use iris_core::settings::DEFAULT_WINDOW_SIZE;
 
@@ -510,6 +511,11 @@ impl WindowGeometryState {
     }
 
     #[inline]
+    pub(in crate::ui) fn last_windowed_display_work_w(&self) -> Option<f32> {
+        self.last_windowed_display.map(|d| d.usable_work_rect().w)
+    }
+
+    #[inline]
     pub(super) fn clear_settle_task(&mut self) {
         self.fit.settle_task = None;
     }
@@ -700,17 +706,26 @@ impl WindowGeometryState {
             .pending_bounds_target
             .unwrap_or(input.actual_bounds);
         let below_min = !effective_current.is_valid();
-        let needs_target =
-            video_changed || turned_on || chrome_h_changed || below_min || sidebar_changed;
+        let cur_video = (
+            (effective_current.w - chrome_w).max(1.0),
+            (effective_current.h - chrome_h).max(1.0),
+        );
+        let fit_trigger = video_changed || turned_on || chrome_h_changed || below_min;
+        if fit_trigger && !below_min && (turned_on || self.fit.user_desired_video_size.is_none()) {
+            self.fit.user_desired_video_size = Some(cur_video);
+        }
+        let needs_fit_resize = fit_trigger
+            && (below_min || !aspect_within_deadband(cur_video, (vw, vh), FIT_ASPECT_DEADBAND));
+        let needs_sidebar_resize = !fit_trigger && sidebar_changed;
 
-        let target = if needs_target {
+        let target = if needs_fit_resize || needs_sidebar_resize {
             let display = self.effective_windowed_display(raw_display(), false, now);
             let work = display.usable_work_rect();
-            if video_changed || turned_on || chrome_h_changed || below_min {
-                let desired_video = if !turned_on && !below_min {
-                    self.fit.user_desired_video_size
-                } else {
+            if needs_fit_resize {
+                let desired_video = if below_min {
                     None
+                } else {
+                    self.fit.user_desired_video_size.or(Some(cur_video))
                 };
                 Some(WindowRect::from_fit(compute_fitted_window_rect(
                     (vw, vh),
@@ -2097,11 +2112,13 @@ mod tests {
                 size: (1920., 1080.),
                 key: (1, 1920, 1080),
             }),
+            // Use a non-16:9 starting viewport (960x640 = 3:2) so calm Fit-to-Video genuinely
+            // emits an initial fit target before reaching steady state.
             actual_bounds: WindowRect {
                 x: 100.,
                 y: 100.,
                 w: 960.,
-                h: 600.,
+                h: 700.,
             },
             chrome_insets: (0., 60.),
             sidebar_on_left: true,
@@ -2134,5 +2151,111 @@ mod tests {
             "steady-state frame must not re-query platform display bounds"
         );
         assert!(steady.schedule_bounds.is_none());
+    }
+
+    #[test]
+    fn calm_fit_preserves_viewport_size_and_skips_same_aspect_dash_switches() {
+        let t0 = Instant::now();
+        let desktop = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+
+        // 1. Turning fit on for a 16:9 4K video in an already-16:9 960x540 window keeps
+        //    the current 960x540 size (no raw 1:1 4K jump and zero setFrame:).
+        let current_16_9 = WindowRect {
+            x: 120.,
+            y: 120.,
+            w: 960.,
+            h: 540.,
+        };
+        let p_turn_on = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: true,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                sidebar_on_left: true,
+                active_video: Some(ActiveVideoFit {
+                    size: (3840., 2160.),
+                    key: (1, 3840, 2160),
+                }),
+                actual_bounds: current_16_9,
+            },
+            || desktop,
+            t0,
+        );
+        assert_eq!(p_turn_on.schedule_bounds, None);
+
+        // 2. DASH adaptive resolution switches (4K -> 720p -> 1080p -> minor crop 1920x1072)
+        //    all fall within FIT_ASPECT_DEADBAND and trigger zero window resizes.
+        for (idx, (vw, vh)) in [(1280., 720.), (1920., 1080.), (1920., 1072.)]
+            .into_iter()
+            .enumerate()
+        {
+            let plan = geom.plan_window_fit(
+                WindowFitInput {
+                    enabled: true,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    sidebar_on_left: true,
+                    active_video: Some(ActiveVideoFit {
+                        size: (vw, vh),
+                        key: (2 + idx as u64, vw as u32, vh as u32),
+                    }),
+                    actual_bounds: current_16_9,
+                },
+                || desktop,
+                t0 + Duration::from_millis(20 * (idx as u64 + 1)),
+            );
+            assert_eq!(plan.schedule_bounds, None);
+        }
+
+        // 3. True aspect change (16:9 -> 4:3) fits smoothly around the preserved 960x540 area
+        //    (not raw 1:1 1440x1080 pixels), and switching back to 16:9 restores ~960x540.
+        let p_4_3 = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: true,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                sidebar_on_left: true,
+                active_video: Some(ActiveVideoFit {
+                    size: (1440., 1080.),
+                    key: (10, 1440, 1080),
+                }),
+                actual_bounds: current_16_9,
+            },
+            || desktop,
+            t0 + Duration::from_millis(120),
+        );
+        let fitted_4_3 = p_4_3.schedule_bounds.expect("4:3 aspect change must fit");
+        assert!(fitted_4_3.w < 1000. && fitted_4_3.h < 700.);
+        assert!(((fitted_4_3.w / fitted_4_3.h) - (4.0 / 3.0)).abs() < 0.02);
+
+        let p_back = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: true,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                sidebar_on_left: true,
+                active_video: Some(ActiveVideoFit {
+                    size: (1920., 1080.),
+                    key: (11, 1920, 1080),
+                }),
+                actual_bounds: fitted_4_3,
+            },
+            || desktop,
+            t0 + Duration::from_millis(160),
+        );
+        let restored = p_back
+            .schedule_bounds
+            .expect("returning to 16:9 must restore landscape aspect");
+        assert!((restored.w - 960.).abs() <= 2.0);
+        assert!((restored.h - 540.).abs() <= 2.0);
     }
 }

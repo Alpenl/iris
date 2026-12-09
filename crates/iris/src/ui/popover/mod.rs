@@ -530,7 +530,7 @@ pub(super) fn render_popover(
     let vw = f32::from(win_sz.width);
     let vh = f32::from(win_sz.height);
     let docked_sidebar_w = (!fullscreen && m.settings().directory_open)
-        .then(|| m.effective_sidebar_width().min((vw - 220.).max(180.)));
+        .then(|| m.effective_sidebar_width_for(vw, false));
     let dir_side = m.settings().directory_side;
     let pop_w = base_pop_w.min((vw - 16.).max(140.));
 
@@ -729,16 +729,18 @@ pub(super) fn render_popover(
         .inset_0()
         .on_mouse_down(
             MouseButton::Left,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
+                this.reconcile_hover_bottom_bars(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
+                this.reconcile_hover_bottom_bars(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),

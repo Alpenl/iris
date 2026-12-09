@@ -365,8 +365,20 @@ impl WindowShell {
                         continue;
                     }
                     if let Some((c, x, y)) = debug_cmd::parse_mouse_command(&line) {
-                        let send = cx.update(|window, _| {
-                            platform::synth_mouse(window, c == "click", x as f64, y as f64)
+                        let send = this.update_in(cx, |this, window, _| {
+                            let vp = window.viewport_size();
+                            let inside = x.is_finite()
+                                && y.is_finite()
+                                && x >= 0.
+                                && y >= 0.
+                                && x <= f32::from(vp.width)
+                                && y <= f32::from(vp.height);
+                            let send =
+                                platform::synth_mouse(window, c == "click", x as f64, y as f64);
+                            if send.is_some() {
+                                this.chrome.synth_pointer_active = inside;
+                            }
+                            send
                         });
                         if let Ok(Some(send)) = send {
                             send();
@@ -662,9 +674,14 @@ impl WindowShell {
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
+        let vp_size = window.viewport_size();
+        let vp_w = f32::from(vp_size.width);
+        if vp_w.is_finite() && vp_w > 0. {
+            self.chrome.last_viewport_w = vp_w;
+        }
         self.chrome
             .geometry
-            .set_viewport_height(f32::from(window.viewport_size().height) as f64);
+            .set_viewport_height(f32::from(vp_size.height) as f64);
         let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
         self.chrome.geometry.set_scale(scale);
@@ -885,6 +902,27 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let live_vw = f32::from(window.viewport_size().width);
+        let (update_vw, clear_sb_bottom) = {
+            let m = self.model.read(cx);
+            (
+                live_vw.is_finite()
+                    && live_vw > 0.
+                    && (m.chrome.last_viewport_w - live_vw).abs() > 0.5,
+                m.chrome.sidebar_bottom_hover && !m.sidebar_is_visible(),
+            )
+        };
+        if update_vw || clear_sb_bottom {
+            self.model.update(cx, |m, _| {
+                if update_vw {
+                    m.chrome.last_viewport_w = live_vw;
+                }
+                if clear_sb_bottom {
+                    m.chrome.sidebar_bottom_hover = false;
+                }
+            });
+        }
+
         if !platform::IS_MACOS
             && !window.is_window_hovered()
             && self.model.read(cx).has_pointer_hover_state()

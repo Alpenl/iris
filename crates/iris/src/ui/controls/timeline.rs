@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder,
-    px, relative,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div,
+    prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
@@ -23,6 +23,29 @@ const SEAM_HIT: f32 = 12.;
 /// How much of that hit area lies above the bar, over the picture (leaving `4px` inside
 /// the dock top margin so `28px` control buttons in the `36px` dock are never overlapped).
 const SEAM_ABOVE: f32 = 8.;
+
+/// Resolves track corner radius for integrated hover timelines so `0px`-radius Direction C
+/// themes keep crisp `1px` ends while rounded themes use full pill caps.
+fn pill_track_radius(t: ThemeTokens) -> Pixels {
+    if f32::from(t.radius_sm) > 0. {
+        px(99.)
+    } else {
+        px(1.)
+    }
+}
+
+/// Resolves `(width, height, radius)` for the integrated hover timeline scrub thumb, matching
+/// circular pill knobs on rounded themes and slim Direction C modular handles on `0px` themes.
+fn pill_thumb_geometry(t: ThemeTokens, active: bool) -> (f32, f32, Pixels) {
+    if f32::from(t.radius_sm) > 0. {
+        let sz = if active { 12. } else { 10. };
+        (sz, sz, px(99.))
+    } else if active {
+        (6., 12., px(1.))
+    } else {
+        (4., 10., px(1.))
+    }
+}
 
 fn timeline_ratios(
     preview_ratio: Option<f32>,
@@ -348,6 +371,7 @@ fn render_timeline_impl(
     } else {
         SEAM_ABOVE
     };
+    let track_radius = pill_track_radius(t);
 
     if state.is_live {
         let mut live_tint = t.accent;
@@ -390,7 +414,7 @@ fn render_timeline_impl(
                     .left_0()
                     .right_0()
                     .h(px(live_track_h))
-                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .when(is_pill, |d| d.rounded(track_radius))
                     .bg(t.line),
             )
             .child(
@@ -400,7 +424,7 @@ fn render_timeline_impl(
                     .left_0()
                     .right_0()
                     .h(px(live_track_h))
-                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .when(is_pill, |d| d.rounded(track_radius))
                     .bg(live_tint),
             )
             .child(
@@ -410,7 +434,7 @@ fn render_timeline_impl(
                     .right_0()
                     .w(px(8.))
                     .h(px(live_track_h))
-                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .when(is_pill, |d| d.rounded(track_radius))
                     .bg(t.accent),
             )
             .into_any_element();
@@ -459,7 +483,7 @@ fn render_timeline_impl(
                     .left(relative(lo))
                     .w(relative(hi - lo))
                     .h(px(track))
-                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .when(is_pill, |d| d.rounded(track_radius))
                     .bg(fill)
                     .into_any_element()
             })
@@ -566,11 +590,18 @@ fn render_timeline_impl(
                 BubbleAlign::Center => bubble_wrap.justify_center(),
                 BubbleAlign::End => bubble_wrap.justify_end(),
             };
+            let has_both_labels = marker_label.is_some() && chapter_title.is_some();
+            let marker_max_w = if has_both_labels {
+                (box_w * 0.42).max(48.)
+            } else {
+                (box_w - 64.).max(48.)
+            };
             let bubble = bubble_wrap.child(
                 div()
                     .min_h(t.control_h_sm)
                     .max_w(px(box_w))
                     .px(px(6.))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -594,11 +625,13 @@ fn render_timeline_impl(
                                 .items_center()
                                 .gap(px(4.))
                                 .min_w(px(0.))
+                                .max_w(px(marker_max_w))
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .size(px(5.))
                                         .flex_none()
-                                        .rounded(px(99.))
+                                        .rounded_full()
                                         .bg(t.timeline_marker),
                                 )
                                 .child(
@@ -701,7 +734,7 @@ fn render_timeline_impl(
                 .left_0()
                 .right_0()
                 .h(px(track))
-                .when(is_pill, |d| d.rounded(px(99.)))
+                .when(is_pill, |d| d.rounded(track_radius))
                 .bg(t.timeline_track),
         )
         .when(buf_pct > 0., |d| {
@@ -712,7 +745,7 @@ fn render_timeline_impl(
                     .left_0()
                     .w(relative(buf_pct))
                     .h(px(track))
-                    .when(is_pill, |d| d.rounded(px(99.)))
+                    .when(is_pill, |d| d.rounded(track_radius))
                     .bg(t.timeline_buffer),
             )
         })
@@ -723,7 +756,7 @@ fn render_timeline_impl(
                 .left_0()
                 .w(relative(pct))
                 .h(px(track))
-                .when(is_pill, |d| d.rounded(px(99.)))
+                .when(is_pill, |d| d.rounded(track_radius))
                 .bg(t.timeline_fill),
         )
         .children(chapter_marks)
@@ -733,14 +766,15 @@ fn render_timeline_impl(
         .children(ab_marks)
         .when(valid_dur, |d| {
             d.child(if is_pill {
-                let sz = if active { 12. } else { 10. };
+                let (thumb_w, thumb_h, thumb_r) = pill_thumb_geometry(t, active);
                 div()
                     .absolute()
-                    .top(px(track_top + track * 0.5 - sz * 0.5))
+                    .top(px(track_top + track * 0.5 - thumb_h * 0.5))
                     .left(relative(pct))
-                    .ml(px(-sz * 0.5))
-                    .size(px(sz))
-                    .rounded(px(99.))
+                    .ml(px(-thumb_w * 0.5))
+                    .w(px(thumb_w))
+                    .h(px(thumb_h))
+                    .rounded(thumb_r)
                     .bg(t.timeline_fill)
             } else {
                 div()
@@ -759,12 +793,32 @@ fn render_timeline_impl(
 
 #[cfg(test)]
 mod tests {
+    use gpui::px;
+    use iris_api::UiThemeSpec;
     use iris_core::store::TimeMarker;
 
     use super::{
         BubbleAlign, ab_tick_left_px, nearest_time_marker_label, pick_adjacent_marker,
-        timeline_bubble_layout, timeline_ratios,
+        pill_thumb_geometry, pill_track_radius, timeline_bubble_layout, timeline_ratios,
     };
+    use crate::theme::ThemeTokens;
+
+    #[test]
+    fn pill_timeline_rounding_respects_sharp_direction_c_and_rounded_plugin_themes() {
+        let sharp = ThemeTokens::resolve("graphite", None);
+        assert_eq!(pill_track_radius(sharp), px(1.));
+        assert_eq!(pill_thumb_geometry(sharp, false), (4., 10., px(1.)));
+        assert_eq!(pill_thumb_geometry(sharp, true), (6., 12., px(1.)));
+
+        let rounded_spec = UiThemeSpec {
+            corner_radius: Some(12.),
+            ..Default::default()
+        };
+        let rounded = ThemeTokens::resolve("graphite", Some(&rounded_spec));
+        assert_eq!(pill_track_radius(rounded), px(99.));
+        assert_eq!(pill_thumb_geometry(rounded, false), (10., 10., px(99.)));
+        assert_eq!(pill_thumb_geometry(rounded, true), (12., 12., px(99.)));
+    }
 
     #[test]
     fn ab_ticks_and_bubble_layout_stay_centered_and_clamped_within_track_bounds() {

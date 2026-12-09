@@ -67,7 +67,7 @@ impl EffectiveShellConfig {
             ResolvedChromeStyle::Standard | ResolvedChromeStyle::DualRow => Self {
                 chrome_style,
                 titlebar: TitlebarMode::Docked,
-                dock: DockMode::Docked,
+                dock: DockMode::BottomHover,
                 hide_dividers: false,
                 sidebar_entries: SidebarEntryPlacement::Auto,
                 viewport_drag_window: false,
@@ -95,7 +95,7 @@ impl EffectiveShellConfig {
                 hide_dividers: true,
                 sidebar_entries: SidebarEntryPlacement::Auto,
                 viewport_drag_window: true,
-                fit_window_to_video: true,
+                fit_window_to_video: false,
                 sidebar_width: None,
                 floating_dock_max_width: None,
                 dock_margin: None,
@@ -133,7 +133,12 @@ impl EffectiveShellConfig {
                         cfg.titlebar = titlebar;
                     }
                     if let Some(dock) = shell.dock {
-                        cfg.dock = dock;
+                        cfg.dock = match dock {
+                            // Bottom playback/status bar uses hover-to-reveal overlay semantics
+                            // with zero docked height across chrome styles; explicit Hidden stays hidden.
+                            DockMode::Docked => DockMode::BottomHover,
+                            other => other,
+                        };
                     }
                     if let Some(hide_dividers) = shell.hide_dividers {
                         cfg.hide_dividers = hide_dividers;
@@ -196,6 +201,19 @@ impl EffectiveShellConfig {
         matches!(self.sidebar_entries, SidebarEntryPlacement::Bottom)
             || (matches!(self.sidebar_entries, SidebarEntryPlacement::Auto)
                 && matches!(self.titlebar, TitlebarMode::Hidden))
+    }
+
+    /// Returns `true` when the playback dock should keep its 2-row (`DualRow`) layout while visible.
+    pub const fn dock_is_dual_row(&self) -> bool {
+        matches!(self.chrome_style, ResolvedChromeStyle::DualRow)
+    }
+
+    /// Returns `true` when the bottom playback/status dock reveals on hover as a zero-height overlay.
+    pub const fn dock_is_hover_overlay(&self) -> bool {
+        matches!(
+            self.dock,
+            DockMode::BottomHover | DockMode::FloatingAutoHide
+        )
     }
 }
 

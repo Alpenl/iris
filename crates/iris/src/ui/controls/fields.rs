@@ -3,13 +3,14 @@
 
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
 
 use super::super::WindowShell;
 use super::super::actions::ToggleLoop;
 use super::super::kit::{
-    ellipsis_text, ghost, hstack, icon, icon_button, icon_button_disabled, text_button, tip,
+    ellipsis_text, ghost, hstack, icon, icon_button, icon_button_disabled, icon_on_ghost,
+    text_button, tip,
 };
 use super::super::plugin_ui::overlay::resolve_overlay_color;
 use super::super::plugin_ui::{plugin_icon_svg, visible_toolbar_limit};
@@ -36,6 +37,7 @@ pub(super) fn render_plugin_toolbar_slot(
     model: &Entity<WindowShell>,
     compact: bool,
     t: ThemeTokens,
+    window: &Window,
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
@@ -50,7 +52,7 @@ pub(super) fn render_plugin_toolbar_slot(
         return None;
     }
     let total = buttons.len();
-    let visible = visible_toolbar_count_for_width(total, m.plugin_slot_norm_width(None));
+    let visible = visible_toolbar_count_for_width(total, m.plugin_slot_norm_width(Some(window)));
     let overflow = total.saturating_sub(visible);
 
     let items = buttons.into_iter().take(visible).map(|(pid, btn)| {
@@ -72,7 +74,6 @@ pub(super) fn render_plugin_toolbar_slot(
                 (btn.icon.is_some() && compact).then(|| crate::assets::icon_path(Icon::Puzzle))
             });
         let base = ghost(stable_id, hi, t)
-            .rounded(t.radius_md)
             .when(btn.accent, |d| {
                 d.border_1().border_color(custom_col.unwrap_or(t.accent))
             })
@@ -82,9 +83,9 @@ pub(super) fn render_plugin_toolbar_slot(
             }));
         if let Some(path) = icon_path {
             let svg_icon = if let Some(col) = custom_col {
-                plugin_icon_svg(path, if hi { 15. } else { 16. }, col)
+                plugin_icon_svg(path, 16., col)
             } else if hi {
-                plugin_icon_svg(path, 15., t.accent)
+                plugin_icon_svg(path, 16., t.accent)
             } else {
                 plugin_icon_svg(path, 16., t.text_dim)
                     .group_hover("ghost", move |s| s.text_color(t.text))
@@ -98,12 +99,12 @@ pub(super) fn render_plugin_toolbar_slot(
         });
         let glyph_col = custom_col.unwrap_or(if hi { t.accent } else { t.text_faint });
         let lbl = ellipsis_text(btn.label)
-            .max_w(px(88.))
+            .max_w(px((88. * t.ui_scale).round()))
             .text_size(t.text_sm)
             .text_color(col);
         base.px(px(if compact { 5. } else { 7. }))
             .gap(px(4.))
-            .child(icon(Icon::Puzzle, 12., glyph_col))
+            .child(icon(Icon::Puzzle, 14., glyph_col))
             .child(lbl)
     });
 
@@ -117,7 +118,6 @@ pub(super) fn render_plugin_toolbar_slot(
             cx,
         )
         .whitespace_nowrap()
-        .rounded(t.radius_md)
         .border_1()
         .border_color(if pop_open { t.accent } else { t.line_strong })
         .when(pop_open, |d| d.bg(t.selected).text_color(t.accent))
@@ -141,7 +141,6 @@ pub(super) fn render_plugin_toolbar_slot(
 
     Some(
         hstack(if compact { 2. } else { 3. })
-            .pr(px(if compact { 2. } else { 4. }))
             .children(items)
             .children(overflow_btn),
     )
@@ -177,13 +176,11 @@ pub(super) fn render_variant_selector(
     );
     let btn = ghost(("variants", usize::from(var_pop)), var_pop, t)
         .px(px(6.))
-        .rounded(t.radius_md)
         .border_1()
-        .border_color(if var_pop { t.accent } else { t.line_strong })
+        .border_color(if var_pop { t.accent } else { t.line })
         .font_family(ThemeFonts::of(cx).mono)
         .text_size(t.text_sm)
-        .when(var_pop, |d| d.bg(t.selected).text_color(t.accent))
-        .when(!var_pop, |d| d.text_color(t.text))
+        .when(var_pop, |d| d.text_color(t.accent))
         .tooltip(tip(tip_text, None))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::Variants, w, cx);
@@ -232,7 +229,12 @@ pub(super) fn loop_button(
     } else {
         loc.pick("单曲循环", "Loop")
     };
-    icon_button(("loop", usize::from(looping)), Icon::Repeat, looping, t)
+    ghost(("loop", usize::from(looping)), looping, t)
+        .child(if looping {
+            icon(Icon::Repeat, 16., t.accent)
+        } else {
+            icon_on_ghost(Icon::Repeat, t.text_dim, t)
+        })
         .tooltip(m.act_tip(lbl, "toggle_loop"))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_loop(&ToggleLoop, w, cx);
@@ -248,20 +250,24 @@ pub(super) fn speed_button(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let speed_pop = m.overlays.popover == Some(PopoverKind::Speed);
+    let modified = (speed - 1.).abs() > 0.001;
     let slot = m.chrome.probes.anchor_speed.clone();
     let tip_txt = loc.pick(
         "播放速度 · 点击选择，右键还原 1.0×",
         "Playback Speed · Click to pick, right-click for 1.0×",
     );
     let btn = text_button(
-        ("speed", usize::from(speed_pop)),
+        ("speed", usize::from(speed_pop) * 2 + usize::from(modified)),
         format!("{speed:.2}×"),
         t,
         cx,
     )
     .whitespace_nowrap()
-    .when(speed_pop, |d| d.bg(t.selected).text_color(t.text))
-    .when((speed - 1.).abs() > 0.001, |d| d.text_color(t.text))
+    .when(speed_pop, |d| {
+        d.bg(t.selected)
+            .text_color(if modified { t.accent } else { t.text })
+    })
+    .when(!speed_pop && modified, |d| d.text_color(t.accent))
     .tooltip(tip(tip_txt, m.paired_key_hint("speed_down", "speed_up")))
     .on_click(model_listener(model, |this, _, w, cx| {
         this.toggle_popover(PopoverKind::Speed, w, cx);

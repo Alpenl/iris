@@ -253,7 +253,7 @@ fn opt_f64_matches(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
 
 def_preset_bits! {
     (0, DIR_SIDE, |a, b| a.directory_side == b.directory_side, |d, s| d.directory_side = s.directory_side),
-    (1, DIR_WIDTH, |a, b| (a.directory_width - b.directory_width).abs() <= 0.5, |d, s| d.directory_width = s.directory_width),
+    (1, DIR_WIDTH, |a, b| (a.directory_width - b.directory_width).abs() <= 0.5 && a.directory_width_auto == b.directory_width_auto, |d, s| { d.directory_width = s.directory_width; d.directory_width_auto = s.directory_width_auto; }),
     (2, DIR_OPEN, |a, b| a.directory_open == b.directory_open, |d, s| d.directory_open = s.directory_open),
     (3, WIN_SIZE, |a, b| opt_f32_matches(a.window_width, b.window_width, 1.0) && opt_f32_matches(a.window_height, b.window_height, 1.0), |d, s| { d.window_width = s.window_width; d.window_height = s.window_height; }),
     (4, ON_TOP, |a, b| a.always_on_top == b.always_on_top, |d, s| d.always_on_top = s.always_on_top),
@@ -549,11 +549,10 @@ impl PresetManager {
             WorkspacePreset {
                 id: "minimal".into(),
                 name: "极简无边框".into(),
-                description: "隐藏标题栏 · 画面贴合窗口 · 底部悬停控制".into(),
+                description: "隐藏标题栏 · 底部悬停控制 · 无边框沉浸视口".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
                     chrome_style: Some(ChromeStylePreference::Minimal),
-                    fit_window_to_video: Some(FitWindowToVideoPreference::On),
                     directory_open: Some(false),
                     ..Default::default()
                 }),
@@ -662,11 +661,11 @@ impl PresetManager {
                 lp.chrome_style = Some(active.chrome_style);
                 lp.fit_window_to_video = Some(active.fit_window_to_video);
                 lp.directory_side = Some(active.directory_side);
-                lp.directory_width = Some(
+                lp.directory_width = (!active.directory_width_auto).then(|| {
                     active
                         .directory_width
-                        .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
-                );
+                        .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+                });
                 lp.directory_open = Some(active.directory_open);
                 lp.sidebar_mode = Some(layout_snap.sidebar_mode);
                 lp.always_on_top = Some(active.always_on_top);
@@ -988,8 +987,9 @@ mod tests {
     use crate::catalog::SidebarMode;
     use crate::player::AspectMode;
     use crate::settings::{
-        AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DeinterlaceMode,
-        FitWindowToVideoPreference, OnEof, Settings, Side,
+        AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference,
+        DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode, FitWindowToVideoPreference, OnEof, Settings,
+        Side,
     };
     use crate::test_util::TestDir;
 
@@ -1050,6 +1050,15 @@ mod tests {
 
         let mgr = PresetManager::load_from(&file);
         assert!(!mgr.is_write_blocked());
+        let builtin_minimal = mgr.get("minimal").expect("builtin minimal preset");
+        assert_eq!(
+            builtin_minimal.layout.as_ref().unwrap().chrome_style,
+            Some(ChromeStylePreference::Minimal)
+        );
+        assert_eq!(
+            builtin_minimal.layout.as_ref().unwrap().fit_window_to_video,
+            None
+        );
         let theater = mgr.get("old-theater").expect("loaded old-theater");
         assert!(theater.is_custom());
         assert_eq!(
@@ -1104,6 +1113,7 @@ mod tests {
                 theme_id: Some("plugin:community.bilibili".into()),
                 chrome_style: Some(ChromeStylePreference::Floating),
                 directory_side: Some(Side::Right),
+                directory_width: Some(360.0),
                 directory_open: Some(true),
                 sidebar_mode: Some(SidebarMode::Plugins),
                 ..Default::default()
@@ -1132,6 +1142,8 @@ mod tests {
         assert_eq!(settings.theme_id, "plugin:community.bilibili");
         assert_eq!(settings.chrome_style, ChromeStylePreference::Floating);
         assert_eq!(settings.directory_side, Side::Right);
+        assert_eq!(settings.directory_width, 360.0);
+        assert!(!settings.directory_width_auto);
         assert_eq!(settings.on_eof, OnEof::Next);
         assert_eq!(settings.seek_step, 5.0);
         assert_eq!(settings.sub_pos, 85);
@@ -1175,6 +1187,8 @@ mod tests {
         assert_eq!(settings.theme_id, "graphite");
         assert_eq!(settings.chrome_style, ChromeStylePreference::Standard);
         assert_eq!(settings.directory_side, Side::Left);
+        assert_eq!(settings.directory_width, DEFAULT_DIRECTORY_WIDTH);
+        assert!(settings.directory_width_auto);
         assert_eq!(settings.on_eof, OnEof::Pause);
         assert_eq!(settings.seek_step, 7.0);
         assert_eq!(settings.sub_pos, 92);
@@ -1220,6 +1234,7 @@ mod tests {
             None,
         );
         assert_eq!(captured.layout.as_ref().unwrap().window_size, None);
+        assert_eq!(captured.layout.as_ref().unwrap().directory_width, None);
         let pb = captured.playback.as_ref().unwrap();
         assert_eq!(pb.sub_font.as_deref(), Some("InterBold"));
         assert_eq!(pb.sub_border_size, Some(6.0));

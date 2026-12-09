@@ -1,4 +1,4 @@
-//! Safe single-line ellipsized text primitive (`ellipsis_text`).
+//! Safe single- and two-line ellipsized text primitives (`ellipsis_text`, `ellipsis_text_lines`).
 //!
 //! Works around a `gpui 0.2.2` `TextLayout` bug (`elements/text.rs`): GPUI's
 //! built-in `.text_ellipsis()` captures `let mut runs` outside the
@@ -17,8 +17,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, AvailableSpace, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, LineWrapper, ParentElement, Pixels, SharedString, Size, Styled,
-    TextStyle, Window, WrappedLine, div, px,
+    IntoElement, LayoutId, LineFragment, LineWrapper, ParentElement, Pixels, Point, SharedString,
+    Size, Styled, TextStyle, Window, WrappedLine, div, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -34,10 +34,17 @@ const RESHAPE_TOLERANCE_PX: f32 = 0.5;
 /// `.text_right()`, etc.) directly on the returned [`Div`]; `Div::request_layout`
 /// applies those styles before laying out the inner [`EllipsisText`] leaf.
 pub(in crate::ui) fn ellipsis_text(text: impl Into<SharedString>) -> Div {
+    ellipsis_text_lines(text, 1)
+}
+
+/// Returns a shrink-safe (`min_w(0)` + `overflow_hidden`) single- or two-line text
+/// container that wraps up to `max_lines.clamp(1, 2)` lines and truncates overflow
+/// on the final line with `"…"` without mutating `TextRun` lengths across Taffy passes.
+pub(in crate::ui) fn ellipsis_text_lines(text: impl Into<SharedString>, max_lines: usize) -> Div {
     div()
         .min_w(px(0.))
         .overflow_hidden()
-        .child(EllipsisText::new(text.into()))
+        .child(EllipsisText::new(text.into(), max_lines.clamp(1, 2)))
 }
 
 #[inline]
@@ -242,14 +249,60 @@ fn shape_line_unwrapped(
         .and_then(|mut lines| lines.drain(..).next())
 }
 
+#[derive(Clone, Copy)]
+struct ShapeMetrics {
+    font_size: Pixels,
+    line_height: Pixels,
+    max_lines: usize,
+}
+
+enum ShapedLines {
+    Empty,
+    One(WrappedLine),
+    Two([WrappedLine; 2]),
+}
+
+impl ShapedLines {
+    fn as_slice(&self) -> &[WrappedLine] {
+        match self {
+            Self::Empty => &[],
+            Self::One(line) => std::slice::from_ref(line),
+            Self::Two(lines) => lines.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
 struct EllipsisLayoutInner {
-    line: Option<WrappedLine>,
+    lines: ShapedLines,
     line_height: Pixels,
     truncate_width: Option<Pixels>,
-    truncated: bool,
+    width_dependent: bool,
     content_width: Pixels,
     size: Size<Pixels>,
     bounds: Option<Bounds<Pixels>>,
+}
+
+fn split_wrapped_two_lines(text: &str, raw_split: usize) -> Option<(&str, &str)> {
+    let split = snap_prefix_to_grapheme_boundary(text, raw_split);
+    if split == 0 || split >= text.len() {
+        return None;
+    }
+    let first_raw = &text[..split];
+    let first_trimmed = first_raw.trim_end();
+    let line1 = if first_trimmed.is_empty() {
+        first_raw
+    } else {
+        first_trimmed
+    };
+    let line2 = text[split..].trim_start();
+    if line2.is_empty() {
+        return None;
+    }
+    Some((line1, line2))
 }
 
 fn shape_single_line(
@@ -263,10 +316,10 @@ fn shape_single_line(
 ) -> EllipsisLayoutInner {
     if text.is_empty() {
         return EllipsisLayoutInner {
-            line: None,
+            lines: ShapedLines::Empty,
             line_height,
             truncate_width,
-            truncated: false,
+            width_dependent: false,
             content_width: px(0.),
             size: Size {
                 width: px(0.),
@@ -316,30 +369,156 @@ fn shape_single_line(
     };
 
     EllipsisLayoutInner {
-        line,
+        lines: line.map_or(ShapedLines::Empty, ShapedLines::One),
         line_height,
         truncate_width,
-        truncated,
+        width_dependent: truncated,
         content_width,
         size,
         bounds: None,
     }
 }
 
+fn shape_text_lines(
+    text: &SharedString,
+    text_style: &TextStyle,
+    metrics: ShapeMetrics,
+    truncate_width: Option<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> EllipsisLayoutInner {
+    if text.is_empty() || metrics.max_lines <= 1 {
+        return shape_single_line(
+            text,
+            text_style,
+            metrics.font_size,
+            metrics.line_height,
+            truncate_width,
+            window,
+            cx,
+        );
+    }
+    let Some(max_width) = truncate_width.filter(|w| *w > px(0.)) else {
+        return shape_single_line(
+            text,
+            text_style,
+            metrics.font_size,
+            metrics.line_height,
+            truncate_width,
+            window,
+            cx,
+        );
+    };
+
+    let mut line_wrapper = cx
+        .text_system()
+        .line_wrapper(text_style.font(), metrics.font_size);
+    let fragments = [LineFragment::text(text.as_ref())];
+    let first_wrap = line_wrapper.wrap_line(&fragments, max_width).next();
+    let split_pair = first_wrap.and_then(|b| split_wrapped_two_lines(text.as_ref(), b.ix));
+
+    let split_pair = if let Some(pair) = split_pair {
+        Some(pair)
+    } else {
+        let line1 = shape_line_unwrapped(text.clone(), text_style, metrics.font_size, window);
+        let w1 = line1.as_ref().map_or(px(0.), |l| l.unwrapped_layout.width);
+        if !f32::from(w1).is_finite() || w1 <= max_width + px(RESHAPE_TOLERANCE_PX) {
+            return EllipsisLayoutInner {
+                lines: line1.map_or(ShapedLines::Empty, ShapedLines::One),
+                line_height: metrics.line_height,
+                truncate_width: Some(max_width),
+                width_dependent: false,
+                content_width: w1,
+                size: Size {
+                    width: reported_measure_width(w1, Some(max_width)),
+                    height: metrics.line_height,
+                },
+                bounds: None,
+            };
+        }
+        let corrected_max = (max_width - (w1 - max_width) - px(1.)).max(px(0.));
+        line_wrapper
+            .wrap_line(&fragments, corrected_max)
+            .next()
+            .and_then(|b| split_wrapped_two_lines(text.as_ref(), b.ix))
+    };
+    drop(line_wrapper);
+
+    let Some((first_slice, second_slice)) = split_pair else {
+        return shape_single_line(
+            text,
+            text_style,
+            metrics.font_size,
+            metrics.line_height,
+            Some(max_width),
+            window,
+            cx,
+        );
+    };
+
+    let l1 = shape_line_unwrapped(
+        SharedString::from(first_slice.to_owned()),
+        text_style,
+        metrics.font_size,
+        window,
+    );
+    let l2_text = SharedString::from(second_slice.to_owned());
+    let l2_inner = shape_single_line(
+        &l2_text,
+        text_style,
+        metrics.font_size,
+        metrics.line_height,
+        Some(max_width),
+        window,
+        cx,
+    );
+    let (lines, content_width, line_count) = match (l1, l2_inner.lines) {
+        (Some(a), ShapedLines::One(b)) => {
+            let cw = a.unwrapped_layout.width.max(l2_inner.content_width);
+            (ShapedLines::Two([a, b]), cw, 2usize)
+        }
+        (Some(a), _) => {
+            let cw = a.unwrapped_layout.width;
+            (ShapedLines::One(a), cw, 1usize)
+        }
+        (None, other) => {
+            let count = usize::from(!other.is_empty()).max(1);
+            (other, l2_inner.content_width, count)
+        }
+    };
+    let height = metrics.line_height * (line_count as f32);
+
+    EllipsisLayoutInner {
+        lines,
+        line_height: metrics.line_height,
+        truncate_width: Some(max_width),
+        width_dependent: true,
+        content_width,
+        size: Size {
+            width: reported_measure_width(content_width, Some(max_width)),
+            height,
+        },
+        bounds: None,
+    }
+}
+
 struct EllipsisText {
     text: SharedString,
+    max_lines: usize,
 }
 
 impl EllipsisText {
-    fn new(text: SharedString) -> Self {
+    fn new(text: SharedString, max_lines: usize) -> Self {
         Self {
             text: normalize_single_line(text),
+            max_lines: max_lines.clamp(1, 2),
         }
     }
 }
 
 struct EllipsisLayoutCell {
     text: SharedString,
+    max_lines: usize,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -383,8 +562,10 @@ impl Element for EllipsisText {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
         let text = std::mem::take(&mut self.text);
+        let max_lines = self.max_lines;
         let cell = Rc::new(RefCell::new(EllipsisLayoutCell {
             text,
+            max_lines,
             text_style,
             font_size,
             line_height,
@@ -400,7 +581,7 @@ impl Element for EllipsisText {
                     let state = cell.borrow();
                     if let Some(cached) = state.inner.as_ref()
                         && can_reuse_measurement(
-                            cached.truncated,
+                            cached.width_dependent,
                             cached.truncate_width,
                             cached.content_width,
                             truncate_width,
@@ -411,11 +592,14 @@ impl Element for EllipsisText {
                             height: cached.size.height,
                         };
                     }
-                    shape_single_line(
+                    shape_text_lines(
                         &state.text,
                         &state.text_style,
-                        state.font_size,
-                        state.line_height,
+                        ShapeMetrics {
+                            font_size: state.font_size,
+                            line_height: state.line_height,
+                            max_lines: state.max_lines,
+                        },
                         truncate_width,
                         window,
                         cx,
@@ -446,18 +630,21 @@ impl Element for EllipsisText {
                 None => true,
                 Some(_) if cell.text.is_empty() => false,
                 Some(inner) => should_reshape_for_bounds(
-                    inner.truncated,
+                    inner.width_dependent,
                     inner.truncate_width,
                     inner.content_width,
                     target_w,
                 ),
             };
             needs_reshape.then(|| {
-                shape_single_line(
+                shape_text_lines(
                     &cell.text,
                     &cell.text_style,
-                    cell.font_size,
-                    cell.line_height,
+                    ShapeMetrics {
+                        font_size: cell.font_size,
+                        line_height: cell.line_height,
+                        max_lines: cell.max_lines,
+                    },
                     Some(target_w),
                     window,
                     cx,
@@ -490,9 +677,9 @@ impl Element for EllipsisText {
         let Some(bounds) = inner.bounds else {
             return;
         };
-        let Some(line) = inner.line.as_ref() else {
+        if inner.lines.is_empty() {
             return;
-        };
+        }
         let paint_style = window.text_style();
         let text_align = paint_style.text_align;
 
@@ -505,46 +692,79 @@ impl Element for EllipsisText {
         let decoration_changed = !same_decoration_fields(&paint_style, &cell.text_style);
 
         let redecorated;
-        let active_line = if font_changed {
+        let active_lines = if font_changed {
             let target_w = finite_non_negative_width(bounds.size.width);
-            redecorated = shape_single_line(
+            redecorated = shape_text_lines(
                 &cell.text,
                 &paint_style,
-                paint_font_size,
-                inner.line_height,
+                ShapeMetrics {
+                    font_size: paint_font_size,
+                    line_height: inner.line_height,
+                    max_lines: cell.max_lines,
+                },
                 Some(target_w),
                 window,
                 cx,
             )
-            .line;
-            match redecorated.as_ref() {
-                Some(l) => l,
-                None => return,
+            .lines;
+            if redecorated.is_empty() {
+                return;
             }
+            redecorated.as_slice()
         } else if decoration_changed {
-            redecorated =
-                shape_line_unwrapped(line.text.clone(), &paint_style, cell.font_size, window);
-            redecorated.as_ref().unwrap_or(line)
+            redecorated = match &inner.lines {
+                ShapedLines::Empty => ShapedLines::Empty,
+                ShapedLines::One(line) => {
+                    shape_line_unwrapped(line.text.clone(), &paint_style, cell.font_size, window)
+                        .map_or(ShapedLines::Empty, ShapedLines::One)
+                }
+                ShapedLines::Two([l1, l2]) => match (
+                    shape_line_unwrapped(l1.text.clone(), &paint_style, cell.font_size, window),
+                    shape_line_unwrapped(l2.text.clone(), &paint_style, cell.font_size, window),
+                ) {
+                    (Some(a), Some(b)) => ShapedLines::Two([a, b]),
+                    (Some(a), None) | (None, Some(a)) => ShapedLines::One(a),
+                    (None, None) => ShapedLines::Empty,
+                },
+            };
+            if redecorated.is_empty() {
+                inner.lines.as_slice()
+            } else {
+                redecorated.as_slice()
+            }
         } else {
-            line
+            inner.lines.as_slice()
         };
 
-        let _ = active_line.paint_background(
-            bounds.origin,
-            inner.line_height,
-            text_align,
-            Some(bounds),
-            window,
-            cx,
-        );
-        let _ = active_line.paint(
-            bounds.origin,
-            inner.line_height,
-            text_align,
-            Some(bounds),
-            window,
-            cx,
-        );
+        for (ix, active_line) in active_lines.iter().enumerate() {
+            let line_origin = Point {
+                x: bounds.origin.x,
+                y: bounds.origin.y + inner.line_height * (ix as f32),
+            };
+            let line_bounds = Bounds::new(
+                line_origin,
+                Size {
+                    width: bounds.size.width,
+                    height: inner.line_height,
+                },
+            );
+            let _ = active_line.paint_background(
+                line_origin,
+                inner.line_height,
+                text_align,
+                Some(line_bounds),
+                window,
+                cx,
+            );
+            let _ = active_line.paint(
+                line_origin,
+                inner.line_height,
+                text_align,
+                Some(line_bounds),
+                window,
+                cx,
+            );
+        }
     }
 }
 
@@ -770,5 +990,23 @@ mod tests {
         bold.font_weight = gpui::FontWeight::BOLD;
         assert!(!same_font_fields(&base, &bold));
         assert!(same_decoration_fields(&base, &bold));
+    }
+
+    #[test]
+    fn split_wrapped_two_lines_snaps_graphemes_and_trims_boundary_spaces() {
+        assert_eq!(
+            split_wrapped_two_lines("Hello world again", 6),
+            Some(("Hello", "world again"))
+        );
+        assert_eq!(
+            split_wrapped_two_lines("电影合集完整版", "电影合".len()),
+            Some(("电影合", "集完整版"))
+        );
+        assert_eq!(split_wrapped_two_lines("Hello    ", 6), None);
+        assert_eq!(split_wrapped_two_lines("abc", 0), None);
+        assert_eq!(split_wrapped_two_lines("abc", 3), None);
+        // Never splits inside a multi-codepoint ZWJ family emoji.
+        let family = "A👨‍👩‍👧‍👦B";
+        assert_eq!(split_wrapped_two_lines(family, 5), Some(("A", "👨‍👩‍👧‍👦B")));
     }
 }

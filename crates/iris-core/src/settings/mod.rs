@@ -29,8 +29,8 @@ pub use types::{
     MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS,
     MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
     MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault,
-    ResolvedChromeStyle, ScreenshotFormat, Side, SideButtonsMode, SubLang, VideoEqProfile,
-    VideoWheel, WheelAction, sub_back_color_hex,
+    ResolvedChromeStyle, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
+    VideoEqProfile, VideoWheel, WheelAction, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,8 +39,12 @@ pub struct Settings {
     pub directory_side: Side,
     /// Width of the directory panel in logical pixels.
     pub directory_width: f32,
+    /// Automatically size the directory width proportionally to viewport/screen width.
+    pub directory_width_auto: bool,
     /// Whether the directory starts expanded in windowed mode.
     pub directory_open: bool,
+    /// Row density for sidebar lists (`comfortable` = 2x large-cover rows, `compact` = 1x rows).
+    pub sidebar_row_density: SidebarRowDensity,
     /// Remember and restore the windowed dimensions, position, and mode across launches.
     pub remember_window_size: bool,
     pub window_width: Option<f32>,
@@ -148,7 +152,9 @@ impl Default for Settings {
         Self {
             directory_side: Side::Left,
             directory_width: DEFAULT_DIRECTORY_WIDTH,
+            directory_width_auto: true,
             directory_open: false,
+            sidebar_row_density: SidebarRowDensity::Comfortable,
             remember_window_size: true,
             window_width: None,
             window_height: None,
@@ -452,7 +458,9 @@ const FIELDS: &[Field] = &[
         "{:.0}",
         s.directory_width.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
     ))),
+    field!(directory_width_auto: bool),
     field!(directory_open: bool),
+    field!(sidebar_row_density: enum),
     field!(remember_window_size: bool),
     field!(window_width:
         load = |s, v| s.window_width = parse_finite(v).filter(|w| WINDOW_WIDTH.contains(w)),
@@ -639,8 +647,8 @@ mod tests {
         MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
         MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
         MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat,
-        Settings, Side, SideButtonsMode, SubLang, VideoEqProfile, VideoWheel, WheelAction,
-        sanitize_sub_font, sub_back_color_hex,
+        Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, VideoEqProfile, VideoWheel,
+        WheelAction, sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -652,7 +660,9 @@ mod tests {
         let custom = Settings {
             directory_side: Side::Right,
             directory_width: 360.,
+            directory_width_auto: false,
             directory_open: false,
+            sidebar_row_density: SidebarRowDensity::Compact,
             remember_window_size: false,
             window_width: Some(1600.),
             window_height: Some(980.),
@@ -779,9 +789,11 @@ mod tests {
         assert_eq!(Settings::default().max_volume(), 100.0);
         assert_eq!(custom.max_volume(), 150.0);
 
-        // Verify serde snake_case serialization for preset-shared enums.
+        // Verify serde snake_case serialization for preset-shared & sidebar enums.
         let json = serde_json::to_string(&(
             Side::Right,
+            SidebarRowDensity::Comfortable,
+            SidebarRowDensity::Compact,
             OnEof::Loop,
             Hwdec::AutoSafe,
             SubLang::ZhHant,
@@ -792,7 +804,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             json,
-            r#"["right","loop","auto_safe","zh_hant","volume","actual","webp"]"#
+            r#"["right","comfortable","compact","loop","auto_safe","zh_hant","volume","actual","webp"]"#
         );
     }
 
@@ -833,7 +845,8 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
             text,
-            "directory_side = left\ndirectory_width = 288\ndirectory_open = false\n\
+            "directory_side = left\ndirectory_width = 288\ndirectory_width_auto = true\n\
+             directory_open = false\nsidebar_row_density = comfortable\n\
              remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\n\
              window_maximized = false\nwindow_fullscreen = false\nvolume = 55\n\
              speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
@@ -877,6 +890,35 @@ mod tests {
             }
         }
         written(&[Side::Left, Side::Right]);
+        written(&[SidebarRowDensity::Compact, SidebarRowDensity::Comfortable]);
+        assert_eq!(SidebarRowDensity::default(), SidebarRowDensity::Comfortable);
+        assert_eq!(SidebarRowDensity::Comfortable.conf_name(), "comfortable");
+        assert_eq!(SidebarRowDensity::Compact.conf_name(), "compact");
+        assert_eq!(
+            SidebarRowDensity::from_conf("standard"),
+            Some(SidebarRowDensity::Compact)
+        );
+        assert_eq!(
+            SidebarRowDensity::from_conf("expanded"),
+            Some(SidebarRowDensity::Comfortable)
+        );
+        assert_eq!(
+            SidebarRowDensity::from_conf("large"),
+            Some(SidebarRowDensity::Comfortable)
+        );
+        assert_eq!(SidebarRowDensity::from_conf("future_density"), None);
+        assert_eq!(SidebarRowDensity::Compact.row_height_multiplier(), 1.0);
+        assert_eq!(SidebarRowDensity::Comfortable.row_height_multiplier(), 2.0);
+        assert!(!SidebarRowDensity::Compact.is_comfortable());
+        assert!(SidebarRowDensity::Comfortable.is_comfortable());
+        assert_eq!(
+            SidebarRowDensity::Comfortable.toggle(),
+            SidebarRowDensity::Compact
+        );
+        assert_eq!(
+            SidebarRowDensity::Compact.toggle(),
+            SidebarRowDensity::Comfortable
+        );
         written(&[OnEof::Pause, OnEof::Next, OnEof::Loop]);
         written(&[Hwdec::AutoSafe, Hwdec::Off]);
         written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
@@ -1178,7 +1220,11 @@ mod tests {
         );
 
         let future_file = dir.join("settings-future.conf");
-        std::fs::write(&future_file, "chrome_style = glass_future_v9\n").unwrap();
+        std::fs::write(
+            &future_file,
+            "chrome_style = glass_future_v9\nsidebar_row_density = ultra_tall_v9\n",
+        )
+        .unwrap();
         let future_checked = Settings::load_from_checked(&future_file);
         assert!(!future_checked.write_blocked);
         assert!(future_checked.error.is_none());
@@ -1186,5 +1232,10 @@ mod tests {
             future_checked.settings.chrome_style,
             ChromeStylePreference::Auto
         );
+        assert_eq!(
+            future_checked.settings.sidebar_row_density,
+            SidebarRowDensity::Comfortable
+        );
+        assert!(future_checked.settings.directory_width_auto);
     }
 }

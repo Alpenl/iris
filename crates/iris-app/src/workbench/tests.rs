@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    ChromeStylePreference, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, OsdAnchor, Settings, Side,
+    ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE,
+    MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity,
 };
 
 use super::{
-    InitialWindowMode, InitialWindowState, ShortcutRecordOutcome, StartupWorkbench,
-    WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges, initial_window_size,
-    initial_window_state,
+    InitialWindowMode, InitialWindowState, ShortcutRecordOutcome, SidebarWidthParams,
+    StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
+    compute_auto_sidebar_width, initial_window_size, initial_window_state, max_sidebar_width,
+    resolve_responsive_sidebar_width,
 };
 
 struct TempWorkbenchDir {
@@ -56,6 +58,11 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let startup = StartupWorkbench::from_paths(settings_file.clone(), keymap_file);
     assert_eq!(startup.initial_window_size(), DEFAULT_WINDOW_SIZE);
     assert!(!startup.settings().directory_open);
+    assert!(startup.settings().directory_width_auto);
+    assert_eq!(
+        startup.settings().sidebar_row_density,
+        SidebarRowDensity::Comfortable
+    );
     assert_eq!(startup.settings().chrome_style, ChromeStylePreference::Auto);
     assert_eq!(startup.settings().osd_anchor, OsdAnchor::TopCenter);
 
@@ -97,6 +104,8 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let _ = wb.set_ui_font("Inter");
     let _ = wb.set_mono_font("JetBrains Mono");
     let _ = wb.set_directory_side(Side::Right);
+    let _ = wb.set_sidebar_row_density(SidebarRowDensity::Compact);
+    let _ = wb.set_directory_width(340.0);
 
     let reset_changes = wb.reset_appearance();
     assert!(reset_changes.changed);
@@ -113,6 +122,12 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     // Non-appearance user preferences stay intact.
     assert_eq!(wb.settings().seek_step, 15.0);
     assert_eq!(wb.settings().directory_side, Side::Right);
+    assert_eq!(
+        wb.settings().sidebar_row_density,
+        SidebarRowDensity::Compact
+    );
+    assert!(!wb.settings().directory_width_auto);
+    assert_eq!(wb.settings().directory_width, 340.0);
 
     let disk_after_reset = Settings::load_from(&settings_file);
     assert_eq!(disk_after_reset.theme_id, "graphite");
@@ -574,4 +589,231 @@ fn set_ui_and_mono_font_truncate_utf8_bytes_to_128_and_roundtrip_cjk() {
     let _ = wb.set_ui_font(&spaced);
     assert_eq!(wb.settings().ui_font, "A".repeat(125));
     assert_eq!(Settings::load_from(&settings_file).ui_font, "A".repeat(125));
+}
+
+#[test]
+fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_video() {
+    // 1. `max_sidebar_width` docked vs floating & invalid/non-positive fallback.
+    assert_eq!(max_sidebar_width(0.0, false), MAX_DIRECTORY_WIDTH);
+    assert_eq!(max_sidebar_width(-100.0, true), MAX_DIRECTORY_WIDTH);
+    assert_eq!(max_sidebar_width(f32::NAN, false), MAX_DIRECTORY_WIDTH);
+    assert_eq!(max_sidebar_width(f32::INFINITY, true), MAX_DIRECTORY_WIDTH);
+    assert_eq!(max_sidebar_width(400.0, false), 180.0);
+    assert!((max_sidebar_width(480.0, false) - 182.4).abs() < 0.01);
+    assert!((max_sidebar_width(800.0, false) - 304.0).abs() < 0.01);
+    assert!((max_sidebar_width(1280.0, false) - 486.4).abs() < 0.01);
+    assert!((max_sidebar_width(1440.0, false) - 547.2).abs() < 0.01);
+    assert_eq!(max_sidebar_width(800.0, true), 752.0);
+    assert_eq!(max_sidebar_width(200.0, true), 180.0);
+
+    // 2. `compute_auto_sidebar_width` across breakpoints at 1.0x (Compact vs Comfortable).
+    let compact_cases = [
+        (800.0, 216.0),
+        (1024.0, 216.0),
+        (1280.0, 256.0),
+        (1440.0, 288.0),
+        (1920.0, 312.0),
+        (3840.0, 312.0),
+    ];
+    for (ref_w, expected) in compact_cases {
+        assert_eq!(
+            compute_auto_sidebar_width(ref_w, 1.0, SidebarRowDensity::Compact),
+            expected,
+            "compact auto width at ref_w={ref_w}"
+        );
+    }
+
+    let comfortable_cases = [
+        (800.0, 216.0),
+        (1024.0, 216.0),
+        (1280.0, 256.0),
+        (1440.0, 288.0),
+        (1920.0, 336.0),
+        (3840.0, 336.0),
+    ];
+    for (ref_w, expected) in comfortable_cases {
+        assert_eq!(
+            compute_auto_sidebar_width(ref_w, 1.0, SidebarRowDensity::Comfortable),
+            expected,
+            "comfortable auto width at ref_w={ref_w}"
+        );
+    }
+
+    // 3. Scaled breakpoints at 1.25x (floor=270, ceil=390 Compact / 420 Comfortable) & 0.85x.
+    assert_eq!(
+        compute_auto_sidebar_width(1280.0, 1.25, SidebarRowDensity::Compact),
+        270.0
+    );
+    assert_eq!(
+        compute_auto_sidebar_width(1920.0, 1.25, SidebarRowDensity::Compact),
+        384.0
+    );
+    assert_eq!(
+        compute_auto_sidebar_width(3840.0, 1.25, SidebarRowDensity::Compact),
+        390.0
+    );
+    assert_eq!(
+        compute_auto_sidebar_width(3840.0, 1.25, SidebarRowDensity::Comfortable),
+        420.0
+    );
+    assert_eq!(
+        compute_auto_sidebar_width(3840.0, 0.85, SidebarRowDensity::Comfortable),
+        332.0
+    );
+    // Non-finite ref_width/ui_scale fall back safely to 1280 / 1.0.
+    assert_eq!(
+        compute_auto_sidebar_width(f32::NAN, f32::NAN, SidebarRowDensity::Comfortable),
+        256.0
+    );
+
+    // 4. `resolve_responsive_sidebar_width` precedence & viewport safety clamp.
+    let base = SidebarWidthParams {
+        custom_width: 420.0,
+        auto_width: true,
+        density: SidebarRowDensity::Comfortable,
+        ui_scale: 1.0,
+        shell_width_hint: Some(240.0),
+        shell_hint_overridden: false,
+        ref_width: 1920.0,
+        viewport_w: 1920.0,
+        floating: false,
+    };
+    // Priority 1: active plugin shell hint wins over auto & custom width.
+    assert_eq!(resolve_responsive_sidebar_width(base), 240.0);
+    // Plugin hint clamped to 160..=640, then capped by viewport safety limit.
+    assert_eq!(
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            shell_width_hint: Some(100.0),
+            ..base
+        }),
+        160.0
+    );
+    assert_eq!(
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            shell_width_hint: Some(900.0),
+            viewport_w: 1280.0,
+            ..base
+        }),
+        max_sidebar_width(1280.0, false)
+    );
+    // Priority 2: once hint is overridden (or absent), auto width applies.
+    assert_eq!(
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            shell_hint_overridden: true,
+            ..base
+        }),
+        336.0
+    );
+    // Priority 3: manual custom width applies when auto_width == false, capped on narrow docked viewport.
+    assert_eq!(
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            auto_width: false,
+            shell_width_hint: None,
+            viewport_w: 1920.0,
+            ..base
+        }),
+        420.0
+    );
+    assert_eq!(
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            auto_width: false,
+            shell_width_hint: None,
+            viewport_w: 800.0,
+            floating: false,
+            ..base
+        }),
+        max_sidebar_width(800.0, false)
+    );
+    // Floating fullscreen sidebar keeps wider cap (`viewport_w - 48`).
+    assert_eq!(
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            auto_width: false,
+            shell_width_hint: None,
+            viewport_w: 800.0,
+            floating: true,
+            ..base
+        }),
+        420.0
+    );
+
+    // 5. Fit-to-Video anti-loop: passing stable work-area `ref_width = work_w * 0.85` with
+    //    `viewport_w = 0.0` (chrome insets query) stays invariant across window resizes.
+    let fit_inset_w = resolve_responsive_sidebar_width(SidebarWidthParams {
+        custom_width: DEFAULT_DIRECTORY_WIDTH,
+        auto_width: true,
+        density: SidebarRowDensity::Comfortable,
+        ui_scale: 1.0,
+        shell_width_hint: None,
+        shell_hint_overridden: false,
+        ref_width: 1920.0 * 0.85,
+        viewport_w: 0.0,
+        floating: false,
+    });
+    assert_eq!(fit_inset_w, 326.0);
+}
+
+#[test]
+fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
+    let dir = TempWorkbenchDir::new("sidebar-prefs");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let mut wb = StartupWorkbench::from_paths(settings_file.clone(), keymap_file).workbench;
+
+    // Defaults: 2x Comfortable rows + Auto responsive width.
+    assert_eq!(
+        wb.settings().sidebar_row_density,
+        SidebarRowDensity::Comfortable
+    );
+    assert!(wb.settings().directory_width_auto);
+
+    // Idempotent density set returns empty changes.
+    assert_eq!(
+        wb.set_sidebar_row_density(SidebarRowDensity::Comfortable),
+        WorkbenchDomainChanges::empty()
+    );
+    let (next_density, toggle_changes) = wb.toggle_sidebar_row_density();
+    assert_eq!(next_density, SidebarRowDensity::Compact);
+    assert!(toggle_changes.changed && toggle_changes.layout_changed);
+    assert_eq!(
+        Settings::load_from(&settings_file).sidebar_row_density,
+        SidebarRowDensity::Compact
+    );
+
+    // Manual drag switches out of auto width, uses docked safety cap, and persists on commit.
+    let drag_changes = wb.drag_sidebar_width(500.0, 800.0, 200.0, 256.0);
+    assert!(drag_changes.changed && drag_changes.layout_changed);
+    assert!(!wb.settings().directory_width_auto);
+    assert!((wb.settings().directory_width - max_sidebar_width(800.0, false)).abs() < 0.01);
+    let commit_changes = wb.commit_directory_width();
+    assert!(commit_changes.changed && commit_changes.layout_changed);
+    let reloaded = Settings::load_from(&settings_file);
+    assert!(!reloaded.directory_width_auto);
+    assert!((reloaded.directory_width - 304.0).abs() < 1.0);
+
+    // `reset_directory_width_auto` re-enables responsive auto width and persists.
+    let auto_changes = wb.reset_directory_width_auto();
+    assert!(auto_changes.changed && auto_changes.layout_changed);
+    assert!(wb.settings().directory_width_auto);
+    assert!(Settings::load_from(&settings_file).directory_width_auto);
+    assert_eq!(
+        wb.reset_directory_width_auto(),
+        WorkbenchDomainChanges::empty()
+    );
+
+    // `step_directory_width_from` steps from live auto width and switches to manual.
+    let step_changes = wb.step_directory_width_from(256.0, -20.0);
+    assert!(step_changes.changed && step_changes.layout_changed);
+    assert!(!wb.settings().directory_width_auto);
+    assert_eq!(wb.settings().directory_width, 236.0);
+    assert!(!Settings::load_from(&settings_file).directory_width_auto);
+
+    // `set_directory_width` clamps to MIN_DIRECTORY_WIDTH..=MAX_DIRECTORY_WIDTH.
+    let _ = wb.set_directory_width(100.0);
+    assert_eq!(wb.settings().directory_width, MIN_DIRECTORY_WIDTH);
+    assert!(!wb.settings().directory_width_auto);
+
+    // `reset_directory_width` restores default width AND re-enables auto width.
+    let _ = wb.reset_directory_width();
+    assert_eq!(wb.settings().directory_width, DEFAULT_DIRECTORY_WIDTH);
+    assert!(wb.settings().directory_width_auto);
 }

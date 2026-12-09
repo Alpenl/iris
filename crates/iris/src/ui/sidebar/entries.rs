@@ -6,21 +6,20 @@
 //! controls that already live in the sidebar's own action strips.
 
 use gpui::{
-    AnyElement, App, Div, Entity, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
-    Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Div, ElementId, Entity, InteractiveElement, MouseButton, MouseDownEvent,
+    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas,
+    div, prelude::FluentBuilder, px,
 };
 use iris_api::SidebarEntryPlacement;
 use iris_app::EffectiveShellConfig;
 
 use super::super::WindowShell;
-use super::super::actions::OpenSettings;
-use super::super::kit::{icon_button, icon_button_disabled, tip};
+use super::super::actions::{OpenSettings, ToggleAlwaysOnTop};
+use super::super::kit::{compact_icon_button, icon, icon_button, icon_button_disabled, tip};
 use super::super::state::PopoverKind;
 use super::super::strings::presets as p_str;
 use super::super::titlebar::{
-    macos_minimal_controls_width, render_pin_button, render_update_pill_for,
-    windows_minimal_controls_width,
+    macos_minimal_controls_width, render_update_pill_for, windows_minimal_controls_width,
 };
 use super::super::views::model_listener;
 use crate::assets::Icon;
@@ -54,22 +53,30 @@ fn update_pill_width_budget(
     show_app_menu: bool,
     show_pin: bool,
     show_presets: bool,
-    control_h_md: f32,
+    control_h: f32,
+    right_inset: f32,
 ) -> Option<f32> {
     let btn_count = 1.0
         + f32::from(u8::from(show_app_menu))
         + f32::from(u8::from(show_pin))
         + f32::from(u8::from(show_presets));
-    let reserved = 12.0 + btn_count * control_h_md + (btn_count + 1.0) * 4.0;
+    let pad_x = 16.0 + right_inset.max(0.0);
+    let reserved = pad_x + btn_count * control_h + (btn_count + 1.0) * 4.0;
     let avail = sidebar_w - reserved;
     (avail >= 44.0).then(|| avail.min(168.0))
+}
+
+/// Logical height of the compact single-row sidebar fallback entry strip, matching
+/// `files_action_bar` / `queue_action_bar` / `plugins_action_bar` (`control_h_sm + 8` = `32px` at 1.0×).
+pub(in crate::ui) const fn sidebar_entries_bar_height(control_h_sm: f32) -> f32 {
+    control_h_sm + 8.0
 }
 
 /// Returns whether a matching-side windowed `Minimal` sidebar (`needs_controls_header`) has
 /// enough horizontal clearance alongside the corner window controls (`minimal-*-controls`) to
 /// host the missing app-level entries (`☰` on Windows, `Presets`, `⚙ Settings`, and optional
 /// `UpdatePill`) directly inside the `t.titlebar_h` top crown — eliminating the redundant bottom bar.
-pub(super) fn can_merge_entries_into_controls_header(
+pub(in crate::ui) fn can_merge_entries_into_controls_header(
     is_macos: bool,
     shell: EffectiveShellConfig,
     needs_controls_header: bool,
@@ -89,20 +96,63 @@ pub(super) fn can_merge_entries_into_controls_header(
     }
 }
 
+fn compact_icon_button_disabled(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    on: bool,
+    accent_when_on: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let fg = if on && accent_when_on {
+        t.accent
+    } else {
+        t.text_dim
+    };
+    div()
+        .id(id)
+        .h(t.control_h_sm)
+        .min_w(t.control_h_sm)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .opacity(0.45)
+        .cursor_default()
+        .when(on, |d| d.bg(t.selected))
+        .child(icon(glyph, 14., fg))
+}
+
 fn build_sidebar_app_menu_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     modal_open: bool,
+    compact: bool,
     t: ThemeTokens,
 ) -> Div {
     let loc = m.ui_locale();
     let open = m.app_menu_visible() && m.overlays.is_app_menu_from_sidebar();
     let slot = m.chrome.probes.anchor_sidebar_app_menu.clone();
     let btn = if modal_open {
-        icon_button_disabled("sb-app-menu", Icon::Menu, false, t)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let disabled = if compact {
+            compact_icon_button_disabled("sb-app-menu", Icon::Menu, false, false, t)
+        } else {
+            icon_button_disabled("sb-app-menu", Icon::Menu, false, t)
+        };
+        disabled.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     } else {
-        icon_button(("sb-app-menu", usize::from(open)), Icon::Menu, open, t)
+        let interactive = if compact {
+            compact_icon_button(
+                ("sb-app-menu", usize::from(open)),
+                Icon::Menu,
+                open,
+                false,
+                t,
+            )
+        } else {
+            icon_button(("sb-app-menu", usize::from(open)), Icon::Menu, open, t)
+        };
+        interactive
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(tip(loc.pick("应用菜单", "App Menu"), None))
             .on_click(model_listener(model, |this, _, w, cx| {
@@ -121,34 +171,56 @@ fn build_sidebar_settings_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     modal_open: bool,
+    compact: bool,
     t: ThemeTokens,
 ) -> Div {
     let loc = m.ui_locale();
     let settings_slot = m.chrome.probes.anchor_settings.clone();
     let settings_open = m.overlays.settings_open;
     let btn = if modal_open {
-        icon_button_disabled(
-            ("sb-settings", usize::from(settings_open)),
-            Icon::Settings,
-            settings_open,
-            t,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let disabled = if compact {
+            compact_icon_button_disabled(
+                ("sb-settings", usize::from(settings_open)),
+                Icon::Settings,
+                settings_open,
+                false,
+                t,
+            )
+        } else {
+            icon_button_disabled(
+                ("sb-settings", usize::from(settings_open)),
+                Icon::Settings,
+                settings_open,
+                t,
+            )
+        };
+        disabled.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     } else {
-        icon_button(
-            ("sb-settings", usize::from(settings_open)),
-            Icon::Settings,
-            settings_open,
-            t,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .tooltip(tip(
-            loc.pick("设置", "Settings"),
-            m.key_hint("open_settings"),
-        ))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.open_settings(&OpenSettings, w, cx);
-        }))
+        let interactive = if compact {
+            compact_icon_button(
+                ("sb-settings", usize::from(settings_open)),
+                Icon::Settings,
+                settings_open,
+                false,
+                t,
+            )
+        } else {
+            icon_button(
+                ("sb-settings", usize::from(settings_open)),
+                Icon::Settings,
+                settings_open,
+                t,
+            )
+        };
+        interactive
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(tip(
+                loc.pick("设置", "Settings"),
+                m.key_hint("open_settings"),
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_settings(&OpenSettings, w, cx);
+            }))
     };
     div().relative().flex_none().child(btn).child(
         canvas(
@@ -169,6 +241,7 @@ fn build_sidebar_presets_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     modal_open: bool,
+    compact: bool,
     t: ThemeTokens,
 ) -> Div {
     let loc = m.ui_locale();
@@ -176,30 +249,56 @@ fn build_sidebar_presets_button(
     let presets_open = m.overlays.popover == Some(PopoverKind::Presets);
     let modified = m.app.is_preset_modified();
     let btn = if modal_open {
-        icon_button_disabled(
-            ("sb-presets", usize::from(presets_open)),
-            Icon::Layers,
-            presets_open,
-            t,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let disabled = if compact {
+            compact_icon_button_disabled(
+                ("sb-presets", usize::from(presets_open)),
+                Icon::Layers,
+                presets_open,
+                true,
+                t,
+            )
+        } else {
+            icon_button_disabled(
+                ("sb-presets", usize::from(presets_open)),
+                Icon::Layers,
+                presets_open,
+                t,
+            )
+        };
+        disabled.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     } else {
         let active_name = m.active_preset_localized_name();
-        icon_button(
-            ("sb-presets", usize::from(presets_open)),
-            Icon::Layers,
-            presets_open || m.settings().active_preset != "default",
-            t,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .tooltip(tip(
-            p_str::pill_tooltip(loc, &active_name, modified),
-            m.key_hint("cycle_preset"),
-        ))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_popover(PopoverKind::Presets, w, cx);
-        }))
+        let active = presets_open || m.settings().active_preset != "default";
+        let interactive = if compact {
+            compact_icon_button(
+                (
+                    "sb-presets",
+                    usize::from(presets_open) * 2 + usize::from(active),
+                ),
+                Icon::Layers,
+                active,
+                true,
+                t,
+            )
+        } else {
+            icon_button(
+                ("sb-presets", usize::from(presets_open)),
+                Icon::Layers,
+                active,
+                t,
+            )
+        };
+        interactive
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(tip(
+                p_str::pill_tooltip(loc, &active_name, modified),
+                m.key_hint("cycle_preset"),
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.toggle_popover(PopoverKind::Presets, w, cx);
+            }))
     };
+    let dot_inset = if compact { 2. } else { 3. };
     div()
         .relative()
         .flex_none()
@@ -208,8 +307,8 @@ fn build_sidebar_presets_button(
             d.child(
                 div()
                     .absolute()
-                    .top(px(3.))
-                    .right(px(3.))
+                    .top(px(dot_inset))
+                    .right(px(dot_inset))
                     .size(px(5.))
                     .rounded_full()
                     .bg(t.accent),
@@ -230,6 +329,49 @@ fn build_sidebar_presets_button(
         )
 }
 
+fn build_sidebar_pin_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let loc = m.ui_locale();
+    let pinned = m.settings().always_on_top;
+    let pin_hint = m.key_hint("toggle_always_on_top");
+    let tip_label = if pinned {
+        loc.pick("取消窗口置顶", "Disable Always on Top")
+    } else {
+        loc.pick("窗口置顶", "Always on Top")
+    };
+    if modal_open {
+        compact_icon_button_disabled(
+            ("sb-win-pin", usize::from(pinned)),
+            Icon::Pin,
+            pinned,
+            true,
+            t,
+        )
+        .when(pinned, |d| d.border_1().border_color(t.accent))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    } else {
+        compact_icon_button(
+            ("sb-win-pin", usize::from(pinned)),
+            Icon::Pin,
+            pinned,
+            true,
+            t,
+        )
+        .when(pinned, |d| d.border_1().border_color(t.accent))
+        .tooltip(tip(tip_label, pin_hint))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+        }))
+    }
+}
+
 /// Renders the unified `t.titlebar_h` top crown for a matching-side windowed `Minimal` sidebar,
 /// co-locating app entries (`☰` on Windows, `Presets`, `⚙ Settings`, optional `UpdatePill`, plus
 /// drag area) in the unoccupied half opposite `render_minimal_window_controls` (`Pin` + OS window controls).
@@ -243,8 +385,8 @@ pub(super) fn render_minimal_controls_crown(
     let t = ThemeTokens::of(cx);
     let modal_open = m.has_active_modal();
     let ctrl_h = f32::from(t.control_h_md);
-    let presets_btn = build_sidebar_presets_button(model, m, modal_open, t);
-    let settings_btn = build_sidebar_settings_button(model, m, modal_open, t);
+    let presets_btn = build_sidebar_presets_button(model, m, modal_open, false, t);
+    let settings_btn = build_sidebar_settings_button(model, m, modal_open, false, t);
 
     if platform::IS_MACOS {
         let left_reserve = macos_minimal_controls_width(ctrl_h) + 2.0;
@@ -283,7 +425,7 @@ pub(super) fn render_minimal_controls_crown(
             .child(settings_btn)
     } else {
         let right_reserve = windows_minimal_controls_width(ctrl_h) + 4.0;
-        let app_menu_btn = build_sidebar_app_menu_button(model, m, modal_open, t);
+        let app_menu_btn = build_sidebar_app_menu_button(model, m, modal_open, false, t);
         let pill_room = sidebar_w - right_reserve - 3.0 * ctrl_h - 22.0;
         let update_pill: Option<AnyElement> = (pill_room >= 52.0)
             .then(|| render_update_pill_for(model, m, modal_open, t, "sb", pill_room.min(168.0)))
@@ -324,6 +466,7 @@ pub(super) fn render_sidebar_entries(
     at_top: bool,
     floating: bool,
     sidebar_w: f32,
+    scrollbar_right_inset: f32,
     cx: &App,
 ) -> Stateful<Div> {
     let m = model.read(cx);
@@ -334,25 +477,29 @@ pub(super) fn render_sidebar_entries(
     let show_pin =
         floating || (!m.shell_presentation().docked_titlebar && !m.show_minimal_window_controls());
     let show_presets = !m.shell_presentation().docked_titlebar;
+    let right_inset = scrollbar_right_inset.max(0.);
 
     let app_menu_btn =
-        show_app_menu.then(|| build_sidebar_app_menu_button(model, m, modal_open, t));
+        show_app_menu.then(|| build_sidebar_app_menu_button(model, m, modal_open, true, t));
 
     let pill_max_w = update_pill_width_budget(
         sidebar_w,
         show_app_menu,
         show_pin,
         show_presets,
-        f32::from(t.control_h_md),
+        f32::from(t.control_h_sm),
+        right_inset,
     );
     let update_pill =
         pill_max_w.and_then(|max_w| render_update_pill_for(model, m, modal_open, t, "sb", max_w));
 
-    let presets_btn = show_presets.then(|| build_sidebar_presets_button(model, m, modal_open, t));
-    let pin_btn = show_pin.then(|| render_pin_button(model, m, "sb-win-pin", modal_open, false, t));
-    let settings_btn = build_sidebar_settings_button(model, m, modal_open, t);
+    let presets_btn =
+        show_presets.then(|| build_sidebar_presets_button(model, m, modal_open, true, t));
+    let pin_btn = show_pin.then(|| build_sidebar_pin_button(model, m, modal_open, t));
+    let settings_btn = build_sidebar_settings_button(model, m, modal_open, true, t);
 
-    let row_h = f32::from(t.control_h_md) + 6.;
+    let row_h = sidebar_entries_bar_height(f32::from(t.control_h_sm));
+    let bar_slot = m.chrome.probes.sidebar_bottom_bounds.clone();
 
     div()
         .id(if at_top {
@@ -361,33 +508,46 @@ pub(super) fn render_sidebar_entries(
             "sidebar-entries-bottom"
         })
         .w_full()
-        .min_h(px(row_h))
-        .flex_none()
-        .px(px(6.))
-        .py(px(3.))
+        .h(px(row_h))
+        .pl(px(8.))
+        .pr(px(8. + right_inset))
         .flex()
         .items_center()
         .gap(px(4.))
         .overflow_hidden()
-        .when(at_top && !hide_dividers, |d| {
-            d.border_b_1().border_color(t.line)
+        .when(at_top, |d| {
+            d.flex_none()
+                .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         })
-        .when(!at_top && !hide_dividers, |d| {
-            d.border_t_1().border_color(t.line)
+        .when(!at_top, |d| {
+            d.absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .bg(t.overlay)
+                .border_t_1()
+                .border_color(if !hide_dividers {
+                    t.line_strong
+                } else {
+                    t.line
+                })
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    canvas(move |b, _, _| bar_slot.set(Some(b)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                )
         })
         .children(app_menu_btn)
-        .children(update_pill)
+        .children(presets_btn)
         .child(div().flex_1().min_w(px(0.)))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .children(presets_btn)
-                .children(pin_btn)
-                .child(settings_btn),
-        )
+        .children(update_pill)
+        .children(pin_btn)
+        .child(settings_btn)
 }
 
 #[cfg(test)]
@@ -398,7 +558,7 @@ mod tests {
 
     use super::{
         SidebarEntriesPosition, can_merge_entries_into_controls_header,
-        resolve_sidebar_entries_position, update_pill_width_budget,
+        resolve_sidebar_entries_position, sidebar_entries_bar_height, update_pill_width_budget,
     };
 
     #[test]
@@ -451,24 +611,26 @@ mod tests {
 
     #[test]
     fn update_pill_budget_and_minimal_crown_merge_fit_narrow_and_standard_sidebars() {
-        // On ultra-narrow 160px Windows sidebar with all 4 buttons (AppMenu, Presets, Pin, Settings),
-        // the optional update pill yields cleanly (`None`) instead of clipping any action button.
+        assert_eq!(sidebar_entries_bar_height(24.0), 32.0);
+        // On ultra-narrow 160px Windows sidebar with all 4 compact buttons (AppMenu, Presets, Pin,
+        // Settings) and a 4px resize-handle right inset, the optional update pill yields cleanly
+        // (`None`) instead of clipping any action button.
         assert_eq!(
-            update_pill_width_budget(160.0, true, true, true, 28.0),
+            update_pill_width_budget(160.0, true, true, true, 24.0, 4.0),
             None
         );
-        let mac_narrow = update_pill_width_budget(160.0, false, true, true, 28.0)
-            .expect("macOS 160px sidebar fits 3 buttons + update pill");
+        let mac_narrow = update_pill_width_budget(160.0, false, true, true, 24.0, 4.0)
+            .expect("macOS 160px sidebar fits 3 compact buttons + update pill");
         assert!((44.0..=168.0).contains(&mac_narrow));
-        assert!(mac_narrow + 12.0 + 3.0 * 28.0 + 16.0 <= 160.0 + 0.01);
+        assert!(mac_narrow + 20.0 + 3.0 * 24.0 + 16.0 <= 160.0 + 0.01);
 
-        let mac_std = update_pill_width_budget(220.0, false, true, true, 28.0).unwrap();
-        let win_std = update_pill_width_budget(220.0, true, true, true, 28.0).unwrap();
+        let mac_std = update_pill_width_budget(220.0, false, true, true, 24.0, 4.0).unwrap();
+        let win_std = update_pill_width_budget(220.0, true, true, true, 24.0, 4.0).unwrap();
         assert!((44.0..=168.0).contains(&mac_std));
         assert!((44.0..=168.0).contains(&win_std));
         assert!(mac_std > win_std);
-        assert!(mac_std + 12.0 + 3.0 * 28.0 + 16.0 <= 220.0 + 0.01);
-        assert!(win_std + 12.0 + 4.0 * 28.0 + 20.0 <= 220.0 + 0.01);
+        assert!(mac_std + 20.0 + 3.0 * 24.0 + 16.0 <= 220.0 + 0.01);
+        assert!(win_std + 20.0 + 4.0 * 24.0 + 20.0 <= 220.0 + 0.01);
 
         let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
         // Windows right sidebar merges into top crown at >= 281px (1.0x) / >= 321px (1.35x),
@@ -490,7 +652,7 @@ mod tests {
             false, minimal, true, 324.0, 38.0
         ));
         // macOS left sidebar merges into top crown at >= 176px (1.0x) / >= 206px (1.35x)
-        // (both well below MIN_DIRECTORY_WIDTH = 220px).
+        // (both well below MIN_DIRECTORY_WIDTH = 216px).
         assert!(!can_merge_entries_into_controls_header(
             true, minimal, true, 160.0, 28.0
         ));

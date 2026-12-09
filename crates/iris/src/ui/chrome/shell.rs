@@ -5,7 +5,8 @@
 
 use gpui::{Bounds, Pixels, Size};
 use iris_api::{DockMode, TitlebarMode};
-use iris_app::EffectiveShellConfig;
+use iris_app::{EffectiveShellConfig, SidebarWidthParams, resolve_responsive_sidebar_width};
+use iris_core::settings::DEFAULT_WINDOW_SIZE;
 
 use crate::ui::WindowShell;
 use crate::ui::controls::FLOATING_DOCK_MAX_W;
@@ -87,18 +88,8 @@ pub(in crate::ui) fn resolve_shell_presentation(
     directory_open: bool,
 ) -> ShellPresentation {
     let dock_visible = has_media && shell.dock != DockMode::Hidden;
-    let dock_floating = dock_visible
-        && (fullscreen
-            || matches!(
-                shell.dock,
-                DockMode::FloatingAutoHide | DockMode::BottomHover
-            ));
-    let dock_auto_hide = fullscreen
-        || (dock_visible
-            && matches!(
-                shell.dock,
-                DockMode::FloatingAutoHide | DockMode::BottomHover
-            ));
+    let dock_floating = dock_visible && (fullscreen || shell.dock_is_hover_overlay());
+    let dock_auto_hide = fullscreen || (dock_visible && shell.dock_is_hover_overlay());
     let (docked_titlebar, overlay_titlebar_enabled, windowed_titlebar_hidden) = if fullscreen {
         (false, false, false)
     } else {
@@ -205,19 +196,6 @@ pub(in crate::ui) fn compute_dock_available_width(
     }
 }
 
-/// Resolves the active session sidebar width from persisted `settings.directory_width`
-/// and an optional non-persistent plugin `shell.sidebar_width` hint.
-pub(in crate::ui) fn resolve_effective_sidebar_width(
-    persisted_width: f32,
-    shell_hint: Option<f32>,
-    hint_overridden: bool,
-) -> f32 {
-    if !hint_overridden && let Some(hint) = shell_hint.filter(|v| v.is_finite()) {
-        return hint.clamp(160.0, 640.0);
-    }
-    persisted_width
-}
-
 /// Computes dynamic placement for the Windows in-window App Menu popup anchored to
 /// either the titlebar `☰` button or the sidebar fallback `☰` button.
 pub(in crate::ui) fn compute_app_menu_placement(
@@ -292,11 +270,61 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn effective_sidebar_width(&self) -> f32 {
-        resolve_effective_sidebar_width(
-            self.settings().directory_width,
-            self.effective_shell_config().sidebar_width,
-            self.chrome.sidebar_width_hint_overridden,
-        )
+        self.effective_sidebar_width_for(self.chrome.last_viewport_w, self.is_fullscreen())
+    }
+
+    pub(in crate::ui) fn effective_sidebar_width_for(
+        &self,
+        viewport_w: f32,
+        floating: bool,
+    ) -> f32 {
+        let s = self.settings();
+        let shell = self.effective_shell_config();
+        let live_vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w
+        } else if self.chrome.last_viewport_w.is_finite() && self.chrome.last_viewport_w > 0.0 {
+            self.chrome.last_viewport_w
+        } else {
+            0.0
+        };
+        let ref_width = if !floating && shell.fit_window_to_video {
+            self.chrome
+                .geometry
+                .last_windowed_display_work_w()
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map_or(DEFAULT_WINDOW_SIZE.0, |w| w * 0.85)
+        } else if live_vw > 0.0 {
+            live_vw
+        } else {
+            DEFAULT_WINDOW_SIZE.0
+        };
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            custom_width: s.directory_width,
+            auto_width: s.directory_width_auto,
+            density: s.sidebar_row_density,
+            ui_scale: s.ui_font_scale,
+            shell_width_hint: shell.sidebar_width,
+            shell_hint_overridden: self.chrome.sidebar_width_hint_overridden,
+            ref_width,
+            viewport_w: live_vw,
+            floating,
+        })
+    }
+
+    pub(in crate::ui) fn effective_sidebar_width_for_fit(&self, ref_width: f32) -> f32 {
+        let s = self.settings();
+        let shell = self.effective_shell_config();
+        resolve_responsive_sidebar_width(SidebarWidthParams {
+            custom_width: s.directory_width,
+            auto_width: s.directory_width_auto,
+            density: s.sidebar_row_density,
+            ui_scale: s.ui_font_scale,
+            shell_width_hint: shell.sidebar_width,
+            shell_hint_overridden: self.chrome.sidebar_width_hint_overridden,
+            ref_width,
+            viewport_w: 0.0,
+            floating: false,
+        })
     }
 
     pub(in crate::ui) fn sync_shell_sidebar_width_hint(&mut self) {
@@ -351,14 +379,14 @@ impl WindowShell {
 mod tests {
     use gpui::{Bounds, point, px, size};
     use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec};
-    use iris_app::EffectiveShellConfig;
-    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+    use iris_app::{EffectiveShellConfig, SidebarWidthParams, resolve_responsive_sidebar_width};
+    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle, SidebarRowDensity};
 
     use super::{
         AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
-        compute_dock_available_width, resolve_effective_sidebar_width,
-        resolve_floating_dock_geometry, resolve_shell_presentation, should_poll_titlebar_hover,
-        should_show_macos_traffic_lights, should_show_minimal_window_controls,
+        compute_dock_available_width, resolve_floating_dock_geometry, resolve_shell_presentation,
+        should_poll_titlebar_hover, should_show_macos_traffic_lights,
+        should_show_minimal_window_controls,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
 
@@ -463,10 +491,18 @@ mod tests {
             exited, false, false, false, true
         ));
 
-        // Non-hidden modes never mount Minimal controls; Standard never polls; Floating polls
-        // only while `overlay_titlebar_enabled` is active (sidebar closed during media playback).
+        // Non-hidden modes never mount Minimal controls; Standard & DualRow resolve to edge-flush
+        // bottom-hover docks with zero docked height; Floating polls only while `overlay_titlebar_enabled`
+        // is active (sidebar closed during media playback).
         let standard = EffectiveShellConfig::preset(ResolvedChromeStyle::Standard);
         let std_pres = resolve_shell_presentation(standard, false, true, false);
+        assert!(std_pres.dock_visible);
+        assert!(std_pres.dock_floating);
+        assert!(std_pres.dock_auto_hide);
+        assert!(!std_pres.floating_dock.capsule);
+        assert_eq!(std_pres.floating_dock.margin_bottom, 0.0);
+        assert_eq!(std_pres.floating_dock.max_width, None);
+        assert!(!standard.dock_is_dual_row());
         assert!(!should_show_minimal_window_controls(
             std_pres, false, true, true
         ));
@@ -474,6 +510,15 @@ mod tests {
             std_pres, false, false, false, false
         ));
         assert!(!should_poll_titlebar_hover(std_pres, true));
+
+        let dual_row = EffectiveShellConfig::preset(ResolvedChromeStyle::DualRow);
+        let dual_pres = resolve_shell_presentation(dual_row, false, true, false);
+        assert!(dual_row.dock_is_dual_row());
+        assert!(dual_row.dock_is_hover_overlay());
+        assert!(dual_pres.dock_visible);
+        assert!(dual_pres.dock_floating);
+        assert!(dual_pres.dock_auto_hide);
+        assert!(!dual_pres.floating_dock.capsule);
 
         let floating = EffectiveShellConfig::preset(ResolvedChromeStyle::Floating);
         let flt_overlay = resolve_shell_presentation(floating, false, true, false);
@@ -583,27 +628,26 @@ mod tests {
 
     #[test]
     fn sidebar_width_hint_is_session_only_and_yields_to_user_override() {
-        assert_eq!(resolve_effective_sidebar_width(280.0, None, false), 280.0);
-        assert_eq!(
-            resolve_effective_sidebar_width(280.0, Some(220.0), false),
-            220.0
-        );
-        assert_eq!(
-            resolve_effective_sidebar_width(280.0, Some(100.0), false),
-            160.0
-        );
-        assert_eq!(
-            resolve_effective_sidebar_width(280.0, Some(999.0), false),
-            640.0
-        );
-        assert_eq!(
-            resolve_effective_sidebar_width(310.0, Some(220.0), true),
-            310.0
-        );
-        assert_eq!(
-            resolve_effective_sidebar_width(280.0, Some(f32::NAN), false),
-            280.0
-        );
+        let base = |custom: f32, auto: bool, hint: Option<f32>, overridden: bool, vw: f32| {
+            resolve_responsive_sidebar_width(SidebarWidthParams {
+                custom_width: custom,
+                auto_width: auto,
+                density: SidebarRowDensity::Compact,
+                ui_scale: 1.0,
+                shell_width_hint: hint,
+                shell_hint_overridden: overridden,
+                ref_width: vw,
+                viewport_w: vw,
+                floating: false,
+            })
+        };
+        assert_eq!(base(280.0, false, None, false, 1280.0), 280.0);
+        assert_eq!(base(280.0, true, None, false, 1280.0), 256.0);
+        assert_eq!(base(280.0, false, Some(220.0), false, 1280.0), 220.0);
+        assert_eq!(base(280.0, false, Some(100.0), false, 1280.0), 160.0);
+        assert_eq!(base(280.0, false, Some(999.0), false, 0.0), 640.0);
+        assert_eq!(base(310.0, false, Some(220.0), true, 1280.0), 310.0);
+        assert_eq!(base(280.0, false, Some(f32::NAN), false, 1280.0), 280.0);
     }
 
     #[test]

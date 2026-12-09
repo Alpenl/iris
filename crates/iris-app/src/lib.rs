@@ -57,11 +57,12 @@ pub use plugins::{
 };
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use workbench::{
-    BackupImportOutcome, FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE,
-    PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ResizeEdge, ShortcutRecordOutcome,
-    StartupWorkbench, WindowFitAnchor, WindowStateSnapshot, WorkRect, WorkbenchController,
-    WorkbenchDomainChanges, apply_appearance_reset_defaults, compute_fitted_window_rect,
-    compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
+    BackupImportOutcome, FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode, InitialWindowState,
+    MIN_WINDOW_SIZE, PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ResizeEdge,
+    ShortcutRecordOutcome, SidebarWidthParams, StartupWorkbench, WindowFitAnchor,
+    WindowStateSnapshot, WorkRect, WorkbenchController, WorkbenchDomainChanges,
+    apply_appearance_reset_defaults, aspect_within_deadband, compute_auto_sidebar_width,
+    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
     effective_video_display_size, fit_video_viewport_size, initial_window_size,
-    initial_window_state,
+    initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
 };

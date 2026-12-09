@@ -11,6 +11,7 @@ pub(in crate::ui) use system::*;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
     ChromeStylePreference, FitWindowToVideoPreference, OsdAnchor, ResolvedChromeStyle, Side,
+    SidebarRowDensity,
 };
 
 use crate::ui::state::{
@@ -164,9 +165,16 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
-        title_zh: "侧栏停靠位置与面板宽度",
-        title_en: "Sidebar Dock Side & Width",
-        keywords: "侧栏 目录 左侧 右侧 宽度 sidebar dock side width",
+        title_zh: "侧栏停靠位置与自适应宽度",
+        title_en: "Sidebar Dock Side & Responsive Width",
+        keywords: "侧栏 目录 左侧 右侧 宽度 自动 响应 自适应 sidebar dock side width auto responsive",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "侧栏列表行高与封面视图（大封面 2× / 紧凑 1×）",
+        title_en: "Sidebar List Height & Cover View (Large Covers 2× / Compact 1×)",
+        keywords: "侧栏 列表 行高 密度 封面 缩略图 紧凑 大封面 2x sidebar list row height density cover thumbnail compact comfortable",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -489,9 +497,39 @@ pub(in crate::ui) const fn sidebar_width_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn sidebar_width_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "也可直接拖拽侧栏边缘调节",
-        "You can also drag the sidebar edge directly",
+        "默认随窗口宽度自适应；可拖拽侧栏边缘手动调节，双击分隔边恢复自动",
+        "Adapts automatically to window width; drag the sidebar edge to customize, or double-click the resize handle to restore Auto",
     )
+}
+
+pub(in crate::ui) const fn sidebar_width_auto_label(loc: UiLocale) -> &'static str {
+    loc.pick("自动", "Auto")
+}
+
+pub(in crate::ui) const fn sidebar_row_density_title(loc: UiLocale) -> &'static str {
+    loc.pick("侧栏列表行高", "Sidebar List Height")
+}
+
+pub(in crate::ui) const fn sidebar_row_density_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "在 2× 大封面视图（16:9 缩略图与双行标题）与 1× 紧凑单行列表之间切换",
+        "Switch between 2× large cover rows (16:9 thumbnails and 2-line titles) and 1× compact single-line rows",
+    )
+}
+
+pub(in crate::ui) const fn sidebar_row_density_options(
+    loc: UiLocale,
+) -> [(&'static str, SidebarRowDensity); 2] {
+    [
+        (
+            loc.pick("大封面 (2×)", "Large Covers (2×)"),
+            SidebarRowDensity::Comfortable,
+        ),
+        (
+            loc.pick("紧凑 (1×)", "Compact (1×)"),
+            SidebarRowDensity::Compact,
+        ),
+    ]
 }
 
 pub(in crate::ui) const fn window_startup_copy(loc: UiLocale) -> (&'static str, &'static str) {
@@ -517,8 +555,8 @@ pub(in crate::ui) const fn fit_window_to_video_title(loc: UiLocale) -> &'static 
 
 pub(in crate::ui) const fn fit_window_to_video_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；极简布局默认开启）",
-        "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; enabled by default in Minimal)",
+        "窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）",
+        "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)",
     )
 }
 
@@ -708,11 +746,13 @@ mod tests {
     use super::{
         AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
         appearance_view_label, auto_update_options, auto_update_policy_hint,
-        chrome_style_pref_options, config_paths_section_label, fit_window_to_video_options,
-        general_view_label, history_cleanup_section_label, language_row_desc,
-        locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
-        resolved_chrome_style_label, search_target_badge, side_options, sub_view_label, tab_label,
-        update_idle_desc, window_startup_copy, window_startup_options, workspace,
+        chrome_style_pref_options, config_paths_section_label, fit_window_to_video_hint,
+        fit_window_to_video_options, general_view_label, history_cleanup_section_label,
+        language_row_desc, locale_switched_toast, media, osd_anchor_options, prune_missing_btn,
+        pruned_missing_toast, resolved_chrome_style_label, search_target_badge, side_options,
+        sidebar_row_density_hint, sidebar_row_density_options, sidebar_row_density_title,
+        sidebar_width_auto_label, sidebar_width_hint, sub_view_label, tab_label, update_idle_desc,
+        window_startup_copy, window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -889,6 +929,11 @@ mod tests {
                     .map(|(l, _)| l),
             )
             .chain(side_options(UiLocale::En).into_iter().map(|(l, _)| l))
+            .chain(
+                sidebar_row_density_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
             .chain(osd_anchor_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
                 window_startup_options(UiLocale::En)
@@ -952,11 +997,18 @@ mod tests {
             config_paths_section_label(UiLocale::En),
             history_cleanup_section_label(UiLocale::En),
             prune_missing_btn(UiLocale::En),
+            sidebar_width_hint(UiLocale::En),
+            sidebar_width_auto_label(UiLocale::En),
+            sidebar_row_density_title(UiLocale::En),
+            sidebar_row_density_hint(UiLocale::En),
+            fit_window_to_video_hint(UiLocale::En),
             workspace::shortcut_filter_all(UiLocale::En),
             workspace::plugin_dir_fetching_btn(UiLocale::En),
         ] {
             assert!(!en.is_empty() && !has_cjk(en), "CJK in EN label: {en}");
         }
+        assert!(!fit_window_to_video_hint(UiLocale::En).contains("Minimal"));
+        assert!(!fit_window_to_video_hint(UiLocale::ZhHans).contains("极简"));
         for s in [
             pruned_missing_toast(UiLocale::En, 0),
             pruned_missing_toast(UiLocale::En, 2),

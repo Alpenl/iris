@@ -46,12 +46,14 @@ pub(super) fn anchor_wrap(
     )
 }
 
-pub(super) fn dock_uses_floating_timeline(
-    style: ResolvedChromeStyle,
-    dock_floating: bool,
-    capsule: bool,
-) -> bool {
-    (dock_floating && capsule)
+/// Platform-symmetric horizontal outer padding shared by Row 0 timeline and Row 1 controls
+/// so left/right edges align vertically to the pixel across macOS and Windows.
+pub(super) const fn dock_row_pad_x(compact: bool) -> f32 {
+    if compact { 8. } else { 10. }
+}
+
+pub(super) fn dock_uses_floating_timeline(style: ResolvedChromeStyle, dock_floating: bool) -> bool {
+    dock_floating
         || matches!(
             style,
             ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
@@ -114,10 +116,11 @@ impl WindowShell {
         if !has_timeline {
             return base;
         }
-        let style = self.effective_shell_config().chrome_style;
-        if dock_uses_floating_timeline(style, pres.dock_floating, pres.floating_dock.capsule) {
+        let shell = self.effective_shell_config();
+        let style = shell.chrome_style;
+        if dock_uses_floating_timeline(style, pres.dock_floating) {
             base + 20.
-        } else if style == ResolvedChromeStyle::DualRow {
+        } else if shell.dock_is_dual_row() {
             base + 18.
         } else {
             base
@@ -126,11 +129,12 @@ impl WindowShell {
 
     pub(in crate::ui) fn dock_available_width(&self, window: &Window) -> f32 {
         let pres = self.shell_presentation();
+        let vw = f32::from(window.viewport_size().width);
         super::chrome::compute_dock_available_width(
-            f32::from(window.viewport_size().width),
+            vw,
             self.is_fullscreen(),
             self.settings().directory_open,
-            self.effective_sidebar_width(),
+            self.effective_sidebar_width_for(vw, self.is_fullscreen()),
             pres.dock_floating,
             pres.floating_dock,
         )
@@ -183,23 +187,17 @@ pub(in crate::ui) fn render_dock(
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
     let kind = m.playback_view().kind().unwrap_or(Kind::Video);
-    let style = m.effective_shell_config().chrome_style;
+    let shell = m.effective_shell_config();
+    let style = shell.chrome_style;
     let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
     let capsule = floating && pres.floating_dock.capsule;
-    let use_floating_timeline =
-        dock_uses_floating_timeline(style, floating, pres.floating_dock.capsule);
+    let use_floating_timeline = dock_uses_floating_timeline(style, floating);
     let show_seam_timeline =
         has_timeline && !use_floating_timeline && style == ResolvedChromeStyle::Standard;
     let total_h = m.effective_dock_height(t);
-    let pad_x = if crate::platform::IS_MACOS {
-        10.
-    } else if vis.compact {
-        6.
-    } else {
-        8.
-    };
+    let pad_x = dock_row_pad_x(vis.compact);
     let gap_x = if vis.compact { 2. } else { 4. };
     let hide_dividers = pres.hide_dividers;
     let dock_slot = m.chrome.probes.dock_bounds.clone();
@@ -212,6 +210,7 @@ pub(in crate::ui) fn render_dock(
         .flex_1()
         .min_h(t.control_h_md)
         .px(px(pad_x))
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(gap_x))
@@ -220,14 +219,19 @@ pub(in crate::ui) fn render_dock(
     let top_timeline_row = if !has_timeline {
         None
     } else if use_floating_timeline {
-        Some(dock::render_floating_timeline_row(model, t, cx))
-    } else if style == ResolvedChromeStyle::DualRow {
+        Some(dock::render_floating_timeline_row(
+            model,
+            vis.compact,
+            t,
+            cx,
+        ))
+    } else if shell.dock_is_dual_row() {
         Some(
             div()
                 .id("dock-row-timeline")
                 .w_full()
                 .h(px(18.))
-                .px(px(pad_x + 2.))
+                .px(px(pad_x))
                 .flex()
                 .items_center()
                 .child(timeline::render_timeline_inline(model, false, t, cx))
@@ -259,9 +263,8 @@ pub(in crate::ui) fn render_dock(
         })
         .when(floating && !capsule, |d| {
             d.bg(floating_bg)
-                .when(!show_seam_timeline && !hide_dividers, |d| {
-                    d.border_t_1().border_color(t.line)
-                })
+                .border_t_1()
+                .border_color(if hide_dividers { t.line } else { t.line_strong })
         })
         .when(!floating, |d| {
             d.bg(t.dock_bg)
@@ -389,6 +392,7 @@ pub(super) fn render_volume(
                                 div()
                                     .w(px(if compact { 3. } else { 4. }))
                                     .h(px(10.))
+                                    .rounded(px(1.))
                                     .when(on && bar_boosted, |d| d.bg(t.accent))
                                     .when(on && !bar_boosted, |d| {
                                         d.bg(t.text_dim)
@@ -399,12 +403,15 @@ pub(super) fn render_volume(
                     })),
             )
             .when(!compact, |d| {
-                let readout_min_w = (f32::from(t.text_sm) * 2.5 + 4.).ceil().max(32.);
+                let readout_min_w = (f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.);
                 d.child(
                     div()
                         .flex_none()
                         .min_w(px(readout_min_w))
                         .pl(px(3.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
                         .whitespace_nowrap()
                         .font_family(mono_font)
                         .text_size(t.text_sm)
@@ -429,44 +436,41 @@ pub(super) fn render_volume(
 mod tests {
     use iris_core::settings::ResolvedChromeStyle;
 
-    use super::dock_uses_floating_timeline;
+    use super::{dock_row_pad_x, dock_uses_floating_timeline};
 
     #[test]
-    fn floating_capsule_dock_uses_inline_floating_timeline_even_under_standard_chrome_style() {
+    fn hover_overlay_av_docks_unify_on_integrated_floating_timeline_and_symmetric_padding() {
+        // Docked (non-floating) Standard and DualRow keep seam / flat inline timelines.
         assert!(!dock_uses_floating_timeline(
             ResolvedChromeStyle::Standard,
             false,
-            false
-        ));
-        assert!(!dock_uses_floating_timeline(
-            ResolvedChromeStyle::Standard,
-            true,
-            false
-        ));
-        assert!(dock_uses_floating_timeline(
-            ResolvedChromeStyle::Standard,
-            true,
-            true
         ));
         assert!(!dock_uses_floating_timeline(
             ResolvedChromeStyle::DualRow,
             false,
-            false
         ));
-        assert!(dock_uses_floating_timeline(
+        // All hover-overlay AV docks (Standard, DualRow, Floating, Minimal) enclose their
+        // timeline inside the 2-row hover dock box so there is zero seam-overhang hazard.
+        for style in [
+            ResolvedChromeStyle::Standard,
             ResolvedChromeStyle::DualRow,
-            true,
-            true
-        ));
+            ResolvedChromeStyle::Floating,
+            ResolvedChromeStyle::Minimal,
+        ] {
+            assert!(
+                dock_uses_floating_timeline(style, true),
+                "expected integrated floating timeline for hover {style:?}"
+            );
+        }
         assert!(dock_uses_floating_timeline(
             ResolvedChromeStyle::Floating,
-            true,
-            true
+            false,
         ));
         assert!(dock_uses_floating_timeline(
             ResolvedChromeStyle::Minimal,
-            true,
-            false
+            false,
         ));
+        assert_eq!(dock_row_pad_x(true), 8.0);
+        assert_eq!(dock_row_pad_x(false), 10.0);
     }
 }

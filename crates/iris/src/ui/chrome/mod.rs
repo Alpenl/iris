@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{
-    EffectiveShellConfig, InitialWindowState, MIN_WINDOW_SIZE, WindowFitAnchor,
-    compute_fitted_window_rect, effective_video_display_size,
+    EffectiveShellConfig, FIT_ASPECT_DEADBAND, InitialWindowState, MIN_WINDOW_SIZE,
+    WindowFitAnchor, aspect_within_deadband, compute_fitted_window_rect,
+    effective_video_display_size,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
@@ -27,7 +28,7 @@ pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
 pub(in crate::ui) use self::shell::{
     AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
-    compute_dock_available_width,
+    compute_dock_available_width, resolve_floating_dock_geometry,
 };
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
@@ -38,6 +39,9 @@ const FULLSCREEN_WAKE_DISTANCE: f32 = 2.0;
 /// Extra trigger margin above the bottom dock height so moving toward the bottom edge
 /// reveals the dock comfortably without having to hit the exact bottom pixel row.
 pub(super) const DOCK_REVEAL_MARGIN: f32 = 24.0;
+/// Extra trigger margin above the sidebar bottom fallback bar so moving toward the bottom
+/// of the sidebar reveals the bar cleanly without layout shift.
+pub(super) const SIDEBAR_BOTTOM_REVEAL_MARGIN: f32 = 10.0;
 
 fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
     WindowRect {
@@ -119,6 +123,77 @@ pub(super) fn pointer_in_dock_reveal_zone(input: DockRevealZoneInput) -> bool {
     y >= vp_h - zone_h
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SidebarBottomZoneInput {
+    pub(super) pos: Point<Pixels>,
+    pub(super) viewport: Size<Pixels>,
+    pub(super) sidebar_side: Side,
+    pub(super) sidebar_w: f32,
+    pub(super) sidebar_bottom_inset: f32,
+    pub(super) bar_h: f32,
+    pub(super) bar_bounds: Option<Bounds<Pixels>>,
+}
+
+/// Returns whether `pos` lies inside the sidebar bottom bar hotzone (or over the already-visible
+/// sidebar bottom overlay), strictly scoped to the open sidebar's horizontal span so hovering
+/// the video area never pops up the sidebar bottom bar.
+pub(super) fn pointer_in_sidebar_bottom_zone(input: SidebarBottomZoneInput) -> bool {
+    if input.bar_bounds.is_some_and(|b| b.contains(&input.pos)) {
+        return true;
+    }
+    let vp_w = f32::from(input.viewport.width);
+    let vp_h = f32::from(input.viewport.height);
+    let x = f32::from(input.pos.x);
+    let y = f32::from(input.pos.y);
+    if !vp_w.is_finite()
+        || !vp_h.is_finite()
+        || vp_w <= 0.
+        || vp_h <= 0.
+        || !x.is_finite()
+        || !y.is_finite()
+        || x < 0.
+        || x > vp_w
+        || y < 0.
+        || y > vp_h
+    {
+        return false;
+    }
+    let sb_w = if input.sidebar_w.is_finite() {
+        input.sidebar_w.max(0.)
+    } else {
+        0.
+    };
+    if sb_w <= 0. {
+        return false;
+    }
+    let in_sidebar_x = match input.sidebar_side {
+        Side::Left => x < sb_w,
+        Side::Right => x > (vp_w - sb_w).max(0.),
+    };
+    if !in_sidebar_x {
+        return false;
+    }
+    let bar_h = if input.bar_h.is_finite() {
+        input.bar_h.max(0.)
+    } else {
+        0.
+    };
+    if bar_h <= 0. {
+        return false;
+    }
+    let bottom_inset = if input.sidebar_bottom_inset.is_finite() {
+        input.sidebar_bottom_inset.max(0.)
+    } else {
+        0.
+    };
+    let bottom_y = (vp_h - bottom_inset).max(0.);
+    if bottom_y <= 0. {
+        return false;
+    }
+    let zone_h = (bar_h + SIDEBAR_BOTTOM_REVEAL_MARGIN).min(bottom_y * 0.45);
+    y >= bottom_y - zone_h && y <= bottom_y
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DirectoryPopup {
     Hidden,
@@ -184,6 +259,7 @@ pub(super) struct LayoutProbes {
     pub(super) progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) sidebar_bottom_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) filmstrip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -206,6 +282,7 @@ impl LayoutProbes {
         self.progress_bounds.set(None);
         self.vol_bounds.set(None);
         self.dock_bounds.set(None);
+        self.sidebar_bottom_bounds.set(None);
         self.filmstrip_bounds.set(None);
         self.info_bounds.set(None);
         self.anchor_sub.set(None);
@@ -388,16 +465,19 @@ pub(super) struct WindowChromeState {
     pub(super) chrome_visible: bool,
     pub(super) cursor_visible: bool,
     pub(super) titlebar_hover: bool,
+    pub(in crate::ui) sidebar_bottom_hover: bool,
     pub(super) show_remaining: bool,
     pub(super) resizing_dir: Option<(f32, f32)>,
-    pub(super) last_activity: Instant,
     pub(super) last_cursor_activity: Instant,
     pub(super) hide_armed: bool,
     pub(super) mouse_pos: Option<Point<Pixels>>,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) synth_pointer_active: bool,
     pub(super) traffic_lights_epoch: u64,
     pub(super) _traffic_lights_resync: Option<gpui::Task<()>>,
     pub(super) pending_focus_reconcile: bool,
+    pub(in crate::ui) last_viewport_w: f32,
     pub(super) last_shell_sidebar_width: Option<f32>,
     pub(in crate::ui) sidebar_width_hint_overridden: bool,
     pub(in crate::ui) startup_synced: bool,
@@ -413,6 +493,11 @@ impl WindowChromeState {
         has_saved_size: bool,
         initial_shell_config: EffectiveShellConfig,
     ) -> Self {
+        let last_viewport_w = if initial_window.size.0.is_finite() && initial_window.size.0 > 0. {
+            initial_window.size.0
+        } else {
+            DEFAULT_WINDOW_SIZE.0
+        };
         Self {
             probes: LayoutProbes::default(),
             scrub: ScrubState::default(),
@@ -423,16 +508,19 @@ impl WindowChromeState {
             chrome_visible: false,
             cursor_visible: true,
             titlebar_hover: false,
+            sidebar_bottom_hover: false,
             show_remaining: false,
             resizing_dir: None,
-            last_activity: now,
             last_cursor_activity: now,
             hide_armed: false,
             mouse_pos: None,
             last_pointer_pos: None,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            synth_pointer_active: false,
             traffic_lights_epoch: 0,
             _traffic_lights_resync: None,
             pending_focus_reconcile: false,
+            last_viewport_w,
             last_shell_sidebar_width: None,
             sidebar_width_hint_overridden: false,
             startup_synced: false,
@@ -463,7 +551,10 @@ impl WindowShell {
         match self.overlays.popover {
             Some(PopoverKind::Presets) => self.wake_cursor(cx),
             Some(_) => self.reveal_dock(cx),
-            None => self.touch_dock_if_visible(cx),
+            None => {
+                self.reconcile_hover_bottom_bars(window, cx);
+                self.wake_cursor(cx);
+            }
         }
         self.notify_ui(cx);
     }
@@ -476,10 +567,96 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    /// True whenever playback chrome should auto-hide after idle: fullscreen OR windowed
+    /// True whenever playback chrome reveals on hover overlay: fullscreen OR windowed
     /// `FloatingAutoHide` / `BottomHover` dock during active media playback.
     pub(in crate::ui) fn auto_hide_chrome_active(&self) -> bool {
         self.shell_presentation().dock_auto_hide
+    }
+
+    pub(in crate::ui) fn dock_held_by_interaction(&self) -> bool {
+        self.overlays
+            .popover
+            .is_some_and(|p| p != PopoverKind::Presets)
+            || self.chrome.scrub.seeking
+            || self.chrome.scrub.dragging_volume
+            || self.plugin_ui.active_slider_drag.is_some()
+    }
+
+    pub(in crate::ui) fn sidebar_bottom_held_by_popover(&self) -> bool {
+        self.overlays.popover == Some(PopoverKind::Presets)
+            || (self.app_menu_visible() && self.overlays.is_app_menu_from_sidebar())
+    }
+
+    pub(in crate::ui) fn hover_bottom_bar_visible(&self) -> bool {
+        (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
+            || self.chrome.sidebar_bottom_hover
+    }
+
+    pub(in crate::ui) fn has_sidebar_bottom_entries(
+        &self,
+        viewport_w: f32,
+        t: ThemeTokens,
+    ) -> bool {
+        if !self.sidebar_is_visible() {
+            return false;
+        }
+        let shell = self.effective_shell_config();
+        if !shell.shows_sidebar_entries() || shell.sidebar_entries_at_top() {
+            return false;
+        }
+        let floating = self.is_fullscreen();
+        let side = self.settings().directory_side;
+        let width = self.effective_sidebar_width_for(viewport_w, floating);
+        let needs_controls_header = super::sidebar::sidebar_needs_window_controls_header(
+            platform::IS_MACOS,
+            self.windowed_titlebar_hidden(),
+            floating,
+            side,
+        );
+        !super::sidebar::can_merge_entries_into_controls_header(
+            platform::IS_MACOS,
+            shell,
+            needs_controls_header,
+            width,
+            f32::from(t.control_h_md),
+        )
+    }
+
+    pub(super) fn pointer_in_sidebar_bottom_zone(
+        &self,
+        pos: Point<Pixels>,
+        viewport: Size<Pixels>,
+        t: ThemeTokens,
+    ) -> bool {
+        let vp_w = f32::from(viewport.width);
+        if !self.has_sidebar_bottom_entries(vp_w, t) {
+            return false;
+        }
+        let floating = self.is_fullscreen();
+        let sidebar_w = self.effective_sidebar_width_for(vp_w, floating);
+        let sidebar_bottom_inset = if floating && self.chrome.chrome_visible {
+            let pres = self.shell_presentation();
+            if pres.dock_floating {
+                self.effective_dock_height(t) + pres.floating_dock.margin_bottom
+            } else {
+                0.
+            }
+        } else {
+            0.
+        };
+        pointer_in_sidebar_bottom_zone(SidebarBottomZoneInput {
+            pos,
+            viewport,
+            sidebar_side: self.settings().directory_side,
+            sidebar_w,
+            sidebar_bottom_inset,
+            bar_h: super::sidebar::sidebar_entries_bar_height(f32::from(t.control_h_sm)),
+            bar_bounds: self
+                .chrome
+                .sidebar_bottom_hover
+                .then(|| self.chrome.probes.sidebar_bottom_bounds.get())
+                .flatten(),
+        })
     }
 
     pub(super) fn chrome_shown(&self) -> bool {
@@ -511,7 +688,8 @@ impl WindowShell {
         if !pres.dock_visible {
             return false;
         }
-        let sidebar_w = self.effective_sidebar_width();
+        let sidebar_w =
+            self.effective_sidebar_width_for(f32::from(viewport.width), self.is_fullscreen());
         let excluded_sidebar_w = if self.is_fullscreen() {
             if self.overlays.dir_popup.is_open() {
                 sidebar_w
@@ -593,11 +771,28 @@ impl WindowShell {
         })
     }
 
-    fn fit_chrome_insets(&self, cx: &App) -> (f32, f32) {
+    /// Fit-to-Video pauses automatically while the docked sidebar is open so browsing feeds
+    /// never teleports the OS window or sidebar under the pointer; closing the sidebar resumes it.
+    #[inline]
+    fn fit_window_to_video_active(&self) -> bool {
+        self.effective_shell_config().fit_window_to_video && !self.settings().directory_open
+    }
+
+    fn fit_chrome_insets(&self, window: &Window, cx: &App) -> (f32, f32) {
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
         let chrome_w = if !self.is_fullscreen() && self.settings().directory_open {
-            self.effective_sidebar_width()
+            let work_w = self
+                .chrome
+                .geometry
+                .last_windowed_display_work_w()
+                .unwrap_or_else(|| active_display_work_bounds(window, cx).usable_work_rect().w);
+            let ref_width = if work_w.is_finite() && work_w > 0.0 {
+                work_w * 0.85
+            } else {
+                DEFAULT_WINDOW_SIZE.0
+            };
+            self.effective_sidebar_width_for_fit(ref_width)
         } else {
             0.0
         };
@@ -655,9 +850,9 @@ impl WindowShell {
             maximized: max,
             bounds: bounds_to_window_rect(window.bounds()),
             raw_display: active_display_work_bounds(window, cx),
-            fit_enabled: self.effective_shell_config().fit_window_to_video,
+            fit_enabled: self.fit_window_to_video_active(),
             active_video: self.active_video_with_key(),
-            chrome_insets: self.fit_chrome_insets(cx),
+            chrome_insets: self.fit_chrome_insets(window, cx),
         };
         let plan = self
             .chrome
@@ -686,11 +881,11 @@ impl WindowShell {
             && (platform::is_window_maximized(window)
                 || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
         let input = WindowFitInput {
-            enabled: self.effective_shell_config().fit_window_to_video,
+            enabled: self.fit_window_to_video_active(),
             fullscreen: fs,
             maximized: max,
             resizing_sidebar: self.chrome.resizing_dir.is_some(),
-            chrome_insets: self.fit_chrome_insets(cx),
+            chrome_insets: self.fit_chrome_insets(window, cx),
             sidebar_on_left: self.settings().directory_side == Side::Left,
             active_video: self.active_video_with_key(),
             actual_bounds: bounds_to_window_rect(window.bounds()),
@@ -719,8 +914,8 @@ impl WindowShell {
         if !platform::IS_MACOS {
             return;
         }
-        let enabled = self.effective_shell_config().fit_window_to_video;
-        let (chrome_w, chrome_h) = self.fit_chrome_insets(cx);
+        let enabled = self.fit_window_to_video_active();
+        let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
         if !enabled
             || window.is_fullscreen()
             || platform::is_window_maximized(window)
@@ -738,7 +933,7 @@ impl WindowShell {
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = this.update(app, |this, cx| {
                     this.chrome.geometry.clear_settle_task();
-                    if !this.effective_shell_config().fit_window_to_video
+                    if !this.fit_window_to_video_active()
                         || window.is_fullscreen()
                         || platform::is_window_maximized(window)
                         || this.chrome.resizing_dir.is_some()
@@ -748,7 +943,7 @@ impl WindowShell {
                     let Some(video) = this.active_video_display_size() else {
                         return;
                     };
-                    let (cw, ch) = this.fit_chrome_insets(cx);
+                    let (cw, ch) = this.fit_chrome_insets(window, cx);
                     if cw <= 0.5 && ch <= 0.5 {
                         return;
                     }
@@ -763,6 +958,10 @@ impl WindowShell {
                         .effective_windowed_display(raw, false, Instant::now())
                         .usable_work_rect();
                     let cur_vw = (current.w - cw).max(1.0);
+                    let cur_vh_actual = (current.h - ch).max(1.0);
+                    if aspect_within_deadband((cur_vw, cur_vh_actual), video, FIT_ASPECT_DEADBAND) {
+                        return;
+                    }
                     let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
                     let target = WindowRect::from_fit(compute_fitted_window_rect(
                         video,
@@ -836,9 +1035,9 @@ impl WindowShell {
             maximized: !fs && platform::is_window_maximized(window),
             bounds: bounds_to_window_rect(window.bounds()),
             raw_display: active_display_work_bounds(window, cx),
-            fit_enabled: self.effective_shell_config().fit_window_to_video,
+            fit_enabled: self.fit_window_to_video_active(),
             active_video: self.active_video_display_size(),
-            chrome_insets: self.fit_chrome_insets(cx),
+            chrome_insets: self.fit_chrome_insets(window, cx),
         };
         match self
             .chrome
@@ -870,9 +1069,9 @@ impl WindowShell {
             maximized: max,
             bounds: bounds_to_window_rect(window.bounds()),
             restore_bounds: bounds_to_window_rect(wb.get_bounds()),
-            fit_enabled: self.effective_shell_config().fit_window_to_video,
+            fit_enabled: self.fit_window_to_video_active(),
             active_video: self.active_video_display_size(),
-            chrome_insets: self.fit_chrome_insets(cx),
+            chrome_insets: self.fit_chrome_insets(window, cx),
         };
         self.chrome.geometry.record_window_snapshot(
             input,
@@ -912,6 +1111,7 @@ impl WindowShell {
             && pos.y >= px(0.)
             && pos.y <= px(f32::from(t.control_h_md) + FLOAT_GAP + 12.);
         self.chrome.titlebar_hover = in_top_hot;
+        self.chrome.sidebar_bottom_hover = false;
         // Clear `chrome_visible` before probing so stale pre-transition `dock_bounds`
         // cannot hold the bottom dock open upon entering fullscreen.
         self.chrome.chrome_visible = false;
@@ -919,19 +1119,18 @@ impl WindowShell {
             fs && !self.has_blocking_overlay() && self.pointer_in_dock_reveal_zone(pos, vp, t);
         self.chrome.cursor_visible = true;
         let now = Instant::now();
-        self.chrome.last_activity = now;
         self.chrome.last_cursor_activity = now;
         platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
         if platform::IS_MACOS {
             self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
             self.sync_macos_traffic_lights(window, cx);
         }
-        if !fs && self.auto_hide_chrome_active() && self.chrome.chrome_visible {
+        if !fs && self.hover_bottom_bar_visible() {
             self.arm_chrome_hide(cx);
         }
-        let fit_enabled = self.effective_shell_config().fit_window_to_video;
+        let fit_enabled = self.fit_window_to_video_active();
         let active_video = self.active_video_with_key();
-        let chrome_insets = self.fit_chrome_insets(cx);
+        let chrome_insets = self.fit_chrome_insets(window, cx);
         match self.chrome.geometry.finish_fullscreen_sync(
             || FullscreenExitContext {
                 raw_display: active_display_work_bounds(window, cx),
@@ -956,13 +1155,11 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    /// Reveals the auto-hidden bottom dock (and wakes the fullscreen cursor) and resets
-    /// the hide countdown. Only call from bottom-zone hover, dock interactions, or explicit
+    /// Reveals the hover-overlay bottom dock (and wakes the fullscreen cursor) and arms the
+    /// window-edge exit guard. Only call from bottom-zone hover, dock interactions, or explicit
     /// theme/chrome-style switches.
     pub(in crate::ui) fn reveal_dock(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        self.chrome.last_activity = now;
-        self.chrome.last_cursor_activity = now;
+        self.chrome.last_cursor_activity = Instant::now();
         let mut dirty = false;
         let mut effects_changed = false;
         if !self.chrome.chrome_visible {
@@ -983,8 +1180,97 @@ impl WindowShell {
         self.arm_chrome_hide(cx);
     }
 
+    /// Immediately hides the hover-overlay bottom dock (zero 2s delay) and clears timeline hover.
+    pub(in crate::ui) fn hide_dock_immediately(&mut self, cx: &mut Context<Self>) {
+        if !self.chrome.chrome_visible && !self.chrome.scrub.timeline_hover {
+            return;
+        }
+        let vis_changed = std::mem::take(&mut self.chrome.chrome_visible);
+        let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
+        if let Some(pos) = self.chrome.mouse_pos {
+            self.chrome.last_pointer_pos = Some(pos);
+        }
+        if vis_changed {
+            self.sync_viewport_effects(cx);
+        }
+        if vis_changed || tl_changed {
+            self.notify_ui(cx);
+        }
+    }
+
+    /// Re-checks the live pointer position against both hover-revealed bottom bars and hides
+    /// either bar immediately when the pointer is outside its zone and no popover/drag holds it.
+    pub(in crate::ui) fn reconcile_hover_bottom_bars(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = ThemeTokens::of(cx);
+        let vp = window.viewport_size();
+        let mut dirty = false;
+        let mut effects_changed = false;
+
+        if self.auto_hide_chrome_active()
+            && self.chrome.chrome_visible
+            && !self.dock_held_by_interaction()
+        {
+            let in_dock_zone = !self.has_blocking_overlay()
+                && self
+                    .chrome
+                    .mouse_pos
+                    .is_some_and(|p| self.pointer_in_dock_reveal_zone(p, vp, t));
+            if !in_dock_zone {
+                self.chrome.chrome_visible = false;
+                self.chrome.scrub.timeline_hover = false;
+                if let Some(pos) = self.chrome.mouse_pos {
+                    self.chrome.last_pointer_pos = Some(pos);
+                }
+                effects_changed = true;
+                dirty = true;
+            }
+        }
+
+        if self.chrome.sidebar_bottom_hover && !self.sidebar_bottom_held_by_popover() {
+            let has_sb_bottom = self.has_sidebar_bottom_entries(f32::from(vp.width), t);
+            let in_sb_bottom = has_sb_bottom
+                && !self.has_blocking_overlay()
+                && self
+                    .chrome
+                    .mouse_pos
+                    .is_some_and(|p| self.pointer_in_sidebar_bottom_zone(p, vp, t));
+            if !in_sb_bottom {
+                self.chrome.sidebar_bottom_hover = false;
+                dirty = true;
+            }
+        }
+
+        if self.hover_bottom_bar_visible() {
+            self.arm_chrome_hide(cx);
+        }
+        if effects_changed {
+            self.sync_viewport_effects(cx);
+        }
+        if dirty {
+            self.notify_ui(cx);
+        }
+    }
+
+    /// Schedules a zero-delay foreground turn to reconcile hover-revealed bottom bars for
+    /// callers that close popovers/overlays without a `&Window` reference.
+    pub(in crate::ui) fn schedule_reconcile_hover_bottom_bars(&self, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.reconcile_hover_bottom_bars(window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Wakes the fullscreen mouse cursor without popping up the bottom dock, and ensures
-    /// the auto-hide loop is armed if either the cursor or dock is currently visible.
+    /// the auto-hide / window-edge exit loop is armed if needed.
     pub(in crate::ui) fn wake_cursor(&mut self, cx: &mut Context<Self>) {
         self.chrome.last_cursor_activity = Instant::now();
         if self.is_fullscreen() && !self.chrome.cursor_visible {
@@ -994,11 +1280,11 @@ impl WindowShell {
         self.arm_chrome_hide(cx);
     }
 
-    /// Refreshes the dock hide countdown only if the dock is already visible (never reveals
-    /// a hidden dock), while also waking the fullscreen cursor and arming the hide timer.
+    /// Schedules immediate hover-bar reconciliation when either hover bottom bar is visible
+    /// (never reveals a hidden bar), while also waking the fullscreen cursor.
     pub(in crate::ui) fn touch_dock_if_visible(&mut self, cx: &mut Context<Self>) {
-        if self.chrome.chrome_visible {
-            self.chrome.last_activity = Instant::now();
+        if self.hover_bottom_bar_visible() {
+            self.schedule_reconcile_hover_bottom_bars(cx);
         }
         self.wake_cursor(cx);
     }
@@ -1008,7 +1294,7 @@ impl WindowShell {
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
-        let needs_timer = (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
+        let needs_timer = self.hover_bottom_bar_visible()
             || (self.is_fullscreen() && self.chrome.cursor_visible)
             || self.titlebar_hover_poll_active();
         if needs_timer && !self.chrome.hide_armed {
@@ -1037,6 +1323,7 @@ impl WindowShell {
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
         self.reconcile_pointer_inside_window(window, cx);
         let t = ThemeTokens::of(cx);
+        let vp = window.viewport_size();
         let over_dock = match (self.chrome.mouse_pos, self.chrome.probes.dock_bounds.get()) {
             (Some(p), Some(b)) => b.contains(&p),
             _ => false,
@@ -1058,7 +1345,14 @@ impl WindowShell {
             && self
                 .chrome
                 .mouse_pos
-                .is_some_and(|p| self.pointer_in_dock_reveal_zone(p, window.viewport_size(), t));
+                .is_some_and(|p| self.pointer_in_dock_reveal_zone(p, vp, t));
+        let has_sb_bottom = self.has_sidebar_bottom_entries(f32::from(vp.width), t);
+        let in_sb_bottom_zone = has_sb_bottom
+            && !self.has_blocking_overlay()
+            && self
+                .chrome
+                .mouse_pos
+                .is_some_and(|p| self.pointer_in_sidebar_bottom_zone(p, vp, t));
 
         let hide_ms = self.settings().fullscreen_hide_ms;
         debug_assert!(
@@ -1078,35 +1372,45 @@ impl WindowShell {
         let mut dirty = false;
         let mut effects_changed = false;
 
+        // Window bottom playback/status bar: immediate hide (zero 2s delay) + 100ms window-edge
+        // exit guard on both macOS and Windows while visible.
         if self.auto_hide_chrome_active() && self.chrome.chrome_visible {
-            let dock_held_by_interaction = self.overlays.popover.is_some()
-                || self.chrome.scrub.seeking
-                || self.chrome.scrub.dragging_volume;
-            let dock_held_by_pointer = self.plugin_ui.active_slider_drag.is_some()
-                || (!self.has_blocking_overlay() && (over_dock || over_filmstrip))
-                || in_dock_zone;
+            let dock_held_by_interaction = self.dock_held_by_interaction();
+            let dock_held_by_pointer =
+                (!self.has_blocking_overlay() && (over_dock || over_filmstrip)) || in_dock_zone;
             if dock_held_by_interaction {
-                // Re-armed explicitly when the popover, seek, or volume drag ends.
+                if self.plugin_ui.active_slider_drag.is_some() {
+                    schedule(Duration::from_millis(100));
+                }
             } else if dock_held_by_pointer {
-                if platform::IS_MACOS || self.plugin_ui.active_slider_drag.is_some() {
-                    schedule(Duration::from_millis(250));
-                }
+                schedule(Duration::from_millis(100));
             } else {
-                let idle = self.chrome.last_activity.elapsed();
-                if idle < delay {
-                    schedule(delay - idle);
-                } else {
-                    self.chrome.chrome_visible = false;
-                    self.chrome.scrub.timeline_hover = false;
-                    if let Some(pos) = self.chrome.mouse_pos {
-                        self.chrome.last_pointer_pos = Some(pos);
-                    }
-                    effects_changed = true;
-                    dirty = true;
+                self.chrome.chrome_visible = false;
+                self.chrome.scrub.timeline_hover = false;
+                if let Some(pos) = self.chrome.mouse_pos {
+                    self.chrome.last_pointer_pos = Some(pos);
                 }
+                effects_changed = true;
+                dirty = true;
             }
         }
 
+        // Sidebar bottom bar: immediate hide + 100ms window-edge exit guard on both macOS and Windows.
+        if self.chrome.sidebar_bottom_hover {
+            if !has_sb_bottom {
+                self.chrome.sidebar_bottom_hover = false;
+                dirty = true;
+            } else if self.sidebar_bottom_held_by_popover() {
+                // Re-checked immediately when Presets popover or sidebar App Menu closes.
+            } else if in_sb_bottom_zone {
+                schedule(Duration::from_millis(100));
+            } else {
+                self.chrome.sidebar_bottom_hover = false;
+                dirty = true;
+            }
+        }
+
+        // Fullscreen cursor auto-hide stays on `fullscreen_hide_ms` timer.
         if self.is_fullscreen() && self.chrome.cursor_visible {
             let cursor_held_by_interaction = self.has_blocking_overlay()
                 || self.overlays.dir_popup.is_open()
@@ -1271,7 +1575,8 @@ mod tests {
 
     use super::{
         DOCK_REVEAL_MARGIN, DirectoryPopup, DirectoryZone, DockRevealZoneInput, FeedbackState,
-        RenderThrottleState, pointer_in_dock_reveal_zone, should_wake_chrome,
+        RenderThrottleState, SIDEBAR_BOTTOM_REVEAL_MARGIN, SidebarBottomZoneInput,
+        pointer_in_dock_reveal_zone, pointer_in_sidebar_bottom_zone, should_wake_chrome,
     };
 
     #[test]
@@ -1325,6 +1630,68 @@ mod tests {
             sidebar_side: Side::Left,
             excluded_sidebar_w: 280.,
         }));
+        // Unified 2-row hover AV dock (56px at 1.0x) matches its full height even when hidden (`dock_bounds = None`).
+        assert!(pointer_in_dock_reveal_zone(DockRevealZoneInput {
+            pos: gpui::point(px(960.), px(1080. - 56. - DOCK_REVEAL_MARGIN)),
+            viewport,
+            dock_h: 56.,
+            floating_bottom_gap: 0.,
+            dock_bounds: None,
+            filmstrip_bounds: None,
+            sidebar_side: Side::Left,
+            excluded_sidebar_w: 0.,
+        }));
+        assert!(!pointer_in_dock_reveal_zone(DockRevealZoneInput {
+            pos: gpui::point(px(960.), px(1080. - 56. - DOCK_REVEAL_MARGIN - 1.)),
+            viewport,
+            dock_h: 56.,
+            floating_bottom_gap: 0.,
+            dock_bounds: None,
+            filmstrip_bounds: None,
+            sidebar_side: Side::Left,
+            excluded_sidebar_w: 0.,
+        }));
+    }
+
+    #[test]
+    fn sidebar_bottom_zone_stays_strictly_inside_sidebar_span_and_bottom_band() {
+        let viewport = gpui::size(px(1280.), px(800.));
+        let hit = |x: f32, y: f32, side: Side, inset: f32| {
+            pointer_in_sidebar_bottom_zone(SidebarBottomZoneInput {
+                pos: gpui::point(px(x), px(y)),
+                viewport,
+                sidebar_side: side,
+                sidebar_w: 256.,
+                sidebar_bottom_inset: inset,
+                bar_h: 32.,
+                bar_bounds: None,
+            })
+        };
+        // Windowed left sidebar: hotzone is x in [0, 256), y in [800 - (32 + 10), 800] = [758, 800].
+        assert!(hit(
+            120.,
+            800. - 32. - SIDEBAR_BOTTOM_REVEAL_MARGIN,
+            Side::Left,
+            0.
+        ));
+        assert!(hit(120., 795., Side::Left, 0.));
+        assert!(!hit(
+            120.,
+            800. - 32. - SIDEBAR_BOTTOM_REVEAL_MARGIN - 1.,
+            Side::Left,
+            0.
+        ));
+        assert!(!hit(256., 795., Side::Left, 0.));
+        assert!(!hit(640., 795., Side::Left, 0.));
+
+        // Windowed right sidebar: x in (1024, 1280].
+        assert!(hit(1100., 790., Side::Right, 0.));
+        assert!(!hit(1024., 790., Side::Right, 0.));
+        assert!(!hit(120., 790., Side::Right, 0.));
+
+        // Fullscreen floating sidebar sitting above a 56px dock shifts bottom band up by 56px.
+        assert!(hit(120., 800. - 56. - 10., Side::Left, 56.));
+        assert!(!hit(120., 795., Side::Left, 56.));
     }
 
     #[test]

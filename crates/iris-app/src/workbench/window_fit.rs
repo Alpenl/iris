@@ -7,9 +7,38 @@
 /// Minimum windowed size enforced by the host window (`480×300` logical points).
 pub const MIN_WINDOW_SIZE: (f32, f32) = (480.0, 300.0);
 
+/// Relative aspect-ratio deadband (`1.5%`) used to skip redundant Fit-to-Video resizes on
+/// same-aspect adaptive bitrate switches (e.g. 720p ↔ 1080p ↔ 4K) or minor encoder crop variance.
+pub const FIT_ASPECT_DEADBAND: f32 = 0.015;
+
+/// Maximum fraction of display work-area height allowed when switching from a wider landscape
+/// viewport to a portrait video under equal-area fitting.
+const PORTRAIT_FIT_MAX_WORK_HEIGHT_RATIO: f32 = 0.75;
+
 /// Minimum video viewport width guaranteed alongside an open docked sidebar
-/// (matches `sidebar::render_sidebar`'s `vw - 220` cap so the sidebar never silently shrinks).
+/// so Fit-to-Video never squeezes the media canvas below the docked sidebar floor.
 const MIN_VIEWPORT_WITH_SIDEBAR_W: f32 = 220.0;
+
+/// Returns `true` when both `(width, height)` pairs are positive finite dimensions and their
+/// relative aspect-ratio difference `|cur_ar - vid_ar| / vid_ar.max(1e-6)` is within `tolerance`.
+pub fn aspect_within_deadband(current: (f32, f32), video: (f32, f32), tolerance: f32) -> bool {
+    if !current.0.is_finite()
+        || !current.1.is_finite()
+        || !video.0.is_finite()
+        || !video.1.is_finite()
+        || !tolerance.is_finite()
+        || current.0 <= 0.0
+        || current.1 <= 0.0
+        || video.0 <= 0.0
+        || video.1 <= 0.0
+        || tolerance < 0.0
+    {
+        return false;
+    }
+    let cur_ar = current.0 / current.1;
+    let vid_ar = video.0 / video.1;
+    (cur_ar - vid_ar).abs() / vid_ar.max(1e-6) <= tolerance
+}
 
 /// Usable display work area in logical points (excluding menu bar / Dock / taskbar).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,7 +223,20 @@ pub fn fit_video_viewport_size(
             if cur_w.is_finite() && cur_h.is_finite() && cur_w > 1.0 && cur_h > 1.0 =>
         {
             let area = cur_w * cur_h;
-            ((area * aspect).sqrt(), (area / aspect).sqrt())
+            let mut w = (area * aspect).sqrt();
+            let mut h = (area / aspect).sqrt();
+            // When switching from a wider landscape viewport to a portrait video (e.g. 16:9 -> 9:16),
+            // cap vertical growth to `cur_h.max(work_h * 0.75 - chrome_h)` so the window does not
+            // shoot across the full monitor height while still preserving exact video aspect.
+            if aspect < 1.0 && cur_w > cur_h {
+                let cap_h =
+                    cur_h.max((work_h * PORTRAIT_FIT_MAX_WORK_HEIGHT_RATIO - chrome_h).max(1.0));
+                if h > cap_h {
+                    h = cap_h;
+                    w = h * aspect;
+                }
+            }
+            (w, h)
         }
         _ => (video.0.max(1.0), video.1.max(1.0)),
     };
@@ -418,8 +460,8 @@ pub fn constrain_aspect_resize_rect(
 #[cfg(test)]
 mod tests {
     use super::{
-        FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
-        compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
+        FIT_ASPECT_DEADBAND, FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
+        aspect_within_deadband, compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
         constrain_aspect_resize_rect, effective_video_display_size, fit_video_viewport_size,
     };
 
@@ -784,5 +826,136 @@ mod tests {
                 ResizeEdge::BottomRight => assert_eq!((out.0, out.1), (dragged.0, dragged.1)),
             }
         }
+    }
+
+    #[test]
+    fn aspect_within_deadband_handles_dash_switches_minor_crop_and_invalid_inputs() {
+        // Same-aspect adaptive bitrate switches (720p <-> 1080p <-> 4K) stay inside deadband.
+        assert!(aspect_within_deadband(
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        assert!(aspect_within_deadband(
+            (1280.0, 720.0),
+            (3840.0, 2160.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        // Minor encoder crop variance (~0.75% AR diff) stays inside 1.5% deadband.
+        assert!(aspect_within_deadband(
+            (1280.0, 720.0),
+            (1920.0, 1072.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        // Distinct aspect ratios (4:3, 21:9, 9:16) exceed the deadband.
+        assert!(!aspect_within_deadband(
+            (1280.0, 720.0),
+            (1440.0, 1080.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        assert!(!aspect_within_deadband(
+            (1280.0, 720.0),
+            (1920.0, 816.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        assert!(!aspect_within_deadband(
+            (1280.0, 720.0),
+            (1080.0, 1920.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        // Zero, negative, or non-finite dimensions / tolerance return false safely.
+        assert!(!aspect_within_deadband(
+            (0.0, 720.0),
+            (1920.0, 1080.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        assert!(!aspect_within_deadband(
+            (1280.0, 720.0),
+            (1920.0, -1080.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        assert!(!aspect_within_deadband(
+            (f32::NAN, 720.0),
+            (1920.0, 1080.0),
+            FIT_ASPECT_DEADBAND
+        ));
+        assert!(!aspect_within_deadband(
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            -0.01
+        ));
+    }
+
+    #[test]
+    fn landscape_to_portrait_fit_caps_vertical_growth_while_preserving_aspect() {
+        let qhd = WorkRect {
+            x: 0.0,
+            y: 0.0,
+            w: 2560.0,
+            h: 1400.0,
+        };
+        let fhd = WorkRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1040.0,
+        };
+
+        // 1. QHD: 1600x900 landscape -> 9:16 portrait caps height near work.h * 0.75 = 1050
+        //    (not 1400); `round_viewport_preserving_aspect` picks 591x1051 (0.33pt AR error vs 0.67pt).
+        let (w, h) = fit_video_viewport_size(
+            (1080.0, 1920.0),
+            Some((1600.0, 900.0)),
+            (0.0, 0.0),
+            qhd,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!((w, h), (591.0, 1051.0));
+        assert_aspect_within_1pt(w, h, (1080.0, 1920.0));
+
+        // 2. FHD: 1280x720 landscape -> 3:4 portrait caps height at work.h * 0.75 = 780 (not 1040).
+        let (w, h) = fit_video_viewport_size(
+            (1080.0, 1440.0),
+            Some((1280.0, 720.0)),
+            (0.0, 0.0),
+            fhd,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!((w, h), (585.0, 780.0));
+        assert_aspect_within_1pt(w, h, (1080.0, 1440.0));
+
+        // 3. Docked titlebar chrome_h (36pt) is subtracted so total window height stays <= 75% work.h.
+        let (w_tb, h_tb) = fit_video_viewport_size(
+            (1080.0, 1440.0),
+            Some((1280.0, 720.0)),
+            (0.0, 36.0),
+            fhd,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!(h_tb, 744.0);
+        assert_eq!(h_tb + 36.0, 780.0);
+        assert_aspect_within_1pt(w_tb, h_tb, (1080.0, 1440.0));
+
+        // 4. If user's landscape viewport was already taller than 75% work.h, cap preserves desired_h.
+        let (w_tall, h_tall) = fit_video_viewport_size(
+            (1080.0, 1440.0),
+            Some((1600.0, 900.0)),
+            (0.0, 0.0),
+            fhd,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!((w_tall, h_tall), (675.0, 900.0));
+        assert_aspect_within_1pt(w_tall, h_tall, (1080.0, 1440.0));
+
+        // 5. Already-portrait desired_video is NOT shrunk by the landscape->portrait cap.
+        let (w_p, h_p) = fit_video_viewport_size(
+            (1080.0, 1920.0),
+            Some((675.0, 1200.0)),
+            (0.0, 0.0),
+            qhd,
+            MIN_WINDOW_SIZE,
+        );
+        assert_eq!((w_p, h_p), (675.0, 1200.0));
+        assert_aspect_within_1pt(w_p, h_p, (1080.0, 1920.0));
     }
 }

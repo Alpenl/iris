@@ -633,7 +633,7 @@ pub(super) fn render_photo_filmstrip(
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
     let sidebar_w = if !fullscreen && m.settings().directory_open {
-        m.effective_sidebar_width()
+        m.effective_sidebar_width_for(vp_w, false)
     } else {
         0.
     };

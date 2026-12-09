@@ -668,8 +668,13 @@ pub(super) fn render_image(
     let t = ctx.t;
     let default_w = match surface {
         WidgetSurface::Modal { modal_w, .. } => (*modal_w - 28.).max(120.),
-        WidgetSurface::Sidebar { .. } => {
-            (ctx.model.read(ctx.cx).settings().directory_width - 40.).clamp(120., 480.)
+        WidgetSurface::Sidebar { window, .. } => {
+            let m = ctx.model.read(ctx.cx);
+            let sb_w = m.effective_sidebar_width_for(
+                f32::from(window.viewport_size().width),
+                m.is_fullscreen(),
+            );
+            (sb_w - 40.).clamp(120., 480.)
         }
     };
     let (resolved_w, resolved_h) =

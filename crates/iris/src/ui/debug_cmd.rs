@@ -368,8 +368,13 @@ impl WindowShell {
                     self.dock_is_visible() && (!self.floating_dock_active() || self.chrome_shown());
                 let titlebar_visible = pres.docked_titlebar || self.show_overlay_titlebar();
                 let titlebar_hidden = !titlebar_visible;
-                let sidebar_entries_visible =
-                    self.sidebar_is_visible() && shell.shows_sidebar_entries();
+                let has_bottom_entries =
+                    self.has_sidebar_bottom_entries(f32::from(vp_size.width), tokens);
+                let sidebar_entries_visible = self.sidebar_is_visible()
+                    && shell.shows_sidebar_entries()
+                    && (!has_bottom_entries
+                        || self.chrome.sidebar_bottom_hover
+                        || self.sidebar_bottom_held_by_popover());
                 let bounds_app_menu = if self.overlays.is_app_menu_from_sidebar() {
                     probes
                         .anchor_sidebar_app_menu
@@ -390,7 +395,10 @@ impl WindowShell {
                     titlebar_hidden,
                     titlebar_visible,
                     sidebar_entries_visible,
-                    effective_sidebar_width: self.effective_sidebar_width(),
+                    effective_sidebar_width: self.effective_sidebar_width_for(
+                        f32::from(vp_size.width),
+                        self.is_fullscreen(),
+                    ),
                     directory_open: snap.directory_open,
                     sidebar_tabs: &snap.sidebar_tabs,
                     dock_visible,
@@ -643,7 +651,7 @@ mod tests {
         assert!(min_json.contains("\"titlebar_hidden\":true"));
         assert!(min_json.contains("\"dock_mode\":\"bottom_hover\""));
         assert!(min_json.contains("\"hide_dividers\":true"));
-        assert!(min_json.contains("\"fit_window_to_video\":true"));
+        assert!(min_json.contains("\"fit_window_to_video\":false"));
         assert!(min_json.contains("\"sidebar_entries_visible\":true"));
         assert!(min_json.contains("\"effective_sidebar_width\":240.00"));
         assert!(min_json.contains("\"app_menu\":{\"x\":6.00,\"y\":764.00"));

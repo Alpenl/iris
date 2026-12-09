@@ -15,7 +15,7 @@ use iris_core::catalog::QueueItem;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::settings::Side;
+use iris_core::settings::{Side, SidebarRowDensity};
 
 use super::WindowShell;
 use super::actions::{
@@ -70,6 +70,7 @@ enum ContextAction {
     OpenBookmark(PinnedBookmark),
     OpenCommandPalette,
     ToggleDirectory,
+    ToggleSidebarRowDensity,
     ToggleAlwaysOnTop,
     RevealLocal(PathBuf),
     PluginCommand {
@@ -621,6 +622,21 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         }
     }
 
+    let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
+    out.push(ContextEntry::Divider);
+    out.push(ContextEntry::item(
+        "cm-sbf-row-density",
+        Some(Icon::Filmstrip),
+        if comfortable_rows {
+            loc.pick("切换为紧凑列表 (1×)", "Compact List (1×)")
+        } else {
+            loc.pick("切换为大封面列表 (2×)", "Large Cover List (2×)")
+        },
+        None,
+        comfortable_rows,
+        ContextAction::ToggleSidebarRowDensity,
+    ));
+
     let bookmarks = m.catalog().bookmarks();
     if !bookmarks.is_empty() {
         out.push(ContextEntry::Divider);
@@ -964,6 +980,22 @@ impl WindowShell {
                 self.catalog_ui.hovered_queue_row = None;
                 self.catalog_ui.hovered_recent_row = None;
                 self.toggle_directory_with_kb(false, w, cx);
+            }
+            ContextAction::ToggleSidebarRowDensity => {
+                let loc = self.ui_locale();
+                let (next, wb) = self.app.workbench_mut().toggle_sidebar_row_density();
+                self.apply_workbench_changes(wb, Some(w), cx);
+                self.show_toast(
+                    match next {
+                        SidebarRowDensity::Comfortable => {
+                            loc.pick("侧栏列表：大封面 (2×)", "Sidebar List: Large Covers (2×)")
+                        }
+                        SidebarRowDensity::Compact => {
+                            loc.pick("侧栏列表：紧凑 (1×)", "Sidebar List: Compact (1×)")
+                        }
+                    },
+                    cx,
+                );
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);

@@ -88,13 +88,6 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (l.chrome_style, chrome_style, CHROME_STYLE),
             (l.fit_window_to_video, fit_window_to_video, FIT_WINDOW),
             (l.directory_side, directory_side, DIR_SIDE),
-            (
-                l.directory_width
-                    .filter(|w| w.is_finite())
-                    .map(|w| w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)),
-                directory_width,
-                DIR_WIDTH
-            ),
             (l.directory_open, directory_open, DIR_OPEN),
             (l.always_on_top, always_on_top, ON_TOP),
             (l.photo_filmstrip, photo_filmstrip, FILMSTRIP),
@@ -106,6 +99,15 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
                 ui_font_scale,
                 UI_FONT_SCALE
             ),
+        }
+        if let Some(w) = l
+            .directory_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH))
+        {
+            active.directory_width = w;
+            active.directory_width_auto = false;
+            bits |= mask::DIR_WIDTH;
         }
         if let Some(mode) = l.sidebar_mode {
             sidebar_mode = Some(mode);

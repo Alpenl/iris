@@ -9,6 +9,9 @@ mod queue;
 mod sources;
 
 pub(in crate::ui) use catalog_sync::clear_pending_remote_search_clear;
+pub(in crate::ui) use entries::{
+    can_merge_entries_into_controls_header, sidebar_entries_bar_height,
+};
 
 use gpui::{
     App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -22,8 +25,8 @@ use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
 use self::entries::{
-    SidebarEntriesPosition, can_merge_entries_into_controls_header, render_minimal_controls_crown,
-    render_sidebar_entries, resolve_sidebar_entries_position,
+    SidebarEntriesPosition, render_minimal_controls_crown, render_sidebar_entries,
+    resolve_sidebar_entries_position,
 };
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
@@ -45,7 +48,7 @@ const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
 /// Reserving a full-width top header spacer instead of taking horizontal padding from `mode_strip`
 /// or `sidebar_entries` keeps sidebar tabs and fallback entries uncrushed even at minimum `160px`
 /// width, while keeping opposite-side sidebars and fullscreen floating sidebars untouched.
-fn sidebar_needs_window_controls_header(
+pub(in crate::ui) fn sidebar_needs_window_controls_header(
     is_macos: bool,
     windowed_titlebar_hidden: bool,
     floating: bool,
@@ -183,6 +186,7 @@ fn files_action_bar(
             .to_string(),
     };
     let is_bookmarked = m.catalog().current_location_bookmark_id().is_some();
+    let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
     let folder_menu_open = matches!(
         m.overlays.context_menu.as_ref().map(|cm| &cm.target),
         Some(ContextTarget::SidebarFolder)
@@ -271,6 +275,31 @@ fn files_action_bar(
                     )
                     .child(
                         compact_icon_button(
+                            ("sb-density", usize::from(comfortable_rows)),
+                            Icon::Filmstrip,
+                            comfortable_rows,
+                            true,
+                            t,
+                        )
+                        .tooltip(tip(
+                            if comfortable_rows {
+                                loc.pick("切换紧凑列表 (1×)", "Switch to Compact List (1×)")
+                            } else {
+                                loc.pick("切换大封面列表 (2×)", "Switch to Large Cover List (2×)")
+                            },
+                            None,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(model_listener(
+                            model,
+                            |this, _, _, cx| {
+                                let (_, wb) = this.app.workbench_mut().toggle_sidebar_row_density();
+                                this.apply_workbench_changes(wb, None, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        compact_icon_button(
                             ("sb-pin", usize::from(is_bookmarked)),
                             Icon::Bookmark,
                             is_bookmarked,
@@ -337,6 +366,7 @@ fn plugins_action_bar(
         .child(
             div()
                 .id("sb-pl-manage")
+                .flex_1()
                 .h(t.control_h_sm)
                 .px(px(6.))
                 .min_w(px(0.))
@@ -354,9 +384,10 @@ fn plugins_action_bar(
                     this.notify_ui(cx);
                 }))
                 .child(icon(Icon::Settings, 12., t.text_dim))
-                .child(ellipsis_text(
-                    loc.pick("管理与发现插件…", "Manage & Discover Plugins…"),
-                )),
+                .child(
+                    ellipsis_text(loc.pick("管理与发现插件…", "Manage & Discover Plugins…"))
+                        .flex_1(),
+                ),
         )
         .child(
             compact_icon_button("sb-pl-reload", Icon::Refresh, false, false, t)
@@ -381,12 +412,7 @@ pub(in crate::ui) fn render_sidebar(
     let entries_pos = resolve_sidebar_entries_position(shell);
     let mode = m.catalog().sidebar_mode();
     let vw = f32::from(window.viewport_size().width);
-    let max_w = if floating {
-        (vw - 48.).max(180.)
-    } else {
-        (vw - 220.).max(180.)
-    };
-    let width = m.effective_sidebar_width().min(max_w);
+    let width = m.effective_sidebar_width_for(vw, floating);
     let side = m.settings().directory_side;
     let queue_len = m.catalog().queue().len();
     let modes: Vec<SidebarMode> = m.app.effective_sidebar_tabs();
@@ -487,16 +513,22 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let top_entries = if !merge_entries_into_crown && entries_pos == SidebarEntriesPosition::Top {
-        Some(render_sidebar_entries(model, true, floating, width, cx))
+        Some(render_sidebar_entries(
+            model,
+            true,
+            floating,
+            width,
+            scrollbar_right_inset,
+            cx,
+        ))
     } else {
         None
     };
-    let bottom_entries =
-        if !merge_entries_into_crown && entries_pos == SidebarEntriesPosition::Bottom {
-            Some(render_sidebar_entries(model, false, floating, width, cx))
-        } else {
-            None
-        };
+    let show_bottom_entries = !merge_entries_into_crown
+        && entries_pos == SidebarEntriesPosition::Bottom
+        && (m.chrome.sidebar_bottom_hover || m.sidebar_bottom_held_by_popover());
+    let bottom_entries = show_bottom_entries
+        .then(|| render_sidebar_entries(model, false, floating, width, scrollbar_right_inset, cx));
 
     let body = match mode {
         SidebarMode::Files => {
@@ -566,9 +598,19 @@ pub(in crate::ui) fn render_sidebar(
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    model_listener(model, move |this, ev: &MouseDownEvent, _, cx| {
-                        this.chrome.resizing_dir = Some((f32::from(ev.position.x), width));
+                    model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            this.chrome.resizing_dir = None;
+                            this.chrome.sidebar_width_hint_overridden = false;
+                            let wb = this.app.workbench_mut().reset_directory_width_auto();
+                            this.apply_workbench_changes(wb, Some(window), cx);
+                            this.notify_ui(cx);
+                            return;
+                        }
+                        let vw = f32::from(window.viewport_size().width);
+                        let start_w = this.effective_sidebar_width_for(vw, false);
+                        this.chrome.resizing_dir = Some((f32::from(ev.position.x), start_w));
                         this.notify_ui(cx);
                     }),
                 );

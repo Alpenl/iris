@@ -322,6 +322,8 @@ impl WindowShell {
     pub(in crate::ui) fn has_pointer_hover_state(&self) -> bool {
         self.chrome.mouse_pos.is_some()
             || self.chrome.titlebar_hover
+            || self.chrome.sidebar_bottom_hover
+            || (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
             || self.chrome.scrub.timeline_hover
             || self.catalog_ui.hovered_queue_row.is_some()
             || self.catalog_ui.hovered_recent_row.is_some()
@@ -333,6 +335,10 @@ impl WindowShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if self.chrome.synth_pointer_active {
+            return;
+        }
         if self.has_pointer_hover_state() && !platform::is_cursor_inside_window(window) {
             self.on_window_pointer_exit(window, cx);
         }
@@ -343,22 +349,55 @@ impl WindowShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.chrome.synth_pointer_active = false;
+        }
         self.chrome.mouse_pos = None;
+        if !self.is_fullscreen() {
+            self.chrome.last_pointer_pos = None;
+        }
         let tb_changed = std::mem::take(&mut self.chrome.titlebar_hover);
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
         let queue_hover_changed = self.catalog_ui.hovered_queue_row.take().is_some();
         let recent_hover_changed = self.catalog_ui.hovered_recent_row.take().is_some();
-        let mut dirty = tb_changed || tl_changed || queue_hover_changed || recent_hover_changed;
+        let mut effects_changed = false;
+        let dock_changed = if self.auto_hide_chrome_active()
+            && self.chrome.chrome_visible
+            && !self.dock_held_by_interaction()
+        {
+            self.chrome.chrome_visible = false;
+            effects_changed = true;
+            true
+        } else {
+            false
+        };
+        let sb_bottom_changed =
+            if self.chrome.sidebar_bottom_hover && !self.sidebar_bottom_held_by_popover() {
+                self.chrome.sidebar_bottom_hover = false;
+                true
+            } else {
+                false
+            };
+        let mut dirty = tb_changed
+            || tl_changed
+            || dock_changed
+            || sb_bottom_changed
+            || queue_hover_changed
+            || recent_hover_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.sync_view_timer(cx);
             self.arm_chrome_hide(cx);
             dirty = true;
-        } else if (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
+        } else if self.hover_bottom_bar_visible()
             || (self.is_fullscreen() && self.chrome.cursor_visible)
         {
             self.arm_chrome_hide(cx);
+        }
+        if effects_changed {
+            self.sync_viewport_effects(cx);
         }
         if dirty {
             self.notify_ui(cx);
@@ -397,13 +436,14 @@ impl WindowShell {
             } else {
                 0.
             };
+            let sidebar_w = self.effective_sidebar_width_for(f32::from(viewport.width), true);
             let zone = |position| {
                 DirectoryZone::at(
                     position,
                     viewport,
                     px(dock_excl),
                     self.settings().directory_side,
-                    px(self.effective_sidebar_width()),
+                    px(sidebar_w),
                 )
             };
             let next = self.overlays.dir_popup.on_pointer(
@@ -453,6 +493,7 @@ impl WindowShell {
                 let wb = self.app.workbench_mut().commit_directory_width();
                 self.apply_workbench_changes(wb, Some(window), cx);
                 self.sync_window_fit(window, cx);
+                self.reconcile_hover_bottom_bars(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -466,7 +507,8 @@ impl WindowShell {
                 self.set_volume_from_x(ev.position.x, cx);
             } else {
                 self.chrome.scrub.dragging_volume = false;
-                self.touch_dock_if_visible(cx);
+                self.reconcile_hover_bottom_bars(window, cx);
+                self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             return;
@@ -527,18 +569,41 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
         }
+        let vp = window.viewport_size();
+        let has_sb_bottom = self.has_sidebar_bottom_entries(f32::from(vp.width), t);
+        let in_sb_bottom = has_sb_bottom
+            && !self.has_blocking_overlay()
+            && self.pointer_in_sidebar_bottom_zone(ev.position, vp, t);
+        if in_sb_bottom {
+            if !self.chrome.sidebar_bottom_hover {
+                self.chrome.sidebar_bottom_hover = true;
+                self.notify_ui(cx);
+            }
+            self.arm_chrome_hide(cx);
+        } else if self.chrome.sidebar_bottom_hover
+            && (!has_sb_bottom || !self.sidebar_bottom_held_by_popover())
+        {
+            self.chrome.sidebar_bottom_hover = false;
+            self.notify_ui(cx);
+        }
+
         if self.auto_hide_chrome_active() {
             let in_dock_zone = !self.has_blocking_overlay()
-                && self.pointer_in_dock_reveal_zone(ev.position, window.viewport_size(), t);
-            if in_dock_zone && (wake_chrome || self.chrome.chrome_visible) {
-                self.reveal_dock(cx);
-            } else if wake_chrome || in_hot {
-                self.wake_cursor(cx);
-            } else if !in_dock_zone
-                && (self.chrome.chrome_visible || self.chrome.cursor_visible)
-                && !self.chrome.hide_armed
+                && self.pointer_in_dock_reveal_zone(ev.position, vp, t);
+            if in_dock_zone && (!self.is_fullscreen() || wake_chrome || self.chrome.chrome_visible)
             {
-                self.arm_chrome_hide(cx);
+                self.reveal_dock(cx);
+            } else {
+                if !in_dock_zone && self.chrome.chrome_visible && !self.dock_held_by_interaction() {
+                    self.hide_dock_immediately(cx);
+                }
+                if self.is_fullscreen() {
+                    if wake_chrome || in_hot {
+                        self.wake_cursor(cx);
+                    } else if self.chrome.cursor_visible && !self.chrome.hide_armed {
+                        self.arm_chrome_hide(cx);
+                    }
+                }
             }
         }
     }
@@ -585,9 +650,9 @@ impl WindowShell {
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }
-        if self.chrome.scrub.dragging_volume {
-            self.chrome.scrub.dragging_volume = false;
-            self.touch_dock_if_visible(cx);
+        let volume_released = std::mem::take(&mut self.chrome.scrub.dragging_volume);
+        if volume_released {
+            self.wake_cursor(cx);
             self.notify_ui(cx);
         }
         self.finish_scrollbar_drag(cx);
@@ -595,7 +660,21 @@ impl WindowShell {
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }
+        let seek_released = self.chrome.scrub.seeking;
         self.finish_seek(ev.position.x, cx);
+        if volume_released || seek_released || self.hover_bottom_bar_visible() {
+            let vp = window.viewport_size();
+            if ev.position.x >= px(0.)
+                && ev.position.y >= px(0.)
+                && ev.position.x <= vp.width
+                && ev.position.y <= vp.height
+            {
+                self.chrome.mouse_pos = Some(ev.position);
+            } else {
+                self.chrome.mouse_pos = None;
+            }
+            self.reconcile_hover_bottom_bars(window, cx);
+        }
     }
 
     fn finish_seek(&mut self, x: Pixels, cx: &mut Context<Self>) {

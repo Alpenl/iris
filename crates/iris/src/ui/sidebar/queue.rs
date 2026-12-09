@@ -648,7 +648,7 @@ pub(super) fn render_sidebar_queue(
             let list = uniform_list(
                 "sidebar-queue-scroll",
                 item_count,
-                cx.processor(|win: &mut IrisWindow, range: Range<usize>, _, cx| {
+                cx.processor(|win: &mut IrisWindow, range: Range<usize>, window, cx| {
                     let model = win.model.clone();
                     let m = model.read(cx);
                     let loc = m.ui_locale();
@@ -660,10 +660,16 @@ pub(super) fn render_sidebar_queue(
                     } else {
                         None
                     };
+                    let density = m.settings().sidebar_row_density;
                     let t = ThemeTokens::of(cx);
-                    range
+                    let mut missing_thumbs: Vec<MediaUri> = Vec::new();
+                    let elements: Vec<_> = range
                         .filter_map(|ix| {
                             let item = m.catalog().queue().get(ix)?;
+                            let thumbnail = m.cached_plugin_thumbnail(&item.uri);
+                            if thumbnail.is_none() && m.needs_plugin_thumbnail(&item.uri) {
+                                missing_thumbs.push(item.uri.clone());
+                            }
                             let is_current = cur_uri.as_ref() == Some(&item.uri);
                             let is_hovered = hovered_ix == Some(ix);
                             let badge: Option<SharedString> = match &item.uri {
@@ -766,7 +772,7 @@ pub(super) fn render_sidebar_queue(
                                 media_row(
                                     ("q-row", ix),
                                     MediaRowSpec {
-                                        thumbnail: None,
+                                        thumbnail,
                                         kind: item.kind,
                                         title: item.title.clone().into(),
                                         meta: if is_hovered { None } else { badge },
@@ -775,6 +781,7 @@ pub(super) fn render_sidebar_queue(
                                         is_live: false,
                                         progress: m.catalog().store().progress_ratio(&item.uri),
                                         trailing,
+                                        density,
                                     },
                                     t,
                                     cx,
@@ -837,7 +844,16 @@ pub(super) fn render_sidebar_queue(
                                 )),
                             )
                         })
-                        .collect()
+                        .collect();
+                    if !missing_thumbs.is_empty() {
+                        let weak = win.model.downgrade();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.request_plugin_thumbnails(missing_thumbs, cx);
+                            });
+                        });
+                    }
+                    elements
                 }),
             )
             .track_scroll(queue_scroll)

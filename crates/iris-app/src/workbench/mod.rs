@@ -20,12 +20,15 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, S
 
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
-pub use settings_ops::apply_appearance_reset_defaults;
+pub use settings_ops::{
+    SidebarWidthParams, apply_appearance_reset_defaults, compute_auto_sidebar_width,
+    max_sidebar_width, resolve_responsive_sidebar_width,
+};
 pub use shortcuts::ShortcutRecordOutcome;
 pub use window_fit::{
-    FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
-    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
-    effective_video_display_size, fit_video_viewport_size,
+    FIT_ASPECT_DEADBAND, FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
+    aspect_within_deadband, compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
+    constrain_aspect_resize_rect, effective_video_display_size, fit_video_viewport_size,
 };
 
 /// Domain change summary emitted by workbench settings and keymap commands.

@@ -45,7 +45,7 @@ pub const MIN_FULLSCREEN_HIDE_MS: u64 = 1000;
 pub const MAX_FULLSCREEN_HIDE_MS: u64 = 10_000;
 
 pub const DEFAULT_DIRECTORY_WIDTH: f32 = 288.;
-pub const MIN_DIRECTORY_WIDTH: f32 = 220.;
+pub const MIN_DIRECTORY_WIDTH: f32 = 216.;
 pub const MAX_DIRECTORY_WIDTH: f32 = 520.;
 
 pub const DEFAULT_UI_FONT_SCALE: f32 = 1.0;
@@ -73,7 +73,7 @@ pub enum ChromeStylePreference {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FitWindowToVideoPreference {
-    /// Follows the active layout preset or plugin theme shell (`Minimal` enables by default).
+    /// Follows the active layout preset or plugin theme shell (off by default on built-in shells).
     #[default]
     Auto,
     /// Always fit windowed playback to the video's display aspect ratio.
@@ -99,6 +99,38 @@ pub enum Side {
     #[default]
     Left,
     Right,
+}
+
+/// Row density for sidebar media/file lists (`comfortable` = 2x large-cover rows, `compact` = 1x).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarRowDensity {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+impl SidebarRowDensity {
+    /// Multiplier applied to base `ThemeTokens.row_h` for sidebar list rows (`1.0` or `2.0`).
+    pub const fn row_height_multiplier(self) -> f32 {
+        match self {
+            Self::Compact => 1.0,
+            Self::Comfortable => 2.0,
+        }
+    }
+
+    /// Returns `true` when 2x large-cover sidebar rows are enabled.
+    pub const fn is_comfortable(self) -> bool {
+        matches!(self, Self::Comfortable)
+    }
+
+    /// Toggles between [`Self::Comfortable`] (2x) and [`Self::Compact`] (1x).
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Compact => Self::Comfortable,
+            Self::Comfortable => Self::Compact,
+        }
+    }
 }
 
 /// What happens when a video reaches its end.
@@ -412,6 +444,16 @@ pub(super) trait ConfEnum: Copy + PartialEq + 'static {
 
 impl ConfEnum for Side {
     const NAMES: &'static [(&'static str, Self)] = &[("left", Side::Left), ("right", Side::Right)];
+}
+
+impl ConfEnum for SidebarRowDensity {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("comfortable", SidebarRowDensity::Comfortable),
+        ("expanded", SidebarRowDensity::Comfortable),
+        ("large", SidebarRowDensity::Comfortable),
+        ("compact", SidebarRowDensity::Compact),
+        ("standard", SidebarRowDensity::Compact),
+    ];
 }
 
 impl ConfEnum for OnEof {

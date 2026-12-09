@@ -36,6 +36,7 @@ pub(super) fn build_av_tokens(
     style: ResolvedChromeStyle,
     vis: DockVisibility,
     t: ThemeTokens,
+    window: &Window,
     cx: &App,
 ) -> Vec<DockToken<AnyElement>> {
     let m = model.read(cx);
@@ -93,11 +94,7 @@ pub(super) fn build_av_tokens(
     }
 
     let pres = m.shell_presentation();
-    if !super::super::dock_uses_floating_timeline(
-        style,
-        pres.dock_floating,
-        pres.floating_dock.capsule,
-    ) {
+    if !super::super::dock_uses_floating_timeline(style, pres.dock_floating) {
         toks.push(DockToken::Item(render_time_readout(
             model,
             m,
@@ -177,7 +174,7 @@ pub(super) fn build_av_tokens(
     toks.push(DockToken::Spacer);
 
     if vis.show_plugin_status
-        && let Some(status_el) = render_plugin_status_slot(model, cx)
+        && let Some(status_el) = render_plugin_status_slot(model, vis.compact, window, cx)
     {
         toks.push(DockToken::Item(status_el.into_any_element()));
         toks.push(DockToken::Separator);
@@ -287,7 +284,7 @@ pub(super) fn build_av_tokens(
     }
 
     if vis.show_plugin_toolbar
-        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, cx)
+        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, window, cx)
     {
         toks.push(DockToken::Separator);
         toks.push(DockToken::Item(tb.into_any_element()));
@@ -362,7 +359,7 @@ pub(super) fn build_photo_tokens(
             .whitespace_nowrap()
             .px(px(if vis.compact { 4. } else { 6. }))
             .font_family(ThemeFonts::of(cx).mono)
-            .text_size(t.text_md)
+            .text_size(t.text_sm)
             .when_some(counter_tip, |d, text| d.tooltip(tip(text, None)))
             .child(div().text_color(t.text).child(pos_str))
             .child(div().text_color(t.text_faint).child("/"))
@@ -376,7 +373,7 @@ pub(super) fn build_photo_tokens(
     toks.push(DockToken::Spacer);
 
     if vis.show_plugin_status
-        && let Some(status_el) = render_plugin_status_slot(model, cx)
+        && let Some(status_el) = render_plugin_status_slot(model, vis.compact, window, cx)
     {
         toks.push(DockToken::Item(status_el.into_any_element()));
         toks.push(DockToken::Separator);
@@ -419,7 +416,7 @@ pub(super) fn build_photo_tokens(
             }))
     };
     let mono_font = ThemeFonts::of(cx).mono;
-    let zoom_pct_min_w = (f32::from(t.text_md) * 3.8 + 4.).ceil().max(48.);
+    let zoom_pct_min_w = (f32::from(t.text_sm) * 3.8 + 4.).ceil().max(44.);
     toks.push(DockToken::Item(
         hstack(if vis.compact { 1. } else { 2. })
             .flex_none()
@@ -434,7 +431,7 @@ pub(super) fn build_photo_tokens(
                         .justify_center()
                         .whitespace_nowrap()
                         .font_family(mono_font)
-                        .text_size(t.text_md)
+                        .text_size(t.text_sm)
                         .text_color(t.text_dim)
                         .child(pct_str),
                 )
@@ -542,7 +539,7 @@ pub(super) fn build_photo_tokens(
     }
 
     if vis.show_plugin_toolbar
-        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, cx)
+        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, window, cx)
     {
         toks.push(DockToken::Separator);
         toks.push(DockToken::Item(tb.into_any_element()));

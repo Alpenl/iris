@@ -1334,15 +1334,44 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
 
     use crate::EffectiveShellConfig;
 
-    // 1. Default Auto + no theme -> Standard preset.
+    // 1. Default Auto + no theme -> Standard preset (dock uses zero-height bottom hover overlay).
     let default_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::Auto, None);
     assert_eq!(default_cfg.chrome_style, ResolvedChromeStyle::Standard);
     assert_eq!(default_cfg.titlebar, TitlebarMode::Docked);
-    assert_eq!(default_cfg.dock, DockMode::Docked);
+    assert_eq!(default_cfg.dock, DockMode::BottomHover);
+    assert!(!default_cfg.dock_is_dual_row());
+    assert!(default_cfg.dock_is_hover_overlay());
     assert!(!default_cfg.hide_dividers);
     assert!(!default_cfg.viewport_drag_window);
     assert!(!default_cfg.fit_window_to_video);
     assert!(!default_cfg.shows_sidebar_entries());
+
+    // 1b. DualRow keeps 2-row dock layout identity while resolving to bottom hover overlay.
+    let dual_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::DualRow, None);
+    assert_eq!(dual_cfg.chrome_style, ResolvedChromeStyle::DualRow);
+    assert_eq!(dual_cfg.titlebar, TitlebarMode::Docked);
+    assert_eq!(dual_cfg.dock, DockMode::BottomHover);
+    assert!(dual_cfg.dock_is_dual_row());
+    assert!(dual_cfg.dock_is_hover_overlay());
+
+    // 1c. Floating resolves to floating auto-hide hover overlay.
+    let floating_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::Floating, None);
+    assert_eq!(floating_cfg.chrome_style, ResolvedChromeStyle::Floating);
+    assert_eq!(floating_cfg.dock, DockMode::FloatingAutoHide);
+    assert!(floating_cfg.dock_is_hover_overlay());
+
+    // 1d. Legacy plugin `shell.dock = DockMode::Docked` normalizes to hover-to-reveal BottomHover.
+    let legacy_docked_theme = UiThemeSpec {
+        shell: Some(UiShellSpec {
+            dock: Some(DockMode::Docked),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let legacy_docked_cfg =
+        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&legacy_docked_theme));
+    assert_eq!(legacy_docked_cfg.dock, DockMode::BottomHover);
+    assert!(legacy_docked_cfg.dock_is_hover_overlay());
 
     // 2. Auto + Minimal preset without shell block applies Minimal defaults.
     let minimal_theme = UiThemeSpec {
@@ -1356,7 +1385,7 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert_eq!(minimal_cfg.dock, DockMode::BottomHover);
     assert!(minimal_cfg.hide_dividers);
     assert!(minimal_cfg.viewport_drag_window);
-    assert!(minimal_cfg.fit_window_to_video);
+    assert!(!minimal_cfg.fit_window_to_video);
     assert!(minimal_cfg.shows_sidebar_entries());
     assert!(minimal_cfg.sidebar_entries_at_bottom());
 
@@ -1381,6 +1410,7 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert_eq!(custom_cfg.chrome_style, ResolvedChromeStyle::Floating);
     assert_eq!(custom_cfg.titlebar, TitlebarMode::Hidden);
     assert_eq!(custom_cfg.dock, DockMode::Hidden);
+    assert!(!custom_cfg.dock_is_hover_overlay());
     assert!(custom_cfg.hide_dividers);
     assert!(custom_cfg.fit_window_to_video);
     assert!(custom_cfg.shows_sidebar_entries());
@@ -1420,6 +1450,11 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
             .fit_window_to_video
     );
     assert!(
+        minimal_cfg
+            .with_fit_window_to_video(FitWindowToVideoPreference::On)
+            .fit_window_to_video
+    );
+    assert!(
         !minimal_cfg
             .with_fit_window_to_video(FitWindowToVideoPreference::Off)
             .fit_window_to_video
@@ -1430,7 +1465,12 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
             .fit_window_to_video
     );
     assert!(
-        minimal_cfg
+        !minimal_cfg
+            .with_fit_window_to_video(FitWindowToVideoPreference::Auto)
+            .fit_window_to_video
+    );
+    assert!(
+        custom_cfg
             .with_fit_window_to_video(FitWindowToVideoPreference::Auto)
             .fit_window_to_video
     );

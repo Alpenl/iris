@@ -37,8 +37,8 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
             .to_owned(),
         "minimal" => loc
             .pick(
-                "极简无标题栏、窗口自动贴合视频比例、收起侧栏",
-                "Frameless minimal chrome, fit window to video, sidebar hidden",
+                "隐藏标题栏 · 底部悬停控制 · 无边框沉浸视口",
+                "Hidden titlebar · bottom-hover controls · borderless viewport",
             )
             .to_owned(),
         "study" => loc

@@ -4,13 +4,129 @@
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
     AutoUpdateMode, ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
-    DEFAULT_UI_FONT_SCALE, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH,
-    MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH,
-    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor,
-    PhotoDefault, Settings, Side, SideButtonsMode, SubLang, VideoWheel, WheelAction,
+    DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, FitWindowToVideoPreference, Hwdec,
+    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE,
+    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, MouseAction,
+    OnEof, OsdAnchor, PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang,
+    VideoWheel, WheelAction,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
+
+/// Minimum logical sidebar width preserved even on narrow viewports.
+const HARD_MIN_SIDEBAR_W: f32 = 180.0;
+/// Minimum horizontal viewport span preserved for the media canvas when a docked sidebar is open.
+const MIN_DOCKED_MEDIA_W: f32 = 240.0;
+/// Maximum share of viewport width a docked sidebar may occupy.
+const MAX_DOCKED_SIDEBAR_RATIO: f32 = 0.38;
+/// Horizontal margin subtracted on narrow viewports for floating/fullscreen sidebars.
+const FLOATING_SIDEBAR_MARGIN_W: f32 = 48.0;
+/// Base responsive sidebar width ceiling at `1.0x` scale in compact mode.
+const AUTO_SIDEBAR_BASE_CEIL_W: f32 = 312.0;
+/// Extra responsive width ceiling in 2x Comfortable cover-row mode (scaled by `ui_scale`).
+const AUTO_SIDEBAR_COMFORTABLE_BONUS_W: f32 = 24.0;
+/// Proportional auto-width ratio (`20%` of `ref_width`, CSS `clamp(floor, 20vw, ceil)`).
+const AUTO_SIDEBAR_RATIO: f32 = 0.20;
+/// Session-only plugin `shell.sidebar_width` clamp range (matches [`crate::EffectiveShellConfig`]).
+const MIN_SHELL_SIDEBAR_HINT_W: f32 = 160.0;
+const MAX_SHELL_SIDEBAR_HINT_W: f32 = 640.0;
+
+/// Inputs for resolving the active sidebar width in logical pixels via
+/// [`resolve_responsive_sidebar_width`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidebarWidthParams {
+    /// Persisted manual custom width (`settings.directory_width`).
+    pub custom_width: f32,
+    /// When `true`, derive base width proportionally via [`compute_auto_sidebar_width`].
+    pub auto_width: bool,
+    /// Active sidebar list density (adds width headroom in 2x Comfortable cover mode).
+    pub density: SidebarRowDensity,
+    /// Global UI font scale (`settings.ui_font_scale`).
+    pub ui_scale: f32,
+    /// Optional session-only plugin `shell.sidebar_width` hint (`160..=640`).
+    pub shell_width_hint: Option<f32>,
+    /// Set once the user manually overrides the active session plugin hint.
+    pub shell_hint_overridden: bool,
+    /// Reference width for proportional auto sizing (live `viewport_w` normally, or a stable
+    /// screen work-area width such as `work_w * 0.85` under Fit-to-Video to avoid resize loops).
+    pub ref_width: f32,
+    /// Live window viewport width for hard safety clamping (`<= 0` skips viewport cap).
+    pub viewport_w: f32,
+    /// `true` for fullscreen floating overlay sidebar, `false` for docked sidebar.
+    pub floating: bool,
+}
+
+/// Returns the hard runtime maximum sidebar width for `viewport_w` in logical pixels.
+///
+/// - `floating`: `(viewport_w - 48.0).max(180.0)`
+/// - docked: `(viewport_w * 0.38).min(viewport_w - 240.0).max(180.0)`
+/// - non-finite or `<= 0.0` `viewport_w`: [`MAX_DIRECTORY_WIDTH`]
+pub fn max_sidebar_width(viewport_w: f32, floating: bool) -> f32 {
+    if !viewport_w.is_finite() || viewport_w <= 0.0 {
+        return MAX_DIRECTORY_WIDTH;
+    }
+    if floating {
+        (viewport_w - FLOATING_SIDEBAR_MARGIN_W).max(HARD_MIN_SIDEBAR_W)
+    } else {
+        (viewport_w * MAX_DOCKED_SIDEBAR_RATIO)
+            .min(viewport_w - MIN_DOCKED_MEDIA_W)
+            .max(HARD_MIN_SIDEBAR_W)
+    }
+}
+
+/// Computes the CSS `clamp(floor, 20vw, ceil)` automatic sidebar width for `ref_width`,
+/// `ui_scale`, and `density`, rounded to whole logical pixels.
+pub fn compute_auto_sidebar_width(
+    ref_width: f32,
+    ui_scale: f32,
+    density: SidebarRowDensity,
+) -> f32 {
+    let ref_w = if ref_width.is_finite() && ref_width > 0.0 {
+        ref_width
+    } else {
+        DEFAULT_WINDOW_SIZE.0
+    };
+    let s = if ui_scale.is_finite() {
+        ui_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    } else {
+        DEFAULT_UI_FONT_SCALE
+    };
+    let density_bonus = if density.is_comfortable() {
+        AUTO_SIDEBAR_COMFORTABLE_BONUS_W * s
+    } else {
+        0.0
+    };
+    let floor = (MIN_DIRECTORY_WIDTH * s.max(1.0)).round();
+    let ceil = (AUTO_SIDEBAR_BASE_CEIL_W * s.max(1.0) + density_bonus).round();
+    (ref_w * AUTO_SIDEBAR_RATIO).clamp(floor, ceil).round()
+}
+
+/// Resolves the final logical sidebar width with strict precedence:
+/// `active un-overridden plugin shell_width_hint > responsive auto width > manual custom width`,
+/// then clamps to [`max_sidebar_width`] whenever `viewport_w > 0.0`.
+///
+/// Keeping `ref_width` separate from `viewport_w` lets Fit-to-Video pass a stable screen
+/// work-area reference width (e.g. `work_w * 0.85`) without creating a window-resize loop.
+pub fn resolve_responsive_sidebar_width(params: SidebarWidthParams) -> f32 {
+    let base = if !params.shell_hint_overridden
+        && let Some(hint) = params.shell_width_hint.filter(|v| v.is_finite())
+    {
+        hint.clamp(MIN_SHELL_SIDEBAR_HINT_W, MAX_SHELL_SIDEBAR_HINT_W)
+    } else if params.auto_width {
+        compute_auto_sidebar_width(params.ref_width, params.ui_scale, params.density)
+    } else if params.custom_width.is_finite() {
+        params
+            .custom_width
+            .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+    } else {
+        DEFAULT_DIRECTORY_WIDTH
+    };
+    if params.viewport_w.is_finite() && params.viewport_w > 0.0 {
+        base.min(max_sidebar_width(params.viewport_w, params.floating))
+    } else {
+        base
+    }
+}
 
 /// Matches `field!(ui_font/mono_font: opt_text max 128)` byte limit in `settings.conf`.
 const MAX_FONT_NAME_BYTES: usize = 128;
@@ -107,21 +223,91 @@ impl WorkbenchController {
         Some(WorkbenchDomainChanges::layout())
     }
 
-    pub fn step_directory_width(&mut self, delta: f32) -> WorkbenchDomainChanges {
-        self.settings.directory_width =
-            (self.settings.directory_width + delta).clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
+    /// Updates persisted `settings.sidebar_row_density` (2x Comfortable vs 1x Compact).
+    pub fn set_sidebar_row_density(
+        &mut self,
+        density: SidebarRowDensity,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.sidebar_row_density == density {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.sidebar_row_density = density;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }
 
+    /// Toggles sidebar list density between 2x `Comfortable` and 1x `Compact` and persists.
+    pub fn toggle_sidebar_row_density(&mut self) -> (SidebarRowDensity, WorkbenchDomainChanges) {
+        let next = self.settings.sidebar_row_density.toggle();
+        let changes = self.set_sidebar_row_density(next);
+        (next, changes)
+    }
+
+    /// Sets a manual custom `directory_width`, disabling automatic responsive width, and persists.
+    pub fn set_directory_width(&mut self, width: f32) -> WorkbenchDomainChanges {
+        let clamped = if width.is_finite() {
+            width.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+        } else {
+            DEFAULT_DIRECTORY_WIDTH
+        };
+        if !self.settings.directory_width_auto
+            && (self.settings.directory_width - clamped).abs() <= 0.01
+        {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.directory_width = clamped;
+        self.settings.directory_width_auto = false;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    pub fn step_directory_width(&mut self, delta: f32) -> WorkbenchDomainChanges {
+        self.step_directory_width_from(self.settings.directory_width, delta)
+    }
+
+    /// Steps `directory_width` by `delta` starting from `base_width` (e.g. live responsive width),
+    /// disables automatic width, and persists.
+    pub fn step_directory_width_from(
+        &mut self,
+        base_width: f32,
+        delta: f32,
+    ) -> WorkbenchDomainChanges {
+        let base = if base_width.is_finite() {
+            base_width
+        } else {
+            self.settings.directory_width
+        };
+        let next = if delta.is_finite() {
+            (base + delta).clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+        } else {
+            base.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+        };
+        self.settings.directory_width = next;
+        self.settings.directory_width_auto = false;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Resets `directory_width` to default and re-enables automatic responsive sidebar width.
     pub fn reset_directory_width(&mut self) -> WorkbenchDomainChanges {
         self.settings.directory_width = DEFAULT_DIRECTORY_WIDTH;
+        self.settings.directory_width_auto = true;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }
 
-    /// Updates `directory_width` interactively during drag without disk I/O; call
-    /// [`Self::commit_directory_width`] on pointer release.
+    /// Re-enables automatic responsive sidebar width and persists `settings.conf`.
+    pub fn reset_directory_width_auto(&mut self) -> WorkbenchDomainChanges {
+        if self.settings.directory_width_auto {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.directory_width_auto = true;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates `directory_width` interactively during drag without disk I/O (switching out of
+    /// automatic width); call [`Self::commit_directory_width`] on pointer release.
     pub fn drag_sidebar_width(
         &mut self,
         pointer_x: f32,
@@ -135,12 +321,16 @@ impl WorkbenchController {
         } else {
             -dx
         };
-        let max = if viewport_w > 0. {
-            (viewport_w * 0.45).clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
+        let max = if viewport_w.is_finite() && viewport_w > 0. {
+            max_sidebar_width(viewport_w, false).clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
         } else {
             MAX_DIRECTORY_WIDTH
         };
-        self.settings.directory_width = (start_w + signed).clamp(MIN_DIRECTORY_WIDTH, max);
+        let next = (start_w + signed).clamp(MIN_DIRECTORY_WIDTH, max);
+        if next.is_finite() {
+            self.settings.directory_width = next;
+        }
+        self.settings.directory_width_auto = false;
         WorkbenchDomainChanges::layout()
     }
 

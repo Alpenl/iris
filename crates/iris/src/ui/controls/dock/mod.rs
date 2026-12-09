@@ -19,7 +19,7 @@ use super::super::state::PopoverKind;
 use super::super::views::model_listener;
 use super::fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
 use super::timeline::render_timeline_inline;
-use super::{anchor_wrap, dock_sep};
+use super::{anchor_wrap, dock_row_pad_x, dock_sep};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -48,9 +48,9 @@ impl DockSlotOccupancy {
     /// immediately reduces reclaimed width, and `Kind::Photo` never claims stream-variant credit.
     pub(in crate::ui) fn reclaimed_width_for_kind(self, kind: Kind) -> f32 {
         let free_tb =
-            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 16.0;
+            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
         let free_status =
-            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 12.0;
+            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 32.0;
         let free_variant = if kind != Kind::Photo && !self.has_stream_variant {
             18.0
         } else {
@@ -211,9 +211,9 @@ impl DockVisibility {
             ),
         };
         // Keep compact spacing/readout tied to true geometric width so `HH:MM:SS` docks stay
-        // unclipped across the non-compact transition, while reclaiming unused plugin/variant
-        // slot budget (`w`) for secondary media controls.
-        let compact = raw_w < 680. || floating;
+        // unclipped across the non-compact transition while wide `Floating` capsules keep
+        // normal spacing and volume readout, and reclaim unused plugin/variant budget (`w`).
+        let compact = raw_w < 680.;
         let w = if raw_w >= 460. {
             raw_w + slots.reclaimed_width_for_kind(kind)
         } else {
@@ -405,21 +405,63 @@ fn materialize_tokens(
         .collect()
 }
 
-/// Renders row 0 for `Floating` Video/Audio capsule: elapsed + Pill timeline + total/remaining.
+/// Format-aware monospace minimum width (`MM:SS`, `H:MM:SS`, `HH:MM:SS`, optionally prefixed with `-`)
+/// so toggling remaining time or crossing digit boundaries (`9:59 -> 10:00`) never jitters adjacent
+/// buttons or timeline endpoints.
+pub(super) fn timestamp_min_w(
+    duration: f64,
+    time_pos: f64,
+    include_minus: bool,
+    pad_x: f32,
+    text_size: f32,
+) -> f32 {
+    let dur = if duration.is_finite() {
+        duration.max(0.)
+    } else {
+        0.
+    };
+    let pos = if time_pos.is_finite() {
+        time_pos.max(0.)
+    } else {
+        0.
+    };
+    let max_sec = dur.max(pos);
+    let base_chars = if max_sec >= 36_000.0 {
+        8.0
+    } else if max_sec >= 3_600.0 {
+        7.0
+    } else {
+        5.0
+    };
+    let chars = base_chars + if include_minus { 1.0 } else { 0.0 };
+    let font_px = if text_size.is_finite() && text_size > 0. {
+        text_size
+    } else {
+        11.0
+    };
+    let pad = if pad_x.is_finite() { pad_x.max(0.) } else { 0. };
+    (chars * font_px * 0.64 + pad * 2.0).ceil()
+}
+
+/// Renders row 0 for hover-overlay Video/Audio docks: elapsed + integrated timeline + total/remaining.
 pub(super) fn render_floating_timeline_row(
     model: &Entity<WindowShell>,
+    compact: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let m = model.read(cx);
     let state = m.playback_view().state();
     let mono_font = ThemeFonts::of(cx).mono;
-    let row_h = (18. * t.ui_scale).round().max(18.);
+    let pad_x = dock_row_pad_x(compact);
+    let row_h = (20. * t.ui_scale).round().max(20.);
     if state.is_live {
         return div()
+            .flex_none()
             .w_full()
             .h(px(row_h))
-            .px(px(10.))
+            .pt(px(2.))
+            .px(px(pad_x))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -428,7 +470,7 @@ pub(super) fn render_floating_timeline_row(
                     .flex_none()
                     .whitespace_nowrap()
                     .font_family(mono_font)
-                    .text_size(t.text_xs)
+                    .text_size(t.text_sm)
                     .text_color(t.accent)
                     .child("● LIVE"),
             )
@@ -446,20 +488,26 @@ pub(super) fn render_floating_timeline_row(
     } else {
         "--:--".into()
     };
+    let font_px = f32::from(t.text_sm);
+    let left_min_w = timestamp_min_w(state.duration, state.time_pos, false, 0., font_px);
+    let right_min_w = timestamp_min_w(state.duration, state.time_pos, true, 2., font_px);
     let loc = m.ui_locale();
     div()
+        .flex_none()
         .w_full()
         .h(px(row_h))
-        .px(px(10.))
+        .pt(px(2.))
+        .px(px(pad_x))
         .flex()
         .items_center()
         .gap(px(8.))
         .child(
             div()
                 .flex_none()
+                .min_w(px(left_min_w))
                 .whitespace_nowrap()
                 .font_family(mono_font.clone())
-                .text_size(t.text_xs)
+                .text_size(t.text_sm)
                 .text_color(t.text)
                 .child(elapsed),
         )
@@ -468,13 +516,17 @@ pub(super) fn render_floating_timeline_row(
             div()
                 .id("float-time-right")
                 .flex_none()
+                .min_w(px(right_min_w))
+                .flex()
+                .items_center()
+                .justify_end()
                 .whitespace_nowrap()
                 .px(px(2.))
                 .rounded(t.radius_sm)
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover).text_color(t.text))
                 .font_family(mono_font)
-                .text_size(t.text_xs)
+                .text_size(t.text_sm)
                 .text_color(t.text_dim)
                 .tooltip(tip(
                     loc.pick("点击切换剩余 / 总时长", "Toggle Remaining / Total"),
@@ -501,7 +553,7 @@ pub(super) fn render_dock_controls_row(
 ) -> Vec<AnyElement> {
     let t = ThemeTokens::of(cx);
     let tokens = match kind {
-        Kind::Video | Kind::Audio => rows::build_av_tokens(model, kind, style, vis, t, cx),
+        Kind::Video | Kind::Audio => rows::build_av_tokens(model, kind, style, vis, t, window, cx),
         Kind::Photo => rows::build_photo_tokens(model, vis, t, window, cx),
     };
     materialize_tokens(tokens, vis.compact, hide_dividers, t)
@@ -541,6 +593,9 @@ pub(super) fn render_time_readout(
     } else {
         "--:--".into()
     };
+    let font_px = f32::from(t.text_sm);
+    let left_min_w = timestamp_min_w(state.duration, state.time_pos, false, 0., font_px);
+    let right_min_w = timestamp_min_w(state.duration, state.time_pos, true, 0., font_px);
     div()
         .id("time-readout")
         .h(t.control_h_md)
@@ -568,6 +623,10 @@ pub(super) fn render_time_readout(
         .child(
             div()
                 .flex_none()
+                .min_w(px(left_min_w))
+                .flex()
+                .items_center()
+                .when(show_total, |d| d.justify_end())
                 .whitespace_nowrap()
                 .text_color(t.text)
                 .child(elapsed),
@@ -583,6 +642,7 @@ pub(super) fn render_time_readout(
             .child(
                 div()
                     .flex_none()
+                    .min_w(px(right_min_w))
                     .whitespace_nowrap()
                     .text_color(t.text_dim)
                     .child(total),
@@ -737,4 +797,36 @@ pub(super) fn render_fullscreen_button(
         this.toggle_fullscreen(&ToggleFullscreen, w, cx);
     }))
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_min_w;
+
+    #[test]
+    fn timestamp_min_w_scales_by_duration_format_minus_sign_and_font_size() {
+        // MM:SS (5 chars) at 11px mono -> 36px; crossing 9:59 -> 10:00 stays constant.
+        let short_a = timestamp_min_w(600., 599., false, 0., 11.);
+        let short_b = timestamp_min_w(600., 600., false, 0., 11.);
+        assert_eq!(short_a, 36.0);
+        assert_eq!(short_a, short_b);
+
+        // Remaining-time reservation adds one monospace glyph width (and symmetric padding).
+        let short_minus = timestamp_min_w(600., 120., true, 2., 11.);
+        assert!(short_minus > short_a);
+        assert_eq!(short_minus, 47.0);
+
+        // Hour-long media reserves H:MM:SS upfront even while elapsed is still 00:05.
+        let hour_start = timestamp_min_w(7200., 5., false, 0., 11.);
+        let hour_mid = timestamp_min_w(7200., 3605., false, 0., 11.);
+        assert_eq!(hour_start, hour_mid);
+        assert_eq!(hour_start, 50.0);
+
+        // 10+ hour streams reserve HH:MM:SS cleanly, and non-finite inputs stay finite.
+        assert!(timestamp_min_w(40_000., 0., false, 0., 11.) > hour_start);
+        assert_eq!(
+            timestamp_min_w(f64::NAN, f64::INFINITY, false, f32::NAN, f32::NAN),
+            36.0
+        );
+    }
 }

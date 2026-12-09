@@ -13,8 +13,7 @@ use gpui::{
 use iris_app::{PluginThemeOption, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, ResolvedChromeStyle,
-    Settings,
+    ChromeStylePreference, DEFAULT_UI_FONT_SCALE, ResolvedChromeStyle, Settings,
 };
 
 use super::super::WindowShell;
@@ -405,7 +404,12 @@ fn render_layout_overlays_page(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let dir_w = s.directory_width;
+    let eff_w = model.read(cx).effective_sidebar_width();
+    let width_display = if s.directory_width_auto {
+        format!("{} ({eff_w:.0} px)", s_str::sidebar_width_auto_label(loc))
+    } else {
+        format!("{:.0} px", s.directory_width)
+    };
     vstack(14.)
         .w_full()
         .child(setting_row(
@@ -439,23 +443,43 @@ fn render_layout_overlays_page(
             s_str::sidebar_width_hint(loc),
             stepper_for(
                 "set-dir-width",
-                format!("{dir_w:.0} px"),
-                (dir_w - DEFAULT_DIRECTORY_WIDTH).abs() > 1.,
+                width_display,
+                !s.directory_width_auto,
                 loc,
                 t,
                 cx,
                 workbench_listener(model, |this| {
+                    let cur = this.effective_sidebar_width();
                     this.chrome.sidebar_width_hint_overridden = true;
-                    this.app.workbench_mut().step_directory_width(-20.)
+                    this.app
+                        .workbench_mut()
+                        .step_directory_width_from(cur, -20.)
                 }),
                 workbench_listener(model, |this| {
+                    let cur = this.effective_sidebar_width();
                     this.chrome.sidebar_width_hint_overridden = true;
-                    this.app.workbench_mut().step_directory_width(20.)
+                    this.app.workbench_mut().step_directory_width_from(cur, 20.)
                 }),
                 workbench_listener(model, |this| {
-                    this.chrome.sidebar_width_hint_overridden = true;
-                    this.app.workbench_mut().reset_directory_width()
+                    this.chrome.sidebar_width_hint_overridden = false;
+                    this.app.workbench_mut().reset_directory_width_auto()
                 }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            s_str::sidebar_row_density_title(loc),
+            s_str::sidebar_row_density_hint(loc),
+            segmented(
+                "set-sidebar-row-density",
+                &s_str::sidebar_row_density_options(loc),
+                s.sidebar_row_density,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_sidebar_row_density(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
             ),
             t,
         ))

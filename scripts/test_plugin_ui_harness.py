@@ -57,7 +57,7 @@ def _make_snapshot(**overrides) -> dict:
             "titlebar_mode": "docked",
             "titlebar_hidden": False,
             "titlebar_visible": True,
-            "dock_mode": "docked",
+            "dock_mode": "bottom_hover",
             "hide_dividers": False,
             "sidebar_entries": "auto",
             "sidebar_entries_visible": False,
@@ -633,6 +633,39 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             [],
         )
 
+        # Floating overlay_hover at bottom dock hides titlebar and omits dock sidebar_toggle cleanly.
+        floating_dock = _make_snapshot(
+            chrome_style_pref="floating",
+            effective_chrome_style="floating",
+            dock_visible=True,
+            shell={
+                "minimal": False,
+                "titlebar_mode": "overlay_hover",
+                "titlebar_hidden": True,
+                "titlebar_visible": False,
+                "dock_mode": "floating_auto_hide",
+                "viewport_drag_window": True,
+            },
+            bounds={
+                "settings": None,
+                "sidebar_toggle": None,
+                "dock": {"x": 340.0, "y": 836.0, "w": 760.0, "h": 56.0},
+                "more_menu": {"x": 1064.0, "y": 860.0, "w": 28.0, "h": 28.0},
+                "app_menu": None,
+            },
+        )
+        self.assertEqual(
+            harness.validate_ui_snapshot(
+                floating_dock,
+                expect_dock_visible=True,
+                expected_effective_chrome_style="floating",
+                expected_titlebar_mode="overlay_hover",
+                expect_titlebar_hidden=True,
+                expected_dock_mode="floating_auto_hide",
+            ),
+            [],
+        )
+
         # Missing settings anchor when sidebar entry strip is visible must fail.
         missing_settings = copy.deepcopy(slate_open)
         missing_settings["bounds"]["settings"] = None
@@ -935,6 +968,7 @@ state = {{
     "watch_stats": False,
     "hovered": False,
     "bottom_hovered": False,
+    "sidebar_bottom_hovered": False,
     "overlay_nodes": 0,
     "timed_cues": 0,
     "storm": os.environ.get("MOCK_IRIS_STORM") == "1",
@@ -969,7 +1003,7 @@ def effective_shell():
         cfg = {{
             "minimal": False,
             "titlebar_mode": "docked",
-            "dock_mode": "docked",
+            "dock_mode": "bottom_hover",
             "hide_dividers": False,
             "sidebar_entries": "auto",
             "viewport_drag_window": False,
@@ -1078,6 +1112,8 @@ while True:
                 emit("[iris/control] key secondary-alt-shift-r handled=true")
             elif arg == "tab":
                 state["dir_open"] = not state["dir_open"]
+                if not state["dir_open"]:
+                    state["sidebar_bottom_hovered"] = False
                 state["renders"] += 1
                 emit("[iris/control] key tab handled=true")
             else:
@@ -1094,12 +1130,15 @@ while True:
             state["pref"] = arg
             state["hovered"] = False
             state["bottom_hovered"] = False
+            state["sidebar_bottom_hovered"] = False
             state["renders"] += 1
             emit(f"[iris/control] set_chrome_style {{arg}} ok")
         elif cmd == "move":
             x, y = [float(v) for v in arg.split()]
             state["hovered"] = y <= 44.0
-            state["bottom_hovered"] = y >= (state["h"] - 48.0)
+            in_bottom = y >= (state["h"] - 48.0)
+            state["bottom_hovered"] = in_bottom and (not state["dir_open"] or x >= 280.0)
+            state["sidebar_bottom_hovered"] = state["dir_open"] and in_bottom and x < 280.0
             emit(f"[iris/control] move {{x}} {{y}}")
         elif cmd == "snap":
             bg = THEMES[state["theme_id"]][1]["window_bg"].lstrip("#")
@@ -1116,10 +1155,18 @@ while True:
             sh = effective_shell()
             w, h = state["w"], state["h"]
             sb_w = 280.0
-            dock_vis = state["media"] is not None and (sh["dock_mode"] != "bottom_hover" or state["bottom_hovered"])
+            dock_vis = state["media"] is not None and (
+                sh["dock_mode"] not in ("bottom_hover", "floating_auto_hide") or state["bottom_hovered"]
+            )
             title_vis = (sh["titlebar_mode"] == "docked") or (sh["titlebar_mode"] == "overlay_hover" and (state["hovered"] or state["dir_open"]))
             title_hidden = not title_vis
-            sb_entries_vis = state["dir_open"] and (sh["sidebar_entries"] in ("top", "bottom") or (sh["sidebar_entries"] == "auto" and sh["titlebar_mode"] == "hidden"))
+            sb_entries_bottom = sh["sidebar_entries"] == "bottom" or (
+                sh["sidebar_entries"] == "auto" and sh["titlebar_mode"] == "hidden"
+            )
+            sb_entries_vis = state["dir_open"] and (
+                sh["sidebar_entries"] == "top"
+                or (sb_entries_bottom and state["sidebar_bottom_hovered"])
+            )
             dock_h = 68.0 if eff == "dual_row" else (36.0 if eff == "minimal" else 44.0)
             dock_x = sb_w if state["dir_open"] else 0.0
             dock_w = max(0.0, w - dock_x)
@@ -1132,7 +1179,11 @@ while True:
                 app_menu_b = None
             else:
                 settings_b = ({{"x": sb_w - 34.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
-                sidebar_b = ({{"x": dock_x + 10.0, "y": h - dock_h + 4.0, "w": 28.0, "h": 28.0}} if dock_vis else None)
+                sidebar_b = (
+                    {{"x": dock_x + 10.0, "y": h - dock_h + 4.0, "w": 28.0, "h": 28.0}}
+                    if dock_vis and sh["titlebar_mode"] == "hidden"
+                    else None
+                )
                 app_menu_b = ({{"x": 6.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
             loaded = active_plugin_theme_loaded()
             if state["theme_id"] in BUILTINS:

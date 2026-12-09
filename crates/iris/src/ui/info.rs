@@ -166,7 +166,7 @@ pub(super) fn render_info_overlay(
     let pres = m.shell_presentation();
     let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
     let sidebar_w = if !fullscreen && m.settings().directory_open {
-        m.effective_sidebar_width()
+        m.effective_sidebar_width_for(f32::from(vp.width), false)
     } else {
         0.
     };

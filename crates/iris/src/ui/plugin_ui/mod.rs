@@ -16,8 +16,7 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, ParentElement, RenderImage, Rgba, SharedString,
     StatefulInteractiveElement, Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
 };
-use iris_api::{DockMode, RemoteResource, SidebarPanel, StatusBadge};
-use iris_core::settings::ResolvedChromeStyle;
+use iris_api::{RemoteResource, SidebarPanel, StatusBadge};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
@@ -449,6 +448,21 @@ fn convert_svg_render_image_to_bgra(raw: &RenderImage) -> Option<(Arc<RenderImag
     Some((img, expected_len))
 }
 
+/// Scale-aware maximum label width for a plugin status badge (`110px` compact / `136px` regular)
+/// so wide plugin badges never crowd host transport controls or clip `More`/`Fullscreen`.
+fn status_badge_label_max_w(compact: bool, ui_scale: f32) -> f32 {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(
+            iris_core::settings::MIN_UI_FONT_SCALE,
+            iris_core::settings::MAX_UI_FONT_SCALE,
+        )
+    } else {
+        1.0
+    };
+    let base = if compact { 110. } else { 136. };
+    (base * scale).round()
+}
+
 /// Width-responsive visible status badge budget (`2..=6`) for a 1.0×-normalized dock width.
 pub(in crate::ui) fn visible_status_badge_limit(norm_width: f32) -> usize {
     let w = if norm_width.is_finite() {
@@ -689,27 +703,17 @@ impl WindowShell {
                     .geometry
                     .last_window_size()
                     .map_or(960., |(w, _)| w);
-                let base = if !self.is_fullscreen() && self.settings().directory_open {
-                    (total - self.settings().directory_width).max(0.)
-                } else {
-                    total
-                };
                 let shell = self.effective_shell_config();
-                match shell.dock {
-                    DockMode::FloatingAutoHide | DockMode::BottomHover => {
-                        let margin = shell.dock_margin.unwrap_or(12.);
-                        let inner = (base - margin * 2.).max(0.);
-                        match shell.floating_dock_max_width {
-                            Some(max_w) if max_w <= 0. => inner,
-                            Some(max_w) => inner.min(max_w),
-                            None if shell.chrome_style == ResolvedChromeStyle::Floating => {
-                                inner.min(760.)
-                            }
-                            None => inner,
-                        }
-                    }
-                    DockMode::Docked | DockMode::Hidden => base,
-                }
+                let floating_geom = super::chrome::resolve_floating_dock_geometry(shell);
+                let dock_floating = self.is_fullscreen() || shell.dock_is_hover_overlay();
+                super::chrome::compute_dock_available_width(
+                    total,
+                    self.is_fullscreen(),
+                    self.settings().directory_open,
+                    self.effective_sidebar_width_for(total, self.is_fullscreen()),
+                    dock_floating,
+                    floating_geom,
+                )
             });
         let scale = self.settings().ui_font_scale;
         let scale = if scale.is_finite() {
@@ -730,6 +734,8 @@ impl WindowShell {
 
 pub(in crate::ui) fn render_plugin_status_slot(
     model: &Entity<WindowShell>,
+    compact: bool,
+    window: &Window,
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
@@ -747,7 +753,8 @@ pub(in crate::ui) fn render_plugin_status_slot(
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
     let total = badges.len();
-    let limit = visible_status_badge_limit(m.plugin_slot_norm_width(None));
+    let limit = visible_status_badge_limit(m.plugin_slot_norm_width(Some(window)));
+    let label_max_w = status_badge_label_max_w(compact, t.ui_scale);
     let overflow_count = total.saturating_sub(limit);
     if overflow_count == 0 {
         m.plugin_ui.status_overflow_anchor.set(None);
@@ -772,7 +779,6 @@ pub(in crate::ui) fn render_plugin_status_slot(
             .flex()
             .items_center()
             .gap(px(4.))
-            .pr(px(4.))
             .children(visible.map(|(pid, badge)| {
                 let action = badge.action_id.clone();
                 let label = badge.text.clone();
@@ -798,12 +804,12 @@ pub(in crate::ui) fn render_plugin_status_slot(
                 div()
                     .id(status_id)
                     .flex_none()
-                    .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
+                    .h(t.control_h_sm)
                     .px(px(7.))
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .rounded(t.radius_md)
+                    .rounded(t.radius_sm)
                     .bg(t.panel)
                     .border_1()
                     .border_color(border_col)
@@ -821,18 +827,18 @@ pub(in crate::ui) fn render_plugin_status_slot(
                             }))
                     })
                     .when_some(dot_col, |d, col| {
-                        d.child(div().flex_none().size(px(5.)).bg(col))
+                        d.child(div().flex_none().size(px(5.)).rounded_full().bg(col))
                     })
-                    .child(ellipsis_text(label).max_w(px((160. * t.ui_scale).round())))
+                    .child(ellipsis_text(label).max_w(px(label_max_w)))
             }))
             .when_some(overflow_tip, |d, tip_str| {
                 let btn = div()
                     .id(("plugin-st-overflow", usize::from(pop_open)))
-                    .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
+                    .h(t.control_h_sm)
                     .px(px(6.))
                     .flex()
                     .items_center()
-                    .rounded(t.radius_md)
+                    .rounded(t.radius_sm)
                     .cursor_pointer()
                     .bg(if pop_open { t.selected } else { t.panel })
                     .border_1()
@@ -1183,7 +1189,8 @@ mod tests {
     use super::{
         InlineSvgCache, InlineSvgLookup, MAX_INLINE_SVG_GLOBAL, MAX_INLINE_SVG_PER_PLUGIN,
         MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, premul_rgba_to_straight_bgra,
-        resolve_modal_dimensions, visible_status_badge_limit, visible_toolbar_limit,
+        resolve_modal_dimensions, status_badge_label_max_w, visible_status_badge_limit,
+        visible_toolbar_limit,
     };
 
     fn dummy_img(w: u32, h: u32) -> Arc<RenderImage> {
@@ -1303,6 +1310,10 @@ mod tests {
         assert_eq!(visible_toolbar_limit(1119.9), 8);
         assert_eq!(visible_toolbar_limit(1120.), 12);
         assert_eq!(visible_toolbar_limit(1920.), 12);
+        assert_eq!(status_badge_label_max_w(true, 1.0), 110.);
+        assert_eq!(status_badge_label_max_w(false, 1.0), 136.);
+        assert_eq!(status_badge_label_max_w(true, 1.35), 149.);
+        assert_eq!(status_badge_label_max_w(false, f32::NAN), 136.);
     }
 
     #[test]

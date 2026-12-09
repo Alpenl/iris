@@ -251,7 +251,7 @@ pub(super) fn render_minimal_window_controls(
     let dir_open = m.settings().directory_open;
     let dir_side = m.settings().directory_side;
     let vw = f32::from(window.viewport_size().width);
-    let sidebar_w = m.effective_sidebar_width().min((vw - 220.).max(180.));
+    let sidebar_w = m.effective_sidebar_width_for(vw, false);
     let backdrop = resolve_minimal_controls_backdrop(
         platform::IS_MACOS,
         dir_open,
@@ -356,6 +356,7 @@ impl WindowShell {
             self.focus.focus(window);
         } else {
             self.overlays.close_menus();
+            self.reconcile_hover_bottom_bars(window, cx);
         }
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
@@ -369,6 +370,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_app_menu();
+        self.reconcile_hover_bottom_bars(window, cx);
         match action {
             AppMenuAction::OpenFile => {
                 self.open_file(&OpenFile, window, cx);
@@ -420,6 +422,7 @@ impl WindowShell {
         match key {
             "escape" => {
                 self.overlays.close_app_menu();
+                self.reconcile_hover_bottom_bars(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
                 true
@@ -577,8 +580,9 @@ pub(super) fn render_app_menu(
         .inset_0()
         .on_mouse_down(
             MouseButton::Left,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.overlays.close_app_menu();
+                this.reconcile_hover_bottom_bars(window, cx);
                 cx.stop_propagation();
                 this.wake_cursor(cx);
                 this.notify_ui(cx);
@@ -586,8 +590,9 @@ pub(super) fn render_app_menu(
         )
         .on_mouse_down(
             MouseButton::Right,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.overlays.close_app_menu();
+                this.reconcile_hover_bottom_bars(window, cx);
                 cx.stop_propagation();
                 this.wake_cursor(cx);
                 this.notify_ui(cx);

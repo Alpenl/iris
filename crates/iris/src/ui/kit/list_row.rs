@@ -7,8 +7,9 @@ use gpui::{
     UniformListScrollHandle, Window, div, point, prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
+use iris_core::settings::SidebarRowDensity;
 
-use super::{badge_pill, ellipsis_text, icon};
+use super::{badge_pill, ellipsis_text, ellipsis_text_lines, icon};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -150,28 +151,49 @@ pub(in crate::ui) fn select_row(
         )
 }
 
-/// Renders a parent (`..`) or child folder row at `t.row_h`.
+/// Computes the uniform sidebar row height in logical pixels for the active `density`,
+/// scaling sidebar lists without mutating global [`ThemeTokens::row_h`].
+pub(in crate::ui) fn sidebar_row_height(t: ThemeTokens, density: SidebarRowDensity) -> f32 {
+    (f32::from(t.row_h) * density.row_height_multiplier()).round()
+}
+
+/// Cover thumbnail `(width, height)` in logical pixels for 2x `Comfortable` media rows (16:9).
+pub(in crate::ui) fn comfortable_cover_size(row_h: f32) -> (f32, f32) {
+    let thumb_h = (row_h - 12.).max(24.).round();
+    let thumb_w = (thumb_h * 16. / 9.).round();
+    (thumb_w, thumb_h)
+}
+
+/// Square icon tile edge length in logical pixels for 2x `Comfortable` rows without cover art.
+pub(in crate::ui) fn comfortable_icon_tile_size(row_h: f32) -> f32 {
+    (row_h - 20.).clamp(28., 44.).round()
+}
+
+/// Renders a parent (`..`) or child folder row sized for the active sidebar `density`.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn folder_row(
     id: impl Into<ElementId>,
     is_up: bool,
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
     kb_focused: bool,
+    density: SidebarRowDensity,
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
     let glyph = if is_up { Icon::ArrowUp } else { Icon::Folder };
+    let glyph_color = if is_up { t.text_dim } else { t.accent };
     let mono_font = ThemeFonts::of(cx).mono;
-    div()
+    let row_h = sidebar_row_height(t, density);
+    let sub_text = subtitle.filter(|s| !s.is_empty());
+
+    let base = div()
         .id(id)
         .relative()
-        .h(t.row_h)
+        .h(px(row_h))
         .w_full()
-        .pl(px(10.))
-        .pr(px(14.))
         .flex()
         .items_center()
-        .gap(px(8.))
         .rounded(t.radius_sm)
         .cursor_pointer()
         .when(kb_focused, |d| {
@@ -183,19 +205,70 @@ pub(in crate::ui) fn folder_row(
             d.text_color(t.text_muted)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .active(|s| s.bg(t.selected))
-        .child(icon(glyph, 14., if is_up { t.text_dim } else { t.accent }))
-        .child(ellipsis_text(title).flex_1().text_size(t.text_md))
-        .when_some(subtitle.filter(|s| !s.is_empty()), |d, sub| {
-            d.child(
-                ellipsis_text(sub)
-                    .flex_shrink()
-                    .max_w(px(110.))
-                    .font_family(mono_font)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint),
+        .active(|s| s.bg(t.selected));
+
+    if density.is_comfortable() {
+        let tile_sz = comfortable_icon_tile_size(row_h);
+        let title_lines = if sub_text.is_some() { 1 } else { 2 };
+        base.pl(px(8.))
+            .pr(px(12.))
+            .py(px(4.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(tile_sz))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.radius_sm)
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(icon(glyph, 16., glyph_color)),
             )
-        })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(2.))
+                    .child(
+                        ellipsis_text_lines(title, title_lines)
+                            .w_full()
+                            .text_size(t.text_md)
+                            .line_height(relative(1.25)),
+                    )
+                    .when_some(sub_text, |d, sub| {
+                        d.child(
+                            ellipsis_text(sub)
+                                .w_full()
+                                .font_family(mono_font)
+                                .text_size(t.text_xs)
+                                .text_color(t.text_faint),
+                        )
+                    }),
+            )
+    } else {
+        base.pl(px(10.))
+            .pr(px(14.))
+            .gap(px(8.))
+            .child(icon(glyph, 14., glyph_color))
+            .child(ellipsis_text(title).flex_1().text_size(t.text_md))
+            .when_some(sub_text, |d, sub| {
+                d.child(
+                    ellipsis_text(sub)
+                        .flex_shrink()
+                        .max_w(px(110.))
+                        .font_family(mono_font)
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint),
+                )
+            })
+    }
 }
 
 pub(in crate::ui) struct MediaRowSpec {
@@ -208,6 +281,7 @@ pub(in crate::ui) struct MediaRowSpec {
     pub(in crate::ui) progress: Option<f32>,
     pub(in crate::ui) trailing: Option<AnyElement>,
     pub(in crate::ui) thumbnail: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub(in crate::ui) density: SidebarRowDensity,
 }
 
 /// Renders a unified catalog or play-queue media row with optional 2px resume bar.
@@ -232,18 +306,21 @@ pub(in crate::ui) fn media_row(
         .progress
         .filter(|r| r.is_finite() && *r > 0.01)
         .map(|r| r.clamp(0.01, 1.0));
+    let row_h = sidebar_row_height(t, spec.density);
+    let progress_fill_color = if spec.is_current {
+        t.accent
+    } else {
+        t.text_faint
+    };
 
-    div()
+    let base = div()
         .id(id)
         .group(ROW_GROUP)
         .relative()
-        .h(t.row_h)
+        .h(px(row_h))
         .w_full()
-        .pl(px(10.))
-        .pr(px(14.))
         .flex()
         .items_center()
-        .gap(px(8.))
         .rounded(t.radius_sm)
         .cursor_pointer()
         .when(spec.kb_focused, |d| {
@@ -258,59 +335,178 @@ pub(in crate::ui) fn media_row(
             d.text_color(t.text_muted)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .active(|s| s.bg(t.selected))
-        .when(spec.is_current, |d| {
-            d.child(
+        .active(|s| s.bg(t.selected));
+
+    if spec.density.is_comfortable() {
+        let has_thumb = spec.thumbnail.is_some();
+        let leading = match spec.thumbnail {
+            Some(image) => {
+                let (thumb_w, thumb_h) = comfortable_cover_size(row_h);
                 div()
-                    .absolute()
-                    .left_0()
-                    .top(px(4.))
-                    .bottom(px(4.))
-                    .w(px(2.))
-                    .bg(t.accent),
-            )
-        })
-        .child(match spec.thumbnail {
-            Some(image) => gpui::img(image)
-                .flex_none()
-                .w(px(24.))
-                .h(px(24.))
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
-            None => icon(glyph, 14., glyph_color).into_any_element(),
-        })
-        .child(middle_ellipsis_title(spec.title, t.text_md))
-        .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t, cx)))
-        .when_some(
-            spec.meta.filter(|m| !m.is_empty() && !spec.is_live),
-            |d, meta| {
+                    .relative()
+                    .flex_none()
+                    .w(px(thumb_w))
+                    .h(px(thumb_h))
+                    .rounded(t.radius_sm)
+                    .overflow_hidden()
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(if spec.is_current { t.accent } else { t.line })
+                    .child(
+                        gpui::img(image)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .when_some(ratio, |d, r| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(2.))
+                                .bg(t.line)
+                                .child(div().h_full().w(relative(r)).bg(progress_fill_color)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            None => {
+                let tile_sz = comfortable_icon_tile_size(row_h);
+                div()
+                    .flex_none()
+                    .size(px(tile_sz))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.radius_sm)
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(if spec.is_current { t.accent } else { t.line })
+                    .child(icon(glyph, 16., glyph_color))
+                    .into_any_element()
+            }
+        };
+        let meta_text = spec.meta.filter(|m| !m.is_empty());
+        let bottom_row =
+            (spec.is_live || meta_text.is_some() || spec.trailing.is_some()).then(|| {
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t, cx)))
+                    .child(match meta_text {
+                        Some(meta) => ellipsis_text(meta)
+                            .flex_1()
+                            .font_family(mono_font)
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint),
+                        None => div().flex_1().min_w(px(0.)),
+                    })
+                    .when_some(spec.trailing, |d, el| d.child(el))
+            });
+        let row_progress = (!has_thumb).then_some(ratio).flatten();
+
+        base.pl(px(8.))
+            .pr(px(12.))
+            .py(px(5.))
+            .gap(px(10.))
+            .when(spec.is_current, |d| {
                 d.child(
-                    ellipsis_text(meta)
-                        .flex_shrink()
-                        .max_w(px(110.))
-                        .font_family(mono_font)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint),
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .bg(t.accent),
                 )
-            },
-        )
-        .when_some(spec.trailing, |d, el| d.child(el))
-        .when_some(ratio, |d, r| {
-            d.child(
+            })
+            .child(leading)
+            .child(
                 div()
-                    .absolute()
-                    .left(px(10.))
-                    .right(px(14.))
-                    .bottom(px(1.))
-                    .h(px(2.))
-                    .bg(t.line)
-                    .child(div().h_full().w(relative(r)).bg(if spec.is_current {
-                        t.accent
-                    } else {
-                        t.text_faint
-                    })),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(2.))
+                    .child(
+                        ellipsis_text_lines(spec.title, 2)
+                            .w_full()
+                            .text_size(t.text_md)
+                            .line_height(relative(1.25)),
+                    )
+                    .children(bottom_row),
             )
-        })
+            .when_some(row_progress, |d, r| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .right(px(12.))
+                        .bottom(px(1.))
+                        .h(px(2.))
+                        .bg(t.line)
+                        .child(div().h_full().w(relative(r)).bg(progress_fill_color)),
+                )
+            })
+    } else {
+        base.pl(px(10.))
+            .pr(px(14.))
+            .gap(px(8.))
+            .when(spec.is_current, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(4.))
+                        .bottom(px(4.))
+                        .w(px(2.))
+                        .bg(t.accent),
+                )
+            })
+            .child(match spec.thumbnail {
+                Some(image) => gpui::img(image)
+                    .flex_none()
+                    .w(px(24.))
+                    .h(px(24.))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                None => icon(glyph, 14., glyph_color).into_any_element(),
+            })
+            .child(middle_ellipsis_title(spec.title, t.text_md))
+            .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t, cx)))
+            .when_some(
+                spec.meta.filter(|m| !m.is_empty() && !spec.is_live),
+                |d, meta| {
+                    d.child(
+                        ellipsis_text(meta)
+                            .flex_shrink()
+                            .max_w(px(110.))
+                            .font_family(mono_font)
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint),
+                    )
+                },
+            )
+            .when_some(spec.trailing, |d, el| d.child(el))
+            .when_some(ratio, |d, r| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(14.))
+                        .bottom(px(1.))
+                        .h(px(2.))
+                        .bg(t.line)
+                        .child(div().h_full().w(relative(r)).bg(progress_fill_color)),
+                )
+            })
+    }
 }
 
 /// Trailing favorite star or remove button inside [`media_row`].
@@ -531,11 +727,34 @@ pub(in crate::ui) fn thumb_hit_test(
 #[cfg(test)]
 mod tests {
     use iris_core::library::Kind;
+    use iris_core::settings::SidebarRowDensity;
 
     use super::{
-        ThumbHit, kind_glyph, scrollbar_geometry, scrollbar_offset_for_pointer,
-        split_filename_tail, thumb_hit_test,
+        ThumbHit, comfortable_cover_size, comfortable_icon_tile_size, kind_glyph,
+        scrollbar_geometry, scrollbar_offset_for_pointer, sidebar_row_height, split_filename_tail,
+        thumb_hit_test,
     };
+    use crate::theme::ThemeTokens;
+
+    #[test]
+    fn sidebar_density_row_and_cover_geometry_scales_cleanly_without_mutating_tokens() {
+        let t = ThemeTokens::resolve_scaled("graphite", None, 1.0);
+        let compact_h = sidebar_row_height(t, SidebarRowDensity::Compact);
+        let comfortable_h = sidebar_row_height(t, SidebarRowDensity::Comfortable);
+        assert_eq!(compact_h, 28.);
+        assert_eq!(comfortable_h, 56.);
+        assert_eq!(f32::from(t.row_h), 28.);
+        assert_eq!(comfortable_cover_size(comfortable_h), (78., 44.));
+        assert_eq!(comfortable_icon_tile_size(comfortable_h), 36.);
+
+        let scaled = ThemeTokens::resolve_scaled("graphite", None, 1.35);
+        let scaled_h = sidebar_row_height(scaled, SidebarRowDensity::Comfortable);
+        assert!(scaled_h > comfortable_h);
+        let (sw, sh) = comfortable_cover_size(scaled_h);
+        assert!(sw > sh && sh >= 24.);
+        let tile = comfortable_icon_tile_size(scaled_h);
+        assert!((28.0..=44.0).contains(&tile));
+    }
 
     #[test]
     fn split_filename_tail_preserves_suffix_and_extension_for_long_cjk_and_ascii_names() {

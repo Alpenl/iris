@@ -292,9 +292,9 @@ pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> 
     decoder.set_limits(limits).ok()?;
     let orientation = decoder.orientation().ok()?;
     let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
-    // Downscale into the square 64×64 box BEFORE rotating/flipping so EXIF-oriented
-    // high-res images rotate at most 4K pixels instead of up to 16M pixels.
-    let mut thumb = decoded.thumbnail(64, 64);
+    // Downscale into the square 160×160 box BEFORE rotating/flipping so EXIF-oriented
+    // high-res images rotate at most 25.6K pixels instead of up to 16M pixels.
+    let mut thumb = decoded.thumbnail(160, 160);
     thumb.apply_orientation(orientation);
     let mut rgba = thumb.into_rgba8();
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -391,6 +391,7 @@ mod tests {
             out.into_inner()
         };
         assert!(decode_remote_thumbnail(&encode(2, 3)).is_some());
+        assert!(decode_remote_thumbnail(&encode(320, 180)).is_some());
         assert!(decode_remote_thumbnail(&encode(4097, 1)).is_none());
         assert!(decode_remote_thumbnail(&vec![0; (4 << 20) + 1]).is_none());
         assert!(
@@ -415,7 +416,7 @@ mod tests {
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_jpeg, 95);
             enc.encode_image(&img).unwrap();
         }
-        // Inject EXIF Orientation=6 (90 deg CW): 320x160 -> portrait 32x64, top half red, bottom half blue.
+        // Inject EXIF Orientation=6 (90 deg CW): 320x160 -> portrait 80x160, top half red, bottom half blue.
         let exif_o6: &[u8] = &[
             0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2A,
             0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
@@ -428,16 +429,16 @@ mod tests {
 
         let out = decode_remote_thumbnail(&jpeg_o6).expect("decode rotated remote jpeg");
         let sz = out.size(0);
-        assert_eq!((i32::from(sz.width), i32::from(sz.height)), (32, 64));
+        assert_eq!((i32::from(sz.width), i32::from(sz.height)), (80, 160));
         let bytes = out.as_bytes(0).expect("bgra bytes");
-        // Top-center pixel (x=16, y=4) must be pure red in BGRA: [B~0, G~0, R~255, A=255].
-        let top_px = &bytes[(4 * 32 + 16) * 4..][..4];
+        // Top-center pixel (x=40, y=10) must be pure red in BGRA: [B~0, G~0, R~255, A=255].
+        let top_px = &bytes[(10 * 80 + 40) * 4..][..4];
         assert!(
             top_px[2] > 220 && top_px[0] < 30 && top_px[3] == 255,
             "expected top pixel red (BGRA), got {top_px:?}"
         );
-        // Bottom-center pixel (x=16, y=59) must be pure blue in BGRA: [B~255, G~0, R~0, A=255].
-        let bot_px = &bytes[(59 * 32 + 16) * 4..][..4];
+        // Bottom-center pixel (x=40, y=150) must be pure blue in BGRA: [B~255, G~0, R~0, A=255].
+        let bot_px = &bytes[(150 * 80 + 40) * 4..][..4];
         assert!(
             bot_px[0] > 220 && bot_px[2] < 30 && bot_px[3] == 255,
             "expected bottom pixel blue (BGRA), got {bot_px:?}"

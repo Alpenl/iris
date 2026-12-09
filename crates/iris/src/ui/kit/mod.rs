@@ -8,7 +8,7 @@ pub(super) mod modal;
 pub(super) mod text_buffer;
 pub(super) mod text_field;
 
-pub(in crate::ui) use ellipsis::ellipsis_text;
+pub(in crate::ui) use ellipsis::{ellipsis_text, ellipsis_text_lines};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight,
@@ -285,6 +285,12 @@ pub(in crate::ui) fn panel_header(
     cx: &App,
 ) -> Div {
     let mono_font = ThemeFonts::of(cx).mono;
+    let hint = hint.filter(|h| !h.is_empty());
+    let title_el = ellipsis_text(title)
+        .when(hint.is_none(), |d| d.flex_1())
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(t.text_lg)
+        .text_color(t.text);
     div()
         .w_full()
         .min_h(px((f32::from(t.control_h_md) + 10.).max(34.)))
@@ -306,13 +312,8 @@ pub(in crate::ui) fn panel_header(
                 .items_center()
                 .gap(px(SPACE_SM))
                 .child(div().size(px(6.)).flex_none().bg(t.accent))
-                .child(
-                    ellipsis_text(title)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(t.text_lg)
-                        .text_color(t.text),
-                )
-                .when_some(hint.filter(|h| !h.is_empty()), |d, hint| {
+                .child(title_el)
+                .when_some(hint, |d, hint| {
                     d.child(
                         div()
                             .flex_none()
@@ -357,6 +358,12 @@ pub(in crate::ui) fn nav_tab_item(
     cx: &App,
 ) -> Stateful<Div> {
     let mono_font = ThemeFonts::of(cx).mono;
+    let badge = badge.filter(|b| !b.is_empty());
+    let label_el = if badge.is_some() {
+        ellipsis_text(label)
+    } else {
+        ellipsis_text(label).flex_1().text_center()
+    };
     div()
         .id(id)
         .relative()
@@ -377,7 +384,7 @@ pub(in crate::ui) fn nav_tab_item(
             d.text_color(t.text_dim)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(ellipsis_text(label))
+        .child(label_el)
         .when_some(badge, |d, b| {
             d.child(
                 div()
@@ -415,6 +422,12 @@ pub(in crate::ui) fn tab_strip_item(
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
+    let badge = badge.filter(|b| !b.is_empty());
+    let label_el = if badge.is_some() {
+        ellipsis_text(label)
+    } else {
+        ellipsis_text(label).flex_1().text_center()
+    };
     div()
         .id(id)
         .flex_1()
@@ -433,7 +446,7 @@ pub(in crate::ui) fn tab_strip_item(
             d.text_color(t.text_dim)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
-        .child(ellipsis_text(label))
+        .child(label_el)
         .when_some(badge, |d, b| d.child(badge_pill(b, active, t, cx)))
 }
 
