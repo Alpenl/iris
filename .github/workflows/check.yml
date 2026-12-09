@@ -309,7 +309,7 @@ jobs:
           if [[ "$OFFICIAL_PLUGINS_CHANGED" == "true" ]]; then
             extra_args+=(--target wasm32-unknown-unknown)
           fi
-          rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy --component rustfmt "${extra_args[@]}"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy --component rustfmt ${extra_args[@]+"${extra_args[@]}"}
           rustup default 1.100.0
       - name: Install minimal Rust toolchain (scripts-only PR)
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only == 'true' && matrix.runner != 'macos-15-intel'
@@ -531,7 +531,7 @@ jobs:
           if [[ "$OFFICIAL_PLUGINS_CHANGED" == "true" ]]; then
             extra_args+=(--component rust-src --target wasm32-unknown-unknown)
           fi
-          rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy "${extra_args[@]}"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy ${extra_args[@]+"${extra_args[@]}"}
           rustup default 1.100.0
           TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
