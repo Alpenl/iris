@@ -258,15 +258,30 @@ struct ShapeMetrics {
 
 enum ShapedLines {
     Empty,
-    One(WrappedLine),
-    Two([WrappedLine; 2]),
+    One(Box<WrappedLine>),
+    Two(Box<[WrappedLine; 2]>),
 }
 
 impl ShapedLines {
+    fn from_opt(line: Option<WrappedLine>) -> Self {
+        match line {
+            Some(line) => Self::one(line),
+            None => Self::Empty,
+        }
+    }
+
+    fn one(line: WrappedLine) -> Self {
+        Self::One(Box::new(line))
+    }
+
+    fn two(first: WrappedLine, second: WrappedLine) -> Self {
+        Self::Two(Box::new([first, second]))
+    }
+
     fn as_slice(&self) -> &[WrappedLine] {
         match self {
             Self::Empty => &[],
-            Self::One(line) => std::slice::from_ref(line),
+            Self::One(line) => std::slice::from_ref(line.as_ref()),
             Self::Two(lines) => lines.as_slice(),
         }
     }
@@ -369,7 +384,7 @@ fn shape_single_line(
     };
 
     EllipsisLayoutInner {
-        lines: line.map_or(ShapedLines::Empty, ShapedLines::One),
+        lines: ShapedLines::from_opt(line),
         line_height,
         truncate_width,
         width_dependent: truncated,
@@ -424,7 +439,7 @@ fn shape_text_lines(
         let w1 = line1.as_ref().map_or(px(0.), |l| l.unwrapped_layout.width);
         if !f32::from(w1).is_finite() || w1 <= max_width + px(RESHAPE_TOLERANCE_PX) {
             return EllipsisLayoutInner {
-                lines: line1.map_or(ShapedLines::Empty, ShapedLines::One),
+                lines: ShapedLines::from_opt(line1),
                 line_height: metrics.line_height,
                 truncate_width: Some(max_width),
                 width_dependent: false,
@@ -475,11 +490,11 @@ fn shape_text_lines(
     let (lines, content_width, line_count) = match (l1, l2_inner.lines) {
         (Some(a), ShapedLines::One(b)) => {
             let cw = a.unwrapped_layout.width.max(l2_inner.content_width);
-            (ShapedLines::Two([a, b]), cw, 2usize)
+            (ShapedLines::two(a, *b), cw, 2usize)
         }
         (Some(a), _) => {
             let cw = a.unwrapped_layout.width;
-            (ShapedLines::One(a), cw, 1usize)
+            (ShapedLines::one(a), cw, 1usize)
         }
         (None, other) => {
             let count = usize::from(!other.is_empty()).max(1);
@@ -714,18 +729,23 @@ impl Element for EllipsisText {
         } else if decoration_changed {
             redecorated = match &inner.lines {
                 ShapedLines::Empty => ShapedLines::Empty,
-                ShapedLines::One(line) => {
-                    shape_line_unwrapped(line.text.clone(), &paint_style, cell.font_size, window)
-                        .map_or(ShapedLines::Empty, ShapedLines::One)
+                ShapedLines::One(line) => ShapedLines::from_opt(shape_line_unwrapped(
+                    line.text.clone(),
+                    &paint_style,
+                    cell.font_size,
+                    window,
+                )),
+                ShapedLines::Two(pair) => {
+                    let [l1, l2] = pair.as_ref();
+                    match (
+                        shape_line_unwrapped(l1.text.clone(), &paint_style, cell.font_size, window),
+                        shape_line_unwrapped(l2.text.clone(), &paint_style, cell.font_size, window),
+                    ) {
+                        (Some(a), Some(b)) => ShapedLines::two(a, b),
+                        (Some(a), None) | (None, Some(a)) => ShapedLines::one(a),
+                        (None, None) => ShapedLines::Empty,
+                    }
                 }
-                ShapedLines::Two([l1, l2]) => match (
-                    shape_line_unwrapped(l1.text.clone(), &paint_style, cell.font_size, window),
-                    shape_line_unwrapped(l2.text.clone(), &paint_style, cell.font_size, window),
-                ) {
-                    (Some(a), Some(b)) => ShapedLines::Two([a, b]),
-                    (Some(a), None) | (None, Some(a)) => ShapedLines::One(a),
-                    (None, None) => ShapedLines::Empty,
-                },
             };
             if redecorated.is_empty() {
                 inner.lines.as_slice()
