@@ -1,20 +1,20 @@
 {
   "schema": 1,
-  "source_sha256": "78c7b4af498200fc71489d7f4c73f42c9a40cbef4d5138a59c1955b4132dbaad",
+  "source_sha256": "42fc2fc773341e65bdf9f99a2427d2be1a64696c1772fac5eb7cd70ca5be98be",
   "packages": [
     {
       "id": "iris.guides",
-      "version": "0.0.24",
+      "version": "0.0.25",
       "file": "iris.guides.irisplugin",
-      "sha256": "f6b30c63c830a3b2ef8e3e226dca109266dd3811aa72182c50f04b64701f14f8",
-      "content_sha256": "23bdb992730354963206d86f650c72bf992aec9a8cea7edd89eabda1c15405b8"
+      "sha256": "701935d84b8fdaaa889625a4c8d320af146f01e441b2fddc13a7a0da13bf4d5d",
+      "content_sha256": "c6362a96dd464587fb6be4f15758626f106550e9881742b264963339e7bd28c6"
     },
     {
       "id": "iris.webdav",
-      "version": "0.0.24",
+      "version": "0.0.25",
       "file": "iris.webdav.irisplugin",
-      "sha256": "4ff34a04b6123c7e827b0ba6e5c26c3369f6a158c82f3c8eb7546755f52e1e15",
-      "content_sha256": "3189d7f32a0bb60c38f5158211980882b7a51d1c20ee33c529236b0514e2e952"
+      "sha256": "906dc66e7d8f91f8c354c0ba51bf4138dd8efbf333821f94f206d44f9aca17a3",
+      "content_sha256": "5453cf3e86a0046f00137dc53a799fed70cde6fef7ac141e6670f8c3e8602059"
     }
   ]
 }

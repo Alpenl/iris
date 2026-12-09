@@ -6,6 +6,26 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.25] — 2026-12-09
+
+### Added
+- **Comfortable 2× Sidebar Cover Rows & Density Toggle**:
+  - Added `SidebarRowDensity` (`Compact` 1× / `Comfortable` 2×, defaulting to `Comfortable` with 16:9 cover thumbnails decoded at 160px and 2-line title wrapping via `ui::kit::ellipsis_text_lines`), unified across directory, media source, and queue rows, with quick 1×/2× toggles in the sidebar action bar, context menu, and Appearance settings plus persisted config and preset support.
+- **Responsive Sidebar Width**:
+  - Added CSS `clamp()`-style proportional responsive sidebar sizing (`directory_width_auto`) backed by a single layout solver across the sidebar shell, dock layout, and plugin sidebar widgets, with seamless manual drag-resize override, double-click resize handle reset to Auto, and Fit-to-Video anti-loop protection.
+
+### Changed
+- **Immediate Hover-to-Reveal Bottom Bars & Layout Polish**:
+  - Updated both the main playback dock and sidebar bottom status bar to reveal immediately on hover and hide immediately on pointer leave (with a 100ms window-edge reconciliation guard on macOS/Windows and devtools `IRIS_CONTROL` synthetic-pointer support), alongside bottom-bar visual consistency and layout refinements.
+- **Calm Minimal-Mode Fit-to-Video**:
+  - Refined Minimal-mode window fitting to disable automatic resize by default (`fit_window_to_video = false`), pause fitting while the sidebar is open, preserve the current viewport size with a 1.5% aspect deadband, and apply a portrait vertical cap to avoid jarring window jumps during media switches.
+
+### Fixed
+- **Sidebar Tab Bar Hover Truncation**:
+  - Fixed top sidebar navigation tabs (e.g. `"媒体库"`) prematurely ellipsizing on hover when ample width is available, using `ui::kit::ellipsis_text` / `ellipsis_text_lines` with boxed `WrappedLine` storage (`ShapedLines`) for DirectWrite/CoreText UTF-8 safety and minimal stack footprint.
+
+---
+
 ## [v0.0.24] — 2026-12-08
 
 ### Fixed
