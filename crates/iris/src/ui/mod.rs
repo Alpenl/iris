@@ -76,7 +76,7 @@ use iris_core::settings::{Settings, Side};
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 
 pub(crate) use actions::{HideApp, NewWindow, Quit, app_menus, rebind_keys};
-pub(crate) use window_manager::{WindowLaunchAction, WindowManager, resolve_window_placement};
+pub(crate) use window_manager::{WindowLaunchAction, WindowManager};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
@@ -879,7 +879,7 @@ impl IrisWindow {
         }
     }
 
-    pub(super) fn shell_entity(&self) -> Entity<WindowShell> {
+    pub(in crate::ui) fn shell_entity(&self) -> Entity<WindowShell> {
         self.model.clone()
     }
 

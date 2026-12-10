@@ -159,7 +159,7 @@ impl WindowShell {
     pub(super) fn apply_synced_workbench_snapshot(
         &mut self,
         snap: &WorkbenchSyncSnapshot,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let changes = self.app.apply_workbench_sync_snapshot(snap);
@@ -192,7 +192,7 @@ impl WindowShell {
             self.sync_viewport_effects(cx);
         }
         if changes.locale_changed || changes.theme_changed || changes.layout_changed {
-            self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
+            self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
             self.notify_ui(cx);

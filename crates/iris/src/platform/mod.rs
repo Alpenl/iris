@@ -106,7 +106,7 @@ pub(super) fn step_sleep_preventer_refcount(
         (prev == 0).then_some(true)
     } else {
         let prev = active_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .unwrap_or(0);
         (prev == 1).then_some(false)
     }

@@ -335,7 +335,7 @@ mod tests {
     use iris_core::locale::UiLocale;
     use iris_core::media_uri::MediaUri;
 
-    use super::ui::{self, resolve_window_placement};
+    use super::ui::{self, window_manager::resolve_window_placement};
     use super::{Invocation, parse_args};
 
     #[test]

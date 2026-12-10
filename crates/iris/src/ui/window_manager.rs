@@ -315,9 +315,7 @@ impl WindowManager {
                 .timer(STARTUP_UPDATE_CHECK_DELAY)
                 .await;
             loop {
-                let keep_going = cx
-                    .update(|cx| Self::run_periodic_auto_checks(cx))
-                    .unwrap_or(false);
+                let keep_going = cx.update(Self::run_periodic_auto_checks).unwrap_or(false);
                 if !keep_going {
                     break;
                 }
@@ -329,10 +327,7 @@ impl WindowManager {
         // 3. Single GitHub plugin updater wakeup stream (routes events deterministically).
         cx.spawn(async move |cx| {
             while gh_wake_rx.next().await.is_some() {
-                if cx
-                    .update(|cx| Self::drain_shared_github_updater(cx))
-                    .is_err()
-                {
+                if cx.update(Self::drain_shared_github_updater).is_err() {
                     break;
                 }
             }
