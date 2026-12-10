@@ -335,7 +335,7 @@ fn build_test_app_model(
     let catalog = CatalogController::with_stores(
         locations,
         store,
-        SidebarMode::Files,
+        SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
         now,
@@ -359,10 +359,6 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
     assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
-    assert_eq!(
-        app.effective_sidebar_tabs(),
-        vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
-    );
     assert!(app.playback_mut().set_speed(1.25).error.is_none());
 
     // 2. Playback & track settings forward to `SessionPort` AND persist to `settings.conf`.
@@ -422,7 +418,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
         );
         assert_eq!(
             ui_snap.sidebar_tabs,
-            vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
+            vec![SidebarMode::Playlist, SidebarMode::Browse]
         );
     }
 
@@ -1096,120 +1092,16 @@ fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearanc
 }
 
 #[test]
-fn effective_sidebar_tabs_hides_empty_plugins_and_auto_falls_back_to_files() {
+fn sidebar_has_two_pages_and_cycling_toggles_between_them() {
     let dir = TempAppDir::new("sidebar-tabs");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, _, _, _) = build_test_app_model(&dir, trace);
 
-    // 1. With no active plugin panels, `Plugins` tab is hidden and cannot be selected or cycled to.
-    assert_eq!(
-        app.effective_sidebar_tabs(),
-        vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
-    );
-    app.set_sidebar_mode(SidebarMode::Plugins);
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Sources);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Queue);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Files);
-
-    // 2. Install a plugin with `UiSidebar` that can open and clear a sidebar panel on demand.
-    let show_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSidebar {
-            panel: Some(Box::new(SidebarPanel {
-                title: "Stats".into(),
-                sections: Vec::new(),
-                timer: None,
-            })),
-        }],
-    })
-    .unwrap();
-    let hide_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSidebar { panel: None }],
-    })
-    .unwrap();
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let wat = build_simple_routed_wat(
-        &[(b"show_sb1", &show_reply), (b"hide_sb1", &hide_reply)],
-        &empty_reply,
-    );
-    let zip = package_model_plugin_zip(
-        "demo.sidebar",
-        &[Capability::UiSidebar],
-        &[
-            CommandSpec {
-                id: "show_sb1".into(),
-                title: "Show Sidebar".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
-            CommandSpec {
-                id: "hide_sb1".into(),
-                title: "Hide Sidebar".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
-        ],
-        None,
-        &wat,
-    );
-    install_plugin_with_grants(
-        &mut app,
-        &dir,
-        "demo.sidebar",
-        &zip,
-        BTreeSet::from([Capability::UiSidebar]),
-    );
-
-    // Open panel -> `Plugins` tab appears and becomes selectable & cycleable.
-    let _ = app.invoke_plugin_command("demo.sidebar", "show_sb1", Instant::now());
-    wait_until_app("sidebar panel published", || {
-        let _ = app.poll_plugins(Instant::now());
-        !app.plugins().sidebar_panels().is_empty()
-    });
-    assert_eq!(
-        app.effective_sidebar_tabs(),
-        vec![
-            SidebarMode::Files,
-            SidebarMode::Sources,
-            SidebarMode::Queue,
-            SidebarMode::Plugins,
-        ]
-    );
-    app.set_sidebar_mode(SidebarMode::Plugins);
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Plugins);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Files);
-    app.set_sidebar_mode(SidebarMode::Plugins);
-
-    // 3. Clearing the last panel while viewing `Plugins` automatically falls back to `Files`!
-    let _ = app.invoke_plugin_command("demo.sidebar", "hide_sb1", Instant::now());
-    wait_until_app("sidebar panel cleared and mode fell back", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().sidebar_panels().is_empty()
-    });
-    assert_eq!(
-        app.effective_sidebar_tabs(),
-        vec![SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue]
-    );
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
-
-    // 4. Disabling the plugin owning the last panel while viewing `Plugins` also falls back to `Files`.
-    let _ = app.invoke_plugin_command("demo.sidebar", "show_sb1", Instant::now());
-    wait_until_app("sidebar panel re-published", || {
-        let _ = app.poll_plugins(Instant::now());
-        !app.plugins().sidebar_panels().is_empty()
-    });
-    app.set_sidebar_mode(SidebarMode::Plugins);
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Plugins);
-    let _ = app.toggle_plugin_enabled("demo.sidebar", false, Instant::now());
-    wait_until_app("sidebar panel cleared on disable", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().sidebar_panels().is_empty()
-    });
-    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Files);
-
-    app.shutdown_plugins();
+    assert_eq!(app.sidebar_mode(), SidebarMode::Browse);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Playlist);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Browse);
+    app.set_sidebar_mode(SidebarMode::Playlist);
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Playlist);
 }
 
 #[test]
@@ -1294,32 +1186,27 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
             && app.find_preset(&binge).is_some()
             && app.find_preset(&plain).is_some()
     });
-    app.set_sidebar_mode(SidebarMode::Queue);
+    app.set_sidebar_mode(SidebarMode::Playlist);
     assert_eq!(app.exclusive_sidebar_plugin(), None);
 
     // A preset without the flag keeps the normal sidebar.
     let _ = app.switch_preset(&plain, None, Instant::now()).unwrap();
     assert_eq!(app.exclusive_sidebar_plugin(), None);
-    assert_eq!(app.effective_sidebar_tabs().len(), 4);
     assert!(app.plugin_surface_visible("demo.other"));
 
-    // The exclusive preset hides every tab but the owner's panel and hides other plugins.
-    app.set_sidebar_mode(SidebarMode::Queue);
+    // The exclusive preset keeps both pages but hides other plugins.
+    app.set_sidebar_mode(SidebarMode::Playlist);
     let _ = app.switch_preset(&binge, None, Instant::now()).unwrap();
     assert_eq!(app.exclusive_sidebar_plugin(), Some("demo.owner"));
-    assert_eq!(app.effective_sidebar_tabs(), vec![SidebarMode::Plugins]);
-    assert_eq!(app.sidebar_mode(), SidebarMode::Plugins);
     assert!(app.plugin_surface_visible("demo.owner"));
     assert!(!app.plugin_surface_visible("demo.other"));
-    app.set_sidebar_mode(SidebarMode::Files);
-    assert_eq!(app.sidebar_mode(), SidebarMode::Plugins);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Plugins);
-    assert_eq!(app.sidebar_mode(), SidebarMode::Plugins);
+    app.set_sidebar_mode(SidebarMode::Playlist);
+    assert_eq!(app.sidebar_mode(), SidebarMode::Playlist);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Browse);
 
     // Leaving the preset gives the sidebar back.
     let _ = app.switch_preset("default", None, Instant::now()).unwrap();
     assert_eq!(app.exclusive_sidebar_plugin(), None);
-    assert_eq!(app.effective_sidebar_tabs().len(), 4);
     assert!(app.plugin_surface_visible("demo.other"));
 
     app.shutdown_plugins();
@@ -2195,10 +2082,6 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         app.effective_chrome_style(),
         iris_core::settings::ResolvedChromeStyle::Floating
     );
-    assert_eq!(
-        app.effective_sidebar_tabs_slice(),
-        app.effective_sidebar_tabs().as_slice()
-    );
 
     // Install a plugin WITHOUT `ui_theme` permission so `select_theme` rejects it with
     // `PermissionDenied`; switching to a preset referencing it and calling `select_active_theme()`
@@ -2411,7 +2294,7 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
         let catalog = CatalogController::with_stores(
             LocationStore::load_from(&locations_file),
             Store::load_from_dir(&store_dir),
-            SidebarMode::Files,
+            SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
             now,
@@ -2565,7 +2448,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
         let catalog = CatalogController::with_stores(
             LocationStore::load_from(&locations_file),
             Store::load_from_dir(&store_dir),
-            SidebarMode::Files,
+            SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
             now,

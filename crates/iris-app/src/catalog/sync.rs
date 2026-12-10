@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use iris_core::catalog::{
-    CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, SidebarMode,
-    sort_catalog_items_with_order,
+    CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, sort_catalog_items_with_order,
 };
 use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
@@ -658,6 +657,7 @@ impl CatalogController {
             positions.entry(item.uri.clone()).or_insert(pos);
         }
         self.play_source = Some(super::PlaySource {
+            title: self.sidebar_header_title(),
             items,
             positions,
             shuffle_seed: self.catalog_shuffle_seed,
@@ -876,20 +876,14 @@ impl CatalogController {
     }
 
     pub fn sidebar_header_title(&self) -> String {
-        let loc = self.locale;
-        match self.sidebar_mode {
-            SidebarMode::Files => match &self.active_source {
-                ActiveSource::Local => self
-                    .local_dir
-                    .folder()
-                    .and_then(Path::file_name)
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| {
-                        crate::i18n::sidebar_mode_heading(loc, SidebarMode::Files).into()
-                    }),
-                ActiveSource::Plugin(ps) => ps.title.clone(),
-            },
-            mode => crate::i18n::sidebar_mode_heading(loc, mode).into(),
+        match &self.active_source {
+            ActiveSource::Local => self
+                .local_dir
+                .folder()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.locale.pick("本地目录", "Local Folder").into()),
+            ActiveSource::Plugin(ps) => ps.title.clone(),
         }
     }
 

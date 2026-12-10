@@ -152,6 +152,7 @@ impl<S: SessionPort> AppModel<S> {
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
+        let queue_len = self.catalog.queue().len();
         let mut action = self.catalog.step(
             &mut self.plugins,
             self.playback.session_mut(),
@@ -162,10 +163,39 @@ impl<S: SessionPort> AppModel<S> {
             shuffle,
             now,
         );
+        if self.catalog.queue().len() != queue_len {
+            // A queued item that cut in was consumed.
+            let _ = self.catalog.save_queue();
+        }
         if let StepAction::PluginPlaylist(ref mut out) = action {
             self.reconcile_plugin_outcome(out);
         }
         action
+    }
+
+    /// Data of the 播放列表 sidebar page for the media now playing or loading.
+    pub fn playlist_page(&self) -> crate::sidebar_pages::PlaylistPage {
+        let cur = self
+            .playback
+            .pending_path()
+            .map(Path::to_path_buf)
+            .map(MediaUri::Local)
+            .or_else(|| self.playback.session().current_media_uri());
+        crate::sidebar_pages::PlaylistPage::build(&self.catalog, &self.plugins, cur.as_ref())
+    }
+
+    /// Before a queued row is opened from the 播放列表 page: when a source item is
+    /// playing, the queue cuts in and hands back to that source's next item afterwards.
+    pub fn begin_queue_cut_in(&mut self) {
+        let cur = self
+            .playback
+            .pending_path()
+            .map(Path::to_path_buf)
+            .map(MediaUri::Local)
+            .or_else(|| self.playback.session().current_media_uri());
+        if cur.is_some() {
+            self.catalog.begin_queue_cut_in(&self.plugins, cur.as_ref());
+        }
     }
 
     pub fn can_step_media(&self, delta: isize) -> bool {

@@ -69,7 +69,7 @@ fn update_pill_width_budget(
 }
 
 /// Logical height of the compact single-row sidebar fallback entry strip, matching
-/// `files_action_bar` / `queue_action_bar` / `plugins_action_bar` (`control_h_sm + 8` = `32px` at 1.0×).
+/// `files_action_bar` (`control_h_sm + 8` = `32px` at 1.0×).
 pub(in crate::ui) const fn sidebar_entries_bar_height(control_h_sm: f32) -> f32 {
     control_h_sm + 8.0
 }

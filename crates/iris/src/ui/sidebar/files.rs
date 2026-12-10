@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
@@ -22,13 +22,14 @@ use super::super::kit::list_row::{
     MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon,
     sidebar_row_height, with_kb_focus_ring,
 };
+use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, ellipsis_text, hstack, icon,
-    section_label, tip, vstack,
+    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, compact_icon_button,
+    ellipsis_text, hstack, icon, section_label, tip, vstack,
 };
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
-use super::super::state::{AutoLoadMoreKey, ScrollbarTarget};
+use super::super::state::{AutoLoadMoreKey, BrowsePage, ScrollbarTarget};
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::{Icon, custom_icon_path, icon_path};
@@ -134,84 +135,45 @@ fn entry_action_buttons(
 }
 
 /// Banner over a plugin source listing: name, back-to-local, filters, load/error/auth state.
+/// Plugin location header: 「首页 / 插件名 / 文件夹…」 breadcrumbs with the settings gear,
+/// the search box of searchable sources, the source tab row, filters and load state.
+#[allow(clippy::too_many_arguments)]
 fn source_banner(
     model: &Entity<WindowShell>,
     ps: &PluginSourceView,
     has_source_filters: bool,
     has_rows: bool,
     hide_dividers: bool,
+    window: &Window,
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
-    let loc = model.read(cx).ui_locale();
-    let pid = ps.plugin_id.clone();
-    let auth_cmd = ps.auth_command_id.clone();
-    let badge = format!("{} · {}", ps.plugin_name, ps.source_name);
-    let auth_hint = ps.auth_hint.clone();
-    let title_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(icon(Icon::Globe, 12., t.accent))
-                .child(
-                    ellipsis_text(badge)
-                        .flex_1()
-                        .text_size(t.text_sm)
-                        .text_color(t.text),
-                ),
-        )
-        .child(
-            div()
-                .id("back-to-local")
-                .flex_none()
-                .whitespace_nowrap()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-                .child(loc.pick("返回本地", "Local"))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.browse_local_source(cx);
-                })),
-        );
-    let auth_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(
-                    auth_hint
-                        .unwrap_or_else(|| loc.pick("需要登录授权", "Sign in required").into()),
-                ),
-        )
-        .when_some(auth_cmd, |r, cmd| {
-            r.child(
-                bordered_button("src-auth-btn", loc.pick("去认证", "Sign In"), true, t).on_click(
-                    model_listener(model, move |this, _, w, cx| {
-                        this.invoke_plugin_command(&pid, &cmd, w, cx);
-                    }),
-                ),
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let exclusive = m.app.exclusive_sidebar_plugin().is_some();
+    let has_panel = m
+        .plugins()
+        .sidebar_panels()
+        .iter()
+        .any(|(p, _)| *p == ps.plugin_id);
+    let sources: Vec<(String, String)> = m
+        .plugins()
+        .media_sources()
+        .into_iter()
+        .filter(|(p, _, _)| *p == ps.plugin_id)
+        .map(|(_, _, d)| {
+            (
+                d.id.clone(),
+                iris_app::sidebar_pages::source_tab_label(&d.name).to_owned(),
             )
-        });
+        })
+        .collect();
+    let configurable = m
+        .plugins()
+        .media_sources()
+        .into_iter()
+        .any(|(p, _, d)| p == ps.plugin_id && d.id == ps.source_id && d.configurable);
+
     let visible_crumbs: Vec<(usize, Option<String>, String)> = ps
         .breadcrumbs
         .iter()
@@ -221,61 +183,225 @@ fn source_banner(
             (!label.is_empty()).then(|| (ix, crumb.folder_id.clone(), label.to_owned()))
         })
         .collect();
-    let breadcrumb_row = (!visible_crumbs.is_empty()).then(|| {
-        let last_pos = visible_crumbs.len() - 1;
-        let pid_bc = ps.plugin_id.clone();
-        let sid_bc = ps.source_id.clone();
-        let mut row = div().w_full().flex().flex_wrap().items_center().gap(px(4.));
-        for (pos, (ix, folder_id, label)) in visible_crumbs.into_iter().enumerate() {
-            if pos > 0 {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child("/"),
-                );
-            }
-            if pos == last_pos {
-                row = row.child(
-                    ellipsis_text(label)
-                        .max_w(px(140.))
-                        .text_size(t.text_xs)
-                        .text_color(t.text),
-                );
-            } else {
-                let pid = pid_bc.clone();
-                let sid = sid_bc.clone();
-                row = row.child(
-                    div()
-                        .id(("src-crumb", ix))
-                        .max_w(px(120.))
-                        .min_w(px(0.))
-                        .px(px(3.))
-                        .py(px(1.))
-                        .rounded(t.radius_sm)
-                        .cursor_pointer()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(model_listener(model, move |this, _, _, cx| {
-                            this.clear_search_on_navigation();
-                            this.browse_plugin_source(
-                                &pid,
-                                &sid,
-                                folder_id.clone(),
-                                None,
-                                None,
-                                cx,
-                            );
-                        }))
-                        .child(ellipsis_text(label)),
-                );
-            }
+    let crumb_sep = || {
+        div()
+            .flex_none()
+            .text_size(t.text_xs)
+            .text_color(t.text_faint)
+            .child("/")
+    };
+    let crumb = |id: ElementId, label: String| {
+        div()
+            .id(id)
+            .max_w(px(120.))
+            .min_w(px(0.))
+            .px(px(3.))
+            .py(px(1.))
+            .rounded(t.radius_sm)
+            .cursor_pointer()
+            .text_size(t.text_sm)
+            .text_color(t.text_dim)
+            .hover(|s| s.bg(t.hover).text_color(t.text))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(ellipsis_text(label))
+    };
+    let mut crumbs = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.))
+        .when(!exclusive, |d| d.child(super::home_crumb(model, loc, t)));
+    {
+        let pid = ps.plugin_id.clone();
+        let sid = ps.source_id.clone();
+        let at_root = visible_crumbs.is_empty();
+        crumbs = crumbs.child(
+            crumb("src-crumb-plugin".into(), ps.plugin_name.clone())
+                .when(at_root, |d| d.text_color(t.text))
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.clear_search_on_navigation();
+                    this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                })),
+        );
+    }
+    let last_pos = visible_crumbs.len().saturating_sub(1);
+    for (pos, (ix, folder_id, label)) in visible_crumbs.into_iter().enumerate() {
+        crumbs = crumbs.child(crumb_sep());
+        if pos == last_pos {
+            crumbs = crumbs.child(
+                ellipsis_text(label)
+                    .max_w(px(140.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text),
+            );
+        } else {
+            let pid = ps.plugin_id.clone();
+            let sid = ps.source_id.clone();
+            crumbs = crumbs.child(
+                crumb(("src-crumb", ix).into(), label).on_click(model_listener(
+                    model,
+                    move |this, _, _, cx| {
+                        this.clear_search_on_navigation();
+                        this.browse_plugin_source(&pid, &sid, folder_id.clone(), None, None, cx);
+                    },
+                )),
+            );
         }
-        row
+    }
+
+    let mut tools = hstack(2.).flex_none();
+    if configurable {
+        let pid = ps.plugin_id.clone();
+        let sid = ps.source_id.clone();
+        tools = tools.child(
+            compact_icon_button("src-cfg-active", Icon::Sliders, false, false, t)
+                .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.manage_plugin_source(
+                        &pid,
+                        &sid,
+                        iris_api::SourceManageAction::Configure,
+                        w,
+                        cx,
+                    );
+                })),
+        );
+    }
+    if has_panel {
+        let pid = ps.plugin_id.clone();
+        tools = tools.child(
+            compact_icon_button("src-plugin-settings", Icon::Settings, false, false, t)
+                .tooltip(tip(loc.pick("插件设置", "Plugin Settings"), None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
+                })),
+        );
+    }
+    let crumb_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(crumbs)
+        .child(tools);
+
+    let search_open = m.text_inputs.search_open;
+    let search_row = if search_open {
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(render_text_field(
+                        model,
+                        TextFieldSpec {
+                            id: "sidebar-search-input".into(),
+                            kind: TextFieldKind::Search,
+                            placeholder: if ps.supports_search {
+                                loc.pick("搜索（Enter 远程搜索）…", "Search (Enter for remote)…")
+                            } else {
+                                loc.pick("筛选当前列表…", "Filter list…")
+                            }
+                            .into(),
+                            height: t.control_h_sm,
+                            leading_icon: Some(Icon::Search),
+                            borderless: false,
+                        },
+                        Some(window),
+                        cx,
+                    )),
+                )
+                .child(
+                    compact_icon_button("sb-search-close", Icon::Close, false, false, t)
+                        .tooltip(tip(
+                            loc.pick("退出搜索", "Close Search"),
+                            Some("Esc".into()),
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(model_listener(model, |this, _, w, cx| {
+                            this.toggle_search(&super::super::actions::ToggleSearch, w, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    } else if ps.supports_search {
+        let hint = match loc {
+            UiLocale::ZhHans => format!("搜索{}", ps.plugin_name),
+            UiLocale::En => format!("Search {}", ps.plugin_name),
+        };
+        Some(
+            div()
+                .id("src-search-box")
+                .w_full()
+                .h(t.control_h_sm)
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(t.radius_sm)
+                .border_1()
+                .border_color(t.line)
+                .bg(t.window_bg)
+                .cursor_text()
+                .hover(|s| s.border_color(t.line_strong))
+                .child(icon(Icon::Search, 12., t.text_faint))
+                .child(
+                    ellipsis_text(hint)
+                        .flex_1()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_faint),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_search(&super::super::actions::ToggleSearch, w, cx);
+                }))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    let tab_row = (sources.len() > 1).then(|| {
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .children(sources.into_iter().enumerate().map(|(i, (sid, label))| {
+                let active = sid == ps.source_id;
+                let pid = ps.plugin_id.clone();
+                div()
+                    .id(("src-tab", i))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .text_size(t.text_sm)
+                    .when(active, |d| d.bg(t.selected).text_color(t.text))
+                    .when(!active, |d| {
+                        d.text_color(t.text_dim)
+                            .hover(|s| s.bg(t.hover).text_color(t.text))
+                    })
+                    .child(label)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if !active {
+                            this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                        }
+                    }))
+            }))
     });
+
     div()
         .w_full()
         .flex_none()
@@ -283,11 +409,11 @@ fn source_banner(
         .py(px(6.))
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .bg(t.window_bg)
+        .gap(px(6.))
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-        .child(title_row)
-        .children(breadcrumb_row)
+        .child(crumb_row)
+        .children(search_row)
+        .children(tab_row)
         .when(has_source_filters, |d| {
             d.child(render_source_filters(model, cx))
         })
@@ -302,7 +428,55 @@ fn source_banner(
         .when_some(ps.error.clone(), |d, err| {
             d.child(div().text_size(t.text_sm).text_color(t.danger).child(err))
         })
-        .when(!ps.authenticated, |d| d.child(auth_row))
+}
+
+/// Stands in for the tab content of a source that needs signing in: plugin name and a
+/// 「登录」 button running the source's auth command through the plugin dialog flow.
+fn login_card(model: &Entity<WindowShell>, ps: &PluginSourceView, t: ThemeTokens, cx: &App) -> Div {
+    let loc = model.read(cx).ui_locale();
+    let pid = ps.plugin_id.clone();
+    let cmd = ps.auth_command_id.clone();
+    let hint = ps.auth_hint.clone().unwrap_or_else(|| {
+        loc.pick("登录后查看内容", "Sign in to see this content")
+            .into()
+    });
+    div().size_full().p(px(10.)).child(
+        vstack(10.)
+            .w_full()
+            .p(px(14.))
+            .items_center()
+            .rounded(t.radius_md)
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(ps.plugin_name.clone()),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(hint),
+            )
+            .when_some(cmd, |d, cmd| {
+                d.child(
+                    button(
+                        "src-login-card",
+                        loc.pick("登录", "Sign In"),
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.invoke_plugin_command(&pid, &cmd, w, cx);
+                    })),
+                )
+            }),
+    )
 }
 
 fn format_tab_count(count: usize) -> Option<String> {
@@ -886,9 +1060,16 @@ pub(super) fn render_sidebar_files(
             has_source_filters,
             row_count > 0,
             hide_dividers,
+            window,
             t,
             cx,
         )),
+    };
+    let login = match m.catalog().active_source() {
+        ActiveSource::Plugin(ps) if !ps.authenticated && ps.auth_command_id.is_some() => {
+            Some(login_card(model, ps, t, cx))
+        }
+        _ => None,
     };
     let filters = should_show_filter_chips(tab_counts, filter, has_source_context)
         .then(|| filter_chips(model, filter, tab_counts, loc, t, cx));
@@ -1278,16 +1459,18 @@ pub(super) fn render_sidebar_files(
         .flex()
         .flex_col()
         .children(banner)
-        .children(filters)
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .flex_1()
-                .min_h(px(0.))
-                .children(empty_view)
-                .when(row_count > 0, |d| d.child(list).children(scrollbar)),
-        )
+        .map(|d| match login {
+            Some(card) => d.child(card),
+            None => d.children(filters).child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .children(empty_view)
+                    .when(row_count > 0, |d| d.child(list).children(scrollbar)),
+            ),
+        })
 }
 
 #[cfg(test)]

@@ -45,7 +45,7 @@ python3 scripts/icc-report.py out/
 
 ## 调试控制管道
 
-用法见 `scripts/control-client.py --help`。宿主入口在 `crates/iris/src/debug.rs`，窗口命令处理在 `crates/iris/src/ui/debug_cmd.rs`（除 `state` / `snap` / `key` / `resize` / `open` 外，还支持面向 UI 回归的 `ui_json`、`set_theme <id>` 与 `set_chrome_style <auto|standard|floating|dual_row|minimal>`）。
+用法见 `scripts/control-client.py --help`。宿主入口在 `crates/iris/src/debug.rs`，窗口命令处理在 `crates/iris/src/ui/debug_cmd.rs`（除 `state` / `snap` / `key` / `resize` / `open` 外，还支持面向 UI 回归的 `ui_json`、`set_theme <id>` 与 `set_chrome_style <auto|standard|floating|dual_row|minimal>`，以及切换侧栏页的 `sidebar <playlist|browse|home>`）。
 
 **驱动别人正在用的窗口之前，先发 `state` 看当前状态**：用户可能正在用那个测试窗口，合成的点击和按键会打断他。能用独立实例（如 `photo-harness.py`、`plugin-ui-harness.py`）就不要驱动用户的窗口。
 

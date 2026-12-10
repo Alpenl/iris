@@ -21,7 +21,9 @@ use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, icon,
     section_label, surface_card, tab_strip_item, vstack,
 };
-use super::super::state::{AppearanceView, BuiltinDialog, PluginsView, SettingsTab, settings_keys};
+use super::super::state::{
+    AppearanceView, BrowsePage, BuiltinDialog, PluginsView, SettingsTab, settings_keys,
+};
 use super::super::strings::chrome::capability_label;
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::workspace as s_ws;
@@ -877,7 +879,9 @@ fn render_contributions(
             )
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.close_settings_panel();
-                this.set_sidebar_mode(SidebarMode::Sources, cx);
+                this.catalog_ui.browse_page = BrowsePage::Home;
+                this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
+                this.set_sidebar_mode(SidebarMode::Browse, cx);
                 this.focus.focus(w);
                 this.touch_dock_if_visible(cx);
                 this.notify_ui(cx);

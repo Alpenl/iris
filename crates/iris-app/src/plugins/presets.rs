@@ -48,10 +48,10 @@ fn map_side(side: PresetSide) -> Side {
 
 fn map_sidebar_tab(tab: ApiSidebarTab) -> SidebarMode {
     match tab {
-        ApiSidebarTab::Files => SidebarMode::Files,
-        ApiSidebarTab::Sources => SidebarMode::Sources,
-        ApiSidebarTab::Queue => SidebarMode::Queue,
-        ApiSidebarTab::Plugins => SidebarMode::Plugins,
+        ApiSidebarTab::Files | ApiSidebarTab::Sources | ApiSidebarTab::Plugins => {
+            SidebarMode::Browse
+        }
+        ApiSidebarTab::Queue => SidebarMode::Playlist,
     }
 }
 

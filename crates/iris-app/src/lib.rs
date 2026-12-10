@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod model;
 pub mod playback;
 pub mod plugins;
+pub mod sidebar_pages;
 pub mod updater;
 pub mod window_routing;
 pub mod workbench;

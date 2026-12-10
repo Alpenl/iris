@@ -111,8 +111,7 @@ impl WindowShell {
     ) {
         let d = outcome.domain;
 
-        let sidebar_plugins_visible =
-            self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Plugins;
+        let sidebar_plugins_visible = self.visible_plugin_panel().is_some();
         let mut dirty = should_repaint_plugin_outcome(
             outcome.dirty_slots,
             outcome.status_changed,
@@ -279,7 +278,7 @@ impl WindowShell {
                     folder_id,
                 } => {
                     self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
-                    self.set_sidebar_mode(SidebarMode::Files, cx);
+                    self.set_sidebar_mode(SidebarMode::Browse, cx);
                     workspace_dirty = true;
                     dirty = true;
                 }

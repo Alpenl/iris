@@ -141,7 +141,7 @@ impl<S: SessionPort> AppModel<S> {
             photo_filmstrip: s.photo_filmstrip,
             directory_open: s.directory_open,
             sidebar_mode: self.catalog.sidebar_mode(),
-            sidebar_tabs: self.effective_sidebar_tabs(),
+            sidebar_tabs: vec![SidebarMode::Playlist, SidebarMode::Browse],
             rows_len: self.catalog.rows().len(),
             queue_len: self.catalog.queue().len(),
             keymap_scheme: self.workbench.keymap.scheme,
@@ -404,7 +404,7 @@ mod tests {
         let catalog = CatalogController::with_stores(
             LocationStore::load_from(&dir.0.join("locations.json")),
             Store::load_from_dir(&store_dir),
-            SidebarMode::Files,
+            SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
             now,

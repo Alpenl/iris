@@ -613,8 +613,8 @@ def validate_ui_snapshot(
     sidebar_tabs = snapshot["sidebar_tabs"]
     if not isinstance(sidebar_tabs, list) or not all(isinstance(t, str) for t in sidebar_tabs):
         errors.append(f"sidebar_tabs must be a list of strings, got {sidebar_tabs!r}")
-    elif require_plugins_tab and "plugins" not in sidebar_tabs:
-        errors.append(f"expected 'plugins' tab in sidebar_tabs, got {sidebar_tabs!r}")
+    elif require_plugins_tab and "browse" not in sidebar_tabs:
+        errors.append(f"expected 'browse' page (plugins live there) in sidebar_tabs, got {sidebar_tabs!r}")
 
     if expect_empty_state:
         if expect_directory_open is None and snapshot["directory_open"] is not False:

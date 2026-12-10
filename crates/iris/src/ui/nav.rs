@@ -9,7 +9,7 @@ use iris_core::catalog::SidebarMode;
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
 use super::kit::text_field::TextFieldKind;
-use super::state::{BuiltinDialog, ScrollbarDrag, ScrollbarTarget, settings_keys};
+use super::state::{BrowsePage, BuiltinDialog, ScrollbarDrag, ScrollbarTarget, settings_keys};
 
 /// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
 pub(in crate::ui) struct ListCursor;
@@ -479,10 +479,10 @@ impl WindowShell {
     pub(in crate::ui) fn sidebar_kb_nav_active(&self) -> bool {
         self.catalog_ui.sidebar_kb_active
             && self.sidebar_is_visible()
-            && matches!(
-                self.app.sidebar_mode(),
-                SidebarMode::Files | SidebarMode::Queue
-            )
+            && match self.app.sidebar_mode() {
+                SidebarMode::Playlist => true,
+                SidebarMode::Browse => self.effective_browse_page() == BrowsePage::Location,
+            }
     }
 
     pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
@@ -492,7 +492,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self) {
         match self.app.sidebar_mode() {
-            SidebarMode::Files => {
+            SidebarMode::Browse => {
                 let len = self.catalog().rows().len();
                 if len == 0 {
                     self.catalog_ui.dir_focus_index = None;
@@ -509,7 +509,7 @@ impl WindowShell {
                         .scroll_to_item(ix, ScrollStrategy::Center);
                 }
             }
-            SidebarMode::Queue => {
+            SidebarMode::Playlist => {
                 let len = self.catalog().queue().len();
                 if len == 0 {
                     self.catalog_ui.queue_focus_index = None;
@@ -522,12 +522,9 @@ impl WindowShell {
                         .or_else(|| ListCursor::clamp(self.catalog_ui.queue_focus_index, len))
                         .unwrap_or(0);
                     self.catalog_ui.queue_focus_index = Some(ix);
-                    self.catalog_ui
-                        .queue_scroll
-                        .scroll_to_item(ix, ScrollStrategy::Center);
+                    self.scroll_playlist_to_queue_item(ix, ScrollStrategy::Center);
                 }
             }
-            SidebarMode::Sources | SidebarMode::Plugins => {}
         }
     }
 
@@ -554,16 +551,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let idx = match key {
-            "1" => 0,
-            "2" => 1,
-            "3" => 2,
-            "4" => 3,
+        let target_mode = match key {
+            "1" => SidebarMode::Playlist,
+            "2" => SidebarMode::Browse,
             _ => return false,
-        };
-        let tabs = self.app.effective_sidebar_tabs();
-        let Some(&target_mode) = tabs.get(idx) else {
-            return false;
         };
         self.switch_visible_sidebar_mode(target_mode, window, cx);
         true
@@ -575,10 +566,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let tabs = self.app.effective_sidebar_tabs();
-        if tabs.len() < 2 {
-            return false;
-        }
+        let tabs = [SidebarMode::Playlist, SidebarMode::Browse];
         let cur = tabs
             .iter()
             .position(|&m| m == self.app.sidebar_mode())
@@ -602,7 +590,7 @@ impl WindowShell {
         } else {
             ScrollStrategy::Top
         };
-        self.catalog_ui.queue_scroll.scroll_to_item(next, strategy);
+        self.scroll_playlist_to_queue_item(next, strategy);
         self.notify_ui(cx);
     }
 
@@ -623,7 +611,7 @@ impl WindowShell {
         }
 
         match self.app.sidebar_mode() {
-            SidebarMode::Files => {
+            SidebarMode::Browse if self.effective_browse_page() == BrowsePage::Location => {
                 let len = self.catalog().rows().len();
                 match key {
                     "up" => {
@@ -666,7 +654,8 @@ impl WindowShell {
                     _ => false,
                 }
             }
-            SidebarMode::Queue => {
+            SidebarMode::Browse => false,
+            SidebarMode::Playlist => {
                 let len = self.catalog().queue().len();
                 match key {
                     "up" => {
@@ -680,7 +669,7 @@ impl WindowShell {
                     "home" | "end" => {
                         if let Some(next) = ListCursor::edge(key == "end", len) {
                             self.catalog_ui.queue_focus_index = Some(next);
-                            self.catalog_ui.queue_scroll.scroll_to_item(
+                            self.scroll_playlist_to_queue_item(
                                 next,
                                 if key == "end" {
                                     ScrollStrategy::Bottom
@@ -695,9 +684,8 @@ impl WindowShell {
                     "enter" => {
                         if let Some(ix) = ListCursor::clamp(self.catalog_ui.queue_focus_index, len)
                             .or_else(|| (len > 0).then_some(0))
-                            && let Some(item) = self.catalog().queue().get(ix).cloned()
                         {
-                            self.open_media_uri(&item.uri, Some(item.title), cx);
+                            self.play_queue_row(ix, cx);
                         }
                         true
                     }
@@ -718,7 +706,6 @@ impl WindowShell {
                     _ => false,
                 }
             }
-            SidebarMode::Sources | SidebarMode::Plugins => false,
         }
     }
 

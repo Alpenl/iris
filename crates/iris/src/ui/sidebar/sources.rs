@@ -1,13 +1,11 @@
-//! Media Library (`媒体库` / `Library`) sidebar panel: frequency-ordered Pinned Bookmarks,
-//! Recent Playback History (expanded by default), and Remote / Network Stream connections.
+//! 浏览 page home (继续观看, 位置, 插件面板) and the plugin panel page reached from it
+//! or from a plugin location's settings gear.
 
 use gpui::{
     App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px,
 };
-use iris_api::SourceManageAction;
-use iris_api::v2::source::SourceDescriptor;
 use iris_app::ActiveSource;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::library::{self, Kind};
@@ -16,13 +14,12 @@ use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
 use super::super::context_menu::{ContextMenu, ContextTarget};
-use super::super::kit::form::chip_button;
 use super::super::kit::list_row::{middle_ellipsis_title, row_action_icon};
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, compact_icon_button, ellipsis_text, hbetween,
     hstack, icon, section_label, tip, vstack,
 };
-use super::super::state::BuiltinDialog;
+use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -47,10 +44,10 @@ fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
     }
 }
 
-pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> impl IntoElement {
+pub(super) fn render_browse_home(model: &Entity<WindowShell>, cx: &App) -> impl IntoElement {
     let t = ThemeTokens::of(cx);
     div()
-        .id("sidebar-sources-scroll")
+        .id("sidebar-browse-home")
         .w_full()
         .flex_1()
         .min_h(px(0.))
@@ -63,49 +60,362 @@ pub(super) fn render_sidebar_sources(model: &Entity<WindowShell>, cx: &App) -> i
                 }
             },
         ))
-        .p(px(10.))
+        .px(px(10.))
+        .pb(px(10.))
         .flex()
         .flex_col()
         .gap(px(14.))
-        .child(bookmarks_section(model, t, cx))
         .child(recent_history_section(model, t, cx))
-        .child(remote_sources_section(model, t, cx))
+        .child(locations_section(model, t, cx))
+        .children(panels_section(model, t, cx))
+        .child(manage_plugins_row(model, t, cx))
 }
 
-/// Section with a title, an optional non-zero count badge, and a lightweight single-line hint when empty.
-fn counted_section(
-    title: &'static str,
-    count: usize,
-    empty_hint: &'static str,
-    t: ThemeTokens,
+/// 「首页 / 插件名 / 设置」 page showing one plugin's sidebar panel.
+pub(super) fn render_plugin_panel_page(
+    model: &Entity<WindowShell>,
+    plugin_id: &str,
+    window: &gpui::Window,
     cx: &App,
-) -> Div {
+) -> impl IntoElement + use<> {
+    let m = model.read(cx);
+    let t = ThemeTokens::of(cx);
+    let loc = m.ui_locale();
+    let exclusive = m.app.exclusive_sidebar_plugin().is_some();
+    let has_sources = m.plugin_has_sources(plugin_id);
+    let name = m
+        .plugins()
+        .media_sources()
+        .into_iter()
+        .find(|(p, _, _)| *p == plugin_id)
+        .map(|(_, n, _)| n.to_owned())
+        .or_else(|| {
+            m.plugins()
+                .sidebar_panels()
+                .into_iter()
+                .find(|(p, _)| *p == plugin_id)
+                .map(|(_, panel)| panel.title.clone())
+                .filter(|t| !t.trim().is_empty())
+        })
+        .unwrap_or_else(|| plugin_id.to_owned());
+    let mut crumbs = hstack(4.)
+        .flex_1()
+        .min_w(px(0.))
+        .when(!exclusive, |d| d.child(super::home_crumb(model, loc, t)));
+    if has_sources {
+        let pid = plugin_id.to_owned();
+        crumbs = crumbs
+            .child(
+                div()
+                    .id("sb-panel-crumb-plugin")
+                    .min_w(px(0.))
+                    .px(px(3.))
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                    .child(ellipsis_text(name))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.open_plugin_location(&pid, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child("/"),
+            )
+            .child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(loc.pick("设置", "Settings")),
+            );
+    } else {
+        crumbs = crumbs.child(ellipsis_text(name).text_size(t.text_sm).text_color(t.text));
+    }
     div()
         .w_full()
+        .flex_1()
+        .min_h(px(0.))
         .flex()
         .flex_col()
-        .gap(px(6.))
         .child(
             div()
                 .w_full()
+                .flex_none()
+                .px(px(10.))
+                .py(px(6.))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(section_label(title, t))
-                .when(count > 0, |d| {
-                    d.child(badge_pill(count.to_string(), false, t, cx))
-                }),
+                .when(!m.hide_shell_dividers(), |d| {
+                    d.border_b_1().border_color(t.line)
+                })
+                .child(crumbs),
         )
-        .when(count == 0, |d| {
-            d.child(
-                div()
-                    .px(px(2.))
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(empty_hint),
+        .child(super::super::plugin_ui::render_plugin_sidebar(
+            model, plugin_id, window, cx,
+        ))
+}
+
+impl WindowShell {
+    /// Opens a plugin's location: its active source if already browsing it, else its first source.
+    pub(in crate::ui) fn open_plugin_location(
+        &mut self,
+        plugin_id: &str,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let browsing = matches!(
+            self.catalog().active_source(),
+            ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id
+        );
+        if browsing {
+            self.show_browse_page(BrowsePage::Location, cx);
+            return;
+        }
+        let first = self
+            .plugins()
+            .media_sources()
+            .into_iter()
+            .find(|(p, _, _)| *p == plugin_id)
+            .map(|(_, _, d)| d.id.clone());
+        if let Some(sid) = first {
+            self.browse_plugin_source(plugin_id, &sid, None, None, None, cx);
+        }
+    }
+}
+
+/// 管理与发现插件 link and plugin rescan at the foot of the home.
+fn manage_plugins_row(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+    let loc = model.read(cx).ui_locale();
+    hbetween(6.)
+        .w_full()
+        .child(
+            div()
+                .id("sb-pl-manage")
+                .flex_1()
+                .h(t.control_h_sm)
+                .px(px(6.))
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(t.radius_sm)
+                .cursor_pointer()
+                .text_size(t.text_xs)
+                .text_color(t.text_muted)
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.open_settings_tab(Some(SettingsTab::Plugins));
+                    this.reconcile_input_focus(w, cx);
+                    this.notify_ui(cx);
+                }))
+                .child(icon(Icon::Settings, 12., t.text_dim))
+                .child(
+                    ellipsis_text(loc.pick("管理与发现插件…", "Manage & Discover Plugins…"))
+                        .flex_1(),
+                ),
+        )
+        .child(
+            compact_icon_button("sb-pl-reload", Icon::Refresh, false, false, t)
+                .tooltip(tip(loc.pick("重新扫描插件", "Reload Plugins"), None))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.reload_plugins(cx);
+                })),
+        )
+}
+
+/// Home row: icon, title, optional trailing element, chevron; whole row clickable.
+fn home_row(
+    id: impl Into<gpui::ElementId>,
+    glyph: Icon,
+    title: String,
+    active: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(HOME_ROW_H))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .when(active, |d| d.bg(t.selected))
+        .when(!active, |d| d.hover(|s| s.bg(t.hover)))
+        .child(icon(glyph, 13., if active { t.accent } else { t.text_dim }))
+        .child(
+            ellipsis_text(title)
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(if active { t.text } else { t.text_muted }),
+        )
+}
+
+const HOME_ROW_H: f32 = 32.;
+
+fn chevron(t: ThemeTokens) -> Div {
+    div()
+        .flex_none()
+        .text_size(t.text_md)
+        .text_color(t.text_faint)
+        .child("›")
+}
+
+/// 位置: the local folder, pinned bookmarks, and one entry per source plugin.
+fn locations_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let active_plugin: Option<String> = match m.catalog().active_source() {
+        ActiveSource::Plugin(ps) => Some(ps.plugin_id.clone()),
+        ActiveSource::Local => None,
+    };
+    let local_title = m
+        .catalog()
+        .local_dir()
+        .folder()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| loc.pick("本地文件夹", "Local Folder").to_owned());
+    let local_row = home_row("home-loc-local", Icon::Folder, local_title, false, t)
+        .child(chevron(t))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            if this.catalog().local_dir().folder().is_some() {
+                this.browse_local_source(cx);
+                this.show_browse_page(BrowsePage::Location, cx);
+            } else {
+                this.open_folder(&super::super::actions::OpenFolder, w, cx);
+            }
+        }));
+
+    let media_sources = m.plugins().media_sources();
+    let groups = iris_app::sidebar_pages::group_sources_by_plugin(&media_sources);
+    let plugin_rows: Vec<Stateful<Div>> = groups
+        .iter()
+        .filter(|g| m.app.plugin_surface_visible(g.plugin_id))
+        .enumerate()
+        .map(|(i, g)| {
+            let pid = g.plugin_id.to_owned();
+            let glyph = super::super::plugin_runtime::source_icon_for_name(g.icon);
+            let is_active = active_plugin.as_deref() == Some(g.plugin_id);
+            home_row(
+                ("home-loc-plugin", i),
+                glyph,
+                g.plugin_name.to_owned(),
+                is_active,
+                t,
             )
+            .when(g.sources.len() > 1, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(g.sources.len().to_string()),
+                )
+            })
+            .child(chevron(t))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.open_plugin_location(&pid, cx);
+            }))
         })
+        .collect();
+
+    let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
+    let bookmark_rows = bookmarks.into_iter().enumerate().map(|(i, bm)| {
+        let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
+        let glyph = match &bm.uri {
+            MediaUri::Local(_) => Icon::Bookmark,
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                ..
+            } => m.plugin_source_icon(plugin_id, source_id),
+            MediaUri::HttpUrl(_) => Icon::Link,
+        };
+        bookmark_card(model, i, bm, glyph, confirming, loc, t)
+    });
+
+    let providers = m.plugins().source_providers();
+    let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
+        let cmd = spec.add_command_id;
+        let label = format_add_provider_label(loc, &spec.label);
+        button(
+            ("src-provider-add", i),
+            label,
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.invoke_plugin_command(&pid, &cmd, w, cx);
+        }))
+    });
+    let actions_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.))
+        .children(provider_buttons)
+        .child(
+            button(
+                "src-open-http",
+                loc.pick("打开网络流 URL…", "Open Network Stream…"),
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+            })),
+        );
+
+    vstack(6.)
+        .w_full()
+        .child(section_label(loc.pick("位置", "Locations"), t))
+        .child(
+            vstack(2.)
+                .w_full()
+                .child(local_row)
+                .children(bookmark_rows)
+                .children(plugin_rows),
+        )
+        .child(actions_row)
+}
+
+/// 插件面板: plugins that publish a sidebar panel but have no sources.
+fn panels_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Option<Div> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let rows: Vec<Stateful<Div>> = m
+        .visible_sidebar_panels()
+        .into_iter()
+        .filter(|(pid, _)| !m.plugin_has_sources(pid))
+        .enumerate()
+        .map(|(i, (pid, panel))| {
+            let pid = pid.to_owned();
+            let title = if panel.title.trim().is_empty() {
+                pid.clone()
+            } else {
+                panel.title.clone()
+            };
+            home_row(("home-panel", i), Icon::Puzzle, title, false, t)
+                .child(chevron(t))
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
+                }))
+        })
+        .collect();
+    (!rows.is_empty()).then(|| {
+        vstack(6.)
+            .w_full()
+            .child(section_label(loc.pick("插件面板", "Plugin Panels"), t))
+            .child(vstack(2.).w_full().children(rows))
+    })
 }
 
 fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
@@ -156,7 +466,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         .text_color(t.text_faint)
                         .child(if collapsed { "▸" } else { "▾" }),
                 )
-                .child(section_label(loc.pick("最近播放", "Recent"), t))
+                .child(section_label(loc.pick("继续观看", "Continue Watching"), t))
                 .when(count > 0, |d| {
                     d.child(badge_pill(count.to_string(), false, t, cx))
                 })
@@ -543,35 +853,6 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     sec
 }
 
-fn bookmarks_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
-    counted_section(
-        loc.pick("常驻书签", "Bookmarks"),
-        bookmarks.len(),
-        loc.pick(
-            "在目录操作栏点击书签按钮可将常用文件夹固定在此处",
-            "Bookmark folders from the Files toolbar to keep them here.",
-        ),
-        t,
-        cx,
-    )
-    .children(bookmarks.into_iter().enumerate().map(|(i, bm)| {
-        let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
-        let glyph = match &bm.uri {
-            MediaUri::Local(_) => Icon::Folder,
-            MediaUri::Plugin {
-                plugin_id,
-                source_id,
-                ..
-            } => m.plugin_source_icon(plugin_id, source_id),
-            MediaUri::HttpUrl(_) => Icon::Link,
-        };
-        bookmark_card(model, i, bm, glyph, confirming, loc, t)
-    }))
-}
-
 fn bookmark_card(
     model: &Entity<WindowShell>,
     i: usize,
@@ -632,263 +913,6 @@ fn bookmark_card(
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.open_bookmark(&bm, cx);
         }))
-}
-
-struct PluginSourceGroup {
-    plugin_id: String,
-    plugin_name: String,
-    entries: Vec<(usize, SourceDescriptor)>,
-}
-
-/// Connected `MediaSource` instances grouped by owning plugin plus secondary remote/network actions.
-fn remote_sources_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let active_plugin_source: Option<(String, String)> = match m.catalog().active_source() {
-        ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
-        ActiveSource::Local => None,
-    };
-
-    // Preserve first-seen plugin order while grouping multiple sources from the same plugin.
-    let mut groups: Vec<PluginSourceGroup> = Vec::new();
-    let mut total_sources = 0usize;
-    for (i, (pid, pname, desc)) in m.plugins().media_sources().into_iter().enumerate() {
-        total_sources += 1;
-        if let Some(group) = groups.iter_mut().find(|g| g.plugin_id == pid) {
-            group.entries.push((i, desc.clone()));
-        } else {
-            groups.push(PluginSourceGroup {
-                plugin_id: pid.to_string(),
-                plugin_name: pname.to_string(),
-                entries: vec![(i, desc.clone())],
-            });
-        }
-    }
-
-    let providers = m.plugins().source_providers();
-    let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
-        let cmd = spec.add_command_id;
-        let label = format_add_provider_label(loc, &spec.label);
-        button(
-            ("src-provider-add", i),
-            label,
-            ButtonVariant::Secondary,
-            ButtonSize::Sm,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.invoke_plugin_command(&pid, &cmd, w, cx);
-        }))
-    });
-
-    let actions_row = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .gap(px(6.))
-        .children(provider_buttons)
-        .child(
-            button(
-                "src-open-http",
-                loc.pick("打开网络流 URL…", "Open Network Stream…"),
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-            })),
-        );
-
-    counted_section(
-        loc.pick("远程数据源与网络流", "Remote Sources & Streams"),
-        total_sources,
-        loc.pick(
-            "尚未连接远程存储或云盘数据源",
-            "No remote storage or cloud sources connected yet.",
-        ),
-        t,
-        cx,
-    )
-    .children(groups.into_iter().map(|group| {
-        let PluginSourceGroup {
-            plugin_id: pid,
-            plugin_name: pname,
-            entries,
-        } = group;
-        let count = entries.len();
-        let rows = entries.into_iter().map(|(i, desc)| {
-            let is_active = active_plugin_source
-                .as_ref()
-                .is_some_and(|(ap, asid)| ap == &pid && asid == &desc.id);
-            source_row(model, m, i, (&pid, desc), is_active, t, cx)
-        });
-        vstack(4.)
-            .w_full()
-            .child(
-                hbetween(6.)
-                    .w_full()
-                    .px(px(2.))
-                    .child(
-                        hstack(0.).flex_1().min_w(px(0.)).child(
-                            ellipsis_text(pname)
-                                .flex_1()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim),
-                        ),
-                    )
-                    .when(count > 1, |d| {
-                        d.child(badge_pill(count.to_string(), false, t, cx))
-                    }),
-            )
-            .child(
-                vstack(2.)
-                    .w_full()
-                    .p(px(3.))
-                    .rounded(t.radius_md)
-                    .bg(t.card_bg)
-                    .border_1()
-                    .border_color(t.line)
-                    .children(rows),
-            )
-    }))
-    .child(actions_row)
-}
-
-fn source_row(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    i: usize,
-    (pid, desc): (&str, SourceDescriptor),
-    is_active: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> Stateful<Div> {
-    let loc = m.ui_locale();
-    let rm_confirming = m.is_confirming_parts(&["rm-src:", pid, ":", &desc.id]);
-    let glyph = super::super::plugin_runtime::source_icon_for_name(desc.icon.as_deref());
-    let mono_font = ThemeFonts::of(cx).mono;
-    let pid_browse = pid.to_string();
-    let sid_browse = desc.id.clone();
-    let subtitle = desc.subtitle.clone().filter(|s| !s.is_empty());
-
-    let auth_cmd = desc.auth_command_id.clone().filter(|_| desc.requires_auth);
-    let has_actions = auth_cmd.is_some() || desc.configurable || desc.removable;
-
-    let mut actions = hstack(2.).flex_none();
-    if let Some(cmd) = auth_cmd {
-        let pid_auth = pid.to_string();
-        actions = actions.child(
-            chip_button(("src-login", i), loc.pick("登录", "Sign In"), false, t).on_click(
-                model_listener(model, move |this, _, w, cx| {
-                    this.invoke_plugin_command(&pid_auth, &cmd, w, cx);
-                }),
-            ),
-        );
-    }
-    if desc.configurable {
-        let pid_cfg = pid.to_string();
-        let sid_cfg = desc.id.clone();
-        actions = actions.child(
-            compact_icon_button(("src-cfg", i), Icon::Settings, false, false, t)
-                .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.manage_plugin_source(
-                        &pid_cfg,
-                        &sid_cfg,
-                        SourceManageAction::Configure,
-                        w,
-                        cx,
-                    );
-                })),
-        );
-    }
-    if desc.removable {
-        let pid_rm = pid.to_string();
-        let sid_rm = desc.id.clone();
-        let rm_key = format!("rm-src:{pid}:{}", desc.id);
-        let on_remove = model_listener(model, move |this, _, w, cx| {
-            if this.confirm_destructive(rm_key.clone(), cx) {
-                this.manage_plugin_source(&pid_rm, &sid_rm, SourceManageAction::Remove, w, cx);
-            }
-        });
-        if rm_confirming {
-            actions = actions.child(
-                button(
-                    ("src-rm", i),
-                    loc.pick("确认移除", "Confirm"),
-                    ButtonVariant::Danger,
-                    ButtonSize::Xs,
-                    t,
-                )
-                .on_click(on_remove),
-            );
-        } else {
-            actions = actions.child(
-                compact_icon_button(("src-rm", i), Icon::Close, false, false, t)
-                    .tooltip(tip(loc.pick("移除数据源", "Remove Source"), None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(on_remove),
-            );
-        }
-    }
-
-    div()
-        .id(("src-inst", i))
-        .w_full()
-        .px(px(7.))
-        .py(px(5.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .rounded(t.radius_sm)
-        .cursor_pointer()
-        .when(is_active, |d| d.bg(t.selected))
-        .when(!is_active, |d| d.hover(|s| s.bg(t.hover)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.browse_plugin_source(&pid_browse, &sid_browse, None, None, None, cx);
-        }))
-        .child(icon(
-            glyph,
-            13.,
-            if is_active { t.accent } else { t.text_dim },
-        ))
-        .child(
-            vstack(1.)
-                .flex_1()
-                .min_w(px(0.))
-                .child(
-                    hstack(0.).w_full().child(
-                        ellipsis_text(desc.name)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .text_color(if is_active { t.text } else { t.text_muted }),
-                    ),
-                )
-                .when_some(subtitle, |d, sub| {
-                    d.child(
-                        hstack(0.).w_full().child(
-                            ellipsis_text(sub)
-                                .flex_1()
-                                .font_family(mono_font)
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint),
-                        ),
-                    )
-                }),
-        )
-        .when(has_actions, |d| d.child(actions))
-        .when(!has_actions, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .text_size(t.text_md)
-                    .text_color(t.text_faint)
-                    .child("›"),
-            )
-        })
 }
 
 #[cfg(test)]

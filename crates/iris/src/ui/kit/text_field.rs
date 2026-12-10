@@ -18,7 +18,7 @@ use iris_core::catalog::SidebarMode;
 
 use super::super::WindowShell;
 use super::super::actions::{OsCopy, OsCut, OsPaste, OsSelectAll};
-use super::super::state::settings_keys;
+use super::super::state::{BrowsePage, settings_keys};
 use super::super::views::model_listener;
 use super::text_buffer::compute_scroll_x;
 pub(in crate::ui) use super::text_buffer::{TextInputBuffers, TextInputState};
@@ -923,8 +923,7 @@ impl WindowShell {
                     TextInputBuffers::modal_has_input_key(pid, modal, key)
                 })
         } else if key.starts_with("sb:") {
-            self.sidebar_is_visible()
-                && self.app.sidebar_mode() == SidebarMode::Plugins
+            self.visible_plugin_panel().is_some()
                 && !modal_visible
                 && !self.overlays.has_menu_or_modal()
         } else if key.starts_with(settings_keys::PREFIX) {
@@ -956,7 +955,8 @@ impl WindowShell {
         }
         let modal_visible = self.has_host_consent() || self.plugins().active_modal().is_some();
         let files_visible = self.sidebar_is_visible()
-            && self.app.sidebar_mode() == SidebarMode::Files
+            && self.app.sidebar_mode() == SidebarMode::Browse
+            && self.effective_browse_page() == BrowsePage::Location
             && !modal_visible
             && !self.overlays.has_menu_or_modal();
         let form_visible = self

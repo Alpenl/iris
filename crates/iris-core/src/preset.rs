@@ -198,7 +198,7 @@ pub struct PresetLayout {
 impl Default for PresetLayout {
     fn default() -> Self {
         Self {
-            sidebar_mode: SidebarMode::Files,
+            sidebar_mode: SidebarMode::Browse,
             window_size: None,
             speed: 1.0,
             aspect: AspectMode::Original,
@@ -1117,7 +1117,7 @@ mod tests {
                 directory_side: Some(Side::Right),
                 directory_width: Some(360.0),
                 directory_open: Some(true),
-                sidebar_mode: Some(SidebarMode::Plugins),
+                sidebar_mode: Some(SidebarMode::Browse),
                 ..Default::default()
             }),
             playback: Some(PlaybackPatch {
@@ -1133,7 +1133,7 @@ mod tests {
         };
 
         let cur_layout = PresetLayout {
-            sidebar_mode: SidebarMode::Files,
+            sidebar_mode: SidebarMode::Browse,
             window_size: Some((1280., 800.)),
             speed: 1.0,
             aspect: AspectMode::Original,
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(settings.seek_step, 5.0);
         assert_eq!(settings.sub_pos, 85);
         assert!(settings.volume_boost);
-        assert_eq!(tr.sidebar_mode, Some(SidebarMode::Plugins));
+        assert_eq!(tr.sidebar_mode, Some(SidebarMode::Browse));
         assert_eq!(tr.aspect, Some(AspectMode::Ratio16x9));
         assert_eq!(
             tr.open_source,
@@ -1178,7 +1178,7 @@ mod tests {
             None,
             &mut settings,
             PresetLayout {
-                sidebar_mode: SidebarMode::Plugins,
+                sidebar_mode: SidebarMode::Browse,
                 window_size: Some((1280., 800.)),
                 speed: 1.0,
                 aspect: AspectMode::Ratio16x9,
@@ -1195,7 +1195,7 @@ mod tests {
         assert_eq!(settings.seek_step, 7.0);
         assert_eq!(settings.sub_pos, 92);
         assert!(!settings.volume_boost);
-        assert_eq!(tr_back.sidebar_mode, Some(SidebarMode::Files));
+        assert_eq!(tr_back.sidebar_mode, Some(SidebarMode::Browse));
         assert_eq!(tr_back.aspect, Some(AspectMode::Original));
         assert!(tr_back.restore_local_source);
         assert!(!rt.is_modified(&settings));

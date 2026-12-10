@@ -3,7 +3,6 @@
 //! Leaf module: depends only on `iris-core`, `iris-api`, and `std` (zero GPUI deps, zero cycles).
 
 use iris_api::v2::ErrorCode;
-use iris_core::catalog::SidebarMode;
 pub use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{AspectMode, PlayerActionError, Track};
 use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
@@ -208,16 +207,6 @@ pub const fn audio_eq_preset_label(locale: UiLocale, preset: AudioEqPreset) -> &
     }
 }
 
-/// Localized sidebar heading for each non-local [`SidebarMode`].
-pub const fn sidebar_mode_heading(locale: UiLocale, mode: SidebarMode) -> &'static str {
-    match mode {
-        SidebarMode::Files => locale.pick("本地目录", "Local Folder"),
-        SidebarMode::Sources => locale.pick("媒体库", "Library"),
-        SidebarMode::Queue => locale.pick("独立播放队列", "Play Queue"),
-        SidebarMode::Plugins => locale.pick("插件工作台", "Plugins"),
-    }
-}
-
 /// Localized hardware/software video decoding badge shown in titlebar metadata.
 pub(crate) fn write_hwdec_badge(locale: UiLocale, hwdec: &str, out: &mut String) {
     if hwdec.is_empty() || hwdec == "no" {
@@ -242,7 +231,6 @@ pub const fn audio_kind_label(locale: UiLocale) -> &'static str {
 #[cfg(test)]
 mod tests {
     use iris_api::v2::ErrorCode;
-    use iris_core::catalog::SidebarMode;
     use iris_core::locale::UiLocale;
     use iris_core::player::{AspectMode, PlayerActionError, Track, TrackKind};
     use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
@@ -250,8 +238,7 @@ mod tests {
     use super::{
         aspect_label, audio_channels_label, audio_eq_preset_label, audio_kind_label,
         default_plugin_media_title, deinterlace_label, error_code_label, hwdec_badge,
-        player_action_error_label, sidebar_mode_heading, theme_select_error_label, track_label,
-        video_eq_profile_label,
+        player_action_error_label, theme_select_error_label, track_label, video_eq_profile_label,
     };
 
     #[test]
@@ -340,17 +327,6 @@ mod tests {
             assert_ne!(
                 audio_eq_preset_label(UiLocale::ZhHans, p),
                 audio_eq_preset_label(UiLocale::En, p)
-            );
-        }
-        for m in [
-            SidebarMode::Files,
-            SidebarMode::Sources,
-            SidebarMode::Queue,
-            SidebarMode::Plugins,
-        ] {
-            assert_ne!(
-                sidebar_mode_heading(UiLocale::ZhHans, m),
-                sidebar_mode_heading(UiLocale::En, m)
             );
         }
 
@@ -498,15 +474,6 @@ mod tests {
         for preset in AudioEqPreset::ALL {
             let en = audio_eq_preset_label(UiLocale::En, preset);
             assert!(!en.is_empty() && !contains_cjk(en), "{preset:?}: {en}");
-        }
-        for mode in [
-            SidebarMode::Files,
-            SidebarMode::Sources,
-            SidebarMode::Queue,
-            SidebarMode::Plugins,
-        ] {
-            let en = sidebar_mode_heading(UiLocale::En, mode);
-            assert!(!en.is_empty() && !contains_cjk(en), "{mode:?}: {en}");
         }
         assert!(!contains_cjk(default_plugin_media_title(UiLocale::En)));
         assert!(!contains_cjk(audio_kind_label(UiLocale::En)));

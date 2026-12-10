@@ -548,18 +548,57 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         Some(&p1_uri),
         Some(photo_1.as_path()),
     );
-    assert!(!rig.catalog.queue().is_empty());
+    // 插队: a non-empty queue cuts in on an unrelated source item, is consumed as it
+    // plays, then playback returns to the source item after the one it cut in on.
+    assert_eq!(rig.catalog.queue().len(), 1);
     assert!(rig.catalog.can_step_media(&rig.plugins, Some(&p1_uri), 1));
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&p1_uri),
-        1,
-        false,
-        false,
-        Instant::now(),
-    ) {
+    let next = |rig: &mut CatalogRig, cur: &MediaUri| {
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(cur),
+            1,
+            false,
+            false,
+            Instant::now(),
+        )
+    };
+    match next(&mut rig, &p1_uri) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, u2),
+        other => panic!("expected the queue head to cut in, got {other:?}"),
+    }
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&p1_uri));
+    let page = crate::sidebar_pages::PlaylistPage::build(&rig.catalog, &rig.plugins, Some(&u2));
+    assert!(page.playing_queue_item);
+    assert!(
+        page.queue.is_empty(),
+        "the playing queue item is not listed again"
+    );
+    assert_eq!(
+        page.position(),
+        Some((1, 2)),
+        "header counts the source item cut in on"
+    );
+    assert_eq!(page.upcoming().len(), 1);
+    assert!(!page.number_grid);
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u2), 1));
+    match next(&mut rig, &u2) {
+        StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),
+        other => panic!("expected hand-back to the source after p1, got {other:?}"),
+    }
+    assert!(rig.catalog.queue().is_empty(), "played queue item consumed");
+    assert_eq!(
+        rig.catalog
+            .queue_played()
+            .iter()
+            .map(|q| &q.uri)
+            .collect::<Vec<_>>(),
+        [&u2]
+    );
+    assert_eq!(rig.catalog.queue_return_anchor(), None);
+    // With the queue empty the source steps on as before.
+    match next(&mut rig, &p1_uri) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),
         other => panic!("expected local photo step to p2, got {other:?}"),
     }
@@ -1023,7 +1062,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     let mut restarted = CatalogController::with_stores(
         LocationStore::load_from(&rig.locations_file()),
         Store::load_from_dir(&rig.data_dir()),
-        SidebarMode::Files,
+        SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
         Instant::now(),
@@ -1069,7 +1108,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     let cleared = CatalogController::with_stores(
         LocationStore::load_from(&rig.locations_file()),
         Store::load_from_dir(&rig.data_dir()),
-        SidebarMode::Files,
+        SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
         Instant::now(),
@@ -1082,7 +1121,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     let mut blocked = CatalogController::with_stores(
         LocationStore::load_from(&rig.locations_file()),
         Store::load_from_dir(&rig.data_dir()),
-        SidebarMode::Files,
+        SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
         Instant::now(),

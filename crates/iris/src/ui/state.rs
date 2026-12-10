@@ -230,6 +230,18 @@ pub(in crate::ui) struct AutoLoadMoreKey {
     pub(in crate::ui) next_page: String,
 }
 
+/// Which view the 浏览 (browse) sidebar page shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) enum BrowsePage {
+    /// 首页: 继续观看, 位置, 插件面板.
+    #[default]
+    Home,
+    /// The active source (local folder or a plugin's sources).
+    Location,
+    /// A plugin's sidebar panel (its 设置 page when it also has sources).
+    PluginPanel(String),
+}
+
 /// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
 /// `gpui::Task`s) paired with [`iris_app::CatalogController`].
 #[derive(Default)]
@@ -244,6 +256,15 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) hovered_queue_row: Option<usize>,
     pub(in crate::ui) hovered_recent_row: Option<usize>,
     pub(in crate::ui) recent_history_collapsed: bool,
+    /// Last 浏览 view the user picked; any catalog navigation since
+    /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
+    pub(in crate::ui) browse_page: BrowsePage,
+    pub(in crate::ui) browse_page_gen: u64,
+    /// Exclusive-preset plugin whose location was last pulled in, and the
+    /// `dir_generation` right after; stops a failing browse from retrying each frame.
+    pub(in crate::ui) exclusive_pull: Option<(String, u64)>,
+    /// 已播放 section of the playlist page is expanded.
+    pub(in crate::ui) played_expanded: bool,
     pub(in crate::ui) slideshow: iris_app::SlideshowState,
     pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
