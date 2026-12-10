@@ -60,24 +60,53 @@ pub(super) fn basic_proxy_auth_header(auth: &ProxyAuth) -> String {
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 const OS_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ProxyProto {
     HttpConnect,
     Socks5,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ProxyAuth {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ProxyEndpoint {
     pub proto: ProxyProto,
     pub host: String,
     pub port: u16,
     pub auth: Option<ProxyAuth>,
+}
+
+/// Opaque, comparable routing identity for keep-alive connection pooling.
+/// Ensures sockets opened directly vs. through different proxy endpoints/credentials
+/// are never mixed, without exposing credentials in `Debug` output.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProxyRouteKey(Option<ProxyEndpoint>);
+
+impl ProxyRouteKey {
+    pub fn direct() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn from_endpoint(ep: ProxyEndpoint) -> Self {
+        Self(Some(ep))
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl fmt::Debug for ProxyRouteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            None => f.write_str("ProxyRouteKey(direct)"),
+            Some(ep) => write!(f, "ProxyRouteKey({})", ep.redacted_string()),
+        }
+    }
 }
 
 impl ProxyEndpoint {
@@ -237,6 +266,15 @@ static DEFAULT_PROXY: ProxyState = ProxyState::new();
 
 pub(crate) fn resolve_for_url(url: &Url) -> Option<ProxyEndpoint> {
     DEFAULT_PROXY.resolve_for_url(url)
+}
+
+/// Resolves the comparable proxy routing key for `url`, respecting caller bypass.
+pub fn route_key_for_url(url: &Url, bypass_proxy: bool) -> ProxyRouteKey {
+    if bypass_proxy {
+        ProxyRouteKey::direct()
+    } else {
+        ProxyRouteKey(DEFAULT_PROXY.resolve_for_url(url))
+    }
 }
 
 pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {

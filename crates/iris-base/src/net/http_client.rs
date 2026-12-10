@@ -272,6 +272,23 @@ impl ChunkedReader<ResponseReader> {
     pub fn transport_mut(&mut self) -> &mut connection::Transport {
         self.inner.get_mut().get_mut().1
     }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Recovers the underlying transport only when chunk framing reached clean
+    /// EOF with zero unconsumed buffered bytes in either `BufReader` or prefix.
+    pub fn into_reusable_transport(self) -> Option<connection::Transport> {
+        if !self.eof || !self.inner.buffer().is_empty() {
+            return None;
+        }
+        let (cursor, transport) = self.inner.into_inner().into_inner();
+        if (cursor.position() as usize) != cursor.get_ref().len() {
+            return None;
+        }
+        Some(transport)
+    }
 }
 
 impl<R: Read> Read for ChunkedReader<R> {
@@ -343,6 +360,42 @@ pub enum HttpBody {
 }
 
 impl HttpBody {
+    pub fn is_eof(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Chunked(body) => body.is_eof(),
+            Self::Fixed(_, left) => *left == 0,
+            Self::CloseDelimited(_) => false,
+        }
+    }
+
+    /// Extracts the underlying keep-alive transport when a self-delimited body
+    /// has been completely drained with no trailing buffered bytes, replacing
+    /// `self` with `HttpBody::Empty`.
+    pub fn try_into_reusable_transport(&mut self) -> Option<connection::Transport> {
+        let reusable = match self {
+            Self::Fixed(reader, 0) => {
+                let cursor = &reader.get_ref().0;
+                (cursor.position() as usize) == cursor.get_ref().len()
+            }
+            Self::Chunked(body) => {
+                body.is_eof()
+                    && body.inner.buffer().is_empty()
+                    && (body.inner.get_ref().get_ref().0.position() as usize)
+                        == body.inner.get_ref().get_ref().0.get_ref().len()
+            }
+            Self::Empty | Self::Fixed(_, _) | Self::CloseDelimited(_) => false,
+        };
+        if !reusable {
+            return None;
+        }
+        match std::mem::replace(self, Self::Empty) {
+            Self::Fixed(reader, 0) => Some(reader.into_inner().1),
+            Self::Chunked(body) => body.into_reusable_transport(),
+            _ => None,
+        }
+    }
+
     pub fn set_body_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         let transport = match self {
             Self::Empty => return Ok(()),

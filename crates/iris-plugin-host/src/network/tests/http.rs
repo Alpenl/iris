@@ -309,3 +309,307 @@ fn revocation_interrupts_a_blocked_socket_and_other_instances_cannot_reuse_handl
     server.join().unwrap();
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+fn read_all(executor: &NetworkExecutor, handle: Id, ledger: &Ledger) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let res = execute(executor, Task::HttpRead { handle, len: 64 }, ledger).unwrap();
+        if let Some(blob) = res.blob {
+            out.extend_from_slice(&blob.bytes);
+        }
+        if res.value["eof"].as_bool() == Some(true) {
+            break;
+        }
+    }
+    let _ = executor.close(handle.0);
+    out
+}
+
+#[test]
+fn keep_alive_pool_reuses_single_tcp_connection_for_fixed_chunked_and_head() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ka", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let req1 = headers(&mut stream);
+        assert!(req1.to_ascii_lowercase().contains("connection: keep-alive"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+
+        let req2 = headers(&mut stream);
+        assert!(req2.starts_with("GET /ka "));
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+            )
+            .unwrap();
+
+        let req3 = headers(&mut stream);
+        assert!(req3.starts_with("HEAD /ka "));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")
+            .unwrap();
+
+        let req4 = headers(&mut stream);
+        assert!(req4.starts_with("GET /ka "));
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .unwrap();
+    });
+
+    let (grant, executor, origin, ledger) = setup(&url);
+
+    // 1. Fixed Content-Length body
+    let r1 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r1), &ledger), b"hello");
+
+    // 2. Chunked body — reuses same TCP connection
+    let r2 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r2), &ledger), b"world");
+
+    // 3. HEAD response (immediate recycle in receive()) — reuses same TCP connection
+    let head_task = Task::HttpStart {
+        method: "HEAD".into(),
+        url: url.clone(),
+        headers: Vec::new(),
+        body_handle: None,
+        stream_body: false,
+        follow_redirects: false,
+        timeout_ms: Some(2000),
+        origin_grant: Some(origin),
+    };
+    let r3 = execute(&executor, head_task, &ledger).unwrap();
+    assert_eq!(r3.value["status"], 200);
+
+    // 4. 204 No Content — reuses same TCP connection
+    let r4 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(r4.value["status"], 204);
+
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    executor.stop();
+    drop(grant);
+    thread.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn keep_alive_pool_isolates_plugins_and_evicts_idle_sockets_on_revoke() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/iso", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        // First connection belongs to plugin A; wait for EOF after revoke.
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        headers(&mut s1);
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA")
+            .unwrap();
+
+        // Second connection must be opened by plugin B (no cross-plugin reuse).
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        headers(&mut s2);
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB")
+            .unwrap();
+
+        // Verify plugin A's idle pooled socket closes promptly when revoked.
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1];
+        let eof = matches!(s1.read(&mut buf), Ok(0) | Err(_));
+        closed_tx.send(eof).unwrap();
+    });
+
+    let ledger = Ledger::default();
+    let make = |owner: &str| {
+        let grant = NetworkGrant::new(
+            owner.into(),
+            BTreeSet::from([Capability::NetHttp]),
+            NetworkDeclaration::default(),
+            &ledger,
+        )
+        .unwrap();
+        let origin = grant
+            .confirm_origin(&url, TransportKind::Http, &["127.0.0.1".parse().unwrap()])
+            .unwrap();
+        let exec = NetworkExecutor::new(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
+        (grant, exec, origin)
+    };
+    let make_ctx = |owner: &str| TaskContext {
+        instance_id: Id(1),
+        window: None,
+        owner: owner.into(),
+        role: Role::Control,
+        generation: Generation::default(),
+        cancel: HttpCancel::default(),
+        ledger: ledger.clone(),
+    };
+    let (grant_a, exec_a, origin_a) = make("plugin-a");
+    let (grant_b, exec_b, origin_b) = make("plugin-b");
+
+    let op_a = exec_a
+        .prepare(
+            start(&url, origin_a, false, false),
+            &BTreeMap::new(),
+            make_ctx("plugin-a"),
+        )
+        .unwrap();
+    let res_a = run(op_a).unwrap();
+    let read_a = exec_a
+        .prepare(
+            Task::HttpRead {
+                handle: handle(&res_a),
+                len: 16,
+            },
+            &BTreeMap::new(),
+            make_ctx("plugin-a"),
+        )
+        .unwrap();
+    assert_eq!(run(read_a).unwrap().blob.unwrap().bytes, b"A");
+
+    let op_b = exec_b
+        .prepare(
+            start(&url, origin_b, false, false),
+            &BTreeMap::new(),
+            make_ctx("plugin-b"),
+        )
+        .unwrap();
+    let res_b = run(op_b).unwrap();
+    let read_b = exec_b
+        .prepare(
+            Task::HttpRead {
+                handle: handle(&res_b),
+                len: 16,
+            },
+            &BTreeMap::new(),
+            make_ctx("plugin-b"),
+        )
+        .unwrap();
+    assert_eq!(run(read_b).unwrap().blob.unwrap().bytes, b"B");
+
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    grant_a.revoke();
+    assert!(closed_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+
+    exec_a.stop();
+    exec_b.stop();
+    drop((grant_a, grant_b));
+    thread.join().unwrap();
+}
+
+#[test]
+fn keep_alive_pool_retries_stale_socket_and_respects_connection_close() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/stale", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    let thread = std::thread::spawn(move || {
+        // Conn 1: answers HTTP/1.1 without Connection: close, then abruptly closes
+        // right after reading the next request (simulating mid-race keep-alive close).
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        headers(&mut s1);
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n#1")
+            .unwrap();
+        let _ = headers(&mut s1);
+        drop(s1);
+
+        // Conn 2: fresh dial from transparent GET retry; responds with Connection: close.
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        headers(&mut s2);
+        s2.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n#2")
+            .unwrap();
+
+        // Conn 3: because Conn 2 sent Connection: close, request #3 must open a new socket.
+        let (mut s3, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        headers(&mut s3);
+        s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n#3")
+            .unwrap();
+    });
+
+    let (grant, executor, origin, ledger) = setup(&url);
+
+    let r1 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r1), &ledger), b"#1");
+
+    // Request #2 hits Conn 1 which closes without replying; must retry transparently on Conn 2.
+    let r2 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r2), &ledger), b"#2");
+
+    // Request #3 must open Conn 3 because Conn 2 sent Connection: close.
+    let r3 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r3), &ledger), b"#3");
+
+    assert_eq!(accepts.load(Ordering::SeqCst), 3);
+    executor.stop();
+    drop(grant);
+    thread.join().unwrap();
+}
+
+#[test]
+fn keep_alive_pool_drops_direct_socket_without_peer_addr() {
+    use iris_base::net::http_client::{
+        HttpCancel, NetworkScope, connect_http_transport, proxy::ProxyRouteKey,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/direct-only", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (_s1, _) = listener.accept().unwrap();
+        let (_s2, _) = listener.accept().unwrap();
+        // Keep peer sockets open until both checkout_pooled() liveness probes finish.
+        let _ = done_rx.recv();
+    });
+
+    let (grant, executor, origin, ledger) = setup(&url);
+    let (req_grant, parsed) = grant
+        .request_normalized(
+            &url,
+            crate::network::TransportKind::Http,
+            Some(origin),
+            crate::ledger::Activity::default(),
+        )
+        .unwrap();
+    let scope = NetworkScope::authorized(parsed.clone(), req_grant.clone()).unwrap();
+    let cancel = HttpCancel::default();
+
+    // Direct socket with `peer_addr == None` must be rejected fail-closed by `return_pooled`.
+    let (transport1, _reg1, _) = connect_http_transport(&parsed, &scope, &cancel, None).unwrap();
+    req_grant.return_pooled(&parsed, ProxyRouteKey::direct(), transport1, None);
+    assert!(
+        req_grant
+            .checkout_pooled(&parsed, &ProxyRouteKey::direct())
+            .unwrap()
+            .is_none()
+    );
+
+    // Direct socket with verified `Some(peer_addr)` is pooled and re-checked on checkout.
+    let (transport2, _reg2, _) = connect_http_transport(&parsed, &scope, &cancel, None).unwrap();
+    let addr2 = transport2.peer_addr().unwrap();
+    req_grant.return_pooled(&parsed, ProxyRouteKey::direct(), transport2, Some(addr2));
+    let checked_out = req_grant
+        .checkout_pooled(&parsed, &ProxyRouteKey::direct())
+        .unwrap();
+    assert!(checked_out.is_some());
+    drop(checked_out);
+
+    let _ = done_tx.send(());
+    executor.stop();
+    drop((req_grant, grant));
+    server.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}

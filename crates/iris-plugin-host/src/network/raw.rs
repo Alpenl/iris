@@ -8,9 +8,11 @@ use iris_api::v2::ErrorCode;
 use iris_base::net::http_client::{
     HttpBody, HttpCancel, HttpClientError, HttpProxyMode, NetworkScope, SocketRegistration,
     Transport, connect_http_transport, http_request_target, is_tchar,
+    proxy::{ProxyRouteKey, route_key_for_url},
 };
 use std::{
     io::{self, Read, Write},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -32,11 +34,19 @@ pub(crate) struct RawRequest {
     pub cookies: Option<Arc<dyn Cookies>>,
 }
 
+pub(super) struct PoolMeta {
+    pub(super) url: Url,
+    pub(super) proxy: ProxyRouteKey,
+    pub(super) peer_addr: Option<SocketAddr>,
+}
+
 struct Connection {
     transport: Transport,
     registration: SocketRegistration,
     grant: Arc<RequestGrant>,
     cancel: HttpCancel,
+    reused: bool,
+    pool_meta: Option<PoolMeta>,
 }
 pub(crate) struct Upload {
     connection: Connection,
@@ -50,12 +60,43 @@ pub(crate) struct Response {
     body: HttpBody,
     grant: Arc<RequestGrant>,
     cancel: HttpCancel,
-    _registration: SocketRegistration,
+    _registration: Option<SocketRegistration>,
+    keep_alive: Option<PoolMeta>,
+}
+impl Response {
+    fn maybe_recycle(&mut self) {
+        if !self.body.is_eof() {
+            return;
+        }
+        let Some(meta) = self.keep_alive.take() else {
+            return;
+        };
+        if self.grant.check_live().is_err() || self.cancel.is_cancelled() {
+            return;
+        }
+        let Some(transport) = self.body.try_into_reusable_transport() else {
+            return;
+        };
+        // Detach from this completed request's cancel token before pooling so
+        // dropping/cancelling the request handle does not shut down the socket.
+        self._registration = None;
+        self.grant
+            .return_pooled(&meta.url, meta.proxy, transport, meta.peer_addr);
+    }
 }
 pub(crate) enum RawState {
     Upload(Upload),
     Response(Response),
     Closed,
+}
+
+pub(super) enum ReceiveError {
+    StalePooled,
+    Error(ErrorCode),
+}
+
+fn is_idempotent(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
 }
 
 pub(crate) fn open(
@@ -75,7 +116,8 @@ pub(crate) fn open(
     }
     let deadline = Instant::now() + request.timeout.min(Duration::from_secs(60));
     if streaming {
-        let connection = begin(&request, None, true, grant, cancel, deadline)?;
+        let connection = begin(&request, None, true, false, grant, cancel, deadline)
+            .map_err(|(code, _)| code)?;
         Ok(RawState::Upload(Upload {
             connection,
             request,
@@ -90,28 +132,74 @@ fn begin(
     request: &RawRequest,
     body: Option<&[u8]>,
     streaming: bool,
+    allow_pool: bool,
     grant: Arc<RequestGrant>,
     cancel: HttpCancel,
     deadline: Instant,
-) -> Result<Connection, ErrorCode> {
-    grant.check_live()?;
-    grant.check_credentials(&request.url, &request.headers)?;
+) -> Result<Connection, (ErrorCode, bool)> {
+    grant.check_live().map_err(|e| (e, false))?;
+    grant
+        .check_credentials(&request.url, &request.headers)
+        .map_err(|e| (e, false))?;
     if cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
+        return Err((ErrorCode::Cancelled, false));
     }
-    let scope = NetworkScope::authorized(request.url.clone(), grant.clone())
-        .map_err(|_| ErrorCode::Denied)?;
-    let (mut transport, registration, proxy_mode) = connect_http_transport(
-        &request.url,
-        &scope,
-        &cancel,
-        Some(deadline.min(Instant::now() + Duration::from_secs(30))),
-    )
-    .map_err(|error| transport_error(error, &grant, &cancel))?;
+    let lookup_proxy_key = route_key_for_url(&request.url, grant.bypass_proxy(&request.url));
+    let mut reused = false;
+    let (mut transport, registration, proxy_mode) = if allow_pool
+        && !streaming
+        && let Some(pooled) = grant
+            .checkout_pooled(&request.url, &lookup_proxy_key)
+            .map_err(|e| (e, false))?
+    {
+        grant
+            .cancel()
+            .link(&cancel)
+            .map_err(|_| (ErrorCode::Cancelled, false))?;
+        let reg = cancel
+            .register(pooled.tcp_stream())
+            .map_err(|_| (ErrorCode::Cancelled, false))?;
+        reused = true;
+        let mode = if lookup_proxy_key.is_direct() {
+            HttpProxyMode::Direct
+        } else {
+            HttpProxyMode::Tunnel {
+                route: lookup_proxy_key,
+            }
+        };
+        (pooled, reg, mode)
+    } else {
+        let scope = NetworkScope::authorized(request.url.clone(), grant.clone())
+            .map_err(|_| (ErrorCode::Denied, false))?;
+        connect_http_transport(
+            &request.url,
+            &scope,
+            &cancel,
+            Some(deadline.min(Instant::now() + Duration::from_secs(30))),
+        )
+        .map_err(|error| (transport_error(error, &grant, &cancel), false))?
+    };
     transport
         .set_body_deadline(Some(deadline))
-        .map_err(|e| io_error(e, &grant, &cancel))?;
-    let origin = Origin::of(&request.url)?;
+        .map_err(|e| (io_error(e, &grant, &cancel), reused))?;
+    let pool_meta = if streaming {
+        None
+    } else {
+        match &proxy_mode {
+            HttpProxyMode::Direct => transport.peer_addr().ok().map(|peer_addr| PoolMeta {
+                url: request.url.clone(),
+                proxy: ProxyRouteKey::direct(),
+                peer_addr: Some(peer_addr),
+            }),
+            HttpProxyMode::Tunnel { route } => Some(PoolMeta {
+                url: request.url.clone(),
+                proxy: route.clone(),
+                peer_addr: None,
+            }),
+            HttpProxyMode::ForwardProxy { .. } => None,
+        }
+    };
+    let origin = Origin::of(&request.url).map_err(|e| (e, reused))?;
     let host = if origin.host.contains(':') {
         format!("[{}]", origin.host)
     } else {
@@ -127,9 +215,14 @@ fn begin(
     } else {
         format!("{host}:{}", origin.port)
     };
+    let connection_hdr = if pool_meta.is_some() {
+        "keep-alive"
+    } else {
+        "close"
+    };
     let mut wire = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-        request.method, target, host_header
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: {}\r\n",
+        request.method, target, host_header, connection_hdr
     );
     if let HttpProxyMode::ForwardProxy { proxy_auth } = &proxy_mode {
         wire.push_str("Proxy-Connection: close\r\n");
@@ -161,7 +254,9 @@ fn begin(
             .as_ref()
             .and_then(|jar| jar.header(&request.url))
     {
-        grant.check_credentials(&request.url, &[("cookie".into(), cookie.clone())])?;
+        grant
+            .check_credentials(&request.url, &[("cookie".into(), cookie.clone())])
+            .map_err(|e| (e, false))?;
         wire.push_str("Cookie: ");
         wire.push_str(&cookie);
         wire.push_str("\r\n");
@@ -175,25 +270,27 @@ fn begin(
     }
     wire.push_str("\r\n");
     if wire.len() > 80 * 1024 {
-        return Err(ErrorCode::QuotaExceeded);
+        return Err((ErrorCode::QuotaExceeded, false));
     }
     let wire: Vec<u8> = wire.chars().map(|c| c as u8).collect();
     transport
         .write_all(&wire)
-        .map_err(|e| io_error(e, &grant, &cancel))?;
+        .map_err(|e| (io_error(e, &grant, &cancel), reused))?;
     if let Some(body) = body {
         transport
             .write_all(body)
-            .map_err(|e| io_error(e, &grant, &cancel))?;
+            .map_err(|e| (io_error(e, &grant, &cancel), reused))?;
     }
     transport
         .flush()
-        .map_err(|e| io_error(e, &grant, &cancel))?;
+        .map_err(|e| (io_error(e, &grant, &cancel), reused))?;
     Ok(Connection {
         transport,
         registration,
         grant,
         cancel,
+        reused,
+        pool_meta,
     })
 }
 
@@ -209,15 +306,34 @@ fn follow(
         if !seen.insert((request.method.clone(), request.url.as_str().to_owned())) {
             return Err(ErrorCode::InvalidArgument);
         }
-        let connection = begin(
-            &request,
-            body,
-            false,
-            grant.clone(),
-            cancel.clone(),
-            deadline,
-        )?;
-        let response = response::receive(connection, &request, deadline)?;
+        let mut allow_pool = true;
+        let response = loop {
+            let connection = match begin(
+                &request,
+                body,
+                false,
+                allow_pool,
+                grant.clone(),
+                cancel.clone(),
+                deadline,
+            ) {
+                Ok(conn) => conn,
+                Err((ErrorCode::IoError, true)) if allow_pool && is_idempotent(&request.method) => {
+                    allow_pool = false;
+                    continue;
+                }
+                Err((code, _)) => return Err(code),
+            };
+            match response::receive(connection, &request, deadline) {
+                Ok(resp) => break resp,
+                Err(ReceiveError::StalePooled) if allow_pool && is_idempotent(&request.method) => {
+                    allow_pool = false;
+                    continue;
+                }
+                Err(ReceiveError::StalePooled) => return Err(ErrorCode::IoError),
+                Err(ReceiveError::Error(code)) => return Err(code),
+            }
+        };
         if !request.follow_redirects || !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
         }
@@ -302,7 +418,11 @@ impl RawState {
             let Self::Upload(upload) = std::mem::replace(self, Self::Closed) else {
                 return Err(ErrorCode::BadState);
             };
-            let response = response::receive(upload.connection, &upload.request, upload.deadline)?;
+            let response = response::receive(upload.connection, &upload.request, upload.deadline)
+                .map_err(|e| match e {
+                ReceiveError::StalePooled => ErrorCode::IoError,
+                ReceiveError::Error(code) => code,
+            })?;
             if upload.request.follow_redirects
                 && matches!(response.status, 301 | 302 | 303 | 307 | 308)
             {
@@ -332,6 +452,9 @@ impl RawState {
         response.grant.check_live()?;
         if response.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
+        }
+        if response.body.is_eof() {
+            response.maybe_recycle();
         }
         Ok(n)
     }
