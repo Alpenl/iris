@@ -307,6 +307,7 @@ impl PluginController {
                     iris_plugin_host::PluginStatus::Dormant
                         | iris_plugin_host::PluginStatus::Loading
                 ) || (p.status == iris_plugin_host::PluginStatus::Ready
+                    && p.binding.as_ref().is_some_and(|b| b.is_live())
                     && !self.window.is_synced(plugin_id)))
         })
     }

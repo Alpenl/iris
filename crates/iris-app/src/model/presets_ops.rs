@@ -481,6 +481,7 @@ impl<S: SessionPort> AppModel<S> {
                     || (wanted_enabled && p.status == PluginStatus::Disabled)
                     || ((p.enabled || wanted_enabled)
                         && p.status == PluginStatus::Ready
+                        && p.binding.as_ref().is_some_and(|b| b.is_live())
                         && !self.plugins.is_synced(src_pid)))
         })
     }

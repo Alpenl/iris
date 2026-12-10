@@ -2526,7 +2526,9 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
 
     // Simulate an active dynamic plugin preset (`HostCommand::SetPresets` not in manifest)
     // and active plugin theme on Window 1.
-    win1.workbench.settings.active_preset = "plugin:vendor.dyn-preset/runtime-only".into();
+    let runtime_preset_id =
+        iris_core::preset::plugin_preset_id("vendor.dyn-preset", "runtime-only");
+    win1.workbench.settings.active_preset = runtime_preset_id.clone();
     win1.workbench.settings.theme_id = "plugin:vendor.dyn-preset".into();
 
     // 2. Window 2 opens before polling `attach_window` replay: shared Catalog already lists
@@ -2550,10 +2552,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             .is_none(),
         "attaching Window 2 must NOT downgrade Window 1's active dynamic plugin preset"
     );
-    assert_eq!(
-        win2.settings().active_preset,
-        "plugin:vendor.dyn-preset/runtime-only"
-    );
+    assert_eq!(win2.settings().active_preset, runtime_preset_id);
     assert!(
         !settings_file.exists(),
         "attaching Window 2 must not overwrite settings.conf with default preset"
@@ -2575,10 +2574,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             .is_none(),
         "disconnected 5th window must NEVER downgrade sibling windows' active plugin preset"
     );
-    assert_eq!(
-        win5.settings().active_preset,
-        "plugin:vendor.dyn-preset/runtime-only"
-    );
+    assert_eq!(win5.settings().active_preset, runtime_preset_id);
 
     // 4. Once Window 2 finishes syncing `vendor.dyn-preset` (and `runtime-only` genuinely does
     //    not exist in its replayed slots), `reconcile_plugin_presets` DOES fall back to default.
