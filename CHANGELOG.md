@@ -6,6 +6,28 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.27] — 2026-12-10
+
+### Added
+- **Unified 5-State Loop & Auto-Next Playback Modes (PR #201)**:
+  - Replaced separate loop/auto-next toggles with a unified 5-state playback mode cycle (`Pause at End`, `Repeat One`, `Play Next`, `Loop Playlist`, `Shuffle`) persisted via `OnEof` and `QueueOrder`, exposed in the playback dock, Minimal-mode controls, viewport context menu, Settings, keyboard shortcut (`L` / `CyclePlaybackMode`), and plugin `playback_modes_v1` snapshots/commands (`set_playback_mode`, `set_queue_order`).
+  - Added single-shot `Stop After Current` queue control, guarded natural-EOF auto-stepping against manual seeks/scrubs/frame-steps and single-item source playlists, cleared active `Repeat One` when changing queue order, and preserved `loop-file` across GPU reset reloads.
+- **Plugin API v0.0.1 Decoupling, `iris-plugins` Discover Registry & Single Preset (PR #203)**:
+  - Introduced `PLUGIN_API_VERSION = "0.0.1"` (`iris-api` / `iris-plugin-sdk`) with Cargo caret (`^`) SemVer compatibility checks across plugin install, review, load, and auto-update, while preserving read-only manifest fallback for `<= v0.0.26` installed plugins so they remain visible in Settings with localized API-incompatibility diagnostics and in-place GitHub upgrade eligibility.
+  - Decoupled workspace versioning into 3 tiers: host crates follow `[workspace.package].version` (`0.0.27`), `iris-api`/`iris-plugin-sdk` stay on `0.0.1`, and official/example plugins use independent `0.1.0` versions so host version bumps no longer churn embedded `Resources/Plugins/` Wasm bundles.
+  - Scoped the default community Discover catalog to the `iris-plugins` GitHub organization (`https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`), simplified plugin manifests from multi-preset `presets[]` to singular `preset`, and added Windows titlebar window-control refinements.
+
+### Changed
+- **CI Workflow Speed & Stability**:
+  - Added `timeout-minutes` bounds to CI jobs and `cargo test` steps in `.github/workflows/check.yml`, enabled `cancel-in-progress` for superseded `push` runs on `main`, and documented batch-PR merge and release guidelines in `AGENTS.md`.
+
+### Fixed
+- **Plugin UI Scroll, Hover Ellipsis, Preset Escape Guardrails & Control HTTP Sync (PR #200)**:
+  - Fixed sidebar plugin UI scrolling, captioned image flex shrinking, hover ellipsis clipping, preset popover anchoring on first open, and preset escape guardrails.
+  - Fixed Control HTTP handle/quota retention across media-only generation advances in `iris-plugin-webdav`, mailbox readiness gating across window transitions, and immediate HTTP handle cancellation cleanup in `iris-plugin-host` without lock reentrancy.
+
+---
+
 ## [v0.0.26] — 2026-12-10
 
 ### Added
