@@ -689,6 +689,7 @@ pub(in crate::ui) fn render_viewport(
         vp.image.zoomed(),
     );
 
+    let show_top_bar = m.show_minimal_top_bar();
     let fs_chip_data = m
         .fullscreen_name_chip_visible()
         .then(|| {
@@ -771,6 +772,9 @@ pub(in crate::ui) fn render_viewport(
         .children(super::plugin_runtime::overlay::render_timed_overlay(
             model, window, cx,
         ))
+        .when(show_top_bar, |d| {
+            d.child(super::titlebar::render_minimal_top_bar(model, window, cx))
+        })
         .when_some(fs_chip_data, |d, (name, info)| {
             d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })

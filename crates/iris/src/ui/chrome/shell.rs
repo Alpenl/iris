@@ -115,6 +115,16 @@ pub(in crate::ui) fn resolve_shell_presentation(
     }
 }
 
+/// Shows media information on unobstructed top hover in windowed Minimal mode.
+pub(in crate::ui) fn should_show_minimal_top_bar(
+    presentation: ShellPresentation,
+    fullscreen: bool,
+    minimal_hover_shown: bool,
+    has_title: bool,
+) -> bool {
+    !fullscreen && presentation.windowed_titlebar_hidden && minimal_hover_shown && has_title
+}
+
 /// Returns whether Minimal-mode (`TitlebarMode::Hidden`, windowed) frameless window controls
 /// should be shown: on unobstructed top-hotzone hover OR whenever the docked sidebar is open
 /// (regardless of whether the sidebar is docked on `Side::Left` or `Side::Right`).
@@ -355,6 +365,16 @@ impl WindowShell {
         self.shell_presentation().viewport_drag_window
     }
 
+    pub(in crate::ui) fn show_minimal_top_bar(&self) -> bool {
+        should_show_minimal_top_bar(
+            self.shell_presentation(),
+            self.is_fullscreen(),
+            self.chrome.titlebar_hover && !self.has_blocking_overlay(),
+            self.playback_view().current().is_some()
+                || self.playback_view().current_title().is_some(),
+        )
+    }
+
     pub(in crate::ui) fn show_minimal_window_controls(&self) -> bool {
         should_show_minimal_window_controls(
             self.shell_presentation(),
@@ -389,6 +409,22 @@ mod tests {
         should_show_minimal_window_controls,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
+
+    #[test]
+    fn minimal_top_bar_requires_windowed_hidden_hover_and_title() {
+        let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
+        let mut pres = resolve_shell_presentation(minimal, false, true, false);
+        assert!(super::should_show_minimal_top_bar(pres, false, true, true));
+        assert!(!super::should_show_minimal_top_bar(pres, true, true, true));
+        assert!(!super::should_show_minimal_top_bar(
+            pres, false, false, true
+        ));
+        assert!(!super::should_show_minimal_top_bar(
+            pres, false, true, false
+        ));
+        pres.windowed_titlebar_hidden = false;
+        assert!(!super::should_show_minimal_top_bar(pres, false, true, true));
+    }
 
     #[test]
     fn minimal_shell_keeps_frameless_titlebar_and_reveals_window_controls_on_hover_or_any_sidebar()

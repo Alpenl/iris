@@ -17,7 +17,7 @@ use objc::runtime::{Class, Object, Sel};
 use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{MediaKey, NowPlaying, PinchEvent};
+use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
 
 pub(super) use imageio::decode_thumbnail_imageio;
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -97,6 +97,47 @@ fn set_traffic_lights_hidden(win: id, hidden: bool) {
                 }
             }
         }
+    }
+}
+
+fn native_light_diameter(w: f64, h: f64) -> f64 {
+    (w.min(h) - (h - w).max(0.0)).max(8.0)
+}
+
+pub(crate) fn next_traffic_light_slot(window: &gpui::Window) -> Option<NativeLightSlot> {
+    let win = ns_window(window)?;
+    unsafe {
+        let close_btn: id = msg_send![win, standardWindowButton: 0u64];
+        let min_btn: id = msg_send![win, standardWindowButton: 1u64];
+        let zoom_btn: id = msg_send![win, standardWindowButton: 2u64];
+        if close_btn == nil || min_btn == nil || zoom_btn == nil {
+            return None;
+        }
+        let close: NSRect = msg_send![close_btn, frame];
+        let min: NSRect = msg_send![min_btn, frame];
+        let zoom: NSRect = msg_send![zoom_btn, frame];
+        let zb: NSRect = msg_send![zoom_btn, bounds];
+        let zoom_w: NSRect = msg_send![zoom_btn, convertRect: zb toView: nil];
+        let win_frame: NSRect = msg_send![win, frame];
+        if [close, min, zoom, zoom_w, win_frame].iter().any(|f| {
+            ![f.origin.x, f.origin.y, f.size.width, f.size.height]
+                .iter()
+                .all(|v| v.is_finite())
+        }) {
+            return None;
+        }
+        let spacing = (min.origin.x - close.origin.x).max(16.0);
+        let center_x = (zoom_w.origin.x + spacing + zoom_w.size.width / 2.0) as f32;
+        let center_y =
+            (win_frame.size.height - (zoom_w.origin.y + zoom_w.size.height / 2.0)) as f32;
+        let diameter = native_light_diameter(zoom.size.width, zoom.size.height) as f32;
+        (center_x.is_finite() && center_y.is_finite() && diameter.is_finite()).then_some(
+            NativeLightSlot {
+                center_x,
+                center_y,
+                diameter,
+            },
+        )
     }
 }
 
@@ -1054,6 +1095,12 @@ pub(crate) fn synth_mouse(
 #[cfg(test)]
 mod tests {
     use super::{floating_collection_behavior, should_strip_menu_key_equivalent, traffic_light_y};
+
+    #[test]
+    fn native_light_diameter_matches_square_and_legacy_frames() {
+        assert_eq!(super::native_light_diameter(14.0, 14.0), 14.0);
+        assert_eq!(super::native_light_diameter(14.0, 16.0), 12.0);
+    }
 
     #[test]
     fn floating_preserves_unrelated_space_flags_and_excludes_conflicting_roles() {

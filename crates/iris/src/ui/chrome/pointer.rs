@@ -61,7 +61,7 @@ pub(in crate::ui) fn render_top_pill(
     let pres = m.shell_presentation();
     let top_margin = if fullscreen {
         FLOAT_GAP
-    } else if pres.docked_titlebar || m.show_overlay_titlebar() {
+    } else if pres.docked_titlebar || m.show_overlay_titlebar() || m.show_minimal_top_bar() {
         f32::from(t.titlebar_h) + 12.
     } else {
         12.

@@ -90,7 +90,7 @@ pub(in crate::ui) fn can_merge_entries_into_controls_header(
         return false;
     }
     if is_macos {
-        sidebar_w >= macos_minimal_controls_width(control_h_md) + 2.0 * control_h_md + 16.0
+        sidebar_w >= macos_minimal_controls_width() + 2.0 * control_h_md + 16.0
     } else {
         sidebar_w >= windows_minimal_controls_width(control_h_md) + 3.0 * control_h_md + 22.0
     }
@@ -389,7 +389,7 @@ pub(super) fn render_minimal_controls_crown(
     let settings_btn = build_sidebar_settings_button(model, m, modal_open, false, t);
 
     if platform::IS_MACOS {
-        let left_reserve = macos_minimal_controls_width(ctrl_h) + 2.0;
+        let left_reserve = macos_minimal_controls_width() + 2.0;
         let pill_room = sidebar_w - left_reserve - 2.0 * ctrl_h - 18.0;
         let update_pill: Option<AnyElement> = (pill_room >= 52.0)
             .then(|| render_update_pill_for(model, m, modal_open, t, "sb", pill_room.min(168.0)))
@@ -651,7 +651,7 @@ mod tests {
         assert!(can_merge_entries_into_controls_header(
             false, minimal, true, 324.0, 38.0
         ));
-        // macOS left sidebar merges into top crown at >= 176px (1.0x) / >= 206px (1.35x)
+        // macOS left sidebar merges into top crown at >= 179px (1.0x) / >= 199px (1.35x)
         // (both well below MIN_DIRECTORY_WIDTH = 216px).
         assert!(!can_merge_entries_into_controls_header(
             true, minimal, true, 160.0, 28.0
