@@ -798,7 +798,7 @@ pub(in crate::ui) fn render_viewport(
             // In a window the drawer covers the video: dim it so the sidebar reads as on top.
             // Clicks on the scrim fall through to the viewport, which closes the drawer.
             let d = d.when(!fullscreen, |d| {
-                d.child(div().absolute().inset_0().bg(gpui::black().opacity(0.4)))
+                d.child(div().absolute().inset_0().bg(t.scrim))
             });
             d.child(fullscreen_dir_popup(
                 model,

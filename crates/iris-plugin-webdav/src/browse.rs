@@ -228,7 +228,7 @@ impl Job {
                         return Ok(Progress::Finished(
                             error(
                                 self.request,
-                                "服务器要求 Digest 认证，当前仅支持 Basic 或 Bearer",
+                                "服务器要求用 Digest 方式登录，Iris 现在只支持账号密码（Basic）和令牌（Bearer）。在 NAS 的 WebDAV 设置里打开 Basic 登录后再试。",
                             ),
                             None,
                         ));
@@ -311,14 +311,20 @@ pub(super) fn error(request_id: Id, message: impl Into<String>) -> Vec<HostComma
 }
 pub(super) fn failure(request: Id, code: ErrorCode) -> Vec<HostCommand> {
     let message = match code {
-        ErrorCode::Denied => "服务器未获授权，或未允许 HTTP 传输凭据",
-        ErrorCode::AuthFailed => "服务器认证失败，请检查凭据",
-        ErrorCode::Backpressure => "目录任务已满，请稍后重试",
-        ErrorCode::QuotaExceeded => "目录大小超过插件资源限制，请缩小服务器根目录",
-        ErrorCode::StaleHandle => "目录分页已失效，请刷新目录",
-        ErrorCode::Cancelled => "请求已取消",
-        ErrorCode::Timeout => "服务器请求超时",
-        _ => "WebDAV 请求失败，请检查服务器地址、权限和响应格式",
+        ErrorCode::Denied => {
+            "还没允许 Iris 连接这台服务器，或者地址是 http:// 而没允许明文发送密码。重新打开这个位置并在弹出的确认里允许；能用 https:// 的话换成 https://。"
+        }
+        ErrorCode::AuthFailed => {
+            "服务器说用户名或密码不对。如果最近在 NAS 上改过密码，这里也要更新。"
+        }
+        ErrorCode::Backpressure => "同时在读的文件夹太多了。稍等几秒再试。",
+        ErrorCode::QuotaExceeded => {
+            "这个文件夹里的东西太多，一次读不完。把「从哪个文件夹开始」改到更深一层再试。"
+        }
+        ErrorCode::StaleHandle => "文件夹内容刚刚变了，这份列表已经过期。刷新一下这个文件夹。",
+        ErrorCode::Cancelled => "已停止读取这个文件夹。需要时重新打开就行。",
+        ErrorCode::Timeout => "服务器太久没有回应。确认 NAS 开着、和这台电脑在同一网络，再重试。",
+        _ => "没能读到这个文件夹。检查地址对不对、这个账号有没有这个文件夹的权限，再重试。",
     };
     error(request, message)
 }

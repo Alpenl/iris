@@ -104,7 +104,7 @@ fn allocate_id(servers: &[WebDavConnection], name: &str, endpoint: &str) -> Stri
 pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool) -> PluginModal {
     let (modal_id, title) = match existing {
         Some(c) => (EDIT_MODAL_ID, format!("编辑 WebDAV · {}", c.name)),
-        None => (ADD_MODAL_ID, "添加 WebDAV 服务器".into()),
+        None => (ADD_MODAL_ID, "添加 WebDAV".into()),
     };
     let (auth_key, username) = match existing.map(|c| &c.auth) {
         Some(WebDavAuth::Basic { username }) => ("basic", username.as_str()),
@@ -121,38 +121,41 @@ pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool)
         })
         .unwrap_or("/");
     let sec_hint = if has_secret {
-        "留空保留已保存凭据；更换地址或账号需重新输入"
+        "已保存，留空就沿用。改了地址、登录方式或用户名，要重新填一次。"
     } else {
-        "输入密码或 Bearer Token（保存到系统凭据库）"
+        "存进系统钥匙串，不写进配置文件"
     };
     ModalBuilder::new(modal_id, title)
-        .subtitle("支持 NAS、Nextcloud、AList、dufs 等 HTTP/HTTPS WebDAV 存储")
+        .subtitle("NAS、Nextcloud、AList、dufs 这类 WebDAV 存储都可以。")
         .input(
             "name",
-            "连接名称",
+            "名称",
             existing.map_or("", |c| &c.name),
-            "例如：家庭 NAS",
+            "例如：家里的 NAS",
         )
         .input(
             "endpoint",
-            "服务器地址",
+            "地址",
             existing.map_or("", |c| &c.endpoint),
-            "https://nas.example.com:5006/dav",
+            "https://nas.local:5006/dav",
         )
-        .input("base_path", "根目录路径", base_val, "/Movies")
+        .label("不要把账号密码写进地址里", true, false)
         .select_pairs(
             "auth",
-            Some("认证方式".into()),
+            Some("登录方式".into()),
             auth_key,
             [
-                ("none", "无需认证 (None)"),
-                ("basic", "账号密码 (HTTP Basic)"),
-                ("bearer", "访问令牌 (Bearer Token)"),
+                ("basic", "账号密码"),
+                ("bearer", "令牌"),
+                ("none", "不需要"),
             ],
             None,
         )
-        .input("username", "用户名", username, "Basic 认证必填")
-        .secret_input("secret", "密码 / 令牌", sec_hint)
+        .input("username", "用户名", username, "选「账号密码」时填写")
+        .secret_input("secret", "密码", "选「令牌」时在这里填令牌")
+        .label(sec_hint, true, false)
+        .input("base_path", "从哪个文件夹开始", base_val, "/Movies")
+        .label("可留空，从根目录开始", true, false)
         .submit_label("保存")
         .cancel_label("取消")
         .build()
@@ -173,18 +176,19 @@ pub(super) fn validate_modal_submit(
     let edit = if modal_id == ADD_MODAL_ID {
         None
     } else if modal_id == EDIT_MODAL_ID {
-        let id = editing_id.ok_or("未找到正在编辑的连接，请重新打开配置")?;
+        let id = editing_id
+            .ok_or("未找到正在编辑的连接，它可能刚被移除。请关掉这个窗口重新打开编辑。")?;
         Some(
             servers
                 .iter()
                 .find(|s| s.id == id)
-                .ok_or("连接已被移除，请重新打开配置")?,
+                .ok_or("这个位置已经被移除了。需要的话重新添加一次。")?,
         )
     } else {
-        return Err("未知的配置表单".into());
+        return Err("这个表单已经过期。请关掉它重新打开。".into());
     };
     if edit.is_none() && servers.len() >= 32 {
-        return Err("最多配置 32 个 WebDAV 服务器".into());
+        return Err("最多只能添加 32 个 WebDAV 位置。先移除不用的再添加。".into());
     }
     let field = |key| values.get(key).map_or("", String::as_str);
     let name = field("name").trim();
@@ -201,10 +205,13 @@ pub(super) fn validate_modal_submit(
         || username.contains([':', '\r', '\n', '\0'])
         || secret.contains(['\r', '\n', '\0'])
     {
-        return Err("名称、地址或凭据无效或超长".into());
+        return Err(
+            "名称、地址、用户名或密码里有不支持的字符，或者太长了。检查一下再保存。".into(),
+        );
     }
-    let mut url =
-        validate_stream_url(endpoint).map_err(|_| "请输入不含账号密码的 HTTP/HTTPS 地址")?;
+    let mut url = validate_stream_url(endpoint).map_err(
+        |_| "地址要以 http:// 或 https:// 开头，而且不能带账号密码。账号密码请填在下面。",
+    )?;
     url.set_query(None);
     url.set_fragment(None);
     let auth = match field("auth") {
@@ -213,13 +220,16 @@ pub(super) fn validate_modal_submit(
             username: username.into(),
         },
         "bearer" => WebDavAuth::Bearer,
-        _ => return Err("请选择有效的认证方式，并填写 Basic 用户名".into()),
+        _ => return Err("选了「账号密码」就要填用户名。填上用户名，或换一种登录方式。".into()),
     };
     let reuse = edit.is_some_and(|old| {
         old.auth == auth && url::Url::parse(&old.endpoint).is_ok_and(|u| u.origin() == url.origin())
     });
     if auth != WebDavAuth::None && secret.is_empty() && !reuse {
-        return Err("新增连接或修改地址、账号、认证方式后，请重新输入密码或令牌".into());
+        return Err(
+            "还没填密码或令牌。新添加的位置，或改了地址、登录方式、用户名后，都要重新填一次。"
+                .into(),
+        );
     }
     let id = edit.map_or_else(
         || allocate_id(servers, name, url.as_str()),
@@ -235,7 +245,9 @@ pub(super) fn validate_modal_submit(
         auth,
         credential_key,
     };
-    conn.root_segments().map_err(|_| "根目录路径无效")?;
+    conn.root_segments().map_err(
+        |_| "「从哪个文件夹开始」不是有效的路径。写成 /Movies 这样，或留空从根目录开始。",
+    )?;
     let secret = (conn.auth != WebDavAuth::None && !secret.is_empty()).then(|| secret.into());
     Ok(ValidatedServer { conn, secret })
 }
