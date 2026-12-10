@@ -307,6 +307,31 @@ fn convert_plugin_preset_with_context<'w>(
     preset
 }
 
+/// Whether `plugin_id`'s preset `preset_id` takes the whole sidebar right now: it sets
+/// `layout.exclusive_sidebar`, the plugin holds `UiSidebar`, and its sidebar panel is up.
+/// Without a panel the normal sidebar stays, so a crashed plugin never leaves it empty.
+pub(super) fn preset_claims_sidebar(
+    window: &WindowSession,
+    plugin_id: &str,
+    preset_id: &str,
+) -> bool {
+    window.presets().into_iter().any(|(pid, _, spec)| {
+        pid == plugin_id
+            && spec.id == preset_id
+            && spec
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.exclusive_sidebar == Some(true))
+    }) && window
+        .list()
+        .iter()
+        .any(|p| p.id == plugin_id && p.has_capability(Capability::UiSidebar))
+        && window
+            .sidebar_panels()
+            .iter()
+            .any(|(pid, _)| *pid == plugin_id)
+}
+
 /// Converts all active plugin-contributed presets on `window` into sanitized,
 /// capability-enforced [`WorkspacePreset`] items.
 pub(super) fn plugin_presets_as_workspace(window: &WindowSession) -> Vec<WorkspacePreset> {

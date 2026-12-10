@@ -480,7 +480,7 @@ impl WindowShell {
         self.catalog_ui.sidebar_kb_active
             && self.sidebar_is_visible()
             && matches!(
-                self.catalog().sidebar_mode(),
+                self.app.sidebar_mode(),
                 SidebarMode::Files | SidebarMode::Queue
             )
     }
@@ -491,7 +491,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self) {
-        match self.catalog().sidebar_mode() {
+        match self.app.sidebar_mode() {
             SidebarMode::Files => {
                 let len = self.catalog().rows().len();
                 if len == 0 {
@@ -581,7 +581,7 @@ impl WindowShell {
         }
         let cur = tabs
             .iter()
-            .position(|&m| m == self.catalog().sidebar_mode())
+            .position(|&m| m == self.app.sidebar_mode())
             .unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
         self.switch_visible_sidebar_mode(tabs[next], window, cx);
@@ -622,7 +622,7 @@ impl WindowShell {
             _ => {}
         }
 
-        match self.catalog().sidebar_mode() {
+        match self.app.sidebar_mode() {
             SidebarMode::Files => {
                 let len = self.catalog().rows().len();
                 match key {

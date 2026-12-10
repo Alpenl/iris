@@ -164,7 +164,7 @@ impl WindowShell {
 
     fn desired_view_timers(&self) -> BTreeMap<ViewTimerSlot, (String, u32)> {
         let sidebar_visible =
-            self.sidebar_is_visible() && self.catalog().sidebar_mode() == SidebarMode::Plugins;
+            self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Plugins;
         let modal_timer = self.plugins().active_modal_timer();
         let sidebar_timers = if sidebar_visible {
             self.plugins().sidebar_panel_timers()

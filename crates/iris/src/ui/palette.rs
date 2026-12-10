@@ -157,7 +157,7 @@ impl WindowShell {
                 env!("CARGO_PKG_VERSION")
             ),
         };
-        let sb_cur = super::strings::chrome::sidebar_mode_label(loc, self.catalog().sidebar_mode());
+        let sb_cur = super::strings::chrome::sidebar_mode_label(loc, self.app.sidebar_mode());
         let sb_sub = match loc {
             UiLocale::ZhHans => format!("当前侧栏视图：{sb_cur}"),
             UiLocale::En => format!("Current sidebar view: {sb_cur}"),

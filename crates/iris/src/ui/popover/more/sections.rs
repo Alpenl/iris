@@ -191,7 +191,7 @@ pub(super) fn build_overflow_nodes(
                 PopoverAction::ToggleInfo,
             ),
             DockOverflowControl::PluginToolbar => {
-                for (pid, btn) in m.plugins().toolbar_buttons() {
+                for (pid, btn) in m.visible_toolbar_buttons() {
                     let glyph = btn
                         .icon
                         .as_deref()

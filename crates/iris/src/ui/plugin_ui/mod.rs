@@ -741,8 +741,7 @@ pub(in crate::ui) fn render_plugin_status_slot(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let badges: Vec<(String, StatusBadge)> = m
-        .plugins()
-        .status_badges()
+        .visible_status_badges()
         .into_iter()
         .map(|(pid, b)| (pid.to_string(), b.clone()))
         .collect();
@@ -885,8 +884,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let panels: Vec<(String, SidebarPanel)> = m
-        .plugins()
-        .sidebar_panels()
+        .visible_sidebar_panels()
         .into_iter()
         .map(|(pid, p)| (pid.to_string(), p.clone()))
         .collect();

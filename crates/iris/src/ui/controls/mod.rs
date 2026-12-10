@@ -150,8 +150,8 @@ impl WindowShell {
                     .is_none_or(|pid| self.plugins().is_ready(pid))
         });
         DockSlotOccupancy {
-            toolbar_buttons: self.plugins().toolbar_buttons().len(),
-            status_badges: self.plugins().status_badges().len(),
+            toolbar_buttons: self.visible_toolbar_buttons().len(),
+            status_badges: self.visible_status_badges().len(),
             has_stream_variant,
             has_dock_sidebar_toggle: self.windowed_titlebar_hidden(),
         }

@@ -449,15 +449,13 @@ fn build_plugin_overflow_model(
     let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
     let st_limit = visible_status_badge_limit(norm_w);
     let toolbar_items = m
-        .plugins()
-        .toolbar_buttons()
+        .visible_toolbar_buttons()
         .into_iter()
         .skip(tb_limit)
         .map(|(pid, b)| (pid.to_string(), b.clone()))
         .collect();
     let status_items = m
-        .plugins()
-        .status_badges()
+        .visible_status_badges()
         .into_iter()
         .skip(st_limit)
         .map(|(pid, b)| (pid.to_string(), b.clone()))

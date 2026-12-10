@@ -382,9 +382,39 @@ impl<S> AppModel<S> {
             .export_profile_bundle_json(app_version, selection, self.catalog.bookmarks())
     }
 
+    /// The plugin whose active preset took the whole sidebar (`layout.exclusive_sidebar`).
+    /// While set, only that plugin's panel, toolbar buttons and status badges are shown.
+    pub fn exclusive_sidebar_plugin(&self) -> Option<&str> {
+        let (plugin_id, preset_id) =
+            iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)?;
+        self.plugins
+            .preset_claims_sidebar(plugin_id, preset_id)
+            .then_some(plugin_id)
+    }
+
+    /// Whether `plugin_id`'s panel, toolbar buttons and status badges are shown right now.
+    pub fn plugin_surface_visible(&self, plugin_id: &str) -> bool {
+        self.exclusive_sidebar_plugin()
+            .is_none_or(|owner| owner == plugin_id)
+    }
+
+    /// The sidebar tab on screen. An exclusive plugin preset pins `Plugins` without touching
+    /// the stored tab, so leaving the preset shows the user's own tab again.
+    pub fn sidebar_mode(&self) -> SidebarMode {
+        if self.exclusive_sidebar_plugin().is_some() {
+            SidebarMode::Plugins
+        } else {
+            self.catalog.sidebar_mode()
+        }
+    }
+
     /// Zero-allocation slice of visible sidebar tabs: `[Files, Sources, Queue]` plus `Plugins`
-    /// ONLY when at least one plugin sidebar panel is active.
+    /// ONLY when at least one plugin sidebar panel is active, or just `Plugins` while an
+    /// exclusive plugin preset owns the sidebar.
     pub fn effective_sidebar_tabs_slice(&self) -> &'static [SidebarMode] {
+        if self.exclusive_sidebar_plugin().is_some() {
+            return &[SidebarMode::Plugins];
+        }
         const BASE_TABS: &[SidebarMode] =
             &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue];
         const WITH_PLUGINS: &[SidebarMode] = &[
@@ -427,6 +457,9 @@ impl<S> AppModel<S> {
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
+        if self.exclusive_sidebar_plugin().is_some() {
+            return SidebarMode::Plugins;
+        }
         let tabs = self.effective_sidebar_tabs_slice();
         let cur = self.catalog.sidebar_mode();
         let next = tabs

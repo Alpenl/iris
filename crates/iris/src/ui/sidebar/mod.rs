@@ -410,12 +410,14 @@ pub(in crate::ui) fn render_sidebar(
     let shell = m.effective_shell_config();
     let hide_dividers = shell.hide_dividers;
     let entries_pos = resolve_sidebar_entries_position(shell);
-    let mode = m.catalog().sidebar_mode();
+    let mode = m.app.sidebar_mode();
     let vw = f32::from(window.viewport_size().width);
     let width = m.effective_sidebar_width_for(vw, floating);
     let side = m.settings().directory_side;
     let queue_len = m.catalog().queue().len();
     let modes: Vec<SidebarMode> = m.app.effective_sidebar_tabs();
+    // An exclusive plugin preset owns the sidebar: no tab strip, no plugin manager bar.
+    let exclusive = m.app.exclusive_sidebar_plugin().is_some();
     let strip_h = f32::from(t.titlebar_h).max(f32::from(t.control_h_sm) + 6.);
     let needs_controls_header = sidebar_needs_window_controls_header(
         platform::IS_MACOS,
@@ -506,6 +508,7 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let mode_actions = match mode {
+        _ if exclusive => None,
         SidebarMode::Files => files_action_bar(model, window, hide_dividers, t, cx),
         SidebarMode::Queue => Some(queue::queue_action_bar(model, t, cx)),
         SidebarMode::Plugins => Some(plugins_action_bar(model, hide_dividers, loc, t)),
@@ -569,7 +572,7 @@ pub(in crate::ui) fn render_sidebar(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(controls_header_spacer)
         .children(top_entries)
-        .child(mode_strip)
+        .when(!exclusive, |d| d.child(mode_strip))
         .children(mode_actions)
         .child(body)
         .children(bottom_entries)

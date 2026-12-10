@@ -111,7 +111,7 @@ impl WindowShell {
         let d = outcome.domain;
 
         let sidebar_plugins_visible =
-            self.sidebar_is_visible() && self.catalog().sidebar_mode() == SidebarMode::Plugins;
+            self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Plugins;
         let mut dirty = should_repaint_plugin_outcome(
             outcome.dirty_slots,
             outcome.status_changed,
