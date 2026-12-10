@@ -267,15 +267,14 @@ impl PluginController {
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
-        preset_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
         if self.window.is_ready(plugin_id) {
             self.deferred_preset_activation = None;
-            let report = self.window.send_preset_activated(plugin_id, preset_id);
+            let report = self.window.send_preset_activated(plugin_id);
             self.apply_poll_report_ref(&mut ctx, report, now)
         } else {
-            self.deferred_preset_activation = Some((plugin_id.to_owned(), preset_id.to_owned()));
+            self.deferred_preset_activation = Some(plugin_id.to_owned());
             PluginBatchOutcome::default()
         }
     }
@@ -284,18 +283,13 @@ impl PluginController {
         &mut self,
         mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
-        preset_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
-        if self
-            .deferred_preset_activation
-            .as_ref()
-            .is_some_and(|(p, id)| p == plugin_id && id == preset_id)
-        {
+        if self.deferred_preset_activation.as_deref() == Some(plugin_id) {
             self.deferred_preset_activation = None;
             return PluginBatchOutcome::default();
         }
-        let report = self.window.send_preset_deactivated(plugin_id, preset_id);
+        let report = self.window.send_preset_deactivated(plugin_id);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
@@ -305,9 +299,9 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        if let Some((plugin, preset_id)) = self.deferred_preset_activation.take() {
+        if let Some(plugin) = self.deferred_preset_activation.take() {
             if self.window.is_ready(&plugin) {
-                let report = self.window.send_preset_activated(&plugin, &preset_id);
+                let report = self.window.send_preset_activated(&plugin);
                 out.merge(self.apply_poll_report_ref(ctx, report, now));
             } else if self
                 .window
@@ -316,7 +310,7 @@ impl PluginController {
                 .find(|p| p.id == plugin)
                 .is_none_or(|p| p.enabled && !matches!(p.status, PluginStatus::Failed(_)))
             {
-                self.deferred_preset_activation = Some((plugin, preset_id));
+                self.deferred_preset_activation = Some(plugin);
             }
         }
         let pending = std::mem::take(&mut self.deferred);

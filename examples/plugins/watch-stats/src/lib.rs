@@ -27,7 +27,6 @@ const MAX_AB_HORIZON_SECS: f64 = 7.0 * 86_400.0;
 const AB_LOOP_WINDOW_SECS: f64 = 15.0;
 const MAX_PACE_SAMPLES: usize = 16;
 const SETTINGS_MODAL_ID: &str = "watch_stats_settings";
-const HUD_PRESET_ID: &str = "hud_review";
 
 #[derive(Default)]
 pub struct Stats {
@@ -297,12 +296,12 @@ fn handle_window_event(
             Ok(cmds)
         }
         HostEvent::ModalCancel { .. } => Ok(Vec::new()),
-        HostEvent::PresetActivated { preset_id } if preset_id == HUD_PRESET_ID => {
+        HostEvent::PresetActivated => {
             state.hud_preset_active = true;
             state.hud_enabled = true;
             Ok(state.render_ui(init, true))
         }
-        HostEvent::PresetDeactivated { preset_id } if preset_id == HUD_PRESET_ID => {
+        HostEvent::PresetDeactivated => {
             state.hud_preset_active = false;
             state.hud_enabled = false;
             Ok(state.render_ui(init, true))
@@ -412,11 +411,11 @@ fn handle_action(
             ));
         }
         "toggle_hud_preset" => {
-            if init.has_feature("presets_v1") {
+            if init.has_feature("preset_v1") {
                 if state.hud_preset_active {
                     cmds.push(preset::deactivate_preset());
                 } else {
-                    cmds.push(preset::activate_preset(HUD_PRESET_ID));
+                    cmds.push(preset::activate_preset());
                 }
             } else {
                 state.hud_enabled = !state.hud_enabled;
@@ -779,7 +778,7 @@ fn build_sidebar(
         ]);
 
     let mut util_buttons = Vec::new();
-    if init.has_feature("presets_v1") {
+    if init.has_feature("preset_v1") {
         util_buttons.push(icon_button_spec(
             if hud_preset_active {
                 "退出 HUD 模式"
@@ -910,7 +909,7 @@ iris_plugin_sdk::export_typed_plugin!(Stats, |app, event| {
 
 #[cfg(test)]
 mod tests {
-    use super::{HUD_PRESET_ID, Stats};
+    use super::Stats;
     use iris_plugin_sdk::{
         api::{
             MediaKind, OverlayNode, SidebarPanel, Widget,
@@ -980,7 +979,7 @@ mod tests {
                 "workspace_events",
                 "clipboard",
                 "settings_command",
-                "presets_v1",
+                "preset_v1",
             ] {
                 features.insert(feat.into());
             }
@@ -1545,22 +1544,13 @@ mod tests {
                 &mut host,
             )
             .unwrap();
-        assert!(cmds.iter().any(|c| matches!(
-            c,
-            HostCommand::ActivatePreset { preset_id: Some(id) } if id == HUD_PRESET_ID
-        )));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, HostCommand::ActivatePreset { active: true }))
+        );
 
         let enter_cmds = stats
-            .event(
-                scoped(
-                    1,
-                    gen0,
-                    HostEvent::PresetActivated {
-                        preset_id: HUD_PRESET_ID.into(),
-                    },
-                ),
-                &mut host,
-            )
+            .event(scoped(1, gen0, HostEvent::PresetActivated), &mut host)
             .unwrap();
         assert!(enter_cmds.iter().any(|c| matches!(
             c,
@@ -1568,16 +1558,7 @@ mod tests {
         )));
 
         let exit_cmds = stats
-            .event(
-                scoped(
-                    1,
-                    gen0,
-                    HostEvent::PresetDeactivated {
-                        preset_id: HUD_PRESET_ID.into(),
-                    },
-                ),
-                &mut host,
-            )
+            .event(scoped(1, gen0, HostEvent::PresetDeactivated), &mut host)
             .unwrap();
         assert!(exit_cmds.iter().any(|c| matches!(
             c,

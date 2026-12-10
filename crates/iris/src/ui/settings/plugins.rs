@@ -147,6 +147,7 @@ struct PluginFacts<'a> {
     source_count: usize,
     status_text: String,
     failed: bool,
+    api_compat: iris_api::ApiCompatibility,
 }
 
 impl<'a> PluginFacts<'a> {
@@ -172,6 +173,9 @@ impl<'a> PluginFacts<'a> {
                 true,
             ),
         };
+        let api_compat = manifest.map_or(iris_api::ApiCompatibility::Compatible, |mf| {
+            mf.check_api_compatibility(iris_api::PLUGIN_API_VERSION)
+        });
         Self {
             info,
             manifest,
@@ -188,11 +192,19 @@ impl<'a> PluginFacts<'a> {
                 .count(),
             status_text,
             failed,
+            api_compat,
         }
     }
 
     fn version(&self) -> &str {
         self.manifest.map_or("", |mf| mf.version.as_str())
+    }
+
+    fn api_version(&self) -> Option<&str> {
+        self.manifest
+            .and_then(|mf| mf.api_version.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     fn has_theme(&self) -> bool {
@@ -373,6 +385,8 @@ fn render_plugin_row(
     // One attention badge at most; the detail page carries the full story.
     let badge: Option<AnyElement> = if f.failed {
         Some(danger_pill(s_ws::plugin_failed_badge(loc), t, cx).into_any_element())
+    } else if !f.api_compat.is_compatible() {
+        Some(danger_pill(s_ws::plugin_api_incompat_badge(loc), t, cx).into_any_element())
     } else if has_update {
         Some(badge_pill(s_ws::plugin_update_badge(loc), true, t, cx).into_any_element())
     } else if matches!(f.theme, PluginThemeStatus::Granted { active: true, .. }) {
@@ -550,12 +564,17 @@ fn render_plugin_detail(
         )
     });
 
+    let api_incompat_msg = iris_plugin_host::format_api_incompatibility(&f.api_compat, loc);
+
     vstack(14.)
         .w_full()
         .child(div().flex().child(back))
         .child(render_detail_header(model, m, &f, t, cx))
         .when(f.failed, |d| {
             d.child(render_failure_banner(model, &f, diag_open, loc, t))
+        })
+        .when_some(api_incompat_msg, |d, msg| {
+            d.child(render_api_incompat_banner(&msg, t))
         })
         .when_some(render_contributions(model, m, &f, loc, t, cx), |d, el| {
             d.child(el)
@@ -666,6 +685,16 @@ fn render_detail_header(
                                             .text_color(t.text_faint)
                                             .child(format!("v{}", f.version())),
                                     )
+                                })
+                                .when_some(f.api_version(), |d, api_ver| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(mono_font.clone())
+                                            .text_size(t.text_xs)
+                                            .text_color(t.text_faint)
+                                            .child(format!("API v{api_ver}")),
+                                    )
                                 }),
                         )
                         .child(
@@ -698,7 +727,14 @@ fn render_detail_header(
                                 )
                                 .child(badge_pill(f.kind_label(loc), false, t, cx))
                                 .child(badge_pill(f.origin_label(loc), false, t, cx))
-                                .child(badge_pill(runtime, false, t, cx)),
+                                .child(badge_pill(runtime, false, t, cx))
+                                .when(!f.api_compat.is_compatible(), |d| {
+                                    d.child(danger_pill(
+                                        s_ws::plugin_api_incompat_badge(loc),
+                                        t,
+                                        cx,
+                                    ))
+                                }),
                         ),
                 )
                 .child(toggle(
@@ -765,6 +801,21 @@ fn render_failure_banner(
                 })),
             )
         })
+        .into_any_element()
+}
+
+fn render_api_incompat_banner(message: &str, t: ThemeTokens) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(t.radius_md)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.danger)
+        .text_size(t.text_sm)
+        .text_color(t.danger)
+        .child(message.to_owned())
         .into_any_element()
 }
 
@@ -842,41 +893,37 @@ fn render_contributions(
         ));
     }
 
-    let active_presets = m.plugins().presets_for_plugin(&f.info.id);
-    let preset_count = if enabled {
-        active_presets.len()
+    let active_preset = if enabled {
+        m.plugins().preset_for_plugin(&f.info.id)
     } else {
-        f.manifest.map_or(0, |mf| mf.presets.len())
+        f.manifest.and_then(|mf| mf.preset.clone())
     };
-    if preset_count > 0 {
-        let action = (enabled && !active_presets.is_empty()).then(|| {
-            let active_id = m.settings().active_preset.as_str();
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(4.))
-                .children(active_presets.into_iter().enumerate().map(|(pi, preset)| {
-                    let is_active = preset.id == active_id;
-                    let target_id = preset.id.clone();
-                    chip_button(
-                        SharedString::from(format!("plugin-detail-preset-{pi}")),
-                        preset.name,
-                        is_active,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.close_settings_panel();
-                        this.focus.focus(w);
-                        this.activate_preset(&target_id, Some(w), cx);
-                        this.touch_dock_if_visible(cx);
-                    }))
+    if let Some(preset) = active_preset {
+        let canonical_id = iris_core::preset::plugin_preset_id(&f.info.id);
+        let is_active = canonical_id == m.settings().active_preset;
+        let action = enabled.then(|| {
+            let target_id = if is_active {
+                "default".to_owned()
+            } else {
+                canonical_id
+            };
+            let btn_label = if is_active {
+                p_str::plugin_contrib_preset_exit_btn(loc)
+            } else {
+                p_str::plugin_contrib_preset_apply_btn(loc)
+            };
+            chip_button("plugin-detail-preset", btn_label, is_active, t)
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.close_settings_panel();
+                    this.focus.focus(w);
+                    this.activate_preset(&target_id, Some(w), cx);
+                    this.touch_dock_if_visible(cx);
                 }))
                 .into_any_element()
         });
         rows.push(contribution_row(
             p_str::plugin_contrib_presets_title(loc),
-            p_str::plugin_contrib_presets_desc(loc, preset_count, enabled),
+            p_str::plugin_contrib_presets_desc(loc, &preset.name, enabled),
             action,
             rows.is_empty(),
             t,
@@ -1195,7 +1242,7 @@ fn kind_tile(glyph: Icon, size: f32, enabled: bool, failed: bool, t: ThemeTokens
         .child(icon(glyph, (size * 0.5).round(), color))
 }
 
-fn danger_pill(label: &'static str, t: ThemeTokens, cx: &App) -> Div {
+pub(super) fn danger_pill(label: impl Into<SharedString>, t: ThemeTokens, cx: &App) -> Div {
     badge_pill(label, false, t, cx)
         .border_color(t.danger)
         .text_color(t.danger)

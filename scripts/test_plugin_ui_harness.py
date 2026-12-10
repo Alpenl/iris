@@ -1495,6 +1495,8 @@ class DirectGuardUnitTests(unittest.TestCase):
             json.dumps(
                 {
                     "id": plugin_id,
+                    "version": "0.1.0",
+                    "api_version": "0.0.1",
                     "entry": None,
                     "permissions": ["ui_theme"],
                     "theme": {"window_bg": "#161310", "dock_bg": "#1E1813EB"},

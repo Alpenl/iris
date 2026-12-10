@@ -847,12 +847,14 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
     drop(opened_resolve);
     assert_eq!(ledger.used(None, Resource::ControlHttp), 2);
 
-    // Rapid episode switch cancels SourceResolve's request_cancel and advances media generation:
-    // the cancelled handle must be reclaimed immediately while the live Control handle survives.
+    // Rapid episode switch cancels SourceResolve's request_cancel: the cancelled handle must be
+    // reclaimed immediately on cancel (even before generation_changed or a new HttpStart on this
+    // executor, so sibling windows and StreamStores immediately recover shared Ledger quota).
     resolve_cancel.cancel();
-    executor.generation_changed(gen_next_media);
     assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
     assert_eq!(executor.close(h_resolve.0), Err(ErrorCode::StaleHandle));
+    executor.generation_changed(gen_next_media);
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
 
     let live_read = run(executor
         .prepare(
@@ -871,7 +873,7 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
     assert_eq!(ledger.used(None, Resource::ControlHttp), 0);
 
     // Cancelling a request-scoped handle without advance_window (e.g. cancelled SourceBrowse)
-    // must be reaped before reserving ControlHttp on the subsequent HttpStart.
+    // immediately frees ControlHttp quota without waiting for another HttpStart on this executor.
     let browse_cancel = HttpCancel::default();
     let opened_browse = run(executor
         .prepare(
@@ -886,6 +888,8 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
     assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
 
     browse_cancel.cancel();
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 0);
+    assert_eq!(executor.close(h_browse.0), Err(ErrorCode::StaleHandle));
     let opened_next = run(executor
         .prepare(
             start(&url, origin, false, false),
@@ -897,7 +901,6 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
     let h_next = handle(&opened_next);
     drop(opened_next);
     assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
-    assert_eq!(executor.close(h_browse.0), Err(ErrorCode::StaleHandle));
 
     executor.close(h_next.0).unwrap();
     assert_eq!(ledger.used(None, Resource::ControlHttp), 0);

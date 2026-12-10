@@ -6,9 +6,10 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 
 ## 1. 安全与信任模型
 
-1. **零新增信任边界**：
+1. **零新增信任边界与组织收口**：
    - `registry.json` 仅作为**只读发现索引**，绝不直接提供可执行二进制字节或跳过审核。
-   - 用户点击目录条目的「安装…」后，宿主首先验证 `min_iris_version`，随后 **100% 委托给既有 `install_plugin_from_github(&entry.github_spec)` 流程**：经可信 GitHub 域名白名单解析 `SHA256SUMS` / `latest.json`（回退 GitHub Releases API）、流式校验 `.irisplugin` 的 `SHA-256`、执行包前检与 Wasm 预编译，并弹出**宿主原生高对比度权限审核弹窗**，未经用户显式批准绝不执行任何 Guest 代码。
+   - **仅发现目录限 `iris-plugins` 组织**：内置目录（`PLUGIN_REGISTRY_ORG = "iris-plugins"`）仅展示 `github_spec` 归属 `iris-plugins` 组织的社区插件与主题；「手动安装 → GitHub 仓库…」(`owner/repo`) 与「本地安装包…」(`.irisplugin`) 仍保持无组织限制。
+   - 用户点击目录条目的「安装…」后，宿主首先验证 `min_iris_version` 与 `api_version`（遵循 `check_api_compatibility(PLUGIN_API_VERSION)` 语义），随后 **100% 委托给既有 `install_plugin_from_github(&entry.github_spec)` 流程**：经可信 GitHub 域名白名单解析 `SHA256SUMS` / `latest.json`（回退 GitHub Releases API）、流式校验 `.irisplugin` 的 `SHA-256`、执行包前检与 Wasm 预编译，并弹出**宿主原生高对比度权限审核弹窗**，未经用户显式批准绝不执行任何 Guest 代码。
 2. **传输与重定向约束**：
    - 复用现有 `PluginUpdaterHandle` 的 `ThreadRole::PluginUpdater` 后台线程（**零新增 OS 线程**）。
    - 仅允许 **HTTPS**（测试模式除外），且初始 URL 与**每一跳 HTTP 重定向**均须通过受信任域名白名单：`github.com`、`api.github.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`，拒绝包含 `userinfo` 凭据的 URL。
@@ -17,15 +18,16 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
    - 通过 `iris_base::bounded_json::decode` 解析：拒绝超过 `512 KiB`、嵌套超深、重复 JSON 键或未知字段（`#[serde(deny_unknown_fields)]`）。
    - `schema_version` 必须为 `1`，`entries` 最多 `256` 条（`MAX_REGISTRY_ENTRIES`）。
    - 每条记录的 `id` 必须通过 `iris_api::is_valid_id`，全目录唯一，且**严禁以 `iris.` 开头**（保留给官方内嵌插件）。
-   - 每条记录的 `github_spec` 必须通过 `parse_github_plugin_spec` 校验。
-   - 所有可读文本字段（`id`、`name`、`name_en`、`summary`、`summary_en`、`author`、`tags`、`updated_at`、`min_iris_version`）拒绝 ASCII 控制字符及 Unicode 双向控制符（`\u{061C}`、`\u{200E}..=\u{200F}`、`\u{202A}..=\u{202E}`、`\u{2066}..=\u{2069}`）。
+   - 每条记录的 `github_spec` 必须通过 `GithubPluginSpec::parse_for` 校验，且 `spec.owner` 必须匹配 `iris-plugins`（大小写不敏感）；非组织条目会在 `parse_registry_json_for` 中记录告警并跳过，不会阻塞其余目录展示。
+   - 若提供 `api_version`，须为不超过 32 字节的合法 `major.minor.patch` 接口版本（`ApiVersion::parse`）。
+   - 所有可读文本字段（`id`、`name`、`name_en`、`summary`、`summary_en`、`author`、`tags`、`updated_at`、`min_iris_version`、`api_version`）拒绝 ASCII 控制字符及 Unicode 双向控制符（`\u{061C}`、`\u{200E}..=\u{200F}`、`\u{202A}..=\u{202E}`、`\u{2066}..=\u{2069}`）。
    - `homepage` 若提供，必须为无凭据的 `https://` URL。
 
 ---
 
 ## 2. Schema 定义（`schema_version = 1`）
 
-默认拉取地址：`https://raw.githubusercontent.com/Alpenl/iris/main/examples/registry.json`（仓库内种子清单见 [examples/registry.json](../examples/registry.json)）。
+默认拉取地址：`https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（完整可提交清单及迁移说明见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)；仓库内 [examples/registry.json](../examples/registry.json) 保留为兼容旧版 `<= v0.0.26` 客户端的同源 `schema_version = 1` 索引，条目同样限定 `iris-plugins/*` 但不写入 `api_version` 字段）。
 
 | 字段 | 类型 | 必填 | 约束 |
 |---|---|---|---|
@@ -43,32 +45,34 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 | `summary` | `string` | 是 | 默认中文简介，非空，≤ 280B |
 | `summary_en` | `string` | 否 | 英文简介，非空，≤ 280B |
 | `kind` | `"theme" \| "source" \| "tool"` | 是 | 分类过滤徽标 |
-| `github_spec` | `string` | 是 | 通过 `parse_github_plugin_spec` 校验的 `owner/repo`、`#tag` 或 `github.com/.../releases/.../*.irisplugin` 链接 |
+| `github_spec` | `string` | 是 | 通过 `GithubPluginSpec::parse_for` 校验且 `owner` 为 `iris-plugins` 的 `owner/repo`、`#tag` 或 `github.com/.../releases/.../*.irisplugin` 链接 |
 | `author` | `string` | 否 | 作者名，≤ 64B |
 | `tags` | `string[]` | 否 | 最多 8 个，每个非空 ≤ 32B，自动去重 |
 | `homepage` | `string` | 否 | 仅允许无凭据 `https://` 链接，≤ 512B |
-| `min_iris_version` | `string` | 否 | 合法 SemVer（如 `"0.0.7"`）；宿主版本低于此值时禁止安装并提示升级 |
+| `min_iris_version` | `string` | 否 | 合法 SemVer（如 `"0.0.26"`）；宿主版本低于此值时禁止安装并提示升级 |
+| `api_version` | `string` | 否 | 合法 `major.minor.patch` 插件接口版本（如 `"0.0.1"`，≤ 32B）；不兼容时禁止安装并提示升级插件或宿主（旧版 `examples/registry.json` 为兼容 `<= v0.0.26` `deny_unknown_fields` 省略此字段） |
 | `permissions_hint` | `Capability[]` | 否 | 仅作浏览期预览提示；实际授权仍以 `.irisplugin` 内 `plugin.json` 与宿主审核弹窗为准 |
 
-### 示例片段（与 [`examples/registry.json`](../examples/registry.json) 一致）
+### 示例片段（`iris-plugins/.github/main/registry.json`）
 
 ```json
 {
   "schema_version": 1,
-  "updated_at": "2026-12-05",
+  "updated_at": "2026-12-10",
   "entries": [
     {
-      "id": "example.daylight-studio",
-      "name": "晴日工作室",
-      "name_en": "Daylight Studio",
-      "summary": "纯声明式浅色视觉主题、标准停靠风格建议与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
-      "summary_en": "Declarative light visual theme with standard chrome style hint and hairline static SVG icon pack, zero Guest code.",
+      "id": "community.slate",
+      "name": "Slate 极简",
+      "name_en": "Slate Minimal",
+      "summary": "冷灰配色、直角控件的极简深色主题，建议搭配悬浮沉浸（Floating）布局。灵感来自 Zed 编辑器，非官方项目。",
+      "summary_en": "Minimal dark theme with cool gray tones and sharp corners, paired with Floating chrome. Inspired by Zed; unofficial.",
       "kind": "theme",
-      "github_spec": "https://github.com/Alpenl/iris/releases/download/example-plugins-v1/example.daylight-studio.irisplugin",
-      "author": "Iris Examples",
-      "tags": ["theme", "light", "svg-icons", "declarative"],
-      "homepage": "https://github.com/Alpenl/iris",
-      "min_iris_version": "0.0.7",
+      "github_spec": "iris-plugins/iris-plugin-slate",
+      "author": "Iris Community",
+      "tags": ["theme", "dark", "minimal", "floating"],
+      "homepage": "https://github.com/iris-plugins/iris-plugin-slate",
+      "min_iris_version": "0.0.26",
+      "api_version": "0.0.1",
       "permissions_hint": ["ui_theme"]
     }
   ]

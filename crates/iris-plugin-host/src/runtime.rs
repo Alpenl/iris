@@ -81,9 +81,42 @@ impl Control {
         setup: Setup,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
-        let package = installer.load(&installed)?;
+        let package = match installer.load(&installed) {
+            Ok(package) => package,
+            Err(ErrorCode::InvalidArgument) => {
+                if let Some(prior) = installer.read_prior_manifest(&installed) {
+                    let compat = prior.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+                    if let Some(msg) =
+                        crate::format_api_incompatibility(&compat, crate::github::error_locale())
+                    {
+                        setup.resources.diagnostics.record_error(
+                            &installed.plugin_id,
+                            super::diagnostics::DiagnosticSource::HostError,
+                            ErrorCode::Unsupported,
+                            &msg,
+                        );
+                        return Err(ErrorCode::Unsupported);
+                    }
+                }
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Err(err) => return Err(err),
+        };
         if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
+        }
+        let compat = package
+            .manifest
+            .check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+        if let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
+        {
+            setup.resources.diagnostics.record_error(
+                &installed.plugin_id,
+                super::diagnostics::DiagnosticSource::HostError,
+                ErrorCode::Unsupported,
+                &msg,
+            );
+            return Err(ErrorCode::Unsupported);
         }
         iris_core::logging::register_sensitive_keys(&package.manifest.sensitive_keys);
         let module = package
@@ -157,6 +190,7 @@ impl Control {
             let event = HostEvent::<serde_json::Value>::Init {
                 protocol: iris_api::PROTOCOL_VERSION,
                 abi: iris_api::v2::ABI_VERSION,
+                api_version: iris_api::PLUGIN_API_VERSION.into(),
                 host_version: env!("CARGO_PKG_VERSION").into(),
                 role: Role::Control,
                 generation: Generation::default(),
@@ -176,7 +210,7 @@ impl Control {
                     "state_list".into(),
                     "subdomain_cookies".into(),
                     "settings_command".into(),
-                    "presets_v1".into(),
+                    "preset_v1".into(),
                     "playback_modes_v1".into(),
                 ]),
                 snapshot: None,

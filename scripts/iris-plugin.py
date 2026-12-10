@@ -24,6 +24,7 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
+PLUGIN_API_VERSION = "0.0.1"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -102,11 +103,27 @@ def validate_archive_path(name: str) -> None:
         raise ValueError(f"unsupported archive entry path {name!r} (only plugin.json, plugin.wasm, assets/* allowed)")
 
 
+def _is_strict_semver3(value: object) -> bool:
+    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 32 or not value.isascii():
+        return False
+    parts = value.split(".")
+    if len(parts) != 3:
+        return False
+    u64_max = (1 << 64) - 1
+    return all(
+        part.isdigit() and (len(part) == 1 or not part.startswith("0")) and int(part) <= u64_max
+        for part in parts
+    )
+
+
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("plugin.json must be a JSON object")
     if manifest.get("protocol") != PROTOCOL_VERSION or manifest.get("abi") != ABI_VERSION:
         raise ValueError(f"manifest must declare protocol={PROTOCOL_VERSION} and abi={ABI_VERSION}")
+    api_version = manifest.get("api_version")
+    if not _is_strict_semver3(api_version):
+        raise ValueError("manifest 'api_version' must be a strict major.minor.patch SemVer string")
     validate_plugin_id(manifest.get("id", ""), allow_official=allow_official)
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 256:
@@ -118,11 +135,13 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
         raise ValueError("manifest 'version' must be a non-empty string (<= 64 UTF-8 bytes)")
     if any(ord(ch) < 32 for ch in version):
         raise ValueError("manifest 'version' must not contain control characters")
+    if "presets" in manifest:
+        raise ValueError("manifest 'presets' field has been retired; use singular 'preset'")
     entry = manifest.get("entry")
     if entry is not None and entry != "plugin.wasm":
         raise ValueError(f"manifest 'entry' must be null or 'plugin.wasm', got {entry!r}")
-    if entry is None and not (manifest.get("theme") or manifest.get("presets")):
-        raise ValueError("declarative manifest (entry: null) must define 'theme' or 'presets'")
+    if entry is None and not (manifest.get("theme") or manifest.get("preset")):
+        raise ValueError("declarative manifest (entry: null) must define 'theme' or 'preset'")
     if "chrome" in manifest:
         raise ValueError("manifest 'chrome' field has been retired; use theme.preferred_chrome_style")
     permissions = manifest.get("permissions", [])
@@ -671,6 +690,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
             "id": args.id,
             "name": args.name,
             "version": args.version,
+            "api_version": PLUGIN_API_VERSION,
             "protocol": PROTOCOL_VERSION,
             "abi": ABI_VERSION,
             "author": args.author,
@@ -712,6 +732,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
             "id": args.id,
             "name": args.name,
             "version": args.version,
+            "api_version": PLUGIN_API_VERSION,
             "protocol": PROTOCOL_VERSION,
             "abi": ABI_VERSION,
             "author": args.author,
@@ -732,6 +753,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
             "id": args.id,
             "name": args.name,
             "version": args.version,
+            "api_version": PLUGIN_API_VERSION,
             "protocol": PROTOCOL_VERSION,
             "abi": ABI_VERSION,
             "author": args.author,

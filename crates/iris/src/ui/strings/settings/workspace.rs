@@ -641,8 +641,8 @@ pub(in crate::ui) const fn plugin_directory_title(loc: UiLocale) -> &'static str
 
 pub(in crate::ui) const fn plugin_directory_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "只读 GitHub CDN 索引；安装始终经过 SHA-256 校验与宿主原生权限审核弹窗",
-        "Read-only GitHub CDN index; installs always go through SHA-256 verification and native permission review",
+        "精选插件索引仅收录 iris-plugins 组织仓库（只读 CDN，SHA-256 校验与原生权限审核）；手动 GitHub 与本地包安装不受限制",
+        "Curated index lists plugins from the iris-plugins GitHub org (read-only CDN with SHA-256 & permission review; manual GitHub/local installs remain unrestricted)",
     )
 }
 
@@ -701,6 +701,43 @@ pub(in crate::ui) const fn plugin_dir_installed_btn(loc: UiLocale) -> &'static s
 
 pub(in crate::ui) const fn plugin_dir_install_btn(loc: UiLocale) -> &'static str {
     loc.pick("安装…", "Install…")
+}
+
+pub(in crate::ui) const fn plugin_dir_switch_org_btn(loc: UiLocale) -> &'static str {
+    loc.pick("切换至组织版…", "Switch to Org…")
+}
+
+pub(in crate::ui) fn plugin_dir_api_incompat_badge(
+    loc: UiLocale,
+    compat: &iris_api::ApiCompatibility,
+) -> Option<String> {
+    use iris_api::ApiCompatibility;
+    match compat {
+        ApiCompatibility::Compatible => None,
+        ApiCompatibility::HostTooOld { plugin, .. } => Some(match loc {
+            UiLocale::ZhHans => format!("需要更新 Iris (接口 v{plugin})"),
+            UiLocale::En => format!("Update Iris (API v{plugin})"),
+        }),
+        ApiCompatibility::PluginTooOld { plugin, .. } => Some(match loc {
+            UiLocale::ZhHans => format!("插件待适配 (接口 v{plugin})"),
+            UiLocale::En => format!("Plugin needs update (API v{plugin})"),
+        }),
+        ApiCompatibility::MissingApiVersion => Some(
+            loc.pick(
+                "插件待适配 (接口 未声明)",
+                "Plugin needs update (API missing)",
+            )
+            .to_owned(),
+        ),
+        ApiCompatibility::InvalidApiVersion { raw } => Some(match loc {
+            UiLocale::ZhHans => format!("插件待适配 (接口 {raw})"),
+            UiLocale::En => format!("Plugin needs update (API {raw})"),
+        }),
+    }
+}
+
+pub(in crate::ui) const fn plugin_api_incompat_badge(loc: UiLocale) -> &'static str {
+    loc.pick("接口不兼容", "API Incompatible")
 }
 
 pub(in crate::ui) const fn plugin_dir_fetching_btn(loc: UiLocale) -> &'static str {

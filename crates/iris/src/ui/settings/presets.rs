@@ -34,7 +34,12 @@ fn render_active_card(
         .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned());
     let is_custom = active_preset.is_some_and(WorkspacePreset::is_custom);
     let active_id = m.settings().active_preset.clone();
-    let origin_badge = active_preset.map(|p| p_str::preset_origin_badge(loc, &p.origin));
+    let origin_badge = active_preset.and_then(|p| match &p.origin {
+        PresetOrigin::Plugin { plugin_name, .. } if plugin_name.trim() == active_name.trim() => {
+            None
+        }
+        origin => Some(p_str::preset_origin_badge(loc, origin)),
+    });
 
     let mut actions = hstack(6.).flex_shrink_0().max_w_full().flex_wrap();
     if is_custom && modified {
@@ -126,7 +131,9 @@ fn render_preset_card(
     let desc = p_str::preset_display_description(loc, preset);
     let tags = p_str::preset_summary_tags(loc, preset);
     let origin_badge = match &preset.origin {
-        PresetOrigin::Plugin { plugin_name, .. } => Some(plugin_name.clone()),
+        PresetOrigin::Plugin { plugin_name, .. } if plugin_name.trim() != name.trim() => {
+            Some(plugin_name.clone())
+        }
         _ => None,
     };
     let is_custom = preset.is_custom();

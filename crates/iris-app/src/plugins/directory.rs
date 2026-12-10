@@ -479,6 +479,11 @@ impl PluginController {
             });
         }
 
+        let api_compat = entry.api_compatibility();
+        if let Some(msg) = iris_plugin_host::format_api_incompatibility(&api_compat, self.locale) {
+            return Err(msg);
+        }
+
         self.install_plugin_from_github(&entry.github_spec)
     }
 }
@@ -509,11 +514,12 @@ mod tests {
                     summary: "浅色主题".into(),
                     summary_en: Some("Light theme".into()),
                     kind: RegistryKind::Theme,
-                    github_spec: "Alpenl/iris".into(),
+                    github_spec: "iris-plugins/iris".into(),
                     author: Some("Iris Examples".into()),
                     tags: vec!["light".into(), "svg".into()],
                     homepage: None,
                     min_iris_version: Some("0.0.10".into()),
+                    api_version: Some("0.0.1".into()),
                     permissions_hint: vec![Capability::UiTheme],
                 },
                 RegistryEntry {
@@ -523,11 +529,12 @@ mod tests {
                     summary: "统计插件".into(),
                     summary_en: Some("Stats tool".into()),
                     kind: RegistryKind::Tool,
-                    github_spec: "Alpenl/iris".into(),
+                    github_spec: "iris-plugins/iris".into(),
                     author: Some("Community".into()),
                     tags: vec!["stats".into()],
                     homepage: None,
                     min_iris_version: Some("0.0.7".into()),
+                    api_version: None,
                     permissions_hint: vec![Capability::ReadState, Capability::ControlPlayback],
                 },
             ],
@@ -551,6 +558,61 @@ mod tests {
 
         assert!(reg.entries[0].is_compatible_with_host("0.0.11"));
         assert!(!reg.entries[0].is_compatible_with_host("0.0.9"));
+        assert!(reg.entries[0].api_compatibility().is_compatible());
+        assert!(reg.entries[1].api_compatibility().is_compatible());
+        assert_eq!(
+            reg.entries[0].github_owner().as_deref(),
+            Some("iris-plugins")
+        );
+    }
+
+    #[test]
+    fn install_registry_entry_rejects_incompatible_api_version() {
+        use std::time::Instant;
+
+        use iris_core::vault::CredentialVault;
+        use iris_plugin_host::PluginHost;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iris-dir-api-compat-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let host = PluginHost::open_in(&dir, CredentialVault::in_memory(), &[], false)
+            .expect("open plugin host");
+        let (mut ctrl, _wake) =
+            super::PluginController::open_window(host, &[], "graphite", Vec::new(), Instant::now());
+        ctrl.set_locale(super::UiLocale::En);
+        ctrl.directory.registry = Some(PluginRegistry {
+            schema_version: 1,
+            updated_at: None,
+            entries: vec![RegistryEntry {
+                id: "example.future".into(),
+                name: "Future".into(),
+                name_en: None,
+                summary: "Needs newer host".into(),
+                summary_en: None,
+                kind: RegistryKind::Tool,
+                github_spec: "iris-plugins/iris-plugin-future".into(),
+                author: None,
+                tags: Vec::new(),
+                homepage: None,
+                min_iris_version: None,
+                api_version: Some("9.0.0".into()),
+                permissions_hint: Vec::new(),
+            }],
+        });
+
+        let err = ctrl
+            .install_registry_entry("example.future", "0.0.25")
+            .unwrap_err();
+        assert!(
+            err.contains("9.0.0") && err.contains(iris_api::PLUGIN_API_VERSION),
+            "unexpected error: {err}"
+        );
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -724,6 +786,7 @@ mod tests {
             tags: tags.iter().map(|s| (*s).into()).collect(),
             homepage: None,
             min_iris_version: None,
+            api_version: None,
             permissions_hint: Vec::new(),
         };
         let registry = PluginRegistry {

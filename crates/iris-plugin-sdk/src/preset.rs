@@ -1,5 +1,5 @@
 //! Fluent builders and command helpers for plugin-defined workspace presets
-//! (`Manifest.presets`, `HostCommand::SetPresets`, `HostCommand::ActivatePreset`).
+//! (`Manifest.preset`, `HostCommand::SetPreset`, `HostCommand::ActivatePreset`).
 
 use iris_api::{
     AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, PresetAssOverride,
@@ -8,21 +8,21 @@ use iris_api::{
     v2::HostCommand,
 };
 
-/// Replaces the plugin's runtime preset catalog (`HostCommand::SetPresets`).
-pub fn set_presets(presets: Vec<PresetSpec>) -> HostCommand {
-    HostCommand::SetPresets { presets }
+/// Replaces or clears this plugin's runtime workspace preset (`HostCommand::SetPreset`).
+pub fn set_preset(preset: Option<PresetSpec>) -> HostCommand {
+    HostCommand::SetPreset {
+        preset: preset.map(Box::new),
+    }
 }
 
-/// Requests activating one of this plugin's own presets (requires user-initiated event turn).
-pub fn activate_preset(preset_id: impl Into<String>) -> HostCommand {
-    HostCommand::ActivatePreset {
-        preset_id: Some(preset_id.into()),
-    }
+/// Requests activating this plugin's own preset (requires user-initiated event turn).
+pub fn activate_preset() -> HostCommand {
+    HostCommand::ActivatePreset { active: true }
 }
 
 /// Requests exiting this plugin's currently active preset back to `"default"` (user-initiated).
 pub fn deactivate_preset() -> HostCommand {
-    HostCommand::ActivatePreset { preset_id: None }
+    HostCommand::ActivatePreset { active: false }
 }
 
 /// Builder for [`PresetSpec`].
@@ -31,10 +31,9 @@ pub struct PresetBuilder {
 }
 
 impl PresetBuilder {
-    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>) -> Self {
         Self {
             spec: PresetSpec {
-                id: id.into(),
                 name: name.into(),
                 description: None,
                 icon: None,
@@ -276,7 +275,7 @@ impl From<PresetPlaybackBuilder> for PresetPlaybackSpec {
 mod tests {
     use super::{
         PresetBuilder, PresetLayoutBuilder, PresetPlaybackBuilder, activate_preset,
-        deactivate_preset, set_presets,
+        deactivate_preset, set_preset,
     };
     use iris_api::{
         PresetChromeStyle, PresetOnEof, PresetSide, PresetThemeSpec, SidebarTab, v2::HostCommand,
@@ -284,7 +283,7 @@ mod tests {
 
     #[test]
     fn preset_builders_construct_valid_specs_and_commands() {
-        let spec = PresetBuilder::new("bilibili_mode", "B站模式")
+        let spec = PresetBuilder::new("B站模式")
             .description("弹幕工具栏 · 右侧B站分区")
             .icon("layers")
             .open_source("bili")
@@ -303,25 +302,27 @@ mod tests {
             )
             .build();
 
-        assert_eq!(spec.id, "bilibili_mode");
+        assert_eq!(spec.name, "B站模式");
         assert_eq!(spec.open_source_id.as_deref(), Some("bili"));
         assert_eq!(
             spec.layout.as_ref().unwrap().theme,
             Some(PresetThemeSpec::SelfTheme)
         );
         assert!(matches!(
-            set_presets(vec![spec]),
-            HostCommand::SetPresets { presets } if presets.len() == 1
+            set_preset(Some(spec)),
+            HostCommand::SetPreset { preset: Some(_) }
         ));
         assert!(matches!(
-            activate_preset("bilibili_mode"),
-            HostCommand::ActivatePreset {
-                preset_id: Some(ref id)
-            } if id == "bilibili_mode"
+            set_preset(None),
+            HostCommand::SetPreset { preset: None }
+        ));
+        assert!(matches!(
+            activate_preset(),
+            HostCommand::ActivatePreset { active: true }
         ));
         assert!(matches!(
             deactivate_preset(),
-            HostCommand::ActivatePreset { preset_id: None }
+            HostCommand::ActivatePreset { active: false }
         ));
     }
 }

@@ -348,6 +348,7 @@ pub(super) fn package_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
+        "api_version": "0.0.1",
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,

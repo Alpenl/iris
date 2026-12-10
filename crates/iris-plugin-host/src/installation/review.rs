@@ -25,19 +25,40 @@ pub(crate) struct Review {
     expires: Deadline,
     _lease: Reservation,
 }
+pub(super) fn check_manifest_api_compat(
+    manifest: &Manifest,
+) -> Result<(), (ErrorCode, Option<String>)> {
+    let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+    if compat.is_compatible() {
+        Ok(())
+    } else {
+        let msg = crate::format_api_incompatibility(&compat, crate::github::error_locale());
+        Err((ErrorCode::Unsupported, msg))
+    }
+}
+
 impl Review {
     /// Background worker only. The coordinator bounds pending reviews to two.
+    #[cfg(test)]
     pub(crate) fn read(
         path: &Path,
         installer: &Installer,
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
+        Self::read_detailed(path, installer, resources, cancel).map_err(|(err, _)| err)
+    }
+    pub(crate) fn read_detailed(
+        path: &Path,
+        installer: &Installer,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<Self, (ErrorCode, Option<String>)> {
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
-        let bytes = Installer::read_candidate(path)?;
-        Self::from_bytes(bytes, None, installer, resources, cancel, false)
+        let bytes = Installer::read_candidate(path).map_err(|err| (err, None))?;
+        Self::from_bytes_detailed(bytes, None, installer, resources, cancel, false)
     }
     pub(crate) fn from_bundled(
         bytes: Vec<u8>,
@@ -45,8 +66,10 @@ impl Review {
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
-        Self::from_bytes(bytes, None, installer, resources, cancel, true)
+        Self::from_bytes_detailed(bytes, None, installer, resources, cancel, true)
+            .map_err(|(err, _)| err)
     }
+    #[cfg(test)]
     pub(crate) fn from_github(
         bytes: Vec<u8>,
         github: GithubSourceRecord,
@@ -54,49 +77,66 @@ impl Review {
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
-        if !github.validate() {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        Self::from_bytes(bytes, Some(github), installer, resources, cancel, false)
+        Self::from_github_detailed(bytes, github, installer, resources, cancel)
+            .map_err(|(err, _)| err)
     }
-    fn from_bytes(
+    pub(crate) fn from_github_detailed(
+        bytes: Vec<u8>,
+        github: GithubSourceRecord,
+        installer: &Installer,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<Self, (ErrorCode, Option<String>)> {
+        if !github.validate() {
+            return Err((ErrorCode::InvalidArgument, None));
+        }
+        Self::from_bytes_detailed(bytes, Some(github), installer, resources, cancel, false)
+    }
+    fn from_bytes_detailed(
         bytes: Vec<u8>,
         github: Option<GithubSourceRecord>,
         installer: &Installer,
         resources: &Resources,
         cancel: &CancelToken,
         bundled: bool,
-    ) -> Result<Self, ErrorCode> {
+    ) -> Result<Self, (ErrorCode, Option<String>)> {
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
-        let owner = format!("package-review-{}", next_id()?);
+        let owner = format!("package-review-{}", next_id().map_err(|err| (err, None))?);
         let scratch = (bytes.len() as u64)
             .min(super::PACKAGE_LIMIT as u64)
             .saturating_mul(2)
             .max(2 << 20);
         let mut lease = resources
             .ledger
-            .reserve(&owner, &[(Resource::HostBytes, scratch)])?;
+            .reserve(&owner, &[(Resource::HostBytes, scratch)])
+            .map_err(|err| (err, None))?;
         let provenance = if bundled {
             Provenance::Bundled(installer.bundled_pins())
         } else {
             Provenance::User
         };
-        let package = Package::from_zip(&bytes, provenance)?;
+        let package = Package::from_zip(&bytes, provenance).map_err(|err| (err, None))?;
+        check_manifest_api_compat(&package.manifest)?;
         let module = package
             .wasm()
             .map(|wasm| resources.engine.compile(wasm, cancel))
-            .transpose()?;
+            .transpose()
+            .map_err(|err| (err, None))?;
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
-        let previous = installer.record(&package.manifest.id)?;
+        let previous = installer
+            .record(&package.manifest.id)
+            .map_err(|err| (err, None))?;
         let archived = installer.archived(&package.manifest.id).ok().flatten();
         let manifest = package.manifest.clone();
         let digest = package.digest;
         drop(package);
-        lease.replace(&[(Resource::HostBytes, bytes.capacity() as u64 + (2 << 20))])?;
+        lease
+            .replace(&[(Resource::HostBytes, bytes.capacity() as u64 + (2 << 20))])
+            .map_err(|err| (err, None))?;
         Ok(Self {
             manifest,
             digest,

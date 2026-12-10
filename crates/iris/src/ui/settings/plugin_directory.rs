@@ -3,7 +3,7 @@
 //!
 //! All user-facing copy lives in `ui/strings/settings/workspace.rs` (zero CJK literals here).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use gpui::{
     AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -20,6 +20,7 @@ use super::super::state::settings_keys;
 use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
+use super::plugins::danger_pill;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -143,11 +144,19 @@ pub(super) fn render_plugin_directory(
     let updated_at = dir.registry.as_ref().and_then(|r| r.updated_at.clone());
     let has_registry = dir.registry.is_some();
     let query = m.form_value(DIR_SEARCH_KEY).trim().to_string();
-    let installed_ids: BTreeSet<String> = m
+    let installed_owners: BTreeMap<String, Option<String>> = m
         .plugins()
         .list()
         .iter()
-        .map(|info| info.id.clone())
+        .map(|info| {
+            let owner = info
+                .installed
+                .as_ref()
+                .or_else(|| info.binding.as_ref().map(|b| &b.installed))
+                .and_then(|ins| ins.github.as_deref())
+                .map(|gh| gh.owner.clone());
+            (info.id.clone(), owner)
+        })
         .collect();
     let gh_installing = m.plugins().is_github_installing().is_some();
     let entries: Vec<RegistryEntry> = m
@@ -300,8 +309,17 @@ pub(super) fn render_plugin_directory(
     let prefer_en = loc == UiLocale::En;
     let mono_font = ThemeFonts::of(cx).mono;
     let entry_cards = entries.into_iter().enumerate().map(|(ix, entry)| {
-        let installed = installed_ids.contains(&entry.id);
+        let installed_entry = installed_owners.get(&entry.id);
+        let installed = installed_entry.is_some();
+        let entry_owner = entry.github_owner();
+        let org_migration = matches!(
+            (installed_entry, entry_owner.as_deref()),
+            (Some(Some(cur_owner)), Some(target_owner))
+                if !cur_owner.eq_ignore_ascii_case(target_owner)
+        );
         let compatible = entry.is_compatible_with_host(host_ver);
+        let api_compat = entry.api_compatibility();
+        let api_incompat_badge = s_ws::plugin_dir_api_incompat_badge(loc, &api_compat);
         let entry_installing = m.plugins().is_github_spec_installing(&entry.github_spec);
         let entry_id = entry.id.clone();
         let title = entry.display_name(prefer_en).to_owned();
@@ -313,7 +331,7 @@ pub(super) fn render_plugin_directory(
             .map(|cap| badge_pill(capability_label(loc, *cap), false, t, cx).into_any_element())
             .collect();
 
-        let action_el: AnyElement = if installed {
+        let action_el: AnyElement = if installed && !org_migration {
             chip_button(
                 ("plugin-dir-open", ix),
                 s_ws::plugin_dir_installed_btn(loc),
@@ -327,6 +345,8 @@ pub(super) fn render_plugin_directory(
         } else if !compatible {
             let req = min_ver.as_deref().unwrap_or("?");
             badge_pill(s_ws::plugin_dir_requires_version(loc, req), false, t, cx).into_any_element()
+        } else if let Some(api_badge) = api_incompat_badge {
+            danger_pill(api_badge, t, cx).into_any_element()
         } else if entry_installing {
             chip_button(
                 ("plugin-dir-install", ix),
@@ -338,31 +358,31 @@ pub(super) fn render_plugin_directory(
             .cursor_default()
             .into_any_element()
         } else {
-            chip_button(
-                ("plugin-dir-install", ix),
-                s_ws::plugin_dir_install_btn(loc),
-                !gh_installing,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                let wid = this.window_id;
-                super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
-                match this
-                    .app
-                    .install_registry_entry(&entry_id, env!("CARGO_PKG_VERSION"))
-                {
-                    Ok(out) => {
-                        this.apply_plugin_outcome(out, Some(w), cx);
-                        cx.defer(move |cx| {
-                            super::super::window_manager::WindowManager::broadcast_github_mirror(
-                                wid, cx,
-                            );
-                        });
+            let btn_label = if org_migration {
+                s_ws::plugin_dir_switch_org_btn(loc)
+            } else {
+                s_ws::plugin_dir_install_btn(loc)
+            };
+            chip_button(("plugin-dir-install", ix), btn_label, !gh_installing, t)
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    let wid = this.window_id;
+                    super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
+                    match this
+                        .app
+                        .install_registry_entry(&entry_id, env!("CARGO_PKG_VERSION"))
+                    {
+                        Ok(out) => {
+                            this.apply_plugin_outcome(out, Some(w), cx);
+                            cx.defer(move |cx| {
+                                super::super::window_manager::WindowManager::broadcast_github_mirror(
+                                    wid, cx,
+                                );
+                            });
+                        }
+                        Err(err) => this.show_error_toast(err, cx),
                     }
-                    Err(err) => this.show_error_toast(err, cx),
-                }
-            }))
-            .into_any_element()
+                }))
+                .into_any_element()
         };
 
         vstack(6.)

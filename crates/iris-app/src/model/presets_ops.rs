@@ -59,7 +59,7 @@ impl<S> AppModel<S> {
         out
     }
 
-    /// Resolves any preset by canonical ID (built-in, custom slug, or `"plugin:<pid>:<id>"`).
+    /// Resolves any preset by canonical ID (built-in, custom slug, or `"plugin:<pid>"`).
     pub fn find_preset(&self, id: &str) -> Option<WorkspacePreset> {
         if is_plugin_preset_id(id) {
             self.plugins.find_plugin_preset(id)
@@ -158,13 +158,11 @@ impl<S: SessionPort> AppModel<S> {
         // 1. Notify outgoing plugin preset of deactivation (strictly scoped to owner).
         if send_exit_event
             && step.prev_preset_id != target_id
-            && let Some((old_pid, old_local_id)) = parse_plugin_preset_id(&step.prev_preset_id)
+            && let Some(old_pid) = parse_plugin_preset_id(&step.prev_preset_id)
         {
             let old_pid = old_pid.to_owned();
-            let old_local_id = old_local_id.to_owned();
-            let out = self.with_plugin_ctx(|ctrl, ctx| {
-                ctrl.send_preset_deactivated(ctx, &old_pid, &old_local_id, now)
-            });
+            let out =
+                self.with_plugin_ctx(|ctrl, ctx| ctrl.send_preset_deactivated(ctx, &old_pid, now));
             plugin_outcome.merge(out);
         }
 
@@ -268,12 +266,10 @@ impl<S: SessionPort> AppModel<S> {
         }
 
         // 6. Notify incoming plugin preset of activation (deferred automatically until Ready).
-        if let Some((new_pid, new_local_id)) = parse_plugin_preset_id(target_id) {
+        if let Some(new_pid) = parse_plugin_preset_id(target_id) {
             let new_pid = new_pid.to_owned();
-            let new_local_id = new_local_id.to_owned();
-            let out = self.with_plugin_ctx(|ctrl, ctx| {
-                ctrl.send_preset_activated(ctx, &new_pid, &new_local_id, now)
-            });
+            let out =
+                self.with_plugin_ctx(|ctrl, ctx| ctrl.send_preset_activated(ctx, &new_pid, now));
             plugin_outcome.merge(out);
         }
 
@@ -284,6 +280,8 @@ impl<S: SessionPort> AppModel<S> {
         }
         let ws_out = self.broadcast_plugin_workspace_changed(now);
         plugin_outcome.merge(ws_out);
+        let state_out = self.broadcast_plugin_state_changed(now);
+        plugin_outcome.merge(state_out);
 
         PresetSwitchOutcome {
             active_preset_id: self.workbench.settings.active_preset.clone(),
@@ -431,47 +429,38 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Handles a user-initiated `HostCommand::ActivatePreset` request strictly scoped to
-    /// `plugin_id`'s own presets (or exiting `plugin_id`'s own active preset when `preset_id` is `None`).
+    /// `plugin_id`'s own preset (or exiting `plugin_id`'s own active preset when `active == false`).
     ///
     /// Enforces capability parity (`ControlPlayback` / `UiTheme` / `UiSidebar` / `MediaSource`)
     /// so zero-permission plugins cannot smuggle playback or window overrides via
-    /// `SetPresets` + `ActivatePreset`.
+    /// `SetPreset` + `ActivatePreset`.
     pub fn apply_plugin_preset_request(
         &mut self,
         plugin_id: &str,
-        preset_id: Option<&str>,
+        active: bool,
         window_size: Option<(f32, f32)>,
         now: Instant,
     ) -> Option<PresetSwitchOutcome> {
-        match preset_id {
-            Some(local_id) => {
-                let full_id = plugin_preset_id(plugin_id, local_id);
-                let preset = self.find_preset(&full_id)?;
-                if !self
-                    .plugins
-                    .is_plugin_preset_authorized_for_programmatic_activation(plugin_id, &preset)
-                {
-                    log::warn!(
-                        "rejecting programmatic ActivatePreset `{full_id}` from `{plugin_id}`: missing required capability"
-                    );
-                    return None;
-                }
-                Some(self.switch_to_resolved_preset_inner(
-                    &full_id,
-                    Some(&preset),
-                    window_size,
-                    now,
-                ))
+        if active {
+            let full_id = plugin_preset_id(plugin_id);
+            let preset = self.find_preset(&full_id)?;
+            if !self
+                .plugins
+                .is_plugin_preset_authorized_for_programmatic_activation(plugin_id, &preset)
+            {
+                log::warn!(
+                    "rejecting programmatic ActivatePreset `{full_id}` from `{plugin_id}`: missing required capability"
+                );
+                return None;
             }
-            None => {
-                let is_owned_active =
-                    parse_plugin_preset_id(&self.workbench.settings.active_preset)
-                        .is_some_and(|(owner, _)| owner == plugin_id);
-                if is_owned_active {
-                    self.switch_preset("default", window_size, now)
-                } else {
-                    None
-                }
+            Some(self.switch_to_resolved_preset_inner(&full_id, Some(&preset), window_size, now))
+        } else {
+            let is_owned_active =
+                parse_plugin_preset_id(&self.workbench.settings.active_preset) == Some(plugin_id);
+            if is_owned_active {
+                self.switch_preset("default", window_size, now)
+            } else {
+                None
             }
         }
     }
@@ -556,7 +545,7 @@ impl<S: SessionPort> AppModel<S> {
                     now,
                 ));
             }
-            if let Some((owner_pid, _)) = parse_plugin_preset_id(&wanted) {
+            if let Some(owner_pid) = parse_plugin_preset_id(&wanted) {
                 if self.plugins.is_plugin_attaching_or_loading(owner_pid) {
                     return None;
                 }
@@ -570,7 +559,7 @@ impl<S: SessionPort> AppModel<S> {
 
         // 2. Live active plugin preset disappeared (plugin disabled/uninstalled/removed via SetPresets).
         let active_id = self.workbench.settings.active_preset.clone();
-        if let Some((owner_pid, _)) = parse_plugin_preset_id(&active_id)
+        if let Some(owner_pid) = parse_plugin_preset_id(&active_id)
             && self.find_preset(&active_id).is_none()
             && !self.plugins.is_plugin_attaching_or_loading(owner_pid)
         {

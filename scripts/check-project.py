@@ -978,13 +978,31 @@ def main():
         )
         _require(not unused_icons, f"Unreferenced SVG icons in crates/iris/src: {', '.join(unused_icons)}")
 
-        # 5. Example plugin manifest schema & entry verification
+        # 5. Example & official plugin manifest schema, entry, and registry verification
+        api_src = read_raw(ROOT / "crates/iris-api/src/lib.rs")
+        api_match = re.search(r'pub const PLUGIN_API_VERSION: &str = "([^"]+)";', api_src)
+        _require(api_match is not None, "crates/iris-api/src/lib.rs missing PLUGIN_API_VERSION")
+        plugin_api_version = api_match.group(1)
+
+        cli_src = read_raw(ROOT / "scripts/iris-plugin.py")
+        cli_api_match = re.search(r'(?m)^PLUGIN_API_VERSION\s*=\s*"([^"]+)"', cli_src)
+        _require(cli_api_match is not None, "scripts/iris-plugin.py missing PLUGIN_API_VERSION")
+        _require(
+            cli_api_match.group(1) == plugin_api_version,
+            f"scripts/iris-plugin.py PLUGIN_API_VERSION ({cli_api_match.group(1)}) != iris-api ({plugin_api_version})",
+        )
+
         for manifest_path in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))
             pid = plugin_data.get("id", "")
             _require(bool(pid) and not pid.startswith("iris."), f"{manifest_path}: invalid or reserved id `{pid}`")
             _require(bool(plugin_data.get("name", "").strip()), f"{manifest_path}: missing plugin name")
             _require(plugin_data.get("protocol") == plugin_data.get("abi") == 2, f"{manifest_path}: protocol/abi must be 2")
+            _require(
+                plugin_data.get("api_version") == plugin_api_version,
+                f"{manifest_path}: api_version `{plugin_data.get('api_version')}` != PLUGIN_API_VERSION `{plugin_api_version}`",
+            )
+            _require("presets" not in plugin_data, f"{manifest_path}: legacy 'presets' field is forbidden; use singular 'preset'")
             entry = plugin_data.get("entry")
             if entry is not None:
                 _require(entry == "plugin.wasm", f"{manifest_path}: only Wasm entries are accepted")
@@ -994,12 +1012,48 @@ def main():
                 )
             else:
                 _require(
-                    bool(plugin_data.get("theme") or plugin_data.get("presets")),
-                    f"{manifest_path}: missing declarative theme or presets",
+                    bool(plugin_data.get("theme") or plugin_data.get("preset")),
+                    f"{manifest_path}: missing declarative theme or preset",
                 )
                 _require("chrome" not in plugin_data, f"{manifest_path}: retired 'chrome' field is forbidden")
+
+        registry_path = ROOT / "examples/registry.json"
+        registry_data = json.loads(registry_path.read_text(encoding="utf-8"))
         _require(
-            "pub const PROTOCOL_VERSION: u32 = 2;" in read_raw(ROOT / "crates/iris-api/src/lib.rs"),
+            registry_data.get("schema_version") == 1,
+            f"{registry_path}: schema_version must be 1",
+        )
+        registry_entries = registry_data.get("entries")
+        _require(isinstance(registry_entries, list), f"{registry_path}: entries must be a list")
+        for reg_entry in registry_entries:
+            reg_id = reg_entry.get("id", "")
+            _require(bool(reg_id) and not reg_id.lower().startswith("iris."), f"{registry_path}: reserved id `{reg_id}`")
+            _require("api_version" not in reg_entry, f"{registry_path}: entry `{reg_id}` must omit api_version for <= v0.0.26 clients")
+            raw_spec = str(reg_entry.get("github_spec", "")).strip()
+            spec_body = raw_spec
+            if raw_spec.lower().startswith(("https://", "http://")):
+                _require(
+                    raw_spec.lower().startswith("https://github.com/"),
+                    f"{registry_path}: entry `{reg_id}` github_spec must target github.com: {raw_spec!r}",
+                )
+                spec_body = raw_spec[len("https://github.com/"):]
+            elif raw_spec.lower().startswith("github:"):
+                spec_body = raw_spec[len("github:"):].strip()
+            elif raw_spec.lower().startswith("gh:"):
+                spec_body = raw_spec[len("gh:"):].strip()
+            owner = spec_body.lstrip("/").split("/", 1)[0]
+            _require(
+                owner.lower() == "iris-plugins",
+                f"{registry_path}: entry `{reg_id}` owner `{owner}` must be `iris-plugins`",
+            )
+            homepage = str(reg_entry.get("homepage") or "")
+            _require(
+                "github.com/alpenl/" not in homepage.lower(),
+                f"{registry_path}: entry `{reg_id}` homepage must not reference github.com/Alpenl/: {homepage!r}",
+            )
+
+        _require(
+            "pub const PROTOCOL_VERSION: u32 = 2;" in api_src,
             "iris-api PROTOCOL_VERSION must be 2",
         )
         _require(not (ROOT / "crates/iris-core/src/plugin").exists(), "Legacy plugin runtime must not return")
@@ -1009,11 +1063,61 @@ def main():
             _require("BuiltinPlugin" not in code, f"{path}: native builtin plugin bypass")
             _require(not re.search(r"Module::deserialize|\.deserialize_file\(", code), f"{path}: forbidden machine-code cache")
 
-        # 6. Cargo metadata: devtools security gates, layer dependency boundaries, workspace lints & toolchain sync
+        # 6. Cargo metadata: 3-tier version decoupling, devtools gates, layer boundaries & toolchain sync
         metadata = metadata_fut.result()
         pkgs = {p["name"]: p for p in metadata["packages"]}
-        version = pkgs["iris"]["version"]
-        _require(all(p["version"] == version for p in pkgs.values()), "Workspace package versions differ")
+        with (ROOT / "Cargo.toml").open("rb") as fh:
+            root_cargo = tomllib.load(fh)
+        ws_version = root_cargo["workspace"]["package"]["version"]
+        host_crates = (
+            "iris",
+            "iris-app",
+            "iris-plugin-host",
+            "iris-core",
+            "iris-base",
+            "iris-updater",
+            "iris-mpv",
+        )
+        plugin_crates = (
+            "iris-api",
+            "iris-plugin-sdk",
+            "iris-plugin-guides",
+            "iris-plugin-webdav",
+            "iris-example-watch-stats",
+            "iris-example-virtual-audio",
+        )
+        _require(
+            set(pkgs) == set(host_crates) | set(plugin_crates),
+            f"Unexpected workspace crates: {set(pkgs) ^ (set(host_crates) | set(plugin_crates))}",
+        )
+        for name in host_crates:
+            _require(
+                pkgs[name]["version"] == ws_version,
+                f"Host crate {name} version ({pkgs[name]['version']}) != workspace.package.version ({ws_version})",
+            )
+        for name in plugin_crates:
+            with Path(pkgs[name]["manifest_path"]).open("rb") as fh:
+                pkg_ver_spec = tomllib.load(fh).get("package", {}).get("version")
+            _require(
+                isinstance(pkg_ver_spec, str),
+                f"Plugin-side crate {name} must declare explicit version instead of version.workspace = true",
+            )
+        _require(
+            pkgs["iris-api"]["version"] == pkgs["iris-plugin-sdk"]["version"] == plugin_api_version,
+            f"Plugin interface crate versions differ: iris-api={pkgs['iris-api']['version']}, "
+            f"iris-plugin-sdk={pkgs['iris-plugin-sdk']['version']}, PLUGIN_API_VERSION={plugin_api_version}",
+        )
+        for name in ("iris-plugin-guides", "iris-plugin-webdav", "iris-example-watch-stats", "iris-example-virtual-audio"):
+            manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
+            plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            _require(
+                plugin_data.get("version") == pkgs[name]["version"],
+                f"{manifest_path}: version ({plugin_data.get('version')}) != {name} Cargo.toml ({pkgs[name]['version']})",
+            )
+            _require(
+                plugin_data.get("api_version") == plugin_api_version,
+                f"{manifest_path}: api_version ({plugin_data.get('api_version')}) != PLUGIN_API_VERSION ({plugin_api_version})",
+            )
 
         check_devtools_gates(pkgs, ROOT)
 

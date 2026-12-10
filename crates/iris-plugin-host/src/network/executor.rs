@@ -12,6 +12,7 @@ use crate::{
 };
 use iris_api::v2::{CHUNK_LIMIT, ErrorCode, Generation, Id, Role, task::Task};
 use iris_base::net::http_client::HttpCancel;
+use iris_base::rt::CancelCallbackRegistration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -27,6 +28,7 @@ struct HttpHandle {
     cancel: HttpCancel,
     busy: AtomicBool,
     state: Mutex<RawState>,
+    _cancel_reg: CancelCallbackRegistration,
     _reservation: Reservation,
 }
 struct Busy(Arc<HttpHandle>);
@@ -132,12 +134,14 @@ impl NetworkExecutor {
 
     fn handle(&self, id: Id, context: &TaskContext) -> Result<(Arc<HttpHandle>, Busy), ErrorCode> {
         self.bind(context, true)?;
-        let handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = handles
-            .http
-            .get(&id.0)
-            .cloned()
-            .ok_or(ErrorCode::StaleHandle)?;
+        let handle = {
+            let handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
+            handles
+                .http
+                .get(&id.0)
+                .cloned()
+                .ok_or(ErrorCode::StaleHandle)?
+        };
         if handle.instance != context.instance_id
             || self.generation_stale(handle.generation, context.generation, true)
         {
@@ -313,12 +317,28 @@ impl Executor for NetworkExecutor {
                     )?;
                     let id = next_id()?;
                     let result = metadata(id, &state)?;
+                    let weak = Arc::downgrade(&this.0);
+                    let cancel_reg = context
+                        .cancel
+                        .register_callback(Arc::new(move || {
+                            if let Some(inner) = weak.upgrade() {
+                                let removed = inner
+                                    .handles
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .http
+                                    .remove(&id);
+                                drop(removed);
+                            }
+                        }))
+                        .map_err(|_| ErrorCode::Cancelled)?;
                     let handle = Arc::new(HttpHandle {
                         instance: context.instance_id,
                         generation: context.generation,
                         cancel: context.cancel.clone(),
                         busy: AtomicBool::new(false),
                         state: Mutex::new(state),
+                        _cancel_reg: cancel_reg,
                         _reservation: reservation,
                     });
                     let mut handles = this.0.handles.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,6 +348,7 @@ impl Executor for NetworkExecutor {
                             .generation
                             .is_some_and(|g| this.generation_stale(g, context.generation, true))
                     {
+                        drop(handles);
                         return Err(ErrorCode::Cancelled);
                     }
                     handles.http.insert(id, handle);

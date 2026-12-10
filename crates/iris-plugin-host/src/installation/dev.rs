@@ -65,31 +65,47 @@ pub(crate) fn load_dev_candidate(path: &Path) -> Result<(Package, Vec<u8>), Erro
 impl Installer {
     /// Validates, Wasm-compiles, and builds a standard Host Permission [`Review`]
     /// from a local dev plugin directory or `.irisplugin` file.
+    #[cfg(test)]
     pub(crate) fn review_dev_path(
         &self,
         path: &Path,
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Review, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        let (_package, bytes) = load_dev_candidate(path)?;
-        self.build_dev_review(&bytes, resources, cancel)
+        self.review_dev_path_detailed(path, resources, cancel)
+            .map_err(|(err, _)| err)
     }
 
-    fn build_dev_review(
+    pub(crate) fn review_dev_path_detailed(
+        &self,
+        path: &Path,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<Review, (ErrorCode, Option<String>)> {
+        if cancel.is_cancelled() {
+            return Err((ErrorCode::Cancelled, None));
+        }
+        let (package, bytes) = load_dev_candidate(path).map_err(|err| (err, None))?;
+        super::review::check_manifest_api_compat(&package.manifest)?;
+        drop(package);
+        self.build_dev_review_detailed(&bytes, resources, cancel)
+    }
+
+    fn build_dev_review_detailed(
         &self,
         bytes: &[u8],
         resources: &Resources,
         cancel: &CancelToken,
-    ) -> Result<Review, ErrorCode> {
+    ) -> Result<Review, (ErrorCode, Option<String>)> {
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
         let staging_dir = self.root.join("dev-staging");
-        std::fs::create_dir_all(&staging_dir).map_err(|_| ErrorCode::IoError)?;
-        let staging_path = staging_dir.join(format!("{}.irisplugin", random_identity()?));
+        std::fs::create_dir_all(&staging_dir).map_err(|_| (ErrorCode::IoError, None))?;
+        let staging_path = staging_dir.join(format!(
+            "{}.irisplugin",
+            random_identity().map_err(|err| (err, None))?
+        ));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -100,17 +116,19 @@ impl Installer {
         let _guard = StagingFileGuard(staging_path.clone());
         let mut file = options
             .open(&staging_path)
-            .map_err(|_| ErrorCode::IoError)?;
-        file.write_all(bytes).map_err(|_| ErrorCode::IoError)?;
-        file.sync_all().map_err(|_| ErrorCode::IoError)?;
+            .map_err(|_| (ErrorCode::IoError, None))?;
+        file.write_all(bytes)
+            .map_err(|_| (ErrorCode::IoError, None))?;
+        file.sync_all().map_err(|_| (ErrorCode::IoError, None))?;
         drop(file);
-        Review::read(&staging_path, self, resources, cancel)
+        Review::read_detailed(&staging_path, self, resources, cancel)
     }
 
     /// Validates, Wasm-compiles, and hot-reloads an already-installed user plugin
     /// from a local dev directory (or `.irisplugin` file) when permissions and
     /// static network rules have not expanded; otherwise returns
     /// [`DevReloadDecision::Escalated`] holding a pre-compiled [`Review`].
+    #[cfg(test)]
     pub(crate) fn apply_or_review_dev_reload(
         &self,
         expected_plugin_id: &str,
@@ -118,24 +136,39 @@ impl Installer {
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<DevReloadDecision, ErrorCode> {
+        self.apply_or_review_dev_reload_detailed(expected_plugin_id, path, resources, cancel)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn apply_or_review_dev_reload_detailed(
+        &self,
+        expected_plugin_id: &str,
+        path: &Path,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<DevReloadDecision, (ErrorCode, Option<String>)> {
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
         if !iris_api::is_valid_id(expected_plugin_id) {
-            return Err(ErrorCode::InvalidArgument);
+            return Err((ErrorCode::InvalidArgument, None));
         }
         if self.is_bundled(expected_plugin_id) {
-            return Err(ErrorCode::Denied);
+            return Err((ErrorCode::Denied, None));
         }
-        let (package, bytes) = load_dev_candidate(path)?;
+        let (package, bytes) = load_dev_candidate(path).map_err(|err| (err, None))?;
         let plugin_id = package.manifest.id.clone();
         if plugin_id != expected_plugin_id {
-            return Err(ErrorCode::InvalidArgument);
+            return Err((ErrorCode::InvalidArgument, None));
         }
         if self.is_bundled(&plugin_id) {
-            return Err(ErrorCode::Denied);
+            return Err((ErrorCode::Denied, None));
         }
-        let prior = self.record(&plugin_id)?.ok_or(ErrorCode::StaleHandle)?;
+        super::review::check_manifest_api_compat(&package.manifest)?;
+        let prior = self
+            .record(&plugin_id)
+            .map_err(|err| (err, None))?
+            .ok_or((ErrorCode::StaleHandle, None))?;
         let prior_manifest = self.read_prior_manifest(&prior);
         let new_permissions: Vec<Capability> = package
             .manifest
@@ -150,7 +183,7 @@ impl Installer {
         if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
             let version = package.manifest.version.clone();
             drop(package);
-            let mut review = self.build_dev_review(&bytes, resources, cancel)?;
+            let mut review = self.build_dev_review_detailed(&bytes, resources, cancel)?;
             review.bind_github_upgrade_previous(prior);
             return Ok(DevReloadDecision::Escalated {
                 plugin_id,
@@ -164,10 +197,13 @@ impl Installer {
 
         // Compile and verify Wasm bytecode BEFORE modifying installation state on disk.
         if let Some(wasm) = package.wasm() {
-            let _ = resources.engine.compile(wasm, cancel)?;
+            let _ = resources
+                .engine
+                .compile(wasm, cancel)
+                .map_err(|err| (err, None))?;
         }
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
 
         let grants: BTreeSet<Capability> = prior
@@ -182,19 +218,21 @@ impl Installer {
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
         drop(package);
 
-        let (installed, _) = self.install_reviewed_with_github(
-            &bytes,
-            Approval {
-                digest,
-                grants,
-                network,
-                previous: prev_pin,
-            },
-            false,
-            None,
-            Some(&Some(prior)),
-            None,
-        )?;
+        let (installed, _) = self
+            .install_reviewed_with_github(
+                &bytes,
+                Approval {
+                    digest,
+                    grants,
+                    network,
+                    previous: prev_pin,
+                },
+                false,
+                None,
+                Some(&Some(prior)),
+                None,
+            )
+            .map_err(|err| (err, None))?;
         Ok(DevReloadDecision::Applied {
             installed: Box::new(installed),
             version,
@@ -268,6 +306,7 @@ mod tests {
             "id": id,
             "name": "Dev Test Plugin",
             "version": version,
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "protocol": 2,
             "abi": 2,
             "entry": "plugin.wasm",

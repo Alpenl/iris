@@ -45,6 +45,7 @@ fn non_quarantine_control_failure_fails_in_flight_requests_and_clears_readiness(
     .unwrap();
     let manifest = serde_json::json!({
         "id": "test.timeout", "name": "Timeout source", "version": "1",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2, "abi": 2, "entry": "plugin.wasm", "permissions": ["media_source"]
     });
     let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));

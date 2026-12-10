@@ -109,8 +109,8 @@ fn parse_github_plugin_spec_localized(
     if trimmed.is_empty() {
         return Err(locale
             .pick(
-                "请输入 GitHub 插件地址（例如 Alpenl/iris-plugin-youtube）",
-                "Enter a GitHub plugin specifier (e.g. Alpenl/iris-plugin-youtube)",
+                "请输入 GitHub 插件地址（例如 iris-plugins/iris-plugin-youtube）",
+                "Enter a GitHub plugin specifier (e.g. iris-plugins/iris-plugin-youtube)",
             )
             .into());
     }
@@ -151,16 +151,16 @@ fn parse_github_plugin_spec_localized(
     let Some(owner_raw) = segments.next() else {
         return Err(locale
             .pick(
-                "格式应为 owner/repo（例如 Alpenl/iris-plugin-youtube）",
-                "Expected owner/repo format (e.g. Alpenl/iris-plugin-youtube)",
+                "格式应为 owner/repo（例如 iris-plugins/iris-plugin-youtube）",
+                "Expected owner/repo format (e.g. iris-plugins/iris-plugin-youtube)",
             )
             .into());
     };
     let Some(repo_raw) = segments.next() else {
         return Err(locale
             .pick(
-                "缺少仓库名，格式应为 owner/repo（例如 Alpenl/iris-plugin-youtube）",
-                "Missing repository name; expected owner/repo (e.g. Alpenl/iris-plugin-youtube)",
+                "缺少仓库名，格式应为 owner/repo（例如 iris-plugins/iris-plugin-youtube）",
+                "Missing repository name; expected owner/repo (e.g. iris-plugins/iris-plugin-youtube)",
             )
             .into());
     };

@@ -396,7 +396,7 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
             | HostCommand::OpenModal { .. }
             | HostCommand::CloseModal { .. }
             | HostCommand::SetTheme { .. }
-            | HostCommand::SetPresets { .. }
+            | HostCommand::SetPreset { .. }
             | HostCommand::SetSources { .. }
             | HostCommand::Log { .. }
     )

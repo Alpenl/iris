@@ -35,20 +35,18 @@ pub const MAX_PLUGIN_PATCH_ENTRIES: usize = 64;
 /// Maximum serialized size of `presets.json` (`512 KiB`).
 pub const MAX_PRESETS_FILE_BYTES: usize = 512 * 1024;
 
-/// Builds the canonical global ID for a plugin-contributed preset: `"plugin:<plugin_id>:<preset_id>"`.
-pub fn plugin_preset_id(plugin_id: &str, preset_id: &str) -> String {
-    format!("plugin:{plugin_id}:{preset_id}")
+/// Builds the canonical global ID for a plugin-contributed preset: `"plugin:<plugin_id>"`.
+pub fn plugin_preset_id(plugin_id: &str) -> String {
+    format!("plugin:{plugin_id}")
 }
 
-/// Parses `"plugin:<plugin_id>:<preset_id>"` into `(plugin_id, preset_id)`.
-pub fn parse_plugin_preset_id(id: &str) -> Option<(&str, &str)> {
-    let rest = id.strip_prefix("plugin:")?;
-    let (plugin_id, preset_id) = rest.split_once(':')?;
-    (!plugin_id.is_empty() && !preset_id.is_empty() && !preset_id.contains(':'))
-        .then_some((plugin_id, preset_id))
+/// Parses `"plugin:<plugin_id>"` into `plugin_id` (rejects legacy 3-part `"plugin:<pid>:<old>"`).
+pub fn parse_plugin_preset_id(id: &str) -> Option<&str> {
+    id.strip_prefix("plugin:")
+        .filter(|rest| !rest.is_empty() && !rest.contains(':'))
 }
 
-/// Returns whether `id` uses the `"plugin:<plugin_id>:<preset_id>"` namespace.
+/// Returns whether `id` uses the `"plugin:<plugin_id>"` namespace.
 pub fn is_plugin_preset_id(id: &str) -> bool {
     parse_plugin_preset_id(id).is_some()
 }
@@ -1094,11 +1092,15 @@ mod tests {
         let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
 
         // 1. Activate plugin preset ("B站模式").
-        let bili_id = plugin_preset_id("community.bilibili", "bilibili_mode");
+        let bili_id = plugin_preset_id("community.bilibili");
         assert!(is_plugin_preset_id(&bili_id));
+        assert_eq!(parse_plugin_preset_id(&bili_id), Some("community.bilibili"));
+        assert!(!is_plugin_preset_id(
+            "plugin:community.bilibili:legacy_mode"
+        ));
         assert_eq!(
-            parse_plugin_preset_id(&bili_id),
-            Some(("community.bilibili", "bilibili_mode"))
+            parse_plugin_preset_id("plugin:community.bilibili:legacy_mode"),
+            None
         );
         let bili = WorkspacePreset {
             id: bili_id.clone(),
@@ -1490,5 +1492,26 @@ mod tests {
         rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
         assert_eq!(settings.on_eof, OnEof::Next);
         assert_eq!(Settings::load_from(&settings_path).on_eof, OnEof::Next);
+    }
+
+    #[test]
+    fn legacy_three_part_plugin_preset_id_falls_back_to_default_in_runtime() {
+        let dir = TestDir::new("presets-legacy-three-part");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings {
+            active_preset: "plugin:community.bilibili:bilibili_mode".into(),
+            seek_step: 10.0,
+            ..Settings::default()
+        };
+        settings.save_to(&settings_path).unwrap();
+
+        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        assert_eq!(rt.baseline().active_preset, "default");
+
+        settings.active_preset = "default".into();
+        settings.seek_step = 5.0;
+        rt.record_user_edit(&settings);
+        assert_eq!(Settings::load_from(&settings_path).active_preset, "default");
+        assert_eq!(Settings::load_from(&settings_path).seek_step, 5.0);
     }
 }

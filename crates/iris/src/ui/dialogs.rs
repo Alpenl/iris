@@ -710,31 +710,52 @@ impl DialogCx<'_> {
             "dlg-gh-plugin-spec",
             "github_plugin_spec",
             loc.pick(
-                "Alpenl/iris-plugin-youtube 或 github:owner/repo#v0.0.2",
-                "Alpenl/iris-plugin-youtube or github:owner/repo#v0.0.2",
+                "iris-plugins/iris-plugin-bilibili 或 github:owner/repo#v0.0.2",
+                "iris-plugins/iris-plugin-bilibili or github:owner/repo#v0.0.2",
             ),
         );
-        let presets = [
-            ("Bilibili", "Alpenl/iris-plugin-bilibili"),
-            ("YouTube", "Alpenl/iris-plugin-youtube"),
-            (
-                loc.pick("百度网盘", "Baidu Drive"),
-                "Alpenl/iris-plugin-baidupan",
-            ),
-        ];
+        let m = self.model.read(self.cx);
+        let prefer_en = loc == UiLocale::En;
+        let quick_specs: Vec<(String, String)> =
+            match m.plugins().plugin_directory().registry.as_ref() {
+                Some(reg) if !reg.entries.is_empty() => reg
+                    .entries
+                    .iter()
+                    .take(4)
+                    .map(|entry| {
+                        (
+                            entry.display_name(prefer_en).to_owned(),
+                            entry.github_spec.clone(),
+                        )
+                    })
+                    .collect(),
+                _ => vec![
+                    (
+                        "Bilibili".into(),
+                        "iris-plugins/iris-plugin-bilibili".into(),
+                    ),
+                    (
+                        loc.pick("红果短剧", "Hongguo Drama").into(),
+                        "iris-plugins/iris-plugin-hongguo".into(),
+                    ),
+                ],
+            };
         let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
-            presets.into_iter().enumerate().map(|(ix, (label, spec))| {
-                let active = cur_val.trim().eq_ignore_ascii_case(spec);
-                chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
-                    model_listener(self.model, move |this, _, w, cx| {
-                        this.set_form_value("github_plugin_spec", spec);
-                        this.overlays.dialog_error = None;
-                        this.text_inputs.active_form_key = Some("github_plugin_spec".into());
-                        this.text_inputs.form_focus.focus(w);
-                        this.notify_ui(cx);
-                    }),
-                )
-            }),
+            quick_specs
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (label, spec))| {
+                    let active = cur_val.trim().eq_ignore_ascii_case(&spec);
+                    chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
+                        model_listener(self.model, move |this, _, w, cx| {
+                            this.set_form_value("github_plugin_spec", spec.clone());
+                            this.overlays.dialog_error = None;
+                            this.text_inputs.active_form_key = Some("github_plugin_spec".into());
+                            this.text_inputs.form_focus.focus(w);
+                            this.notify_ui(cx);
+                        }),
+                    )
+                }),
         );
         let content = div()
             .w_full()

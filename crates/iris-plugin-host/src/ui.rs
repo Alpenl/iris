@@ -444,36 +444,26 @@ impl WindowSession {
 
     /// Dispatches `HostEvent::PresetActivated` exclusively to the owning plugin.
     /// Pure declarative plugins without `plugin.wasm` are silently skipped.
-    pub fn send_preset_activated(&self, plugin: &str, preset_id: &str) -> PollReport {
+    pub fn send_preset_activated(&self, plugin: &str) -> PollReport {
         if self
             .binding(plugin)
             .is_none_or(|b| b.manifest.entry.is_none())
         {
             return PollReport::default();
         }
-        self.send_to(
-            plugin,
-            HostEvent::PresetActivated {
-                preset_id: preset_id.to_owned(),
-            },
-        )
+        self.send_to(plugin, HostEvent::PresetActivated)
     }
 
     /// Dispatches `HostEvent::PresetDeactivated` exclusively to the owning plugin.
     /// Pure declarative plugins without `plugin.wasm` are silently skipped.
-    pub fn send_preset_deactivated(&self, plugin: &str, preset_id: &str) -> PollReport {
+    pub fn send_preset_deactivated(&self, plugin: &str) -> PollReport {
         if self
             .binding(plugin)
             .is_none_or(|b| b.manifest.entry.is_none())
         {
             return PollReport::default();
         }
-        self.send_to(
-            plugin,
-            HostEvent::PresetDeactivated {
-                preset_id: preset_id.to_owned(),
-            },
-        )
+        self.send_to(plugin, HostEvent::PresetDeactivated)
     }
 
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
@@ -634,30 +624,42 @@ impl WindowSession {
             .collect()
     }
 
-    /// Lists all active presets contributed by enabled plugins (runtime `SetPresets` overrides
-    /// static `Manifest.presets`; declarative-only packages work without `plugin.wasm`).
+    /// Lists active presets contributed by enabled plugins (at most one per plugin; runtime
+    /// `SetPreset` overrides static `Manifest.preset`; declarative-only packages work without `plugin.wasm`).
     pub fn presets(&self) -> Vec<(&str, &str, &PresetSpec)> {
         self.catalog
             .plugins
             .iter()
             .filter(|p| self.enabled(&p.id))
-            .flat_map(|p| {
+            .filter_map(|p| {
                 let plugin_name = p
                     .binding
                     .as_ref()
                     .map_or(p.id.as_str(), |b| b.manifest.name.as_str());
-                let slice: &[PresetSpec] = if let Some(slot) = self.slots.get(&p.id) {
-                    slot.presets()
+                let spec = if let Some(slot) = self.slots.get(&p.id) {
+                    slot.preset()
                 } else if let Some(binding) = p.binding.as_ref() {
-                    &binding.manifest.presets
+                    binding.manifest.preset.as_ref()
                 } else {
-                    &[]
-                };
-                slice
-                    .iter()
-                    .map(move |spec| (p.id.as_str(), plugin_name, spec))
+                    None
+                }?;
+                Some((p.id.as_str(), plugin_name, spec))
             })
             .collect()
+    }
+
+    /// Returns the active preset contributed by `plugin`, if enabled and present.
+    pub fn preset_for(&self, plugin: &str) -> Option<&PresetSpec> {
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin && self.is_info_enabled(p))?;
+        if let Some(slot) = self.slots.get(&info.id) {
+            slot.preset()
+        } else {
+            info.binding.as_ref()?.manifest.preset.as_ref()
+        }
     }
 
     pub fn url_resolvers(&self, url: Option<&str>) -> Vec<(String, String)> {

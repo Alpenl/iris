@@ -9,8 +9,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref_name) || format('{0}-{1}', github.event_name, github.sha)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 env:
   IRIS_FUZZ_ITERATIONS: ${{ github.event_name == 'schedule' && '200000' || '2000' }}
   IRIS_FUZZ_SEED: ${{ github.run_id }}
@@ -19,6 +19,7 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
       scripts_only: ${{ steps.detect.outputs.scripts_only }}
@@ -103,6 +104,7 @@ jobs:
   official-plugins:
     needs: changes
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Skip official plugin rebuild for docs-only PR
         if: needs.changes.outputs.docs_only == 'true'
@@ -188,6 +190,7 @@ jobs:
   wasm-fixtures:
     needs: changes
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Skip Wasm fixture build for docs/scripts-only PR
         if: needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true'
@@ -268,6 +271,7 @@ jobs:
           retention-days: 1
   macos:
     needs: [changes, official-plugins, wasm-fixtures]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -425,6 +429,7 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo fmt --all -- --check
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+        timeout-minutes: 15
         run: cargo test --locked --workspace --future-incompat-report
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: python3 -B scripts/run-plugin-v2-ci.py
@@ -494,6 +499,7 @@ jobs:
   windows:
     needs: [changes, official-plugins, wasm-fixtures, windows-media]
     runs-on: windows-2025
+    timeout-minutes: 35
     steps:
       - name: Skip build and test for docs-only PR
         if: needs.changes.outputs.docs_only == 'true'
@@ -581,6 +587,7 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         run: python -B scripts/check-project.py
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+        timeout-minutes: 20
         run: cargo test --locked --workspace --future-incompat-report
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: python -B scripts/run-plugin-v2-ci.py
@@ -642,6 +649,7 @@ jobs:
   advisories:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

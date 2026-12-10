@@ -10,13 +10,13 @@ use std::{
     time::Duration,
 };
 
-use iris_api::v2::{ErrorCode, Id, Manifest};
+use iris_api::v2::{ErrorCode, Id};
 use iris_base::rt::{CancelToken, Deadline};
 
 use super::{
     Client, Command, Notice, PluginStatus, ReviewSummary,
     client::ClientState,
-    jobs::{Work, guarded},
+    jobs::{DecisionResult, Work, guarded_detailed},
     worker::{PendingReview, Plugin, Worker},
 };
 use crate::{
@@ -114,8 +114,10 @@ impl Worker {
         let job_path = path.clone();
         self.submit(true, "dev-review", move || Work::Reviewed {
             id,
-            result: guarded(|| installer.review_dev_path(&job_path, &resources, &worker_cancel))
-                .map(Box::new),
+            result: guarded_detailed(|| {
+                installer.review_dev_path_detailed(&job_path, &resources, &worker_cancel)
+            })
+            .map(Box::new),
         })?;
         self.reviews.insert(
             id,
@@ -165,8 +167,8 @@ impl Worker {
             window,
             plugin: job_plugin.clone(),
             path: job_path.clone(),
-            result: guarded(|| {
-                let decision = installer.apply_or_review_dev_reload(
+            result: guarded_detailed(|| {
+                let decision = installer.apply_or_review_dev_reload_detailed(
                     &job_plugin,
                     &job_path,
                     &resources,
@@ -188,7 +190,7 @@ impl Worker {
         window: Id,
         plugin: &str,
         path: PathBuf,
-        result: Result<(DevReloadDecision, Option<Arc<Manifest>>), ErrorCode>,
+        result: DecisionResult<DevReloadDecision>,
     ) {
         match result {
             Ok((DevReloadDecision::Applied { installed, version }, manifest)) => {
@@ -265,14 +267,14 @@ impl Worker {
                     self.error(window, Some(plugin_id), None, err, None);
                 }
             }
-            Err(error) => {
+            Err((error, message)) => {
                 self.config.runtime.resources.diagnostics.record_error(
                     plugin,
                     DiagnosticSource::HostError,
                     error,
                     &format!("开发目录热重载失败 ({error:?})"),
                 );
-                self.error(window, Some(plugin.to_owned()), None, error, None);
+                self.error(window, Some(plugin.to_owned()), None, error, message);
             }
         }
     }
@@ -357,6 +359,7 @@ mod tests {
             "id": id,
             "name": "Dev Hub Fixture",
             "version": version,
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "protocol": 2,
             "abi": 2,
             "entry": "plugin.wasm",

@@ -1620,7 +1620,8 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
         EofOutcome::None
     );
 
-    // `replay_current` uses `SetPaused(false)` at EOF and `SeekAbsolute(0.0)` mid-playback.
+    // `replay_current` uses `SetPaused(false)` at EOF and `SeekAbsolute(0.0)` mid-playback,
+    // and is a safe no-op for live streams, photos, and unloaded sessions.
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
     ctrl.session_mut().state.ended = true;
     assert!(ctrl.replay_current().error.is_none());
@@ -1630,4 +1631,102 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
         ctrl.session().commands,
         vec!["SetPaused(false)", "SeekAbsolute(0)"]
     );
+
+    for setup in [
+        &(|s: &mut FakeSession| s.state.is_live = true) as &dyn Fn(&mut FakeSession),
+        &|s: &mut FakeSession| s.kind = Some(Kind::Photo),
+        &|s: &mut FakeSession| s.state.loaded = false,
+    ] {
+        let mut s = FakeSession::default();
+        setup(&mut s);
+        let mut guard_ctrl = PlaybackOrchestrator::new(s, t0);
+        let _ = guard_ctrl.replay_current();
+        assert!(guard_ctrl.session().commands.is_empty());
+    }
+
+    // Drag-release / timeline click near 100% (`seek_percent` -> `scrub_seeking = false` -> `Ended(true)`)
+    // settles without auto-stepping, while a mid-track seek settles position and later natural EOF still steps.
+    let mut scrub_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    scrub_ctrl.seek_percent(100.0, true).unwrap();
+    let r_drag_release = scrub_ctrl.process_session_updates(
+        vec![SessionEvent::Ended(true)],
+        false,
+        false,
+        false,
+        OnEof::RepeatAll,
+        t0,
+    );
+    assert_eq!(r_drag_release.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(!r_drag_release.eof_natural_settle);
+
+    scrub_ctrl.session_mut().state.ended = false;
+    scrub_ctrl.seek_percent(50.0, true).unwrap();
+    let _ = scrub_ctrl.process_session_updates(
+        vec![SessionEvent::Position(60.0)],
+        false,
+        false,
+        false,
+        OnEof::RepeatAll,
+        t0,
+    );
+    let r_natural = scrub_ctrl.process_session_updates(
+        vec![SessionEvent::Ended(true)],
+        false,
+        false,
+        false,
+        OnEof::RepeatAll,
+        t0,
+    );
+    assert_eq!(
+        r_natural.eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: true,
+            shuffle: false,
+        }
+    );
+
+    // Cross-batch paused seek (`Seek` in batch 1, `Ended(true)` in batch 2) and forward `frame_step`
+    // at the final frame both settle without auto-stepping.
+    let mut paused_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    paused_ctrl.session_mut().state.paused = true;
+    let _ = paused_ctrl.process_session_updates(
+        vec![SessionEvent::Seek],
+        false,
+        false,
+        false,
+        OnEof::Next,
+        t0,
+    );
+    let r_cross_batch = paused_ctrl.process_session_updates(
+        vec![SessionEvent::Ended(true)],
+        false,
+        false,
+        false,
+        OnEof::Next,
+        t0,
+    );
+    assert_eq!(r_cross_batch.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(!r_cross_batch.eof_natural_settle);
+
+    let mut step_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    let _ = step_ctrl.frame_step(true);
+    // An in-flight Position tick before mpv applies FrameStep must not disarm the guard.
+    let _ = step_ctrl.process_session_updates(
+        vec![SessionEvent::Position(119.9)],
+        false,
+        false,
+        false,
+        OnEof::Next,
+        t0,
+    );
+    let r_frame_eof = step_ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true), SessionEvent::Ended(true)],
+        false,
+        false,
+        false,
+        OnEof::Next,
+        t0,
+    );
+    assert_eq!(r_frame_eof.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(!r_frame_eof.eof_natural_settle);
 }

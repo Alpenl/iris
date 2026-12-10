@@ -48,7 +48,7 @@ fn package_with(id: &str, permissions: &[Capability], reply: &str, once: bool) -
         second = u64::from_le_bytes(*b"\"window\"")
     ))
     .unwrap();
-    let manifest = serde_json::json!({"id":id,"name":"Hub fixture","version":"1","protocol":2,
+    let manifest = serde_json::json!({"id":id,"name":"Hub fixture","version":"1","api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,
         "abi":2,"entry":"plugin.wasm","permissions":permissions});
     let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in [
@@ -901,6 +901,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
         .unwrap();
         let manifest = serde_json::json!({
             "id": "iris.expand", "name": "Expand", "version": version,
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "protocol": 2, "abi": 2, "entry": "plugin.wasm", "permissions": perms
         });
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));

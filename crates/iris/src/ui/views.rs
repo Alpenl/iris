@@ -31,7 +31,7 @@ pub(in crate::ui) const fn should_repaint_plugin_outcome(
         || dirty.overlay
         || dirty.modal
         || dirty.sources
-        || dirty.presets
+        || dirty.preset
         || (dirty.sidebar && sidebar_plugins_visible)
         || ((dirty.status || dirty.toolbar) && dock_visible)
         || status_changed

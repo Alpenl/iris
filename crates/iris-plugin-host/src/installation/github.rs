@@ -76,6 +76,7 @@ impl Installer {
     /// Validates, Wasm-compiles, and applies a same-origin GitHub plugin update if
     /// capabilities and static network rules have not expanded; otherwise returns
     /// [`GithubUpgradeDecision::Escalated`] holding a pre-compiled [`Review`].
+    #[cfg(test)]
     pub(crate) fn apply_or_review_github_upgrade(
         &self,
         bytes: Vec<u8>,
@@ -84,27 +85,42 @@ impl Installer {
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<GithubUpgradeDecision, ErrorCode> {
+        self.apply_or_review_github_upgrade_detailed(bytes, github, manual, resources, cancel)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn apply_or_review_github_upgrade_detailed(
+        &self,
+        bytes: Vec<u8>,
+        github: GithubSourceRecord,
+        manual: bool,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<GithubUpgradeDecision, (ErrorCode, Option<String>)> {
         if !github.validate() {
-            return Err(ErrorCode::InvalidArgument);
+            return Err((ErrorCode::InvalidArgument, None));
         }
-        let package = Package::from_zip(&bytes, Provenance::User)?;
+        let package = Package::from_zip(&bytes, Provenance::User).map_err(|err| (err, None))?;
         let plugin_id = package.manifest.id.clone();
         if self.is_bundled(&plugin_id) {
-            return Err(ErrorCode::Denied);
+            return Err((ErrorCode::Denied, None));
         }
-        let prior = self.record(&plugin_id)?.ok_or(ErrorCode::StaleHandle)?;
-        let prior_gh = prior.github.as_ref().ok_or(ErrorCode::Denied)?;
+        let prior = self
+            .record(&plugin_id)
+            .map_err(|err| (err, None))?
+            .ok_or((ErrorCode::StaleHandle, None))?;
+        let prior_gh = prior.github.as_ref().ok_or((ErrorCode::Denied, None))?;
         if !prior_gh.owner.eq_ignore_ascii_case(&github.owner)
             || !prior_gh.repo.eq_ignore_ascii_case(&github.repo)
         {
-            return Err(ErrorCode::Denied);
+            return Err((ErrorCode::Denied, None));
         }
         if prior.digest == package.digest {
             return Ok(GithubUpgradeDecision::UpToDate);
         }
         if !manual && (!prior_gh.auto_update || prior_gh.is_pinned()) {
             log::info!("Automatic update cancelled (policy changed): {plugin_id}");
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
         let mut updated_github = prior_gh.as_ref().clone();
         updated_github.release_tag = github.release_tag;
@@ -114,6 +130,19 @@ impl Installer {
             && !is_strictly_newer_version(&package.manifest.version, &pm.version)
         {
             return Ok(GithubUpgradeDecision::UpToDate);
+        }
+        let compat = package
+            .manifest
+            .check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+        if !compat.is_compatible() {
+            if !manual {
+                log::info!(
+                    "Skipping automatic GitHub upgrade for {plugin_id}: incompatible plugin API version"
+                );
+                return Ok(GithubUpgradeDecision::UpToDate);
+            }
+            let msg = crate::format_api_incompatibility(&compat, crate::github::error_locale());
+            return Err((ErrorCode::Unsupported, msg));
         }
 
         let prior_declared: BTreeSet<Capability> = prior_manifest
@@ -138,7 +167,7 @@ impl Installer {
             // re-download + verify SHA-256 on demand so unopened upgrades hold zero bytes.
             let review = if manual {
                 let mut review =
-                    Review::from_github(bytes, updated_github, self, resources, cancel)?;
+                    Review::from_github_detailed(bytes, updated_github, self, resources, cancel)?;
                 // Bind the synthesized policy to the same snapshot checked at commit.
                 review.bind_github_upgrade_previous(prior);
                 Some(Box::new(review))
@@ -157,10 +186,13 @@ impl Installer {
 
         // Compile and verify Wasm bytecode BEFORE modifying installation state on disk.
         if let Some(wasm) = package.wasm() {
-            let _ = resources.engine.compile(wasm, cancel)?;
+            let _ = resources
+                .engine
+                .compile(wasm, cancel)
+                .map_err(|err| (err, None))?;
         }
         if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err((ErrorCode::Cancelled, None));
         }
 
         let grants: BTreeSet<Capability> = prior
@@ -191,7 +223,7 @@ impl Installer {
             )
             .map_err(|error| {
                 // The locked commit detected a changed record; report Cancelled if policy now blocks automatic updates.
-                if !manual
+                let err = if !manual
                     && error == ErrorCode::StaleHandle
                     && self
                         .record(&plugin_id)
@@ -204,7 +236,8 @@ impl Installer {
                     ErrorCode::Cancelled
                 } else {
                     error
-                }
+                };
+                (err, None)
             })?;
         Ok(GithubUpgradeDecision::Applied {
             installed: Box::new(installed),

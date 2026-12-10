@@ -111,6 +111,19 @@ struct WindowContext {
     ready: bool,
     _lease: Reservation,
 }
+
+fn pop_ready(
+    queue: &mut VecDeque<Message>,
+    windows: &BTreeMap<Id, WindowContext>,
+) -> Option<Message> {
+    let idx = queue.iter().position(|message| {
+        message
+            .window()
+            .and_then(|id| windows.get(&id))
+            .is_none_or(|scope| scope.ready)
+    })?;
+    queue.remove(idx)
+}
 pub(super) struct ReadPending {
     // This marker shares the request's lifetime and bounded reservation. A
     // cancelled request carries it to the actor instead of retaining history.
@@ -379,18 +392,15 @@ impl Mailbox {
             if let Some(message) = state.closed.pop_front() {
                 return Some(message);
             }
-            let message = if state.prefer_completion {
-                state
-                    .completions
-                    .pop_front()
-                    .or_else(|| state.events.pop_front())
+            let s = &mut *state;
+            let message = if s.prefer_completion {
+                pop_ready(&mut s.completions, &s.windows)
+                    .or_else(|| pop_ready(&mut s.events, &s.windows))
             } else {
-                state
-                    .events
-                    .pop_front()
-                    .or_else(|| state.completions.pop_front())
+                pop_ready(&mut s.events, &s.windows)
+                    .or_else(|| pop_ready(&mut s.completions, &s.windows))
             };
-            state.prefer_completion = !state.prefer_completion;
+            s.prefer_completion = !s.prefer_completion;
             if message.is_some() {
                 return message;
             }
@@ -732,7 +742,7 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::OpenModal { .. } => "OpenModal",
         HostCommand::CloseModal { .. } => "CloseModal",
         HostCommand::SetTheme { .. } => "SetTheme",
-        HostCommand::SetPresets { .. } => "SetPresets",
+        HostCommand::SetPreset { .. } => "SetPreset",
         HostCommand::ActivatePreset { .. } => "ActivatePreset",
         HostCommand::SetSources { .. } => "SetSources",
         HostCommand::RefreshSource { .. } => "RefreshSource",

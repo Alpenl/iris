@@ -71,6 +71,7 @@ class IrisPluginCliTests(unittest.TestCase):
             manifest = json.loads((proj / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["id"], pid)
             self.assertEqual(manifest["version"], "1.2.3")
+            self.assertEqual(manifest["api_version"], iris_plugin.PLUGIN_API_VERSION)
             self.assertEqual(manifest["protocol"], 2)
             self.assertEqual(manifest["abi"], 2)
             self.assertTrue((proj / ".github/workflows/release.yml").is_file())
@@ -156,6 +157,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 "id": "iris.hijack",
                 "name": "Hijack",
                 "version": "1.0.0",
+                "api_version": iris_plugin.PLUGIN_API_VERSION,
                 "protocol": 2,
                 "abi": 2,
                 "entry": "plugin.wasm",
@@ -175,6 +177,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 "id": "vendor.badwasm",
                 "name": "Bad Wasm",
                 "version": "0.1.0",
+                "api_version": iris_plugin.PLUGIN_API_VERSION,
                 "protocol": 2,
                 "abi": 2,
                 "entry": "plugin.wasm",
@@ -324,30 +327,40 @@ class IrisPluginCliTests(unittest.TestCase):
             "id": "vendor.study-presets",
             "name": "Study Presets",
             "version": "1.0.0",
+            "api_version": iris_plugin.PLUGIN_API_VERSION,
             "protocol": 2,
             "abi": 2,
             "entry": None,
             "permissions": [],
-            "presets": [
-                {
-                    "id": "focus",
-                    "name": "Focus",
-                    "layout": {"directory_open": False},
-                }
-            ],
+            "preset": {
+                "name": "Focus",
+                "layout": {"directory_open": False},
+            },
         }
         iris_plugin.validate_manifest(preset_only)
+
+        legacy_plural = {**preset_only, "presets": [{"id": "focus", "name": "Focus"}]}
+        with self.assertRaisesRegex(ValueError, "presets"):
+            iris_plugin.validate_manifest(legacy_plural)
+
+        for bad_api in (None, "", "1", "01.0.0", "0.0.1-alpha"):
+            invalid = {**preset_only, "api_version": bad_api}
+            if bad_api is None:
+                invalid.pop("api_version")
+            with self.assertRaisesRegex(ValueError, "api_version"):
+                iris_plugin.validate_manifest(invalid)
 
         empty_decl = {
             "id": "vendor.empty-decl",
             "name": "Empty",
             "version": "1.0.0",
+            "api_version": iris_plugin.PLUGIN_API_VERSION,
             "protocol": 2,
             "abi": 2,
             "entry": None,
             "permissions": [],
         }
-        with self.assertRaisesRegex(ValueError, "must define 'theme' or 'presets'"):
+        with self.assertRaisesRegex(ValueError, "must define 'theme' or 'preset'"):
             iris_plugin.validate_manifest(empty_decl)
 
 

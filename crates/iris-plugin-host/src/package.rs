@@ -80,7 +80,7 @@ impl Package {
         Ok(self)
     }
 
-    pub(crate) fn from_zip(bytes: &[u8], provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
+    fn extract_zip_files(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ErrorCode> {
         if bytes.len() > PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -142,7 +142,69 @@ impl Package {
             total += data.len();
             files.insert(name, data);
         }
+        Ok(files)
+    }
+
+    fn content_digest(files: &BTreeMap<String, Vec<u8>>) -> Result<[u8; 32], ErrorCode> {
+        let mut hash = Context::new(&SHA256);
+        for (path, bytes) in files {
+            hash.update(&(path.len() as u64).to_le_bytes());
+            hash.update(path.as_bytes());
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        hash.finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| ErrorCode::Internal)
+    }
+
+    pub(crate) fn from_zip(bytes: &[u8], provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
+        let files = Self::extract_zip_files(bytes)?;
         Self::from_files(files, provenance)
+    }
+
+    /// Strictly read-only metadata reader for an already-installed archive pinned by
+    /// `expected_digest`. Falls back to stripping retired top-level `"presets"` ONLY when
+    /// the archive matches `expected_digest` and lacks a compatible `api_version`, so
+    /// previously installed `<= v0.0.26` plugins remain visible in Settings, surface API
+    /// incompatibility diagnostics, and remain eligible for in-place GitHub updates.
+    pub(crate) fn read_prior_manifest_from_zip(
+        bytes: &[u8],
+        expected_digest: [u8; 32],
+        expected_plugin_id: &str,
+        provenance: Provenance<'_>,
+    ) -> Option<Manifest> {
+        if let Ok(package) = Self::from_zip(bytes, provenance) {
+            return (package.digest == expected_digest).then_some(package.manifest);
+        }
+        let files = Self::extract_zip_files(bytes).ok()?;
+        if Self::content_digest(&files).ok()? != expected_digest {
+            return None;
+        }
+        let raw = files.get("plugin.json")?;
+        let mut obj = iris_core::bounded_json::decode::<serde_json::Value>(raw, MESSAGE_LIMIT)
+            .ok()?
+            .as_object()?
+            .clone();
+        if !obj.contains_key("presets") {
+            return None;
+        }
+        let api_ver = obj.get("api_version").and_then(serde_json::Value::as_str);
+        if iris_api::check_api_compatibility(api_ver, iris_api::PLUGIN_API_VERSION).is_compatible()
+        {
+            return None;
+        }
+        obj.remove("presets");
+        let manifest: Manifest = serde_json::from_value(serde_json::Value::Object(obj)).ok()?;
+        if manifest.id != expected_plugin_id
+            || manifest
+                .check_api_compatibility(iris_api::PLUGIN_API_VERSION)
+                .is_compatible()
+        {
+            return None;
+        }
+        Some(manifest)
     }
 
     pub(crate) fn read_zip(path: &Path, provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
@@ -173,7 +235,7 @@ impl Package {
             iris_core::bounded_json::decode_exact_with_open_keys(
                 files.get("plugin.json").ok_or(ErrorCode::InvalidArgument)?,
                 MESSAGE_LIMIT,
-                &["theme", "presets"],
+                &["theme", "preset"],
             )
             .map_err(super::json_error)?;
         manifest
@@ -183,18 +245,7 @@ impl Package {
         if manifest.entry.is_some() != files.contains_key("plugin.wasm") {
             return Err(ErrorCode::InvalidArgument);
         }
-        let mut hash = Context::new(&SHA256);
-        for (path, bytes) in &files {
-            hash.update(&(path.len() as u64).to_le_bytes());
-            hash.update(path.as_bytes());
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
-        }
-        let digest: [u8; 32] = hash
-            .finish()
-            .as_ref()
-            .try_into()
-            .map_err(|_| ErrorCode::Internal)?;
+        let digest = Self::content_digest(&files)?;
         if manifest.id.to_ascii_lowercase().starts_with("iris.") {
             match provenance {
                 Provenance::Bundled(index) if index.get(&manifest.id) == Some(&digest) => {}

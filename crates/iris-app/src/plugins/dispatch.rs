@@ -301,7 +301,7 @@ impl PluginController {
         if dirty.theme {
             out.domain.theme_changed = true;
         }
-        if dirty.presets {
+        if dirty.preset {
             out.domain.presets_changed = true;
         }
         if dirty.sources {
@@ -499,10 +499,10 @@ impl PluginController {
             ActionKind::CopyToClipboard { text } => {
                 out.effects.push(PluginSideEffect::CopyToClipboard { text });
             }
-            ActionKind::ActivatePreset { preset_id } => {
+            ActionKind::ActivatePreset { active } => {
                 out.effects.push(PluginSideEffect::ActivatePluginPreset {
                     plugin_id: pid,
-                    preset_id,
+                    active,
                 });
             }
             ActionKind::RefreshSource { source_id } => {

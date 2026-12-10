@@ -103,6 +103,7 @@ impl WatFixture {
             "id": plugin_id,
             "name": "WAT Contract Fixture",
             "version": "1.0.0",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "protocol": 2,
             "abi": 2,
             "entry": "plugin.wasm",

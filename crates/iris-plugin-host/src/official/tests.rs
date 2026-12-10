@@ -101,6 +101,7 @@ fn official_package(id: &str, version: &str, permissions: &[Capability]) -> Vec<
         "id": id,
         "name": "Official Test",
         "version": version,
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",

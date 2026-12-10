@@ -102,7 +102,7 @@ pub enum PluginSideEffect {
     },
     ActivatePluginPreset {
         plugin_id: String,
-        preset_id: Option<String>,
+        active: bool,
     },
     SetAlwaysOnTop {
         enabled: bool,

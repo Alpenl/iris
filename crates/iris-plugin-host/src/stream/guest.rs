@@ -41,7 +41,7 @@ impl StreamStore {
         actor.send(
             iris_core::bounded_json::encode(
                 &serde_json::json!({
-                    "event":"init", "protocol":2, "abi":2, "host_version":env!("CARGO_PKG_VERSION"),
+                    "event":"init", "protocol":2, "abi":2, "api_version":iris_api::PLUGIN_API_VERSION, "host_version":env!("CARGO_PKG_VERSION"),
                     "role":"stream", "generation":generation, "capabilities":transports, "features":["stream_read","stream_context_changed"],
                     "snapshot":null
                 }),

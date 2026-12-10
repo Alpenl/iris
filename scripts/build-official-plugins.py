@@ -590,28 +590,51 @@ def _collect_inherited_workspace_deps(manifest: dict) -> set[str]:
     return inherited
 
 
+def _collect_inherited_workspace_package_keys(manifest: dict) -> set[str]:
+    pkg = manifest.get("package", {})
+    if not isinstance(pkg, dict):
+        return set()
+    version_spec = pkg.get("version")
+    _require(
+        not (isinstance(version_spec, dict) and version_spec.get("workspace") is True),
+        f"Official plugin crate {pkg.get('name', '<unknown>')} must not use version.workspace = true",
+    )
+    return {
+        key
+        for key, spec in pkg.items()
+        if isinstance(spec, dict) and spec.get("workspace") is True
+    }
+
+
 def root_cargo_closure(root_cargo_text: str, crate_cargo_texts) -> bytes:
     """Canonical bytes of root Cargo.toml sections that affect official Wasm plugin builds.
 
     Ignores host-only workspace members, default-members, [workspace.lints], [profile.dev],
-    and [workspace.dependencies] entries not inherited (`workspace = true`) by any official
-    plugin source crate.
+    and [workspace.package] / [workspace.dependencies] entries not inherited (`workspace = true`)
+    by any official plugin source crate (version is explicitly excluded so host version bumps
+    do not invalidate official plugin hashes).
     """
     root_manifest = tomllib.loads(root_cargo_text)
     workspace = root_manifest.get("workspace", {})
+    ws_pkg = workspace.get("package", {})
     ws_deps = workspace.get("dependencies", {})
 
     inherited_keys: set[str] = set()
+    inherited_pkg_keys: set[str] = set()
     for text in crate_cargo_texts:
-        inherited_keys |= _collect_inherited_workspace_deps(tomllib.loads(text))
+        parsed = tomllib.loads(text)
+        inherited_keys |= _collect_inherited_workspace_deps(parsed)
+        inherited_pkg_keys |= _collect_inherited_workspace_package_keys(parsed)
 
+    missing_pkg = sorted(inherited_pkg_keys - set(ws_pkg))
+    _require(not missing_pkg, f"Official plugin crates inherit missing workspace.package keys: {missing_pkg}")
     missing = sorted(inherited_keys - set(ws_deps))
     _require(not missing, f"Official plugin crates inherit missing workspace.dependencies: {missing}")
 
     filtered: dict[str, object] = {
         "workspace": {
             "resolver": workspace.get("resolver"),
-            "package": workspace.get("package"),
+            "package": {key: ws_pkg[key] for key in sorted(inherited_pkg_keys)} if inherited_pkg_keys else None,
             "dependencies": {key: ws_deps[key] for key in sorted(inherited_keys)},
         },
         "profile_release": root_manifest.get("profile", {}).get("release"),

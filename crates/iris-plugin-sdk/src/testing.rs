@@ -119,6 +119,7 @@ pub fn init_event(role: Role) -> HostEvent<Value> {
     HostEvent::Init {
         protocol: iris_api::PROTOCOL_VERSION,
         abi: iris_api::v2::ABI_VERSION,
+        api_version: iris_api::PLUGIN_API_VERSION.into(),
         host_version: "0.0.1".into(),
         role,
         generation: Generation::default(),

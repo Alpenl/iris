@@ -151,6 +151,7 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
 
         def write_root_cargo(
             *,
+            version="0.0.25",
             resolver="2",
             rust_version="1.100",
             extra_members='"crates/iris", "crates/iris-plugin-host"',
@@ -169,7 +170,7 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
                 f'members = ["crates/iris-api", "crates/iris-plugin-sdk", "crates/iris-plugin-guides", "crates/iris-plugin-webdav", {extra_members}]\n'
                 f"default-members = [{default_members}]\n\n"
                 "[workspace.package]\n"
-                'version = "0.0.2"\n'
+                f'version = "{version}"\n'
                 'edition = "2024"\n'
                 f'rust-version = "{rust_version}"\n'
                 "publish = false\n"
@@ -186,10 +187,10 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
 
         write_root_cargo()
         manifests = {
-            "iris-api": '[package]\nname = "iris-api"\nversion.workspace = true\n[dependencies]\nserde = "1"\n',
-            "iris-plugin-sdk": '[package]\nname = "iris-plugin-sdk"\nversion.workspace = true\n[dependencies]\niris-api = { path = "../iris-api" }\n',
-            "iris-plugin-guides": '[package]\nname = "iris-plugin-guides"\nversion.workspace = true\n[dependencies]\niris-plugin-sdk = { path = "../iris-plugin-sdk" }\n',
-            "iris-plugin-webdav": '[package]\nname = "iris-plugin-webdav"\nversion.workspace = true\n[dependencies]\niris-plugin-sdk = { path = "../iris-plugin-sdk" }\nanyhow.workspace = true\n',
+            "iris-api": '[package]\nname = "iris-api"\nversion = "0.0.1"\n[dependencies]\nserde = "1"\n',
+            "iris-plugin-sdk": '[package]\nname = "iris-plugin-sdk"\nversion = "0.0.1"\n[dependencies]\niris-api = { path = "../iris-api" }\n',
+            "iris-plugin-guides": '[package]\nname = "iris-plugin-guides"\nversion = "0.1.0"\nrust-version.workspace = true\n[dependencies]\niris-plugin-sdk = { path = "../iris-plugin-sdk" }\n',
+            "iris-plugin-webdav": '[package]\nname = "iris-plugin-webdav"\nversion = "0.1.0"\nrust-version.workspace = true\n[dependencies]\niris-plugin-sdk = { path = "../iris-plugin-sdk" }\nanyhow.workspace = true\n',
         }
         for crate_name, cargo_toml in manifests.items():
             cdir = self.root / "crates" / crate_name
@@ -201,10 +202,10 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
             'version = 4\n\n'
             '[[package]]\nname = "anyhow"\nversion = "1.0.95"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "11"\n\n'
             '[[package]]\nname = "serde"\nversion = "1.0.210"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "22"\n\n'
-            '[[package]]\nname = "iris-api"\nversion = "0.0.2"\ndependencies = ["serde"]\n\n'
-            '[[package]]\nname = "iris-plugin-sdk"\nversion = "0.0.2"\ndependencies = ["iris-api"]\n\n'
-            '[[package]]\nname = "iris-plugin-guides"\nversion = "0.0.2"\ndependencies = ["iris-plugin-sdk"]\n\n'
-            '[[package]]\nname = "iris-plugin-webdav"\nversion = "0.0.2"\ndependencies = ["anyhow", "iris-plugin-sdk"]\n',
+            '[[package]]\nname = "iris-api"\nversion = "0.0.1"\ndependencies = ["serde"]\n\n'
+            '[[package]]\nname = "iris-plugin-sdk"\nversion = "0.0.1"\ndependencies = ["iris-api"]\n\n'
+            '[[package]]\nname = "iris-plugin-guides"\nversion = "0.1.0"\ndependencies = ["iris-plugin-sdk"]\n\n'
+            '[[package]]\nname = "iris-plugin-webdav"\nversion = "0.1.0"\ndependencies = ["anyhow", "iris-plugin-sdk"]\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -223,8 +224,9 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
                         official_plugins.main()
                     official_plugins.check(self.embedded)
 
-            # 1. Host-only changes in root Cargo.toml must NOT invalidate source_hash or --check.
+            # 1. Host-only changes in root Cargo.toml (including host version bumps) must NOT invalidate source_hash or --check.
             write_root_cargo(
+                version="0.0.26",
                 extra_members='"crates/iris-base", "crates/iris-app", "crates/iris"',
                 default_members='"crates/iris", "crates/iris-app"',
                 host_deps='gpui = "=0.2.2"\nwasmtime = "=51.0.0"\nlog = "0.4"\n',

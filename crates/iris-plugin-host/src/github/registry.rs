@@ -20,9 +20,12 @@ use super::spec::GithubPluginSpec;
 /// Active UI locale used when formatting background registry fetch errors (`0 = En`, `1 = ZhHans`).
 static REGISTRY_ERROR_LOCALE: AtomicU8 = AtomicU8::new(0);
 
+/// Required GitHub organization owner for community registry plugin repositories.
+pub const PLUGIN_REGISTRY_ORG: &str = "iris-plugins";
+
 /// Canonical read-only GitHub raw CDN URL for the Iris community plugin & theme directory.
 pub const DEFAULT_PLUGIN_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/Alpenl/iris/main/examples/registry.json";
+    "https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json";
 
 /// Maximum accepted byte size for `registry.json` (`512 KiB`).
 pub const MAX_REGISTRY_BYTES: usize = 512 * 1024;
@@ -89,6 +92,10 @@ impl PluginRegistry {
     }
 }
 
+pub(crate) fn error_locale() -> UiLocale {
+    PluginRegistry::error_locale()
+}
+
 /// Single plugin or declarative theme pack advertised in [`PluginRegistry`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +117,8 @@ pub struct RegistryEntry {
     pub homepage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_iris_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions_hint: Vec<Capability>,
 }
@@ -140,6 +149,22 @@ impl RegistryEntry {
             return false;
         };
         host >= min
+    }
+
+    /// Evaluates compatibility between this entry's declared `api_version` (if any) and the host's
+    /// plugin interface version. Returns `Compatible` when `api_version` is omitted.
+    pub fn api_compatibility(&self) -> iris_api::ApiCompatibility {
+        match self.api_version.as_deref() {
+            None => iris_api::ApiCompatibility::Compatible,
+            Some(ver) => iris_api::check_api_compatibility(Some(ver), iris_api::PLUGIN_API_VERSION),
+        }
+    }
+
+    /// Extracts the normalized GitHub repository owner from `github_spec`.
+    pub fn github_owner(&self) -> Option<String> {
+        GithubPluginSpec::parse_for(&self.github_spec, UiLocale::En)
+            .ok()
+            .map(|spec| spec.owner)
     }
 }
 
@@ -284,6 +309,18 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
                 }
             });
         }
+        let github_spec = validate_text_field("github_spec", &entry.github_spec, 512, locale)?;
+        let spec = GithubPluginSpec::parse_for(&github_spec, locale).map_err(|e| match locale {
+            UiLocale::ZhHans => format!("目录条目 `{id}` 的 GitHub 地址无效：{e}"),
+            UiLocale::En => format!("entry `{id}` has invalid github_spec: {e}"),
+        })?;
+        if !spec.owner.eq_ignore_ascii_case(PLUGIN_REGISTRY_ORG) {
+            log::warn!(
+                "Skipping registry entry `{id}` outside `{PLUGIN_REGISTRY_ORG}` org (owner `{}`)",
+                spec.owner
+            );
+            continue;
+        }
         if !seen_ids.insert(id.clone()) {
             return Err(match locale {
                 UiLocale::ZhHans => format!("插件目录包含重复的插件 ID `{id}`"),
@@ -295,11 +332,6 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
         let name_en = validate_optional_text("name_en", entry.name_en, 80, locale)?;
         let summary = validate_text_field("summary", &entry.summary, 280, locale)?;
         let summary_en = validate_optional_text("summary_en", entry.summary_en, 280, locale)?;
-        let github_spec = validate_text_field("github_spec", &entry.github_spec, 512, locale)?;
-        GithubPluginSpec::parse_for(&github_spec, locale).map_err(|e| match locale {
-            UiLocale::ZhHans => format!("目录条目 `{id}` 的 GitHub 地址无效：{e}"),
-            UiLocale::En => format!("entry `{id}` has invalid github_spec: {e}"),
-        })?;
         let author = validate_optional_text("author", entry.author, 64, locale)?;
 
         if entry.tags.len() > 8 {
@@ -327,6 +359,15 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
                 UiLocale::En => format!("entry `{id}` has invalid min_iris_version `{min_ver}`"),
             });
         }
+        let api_version = validate_optional_text("api_version", entry.api_version, 32, locale)?;
+        if let Some(ref api_ver) = api_version
+            && iris_api::ApiVersion::parse(api_ver).is_none()
+        {
+            return Err(match locale {
+                UiLocale::ZhHans => format!("目录条目 `{id}` 的插件接口版本 `{api_ver}` 无效"),
+                UiLocale::En => format!("entry `{id}` has invalid api_version `{api_ver}`"),
+            });
+        }
 
         let mut permissions_hint = Vec::with_capacity(entry.permissions_hint.len());
         for cap in entry.permissions_hint {
@@ -347,6 +388,7 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             tags,
             homepage,
             min_iris_version,
+            api_version,
             permissions_hint,
         });
     }
@@ -474,9 +516,10 @@ mod tests {
     use iris_base::rt::CancelToken;
 
     use super::{
-        MAX_REGISTRY_BYTES, RegistryKind, fetch_plugin_registry, parse_registry_json,
-        parse_trusted_registry_url,
+        DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, PLUGIN_REGISTRY_ORG, RegistryKind,
+        fetch_plugin_registry, parse_registry_json, parse_trusted_registry_url,
     };
+    use iris_api::{ApiCompatibility, ApiVersion, PLUGIN_API_VERSION};
 
     #[test]
     fn canonical_examples_registry_json_parses_and_validates_cleanly() {
@@ -484,13 +527,13 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read examples/registry.json");
         let reg = parse_registry_json(&bytes).expect("valid canonical registry");
         assert_eq!(reg.schema_version, 1);
-        assert_eq!(reg.entries.len(), 9);
+        assert_eq!(reg.entries.len(), 5);
         assert_eq!(
             reg.entries
                 .iter()
                 .filter(|e| e.kind == RegistryKind::Theme)
                 .count(),
-            4
+            1
         );
         assert_eq!(
             reg.entries
@@ -498,6 +541,16 @@ mod tests {
                 .filter(|e| e.kind == RegistryKind::Source)
                 .count(),
             4
+        );
+        assert!(reg.entries.iter().all(|e| {
+            e.github_owner()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(PLUGIN_REGISTRY_ORG))
+        }));
+        assert!(reg.entries.iter().all(|e| e.api_version.is_none()));
+        assert!(
+            reg.entries
+                .iter()
+                .all(|e| e.api_compatibility().is_compatible())
         );
         assert!(
             reg.entries
@@ -517,9 +570,43 @@ mod tests {
     }
 
     #[test]
+    fn parse_registry_filters_non_org_entries_and_checks_api_version() {
+        let mixed = br#"{
+            "schema_version": 1,
+            "entries": [
+                {"id":"third.party","name":"Third","summary":"Skip me","kind":"tool","github_spec":"Alpenl/iris-plugin-third"},
+                {"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"0.0.1"},
+                {"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0"}
+            ]
+        }"#;
+        let reg = parse_registry_json(mixed).expect("non-org entry skipped gracefully");
+        assert_eq!(reg.entries.len(), 2);
+        assert_eq!(reg.entries[0].id, "community.ok");
+        assert_eq!(
+            reg.entries[0].github_owner().as_deref(),
+            Some("IRIS-PLUGINS")
+        );
+        assert_eq!(
+            reg.entries[0].api_compatibility(),
+            ApiCompatibility::Compatible
+        );
+        assert_eq!(reg.entries[1].id, "community.future");
+        assert_eq!(
+            reg.entries[1].api_compatibility(),
+            ApiCompatibility::HostTooOld {
+                plugin: ApiVersion::parse("9.0.0").unwrap(),
+                host: ApiVersion::parse(PLUGIN_API_VERSION).unwrap(),
+            }
+        );
+
+        let invalid_api = br#"{"schema_version":1,"entries":[{"id":"community.badapi","name":"BadApi","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","api_version":"not-semver"}]}"#;
+        assert!(parse_registry_json(invalid_api).is_err());
+    }
+
+    #[test]
     fn parse_registry_rejects_reserved_ids_bad_specs_oversize_duplicates_and_bidi() {
         // Reserved iris.* ID
-        let reserved = br#"{"schema_version":1,"entries":[{"id":"iris.fake","name":"Fake","summary":"Nope","kind":"tool","github_spec":"Alpenl/fake"}]}"#;
+        let reserved = br#"{"schema_version":1,"entries":[{"id":"iris.fake","name":"Fake","summary":"Nope","kind":"tool","github_spec":"iris-plugins/fake"}]}"#;
         assert!(parse_registry_json(reserved).is_err());
 
         // Invalid github_spec
@@ -539,11 +626,11 @@ mod tests {
         assert!(parse_registry_json(unknown).is_err());
 
         // Unicode bidi override
-        let bidi = "{\"schema_version\":1,\"entries\":[{\"id\":\"acme.bidi\",\"name\":\"Hi\\u202e\",\"summary\":\"Desc\",\"kind\":\"tool\",\"github_spec\":\"Alpenl/demo\"}]}";
+        let bidi = "{\"schema_version\":1,\"entries\":[{\"id\":\"acme.bidi\",\"name\":\"Hi\\u202e\",\"summary\":\"Desc\",\"kind\":\"tool\",\"github_spec\":\"iris-plugins/demo\"}]}";
         assert!(parse_registry_json(bidi.as_bytes()).is_err());
 
         // Non-HTTPS homepage
-        let http_home = br#"{"schema_version":1,"entries":[{"id":"acme.h","name":"H","summary":"Desc","kind":"tool","github_spec":"Alpenl/demo","homepage":"http://example.com"}]}"#;
+        let http_home = br#"{"schema_version":1,"entries":[{"id":"acme.h","name":"H","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","homepage":"http://example.com"}]}"#;
         assert!(parse_registry_json(http_home).is_err());
 
         // Untrusted / non-HTTPS registry URLs
@@ -553,13 +640,7 @@ mod tests {
                 .is_err()
         );
         assert!(parse_trusted_registry_url("http://127.0.0.1:8080/registry.json", false).is_err());
-        assert!(
-            parse_trusted_registry_url(
-                "https://raw.githubusercontent.com/Alpenl/iris/main/examples/registry.json",
-                false
-            )
-            .is_ok()
-        );
+        assert!(parse_trusted_registry_url(DEFAULT_PLUGIN_REGISTRY_URL, false).is_ok());
     }
 
     #[test]
@@ -585,7 +666,7 @@ mod tests {
 
         let url = format!("http://{addr}/registry.json");
         let reg = fetch_plugin_registry(&url, true, &CancelToken::new()).expect("fetch ok");
-        assert_eq!(reg.entries.len(), 9);
+        assert_eq!(reg.entries.len(), 5);
         server.join().unwrap();
     }
 }

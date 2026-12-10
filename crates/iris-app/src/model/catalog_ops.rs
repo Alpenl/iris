@@ -428,22 +428,35 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.queue_order()
     }
 
-    pub fn set_queue_order(&mut self, order: QueueOrder) {
+    pub fn set_queue_order(&mut self, order: QueueOrder) -> WorkbenchDomainChanges {
         self.queue_stop_after_current = false;
         self.catalog.set_queue_order(order);
         let _ = self.catalog.save_queue();
+        if self.is_queue_active_for_current() {
+            self.clear_active_loop_for_queue()
+        } else {
+            WorkbenchDomainChanges::empty()
+        }
     }
 
-    pub fn cycle_queue_order(&mut self) -> QueueOrder {
+    pub fn cycle_queue_order(&mut self) -> (QueueOrder, WorkbenchDomainChanges) {
         self.queue_stop_after_current = false;
         let next = self.catalog.cycle_queue_order();
         let _ = self.catalog.save_queue();
-        next
+        let wb = if self.is_queue_active_for_current() {
+            self.clear_active_loop_for_queue()
+        } else {
+            WorkbenchDomainChanges::empty()
+        };
+        (next, wb)
     }
 
     pub fn remove_queue_at(&mut self, ix: usize) -> Option<QueueItem> {
         let removed = self.catalog.remove_queue_at(ix);
         if removed.is_some() {
+            if self.catalog.queue().is_empty() {
+                self.queue_stop_after_current = false;
+            }
             let _ = self.catalog.save_queue();
         }
         removed
@@ -452,6 +465,9 @@ impl<S: SessionPort> AppModel<S> {
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
         let removed = self.catalog.remove_queue_uri(uri);
         if removed {
+            if self.catalog.queue().is_empty() {
+                self.queue_stop_after_current = false;
+            }
             let _ = self.catalog.save_queue();
         }
         removed

@@ -797,6 +797,7 @@ pub(super) fn render_image(
 
     if let Some(cap) = spec.caption.filter(|s| !s.trim().is_empty()) {
         vstack(4.)
+            .flex_none()
             .when_some(resolved_w, |d, w| d.w(px(w)).max_w_full())
             .when(resolved_w.is_none(), |d| d.w_full())
             .child(frame)

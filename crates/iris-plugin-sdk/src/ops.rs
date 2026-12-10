@@ -133,8 +133,10 @@ impl<T> PendingOps<T> {
 
     /// Clear all entries WITHOUT calling `host.close`.
     ///
-    /// Use this when the host has already revoked the previous `Generation` scope
-    /// (calling `host.close` on handles from a revoked scope is invalid under ABI v2).
+    /// Use this ONLY when the host has already revoked the previous scope (for `Role::Control`,
+    /// when `generation.context` advances; media/seek-only advances preserve Control-plane HTTP,
+    /// storage, and auth tasks/handles). Calling `host.close` on handles from a revoked scope
+    /// is invalid under ABI v2.
     pub fn clear_revoked(&mut self) -> Vec<T> {
         std::mem::take(&mut self.ops).into_values().collect()
     }

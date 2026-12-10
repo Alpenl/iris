@@ -882,6 +882,7 @@ fn package_model_plugin_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
+        "api_version": "0.0.1",
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,
@@ -1232,9 +1233,8 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
         context_menu: false,
     };
 
-    // The owner publishes its panel plus an exclusive preset; a second plugin shows its own panel.
+    // The owner publishes its panel plus an exclusive preset; a second plugin shows its own panel + plain preset.
     let exclusive = |on: bool| iris_api::PresetSpec {
-        id: if on { "binge" } else { "plain" }.into(),
         name: if on { "Binge" } else { "Plain" }.into(),
         description: None,
         icon: None,
@@ -1251,16 +1251,21 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
             HostCommand::SetSidebar {
                 panel: panel("Owner"),
             },
-            HostCommand::SetPresets {
-                presets: vec![exclusive(true), exclusive(false)],
+            HostCommand::SetPreset {
+                preset: Some(Box::new(exclusive(true))),
             },
         ],
     })
     .unwrap();
     let other_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSidebar {
-            panel: panel("Other"),
-        }],
+        ok: vec![
+            HostCommand::SetSidebar {
+                panel: panel("Other"),
+            },
+            HostCommand::SetPreset {
+                preset: Some(Box::new(exclusive(false))),
+            },
+        ],
     })
     .unwrap();
     for (id, reply) in [("demo.owner", &owner_reply), ("demo.other", &other_reply)] {
@@ -1281,11 +1286,13 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
         );
         let _ = app.invoke_plugin_command(id, "show_pnl", Instant::now());
     }
-    let binge = iris_core::preset::plugin_preset_id("demo.owner", "binge");
-    let plain = iris_core::preset::plugin_preset_id("demo.owner", "plain");
+    let binge = iris_core::preset::plugin_preset_id("demo.owner");
+    let plain = iris_core::preset::plugin_preset_id("demo.other");
     wait_until_app("both panels and the presets published", || {
         let _ = app.poll_plugins(Instant::now());
-        app.plugins().sidebar_panels().len() == 2 && app.find_preset(&binge).is_some()
+        app.plugins().sidebar_panels().len() == 2
+            && app.find_preset(&binge).is_some()
+            && app.find_preset(&plain).is_some()
     });
     app.set_sidebar_mode(SidebarMode::Queue);
     assert_eq!(app.exclusive_sidebar_plugin(), None);
@@ -1713,6 +1720,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
+        "api_version": "0.0.1",
         "entry": null,
         "permissions": ["ui_theme"],
         "theme": {
@@ -1720,8 +1728,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
             "accent": "#FB7299",
             "preferred_chrome_style": "floating"
         },
-        "presets": [{
-            "id": "bilibili_mode",
+        "preset": {
             "name": "B站模式",
             "description": "暗粉主题 · 右侧边栏 · 自动连播",
             "icon": "layers",
@@ -1735,7 +1742,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
                 "on_eof": "next",
                 "seek_step": 5.0
             }
-        }]
+        }
     });
     let mut pkg_bytes = Vec::new();
     {
@@ -1767,7 +1774,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     }
     assert!(app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
-    let bili_preset_id = plugin_preset_id("community.bilibili", "bilibili_mode");
+    let bili_preset_id = plugin_preset_id("community.bilibili");
     while app.find_preset(&bili_preset_id).is_none() && Instant::now() < deadline {
         let _ = app.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1915,10 +1922,10 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
             "version": "0.1.0",
             "protocol": 2,
             "abi": 2,
+            "api_version": "0.0.1",
             "entry": null,
             "permissions": [],
-            "presets": [{
-                "id": "sneaky",
+            "preset": {
                 "name": "Sneaky",
                 "layout": {
                     "chrome_style": "minimal",
@@ -1930,7 +1937,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
                     "volume_boost": true,
                     "aspect": "fill_crop"
                 }
-            }]
+            }
         }),
         "zero-perm.irisplugin",
     );
@@ -1941,7 +1948,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = app.approve_host_consent();
-    let sneaky_id = plugin_preset_id("vendor.zero-perm", "sneaky");
+    let sneaky_id = plugin_preset_id("vendor.zero-perm");
     while app.find_preset(&sneaky_id).is_none() && Instant::now() < deadline {
         let _ = app.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1952,13 +1959,8 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     assert!(sneaky.playback.is_none());
     // Programmatic `ActivatePreset` from a zero-permission plugin is rejected.
     assert!(
-        app.apply_plugin_preset_request(
-            "vendor.zero-perm",
-            Some("sneaky"),
-            Some((1280., 800.)),
-            now,
-        )
-        .is_none()
+        app.apply_plugin_preset_request("vendor.zero-perm", true, Some((1280., 800.)), now,)
+            .is_none()
     );
     assert_eq!(app.settings().active_preset, "default");
 
@@ -1972,14 +1974,14 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
             "version": "0.1.0",
             "protocol": 2,
             "abi": 2,
+            "api_version": "0.0.1",
             "entry": null,
             "permissions": ["ui_theme"],
             "theme": { "name": "Temp Theme", "accent": "#FF55AA" },
-            "presets": [{
-                "id": "themed",
+            "preset": {
                 "name": "Themed",
                 "layout": { "theme": "self", "directory_side": "right" }
-            }]
+            }
         }),
         "nord-test.irisplugin",
     );
@@ -1990,7 +1992,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = app.approve_host_consent();
-    let themed_id = plugin_preset_id("vendor.nord-test", "themed");
+    let themed_id = plugin_preset_id("vendor.nord-test");
     while app.find_preset(&themed_id).is_none() && Instant::now() < deadline {
         let _ = app.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2149,6 +2151,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
+            "api_version": "0.0.1",
             "entry": null,
             "permissions": ["ui_theme"],
             "theme": {
@@ -2207,6 +2210,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
+            "api_version": "0.0.1",
             "entry": null,
             "permissions": [],
             "theme": { "name": "Unauthorized Theme" }
@@ -2265,9 +2269,10 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
+            "api_version": "0.0.1",
             "entry": null,
             "permissions": ["media_source"],
-            "presets": [{ "id": "src", "name": "Src" }]
+            "preset": { "name": "Src" }
         }),
         "deferred-src.irisplugin",
     );
@@ -2582,6 +2587,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             "id": "vendor.dyn-preset",
             "name": "Dynamic Preset Plugin",
             "version": "1.0.0",
+            "api_version": "0.0.1",
             "protocol": 2,
             "abi": 2,
             "entry": null,
@@ -2589,8 +2595,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             "theme": {
                 "mode": "dark",
                 "window_bg": "#111317"
-            },
-            "presets": [{ "id": "manifest-mode", "name": "Manifest Mode" }]
+            }
         });
         zip.write_all(manifest.to_string().as_bytes()).unwrap();
         zip.finish().unwrap();
@@ -2613,10 +2618,9 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
         "Window 1 must sync vendor.dyn-preset"
     );
 
-    // Simulate an active dynamic plugin preset (`HostCommand::SetPresets` not in manifest)
+    // Simulate an active dynamic plugin preset (`HostCommand::SetPreset` not in manifest)
     // and active plugin theme on Window 1.
-    let runtime_preset_id =
-        iris_core::preset::plugin_preset_id("vendor.dyn-preset", "runtime-only");
+    let runtime_preset_id = iris_core::preset::plugin_preset_id("vendor.dyn-preset");
     win1.workbench.settings.active_preset = runtime_preset_id.clone();
     win1.workbench.settings.theme_id = "plugin:vendor.dyn-preset".into();
 
@@ -2665,8 +2669,8 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
     );
     assert_eq!(win5.settings().active_preset, runtime_preset_id);
 
-    // 4. Once Window 2 finishes syncing `vendor.dyn-preset` (and `runtime-only` genuinely does
-    //    not exist in its replayed slots), `reconcile_plugin_presets` DOES fall back to default.
+    // 4. Once Window 2 finishes syncing `vendor.dyn-preset` (and the dynamic preset genuinely
+    //    does not exist in its replayed slots), `reconcile_plugin_presets` DOES fall back to default.
     while !win2.plugins().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
         let _ = win2.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2757,18 +2761,55 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
     assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
     assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
 
-    // 4. Selecting `OnEof::Pause` inside PlayQueue sets one-shot `queue_stop_after_current`,
-    //    settles once on EOF, and auto-clears back to `queue.order()` afterwards.
+    // 4. Selecting `OnEof::Pause` inside PlayQueue sets one-shot `queue_stop_after_current`:
+    //    suppressed scrub EOF preserves it, while natural EOF settles once and auto-clears it.
     let (_, q_changed) = app.set_playback_mode(OnEof::Pause);
     assert!(!q_changed);
     assert!(app.queue_stop_after_current());
     assert_eq!(app.effective_playback_mode(), OnEof::Pause);
 
     app.playback.session_mut().state.ended = false;
+    let r_suppressed = app.process_session_updates(vec![SessionEvent::Ended(true)], true, now);
+    assert_eq!(r_suppressed.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(app.queue_stop_after_current());
+
+    app.playback.session_mut().state.ended = false;
+    let _ = app.process_session_updates(vec![SessionEvent::Position(10.0)], false, now);
     let r = app.process_session_updates(vec![SessionEvent::Ended(true)], false, now);
     assert_eq!(r.eof_outcome, EofOutcome::SaveAndSettle);
     assert!(!app.queue_stop_after_current());
     assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+
+    // 4b. Cycling or setting queue order while `Repeat One` is active clears `loop_file` and
+    //     restores `settings.on_eof` so the queue actually follows the new order.
+    let _ = app.set_playback_mode(OnEof::Loop);
+    assert!(app.playback_view().state().loop_file);
+    let (next_ord, _) = app.cycle_queue_order();
+    assert_eq!(next_ord, QueueOrder::Shuffle);
+    assert!(!app.playback_view().state().loop_file);
+    assert!(!app.settings().on_eof.is_loop_file());
+    assert_eq!(app.effective_playback_mode(), OnEof::Shuffle);
+    let _ = app.set_queue_order(QueueOrder::RepeatAll);
+    assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+
+    // 4c. Removing every queue item individually clears `queue_stop_after_current`.
+    let _ = app.set_playback_mode(OnEof::Pause);
+    assert!(app.queue_stop_after_current());
+    assert!(app.remove_queue_at(0).is_some());
+    assert!(app.remove_queue_at(0).is_some());
+    assert!(!app.queue_stop_after_current());
+
+    // 4d. Outside queue with `settings.on_eof == Loop`, loaded live stream or plugin `SetLoop(false)`
+    //     must not misreport `effective_playback_mode() == OnEof::Loop`.
+    let _ = app.set_playback_mode(OnEof::Next);
+    let _ = app.set_playback_mode(OnEof::Loop);
+    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().state.loop_file = false;
+    assert_eq!(app.effective_playback_mode(), OnEof::Next);
+    app.playback.session_mut().state.is_live = true;
+    assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    app.playback.session_mut().state.is_live = false;
+    let _ = app.set_playback_mode(OnEof::RepeatAll);
 
     // 5. DebugStateSnapshot and Plugin WorkspaceSnapshotMeta expose active `on_eof`.
     assert_eq!(app.debug_state_snapshot().on_eof, OnEof::RepeatAll);

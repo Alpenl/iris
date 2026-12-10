@@ -372,8 +372,9 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
         .on_click(model_listener(model, |this, _, w, cx| {
             let mut window = Some(w);
             let loc = this.ui_locale();
-            let next = this.app.cycle_queue_order();
+            let (next, wb) = this.app.cycle_queue_order();
             let (_, _, toast, _) = queue_order_meta(loc, next);
+            this.apply_workbench_changes(wb, window.as_deref_mut(), cx);
             this.broadcast_queue_changed_now(window.as_deref_mut(), cx);
             let state_out = this
                 .app

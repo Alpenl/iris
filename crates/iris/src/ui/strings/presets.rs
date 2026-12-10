@@ -424,30 +424,38 @@ pub(in crate::ui) const fn palette_save_preset_sub(loc: UiLocale) -> &'static st
 // ── Plugin detail & consent ───────────────────────────────────────────────────
 
 pub(in crate::ui) const fn consent_presets_heading(loc: UiLocale) -> &'static str {
-    loc.pick("包含的工作区预设", "Workspace Presets Included")
+    loc.pick("包含的工作区预设", "Workspace Preset Included")
 }
 
 pub(in crate::ui) const fn plugin_contrib_presets_title(loc: UiLocale) -> &'static str {
-    loc.pick("工作区预设", "Workspace Presets")
+    loc.pick("工作区预设", "Workspace Preset")
+}
+
+pub(in crate::ui) const fn plugin_contrib_preset_apply_btn(loc: UiLocale) -> &'static str {
+    loc.pick("启用预设", "Apply Preset")
+}
+
+pub(in crate::ui) const fn plugin_contrib_preset_exit_btn(loc: UiLocale) -> &'static str {
+    loc.pick("当前生效 · 退出", "Active · Exit")
 }
 
 pub(in crate::ui) fn plugin_contrib_presets_desc(
     loc: UiLocale,
-    count: usize,
+    name: &str,
     enabled: bool,
 ) -> String {
     match (loc, enabled) {
         (UiLocale::ZhHans, true) => {
-            format!("提供 {count} 个快捷模式，可在右上角预设菜单中一键切换")
+            format!("提供快捷预设「{name}」，可在右上角预设菜单中一键切换")
         }
         (UiLocale::ZhHans, false) => {
-            format!("包含 {count} 个预设模式，启用插件后可在右上角菜单切换")
+            format!("包含预设「{name}」，启用插件后可在右上角菜单切换")
         }
         (UiLocale::En, true) => {
-            format!("Provides {count} quick mode(s) in the top-right preset switcher")
+            format!("Provides quick preset \"{name}\" in the top-right preset switcher")
         }
         (UiLocale::En, false) => {
-            format!("Includes {count} preset(s); enable the plugin to switch to them")
+            format!("Includes preset \"{name}\"; enable the plugin to apply it")
         }
     }
 }
@@ -687,6 +695,14 @@ mod tests {
                 plugin_contrib_presets_title(UiLocale::En),
             ),
             (
+                plugin_contrib_preset_apply_btn(UiLocale::ZhHans),
+                plugin_contrib_preset_apply_btn(UiLocale::En),
+            ),
+            (
+                plugin_contrib_preset_exit_btn(UiLocale::ZhHans),
+                plugin_contrib_preset_exit_btn(UiLocale::En),
+            ),
+            (
                 fallback_default_toast(UiLocale::ZhHans),
                 fallback_default_toast(UiLocale::En),
             ),
@@ -741,8 +757,8 @@ mod tests {
             duplicate_copy_name(UiLocale::En, "Cinema"),
             palette_preset_title(UiLocale::En, "Cinema", true),
             palette_preset_title(UiLocale::En, "Cinema", false),
-            plugin_contrib_presets_desc(UiLocale::En, 2, true),
-            plugin_contrib_presets_desc(UiLocale::En, 2, false),
+            plugin_contrib_presets_desc(UiLocale::En, "Cinema Mode", true),
+            plugin_contrib_presets_desc(UiLocale::En, "Cinema Mode", false),
             switched_toast(UiLocale::En, "Cinema"),
             reapplied_toast(UiLocale::En, "Cinema"),
             saved_toast(UiLocale::En, "Night"),

@@ -548,11 +548,24 @@ impl Session {
                 },
             }
         };
+        let saved_on_eof = self.machine.on_eof;
+        let reload_on_eof = if !self.machine.state.is_live && loop_file {
+            OnEof::Loop
+        } else if !self.machine.state.is_live && !loop_file && settings.on_eof.is_loop_file() {
+            OnEof::Pause
+        } else {
+            settings.on_eof
+        };
+        let mut reload_settings = settings.clone();
+        reload_settings.on_eof = reload_on_eof;
+        self.machine.on_eof = reload_on_eof;
         let reloaded = match reload_src {
             ReloadSource::Local { path, kind, photo } => {
                 self.load(&path, kind, *photo, pos, false).is_ok()
             }
-            ReloadSource::Remote(req) => self.load_remote(*req, settings, pos, false).is_ok(),
+            ReloadSource::Remote(req) => {
+                self.load_remote(*req, &reload_settings, pos, false).is_ok()
+            }
             ReloadSource::Scoped(playback) => {
                 if playback.stream.is_cancelled() {
                     self.discard_scoped();
@@ -560,13 +573,14 @@ impl Session {
                     false
                 } else {
                     self.current_media_uri().is_some_and(|uri| {
-                        self.reopen_scoped_after_gpu_reset(playback, uri, settings, pos)
+                        self.reopen_scoped_after_gpu_reset(playback, uri, &reload_settings, pos)
                             .is_ok()
                     })
                 }
             }
             ReloadSource::None => false,
         };
+        self.machine.on_eof = saved_on_eof;
         if !reloaded {
             return;
         }
@@ -626,10 +640,6 @@ impl Session {
                 );
                 self.machine.state.ab_start = Some(start);
                 self.machine.state.ab_end = Some(end);
-            }
-            if !self.machine.state.is_live && loop_file != settings.on_eof.is_loop_file() {
-                let _ = self.execute(Command::SetLoop(loop_file));
-                self.machine.state.loop_file = loop_file;
             }
             self.machine.state.paused = paused;
             self.machine.source.set_eof_paused(eof_paused);

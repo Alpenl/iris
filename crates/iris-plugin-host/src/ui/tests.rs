@@ -68,6 +68,7 @@ fn build_plugin_zip(id: &str, perms: &[Capability], wat_src: &str) -> Vec<u8> {
         "id": id,
         "name": id,
         "version": "0.1.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",
@@ -833,6 +834,7 @@ fn build_plugin_zip_with_theme(
         "id": id,
         "name": id,
         "version": "0.1.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",
@@ -857,6 +859,7 @@ fn build_declarative_theme_zip(id: &str, theme: &iris_api::UiThemeSpec) -> Vec<u
         "id": id,
         "name": id,
         "version": "0.1.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2,
         "abi": 2,
         "entry": null,
@@ -1720,7 +1723,6 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
 
     let decl_preset = PresetSpec {
-        id: "zen".into(),
         name: "Zen Mode".into(),
         description: Some("Declarative preset without wasm".into()),
         icon: Some("layers".into()),
@@ -1737,11 +1739,12 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
         "id": "test.decl-preset",
         "name": "Decl Preset Pack",
         "version": "0.1.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2,
         "abi": 2,
         "entry": null,
         "permissions": [],
-        "presets": [decl_preset]
+        "preset": decl_preset
     });
     let mut decl_zip = Vec::new();
     {
@@ -1754,9 +1757,8 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     }
     install_approved(&mut installer, &decl_zip);
 
-    // 2. Wasm plugin with manifest preset, runtime `SetPresets`, and `ActivatePreset`.
+    // 2. Wasm plugin with manifest preset, runtime `SetPreset`, and `ActivatePreset`.
     let bili_manifest_preset = PresetSpec {
-        id: "bili_mode".into(),
         name: "B站模式".into(),
         description: Some("Manifest Bilibili mode".into()),
         icon: None,
@@ -1773,7 +1775,6 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
         open_source_id: None,
     };
     let bili_runtime_preset = PresetSpec {
-        id: "bili_live".into(),
         name: "B站直播".into(),
         description: Some("Dynamic runtime preset".into()),
         icon: None,
@@ -1783,19 +1784,15 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     };
     let reply_a = serde_json::to_string(&Reply::Ok {
         ok: vec![
-            HostCommand::SetPresets {
-                presets: vec![bili_runtime_preset.clone()],
+            HostCommand::SetPreset {
+                preset: Some(Box::new(bili_runtime_preset.clone())),
             },
-            HostCommand::ActivatePreset {
-                preset_id: Some("bili_live".into()),
-            },
+            HostCommand::ActivatePreset { active: true },
         ],
     })
     .unwrap();
     let reply_b = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetPresets {
-            presets: Vec::new(),
-        }],
+        ok: vec![HostCommand::SetPreset { preset: None }],
     })
     .unwrap();
 
@@ -1804,6 +1801,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
         "id": "test.bili-preset",
         "name": "Bilibili Demo",
         "version": "0.1.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",
@@ -1812,7 +1810,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
             {"id": "a", "title": "Update & Activate"},
             {"id": "b", "title": "Clear"}
         ],
-        "presets": [bili_manifest_preset]
+        "preset": bili_manifest_preset
     });
     let mut bili_zip = Vec::new();
     {
@@ -1852,12 +1850,12 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
 
     // Declarative plugin skips lifecycle events silently with zero error notices.
     assert!(
-        ws.send_preset_activated("test.decl-preset", "zen")
+        ws.send_preset_activated("test.decl-preset")
             .notices
             .is_empty()
     );
     assert!(
-        ws.send_preset_deactivated("test.decl-preset", "zen")
+        ws.send_preset_deactivated("test.decl-preset")
             .notices
             .is_empty()
     );
@@ -1875,7 +1873,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     });
     assert!(broadcast_state.notices.is_empty());
 
-    // User-initiated command allows `SetPresets` + `ActivatePreset`.
+    // User-initiated command allows `SetPreset` + `ActivatePreset`.
     assert!(
         ws.send_user_event(
             "test.bili-preset",
@@ -1888,31 +1886,32 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
         .is_empty()
     );
     let mut saw_activate = false;
-    let mut saw_presets_dirty = false;
+    let mut saw_preset_dirty = false;
     wait(|| {
         let rep = ws.poll();
-        saw_presets_dirty |= rep.dirty.presets;
-        if rep.actions.iter().any(|a| {
-            matches!(
-                &a.kind,
-                ActionKind::ActivatePreset {
-                    preset_id: Some(id)
-                } if id == "bili_live"
-            )
-        }) {
+        saw_preset_dirty |= rep.dirty.preset;
+        if rep
+            .actions
+            .iter()
+            .any(|a| matches!(&a.kind, ActionKind::ActivatePreset { active: true }))
+        {
             saw_activate = true;
         }
-        saw_activate && saw_presets_dirty
+        saw_activate && saw_preset_dirty
     });
     assert!(
         ws.presets()
             .iter()
-            .any(|(pid, _, p)| *pid == "test.bili-preset" && p.id == "bili_live")
+            .any(|(pid, _, p)| *pid == "test.bili-preset" && p.name == "B站直播")
+    );
+    assert!(
+        ws.preset_for("test.bili-preset")
+            .is_some_and(|p| p.name == "B站直播")
     );
     assert!(
         !ws.presets()
             .iter()
-            .any(|(pid, _, p)| *pid == "test.bili-preset" && p.id == "bili_mode")
+            .any(|(pid, _, p)| *pid == "test.bili-preset" && p.name == "B站模式")
     );
 
     // Non-user-initiated command attempting `ActivatePreset` is rejected by `user_initiated` gate.

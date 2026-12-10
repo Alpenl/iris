@@ -166,6 +166,7 @@ impl WindowShell {
         let now = Instant::now();
         let mut workspace_dirty = d.theme_changed;
         let mut queue_dirty = false;
+        let mut state_dirty = false;
         for effect in outcome.effects {
             let (loading_gen, np_update) = self.app.apply_plugin_media_side_effect(&effect, now);
             if let Some(generation) = loading_gen {
@@ -241,8 +242,10 @@ impl WindowShell {
                     }
                 }
                 PluginSideEffect::SetQueueOrder { order } => {
-                    self.app.set_queue_order(order);
+                    let wb = self.app.set_queue_order(order);
+                    self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
                     queue_dirty = true;
+                    state_dirty = true;
                     dirty = true;
                 }
                 PluginSideEffect::QueueAdd { items, play_next } => {
@@ -385,17 +388,12 @@ impl WindowShell {
                 PluginSideEffect::ResetThumbnails => {
                     self.plugin_ui.thumbnails.reset();
                 }
-                PluginSideEffect::ActivatePluginPreset {
-                    plugin_id,
-                    preset_id,
-                } => {
+                PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
                     let win_size = self.current_window_size_for_preset(window.as_deref());
-                    if let Some(switch_out) = self.app.apply_plugin_preset_request(
-                        &plugin_id,
-                        preset_id.as_deref(),
-                        win_size,
-                        now,
-                    ) {
+                    if let Some(switch_out) = self
+                        .app
+                        .apply_plugin_preset_request(&plugin_id, active, win_size, now)
+                    {
                         let loc = self.ui_locale();
                         let name = self
                             .app
@@ -413,7 +411,7 @@ impl WindowShell {
                 }
             }
         }
-        if outcome.dirty_slots.presets
+        if outcome.dirty_slots.preset
             || outcome.status_changed
             || d.uninstalled_changed
             || d.presets_changed
@@ -432,6 +430,16 @@ impl WindowShell {
         }
         if queue_dirty {
             self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
+        }
+        if state_dirty {
+            let state_out = self.app.broadcast_plugin_state_changed(now);
+            if state_out.status_changed
+                || state_out.dirty_slots != Default::default()
+                || state_out.domain != Default::default()
+                || !state_out.effects.is_empty()
+            {
+                self.apply_plugin_outcome(state_out, window.as_deref_mut(), cx);
+            }
         }
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;

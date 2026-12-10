@@ -769,6 +769,7 @@ fn a09_guest_virtual_hls_rolling_context_evolution_rollback_rejection_control_fa
                 "event": "init",
                 "protocol": 2,
                 "abi": 2,
+                "api_version": iris_api::PLUGIN_API_VERSION,
                 "host_version": "0.0.2",
                 "role": "control",
                 "generation": Generation::default(),

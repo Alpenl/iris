@@ -303,7 +303,7 @@ impl Instance {
                 return Ok((Reply::Ok { ok: Vec::new() }, Vec::new()));
             }
             let (reply, skipped): (Reply<HostCommand>, Vec<String>) =
-                decode_exact_with_open_keys(&bytes, MESSAGE_LIMIT, &["theme", "presets"])
+                decode_exact_with_open_keys(&bytes, MESSAGE_LIMIT, &["theme", "preset"])
                     .map_err(json_error)?;
             match &reply {
                 Reply::Ok { ok } if ok.len() > COMMAND_LIMIT => {

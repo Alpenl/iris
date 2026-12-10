@@ -95,7 +95,7 @@ pub enum ActionKind {
         text: String,
     },
     ActivatePreset {
-        preset_id: Option<String>,
+        active: bool,
     },
     RefreshSource {
         source_id: String,
@@ -323,13 +323,11 @@ pub(super) fn classify_command(
             }
             ActionKind::CopyToClipboard { text: text.clone() }
         }
-        HostCommand::ActivatePreset { preset_id } => {
+        HostCommand::ActivatePreset { active } => {
             if !update.user_initiated {
                 return None;
             }
-            ActionKind::ActivatePreset {
-                preset_id: preset_id.clone(),
-            }
+            ActionKind::ActivatePreset { active: *active }
         }
         HostCommand::RefreshSource { source_id } => ActionKind::RefreshSource {
             source_id: source_id.clone(),
@@ -358,7 +356,7 @@ pub(super) fn classify_command(
         | HostCommand::OpenModal { .. }
         | HostCommand::CloseModal { .. }
         | HostCommand::SetTheme { .. }
-        | HostCommand::SetPresets { .. } => return None,
+        | HostCommand::SetPreset { .. } => return None,
         // Consumed by the runtime / hub (catalog, stream requests, consent, logging).
         HostCommand::SetSources { .. }
         | HostCommand::ProvideSourcePage { .. }
