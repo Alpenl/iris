@@ -567,9 +567,12 @@ fn keep_alive_pool_drops_direct_socket_without_peer_addr() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/direct-only", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (_s1, _) = listener.accept().unwrap();
         let (_s2, _) = listener.accept().unwrap();
+        // Keep peer sockets open until both checkout_pooled() liveness probes finish.
+        let _ = done_rx.recv();
     });
 
     let (grant, executor, origin, ledger) = setup(&url);
@@ -598,13 +601,13 @@ fn keep_alive_pool_drops_direct_socket_without_peer_addr() {
     let (transport2, _reg2, _) = connect_http_transport(&parsed, &scope, &cancel, None).unwrap();
     let addr2 = transport2.peer_addr().unwrap();
     req_grant.return_pooled(&parsed, ProxyRouteKey::direct(), transport2, Some(addr2));
-    assert!(
-        req_grant
-            .checkout_pooled(&parsed, &ProxyRouteKey::direct())
-            .unwrap()
-            .is_some()
-    );
+    let checked_out = req_grant
+        .checkout_pooled(&parsed, &ProxyRouteKey::direct())
+        .unwrap();
+    assert!(checked_out.is_some());
+    drop(checked_out);
 
+    let _ = done_tx.send(());
     executor.stop();
     drop((req_grant, grant));
     server.join().unwrap();
