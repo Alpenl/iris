@@ -34,21 +34,24 @@ fn sync_hovered_queue_row(ix: usize, new_len: usize) -> Option<usize> {
     (ix < new_len).then_some(ix)
 }
 
-fn queue_order_meta(loc: UiLocale, order: QueueOrder) -> (&'static str, &'static str, bool) {
+fn queue_order_meta(loc: UiLocale, order: QueueOrder) -> (Icon, &'static str, &'static str, bool) {
     match order {
         QueueOrder::Sequential => (
+            Icon::PlayNext,
             loc.pick("顺序播放", "Sequential"),
             loc.pick("播放队列：顺序播放", "Queue: Sequential"),
             false,
         ),
         QueueOrder::RepeatAll => (
+            Icon::Repeat,
             loc.pick("列表循环", "Repeat All"),
             loc.pick("播放队列：列表循环", "Queue: Repeat All"),
             true,
         ),
         QueueOrder::Shuffle => (
-            loc.pick("随机播放", "Shuffle"),
-            loc.pick("播放队列：随机播放", "Queue: Shuffle"),
+            Icon::Shuffle,
+            loc.pick("随机循环", "Shuffle"),
+            loc.pick("播放队列：随机循环", "Queue: Shuffle"),
             true,
         ),
     }
@@ -338,7 +341,8 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
     let item_count = m.catalog().queue().len();
     let has_catalog = m.catalog().playable_count() > 0;
     let confirm_clear_queue = m.is_confirming("clear-queue");
-    let (order_label, _, order_active) = queue_order_meta(loc, m.catalog().queue().order());
+    let (order_icon, order_label, _, order_active) =
+        queue_order_meta(loc, m.catalog().queue().order());
 
     let order_btn = div()
         .id("q-order")
@@ -360,21 +364,26 @@ pub(super) fn queue_action_bar(model: &Entity<WindowShell>, t: ThemeTokens, cx: 
         .active(|s| s.bg(t.selected))
         .tooltip(tip(
             loc.pick(
-                "切换队列播放顺序（顺序 / 列表循环 / 随机）",
+                "切换队列播放顺序（顺序 / 列表循环 / 随机循环）",
                 "Cycle queue order (Sequential / Repeat All / Shuffle)",
             ),
             None,
         ))
         .on_click(model_listener(model, |this, _, w, cx| {
+            let mut window = Some(w);
             let loc = this.ui_locale();
             let next = this.app.cycle_queue_order();
-            let (_, toast, _) = queue_order_meta(loc, next);
-            this.broadcast_queue_changed_now(Some(w), cx);
+            let (_, _, toast, _) = queue_order_meta(loc, next);
+            this.broadcast_queue_changed_now(window.as_deref_mut(), cx);
+            let state_out = this
+                .app
+                .broadcast_plugin_state_changed(std::time::Instant::now());
+            this.apply_plugin_outcome(state_out, window, cx);
             this.notify_ui(cx);
             this.show_toast(toast, cx);
         }))
         .child(icon(
-            Icon::Repeat,
+            order_icon,
             13.,
             if order_active { t.accent } else { t.text_dim },
         ))

@@ -177,6 +177,7 @@ impl Control {
                     "subdomain_cookies".into(),
                     "settings_command".into(),
                     "presets_v1".into(),
+                    "playback_modes_v1".into(),
                 ]),
                 snapshot: None,
             };

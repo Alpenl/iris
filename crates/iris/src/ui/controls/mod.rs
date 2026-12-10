@@ -19,11 +19,11 @@ use iris_core::settings::ResolvedChromeStyle;
 pub(in crate::ui) use dock::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
 #[cfg(test)]
 pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
-pub(in crate::ui) use fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
 #[cfg(test)]
 pub(in crate::ui) use fields::visible_toolbar_count;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(in crate::ui) use fields::visible_toolbar_count_for_width;
+pub(in crate::ui) use fields::{MAX_VISIBLE_TOOLBAR_BUTTONS, playback_mode_icon};
 
 use super::WindowShell;
 use super::actions::ToggleMute;

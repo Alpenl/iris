@@ -499,6 +499,9 @@ impl<S> AppModel<S> {
 
 impl<S: SessionPort> AppModel<S> {
     pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
+        if !val.is_loop_file() {
+            self.last_non_loop_on_eof = val;
+        }
         let changes = self.workbench.set_on_eof(val);
         self.playback.session_mut().set_on_eof_loop(val);
         changes

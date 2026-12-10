@@ -265,6 +265,7 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) anchor_loop: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -288,6 +289,7 @@ impl LayoutProbes {
         self.anchor_sub.set(None);
         self.anchor_audio.set(None);
         self.anchor_speed.set(None);
+        self.anchor_loop.set(None);
         self.anchor_more.set(None);
         self.anchor_variants.set(None);
         self.anchor_plugin_overflow.set(None);
@@ -303,6 +305,7 @@ impl LayoutProbes {
             PopoverKind::Subtitles => self.anchor_sub.get(),
             PopoverKind::Audio => self.anchor_audio.get(),
             PopoverKind::Speed => self.anchor_speed.get(),
+            PopoverKind::PlaybackMode => self.anchor_loop.get(),
             PopoverKind::More => self.anchor_more.get(),
             PopoverKind::Variants => self.anchor_variants.get(),
             PopoverKind::PluginOverflow => self.anchor_plugin_overflow.get(),

@@ -192,6 +192,18 @@ impl SessionPort for MockAppSession {
                 self.state.volume = *vol;
                 format!("SetVolume({vol:.1})")
             }
+            Command::SetLoop(on) => {
+                self.state.loop_file = *on;
+                format!("SetLoop({on})")
+            }
+            Command::SetPaused(p) => {
+                self.state.paused = *p;
+                if !*p {
+                    self.state.ended = false;
+                }
+                format!("SetPaused({p})")
+            }
+            Command::SeekAbsolute(s) => format!("SeekAbsolute({s:.1})"),
             Command::SetAudioDevice(dev) => format!("SetAudioDevice({dev})"),
             _ => "Command".into(),
         };
@@ -212,6 +224,7 @@ impl SessionPort for MockAppSession {
     }
 
     fn set_on_eof_loop(&mut self, on_eof: OnEof) {
+        self.state.loop_file = !self.state.is_live && on_eof.is_loop_file();
         self.commands.push(format!("on_eof:{on_eof:?}"));
     }
 
@@ -1331,9 +1344,10 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
         let sess = app.playback.session_mut();
         sess.local_path = Some(path.to_path_buf());
         sess.state.loaded = true;
+        sess.state.duration = 120.0;
         sess.state.ended = false;
         sess.state.loop_file = loop_file;
-        app.process_session_updates(vec![SessionEvent::Ended(true)], now)
+        app.process_session_updates(vec![SessionEvent::Ended(true)], false, now)
             .eof_outcome
     };
 
@@ -1341,31 +1355,56 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     // auto-advance instead of halting on Track 1.
     assert_eq!(app.settings().on_eof, OnEof::Pause);
     assert_eq!(app.queue_order(), QueueOrder::Sequential);
-    assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        fire_eof(&mut app, &t1, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
     assert!(matches!(
-        app.step_media(1, false, now),
+        app.step_media_with_mode(1, false, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u2
     ));
-    assert_eq!(fire_eof(&mut app, &t2, false), EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        fire_eof(&mut app, &t2, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
     assert!(matches!(
-        app.step_media(1, false, now),
+        app.step_media_with_mode(1, false, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u3
     ));
-    assert_eq!(fire_eof(&mut app, &t3, false), EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        fire_eof(&mut app, &t3, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
     assert!(matches!(
-        app.step_media(1, false, now),
+        app.step_media_with_mode(1, false, false, now),
         StepAction::EndOfQueue
     ));
 
     // `RepeatAll` wraps from the last queued item back to Track 1 on EOF.
     app.set_queue_order(QueueOrder::RepeatAll);
-    assert_eq!(fire_eof(&mut app, &t3, false), EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        fire_eof(&mut app, &t3, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: true,
+            shuffle: false,
+        }
+    );
     assert!(matches!(
-        app.step_media(1, false, now),
+        app.step_media_with_mode(1, true, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u1
     ));
 
-    // `Shuffle` auto-advances through every queued item in shuffled order before ending.
+    // `Shuffle` is continuous shuffle-repeat: visits every queued item once per round, then
+    // re-seeds a fresh round avoiding immediate back-to-back repeat across round boundaries.
     app.set_queue_order(QueueOrder::Shuffle);
     let first_shuffle = app
         .catalog()
@@ -1382,9 +1421,12 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     for _ in 0..2 {
         assert_eq!(
             fire_eof(&mut app, &cur_path, false),
-            EofOutcome::SaveAndStepNext
+            EofOutcome::SaveAndStepNext {
+                wrap: true,
+                shuffle: true,
+            }
         );
-        match app.step_media(1, false, now) {
+        match app.step_media_with_mode(1, true, true, now) {
             StepAction::OpenMediaUri { uri, .. } => {
                 cur_path = uri.as_local_path().expect("local queue item").to_path_buf();
                 visited.push(uri);
@@ -1394,14 +1436,33 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     }
     let unique: BTreeSet<String> = visited.iter().map(MediaUri::to_uri_string).collect();
     assert_eq!(unique.len(), 3);
-    assert_eq!(
-        fire_eof(&mut app, &cur_path, false),
-        EofOutcome::SaveAndStepNext
-    );
-    assert!(matches!(
-        app.step_media(1, false, now),
-        StepAction::EndOfQueue
-    ));
+    let round1_last = visited.last().unwrap().clone();
+    // Crossing the round boundary re-seeds and visits a full round 2 with no immediate repeat.
+    let mut round2 = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(
+            fire_eof(&mut app, &cur_path, false),
+            EofOutcome::SaveAndStepNext {
+                wrap: true,
+                shuffle: true,
+            }
+        );
+        match app.step_media_with_mode(1, true, true, now) {
+            StepAction::OpenMediaUri { uri, .. } => {
+                assert_ne!(
+                    uri,
+                    MediaUri::Local(cur_path.clone()),
+                    "shuffle-repeat must not repeat consecutively across round boundary"
+                );
+                cur_path = uri.as_local_path().expect("local queue item").to_path_buf();
+                round2.push(uri);
+            }
+            other => panic!("expected continuous shuffle round2 item, got {other:?}"),
+        }
+    }
+    assert_ne!(round2[0], round1_last);
+    let round2_unique: BTreeSet<String> = round2.iter().map(MediaUri::to_uri_string).collect();
+    assert_eq!(round2_unique.len(), 3);
 
     // Single-file `loop_file` overrides queue auto-advance.
     assert_eq!(fire_eof(&mut app, &t1, true), EofOutcome::SaveAndSettle);
@@ -1415,17 +1476,45 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     // Removing the currently playing item from the queue preserves queue EOF stepping via gap anchor.
     app.set_queue_order(QueueOrder::Sequential);
     assert!(app.remove_queue_uri(&u2));
-    assert_eq!(fire_eof(&mut app, &t2, false), EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        fire_eof(&mut app, &t2, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
     assert!(matches!(
-        app.step_media(1, false, now),
+        app.step_media_with_mode(1, false, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u3
     ));
 
-    // Empty queue obeys `settings.on_eof` (`Pause` vs `Next`).
+    // Empty queue obeys `settings.on_eof` (`Pause` vs `Next` vs `RepeatAll` vs `Shuffle`).
     app.clear_queue();
     assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndSettle);
     app.set_on_eof(OnEof::Next);
-    assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        fire_eof(&mut app, &t1, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
+    app.set_on_eof(OnEof::RepeatAll);
+    assert_eq!(
+        fire_eof(&mut app, &t1, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: true,
+            shuffle: false,
+        }
+    );
+    app.set_on_eof(OnEof::Shuffle);
+    assert_eq!(
+        fire_eof(&mut app, &t1, false),
+        EofOutcome::SaveAndStepNext {
+            wrap: true,
+            shuffle: true,
+        }
+    );
 
     app.shutdown_plugins();
 }
@@ -2599,4 +2688,92 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
     win2.shutdown_plugins();
     win1.shutdown_plugins();
     host.shutdown();
+}
+
+#[test]
+fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapshot() {
+    let dir = TempAppDir::new("unified-loop-modes");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    let a = dir.join("a.mp4");
+    let b = dir.join("b.mp4");
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    let ua = MediaUri::Local(a.clone());
+    let ub = MediaUri::Local(b.clone());
+
+    // 1. Standalone 5-state cycle visits every OnEof variant in canonical order.
+    assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    let mut cycled = Vec::new();
+    for _ in 0..5 {
+        let (mode, _, queue_changed) = app.cycle_playback_mode();
+        assert!(!queue_changed);
+        cycled.push(mode);
+    }
+    assert_eq!(
+        cycled,
+        vec![
+            OnEof::Next,
+            OnEof::RepeatAll,
+            OnEof::Loop,
+            OnEof::Shuffle,
+            OnEof::Pause,
+        ]
+    );
+
+    // 2. `toggle_single_loop` remembers the prior non-loop mode (`RepeatAll`, `Next`, etc.).
+    let (_, q_changed) = app.set_playback_mode(OnEof::RepeatAll);
+    assert!(!q_changed);
+    assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert!(app.playback_view().state().loop_file);
+    assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
+    assert!(!app.playback_view().state().loop_file);
+    assert_eq!(app.settings().on_eof, OnEof::RepeatAll);
+
+    // 3. Active PlayQueue context: selecting `Loop` then switching to `RepeatAll` restores
+    //    `last_non_loop_on_eof` on `settings.on_eof` so the next track does NOT re-enable loop-file.
+    assert!(app.push_queue_item(QueueItem::new(ua.clone(), "A", Kind::Video)));
+    assert!(app.push_queue_item(QueueItem::new(ub.clone(), "B", Kind::Video)));
+    app.playback.session_mut().local_path = Some(a.clone());
+    assert!(app.is_queue_active_for_current());
+    assert_eq!(app.effective_playback_mode(), OnEof::Next);
+
+    let (_, q_changed) = app.set_playback_mode(OnEof::Loop);
+    assert!(!q_changed);
+    assert_eq!(app.effective_playback_mode(), OnEof::Loop);
+    assert_eq!(app.settings().on_eof, OnEof::Loop);
+
+    let (_, q_changed) = app.set_playback_mode(OnEof::RepeatAll);
+    assert!(q_changed);
+    assert_eq!(app.queue_order(), QueueOrder::RepeatAll);
+    assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+    assert!(!app.settings().on_eof.is_loop_file());
+    assert!(!app.playback_view().state().loop_file);
+
+    // Toggling single loop inside PlayQueue returns cleanly to `queue.order()`.
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
+
+    // 4. Selecting `OnEof::Pause` inside PlayQueue sets one-shot `queue_stop_after_current`,
+    //    settles once on EOF, and auto-clears back to `queue.order()` afterwards.
+    let (_, q_changed) = app.set_playback_mode(OnEof::Pause);
+    assert!(!q_changed);
+    assert!(app.queue_stop_after_current());
+    assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+
+    app.playback.session_mut().state.ended = false;
+    let r = app.process_session_updates(vec![SessionEvent::Ended(true)], false, now);
+    assert_eq!(r.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(!app.queue_stop_after_current());
+    assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+
+    // 5. DebugStateSnapshot and Plugin WorkspaceSnapshotMeta expose active `on_eof`.
+    assert_eq!(app.debug_state_snapshot().on_eof, OnEof::RepeatAll);
+    let _ = app.broadcast_plugin_state_changed(now);
+    assert_eq!(app.plugins.workspace_meta_mut().on_eof, OnEof::RepeatAll);
+
+    app.shutdown_plugins();
 }

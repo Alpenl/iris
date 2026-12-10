@@ -402,7 +402,8 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn build_shuffle_plan(len: usize, seed: u64) -> Vec<usize> {
+/// Builds a deterministic Fisher-Yates permutation over `0..len` for `seed`.
+pub fn build_shuffle_plan(len: usize, seed: u64) -> Vec<usize> {
     let mut plan: Vec<usize> = (0..len).collect();
     if len <= 1 {
         return plan;
@@ -411,6 +412,41 @@ fn build_shuffle_plan(len: usize, seed: u64) -> Vec<usize> {
     for i in (1..len).rev() {
         let j = (splitmix64(&mut rng) as usize) % (i + 1);
         plan.swap(i, j);
+    }
+    plan
+}
+
+/// Builds a deterministic Fisher-Yates permutation over `0..len`, ensuring `avoid_first` is
+/// never placed at slot `0` whenever `len >= 2` so consecutive shuffle rounds never replay
+/// the track that just finished back-to-back.
+pub fn build_shuffle_plan_avoiding_first(
+    len: usize,
+    seed: u64,
+    avoid_first: Option<usize>,
+) -> Vec<usize> {
+    let mut plan = build_shuffle_plan(len, seed);
+    if len >= 2
+        && let Some(avoid) = avoid_first
+        && plan.first().copied() == Some(avoid)
+    {
+        plan.swap(0, 1);
+    }
+    plan
+}
+
+/// Builds a deterministic Fisher-Yates permutation over `0..len`, ensuring `avoid_last` is
+/// never placed at the final slot whenever `len >= 2` (used when wrapping backward in shuffle).
+pub fn build_shuffle_plan_avoiding_last(
+    len: usize,
+    seed: u64,
+    avoid_last: Option<usize>,
+) -> Vec<usize> {
+    let mut plan = build_shuffle_plan(len, seed);
+    if len >= 2
+        && let Some(avoid) = avoid_last
+        && plan.last().copied() == Some(avoid)
+    {
+        plan.swap(len - 2, len - 1);
     }
     plan
 }
@@ -925,6 +961,61 @@ impl PlayQueue {
         self.items.get(target)
     }
 
+    /// Steps relative to `current` honoring [`Self::order`] and mutating the shuffle round on wrap:
+    /// - `Sequential`: obeys `wrap`.
+    /// - `RepeatAll`: always wraps around at queue boundaries.
+    /// - `Shuffle`: walks the seeded permutation without repeats; when wrapping past a round
+    ///   boundary (`wrap = true`), increments `shuffle_seed` and rebuilds the permutation while
+    ///   avoiding immediately repeating `current` whenever `len >= 2`.
+    pub fn advance_with_order(
+        &mut self,
+        current: &MediaUri,
+        delta: isize,
+        wrap: bool,
+    ) -> Option<&QueueItem> {
+        match self.order {
+            QueueOrder::Sequential => self.step(current, delta, wrap),
+            QueueOrder::RepeatAll => self.step(current, delta, true),
+            QueueOrder::Shuffle => {
+                let len = self.items.len();
+                if len == 0 || delta == 0 {
+                    return None;
+                }
+                self.ensure_shuffle_plan();
+                let cur_base = self.position_of(current);
+                let cur_slot =
+                    cur_base.and_then(|base| self.shuffle_plan.iter().position(|&ix| ix == base));
+                if let Some(target_slot) =
+                    resolve_step_slot(len, cur_slot, &self.removed_shuffle, current, delta, false)
+                {
+                    return self
+                        .shuffle_plan
+                        .get(target_slot)
+                        .and_then(|&ix| self.items.get(ix));
+                }
+                if !wrap {
+                    return None;
+                }
+                if len == 1 {
+                    return self.items.first();
+                }
+                self.shuffle_seed = self.shuffle_seed.wrapping_add(1);
+                self.removed_shuffle.clear();
+                self.shuffle_plan = if delta < 0 {
+                    build_shuffle_plan_avoiding_last(len, self.shuffle_seed, cur_base)
+                } else {
+                    build_shuffle_plan_avoiding_first(len, self.shuffle_seed, cur_base)
+                };
+                let target_base = if delta < 0 {
+                    *self.shuffle_plan.last()?
+                } else {
+                    *self.shuffle_plan.first()?
+                };
+                self.items.get(target_base)
+            }
+        }
+    }
+
     /// Steps relative to `current` honoring [`Self::order`]:
     /// - `Sequential`: obeys `wrap`.
     /// - `RepeatAll`: always wraps around at queue boundaries.
@@ -1355,6 +1446,79 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shuffle_plan_avoids_boundary_repeats_and_advance_with_order_loops_continuously() {
+        for len in [0usize, 1, 2, 3, 5] {
+            for seed in 0..8u64 {
+                for avoid in 0..len {
+                    let fwd = super::build_shuffle_plan_avoiding_first(len, seed, Some(avoid));
+                    let rev = super::build_shuffle_plan_avoiding_last(len, seed, Some(avoid));
+                    assert_eq!(fwd.len(), len);
+                    assert_eq!(rev.len(), len);
+                    let mut sf = fwd.clone();
+                    sf.sort_unstable();
+                    assert_eq!(sf, (0..len).collect::<Vec<_>>());
+                    let mut sr = rev.clone();
+                    sr.sort_unstable();
+                    assert_eq!(sr, (0..len).collect::<Vec<_>>());
+                    if len >= 2 {
+                        assert_ne!(fwd[0], avoid);
+                        assert_ne!(*rev.last().unwrap(), avoid);
+                    }
+                }
+            }
+        }
+
+        // Single-item queue: RepeatAll/Shuffle with wrap=true returns the sole item.
+        let mut solo = PlayQueue::new();
+        let u0 = MediaUri::Local(PathBuf::from("/solo.mp4"));
+        solo.push(QueueItem::new(u0.clone(), "Solo", Kind::Video));
+        solo.set_order_with_seed(QueueOrder::Shuffle, 1);
+        assert_eq!(
+            solo.advance_with_order(&u0, 1, true).map(|q| &q.uri),
+            Some(&u0)
+        );
+        assert!(solo.advance_with_order(&u0, 1, false).is_none());
+
+        // Multi-item queue: continuous shuffle-repeat across 3 full rounds never repeats
+        // back-to-back across round boundaries while covering every track each round.
+        let mut q = PlayQueue::new();
+        for i in 0..4 {
+            q.push(QueueItem::new(
+                MediaUri::Local(PathBuf::from(format!("/q/{i}.mp4"))),
+                format!("Track {i}"),
+                Kind::Video,
+            ));
+        }
+        q.set_order_with_seed(QueueOrder::Shuffle, 7);
+        let mut cur = q.first_for_step(1).unwrap().uri.clone();
+        for round in 0..3 {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(cur.clone());
+            for _ in 0..3 {
+                let next = q
+                    .advance_with_order(&cur, 1, true)
+                    .expect("shuffle round item")
+                    .uri
+                    .clone();
+                assert_ne!(next, cur, "repeat within round {round}");
+                assert!(seen.insert(next.clone()), "duplicate within round {round}");
+                cur = next;
+            }
+            assert_eq!(seen.len(), 4);
+            let next_round_first = q
+                .advance_with_order(&cur, 1, true)
+                .expect("next shuffle round start")
+                .uri
+                .clone();
+            assert_ne!(
+                next_round_first, cur,
+                "back-to-back repeat across round {round} boundary"
+            );
+            cur = next_round_first;
         }
     }
 }

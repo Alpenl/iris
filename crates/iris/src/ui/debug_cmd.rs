@@ -285,7 +285,7 @@ impl WindowShell {
                 let snap = self.app.debug_state_snapshot();
                 let vp_size = window.viewport_size();
                 eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1})",
+                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1})",
                     snap.time_pos,
                     snap.duration,
                     snap.paused,
@@ -293,6 +293,7 @@ impl WindowShell {
                     snap.muted,
                     snap.speed,
                     snap.loop_file,
+                    snap.on_eof.wire_name(),
                     snap.aspect,
                     snap.sub_delay,
                     snap.video_size,

@@ -215,6 +215,13 @@ impl SessionPort for FakeSession {
                 self.state.ended = false;
                 self.commands.push("TogglePlayback".into());
             }
+            Command::SetPaused(p) => {
+                self.state.paused = *p;
+                if !*p {
+                    self.state.ended = false;
+                }
+                self.commands.push(format!("SetPaused({p})"));
+            }
             Command::SeekRelative(d) => self.commands.push(format!("SeekRelative({d})")),
             Command::SeekAbsolute(s) => self.commands.push(format!("SeekAbsolute({s})")),
             Command::FrameStep => self.commands.push("FrameStep".into()),
@@ -513,6 +520,7 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
         vec![SessionEvent::Volume(42.0)],
         false,
         false,
+        false,
         OnEof::Pause,
         t0 + Duration::from_millis(100),
     );
@@ -565,6 +573,7 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
         vec![SessionEvent::Volume(43.0), SessionEvent::Volume(44.0)],
         false,
         false,
+        false,
         OnEof::Pause,
         t1 + Duration::from_millis(60),
     );
@@ -577,6 +586,7 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     );
     let r_same = ctrl.process_session_updates(
         Vec::new(),
+        false,
         false,
         false,
         OnEof::Pause,
@@ -694,8 +704,14 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
     let mut ctrl = PlaybackOrchestrator::new(session, t0);
 
     // Step 1: Load (`SessionEvent::Loaded` while paused -> sleep preventer stays false)
-    let r_load =
-        ctrl.process_session_updates(vec![SessionEvent::Loaded], false, false, OnEof::Pause, t0);
+    let r_load = ctrl.process_session_updates(
+        vec![SessionEvent::Loaded],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0,
+    );
     assert_eq!(
         r_load.changes,
         PlaybackDomainChanges {
@@ -719,6 +735,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         vec![SessionEvent::Paused(false)],
         false,
         false,
+        false,
         OnEof::Pause,
         t0 + Duration::from_millis(100),
     );
@@ -736,6 +753,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
     // Step 3: Seek (`SessionEvent::Seek` + `Position(42.0)` within 2s -> NowPlaying throttled!)
     let r_seek = ctrl.process_session_updates(
         vec![SessionEvent::Seek, SessionEvent::Position(42.0)],
+        false,
         false,
         false,
         OnEof::Pause,
@@ -756,6 +774,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
     // Step 4: Speed (`SessionEvent::Speed(1.5)`)
     let r_speed = ctrl.process_session_updates(
         vec![SessionEvent::Speed(1.5)],
+        false,
         false,
         false,
         OnEof::Pause,
@@ -783,6 +802,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         ],
         false,
         false,
+        false,
         OnEof::Pause,
         t0 + Duration::from_millis(600),
     );
@@ -805,6 +825,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         vec![SessionEvent::Volume(80.0)],
         false,
         false,
+        false,
         OnEof::Pause,
         t0 + VOLUME_ANNOUNCE_WINDOW + Duration::from_millis(10),
     );
@@ -815,10 +836,17 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         vec![SessionEvent::Ended(true)],
         false,
         false,
+        false,
         OnEof::Next,
         t0 + Duration::from_secs(3),
     );
-    assert_eq!(r_eof_next.eof_outcome, EofOutcome::SaveAndStepNext);
+    assert_eq!(
+        r_eof_next.eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
     assert!(!r_eof_next.sleep_prevent_active);
 
     // Playback errors are suppressed when `scoped_released` or `media_load_pending` is true,
@@ -827,12 +855,14 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         vec![SessionEvent::Error(-13)],
         false,
         true,
+        false,
         OnEof::Pause,
         t0 + Duration::from_secs(4),
     );
     assert_eq!(suppressed.error_code, None);
     let surfaced = ctrl.process_session_updates(
         vec![SessionEvent::Error(-13)],
+        false,
         false,
         false,
         OnEof::Pause,
@@ -994,6 +1024,7 @@ fn audio_device_list_is_cached_from_session_events() {
     };
     let report = ctrl.process_session_updates(
         vec![SessionEvent::AudioDevices(vec![usb.clone()])],
+        false,
         false,
         false,
         OnEof::Pause,
@@ -1449,6 +1480,7 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
         ],
         false,
         false,
+        false,
         OnEof::Pause,
         t0 + Duration::from_millis(500),
     );
@@ -1460,4 +1492,142 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(600));
     let _ = ctrl.on_media_open_failed(t0 + Duration::from_millis(650));
     assert!(!ctrl.announce_audio && !ctrl.announce_sub && ctrl.speed_ramp.is_none());
+}
+
+#[test]
+fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_current() {
+    let t0 = Instant::now();
+    let fire = |setup: &dyn Fn(&mut FakeSession),
+                events: Vec<SessionEvent>,
+                scrub_seeking: bool,
+                on_eof: OnEof| {
+        let mut session = FakeSession::default();
+        setup(&mut session);
+        let mut ctrl = PlaybackOrchestrator::new(session, t0);
+        ctrl.process_session_updates(events, false, false, scrub_seeking, on_eof, t0)
+    };
+
+    // All 5 OnEof modes on normal video playback.
+    assert_eq!(
+        fire(
+            &|_| {},
+            vec![SessionEvent::Ended(true)],
+            false,
+            OnEof::Pause
+        )
+        .eof_outcome,
+        EofOutcome::SaveAndSettle
+    );
+    assert_eq!(
+        fire(&|_| {}, vec![SessionEvent::Ended(true)], false, OnEof::Next).eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
+    assert_eq!(
+        fire(
+            &|_| {},
+            vec![SessionEvent::Ended(true)],
+            false,
+            OnEof::RepeatAll
+        )
+        .eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: true,
+            shuffle: false,
+        }
+    );
+    assert_eq!(
+        fire(&|_| {}, vec![SessionEvent::Ended(true)], false, OnEof::Loop).eof_outcome,
+        EofOutcome::SaveAndSettle
+    );
+    assert_eq!(
+        fire(
+            &|_| {},
+            vec![SessionEvent::Ended(true)],
+            false,
+            OnEof::Shuffle
+        )
+        .eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: true,
+            shuffle: true,
+        }
+    );
+
+    // Guard 1: scrubbing past end settles instead of auto-stepping to the next track.
+    assert_eq!(
+        fire(
+            &|_| {},
+            vec![SessionEvent::Ended(true)],
+            true,
+            OnEof::RepeatAll
+        )
+        .eof_outcome,
+        EofOutcome::SaveAndSettle
+    );
+
+    // Guard 2: seeking while already paused settles instead of auto-stepping.
+    assert_eq!(
+        fire(
+            &|s| s.state.paused = true,
+            vec![SessionEvent::Seek, SessionEvent::Ended(true)],
+            false,
+            OnEof::Next
+        )
+        .eof_outcome,
+        EofOutcome::SaveAndSettle
+    );
+    // Seeking while actively playing still auto-steps when playback naturally reaches EOF.
+    assert_eq!(
+        fire(
+            &|s| s.state.paused = false,
+            vec![SessionEvent::Seek, SessionEvent::Ended(true)],
+            false,
+            OnEof::Next
+        )
+        .eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        }
+    );
+
+    // Guard 3: zero/non-finite duration, live streams, photos, and loop_file never auto-step.
+    for setup in [
+        &(|s: &mut FakeSession| s.state.duration = 0.0) as &dyn Fn(&mut FakeSession),
+        &|s: &mut FakeSession| s.state.duration = f64::NAN,
+        &|s: &mut FakeSession| s.state.is_live = true,
+        &|s: &mut FakeSession| s.kind = Some(Kind::Photo),
+        &|s: &mut FakeSession| s.state.loop_file = true,
+    ] {
+        assert_eq!(
+            fire(
+                setup,
+                vec![SessionEvent::Ended(true)],
+                false,
+                OnEof::Shuffle
+            )
+            .eof_outcome,
+            EofOutcome::SaveAndSettle
+        );
+    }
+
+    // Guard 4: playback error alone never emits SaveAndStepNext.
+    assert_eq!(
+        fire(&|_| {}, vec![SessionEvent::Error(-13)], false, OnEof::Next).eof_outcome,
+        EofOutcome::None
+    );
+
+    // `replay_current` uses `SetPaused(false)` at EOF and `SeekAbsolute(0.0)` mid-playback.
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    ctrl.session_mut().state.ended = true;
+    assert!(ctrl.replay_current().error.is_none());
+    ctrl.session_mut().state.ended = false;
+    assert!(ctrl.replay_current().error.is_none());
+    assert_eq!(
+        ctrl.session().commands,
+        vec!["SetPaused(false)", "SeekAbsolute(0)"]
+    );
 }

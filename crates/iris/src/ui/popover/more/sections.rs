@@ -7,19 +7,20 @@ use gpui::{
 };
 use iris_app::playback::video_eq_profile_label_for;
 use iris_app::{EqChannel, UiLocale};
-use iris_core::settings::VideoEqProfile;
+use iris_core::settings::{OnEof, VideoEqProfile};
 
 use super::{MoreAction, MoreActionRow, MoreStatic};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 use crate::ui::WindowShell;
 use crate::ui::actions::ToggleMute;
-use crate::ui::controls::DockOverflowControl;
+use crate::ui::controls::{DockOverflowControl, playback_mode_icon};
 use crate::ui::kit::form::{chip_button, stepper_for};
 use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::{ellipsis_text, hbetween, hstack, icon, vstack};
 use crate::ui::popover::{PopoverAction, ScrollNode};
 use crate::ui::state::PopoverKind;
+use crate::ui::strings::settings::media::on_eof_label;
 use crate::ui::views::model_listener;
 
 pub(super) fn wrap_row(row: impl IntoElement) -> AnyElement {
@@ -153,20 +154,25 @@ pub(super) fn build_overflow_nodes(
                     },
                 });
             }
-            DockOverflowControl::Loop => push_menu(
-                &mut nodes,
-                "ov-loop".into(),
-                Some(Icon::Repeat),
-                if state.loop_file {
-                    loc.pick("关闭单曲循环", "Disable Loop")
-                } else {
-                    loc.pick("单曲循环", "Loop")
+            DockOverflowControl::Loop => {
+                if !state.is_live {
+                    let mode = m.app.effective_playback_mode();
+                    push_menu(
+                        &mut nodes,
+                        "ov-loop".into(),
+                        Some(playback_mode_icon(mode)),
+                        format!(
+                            "{} ({})…",
+                            loc.pick("播放模式", "Playback Mode"),
+                            on_eof_label(loc, mode),
+                        )
+                        .into(),
+                        m.key_hint("cycle_playback_mode"),
+                        mode != OnEof::Pause,
+                        PopoverAction::OpenPopover(PopoverKind::PlaybackMode),
+                    );
                 }
-                .into(),
-                m.key_hint("toggle_loop"),
-                state.loop_file,
-                PopoverAction::ToggleLoop,
-            ),
+            }
             DockOverflowControl::Favorite => push_menu(
                 &mut nodes,
                 "ov-fav".into(),

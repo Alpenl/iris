@@ -106,6 +106,10 @@ fn render_video_page(
                 |this, val, _, cx| {
                     let wb = this.app.set_on_eof(val);
                     this.apply_workbench_changes(wb, None, cx);
+                    let state_out = this
+                        .app
+                        .broadcast_plugin_state_changed(std::time::Instant::now());
+                    this.apply_plugin_outcome(state_out, None, cx);
                 },
             ),
             t,

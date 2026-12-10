@@ -341,6 +341,7 @@ impl PluginController {
         current: Option<&MediaUri>,
         delta: isize,
         wrap: bool,
+        shuffle: bool,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
         let binding = self.stream.playlist_binding.as_ref()?;
@@ -355,18 +356,65 @@ impl PluginController {
             self.stream.playlist_current.as_ref(),
             current,
         )?;
-        let next = index as isize + delta;
-        let len = self.stream.playlist.len() as isize;
-        if !wrap && !(0..len).contains(&next) {
-            let mut out = PluginBatchOutcome::default();
-            out.push_toast(
-                self.locale
-                    .pick("已播完插件播放列表", "Reached end of plugin playlist"),
-                false,
-            );
-            return Some(out);
-        }
-        let item = self.stream.playlist[next.rem_euclid(len) as usize].clone();
+        let len = self.stream.playlist.len();
+        let target_idx = if shuffle {
+            if self.stream.playlist_shuffle_plan.len() != len {
+                self.stream.playlist_shuffle_plan =
+                    iris_core::catalog::build_shuffle_plan(len, self.stream.playlist_shuffle_seed);
+            }
+            let cur_slot = self
+                .stream
+                .playlist_shuffle_plan
+                .iter()
+                .position(|&ix| ix == index)
+                .unwrap_or(0);
+            let next_slot = cur_slot as isize + delta;
+            if (0..len as isize).contains(&next_slot) {
+                self.stream.playlist_shuffle_plan[next_slot as usize]
+            } else if !wrap {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(
+                    self.locale
+                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                    false,
+                );
+                return Some(out);
+            } else {
+                self.stream.playlist_shuffle_seed =
+                    self.stream.playlist_shuffle_seed.wrapping_add(1);
+                self.stream.playlist_shuffle_plan = if delta < 0 {
+                    iris_core::catalog::build_shuffle_plan_avoiding_last(
+                        len,
+                        self.stream.playlist_shuffle_seed,
+                        Some(index),
+                    )
+                } else {
+                    iris_core::catalog::build_shuffle_plan_avoiding_first(
+                        len,
+                        self.stream.playlist_shuffle_seed,
+                        Some(index),
+                    )
+                };
+                if delta < 0 {
+                    *self.stream.playlist_shuffle_plan.last()?
+                } else {
+                    *self.stream.playlist_shuffle_plan.first()?
+                }
+            }
+        } else {
+            let next = index as isize + delta;
+            if !wrap && !(0..len as isize).contains(&next) {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(
+                    self.locale
+                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                    false,
+                );
+                return Some(out);
+            }
+            next.rem_euclid(len as isize) as usize
+        };
+        let item = self.stream.playlist[target_idx].clone();
         Some(self.resolve_entry(
             ctx,
             &plugin,
@@ -553,6 +601,7 @@ impl PluginController {
                 self.stream
                     .playlist
                     .retain(|entry| entry.source_id != target_sid);
+                self.stream.playlist_shuffle_plan.clear();
                 if self
                     .stream
                     .playlist_current

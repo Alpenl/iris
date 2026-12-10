@@ -174,6 +174,10 @@ impl<S: SessionPort> AppModel<S> {
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
             }
+            PluginSideEffect::PlaybackStopped => {
+                self.queue_stop_after_current = false;
+                (None, None)
+            }
             _ => (None, None),
         }
     }

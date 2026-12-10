@@ -13,7 +13,7 @@ use iris_core::keymap::KeymapScheme;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::player::{AspectMode, Session};
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle, Side};
+use iris_core::settings::{ChromeStylePreference, OnEof, ResolvedChromeStyle, Side};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_plugin_host::PluginInfo;
 
@@ -47,6 +47,7 @@ pub struct DebugStateSnapshot<'a> {
     pub muted: bool,
     pub speed: f64,
     pub loop_file: bool,
+    pub on_eof: OnEof,
     pub aspect: AspectMode,
     pub sub_delay: f64,
     pub video_size: (i64, i64),
@@ -118,6 +119,7 @@ impl<S: SessionPort> AppModel<S> {
             muted: st.muted,
             speed: st.speed,
             loop_file: st.loop_file,
+            on_eof: self.effective_playback_mode(),
             aspect: st.aspect,
             sub_delay: st.sub_delay,
             video_size: st.video_size,

@@ -20,7 +20,8 @@ use super::super::super::plugin_ui::render_plugin_status_slot;
 use super::super::super::state::PopoverKind;
 use super::super::super::views::model_listener;
 use super::super::fields::{
-    loop_button, render_plugin_toolbar_slot, render_variant_selector, speed_button, step_button,
+    playback_mode_button, render_plugin_toolbar_slot, render_variant_selector, speed_button,
+    step_button,
 };
 use super::super::{anchor_wrap, render_volume};
 use super::{
@@ -167,7 +168,8 @@ pub(super) fn build_av_tokens(
     if vis.show_loop {
         toks.push(DockToken::Separator);
         toks.push(DockToken::Item(
-            loop_button(model, state.loop_file, t, cx).into_any_element(),
+            playback_mode_button(model, m.app.effective_playback_mode(), state.is_live, t, cx)
+                .into_any_element(),
         ));
     }
 

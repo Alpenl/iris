@@ -5,6 +5,8 @@
 
 use std::time::Instant;
 
+use iris_core::catalog::QueueOrder;
+use iris_core::player::Command;
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
     DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
@@ -14,7 +16,7 @@ use iris_core::settings::{
 };
 
 use super::AppModel;
-use crate::playback::{PlaybackActionOutcome, PlaybackEventReport, SessionPort};
+use crate::playback::{EofOutcome, PlaybackActionOutcome, PlaybackEventReport, SessionPort};
 use crate::workbench::WorkbenchDomainChanges;
 
 impl<S> AppModel<S> {
@@ -206,25 +208,152 @@ impl<S: SessionPort> AppModel<S> {
             .recover_after_gpu_reset(reset_gen, restored_vid, &settings, zoom, pan)
     }
 
+    /// Returns `true` when the active playback item belongs to (or is anchored by) `PlayQueue`.
+    pub fn is_queue_active_for_current(&self) -> bool {
+        let current_uri = self.playback.session().current_media_uri();
+        self.catalog.is_queue_active(current_uri.as_ref())
+    }
+
+    /// Returns `true` when the user requested a one-shot stop after the current queued track.
+    pub const fn queue_stop_after_current(&self) -> bool {
+        self.queue_stop_after_current
+    }
+
+    /// Clears the one-shot queue stop-after-current marker (called on track open, stop, or queue clear).
+    pub fn clear_queue_stop_after_current(&mut self) {
+        self.queue_stop_after_current = false;
+    }
+
+    /// Computes the single authoritative active playback/loop mode across `PlayQueue`,
+    /// plugin playlists, and local/remote folders:
+    /// 1. Active single-track loop (`loop_file` or unloaded `OnEof::Loop`) always takes precedence.
+    /// 2. When playing inside an active `PlayQueue`, respects one-shot `queue_stop_after_current`
+    ///    and otherwise maps `PlayQueue::order()` (`Sequential -> Next`, `RepeatAll`, `Shuffle`),
+    ///    preserving queue auto-advance even under default standalone `OnEof::Pause`.
+    /// 3. Outside `PlayQueue`, uses `settings.on_eof` directly.
+    pub fn effective_playback_mode(&self) -> OnEof {
+        let st = self.playback.session().state();
+        if st.loop_file
+            || (!st.loaded && !st.is_live && self.workbench.settings.on_eof.is_loop_file())
+        {
+            return OnEof::Loop;
+        }
+        if self.is_queue_active_for_current() {
+            if self.queue_stop_after_current {
+                return OnEof::Pause;
+            }
+            return match self.catalog.queue_order() {
+                QueueOrder::Sequential => OnEof::Next,
+                QueueOrder::RepeatAll => OnEof::RepeatAll,
+                QueueOrder::Shuffle => OnEof::Shuffle,
+            };
+        }
+        self.workbench.settings.on_eof
+    }
+
+    /// Applies a unified 5-state playback/loop mode selection across both standalone/playlist
+    /// contexts (`settings.on_eof`, persisted with `PresetRuntime` baseline isolation) and
+    /// active `PlayQueue` contexts (`queue.order` + one-shot `queue_stop_after_current`).
+    ///
+    /// Returns `(workbench_changes, queue_changed)`.
+    pub fn set_playback_mode(&mut self, mode: OnEof) -> (WorkbenchDomainChanges, bool) {
+        let in_queue = self.is_queue_active_for_current();
+        if in_queue {
+            let mut wb = WorkbenchDomainChanges::empty();
+            let mut queue_changed = false;
+            self.queue_stop_after_current = mode == OnEof::Pause;
+            if mode == OnEof::Loop {
+                wb = self.set_on_eof(OnEof::Loop);
+            } else {
+                // If persisted `on_eof` was `Loop`, restore the remembered non-loop setting so
+                // the next queued track does not re-enable `loop-file=inf` on `Session::load`.
+                if self.workbench.settings.on_eof.is_loop_file() {
+                    let fallback = if self.last_non_loop_on_eof.is_loop_file() {
+                        OnEof::Pause
+                    } else {
+                        self.last_non_loop_on_eof
+                    };
+                    wb = self.set_on_eof(fallback);
+                } else if self.playback.session().state().loop_file {
+                    let _ = self.playback.session_mut().execute(Command::SetLoop(false));
+                }
+                let target_order = match mode {
+                    OnEof::Next => Some(QueueOrder::Sequential),
+                    OnEof::RepeatAll => Some(QueueOrder::RepeatAll),
+                    OnEof::Shuffle => Some(QueueOrder::Shuffle),
+                    OnEof::Pause | OnEof::Loop => None,
+                };
+                if let Some(order) = target_order
+                    && self.catalog.queue_order() != order
+                {
+                    self.set_queue_order(order);
+                    queue_changed = true;
+                }
+            }
+            return (wb, queue_changed);
+        }
+
+        self.queue_stop_after_current = false;
+        if !mode.is_loop_file() {
+            self.last_non_loop_on_eof = mode;
+        }
+        let wb = self.set_on_eof(mode);
+        (wb, false)
+    }
+
+    /// Advances the unified playback/loop mode in canonical order:
+    /// `Pause -> Next -> RepeatAll -> Loop -> Shuffle -> Pause`.
+    pub fn cycle_playback_mode(&mut self) -> (OnEof, WorkbenchDomainChanges, bool) {
+        let next = self.effective_playback_mode().next();
+        let (wb, queue_changed) = self.set_playback_mode(next);
+        (next, wb, queue_changed)
+    }
+
+    /// Toggles single-track loop (`OnEof::Loop`) while remembering the prior non-loop mode
+    /// so pressing `L` twice restores `Next` / `RepeatAll` / `Shuffle` / `Pause` cleanly.
+    pub fn toggle_single_loop(&mut self) -> (OnEof, WorkbenchDomainChanges, bool) {
+        let cur = self.effective_playback_mode();
+        let target = if cur.is_loop_file() {
+            if self.is_queue_active_for_current() {
+                match self.catalog.queue_order() {
+                    QueueOrder::Sequential => OnEof::Next,
+                    QueueOrder::RepeatAll => OnEof::RepeatAll,
+                    QueueOrder::Shuffle => OnEof::Shuffle,
+                }
+            } else if self.last_non_loop_on_eof.is_loop_file() {
+                OnEof::Pause
+            } else {
+                self.last_non_loop_on_eof
+            }
+        } else {
+            if !self.is_queue_active_for_current() {
+                self.last_non_loop_on_eof = self.workbench.settings.on_eof;
+            }
+            OnEof::Loop
+        };
+        let (wb, queue_changed) = self.set_playback_mode(target);
+        (target, wb, queue_changed)
+    }
+
     pub fn process_session_updates(
         &mut self,
         batch: Vec<S::Update>,
+        scrub_seeking: bool,
         now: Instant,
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
-        let current_uri = self.playback.session().current_media_uri();
-        let in_play_queue = self.catalog.is_queue_active(current_uri.as_ref());
-        let effective_on_eof = if in_play_queue {
-            OnEof::Next
-        } else {
-            self.workbench.settings.on_eof
-        };
-        self.playback.process_session_updates(
+        let effective_on_eof = self.effective_playback_mode();
+        let report = self.playback.process_session_updates(
             batch,
             media_load_pending,
             self.plugins.scoped_released(),
+            scrub_seeking,
             effective_on_eof,
             now,
-        )
+        );
+        if report.eof_outcome == EofOutcome::SaveAndSettle && self.queue_stop_after_current {
+            self.queue_stop_after_current = false;
+        }
+        report
     }
 }

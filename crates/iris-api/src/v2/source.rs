@@ -184,6 +184,8 @@ pub struct PlaybackSnapshot {
     #[serde(default)]
     pub loop_file: bool,
     #[serde(default)]
+    pub on_eof: Option<String>,
+    #[serde(default)]
     pub aspect: Option<String>,
     #[serde(default)]
     pub rotation: i32,
@@ -439,6 +441,7 @@ mod tests {
                 title: "Intro".into(),
             }],
             loop_file: true,
+            on_eof: Some("repeat_all".into()),
             aspect: Some("ratio16x9".into()),
             rotation: 90,
             hflip: true,

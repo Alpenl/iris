@@ -133,17 +133,64 @@ impl SidebarRowDensity {
     }
 }
 
-/// What happens when a video reaches its end.
+/// What happens when a video or audio track reaches its end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnEof {
     /// Stay on the last frame (Space replays from start).
     #[default]
     Pause,
-    /// Advance to the next item in the filtered directory.
+    /// Advance sequentially through the active list and stop at the end.
     Next,
-    /// Loop the current video seamlessly.
+    /// Advance sequentially through the active list and wrap from the last item to the first.
+    RepeatAll,
+    /// Loop the current track seamlessly via mpv `loop-file=inf`.
     Loop,
+    /// Advance through the active list in shuffled order (re-shuffling cleanly on wrap).
+    Shuffle,
+}
+
+impl OnEof {
+    /// All playback/end modes in canonical UI display and cycle order.
+    pub const ALL: [Self; 5] = [
+        Self::Pause,
+        Self::Next,
+        Self::RepeatAll,
+        Self::Loop,
+        Self::Shuffle,
+    ];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Pause => Self::Next,
+            Self::Next => Self::RepeatAll,
+            Self::RepeatAll => Self::Loop,
+            Self::Loop => Self::Shuffle,
+            Self::Shuffle => Self::Pause,
+        }
+    }
+
+    pub const fn auto_advances(self) -> bool {
+        matches!(self, Self::Next | Self::RepeatAll | Self::Shuffle)
+    }
+
+    pub const fn wraps_on_eof(self) -> bool {
+        matches!(self, Self::RepeatAll | Self::Shuffle)
+    }
+
+    pub const fn is_loop_file(self) -> bool {
+        matches!(self, Self::Loop)
+    }
+
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Next => "next",
+            Self::RepeatAll => "repeat_all",
+            Self::Loop => "loop",
+            Self::Shuffle => "shuffle",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -460,7 +507,9 @@ impl ConfEnum for OnEof {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("pause", OnEof::Pause),
         ("next", OnEof::Next),
+        ("repeat_all", OnEof::RepeatAll),
         ("loop", OnEof::Loop),
+        ("shuffle", OnEof::Shuffle),
     ];
 }
 

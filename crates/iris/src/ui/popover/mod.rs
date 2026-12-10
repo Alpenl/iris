@@ -1,7 +1,7 @@
 //! Floating menus anchored directly to their trigger buttons (`t.radius_lg`),
-//! plus playback speed, stream quality variant, workspace presets, and plugin toolbar overflow popovers.
+//! plus playback mode, playback speed, stream quality variant, workspace presets, and plugin toolbar overflow popovers.
 //!
-//! All seven popover kinds derive both rendered rows and keyboard navigation entries (including
+//! All eight popover kinds derive both rendered rows and keyboard navigation entries (including
 //! direct DOM `scroll_child` indices) from the same [`PopoverModel`] sequence so visual order,
 //! labels, actions, and scroll targets cannot drift.
 
@@ -15,22 +15,23 @@ use gpui::{
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::SPEED_STEPS;
-use iris_core::settings::Side;
+use iris_core::settings::{OnEof, Side};
 
 use super::WindowShell;
 use super::actions::{
     AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, TakeScreenshot,
-    ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleLoop,
-    ToggleMute, ToggleSlideshow, ToggleVFlip,
+    ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleMute,
+    ToggleSlideshow, ToggleVFlip,
 };
-use super::controls::MAX_VISIBLE_TOOLBAR_BUTTONS;
+use super::controls::{MAX_VISIBLE_TOOLBAR_BUTTONS, playback_mode_icon};
 use super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::kit::modal::menu_divider;
-use super::kit::{ellipsis_text, tip};
+use super::kit::{ellipsis_text, icon, tip};
 use super::nav::ListCursor;
 use super::plugin_ui::overlay::resolve_overlay_color;
 use super::plugin_ui::{plugin_icon_svg, visible_status_badge_limit, visible_toolbar_limit};
 use super::state::PopoverKind;
+use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -46,6 +47,7 @@ pub(super) enum PopoverAction {
         osd_label: String,
     },
     SetSpeed(f64),
+    SetPlaybackMode(OnEof),
     SelectVariant {
         id: String,
         label: String,
@@ -56,7 +58,6 @@ pub(super) enum PopoverAction {
     },
     OpenPopover(PopoverKind),
     ToggleMute,
-    ToggleLoop,
     ToggleFavorite,
     FitImage,
     ToggleImageSize,
@@ -254,6 +255,11 @@ struct SpeedRow {
     active: bool,
 }
 
+struct PlaybackModeRow {
+    mode: OnEof,
+    active: bool,
+}
+
 enum VariantStatic {
     Empty,
 }
@@ -335,6 +341,31 @@ fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, SpeedRow> {
                 index,
                 active: (current - speed).abs() < 0.02,
             },
+        })
+        .collect();
+    PopoverModel::scroll_only(nodes)
+}
+
+fn build_playback_mode_model(m: &WindowShell) -> PopoverModel<NeverStatic, PlaybackModeRow> {
+    let loc = m.ui_locale();
+    let current = m.app.effective_playback_mode();
+    let in_queue = m.app.is_queue_active_for_current();
+    let nodes = OnEof::ALL
+        .into_iter()
+        .map(|mode| {
+            let label = if in_queue && mode == OnEof::Pause {
+                loc.pick("本曲播完暂停", "Pause After Current")
+            } else {
+                on_eof_label(loc, mode)
+            };
+            ScrollNode::Action {
+                label: label.into(),
+                action: PopoverAction::SetPlaybackMode(mode),
+                row: PlaybackModeRow {
+                    mode,
+                    active: current == mode,
+                },
+            }
         })
         .collect();
     PopoverModel::scroll_only(nodes)
@@ -510,6 +541,7 @@ pub(super) fn render_popover(
     let base_pop_w: f32 = (match kind {
         PopoverKind::Speed => 172.,
         PopoverKind::Variants => 204.,
+        PopoverKind::PlaybackMode => 216.,
         PopoverKind::PluginOverflow => 236.,
         PopoverKind::More => 276.,
         PopoverKind::Presets => 286.,
@@ -617,6 +649,13 @@ pub(super) fn render_popover(
             let speed_model = build_speed_model(m);
             (
                 render_speed_popover(model, speed_model, t, cx).into_any_element(),
+                None,
+            )
+        }
+        PopoverKind::PlaybackMode => {
+            let mode_model = build_playback_mode_model(m);
+            (
+                render_playback_mode_popover(model, mode_model, t, cx).into_any_element(),
                 None,
             )
         }
@@ -759,6 +798,7 @@ impl WindowShell {
             PopoverKind::Subtitles => tracks::build_sub_model(self).entries(),
             PopoverKind::Audio => tracks::build_audio_model(self).entries(),
             PopoverKind::Speed => build_speed_model(self).entries(),
+            PopoverKind::PlaybackMode => build_playback_mode_model(self).entries(),
             PopoverKind::Variants => build_variants_model(self).entries(),
             PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window).1.entries(),
             PopoverKind::More => more::build_more_model(self, window).1.entries(),
@@ -814,6 +854,10 @@ impl WindowShell {
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
+            PopoverAction::SetPlaybackMode(mode) => {
+                self.dismiss_popover(cx);
+                self.apply_playback_mode_selection(mode, Some(window), cx);
+            }
             PopoverAction::SelectVariant { id, label } => {
                 let loc = self.ui_locale();
                 self.switch_stream_variant(&id, cx);
@@ -834,7 +878,6 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             PopoverAction::ToggleMute => self.toggle_mute(&ToggleMute, window, cx),
-            PopoverAction::ToggleLoop => self.toggle_loop(&ToggleLoop, window, cx),
             PopoverAction::ToggleFavorite => self.toggle_favorite(&ToggleFavorite, window, cx),
             PopoverAction::FitImage => self.fit_image(&FitImage, window, cx),
             PopoverAction::ToggleImageSize => {
@@ -1002,6 +1045,89 @@ fn render_speed_popover(
         .child(
             div()
                 .id("speed-list")
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&m.overlays.menu_scroll)
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
+}
+
+fn render_playback_mode_popover(
+    model: &Entity<WindowShell>,
+    mode_model: PopoverModel<NeverStatic, PlaybackModeRow>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let focused_ix = m.overlays.popover_index;
+    let mode_hint = m.key_hint("cycle_playback_mode");
+    let scroll_nodes = mode_model.into_render_parts(focused_ix).scroll;
+    let rows = scroll_nodes.into_iter().map(|node| match node {
+        RenderScrollNode::Action(item) => {
+            let action = item.action;
+            let active = item.row.active;
+            let glyph = playback_mode_icon(item.row.mode);
+            with_kb_focus_ring(
+                div()
+                    .id(("playback-mode-opt", item.row.mode as usize))
+                    .h(t.row_h)
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .text_size(t.text_md)
+                    .when(active, |d| d.bg(t.selected).text_color(t.text))
+                    .when(!active, |d| {
+                        d.text_color(t.text_muted)
+                            .hover(|s| s.bg(t.hover).text_color(t.text))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(glyph, 14., if active { t.accent } else { t.text_dim }))
+                            .child(ellipsis_text(item.label).flex_1()),
+                    )
+                    .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
+                item.kb_focused,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.execute_popover_action(action.clone(), w, cx);
+            }))
+        }
+        RenderScrollNode::Static(never) => match never {},
+    });
+
+    div()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(popover_header(
+            loc.pick("播放模式", "Playback Mode"),
+            mode_hint,
+            t,
+            cx,
+        ))
+        .child(
+            div()
+                .id("playback-mode-list")
                 .w_full()
                 .flex_1()
                 .min_h(px(0.))

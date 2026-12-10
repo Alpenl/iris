@@ -173,6 +173,7 @@ impl Session {
 
     pub fn set_on_eof_loop(&mut self, on_eof: OnEof) {
         self.machine.on_eof = on_eof;
+        self.machine.state.loop_file = !self.machine.state.is_live && on_eof.is_loop_file();
         let loop_val = self.machine.loop_value(self.machine.state.is_live);
         Self::log_mpv_err(
             "set loop-file",
@@ -495,7 +496,11 @@ impl Session {
                 .collect();
         }
         let private_identity = self.machine.private_identity();
-        let (ab_start, ab_end) = (self.machine.state.ab_start, self.machine.state.ab_end);
+        let (ab_start, ab_end, loop_file) = (
+            self.machine.state.ab_start,
+            self.machine.state.ab_end,
+            self.machine.state.loop_file,
+        );
         let (hflip, vflip, extra_rotate, aspect, sub_delay, audio_delay, paused, eof_paused, pos) = (
             self.machine.state.hflip,
             self.machine.state.vflip,
@@ -621,6 +626,10 @@ impl Session {
                 );
                 self.machine.state.ab_start = Some(start);
                 self.machine.state.ab_end = Some(end);
+            }
+            if !self.machine.state.is_live && loop_file != settings.on_eof.is_loop_file() {
+                let _ = self.execute(Command::SetLoop(loop_file));
+                self.machine.state.loop_file = loop_file;
             }
             self.machine.state.paused = paused;
             self.machine.source.set_eof_paused(eof_paused);

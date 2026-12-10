@@ -607,8 +607,17 @@ impl CatalogController {
                 next_page: np.clone(),
             });
         }
+        let same_playables = self.playable_indices.len() == playable_indices.len()
+            && self
+                .playable_indices
+                .iter()
+                .zip(playable_indices.iter())
+                .all(|(&old_ix, &new_ix)| self.items[old_ix].uri == items[new_ix].uri);
         self.playable_count = playable_indices.len();
         self.playable_indices = playable_indices;
+        if !same_playables {
+            self.catalog_shuffle_plan.clear();
+        }
         self.uri_slots = OnceLock::new();
         self.items = items;
         self.current_playable_number = current_playable_number;

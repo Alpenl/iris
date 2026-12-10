@@ -153,6 +153,16 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::SeekAbsolute(seconds), None)
     }
 
+    /// Replays the active track from `0` without reopening the stream.
+    pub fn replay_current(&mut self) -> PlaybackActionOutcome {
+        let cmd = if self.session.state().ended {
+            Command::SetPaused(false)
+        } else {
+            Command::SeekAbsolute(0.0)
+        };
+        self.execute_with_osd(cmd, None)
+    }
+
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
         let (cmd, label) = if forward {
             (Command::FrameStep, self.locale.pick("下一帧", "Next Frame"))

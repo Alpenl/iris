@@ -370,6 +370,7 @@ impl PlayerMachine {
             return Vec::new();
         }
         self.state.is_live = next_live;
+        self.state.loop_file = !next_live && self.on_eof.is_loop_file();
         vec![MpvOp::cmd_async(&[
             "set",
             "loop-file",
@@ -502,6 +503,7 @@ impl PlayerMachine {
             eof_paused: false,
         };
         self.state.is_live = is_live;
+        self.state.loop_file = !is_live && self.on_eof.is_loop_file();
         self.seekable = None;
         self.state.ab_start = None;
         self.state.ab_end = None;

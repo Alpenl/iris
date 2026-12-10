@@ -50,8 +50,14 @@ fn headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract() {
             batch.push(ev);
         }
         if !batch.is_empty() {
-            let report =
-                ctrl.process_session_updates(batch, false, false, OnEof::Pause, Instant::now());
+            let report = ctrl.process_session_updates(
+                batch,
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                Instant::now(),
+            );
             saw_speed |= report.changes.pause_or_speed_changed;
         } else {
             std::thread::sleep(Duration::from_millis(5));

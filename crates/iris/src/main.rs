@@ -384,6 +384,7 @@ mod tests {
                 ui::strings::actions::action_title(locale, "open_file"),
                 ui::strings::actions::action_title(locale, "open_settings"),
                 ui::strings::actions::action_title(locale, "toggle_loop"),
+                ui::strings::actions::action_title(locale, "cycle_playback_mode"),
                 ui::strings::actions::action_title(locale, "toggle_fullscreen"),
                 ui::strings::chrome::open_stream_label(locale),
                 ui::strings::chrome::media_info_label(locale),

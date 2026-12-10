@@ -7,15 +7,16 @@ use std::time::Instant;
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::PlaybackActionOutcome;
 use iris_core::library::{self, Kind};
+use iris_core::settings::OnEof;
 
 use super::WindowShell;
 use super::actions::{
     AudioDelayBack, AudioDelayForward, AudioDelayReset, ClearAbLoop, CycleAbLoop, CycleAudio,
-    CycleSub, FrameBack, FrameForward, LoadSubtitle, NextChapter, OpenNextMedia, OpenPreviousMedia,
-    PrevChapter, ResetSpeed, SeekBackwardExact, SeekBackwardLarge, SeekForwardExact,
-    SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack, SubDelayForward, SubDelayReset,
-    SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause, ToggleSubs, VolumeDown,
-    VolumeUp,
+    CyclePlaybackMode, CycleSub, FrameBack, FrameForward, LoadSubtitle, NextChapter, OpenNextMedia,
+    OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact, SeekBackwardLarge,
+    SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack, SubDelayForward,
+    SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause, ToggleSubs,
+    VolumeDown, VolumeUp,
 };
 
 impl WindowShell {
@@ -172,9 +173,100 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn toggle_loop(&mut self, _: &ToggleLoop, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().toggle_loop();
-        self.apply_playback_action(out, cx);
+    fn finish_playback_mode_change(
+        &mut self,
+        osd: String,
+        wb: iris_app::WorkbenchDomainChanges,
+        queue_changed: bool,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_osd(osd, cx);
+        if queue_changed {
+            self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
+        }
+        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
+        let state_out = self.app.broadcast_plugin_state_changed(Instant::now());
+        self.apply_plugin_outcome(state_out, window, cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn apply_playback_mode_selection(
+        &mut self,
+        mode: OnEof,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playback_view().state().is_live {
+            return;
+        }
+        let (wb, queue_changed) = self.app.set_playback_mode(mode);
+        let loc = self.ui_locale();
+        let osd = if self.app.is_queue_active_for_current() && mode == OnEof::Pause {
+            loc.pick(
+                "播放模式 · 本曲播完后暂停",
+                "Playback Mode · Pause After Current",
+            )
+            .to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                loc.pick("播放模式", "Playback Mode"),
+                super::strings::settings::media::on_eof_label(loc, mode),
+            )
+        };
+        self.finish_playback_mode_change(osd, wb, queue_changed, window, cx);
+    }
+
+    pub(super) fn toggle_loop(
+        &mut self,
+        _: &ToggleLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let st = self.playback_view().state();
+        if !st.loaded || st.is_live {
+            return;
+        }
+        let (mode, wb, queue_changed) = self.app.toggle_single_loop();
+        let loc = self.ui_locale();
+        let osd = if mode.is_loop_file() {
+            loc.pick("单曲循环已开启", "Repeat One On").to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                loc.pick("播放模式", "Playback Mode"),
+                super::strings::settings::media::on_eof_label(loc, mode),
+            )
+        };
+        self.finish_playback_mode_change(osd, wb, queue_changed, Some(window), cx);
+    }
+
+    pub(super) fn cycle_playback_mode(
+        &mut self,
+        _: &CyclePlaybackMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playback_view().state().is_live {
+            return;
+        }
+        let (mode, wb, queue_changed) = self.app.cycle_playback_mode();
+        let loc = self.ui_locale();
+        let osd = if self.app.is_queue_active_for_current() && mode == OnEof::Pause {
+            loc.pick(
+                "播放模式 · 本曲播完后暂停",
+                "Playback Mode · Pause After Current",
+            )
+            .to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                loc.pick("播放模式", "Playback Mode"),
+                super::strings::settings::media::on_eof_label(loc, mode),
+            )
+        };
+        self.finish_playback_mode_change(osd, wb, queue_changed, Some(window), cx);
     }
 
     pub(super) fn toggle_subs(&mut self, _: &ToggleSubs, _: &mut Window, cx: &mut Context<Self>) {

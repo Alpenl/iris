@@ -193,9 +193,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
-        title_zh: "播完后行为与方向键跳转步长",
-        title_en: "End-of-File Behavior & Arrow Seek Step",
-        keywords: "播完 结束 下一项 单曲循环 快进 快退 步长 eof loop next pause seek step",
+        title_zh: "播放模式、播完后行为与方向键跳转步长",
+        title_en: "Playback Modes, End-of-File Behavior & Arrow Seek Step",
+        keywords: "播放模式 播完 结束 自动连播 下一项 列表循环 单曲循环 随机循环 快进 快退 步长 eof loop repeat shuffle next pause seek step",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,

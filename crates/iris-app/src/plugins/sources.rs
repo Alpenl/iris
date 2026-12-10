@@ -332,6 +332,8 @@ pub(super) struct StreamPlaybackState {
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_binding: Option<Arc<Binding>>,
     pub playlist_current: Option<(String, String)>,
+    pub playlist_shuffle_seed: u64,
+    pub playlist_shuffle_plan: Vec<usize>,
     pub active_stream_meta: Option<ActiveStreamMeta>,
     pub resolved_timeline: Option<(Arc<Binding>, Vec<HeatRange>, Vec<SkipRange>)>,
 }
@@ -353,6 +355,7 @@ impl StreamPlaybackState {
         self.playlist.clear();
         self.playlist_binding = None;
         self.playlist_current = None;
+        self.playlist_shuffle_plan.clear();
     }
 
     pub fn clear_resolved_timeline(&mut self) {

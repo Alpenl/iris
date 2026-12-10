@@ -404,7 +404,10 @@ impl PlaybackDomainChanges {
 pub enum EofOutcome {
     #[default]
     None,
-    SaveAndStepNext,
+    SaveAndStepNext {
+        wrap: bool,
+        shuffle: bool,
+    },
     SaveAndSettle,
 }
 
