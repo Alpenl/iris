@@ -69,7 +69,7 @@ impl WindowShell {
     }
 
     pub(super) fn sidebar_is_visible(&self) -> bool {
-        if self.is_fullscreen() {
+        if self.sidebar_floats() {
             self.overlays.dir_popup.is_open()
         } else {
             self.settings().directory_open
@@ -193,7 +193,7 @@ impl WindowShell {
                         self.app.set_sidebar_mode(mode);
                     }
                     if open == Some(false) {
-                        if self.is_fullscreen() {
+                        if self.sidebar_floats() {
                             self.overlays.dir_popup = DirectoryPopup::Hidden;
                         } else if let Some(wb) =
                             self.app.workbench_mut().set_docked_directory_open(false)
@@ -201,7 +201,7 @@ impl WindowShell {
                             self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
                         }
                     } else if open == Some(true) || mode.is_some() {
-                        if self.is_fullscreen() {
+                        if self.sidebar_floats() {
                             self.overlays.dir_popup = DirectoryPopup::Manual;
                             self.wake_cursor(cx);
                         } else if let Some(wb) =

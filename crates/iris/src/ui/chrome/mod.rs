@@ -630,13 +630,13 @@ impl WindowShell {
         if !shell.shows_sidebar_entries() || shell.sidebar_entries_at_top() {
             return false;
         }
-        let floating = self.is_fullscreen();
+        let floating = self.sidebar_floats();
         let side = self.settings().directory_side;
         let width = self.effective_sidebar_width_for(viewport_w, floating);
         let needs_controls_header = super::sidebar::sidebar_needs_window_controls_header(
             platform::IS_MACOS,
             self.windowed_titlebar_hidden(),
-            floating,
+            self.is_fullscreen(),
             side,
         );
         !super::sidebar::can_merge_entries_into_controls_header(
@@ -659,9 +659,9 @@ impl WindowShell {
         if !self.has_sidebar_bottom_entries(vp_w, t) || self.sidebar_bottom_entries_pinned() {
             return false;
         }
-        let floating = self.is_fullscreen();
+        let floating = self.sidebar_floats();
         let sidebar_w = self.effective_sidebar_width_for(vp_w, floating);
-        let sidebar_bottom_inset = if floating && self.chrome.chrome_visible {
+        let sidebar_bottom_inset = if self.is_fullscreen() && self.chrome.chrome_visible {
             let pres = self.shell_presentation();
             if pres.dock_floating {
                 self.effective_dock_height(t) + pres.floating_dock.margin_bottom
@@ -716,8 +716,8 @@ impl WindowShell {
             return false;
         }
         let sidebar_w =
-            self.effective_sidebar_width_for(f32::from(viewport.width), self.is_fullscreen());
-        let excluded_sidebar_w = if self.is_fullscreen() {
+            self.effective_sidebar_width_for(f32::from(viewport.width), self.sidebar_floats());
+        let excluded_sidebar_w = if self.sidebar_floats() {
             if self.overlays.dir_popup.is_open() {
                 sidebar_w
             } else {

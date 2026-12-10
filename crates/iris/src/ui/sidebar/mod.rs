@@ -419,10 +419,11 @@ pub(in crate::ui) fn render_sidebar(
     // An exclusive plugin preset owns the sidebar: no tab strip, no plugin manager bar.
     let exclusive = m.app.exclusive_sidebar_plugin().is_some();
     let strip_h = f32::from(t.titlebar_h).max(f32::from(t.control_h_sm) + 6.);
+    // A drawer in a window (not fullscreen) still sits under the window controls.
     let needs_controls_header = sidebar_needs_window_controls_header(
         platform::IS_MACOS,
         m.windowed_titlebar_hidden(),
-        floating,
+        m.is_fullscreen(),
         side,
     );
     let merge_entries_into_crown = can_merge_entries_into_controls_header(

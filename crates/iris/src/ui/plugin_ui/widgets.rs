@@ -782,7 +782,7 @@ pub(super) fn render_widget_node(
                     let m = model.read(cx);
                     let sb_w = m.effective_sidebar_width_for(
                         f32::from(window.viewport_size().width),
-                        m.is_fullscreen(),
+                        m.sidebar_floats(),
                     );
                     (*window, (sb_w - 64.0).clamp(140.0, 256.0))
                 }

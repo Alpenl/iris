@@ -309,7 +309,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        if self.is_fullscreen() {
+        if self.sidebar_floats() {
             if self.overlays.dir_popup.is_open() {
                 self.overlays.dir_popup = DirectoryPopup::Hidden;
                 self.catalog_ui.sidebar_kb_active = false;
@@ -356,7 +356,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        if self.is_fullscreen() {
+        if self.sidebar_floats() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
         } else if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {

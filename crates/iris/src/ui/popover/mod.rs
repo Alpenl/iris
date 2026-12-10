@@ -559,7 +559,8 @@ pub(super) fn render_popover(
     let win_sz = window.viewport_size();
     let vw = f32::from(win_sz.width);
     let vh = f32::from(win_sz.height);
-    let docked_sidebar_w = (!fullscreen && m.settings().directory_open)
+    let docked_sidebar_w = m
+        .docked_sidebar_open()
         .then(|| m.effective_sidebar_width_for(vw, false));
     let dir_side = m.settings().directory_side;
     let pop_w = base_pop_w.min((vw - 16.).max(140.));

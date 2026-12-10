@@ -70,4 +70,5 @@ pub use workbench::{
     compute_auto_sidebar_width, compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
     constrain_aspect_resize_rect, effective_video_display_size, fit_video_viewport_size,
     initial_window_size, initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
+    sidebar_floats_at,
 };
