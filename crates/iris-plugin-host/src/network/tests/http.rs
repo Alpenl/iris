@@ -613,3 +613,167 @@ fn keep_alive_pool_drops_direct_socket_without_peer_addr() {
     server.join().unwrap();
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+#[test]
+fn keep_alive_pool_does_not_reuse_stale_socket_for_non_idempotent_post() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/sync", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    let thread = std::thread::spawn(move || {
+        // Conn 1: serves initial GET with HTTP/1.1 keep-alive, then monitors for any
+        // reused request on the same socket and drops without replying if reused.
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let req1 = headers(&mut s1);
+        assert!(req1.starts_with("GET /sync "));
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n#1")
+            .unwrap();
+        let watcher = std::thread::spawn(move || {
+            let mut probe = [0u8; 1];
+            let _ = s1.read(&mut probe);
+            drop(s1);
+        });
+
+        // Conn 2: non-idempotent POST must dial a fresh socket instead of risking stale Conn 1.
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let req2 = headers(&mut s2);
+        assert!(req2.starts_with("POST /sync "));
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        drop(s2);
+        watcher.join().unwrap();
+    });
+
+    let (grant, executor, origin, ledger) = setup(&url);
+
+    let r1 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r1), &ledger), b"#1");
+
+    let post_task = Task::HttpStart {
+        method: "POST".into(),
+        url: url.clone(),
+        headers: Vec::new(),
+        body_handle: None,
+        stream_body: false,
+        follow_redirects: false,
+        timeout_ms: Some(2000),
+        origin_grant: Some(origin),
+    };
+    let r2 = execute(&executor, post_task, &ledger).unwrap();
+    assert_eq!(r2.value["status"], 200);
+    assert_eq!(read_all(&executor, handle(&r2), &ledger), b"ok");
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    grant.revoke();
+    executor.stop();
+    drop(grant);
+    thread.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn control_http_handle_survives_media_advance_and_closes_on_context_change() {
+    let (url, _rx, server) = server(vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nsync",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndrop",
+    ]);
+    let ledger = Ledger::default();
+    let grant = NetworkGrant::new(
+        "http-tests".into(),
+        BTreeSet::from([Capability::NetHttp]),
+        NetworkDeclaration::default(),
+        &ledger,
+    )
+    .unwrap();
+    let origin = grant
+        .confirm_origin(&url, TransportKind::Http, &["127.0.0.1".parse().unwrap()])
+        .unwrap();
+    let executor =
+        NetworkExecutor::new_control(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
+
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_context = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+    let ctx_for = |generation| TaskContext {
+        instance_id: Id(1),
+        window: Some(Id(1)),
+        owner: "http-tests".into(),
+        role: Role::Control,
+        generation,
+        cancel: HttpCancel::default(),
+        ledger: ledger.clone(),
+    };
+
+    executor.generation_changed(gen0);
+    let opened = run(executor
+        .prepare(
+            start(&url, origin, false, false),
+            &BTreeMap::new(),
+            ctx_for(gen0),
+        )
+        .unwrap())
+    .unwrap();
+    let h1 = handle(&opened);
+    drop(opened);
+
+    // Media-only advance keeps Control HTTP handles alive and readable at the new generation.
+    executor.generation_changed(gen_next_media);
+    let read = run(executor
+        .prepare(
+            Task::HttpRead {
+                handle: h1,
+                len: 16,
+            },
+            &BTreeMap::new(),
+            ctx_for(gen_next_media),
+        )
+        .unwrap())
+    .unwrap();
+    assert_eq!(read.blob.unwrap().bytes, b"sync");
+    executor.close(h1.0).unwrap();
+
+    // Context advance closes and rejects open Control HTTP handles.
+    let opened2 = run(executor
+        .prepare(
+            start(&url, origin, false, false),
+            &BTreeMap::new(),
+            ctx_for(gen_next_media),
+        )
+        .unwrap())
+    .unwrap();
+    let h2 = handle(&opened2);
+    drop(opened2);
+    executor.generation_changed(gen_next_context);
+    assert!(matches!(
+        executor.prepare(
+            Task::HttpRead {
+                handle: h2,
+                len: 16,
+            },
+            &BTreeMap::new(),
+            ctx_for(gen_next_context),
+        ),
+        Err(ErrorCode::StaleHandle)
+    ));
+
+    executor.stop();
+    drop(grant);
+    server.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}

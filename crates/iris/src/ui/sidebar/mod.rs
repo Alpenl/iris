@@ -9,7 +9,8 @@ mod queue;
 mod sources;
 
 pub(in crate::ui) use entries::{
-    can_merge_entries_into_controls_header, sidebar_entries_bar_height,
+    can_merge_entries_into_controls_header, sidebar_bottom_entries_pinned,
+    sidebar_entries_bar_height,
 };
 
 use gpui::{
@@ -25,7 +26,7 @@ use iris_core::settings::Side;
 
 use self::entries::{
     SidebarEntriesPosition, render_minimal_controls_crown, render_sidebar_entries,
-    resolve_sidebar_entries_position,
+    resolve_sidebar_entries_position, should_show_sidebar_bottom_entries,
 };
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
@@ -515,10 +516,14 @@ pub(in crate::ui) fn render_sidebar(
         SidebarMode::Sources => None,
     };
 
+    let pres = m.shell_presentation();
+    let pin_bottom_entries =
+        sidebar_bottom_entries_pinned(pres.docked_titlebar, &m.settings().active_preset);
     let top_entries = if !merge_entries_into_crown && entries_pos == SidebarEntriesPosition::Top {
         Some(render_sidebar_entries(
             model,
             true,
+            false,
             floating,
             width,
             scrollbar_right_inset,
@@ -527,11 +532,25 @@ pub(in crate::ui) fn render_sidebar(
     } else {
         None
     };
-    let show_bottom_entries = !merge_entries_into_crown
-        && entries_pos == SidebarEntriesPosition::Bottom
-        && (m.chrome.sidebar_bottom_hover || m.sidebar_bottom_held_by_popover());
-    let bottom_entries = show_bottom_entries
-        .then(|| render_sidebar_entries(model, false, floating, width, scrollbar_right_inset, cx));
+    let show_bottom_entries = should_show_sidebar_bottom_entries(
+        merge_entries_into_crown,
+        entries_pos,
+        pres.docked_titlebar,
+        &m.settings().active_preset,
+        m.chrome.sidebar_bottom_hover,
+        m.sidebar_bottom_held_by_popover(),
+    );
+    let bottom_entries = show_bottom_entries.then(|| {
+        render_sidebar_entries(
+            model,
+            false,
+            pin_bottom_entries,
+            floating,
+            width,
+            scrollbar_right_inset,
+            cx,
+        )
+    });
 
     let body = match mode {
         SidebarMode::Files => {

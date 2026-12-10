@@ -774,6 +774,7 @@ pub(super) fn render_image(
         .when_some(resolved_w, |d, w| d.w(px(w)).max_w_full())
         .when(resolved_w.is_none(), |d| d.w_full())
         .h(px(resolved_h))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()

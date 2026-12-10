@@ -373,6 +373,7 @@ impl WindowShell {
                 let sidebar_entries_visible = self.sidebar_is_visible()
                     && shell.shows_sidebar_entries()
                     && (!has_bottom_entries
+                        || self.sidebar_bottom_entries_pinned()
                         || self.chrome.sidebar_bottom_hover
                         || self.sidebar_bottom_held_by_popover());
                 let bounds_app_menu = if self.overlays.is_app_menu_from_sidebar() {
