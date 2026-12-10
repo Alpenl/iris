@@ -160,7 +160,10 @@ impl WebDav {
             };
             if !self.servers.iter().any(|c| c == &job.conn) {
                 job.cancel(host);
-                return Ok(browse::error(request, "连接配置已更改，请重新加载"));
+                return Ok(browse::error(
+                    request,
+                    "这个位置的设置刚改过。重新打开它就能看到新的内容。",
+                ));
             }
             return Ok(match job.complete(result, host) {
                 Ok(browse::Progress::Pending { commands, next_op }) => {
@@ -206,7 +209,10 @@ impl WebDav {
             }
             if !self.servers.iter().any(|c| c == &job.conn) {
                 job.cancel(host);
-                return Ok(browse::error(request_id, "连接配置已更改，请重新加载"));
+                return Ok(browse::error(
+                    request_id,
+                    "这个位置的设置刚改过。重新打开它就能看到新的内容。",
+                ));
             }
             return Ok(
                 match job
@@ -233,11 +239,13 @@ impl WebDav {
             return Ok(match event {
                 HostEvent::SourceBrowse { request_id, .. }
                 | HostEvent::SourceResolve { request_id, .. } => {
-                    browse::error(request_id, "正在恢复 WebDAV 配置，请稍后重试")
+                    browse::error(request_id, "WebDAV 的设置还在读取。稍等几秒再试。")
                 }
                 HostEvent::Command { .. }
                 | HostEvent::SourceManage { .. }
-                | HostEvent::ModalSubmit { .. } => modal::toast("正在恢复 WebDAV 配置，请稍后重试"),
+                | HostEvent::ModalSubmit { .. } => {
+                    modal::toast("WebDAV 的设置还在读取。稍等几秒再试。")
+                }
                 _ => Vec::new(),
             });
         }
@@ -250,7 +258,7 @@ impl WebDav {
             }
             HostEvent::SourceManage { source_id, action } => {
                 let Some(conn) = self.servers.iter().find(|c| c.id == source_id) else {
-                    return Ok(modal::toast("未找到该 WebDAV 连接"));
+                    return Ok(modal::toast("找不到这个 WebDAV 位置，它可能已经被移除了。"));
                 };
                 match action {
                     SourceManageAction::Configure => {
@@ -354,7 +362,10 @@ impl WebDav {
             return browse::failure(request, ErrorCode::Backpressure);
         }
         let Some(conn) = self.servers.iter().find(|c| c.id == source) else {
-            return browse::error(request, "连接已被移除");
+            return browse::error(
+                request,
+                "这个 WebDAV 位置已经被移除了。需要的话重新添加一次。",
+            );
         };
         match browse::Job::start(request, conn.clone(), intent, state.cache.as_ref(), host) {
             Ok((job, op)) => {

@@ -94,7 +94,7 @@ impl WebDav {
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
         if self.config_owner.is_some() {
-            return modal::toast("另一项连接配置正在保存，请稍后重试");
+            return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }
         let mut validated = match modal::validate_modal_submit(
             &self.servers,
@@ -113,7 +113,7 @@ impl WebDav {
             let mut entropy = [0; 16];
             if let Err(e) = host.random(&mut entropy) {
                 return modal::toast(format!(
-                    "无法生成凭据版本：{}",
+                    "密码没能保存（{}），设置没有改动。稍后再点一次保存。",
                     iris_plugin_sdk::error_message(e)
                 ));
             }
@@ -131,7 +131,7 @@ impl WebDav {
         // Validate size before any credential mutation.
         let encoded = serde_json::to_string(&servers).unwrap();
         if decode_servers(Some(&encoded)).is_err() {
-            return modal::toast("连接配置超出存储限制");
+            return modal::toast("WebDAV 设置太多，存不下了。先移除不用的位置再保存。");
         }
         let (phase, operation) = if let Some(key) = &new_key {
             (
@@ -164,7 +164,7 @@ impl WebDav {
                 Vec::new()
             }
             Err(e) => modal::toast(format!(
-                "配置尚未保存：{}",
+                "设置还没保存（{}）。稍后再点一次保存。",
                 iris_plugin_sdk::error_message(e)
             )),
         }
@@ -177,7 +177,7 @@ impl WebDav {
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
         if self.config_owner.is_some() {
-            return modal::toast("连接配置正在保存，请稍后重试");
+            return modal::toast("设置正在保存。等它保存完再移除。");
         }
         let Some(conn) = self.servers.iter().find(|c| c.id == source) else {
             return Vec::new();
@@ -215,7 +215,7 @@ impl WebDav {
                 Vec::new()
             }
             Err(e) => modal::toast(format!(
-                "连接尚未移除：{}",
+                "位置还没移除（{}）。稍后再试一次。",
                 iris_plugin_sdk::error_message(e)
             )),
         }
@@ -235,13 +235,17 @@ impl WebDav {
         if !completed::<StoreWrite>(result).is_ok_and(|v| v.stored) {
             if matches!(tx.phase, Phase::Secret) {
                 Transaction::cleanup(tx.new_key, host);
-                return Ok(modal::toast("凭据未能保存，请稍后重试"));
+                return Ok(modal::toast(
+                    "密码没能存进系统钥匙串，设置没有改动。稍后再点一次保存。",
+                ));
             }
             // A failed StateWrite has no commit receipt. Keep both versions: a
             // cancelled atomic write may already be durable. Reload to reconcile.
             self.loaded = false;
             let _ = self.reload(Some(window), host);
-            return Ok(modal::toast("保存未确认，正在重新读取配置；原凭据仍保留"));
+            return Ok(modal::toast(
+                "没收到保存成功的确认，正在重新读取设置，原来的密码还在。读完后看一下改动有没有生效。",
+            ));
         }
         match tx.phase {
             Phase::Secret => {
@@ -259,7 +263,7 @@ impl WebDav {
                     Err(e) => {
                         Transaction::cleanup(tx.new_key, host);
                         return Ok(modal::toast(format!(
-                            "新配置尚未保存：{}",
+                            "新设置还没保存（{}），原来的设置没变。稍后再点一次保存。",
                             iris_plugin_sdk::error_message(e)
                         )));
                     }
@@ -296,7 +300,7 @@ impl WebDav {
                     }
                     commands.push(ui::close_modal(Some(id)));
                 }
-                commands.extend(modal::toast("WebDAV 配置已保存"));
+                commands.extend(modal::toast("已保存 WebDAV 位置"));
                 Ok(commands)
             }
         }
