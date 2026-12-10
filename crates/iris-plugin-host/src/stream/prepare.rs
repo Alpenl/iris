@@ -41,6 +41,7 @@ pub(crate) struct Preparation {
     pub ledger: Ledger,
     pub generation: Generation,
     pub guest: Option<GuestFactory>,
+    pub io: Option<IoPool>,
 }
 #[derive(Clone)]
 pub struct AttachmentView {
@@ -178,6 +179,8 @@ impl Preparation {
         } else {
             None
         };
+        let io = self.io.clone();
+        let owner = self.network.owner().to_owned();
         let factory = RemoteFactory::new(self.network.clone(), self.ledger)?;
         let bound = BoundRelay::bind()?;
         let session = StreamSession::new(
@@ -201,144 +204,231 @@ impl Preparation {
         };
         let mut is_live = spec.is_live;
         let mut photo: Option<Box<Photo>> = None;
-        match &spec.source {
-            StreamSource::DirectHttp {
-                primary,
-                fallback_urls,
-                identity,
-            } => {
-                let proof = identity
-                    .as_ref()
-                    .map(|i| Ok::<_, ErrorCode>((i, blob(i.hashes)?)))
-                    .transpose()?;
-                let reader = factory.direct(primary, fallback_urls, proof)?;
-                let probe_limit = if kind == Kind::Photo {
-                    PHOTO_PROBE_LIMIT
-                } else {
-                    ADAPTIVE_PROBE_LIMIT
-                };
-                let (prefix, eof) =
-                    probe_prefix_eof(&reader, probe_limit, cancel).inspect_err(|err| {
-                        log::warn!("plugin primary stream probe failed: {err:?}");
-                    })?;
-                let sniff = &prefix[..prefix.len().min(ADAPTIVE_PROBE_LIMIT)];
-                let sniff_eof = eof && prefix.len() <= ADAPTIVE_PROBE_LIMIT;
-                if adaptive(sniff) {
-                    if identity.is_some() || !fallback_urls.is_empty() {
+
+        // Dispatch attachment preparation (audio tracks + subtitles) onto free
+        // Stream-lane workers so their upstream probes overlap with the primary
+        // stream probe instead of adding serial RTTs.
+        let default_audio_idx = spec
+            .audio_tracks
+            .iter()
+            .position(|a| a.default)
+            .unwrap_or(0);
+        let attachment_specs: Vec<(bool, bool, Attachment)> = spec
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (true, i == default_audio_idx, a.clone()))
+            .chain(spec.subtitles.iter().map(|s| (false, false, s.clone())))
+            .collect();
+        let total_attachments = attachment_specs.len();
+        let mut attachment_results: Vec<Option<PreparedAttachment>> =
+            (0..total_attachments).map(|_| None).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut in_flight_attachments = 0usize;
+        let mut inline_attachments: Vec<(usize, bool, bool, Attachment)> = Vec::new();
+        for (idx, (audio, stash_stream, attachment)) in attachment_specs.iter().cloned().enumerate()
+        {
+            if let Some(pool) = &io {
+                let factory_c = factory.clone();
+                let cancel_c = cancel.clone();
+                let session_cancel_c = session.cancellation().clone();
+                let tx_c = tx.clone();
+                let att_c = attachment.clone();
+                let job = Box::new(move || {
+                    let res = prepare_attachment(
+                        &factory_c,
+                        audio,
+                        stash_stream,
+                        &att_c,
+                        &cancel_c,
+                        &session_cancel_c,
+                    );
+                    let _ = tx_c.send((idx, res));
+                });
+                if pool.try_submit_immediate(Role::Stream, &owner, job).is_ok() {
+                    in_flight_attachments += 1;
+                    continue;
+                }
+            }
+            inline_attachments.push((idx, audio, stash_stream, attachment));
+        }
+        drop(tx);
+
+        let primary_result: Result<(), ErrorCode> = (|| {
+            match &spec.source {
+                StreamSource::DirectHttp {
+                    primary,
+                    fallback_urls,
+                    identity,
+                } => {
+                    let proof = identity
+                        .as_ref()
+                        .map(|i| Ok::<_, ErrorCode>((i, blob(i.hashes)?)))
+                        .transpose()?;
+                    let (reader, prefix, eof): (Arc<dyn Reader>, Vec<u8>, bool) =
+                        if kind != Kind::Photo && proof.is_none() && fallback_urls.is_empty() {
+                            let remote = factory.reader(primary, None)?;
+                            let (prefix, eof) = remote
+                                .probe_and_stash(ADAPTIVE_PROBE_LIMIT, session.cancellation())
+                                .inspect_err(|err| {
+                                    log::warn!("plugin primary stream probe failed: {err:?}");
+                                })?;
+                            (remote, prefix, eof)
+                        } else {
+                            let reader = factory.direct(primary, fallback_urls, proof)?;
+                            let probe_limit = if kind == Kind::Photo {
+                                PHOTO_PROBE_LIMIT
+                            } else {
+                                ADAPTIVE_PROBE_LIMIT
+                            };
+                            let (prefix, eof) = probe_prefix_eof(&reader, probe_limit, cancel)
+                                .inspect_err(|err| {
+                                    log::warn!("plugin primary stream probe failed: {err:?}");
+                                })?;
+                            (reader, prefix, eof)
+                        };
+                    let sniff = &prefix[..prefix.len().min(ADAPTIVE_PROBE_LIMIT)];
+                    let sniff_eof = eof && prefix.len() <= ADAPTIVE_PROBE_LIMIT;
+                    if adaptive(sniff) {
+                        if identity.is_some() || !fallback_urls.is_empty() {
+                            return Err(ErrorCode::Unsupported);
+                        }
+                        let document = remote_manifest::convert(&factory, primary, cancel)?;
+                        session.commit(session.prepare_manifest(
+                            Id(0),
+                            document.format,
+                            &document.bytes,
+                        )?)?;
+                        is_live = document.live;
+                        remote_manifest::live::attach(&session, primary.clone(), &document)?;
+                    } else if !sniff_eof && adaptive_undecided(sniff) {
                         return Err(ErrorCode::Unsupported);
+                    } else {
+                        if kind == Kind::Photo {
+                            let hint = spec
+                                .title
+                                .as_deref()
+                                .filter(|t| !t.is_empty())
+                                .or(Some(primary.url.as_str()));
+                            photo = Some(Box::new(iris_core::photo::probe_bytes(&prefix, hint)));
+                        }
+                        session.commit(session.prepare_reader(reader)?)?;
                     }
-                    let document = remote_manifest::convert(&factory, primary, cancel)?;
-                    session.commit(session.prepare_manifest(
-                        Id(0),
-                        document.format,
-                        &document.bytes,
-                    )?)?;
-                    is_live = document.live;
-                    remote_manifest::live::attach(&session, primary.clone(), &document)?;
-                } else if !sniff_eof && adaptive_undecided(sniff) {
-                    return Err(ErrorCode::Unsupported);
-                } else {
+                }
+                StreamSource::RandomAccess {
+                    resource_id, size, ..
+                } => {
+                    let reader = store
+                        .as_ref()
+                        .ok_or(ErrorCode::BadState)?
+                        .reader(resource_id.clone(), size.map(|n| n.0))?;
+                    // RandomAccess is an opaque byte representation, not an escape
+                    // hatch for raw playlists. Adaptive output uses VirtualManifest.
+                    ensure_non_adaptive_prefix(&reader, cancel)?;
                     if kind == Kind::Photo {
-                        let hint = spec
-                            .title
-                            .as_deref()
-                            .filter(|t| !t.is_empty())
-                            .or(Some(primary.url.as_str()));
-                        photo = Some(Box::new(iris_core::photo::probe_bytes(&prefix, hint)));
+                        match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
+                            Ok((bytes, _)) => {
+                                photo = Some(Box::new(iris_core::photo::probe_bytes(
+                                    &bytes,
+                                    spec.title.as_deref().filter(|t| !t.is_empty()),
+                                )));
+                            }
+                            Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
+                            Err(err) => {
+                                log::warn!(
+                                    "plugin random-access photo header probe failed: {err:?}"
+                                );
+                            }
+                        }
                     }
                     session.commit(session.prepare_reader(reader)?)?;
                 }
-            }
-            StreamSource::RandomAccess {
-                resource_id, size, ..
-            } => {
-                let reader = store
-                    .as_ref()
-                    .ok_or(ErrorCode::BadState)?
-                    .reader(resource_id.clone(), size.map(|n| n.0))?;
-                // RandomAccess is an opaque byte representation, not an escape
-                // hatch for raw playlists. Adaptive output uses VirtualManifest.
-                ensure_non_adaptive_prefix(&reader, cancel)?;
-                if kind == Kind::Photo {
-                    match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
-                        Ok((bytes, _)) => {
-                            photo = Some(Box::new(iris_core::photo::probe_bytes(
-                                &bytes,
-                                spec.title.as_deref().filter(|t| !t.is_empty()),
-                            )));
-                        }
-                        Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
-                        Err(err) => {
-                            log::warn!("plugin random-access photo header probe failed: {err:?}");
-                        }
-                    }
+                StreamSource::VirtualManifest {
+                    format, document, ..
+                } => {
+                    session.enable_guest_manifest_updates();
+                    session.commit(session.prepare_manifest(
+                        Id(0),
+                        *format,
+                        &blob(*document)?.bytes,
+                    )?)?;
                 }
-                session.commit(session.prepare_reader(reader)?)?;
             }
-            StreamSource::VirtualManifest {
-                format, document, ..
-            } => {
-                session.enable_guest_manifest_updates();
-                session.commit(session.prepare_manifest(
-                    Id(0),
-                    *format,
-                    &blob(*document)?.bytes,
-                )?)?;
+            Ok(())
+        })();
+
+        if let Err(err) = primary_result {
+            session.cancel();
+            for _ in 0..in_flight_attachments {
+                let _ = rx.recv();
+            }
+            return Err(err);
+        }
+
+        for (idx, audio, stash_stream, attachment) in inline_attachments {
+            if cancel.is_cancelled() {
+                session.cancel();
+                for _ in 0..in_flight_attachments {
+                    let _ = rx.recv();
+                }
+                return Err(ErrorCode::Cancelled);
+            }
+            attachment_results[idx] = Some(prepare_attachment(
+                &factory,
+                audio,
+                stash_stream,
+                &attachment,
+                cancel,
+                session.cancellation(),
+            ));
+        }
+
+        for _ in 0..in_flight_attachments {
+            match rx.recv() {
+                Ok((idx, res)) => attachment_results[idx] = Some(res),
+                Err(_) => break,
             }
         }
+
         let mut attachments = Vec::new();
-        for (audio, list) in [(true, &spec.audio_tracks), (false, &spec.subtitles)] {
-            for attachment in list {
-                if cancel.is_cancelled() {
+        for ((audio, _, attachment), prepared) in
+            attachment_specs.into_iter().zip(attachment_results)
+        {
+            if cancel.is_cancelled() {
+                session.cancel();
+                return Err(ErrorCode::Cancelled);
+            }
+            let route_id = format!("{}_{}", if audio { "audio" } else { "sub" }, attachment.id);
+            let prepared = prepared.unwrap_or(Err(ErrorCode::Cancelled));
+            let (reader, extension) = match prepared {
+                Ok(pair) => pair,
+                Err(ErrorCode::Cancelled) => {
+                    session.cancel();
                     return Err(ErrorCode::Cancelled);
                 }
-                let route_id = format!("{}_{}", if audio { "audio" } else { "sub" }, attachment.id);
-                let prepared: Result<(Arc<dyn Reader>, &str), ErrorCode> = if audio {
-                    match factory.reader(&attachment.resource, None) {
-                        Ok(reader) => match ensure_non_adaptive_prefix(&reader, cancel) {
-                            Ok(()) => Ok((reader, "bin")),
-                            Err(ErrorCode::Unsupported) => return Err(ErrorCode::Unsupported),
-                            Err(err) => Err(err),
-                        },
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    match factory.fetch(&attachment.resource, cancel, 10 << 20) {
-                        Ok(fetched) => match subtitle_format(&fetched.bytes) {
-                            Ok(extension) => MemoryReader::new(
-                                fetched.bytes.clone(),
-                                factory.owner(),
-                                factory.ledger(),
-                            )
-                            .map(|reader| (Arc::new(reader) as Arc<dyn Reader>, extension)),
-                            Err(err) => Err(err),
-                        },
-                        Err(err) => Err(err),
-                    }
-                };
-                let (reader, extension) = match prepared {
-                    Ok(pair) => pair,
-                    Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
-                    Err(err) => {
-                        log::warn!(
-                            "skipping failed plugin {} attachment '{}' ({}): {err:?}",
-                            if audio { "audio" } else { "subtitle" },
-                            attachment.id,
-                            attachment.label
-                        );
-                        continue;
-                    }
-                };
-                let url = session.add_attachment(&route_id, extension, reader)?;
-                attachments.push(AttachmentView {
-                    id: attachment.id.clone(),
-                    url,
-                    label: attachment.label.clone(),
-                    lang: attachment.lang.clone(),
-                    default: attachment.default,
-                    audio,
-                });
-            }
+                Err(ErrorCode::Unsupported) if audio => {
+                    session.cancel();
+                    return Err(ErrorCode::Unsupported);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "skipping failed plugin {} attachment '{}' ({}): {err:?}",
+                        if audio { "audio" } else { "subtitle" },
+                        attachment.id,
+                        attachment.label
+                    );
+                    continue;
+                }
+            };
+            let url = session.add_attachment(&route_id, extension, reader)?;
+            attachments.push(AttachmentView {
+                id: attachment.id,
+                url,
+                label: attachment.label,
+                lang: attachment.lang,
+                default: attachment.default,
+                audio,
+            });
         }
         if !spec.audio_tracks.is_empty()
             && !attachments.iter().any(|t| t.audio && t.default)
@@ -371,6 +461,38 @@ impl Preparation {
 }
 pub(crate) const ADAPTIVE_PROBE_LIMIT: usize = 4096;
 pub(crate) const PHOTO_PROBE_LIMIT: usize = 512 * 1024;
+
+type PreparedAttachment = Result<(Arc<dyn Reader>, &'static str), ErrorCode>;
+
+fn prepare_attachment(
+    factory: &RemoteFactory,
+    audio: bool,
+    stash_stream: bool,
+    attachment: &Attachment,
+    cancel: &HttpCancel,
+    session_cancel: &HttpCancel,
+) -> PreparedAttachment {
+    if cancel.is_cancelled() || session_cancel.is_cancelled() {
+        return Err(ErrorCode::Cancelled);
+    }
+    if audio {
+        let reader = factory.reader(&attachment.resource, None)?;
+        if stash_stream {
+            let (prefix, eof) = reader.probe_and_stash(ADAPTIVE_PROBE_LIMIT, session_cancel)?;
+            if adaptive(&prefix) || (!eof && adaptive_undecided(&prefix)) {
+                return Err(ErrorCode::Unsupported);
+            }
+        } else {
+            ensure_non_adaptive_prefix(&reader, cancel)?;
+        }
+        Ok((reader, "bin"))
+    } else {
+        let fetched = factory.fetch(&attachment.resource, cancel, 10 << 20)?;
+        let extension = subtitle_format(&fetched.bytes)?;
+        let reader = MemoryReader::new(fetched.bytes.clone(), factory.owner(), factory.ledger())?;
+        Ok((Arc::new(reader) as Arc<dyn Reader>, extension))
+    }
+}
 #[cfg(test)]
 pub(crate) fn probe_prefix<R: Reader + ?Sized>(
     reader: &Arc<R>,

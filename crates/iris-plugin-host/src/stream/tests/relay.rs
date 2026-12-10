@@ -536,6 +536,7 @@ fn relay_and_prepare_reject_whitespace_padded_adaptive_manifests_at_64_and_4096_
         ledger: ledger.clone(),
         generation: Generation::default(),
         guest: None,
+        io: None,
     }
     .prepare(
         &bad_direct,
@@ -577,6 +578,7 @@ fn relay_and_prepare_reject_whitespace_padded_adaptive_manifests_at_64_and_4096_
         ledger: ledger.clone(),
         generation: Generation::default(),
         guest: None,
+        io: None,
     }
     .prepare(
         &bad_audio,

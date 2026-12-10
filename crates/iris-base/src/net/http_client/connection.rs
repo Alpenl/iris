@@ -343,6 +343,54 @@ pub enum Transport {
 }
 
 impl Transport {
+    pub fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => &s.tcp,
+            Self::Tls(s) => &s.sock.tcp,
+        }
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp_stream().peer_addr()
+    }
+
+    /// Non-blocking liveness probe before reusing an idle keep-alive socket.
+    /// Rejects closed sockets, unexpected buffered plaintext, and socket errors,
+    /// while cleanly consuming TLS 1.3 post-handshake messages (e.g. NewSessionTicket).
+    pub fn is_idle_reusable(&mut self) -> bool {
+        match self {
+            Self::Plain(sock) => {
+                if sock.tcp.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                let mut byte = [0u8; 1];
+                let alive = matches!(
+                    sock.tcp.peek(&mut byte),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock
+                );
+                if alive && sock.tcp.set_nonblocking(false).is_err() {
+                    return false;
+                }
+                alive
+            }
+            Self::Tls(tls) => {
+                tls.sock.deadline = None;
+                if tls.sock.tcp.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                let mut byte = [0u8; 1];
+                let alive = matches!(
+                    tls.read(&mut byte),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock
+                );
+                if alive && tls.sock.tcp.set_nonblocking(false).is_err() {
+                    return false;
+                }
+                alive
+            }
+        }
+    }
+
     pub fn set_body_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         let socket = match self {
             Self::Plain(s) => s,

@@ -6,21 +6,152 @@ use crate::url_resolver::{
 };
 use iris_api::v2::{Capability, ErrorCode, Id, NetworkDeclaration};
 use iris_base::net::http_client::{
-    HttpCancel, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
+    HttpCancel, Transport, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
+    proxy::ProxyRouteKey,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 use url::{Host, Url};
 
 pub(super) const MAX_CONFIRMED_ORIGINS: usize = 64;
+const MAX_IDLE_CONNS_TOTAL: usize = 8;
+const MAX_IDLE_CONNS_PER_KEY: usize = 4;
+const MAX_BOUNDED_RANGE_ORIGINS: usize = 32;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PoolKey {
+    origin: Origin,
+    confirmed_origin: Option<u64>,
+    proxy: ProxyRouteKey,
+}
+
+struct IdleConn {
+    transport: Transport,
+    peer_addr: Option<SocketAddr>,
+    idle_since: Instant,
+}
+
+#[derive(Default)]
+struct KeepAlivePool {
+    buckets: BTreeMap<PoolKey, VecDeque<IdleConn>>,
+    total: usize,
+}
+
+impl KeepAlivePool {
+    fn prune_expired(&mut self, now: Instant) {
+        let mut removed = 0usize;
+        self.buckets.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if now.saturating_duration_since(front.idle_since) >= IDLE_CONN_TTL {
+                    q.pop_front();
+                    removed += 1;
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+        self.total = self.total.saturating_sub(removed);
+    }
+
+    fn take(
+        &mut self,
+        key: &PoolKey,
+        check_peer: impl Fn(SocketAddr) -> bool,
+    ) -> Option<Transport> {
+        self.prune_expired(Instant::now());
+        let mut chosen = None;
+        let remove_bucket = if let Some(q) = self.buckets.get_mut(key) {
+            while let Some(mut conn) = q.pop_back() {
+                self.total = self.total.saturating_sub(1);
+                if conn.peer_addr.is_some_and(|addr| !check_peer(addr)) {
+                    continue;
+                }
+                if !conn.transport.is_idle_reusable() {
+                    continue;
+                }
+                chosen = Some(conn.transport);
+                break;
+            }
+            q.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.buckets.remove(key);
+        }
+        chosen
+    }
+
+    fn put(&mut self, key: PoolKey, transport: Transport, peer_addr: Option<SocketAddr>) {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some(q) = self.buckets.get_mut(&key)
+            && q.len() >= MAX_IDLE_CONNS_PER_KEY
+            && q.pop_front().is_some()
+        {
+            self.total = self.total.saturating_sub(1);
+        }
+        while self.total >= MAX_IDLE_CONNS_TOTAL {
+            let oldest_key = self
+                .buckets
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|c| (c.idle_since, k.clone())))
+                .min_by_key(|(ts, _)| *ts)
+                .map(|(_, k)| k);
+            let Some(oldest_key) = oldest_key else {
+                self.total = 0;
+                break;
+            };
+            let remove_bucket = if let Some(q) = self.buckets.get_mut(&oldest_key) {
+                if q.pop_front().is_some() {
+                    self.total = self.total.saturating_sub(1);
+                }
+                q.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.buckets.remove(&oldest_key);
+            }
+        }
+        self.buckets.entry(key).or_default().push_back(IdleConn {
+            transport,
+            peer_addr,
+            idle_since: now,
+        });
+        self.total += 1;
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.total = 0;
+    }
+
+    fn evict_origin(&mut self, origin_id: u64) {
+        let mut removed = 0usize;
+        self.buckets.retain(|k, q| {
+            if k.confirmed_origin == Some(origin_id) {
+                removed += q.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.total = self.total.saturating_sub(removed);
+    }
+}
 
 struct ConfirmedOrigin {
+    id: u64,
     origin: Origin,
     ips: BTreeSet<IpAddr>,
     active: AtomicBool,
@@ -34,6 +165,8 @@ struct Granted {
     capabilities: BTreeSet<Capability>,
     declaration: NetworkDeclaration,
     origins: Mutex<BTreeMap<u64, Arc<ConfirmedOrigin>>>,
+    pool: Mutex<KeepAlivePool>,
+    bounded_range_origins: Mutex<BTreeSet<Origin>>,
     active: AtomicBool,
     cancel: HttpCancel,
     _memory: Reservation,
@@ -59,6 +192,8 @@ impl NetworkGrant {
             capabilities,
             declaration,
             origins: Mutex::new(BTreeMap::new()),
+            pool: Mutex::new(KeepAlivePool::default()),
+            bounded_range_origins: Mutex::new(BTreeSet::new()),
             active: AtomicBool::new(true),
             cancel: HttpCancel::default(),
             _memory: memory,
@@ -100,6 +235,16 @@ impl NetworkGrant {
     pub(crate) fn revoke(&self) {
         self.0.active.store(false, Ordering::Release);
         self.0.cancel.cancel();
+        self.0
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.0
+            .bounded_range_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for origin in self
             .0
             .origins
@@ -158,18 +303,27 @@ impl NetworkGrant {
         let id = next_id()?;
         // Reconfirmation replaces the exact Origin and cancels its old pins;
         // multiple live handles cannot preserve a previously revoked address.
+        let mut evicted_ids = Vec::new();
         origins.retain(|_, old| {
             if old.origin == origin {
                 old.active.store(false, Ordering::Release);
                 old.cancel.cancel();
+                evicted_ids.push(old.id);
                 false
             } else {
                 true
             }
         });
+        if !evicted_ids.is_empty() {
+            let mut pool = self.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for old_id in evicted_ids {
+                pool.evict_origin(old_id);
+            }
+        }
         origins.insert(
             id,
             Arc::new(ConfirmedOrigin {
+                id,
                 origin,
                 ips,
                 active: AtomicBool::new(true),
@@ -512,6 +666,102 @@ impl RequestGrant {
             .as_ref()
             .is_some_and(|grant| grant.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip)))
     }
+
+    fn confirmed_origin_id_for(&self, origin: &Origin) -> Option<u64> {
+        let http_origin = origin.http_equivalent();
+        self.origin
+            .as_ref()
+            .filter(|grant| grant.origin == http_origin && grant.active.load(Ordering::Acquire))
+            .map(|grant| grant.id)
+    }
+
+    /// Checks out a live idle HTTP/1.1 keep-alive connection scoped to this plugin's
+    /// `NetworkGrant`, verified against current URL, origin, proxy, and peer-address policy.
+    pub(crate) fn checkout_pooled(
+        &self,
+        url: &Url,
+        proxy: &ProxyRouteKey,
+    ) -> Result<Option<Transport>, ErrorCode> {
+        self.check_url(url)?;
+        let origin = Origin::of(url)?;
+        let key = PoolKey {
+            confirmed_origin: self.confirmed_origin_id_for(&origin),
+            origin,
+            proxy: proxy.clone(),
+        };
+        let mut pool = self
+            .network
+            .0
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(pool.take(&key, |addr| self.check_address(url, addr).is_ok()))
+    }
+
+    /// Returns a cleanly drained HTTP/1.1 keep-alive connection to this plugin's pool.
+    /// Drops the connection if the grant or origin was revoked concurrently.
+    pub(crate) fn return_pooled(
+        &self,
+        url: &Url,
+        proxy: ProxyRouteKey,
+        transport: Transport,
+        peer_addr: Option<SocketAddr>,
+    ) {
+        if self.check_url(url).is_err() {
+            return;
+        }
+        let Ok(origin) = Origin::of(url) else {
+            return;
+        };
+        if let Some(addr) = peer_addr
+            && self.check_address(url, addr).is_err()
+        {
+            return;
+        }
+        let key = PoolKey {
+            confirmed_origin: self.confirmed_origin_id_for(&origin),
+            origin,
+            proxy,
+        };
+        let mut pool = self
+            .network
+            .0
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.check_live().is_err() {
+            return;
+        }
+        pool.put(key, transport, peer_addr);
+    }
+
+    pub(crate) fn prefers_bounded_probe(&self, url: &Url) -> bool {
+        let Ok(origin) = Origin::of(url) else {
+            return false;
+        };
+        self.network
+            .0
+            .bounded_range_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&origin)
+    }
+
+    pub(crate) fn mark_prefers_bounded_probe(&self, url: &Url) {
+        let Ok(origin) = Origin::of(url) else {
+            return;
+        };
+        let mut set = self
+            .network
+            .0
+            .bounded_range_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() >= MAX_BOUNDED_RANGE_ORIGINS && !set.contains(&origin) {
+            set.pop_first();
+        }
+        set.insert(origin);
+    }
 }
 
 impl iris_base::net::http_client::ConnectionPolicy for RequestGrant {
@@ -578,6 +828,11 @@ mod tests {
             let origin = origins.remove(&id.0).ok_or(ErrorCode::StaleHandle)?;
             origin.active.store(false, Ordering::Release);
             origin.cancel.cancel();
+            self.0
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .evict_origin(id.0);
             Ok(())
         }
     }

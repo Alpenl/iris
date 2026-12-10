@@ -54,6 +54,7 @@ impl Control {
                 ledger: self.setup.resources.ledger.clone(),
                 generation,
                 guest,
+                io: Some(self.setup.resources.io.clone()),
             },
             media: state.media.clone(),
         })

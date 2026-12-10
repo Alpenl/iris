@@ -109,6 +109,7 @@ impl RemoteFactory {
                 verified,
                 metadata: Mutex::new(None),
             }),
+            stashed: Arc::new(Mutex::new(None)),
             _memory: memory,
         }))
     }
@@ -294,8 +295,14 @@ impl RemoteTarget {
         Ok(())
     }
 }
+pub(super) struct StashedStream {
+    pub(super) stream: OpenedStream,
+    pub(super) cancel: HttpCancel,
+    pub(super) _cancel_guard: iris_base::rt::CancelCallbackRegistration,
+}
 pub(crate) struct RemoteReader {
     target: Arc<RemoteTarget>,
+    stashed: Arc<Mutex<Option<StashedStream>>>,
     _memory: Reservation,
 }
 struct Response {
@@ -469,6 +476,11 @@ impl Reader for RemoteReader {
         Ok(size)
     }
     fn read_at(&self, offset: u64, len: u32, cancel: &HttpCancel) -> Result<ReadResult, ErrorCode> {
+        let _ = self
+            .stashed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.read_until(
             offset,
             len,
@@ -482,6 +494,23 @@ impl Reader for RemoteReader {
         len: Option<u64>,
         cancel: &HttpCancel,
     ) -> Result<Option<OpenedStream>, ErrorCode> {
+        if let Some(stashed) = self
+            .stashed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let matches_request = offset == 0
+                && !stashed.cancel.is_cancelled()
+                && (len.is_none()
+                    || (stashed.stream.total.is_some() && len == stashed.stream.total));
+            if matches_request {
+                cancel
+                    .link(&stashed.cancel)
+                    .map_err(|_| ErrorCode::Cancelled)?;
+                return Ok(Some(stashed.stream));
+            }
+        }
         self.open_continuous(offset, len, cancel).map(Some)
     }
 }

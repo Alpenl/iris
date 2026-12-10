@@ -2,7 +2,8 @@
 //! playback, with verified exact-offset upstream resume if a CDN closes an idle
 //! connection while the player pauses or plays from demuxer cache.
 use super::{
-    Metadata, RemoteReader, RemoteTarget, Response, content_range, identity_encoding, unique,
+    Metadata, RemoteReader, RemoteTarget, Response, StashedStream, content_range,
+    identity_encoding, unique,
 };
 use crate::{
     network::raw::RawState,
@@ -205,10 +206,88 @@ impl StreamSlice for RemoteStream {
 }
 
 impl RemoteReader {
+    /// Opens the continuous stream from offset 0 during playback preparation,
+    /// sniffs the leading bytes for adaptive playlists, and stashes the live
+    /// stream + initial chunk for zero-RTT handoff when mpv connects to the relay.
+    /// If the upstream CDN strictly requires a bounded `Range: bytes=0-<end>`
+    /// (e.g. returning 403 to open-ended `Range: bytes=0-`), transparently falls
+    /// back to a bounded prefix probe and remembers the origin for this grant.
+    pub(crate) fn probe_and_stash(
+        self: &Arc<Self>,
+        sniff_limit: usize,
+        session_cancel: &HttpCancel,
+    ) -> Result<(Vec<u8>, bool), ErrorCode> {
+        if self.target.grant.prefers_bounded_probe(&self.target.url) {
+            return super::super::prepare::probe_prefix_eof(self, sniff_limit, session_cancel);
+        }
+        let stream_cancel = session_cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        let stream = match self.open_continuous_inner(0, None, sniff_limit, true, &stream_cancel) {
+            Ok(stream) => stream,
+            Err(first_err @ (ErrorCode::AuthFailed | ErrorCode::RangeInvalid)) => {
+                match super::super::prepare::probe_prefix_eof(self, sniff_limit, session_cancel) {
+                    Ok(probed) => {
+                        self.target
+                            .grant
+                            .mark_prefers_bounded_probe(&self.target.url);
+                        return Ok(probed);
+                    }
+                    Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
+                    Err(_) => return Err(first_err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let sniff_len = stream.first.len().min(sniff_limit);
+        let prefix = stream.first[..sniff_len].to_vec();
+        let resource_eof = stream.eof
+            && stream.first.len() <= sniff_limit
+            && stream
+                .total
+                .is_none_or(|total| stream.first.len() as u64 >= total);
+        let non_adaptive = !super::super::prepare::adaptive(&prefix)
+            && (resource_eof || !super::super::prepare::adaptive_undecided(&prefix));
+        let covers_full_stream = stream.total.is_none() || stream.remaining == stream.total;
+        if non_adaptive && covers_full_stream {
+            let weak = Arc::downgrade(&self.stashed);
+            let cancel_guard = session_cancel
+                .register_callback(Arc::new(move || {
+                    if let Some(slot) = weak.upgrade() {
+                        let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    }
+                }))
+                .map_err(|_| ErrorCode::Cancelled)?;
+            *self.stashed.lock().unwrap_or_else(|e| e.into_inner()) = Some(StashedStream {
+                stream,
+                cancel: stream_cancel,
+                _cancel_guard: cancel_guard,
+            });
+            if session_cancel.is_cancelled() {
+                let _ = self
+                    .stashed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                return Err(ErrorCode::Cancelled);
+            }
+        }
+        Ok((prefix, resource_eof))
+    }
+
     pub(super) fn open_continuous(
         &self,
         offset: u64,
         len: Option<u64>,
+        cancel: &HttpCancel,
+    ) -> Result<OpenedStream, ErrorCode> {
+        self.open_continuous_inner(offset, len, 64, false, cancel)
+    }
+
+    fn open_continuous_inner(
+        &self,
+        offset: u64,
+        len: Option<u64>,
+        min_first: usize,
+        stop_when_decided: bool,
         cancel: &HttpCancel,
     ) -> Result<OpenedStream, ErrorCode> {
         self.target.grant.check_live()?;
@@ -247,7 +326,11 @@ impl RemoteReader {
                 let end = offset.checked_add(l - 1).ok_or(ErrorCode::RangeInvalid)?;
                 Some((offset, Some(end)))
             }
-            None if offset > 0 => Some((offset, None)),
+            // During playback probing, send `Range: bytes=0-` so CDNs that
+            // gate media URLs on an explicit Range header (e.g. DASH CDNs)
+            // return 206 with exact total size, while non-range servers still
+            // answer cleanly with 200 OK.
+            None if offset > 0 || stop_when_decided => Some((offset, None)),
             None => None,
         };
 
@@ -345,7 +428,7 @@ impl RemoteReader {
         let mut first = vec![0u8; initial_cap];
         let mut used = 0usize;
         let mut eof = initial_cap == 0;
-        let probe_min = initial_cap.min(64);
+        let probe_min = initial_cap.min(min_first);
         while used < probe_min {
             let deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
             let n = response.state.read(&mut first[used..], deadline)?;
@@ -354,6 +437,12 @@ impl RemoteReader {
                 break;
             }
             used += n;
+            if stop_when_decided
+                && used >= 64.min(probe_min)
+                && !super::super::prepare::adaptive_undecided(&first[..used])
+            {
+                break;
+            }
         }
         first.truncate(used);
         if eof && exact_length && expected.is_some_and(|n| (used as u64) < n) {

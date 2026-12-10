@@ -226,6 +226,7 @@ fn prepare_skips_failing_default_audio_and_promotes_working_fallback_audio() {
         ledger: ledger.clone(),
         generation: Generation::default(),
         guest: None,
+        io: None,
     }
     .prepare(
         &spec,
@@ -664,6 +665,155 @@ fn etagless_non_range_200_avoids_duplicate_gets_and_cdn_failover_clears_stale_et
     );
     th2.join().unwrap();
     drop((reader2, factory, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn prepare_handoff_reuses_probed_streams_without_second_fetch_and_probes_concurrently() {
+    use crate::{pool::IoPool, stream::prepare::Preparation};
+    use iris_api::{
+        SourceEntryKind,
+        v2::stream::{Attachment, StreamSource, StreamSpec},
+    };
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (_, grant, ledger) = factory();
+    let mut video_body = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2".to_vec();
+    video_body.extend((0..96 * 1024).map(|i| (i % 251) as u8));
+    let mut audio_body = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    audio_body.extend((0..72 * 1024).map(|i| ((i * 7) % 241) as u8));
+
+    // A 2-party barrier inside the two mock HTTP servers guarantees that primary
+    // video probe and default audio probe actually execute concurrently on IoPool
+    // (if they ran serially, both servers would deadlock on the barrier).
+    let barrier = Arc::new(Barrier::new(2));
+    let spawn_single_shot = |payload: Vec<u8>, bar: Arc<Barrier>| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/media", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let th = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            // Wait until both video and audio requests have arrived simultaneously.
+            bar.wait();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            sock.write_all(header.as_bytes()).unwrap();
+            sock.write_all(&payload).unwrap();
+        });
+        (url, hits, th)
+    };
+
+    let (v_url, v_hits, v_th) = spawn_single_shot(video_body.clone(), barrier.clone());
+    let (a_url, a_hits, a_th) = spawn_single_shot(audio_body.clone(), barrier);
+
+    let spec = StreamSpec {
+        source_id: Some("recommend".into()),
+        entry_id: Some("BV1fast".into()),
+        title: Some("Handoff".into()),
+        kind: Some(SourceEntryKind::Video),
+        is_live: false,
+        source: StreamSource::DirectHttp {
+            primary: resource(&grant, &v_url),
+            fallback_urls: Vec::new(),
+            identity: None,
+        },
+        variants: Vec::new(),
+        active_variant: None,
+        audio_tracks: vec![Attachment {
+            id: "a0".into(),
+            label: "AAC".into(),
+            lang: None,
+            resource: resource(&grant, &a_url),
+            default: true,
+        }],
+        subtitles: Vec::new(),
+    };
+
+    let io = IoPool::new().unwrap();
+    let playback = Preparation {
+        network: grant.clone(),
+        ledger: ledger.clone(),
+        generation: Generation::default(),
+        guest: None,
+        io: Some(io),
+    }
+    .prepare(
+        &spec,
+        &std::collections::BTreeMap::new(),
+        &HttpCancel::default(),
+    )
+    .unwrap();
+
+    // Relay GET on primary video & default audio must reuse the stashed live
+    // streams without issuing any second upstream HTTP request.
+    let v_got = request(&playback.url, "GET", "");
+    let v_split = v_got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    assert!(v_got.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(&v_got[v_split..], video_body.as_slice());
+
+    let a_got = request(&playback.attachments[0].url, "GET", "");
+    let a_split = a_got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    assert!(a_got.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(&a_got[a_split..], audio_body.as_slice());
+
+    assert_eq!(v_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+
+    playback.relay.stop();
+    until(|| playback.relay.is_quiescent());
+    v_th.join().unwrap();
+    a_th.join().unwrap();
+    drop((playback, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn probe_and_stash_falls_back_to_bounded_range_and_remembers_strict_origin() {
+    use crate::stream::prepare::ADAPTIVE_PROBE_LIMIT;
+    let (factory, grant, ledger) = factory();
+    let body = b"\x00\x00\x00\x18ftypisom0123456789abcdef";
+    let (url, rx, th) = server(vec![
+        // 1. Strict CDN rejects open-ended `Range: bytes=0-` with 403.
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        // 2. Bounded `Range: bytes=0-4095` succeeds with 206.
+        partial(0, body.len(), body, "strict-1"),
+        // 3. Second reader on the same origin goes straight to bounded `Range: bytes=0-4095`.
+        partial(0, body.len(), body, "strict-1"),
+    ]);
+    let res = resource(&grant, &url);
+    let cancel = HttpCancel::default();
+
+    let r1 = factory.reader(&res, None).unwrap();
+    let (p1, eof1) = r1.probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel).unwrap();
+    assert_eq!(p1, body);
+    assert!(eof1);
+    assert!(rx.recv().unwrap().contains("Range: bytes=0-\r\n"));
+    assert!(rx.recv().unwrap().contains("Range: bytes=0-4095\r\n"));
+
+    let r2 = factory.reader(&res, None).unwrap();
+    let (p2, eof2) = r2.probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel).unwrap();
+    assert_eq!(p2, body);
+    assert!(eof2);
+    // Origin was remembered: zero 403 probe on the second stream.
+    assert!(rx.recv().unwrap().contains("Range: bytes=0-4095\r\n"));
+
+    th.join().unwrap();
+    drop((r1, r2, factory, grant));
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }

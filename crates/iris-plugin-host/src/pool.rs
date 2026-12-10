@@ -77,6 +77,79 @@ impl IoPool {
         .0;
         submit(lane, owner, job)
     }
+
+    /// Submits `job` only when an immediate execution slot is available for `owner`
+    /// without queuing behind active workers. Safe to call from inside a worker on
+    /// the same lane without risk of pool-starvation deadlock; returns `Err(job)` so
+    /// the caller can execute inline when busy.
+    pub(crate) fn try_submit_immediate(
+        &self,
+        role: Role,
+        owner: &str,
+        job: Job,
+    ) -> Result<(), Job> {
+        let lane = &match role {
+            Role::Control => &self.control,
+            Role::Stream => &self.stream,
+        }
+        .0;
+        try_submit_immediate(lane, owner, job)
+    }
+}
+
+fn try_submit_immediate(lane: &Arc<Lane>, owner: &str, job: Job) -> Result<(), Job> {
+    let mut state = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+    let active_total: usize = state.active.values().sum();
+    let owner_active = state.active.get(owner).copied().unwrap_or(0);
+    let owner_queued = state.jobs.get(owner).map_or(0, VecDeque::len);
+    if state.stopped
+        || state.queued >= lane.capacity
+        || owner_queued >= lane.owner_queue
+        || owner_active + owner_queued >= lane.owner_active
+        || active_total + state.queued >= lane.max_workers
+    {
+        return Err(job);
+    }
+    if !state.jobs.contains_key(owner) {
+        state.order.push_back(owner.to_owned());
+    }
+    state
+        .jobs
+        .entry(owner.to_owned())
+        .or_default()
+        .push_back(job);
+    state.queued += 1;
+
+    let needed = needed_workers(&state, lane);
+    while state.spawned < needed {
+        let worker_id = state.next_worker;
+        state.next_worker = state.next_worker.wrapping_add(1);
+        state.spawned += 1;
+        let thread_lane = lane.clone();
+        if spawn_thread_named(
+            ThreadRole::PluginPoolWorker,
+            &format!("{}-io-{worker_id}", lane.name),
+            move || worker(thread_lane),
+        )
+        .is_err()
+        {
+            state.spawned -= 1;
+            if state.spawned == 0 {
+                let rolled_back = state.jobs.get_mut(owner).and_then(VecDeque::pop_back);
+                if state.jobs.get(owner).is_some_and(VecDeque::is_empty) {
+                    state.jobs.remove(owner);
+                    state.order.retain(|o| o != owner);
+                }
+                state.queued -= 1;
+                if let Some(job) = rolled_back {
+                    return Err(job);
+                }
+            }
+            break;
+        }
+    }
+    lane.ready.notify_all();
+    Ok(())
 }
 
 fn submit(lane: &Arc<Lane>, owner: &str, job: Job) -> Result<(), ErrorCode> {
