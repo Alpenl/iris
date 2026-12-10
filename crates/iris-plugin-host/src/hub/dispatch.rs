@@ -781,6 +781,6 @@ pub(super) fn is_slot_command(command: &HostCommand) -> bool {
             | HostCommand::OpenModal { .. }
             | HostCommand::CloseModal { .. }
             | HostCommand::SetTheme { .. }
-            | HostCommand::SetPresets { .. }
+            | HostCommand::SetPreset { .. }
     )
 }

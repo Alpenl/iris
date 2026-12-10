@@ -296,30 +296,29 @@ pub(in crate::ui) fn render_host_consent(
             body = body.child(net_box);
         }
 
-        if !review.manifest.presets.is_empty() {
-            let mut preset_box = vstack(4.)
-                .w_full()
-                .min_w(px(0.))
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(t.line)
-                .child(section_label(
-                    super::super::strings::presets::consent_presets_heading(loc),
-                    t,
-                ));
-            for preset in &review.manifest.presets {
-                let summary = match preset
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(desc) => format!("• {} — {desc}", preset.name),
-                    None => format!("• {}", preset.name),
-                };
-                preset_box = preset_box.child(line(summary));
-            }
-            body = body.child(preset_box);
+        if let Some(preset) = &review.manifest.preset {
+            let summary = match preset
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(desc) => format!("• {} — {desc}", preset.name),
+                None => format!("• {}", preset.name),
+            };
+            body = body.child(
+                vstack(4.)
+                    .w_full()
+                    .min_w(px(0.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .child(section_label(
+                        super::super::strings::presets::consent_presets_heading(loc),
+                        t,
+                    ))
+                    .child(line(summary)),
+            );
         }
 
         if let Some(previous) = &review.previous {
@@ -334,30 +333,59 @@ pub(in crate::ui) fn render_host_consent(
                     previous.plugin_id
                 ),
             };
-            body = body.child(
-                surface_card(6., t)
-                    .min_w(px(0.))
-                    .border_color(t.accent)
-                    .child(section_label(
-                        loc.pick("替换与身份继承", "Replacement & Identity"),
-                        t,
-                    ))
-                    .child(muted_line(replace_line))
-                    .child(checkbox(
-                        "host-plugin-keep-identity",
-                        m.plugins().keep_identity(),
-                        loc.pick(
-                            "信任此更新继续使用原插件状态、凭据与已确认服务",
-                            "Trust this update to keep existing plugin data, credentials, and approved origins",
+            let source_transition = match (&previous.github, &review.github) {
+                (Some(prev_gh), Some(next_gh))
+                    if !prev_gh.owner.eq_ignore_ascii_case(&next_gh.owner)
+                        || !prev_gh.repo.eq_ignore_ascii_case(&next_gh.repo) =>
+                {
+                    Some(match loc {
+                        UiLocale::ZhHans => format!(
+                            "来源迁移：{} -> {}",
+                            prev_gh.spec_label(),
+                            next_gh.spec_label()
                         ),
-                        t,
-                        model_listener(model, move |this, _, _, cx| {
-                            if this.app.toggle_keep_identity(review_id) {
-                                this.notify_ui(cx);
-                            }
-                        }),
-                    )),
-            );
+                        UiLocale::En => format!(
+                            "Source migration: {} -> {}",
+                            prev_gh.spec_label(),
+                            next_gh.spec_label()
+                        ),
+                    })
+                }
+                _ => None,
+            };
+            let mut replace_card = surface_card(6., t)
+                .min_w(px(0.))
+                .border_color(t.accent)
+                .child(section_label(
+                    loc.pick("替换与身份继承", "Replacement & Identity"),
+                    t,
+                ))
+                .child(muted_line(replace_line));
+            if let Some(transition) = source_transition {
+                replace_card = replace_card.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .font_family(mono_font.clone())
+                        .text_size(t.text_xs)
+                        .text_color(t.text)
+                        .child(transition),
+                );
+            }
+            body = body.child(replace_card.child(checkbox(
+                "host-plugin-keep-identity",
+                m.plugins().keep_identity(),
+                loc.pick(
+                    "信任此更新继续使用原插件状态、凭据与已确认服务",
+                    "Trust this update to keep existing plugin data, credentials, and approved origins",
+                ),
+                t,
+                model_listener(model, move |this, _, _, cx| {
+                    if this.app.toggle_keep_identity(review_id) {
+                        this.notify_ui(cx);
+                    }
+                }),
+            )));
         } else if let Some(archived) = &review.archived {
             let review_id = review.id;
             let prev_digest: String = archived

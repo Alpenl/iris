@@ -1,7 +1,8 @@
 {
   "id": "example.watch-stats",
   "name": "窗口观影计时与媒体概览",
-  "version": "0.0.26",
+  "version": "0.1.0",
+  "api_version": "0.0.1",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
@@ -50,16 +51,13 @@
       "context_menu": false
     }
   ],
-  "presets": [
-    {
-      "id": "hud_review",
-      "name": "观影计时 HUD 模式",
-      "description": "展开插件侧栏并自动启用视口矢量波形 HUD，退出预设时自动还原",
-      "icon": "layers",
-      "layout": {
-        "directory_open": true,
-        "sidebar_mode": "plugins"
-      }
+  "preset": {
+    "name": "观影计时 HUD 模式",
+    "description": "展开插件侧栏并自动启用视口矢量波形 HUD，退出预设时自动还原",
+    "icon": "layers",
+    "layout": {
+      "directory_open": true,
+      "sidebar_mode": "plugins"
     }
-  ]
+  }
 }

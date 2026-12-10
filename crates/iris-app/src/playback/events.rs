@@ -37,6 +37,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut saw_position: Option<f64> = None;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
+        let mut saw_unpaused_now = false;
         let mut saw_cache_duration = false;
         let mut last_error: Option<i32> = None;
 
@@ -63,7 +64,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 }
                 SessionEvent::Position(t) => saw_position = Some(*t),
                 SessionEvent::Duration(_) => changes.duration_changed = true,
-                SessionEvent::Paused(_) | SessionEvent::Speed(_) => {
+                SessionEvent::Paused(p) => {
+                    changes.pause_or_speed_changed = true;
+                    if !*p {
+                        saw_unpaused_now = true;
+                    }
+                }
+                SessionEvent::Speed(_) => {
                     changes.pause_or_speed_changed = true;
                 }
                 SessionEvent::Ended(true) => saw_ended_now = true,
@@ -101,6 +108,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             changes.loaded_or_reconfigured && self.session.state().loaded && !media_load_pending;
         let sleep_prevent_active = should_prevent_display_sleep(kind, self.session.state());
 
+        if scrub_seeking {
+            self.scrub_seek_pending = true;
+        }
+        if changes.loaded_or_reconfigured {
+            self.scrub_seek_pending = false;
+            self.frame_step_pending = false;
+        }
+
         let (duration, paused, ended, loop_file, cache_end) = {
             let state = self.session.state();
             let buffer = (!state.is_live && state.cache_duration > 0.)
@@ -125,13 +140,35 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 None
             };
 
+        if saw_unpaused_now {
+            self.frame_step_pending = false;
+        }
+        if !scrub_seeking
+            && !paused
+            && !ended
+            && !saw_ended_now
+            && duration.is_finite()
+            && duration > 0.0
+            && saw_position.is_some_and(|p| p < (duration - 0.5).max(duration * 0.9))
+        {
+            self.scrub_seek_pending = false;
+        }
+
         let mut eof_outcome = EofOutcome::None;
+        let mut eof_natural_settle = false;
         if saw_ended_now && !was_ended && !media_load_pending && !scoped_released && ended {
             let valid_av = matches!(kind, Some(Kind::Video | Kind::Audio))
                 && !self.session.state().is_live
                 && duration.is_finite()
                 && duration > 0.0;
-            let user_seek_at_eof = scrub_seeking || (was_paused && changes.seeked);
+            let user_seek_at_eof = scrub_seeking
+                || self.scrub_seek_pending
+                || self.frame_step_pending
+                || (was_paused && (paused || changes.seeked));
+            if !scrub_seeking {
+                self.scrub_seek_pending = false;
+            }
+            self.frame_step_pending = false;
             if valid_av && !loop_file && !user_seek_at_eof && on_eof.auto_advances() {
                 eof_outcome = EofOutcome::SaveAndStepNext {
                     wrap: on_eof.wraps_on_eof(),
@@ -140,6 +177,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             } else {
                 changes.ended_settled = true;
                 eof_outcome = EofOutcome::SaveAndSettle;
+                eof_natural_settle = valid_av && !loop_file && !user_seek_at_eof;
             }
         }
 
@@ -198,6 +236,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             sleep_prevent_active,
             now_playing_updated,
             eof_outcome,
+            eof_natural_settle,
             osd_messages,
             error_code,
         }
@@ -280,6 +319,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.announce_audio = false;
         self.announce_sub = false;
         self.speed_ramp = None;
+        self.scrub_seek_pending = false;
+        self.frame_step_pending = false;
     }
 
     /// Clears deferred subtitles, transient OSD/ramp state, and forces a NowPlaying refresh
@@ -290,6 +331,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.announce_audio = false;
         self.announce_sub = false;
         self.speed_ramp = None;
+        self.scrub_seek_pending = false;
+        self.frame_step_pending = false;
         self.poll_now_playing(true, now)
     }
 

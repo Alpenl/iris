@@ -2,6 +2,7 @@
 //! plugins (typed event dispatch, tasks, blobs, stream replies, host crypto,
 //! clocks, randomness, and bounded JSON).
 pub use iris_api as api;
+pub use iris_api::{ApiCompatibility, ApiVersion, PLUGIN_API_VERSION, check_api_compatibility};
 pub use serde_json;
 pub mod client;
 pub mod json;

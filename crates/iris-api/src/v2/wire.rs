@@ -35,6 +35,8 @@ pub enum HostEvent<T> {
     Init {
         protocol: u32,
         abi: u32,
+        #[serde(default)]
+        api_version: String,
         host_version: String,
         role: Role,
         generation: Generation,
@@ -198,14 +200,10 @@ pub enum HostEvent<T> {
         entry_id: String,
         action_id: String,
     },
-    /// Dispatched exclusively to the owning plugin when one of its presets becomes active.
-    PresetActivated {
-        preset_id: String,
-    },
+    /// Dispatched exclusively to the owning plugin when its preset becomes active.
+    PresetActivated,
     /// Dispatched exclusively to the owning plugin when its active preset is exited.
-    PresetDeactivated {
-        preset_id: String,
-    },
+    PresetDeactivated,
     Shutdown,
     /// Forward-compatibility fallback for future host events unknown to older guests.
     #[serde(other)]
@@ -389,15 +387,14 @@ pub enum HostCommand {
     SetTheme {
         theme: Option<Box<UiThemeSpec>>,
     },
-    /// Dynamically replaces this plugin's contributed workspace presets (empty clears runtime list).
-    SetPresets {
-        #[serde(default)]
-        presets: Vec<PresetSpec>,
+    /// Dynamically replaces or clears this plugin's contributed workspace preset.
+    SetPreset {
+        preset: Option<Box<PresetSpec>>,
     },
-    /// Switches to one of this plugin's own presets (`Some(id)`) or exits its own active preset
-    /// back to `"default"` (`None`). Strictly requires a user-initiated event turn.
+    /// Switches to this plugin's own preset (`active: true`) or exits its active preset
+    /// back to `"default"` (`active: false`). Strictly requires a user-initiated event turn.
     ActivatePreset {
-        preset_id: Option<String>,
+        active: bool,
     },
     SetSources {
         #[serde(default)]
@@ -610,7 +607,7 @@ impl HostCommand {
             }
             Self::CopyToClipboard { .. }
             | Self::Log { .. }
-            | Self::SetPresets { .. }
+            | Self::SetPreset { .. }
             | Self::ActivatePreset { .. } => true,
         }
     }
@@ -712,7 +709,7 @@ impl HostCommand {
             | Self::OpenModal { .. }
             | Self::CloseModal { .. }
             | Self::SetTheme { .. }
-            | Self::SetPresets { .. }
+            | Self::SetPreset { .. }
             | Self::ActivatePreset { .. }
             | Self::SetSources { .. }
             | Self::RefreshSource { .. }

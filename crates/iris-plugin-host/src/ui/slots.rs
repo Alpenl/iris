@@ -8,8 +8,7 @@ use iris_api::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MIN_THEME_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
-const MIN_PRESET_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+const MIN_OVERRIDE_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirtySlots {
@@ -18,7 +17,7 @@ pub struct DirtySlots {
     pub toolbar: bool,
     pub overlay: bool,
     pub theme: bool,
-    pub presets: bool,
+    pub preset: bool,
     pub modal: bool,
     pub sources: bool,
 }
@@ -30,7 +29,7 @@ impl DirtySlots {
             toolbar: true,
             overlay: true,
             theme: true,
-            presets: true,
+            preset: true,
             modal: true,
             sources: true,
         }
@@ -41,7 +40,7 @@ impl DirtySlots {
         self.toolbar |= o.toolbar;
         self.overlay |= o.overlay;
         self.theme |= o.theme;
-        self.presets |= o.presets;
+        self.preset |= o.preset;
         self.modal |= o.modal;
         self.sources |= o.sources;
     }
@@ -52,7 +51,7 @@ impl DirtySlots {
             self.overlay
                 || self.modal
                 || self.theme
-                || self.presets
+                || self.preset
                 || self.sources
                 || self.status
                 || self.toolbar
@@ -69,15 +68,64 @@ impl Slot {
         &self.update.commands[self.index]
     }
 }
-enum ThemeSlotState {
+enum SlotState {
     Manifest,
     Runtime(Slot),
     Cleared,
 }
-enum PresetSlotState {
-    Manifest,
-    Runtime(Slot),
-    Cleared,
+struct OverrideSlot<T> {
+    state: SlotState,
+    last_update: Option<Instant>,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+impl<T: PartialEq> OverrideSlot<T> {
+    fn new() -> Self {
+        Self {
+            state: SlotState::Manifest,
+            last_update: None,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        manifest: Option<&'a T>,
+        runtime: impl FnOnce(&'a HostCommand) -> Option<&'a T>,
+    ) -> Option<&'a T> {
+        match &self.state {
+            SlotState::Manifest => manifest,
+            SlotState::Runtime(slot) => runtime(slot.command()),
+            SlotState::Cleared => None,
+        }
+    }
+
+    fn apply_update(
+        &mut self,
+        changed: bool,
+        has_value: bool,
+        make_slot: impl FnOnce() -> Slot,
+        label: &str,
+        plugin_id: &str,
+        mark_dirty: impl FnOnce(),
+    ) {
+        if changed {
+            let now = Instant::now();
+            if self
+                .last_update
+                .is_some_and(|prev| now.duration_since(prev) < MIN_OVERRIDE_UPDATE_INTERVAL)
+            {
+                log::warn!("rate-limiting rapid {label} updates from plugin {plugin_id}");
+                return;
+            }
+            self.last_update = Some(now);
+            mark_dirty();
+        }
+        self.state = if has_value {
+            SlotState::Runtime(make_slot())
+        } else {
+            SlotState::Cleared
+        };
+    }
 }
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
@@ -86,10 +134,8 @@ pub(super) struct Slots {
     toolbar: Option<Slot>,
     overlay: Option<Slot>,
     modal: Option<Slot>,
-    theme: ThemeSlotState,
-    last_theme_update: Option<Instant>,
-    presets: PresetSlotState,
-    last_preset_update: Option<Instant>,
+    theme: OverrideSlot<UiThemeSpec>,
+    preset: OverrideSlot<PresetSpec>,
     pub modal_order: u64,
 }
 impl Slots {
@@ -101,10 +147,8 @@ impl Slots {
             toolbar: None,
             overlay: None,
             modal: None,
-            theme: ThemeSlotState::Manifest,
-            last_theme_update: None,
-            presets: PresetSlotState::Manifest,
-            last_preset_update: None,
+            theme: OverrideSlot::new(),
+            preset: OverrideSlot::new(),
             modal_order: 0,
         }
     }
@@ -151,24 +195,18 @@ impl Slots {
         if !self.binding.installed.grants.contains(&Capability::UiTheme) {
             return None;
         }
-        match &self.theme {
-            ThemeSlotState::Manifest => self.binding.manifest.theme.as_ref(),
-            ThemeSlotState::Runtime(slot) => match slot.command() {
+        self.theme
+            .resolve(self.binding.manifest.theme.as_ref(), |cmd| match cmd {
                 HostCommand::SetTheme { theme } => theme.as_deref(),
                 _ => None,
-            },
-            ThemeSlotState::Cleared => None,
-        }
+            })
     }
-    pub(crate) fn presets(&self) -> &[PresetSpec] {
-        match &self.presets {
-            PresetSlotState::Manifest => &self.binding.manifest.presets,
-            PresetSlotState::Runtime(slot) => match slot.command() {
-                HostCommand::SetPresets { presets } => presets,
-                _ => &[],
-            },
-            PresetSlotState::Cleared => &[],
-        }
+    pub(crate) fn preset(&self) -> Option<&PresetSpec> {
+        self.preset
+            .resolve(self.binding.manifest.preset.as_ref(), |cmd| match cmd {
+                HostCommand::SetPreset { preset } => preset.as_deref(),
+                _ => None,
+            })
     }
     pub(crate) fn dismiss_modal(&mut self) {
         self.modal = None;
@@ -235,50 +273,31 @@ impl Slots {
             }
             HostCommand::SetTheme { theme } => {
                 let changed = self.theme() != theme.as_deref();
-                if changed {
-                    let now = Instant::now();
-                    if self
-                        .last_theme_update
-                        .is_some_and(|prev| now.duration_since(prev) < MIN_THEME_UPDATE_INTERVAL)
-                    {
-                        log::warn!(
-                            "rate-limiting rapid SetTheme updates from plugin {}",
-                            self.binding.manifest.id
-                        );
-                        return true;
-                    }
-                    self.last_theme_update = Some(now);
-                    if is_selected_theme {
-                        dirty.theme = true;
-                    }
-                }
-                self.theme = if theme.is_some() {
-                    ThemeSlotState::Runtime(slot())
-                } else {
-                    ThemeSlotState::Cleared
-                };
+                let plugin_id = &self.binding.manifest.id;
+                self.theme.apply_update(
+                    changed,
+                    theme.is_some(),
+                    slot,
+                    "SetTheme",
+                    plugin_id,
+                    || {
+                        if is_selected_theme {
+                            dirty.theme = true;
+                        }
+                    },
+                );
             }
-            HostCommand::SetPresets { presets } => {
-                if self.presets() != presets.as_slice() {
-                    let now = Instant::now();
-                    if self
-                        .last_preset_update
-                        .is_some_and(|prev| now.duration_since(prev) < MIN_PRESET_UPDATE_INTERVAL)
-                    {
-                        log::warn!(
-                            "rate-limiting rapid SetPresets updates from plugin {}",
-                            self.binding.manifest.id
-                        );
-                        return true;
-                    }
-                    self.last_preset_update = Some(now);
-                    dirty.presets = true;
-                }
-                self.presets = if presets.is_empty() {
-                    PresetSlotState::Cleared
-                } else {
-                    PresetSlotState::Runtime(slot())
-                };
+            HostCommand::SetPreset { preset } => {
+                let changed = self.preset() != preset.as_deref();
+                let plugin_id = &self.binding.manifest.id;
+                self.preset.apply_update(
+                    changed,
+                    preset.is_some(),
+                    slot,
+                    "SetPreset",
+                    plugin_id,
+                    || dirty.preset = true,
+                );
             }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.

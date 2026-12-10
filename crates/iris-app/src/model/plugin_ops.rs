@@ -475,13 +475,13 @@ impl<S: SessionPort> AppModel<S> {
         // overwritten with `"graphite"`.
         let owned_active =
             iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
-                .is_some_and(|(owner, _)| owner == id);
+                == Some(id);
         let owned_pending = self
             .workbench
             .pending_startup_preset
             .as_deref()
             .and_then(iris_core::preset::parse_plugin_preset_id)
-            .is_some_and(|(owner, _)| owner == id);
+            == Some(id);
         if self
             .workbench
             .pending_startup_open_source

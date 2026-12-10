@@ -417,7 +417,7 @@ fn run_worker_loop(
                         break;
                     }
                     checked += 1;
-                    match execute_single_update_check(&target, &config, &cancel) {
+                    match execute_single_update_check(&target, manual, &config, &cancel) {
                         Ok(Some(fetched)) => {
                             updates_found += 1;
                             push_event(
@@ -540,6 +540,12 @@ fn execute_install_fetch(
     let manifest = Package::from_zip(&bytes, Provenance::User)
         .map_err(package_error)?
         .manifest;
+    let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+    if !compat.is_compatible()
+        && let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
+    {
+        return Err(msg);
+    }
     let pinned_tag = match &spec.target {
         GithubPluginTarget::Latest => None,
         GithubPluginTarget::Tag(tag) => Some(tag.clone()),
@@ -569,6 +575,7 @@ struct FetchedUpdate {
 
 fn execute_single_update_check(
     target: &GithubCheckTarget,
+    manual: bool,
     config: &PluginUpdaterConfig,
     cancel: &CancelToken,
 ) -> Result<Option<FetchedUpdate>, String> {
@@ -618,6 +625,21 @@ fn execute_single_update_check(
     }
     if !is_strictly_newer_version(&manifest.version, &target.current_version) {
         return Ok(None);
+    }
+    let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+    if !compat.is_compatible() {
+        if !manual {
+            log::info!(
+                "Skipping background GitHub update for {} v{}: incompatible plugin API version",
+                target.plugin_id,
+                manifest.version
+            );
+            return Ok(None);
+        }
+        if let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
+        {
+            return Err(msg);
+        }
     }
 
     let mut updated_source = target.source.clone();

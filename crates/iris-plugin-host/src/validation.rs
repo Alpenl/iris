@@ -72,7 +72,9 @@ pub(crate) fn manifest(manifest: &iris_api::v2::Manifest) -> Result<(), ErrorCod
     if let Some(value) = &manifest.theme {
         theme(value)?;
     }
-    presets(&manifest.presets)?;
+    if let Some(value) = &manifest.preset {
+        preset(value)?;
+    }
     super::url_resolver::validate_declaration(&mut manifest.network.clone())?;
     for pattern in &manifest.url_patterns {
         if !super::url_resolver::valid_pattern(pattern) {
@@ -451,16 +453,13 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             Ok(())
         }
-        SetPresets { presets: list } => presets(list),
-        ActivatePreset { preset_id } => {
-            if let Some(id) = preset_id {
-                identifier(id)?;
-                if id.len() > 64 {
-                    return Err(ErrorCode::InvalidArgument);
-                }
+        SetPreset { preset: value } => {
+            if let Some(value) = value {
+                preset(value)?;
             }
             Ok(())
         }
+        ActivatePreset { .. } => Ok(()),
         SetSources { sources } => iris_api::v2::source::SourceDescriptor::validate_all(sources)
             .map_err(|_| ErrorCode::InvalidArgument),
         RefreshSource { source_id } => identifier(source_id),
@@ -592,75 +591,65 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
     }
 }
 
-pub(crate) fn presets(values: &[iris_api::PresetSpec]) -> Result<(), ErrorCode> {
-    if values.len() > iris_api::MAX_PLUGIN_PRESETS {
-        return Err(ErrorCode::QuotaExceeded);
+pub(crate) fn preset(preset: &iris_api::PresetSpec) -> Result<(), ErrorCode> {
+    single_line(&preset.name, 64)?;
+    if preset.name.trim().is_empty() {
+        return Err(ErrorCode::InvalidArgument);
     }
-    let mut ids = BTreeSet::new();
-    for preset in values {
-        identifier(&preset.id)?;
-        if preset.id.len() > 64 || !ids.insert(preset.id.as_str()) {
+    if let Some(desc) = &preset.description {
+        single_line(desc, 160)?;
+    }
+    if let Some(icon) = &preset.icon {
+        identifier(icon)?;
+        if icon.len() > 64 {
             return Err(ErrorCode::InvalidArgument);
         }
-        single_line(&preset.name, 64)?;
-        if preset.name.trim().is_empty() {
+    }
+    if let Some(source_id) = &preset.open_source_id {
+        identifier(source_id)?;
+        if source_id.len() > 128 {
             return Err(ErrorCode::InvalidArgument);
         }
-        if let Some(desc) = &preset.description {
-            single_line(desc, 160)?;
+    }
+    if let Some(layout) = &preset.layout {
+        if let Some(iris_api::PresetThemeSpec::Builtin(id)) = &layout.theme
+            && !iris_api::BUILTIN_THEME_IDS.contains(&id.as_str())
+        {
+            return Err(ErrorCode::InvalidArgument);
         }
-        if let Some(icon) = &preset.icon {
-            identifier(icon)?;
-            if icon.len() > 64 {
-                return Err(ErrorCode::InvalidArgument);
-            }
+        if let Some(width) = layout.directory_width {
+            finite(f64::from(width), 160., 640.)?;
         }
-        if let Some(source_id) = &preset.open_source_id {
-            identifier(source_id)?;
-            if source_id.len() > 128 {
-                return Err(ErrorCode::InvalidArgument);
-            }
+        if let Some([w, h]) = layout.window_size {
+            finite(f64::from(w), 480., 7680.)?;
+            finite(f64::from(h), 300., 4320.)?;
         }
-        if let Some(layout) = &preset.layout {
-            if let Some(iris_api::PresetThemeSpec::Builtin(id)) = &layout.theme
-                && !iris_api::BUILTIN_THEME_IDS.contains(&id.as_str())
-            {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            if let Some(width) = layout.directory_width {
-                finite(f64::from(width), 160., 640.)?;
-            }
-            if let Some([w, h]) = layout.window_size {
-                finite(f64::from(w), 480., 7680.)?;
-                finite(f64::from(h), 300., 4320.)?;
-            }
+    }
+    if let Some(pb) = &preset.playback {
+        if let Some(speed) = pb.speed {
+            finite(speed, 0.25, 4.0)?;
         }
-        if let Some(pb) = &preset.playback {
-            if let Some(speed) = pb.speed {
-                finite(speed, 0.25, 4.0)?;
-            }
-            if let Some(step) = pb.seek_step {
-                finite(step, 1.0, 60.0)?;
-            }
-            if let Some(scale) = pb.sub_scale {
-                finite(scale, 0.5, 2.5)?;
-            }
-            if let Some(pos) = pb.sub_pos
-                && !(0..=100).contains(&pos)
-            {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            if let Some(border) = pb.sub_border_size {
-                finite(border, 0.0, 6.0)?;
-            }
-            if let Some(shadow) = pb.sub_shadow_offset {
-                finite(shadow, 0.0, 4.0)?;
-            }
-            if let Some(opacity) = pb.sub_back_opacity
-                && opacity > 100
-            {
-                return Err(ErrorCode::InvalidArgument);
-            }
+        if let Some(step) = pb.seek_step {
+            finite(step, 1.0, 60.0)?;
+        }
+        if let Some(scale) = pb.sub_scale {
+            finite(scale, 0.5, 2.5)?;
+        }
+        if let Some(pos) = pb.sub_pos
+            && !(0..=100).contains(&pos)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if let Some(border) = pb.sub_border_size {
+            finite(border, 0.0, 6.0)?;
+        }
+        if let Some(shadow) = pb.sub_shadow_offset {
+            finite(shadow, 0.0, 4.0)?;
+        }
+        if let Some(opacity) = pb.sub_back_opacity
+            && opacity > 100
+        {
+            return Err(ErrorCode::InvalidArgument);
         }
     }
     Ok(())

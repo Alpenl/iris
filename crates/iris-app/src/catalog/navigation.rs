@@ -560,15 +560,21 @@ impl CatalogController {
             };
         }
 
-        let playlist_step = self.with_plugin_parts(|store, active_source| {
-            let ctx = PluginContext {
-                player,
-                store,
-                settings,
-                active_source,
-            };
-            plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
-        });
+        let cur_ix = current.and_then(|u| self.uri_slots().get(u)?.playable_pos);
+        let catalog_has_siblings = self.playable_indices.len() > 1 && cur_ix.is_some();
+        let playlist_step = (!catalog_has_siblings || plugins.playlist().len() > 1)
+            .then(|| {
+                self.with_plugin_parts(|store, active_source| {
+                    let ctx = PluginContext {
+                        player,
+                        store,
+                        settings,
+                        active_source,
+                    };
+                    plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
+                })
+            })
+            .flatten();
         if let Some(step) = playlist_step {
             return match step {
                 PluginPlaylistStep::Outcome(out) => StepAction::PluginPlaylist(out),
@@ -578,13 +584,17 @@ impl CatalogController {
 
         let len = self.playable_indices.len();
         if len == 0 {
-            return if wrap && current.is_some() {
+            let can_eof_replay = wrap
+                && current.is_some()
+                && player.state().ended
+                && !player.state().is_live
+                && matches!(player.kind(), Some(Kind::Video | Kind::Audio));
+            return if can_eof_replay {
                 StepAction::ReplayCurrent
             } else {
                 StepAction::Noop
             };
         }
-        let cur_ix = current.and_then(|u| self.uri_slots().get(u)?.playable_pos);
         if len == 1 {
             return if wrap {
                 if cur_ix == Some(0) {

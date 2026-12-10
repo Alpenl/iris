@@ -451,17 +451,15 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
         shared.current_context_generation(Some(Id(1)), gen0),
         Some(gen_next_media)
     );
-    // Context-deliverable slot commands (including SetPresets) survive media/seek advance.
-    let set_presets = [HostCommand::SetPresets {
-        presets: Vec::new(),
-    }];
-    assert!(shared.is_update_deliverable(Some(Id(1)), gen0, &set_presets));
+    // Context-deliverable slot commands (including SetPreset) survive media/seek advance.
+    let set_preset = [HostCommand::SetPreset { preset: None }];
+    assert!(shared.is_update_deliverable(Some(Id(1)), gen0, &set_preset));
 
-    // Context advance cancels ctx_io and blocks stale SetPresets delivery.
+    // Context advance cancels ctx_io and blocks stale SetPreset delivery.
     shared.advance_window(Id(1), gen_next_context).unwrap();
     assert!(ctx_io.cancel.is_cancelled());
     assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
-    assert!(!shared.is_update_deliverable(Some(Id(1)), gen0, &set_presets));
+    assert!(!shared.is_update_deliverable(Some(Id(1)), gen0, &set_preset));
 
     // CopyToClipboard is allowed ONLY when user_initiated is true.
     let copy_cmd = [HostCommand::CopyToClipboard {
@@ -675,5 +673,142 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     let (ctx_ctx, ctx_done) = captured.lock().unwrap().pop().unwrap();
     assert!(ctx_ctx.cancel.is_cancelled());
     ctx_done(Err(ErrorCode::Cancelled));
+    shared.stop();
+}
+
+#[test]
+fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
+    use iris_api::v2::task::Task;
+    use std::sync::{Barrier, Mutex};
+
+    struct BlockingWindowChange {
+        captured: Arc<Mutex<Vec<Completion>>>,
+        enter_change: Arc<Barrier>,
+        release_change: Arc<Barrier>,
+        arm_block: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Executor for BlockingWindowChange {
+        fn prepare(
+            &self,
+            _: Task,
+            _: &BTreeMap<u64, Arc<Blob>>,
+            _: TaskContext,
+        ) -> Result<Operation, ErrorCode> {
+            let captured = self.captured.clone();
+            Ok(Operation::deferred(move |done| {
+                captured.lock().unwrap().push(done);
+                Ok(())
+            }))
+        }
+        fn close(&self, _: u64) -> Result<(), ErrorCode> {
+            Err(ErrorCode::StaleHandle)
+        }
+        fn stop(&self) {}
+        fn window_changed(&self, _: Id, _: Option<Generation>) {
+            if self
+                .arm_block
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.enter_change.wait();
+                self.release_change.wait();
+            }
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let enter_change = Arc::new(Barrier::new(2));
+    let release_change = Arc::new(Barrier::new(2));
+    let arm_block = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shared = Arc::new(
+        Mailbox::new(
+            "advance-race".into(),
+            Role::Control,
+            Generation::default(),
+            BTreeSet::new(),
+            Ledger::default(),
+            Arc::new(BlockingWindowChange {
+                captured: captured.clone(),
+                enter_change: enter_change.clone(),
+                release_change: release_change.clone(),
+                arm_block: arm_block.clone(),
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap(),
+    );
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    shared.open_window(Id(1), gen0).unwrap();
+    // Drain initial WindowOpened event.
+    assert!(matches!(shared.next(), Some(Message::Event { .. })));
+
+    let mut bridge = Bridge {
+        shared: shared.clone(),
+        io: IoPool::new().unwrap(),
+        generation: gen0,
+        read: None,
+        window: Some(Id(1)),
+        request_cancel: None,
+    };
+    let op = bridge
+        .submit(
+            Task::HttpStart {
+                method: "GET".into(),
+                url: "https://example.com/sync".into(),
+                headers: Vec::new(),
+                body_handle: None,
+                stream_body: false,
+                follow_redirects: false,
+                timeout_ms: Some(5000),
+                origin_grant: None,
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let done = captured.lock().unwrap().pop().unwrap();
+
+    // Pause advance_window inside executor.window_changed while scope.ready == false.
+    arm_block.store(true, std::sync::atomic::Ordering::Release);
+    let adv_shared = shared.clone();
+    let adv_thread = std::thread::spawn(move || adv_shared.advance_window(Id(1), gen_next_media));
+    enter_change.wait();
+
+    // Complete the surviving Control HTTP task while scope.ready == false.
+    done(Ok(IoOutcome::new(serde_json::json!({"status":200}), None)));
+    assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
+    // Sweep is delivered immediately, then actor must NOT dequeue the unready window's completion
+    // until advance_window restores scope.ready == true.
+    assert!(matches!(shared.next(), Some(Message::Sweep)));
+
+    let next_shared = shared.clone();
+    let consumer = std::thread::spawn(move || {
+        let msg = next_shared.next();
+        let ready_gen = next_shared.current_context_generation(Some(Id(1)), gen0);
+        (msg, ready_gen)
+    });
+
+    // Release advance_window; consumer should wake only after scope.ready is restored.
+    release_change.wait();
+    adv_thread.join().unwrap().unwrap();
+    let (msg, ready_gen) = consumer.join().unwrap();
+    assert_eq!(ready_gen, Some(gen_next_media));
+    assert!(matches!(
+        msg,
+        Some(Message::Completed {
+            operation,
+            window: Some(Id(1)),
+            context_scoped: true,
+            result: Ok(_),
+            ..
+        }) if operation == op
+    ));
     shared.stop();
 }

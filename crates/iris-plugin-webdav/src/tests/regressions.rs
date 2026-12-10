@@ -400,3 +400,129 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
     assert!(host.tasks.is_empty());
     assert_eq!(plugin.servers[0].endpoint, "https://fresh.example/dav/");
 }
+
+#[test]
+fn media_only_generation_advance_preserves_browse_http_job_without_leaking_handles() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_context = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+
+    plugin
+        .event(scoped_event(1, gen0, browse(200)), &mut host)
+        .unwrap();
+    let (origin_op, _) = host.pop();
+    plugin
+        .event(
+            scoped_event(
+                1,
+                gen0,
+                done(
+                    origin_op,
+                    json!({"ok":{"origin":"https://nas.example","origin_grant":"991","insecure_auth":false}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (secret_op, _) = host.pop();
+    plugin
+        .event(
+            scoped_event(
+                1,
+                gen0,
+                done(
+                    secret_op,
+                    json!({"ok":{"store_value":"password","revision":null}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (http_op, _) = host.pop();
+    plugin
+        .event(
+            scoped_event(
+                1,
+                gen0,
+                done(
+                    http_op,
+                    json!({"ok":{"state":"response","stream_handle":"770","status":207,"url":"https://nas.example/dav/","headers":[],"written":null}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (read_op, task) = host.pop();
+    assert!(matches!(
+        task,
+        Task::HttpRead {
+            handle: Id(770),
+            ..
+        }
+    ));
+
+    // Media-only generation advance arrives while PROPFIND body read is still in flight.
+    // WebDAV must keep tracking the Control HTTP job and close stream_handle 770 on completion.
+    host.blobs.insert(
+        Id(771),
+        b"<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
+            .to_vec(),
+    );
+    let cmds = plugin
+        .event(
+            scoped_event(
+                1,
+                gen_next_media,
+                HostEvent::Completed {
+                    operation_id: read_op,
+                    generation: gen_next_media,
+                    result: json!({"ok":{"eof":true,"text":null,"blob":"771"}}),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::ProvideSourcePage { page, .. }] if page.entries.len() == 1
+    ));
+    assert!(
+        host.closed.contains(&Id(770)),
+        "surviving Control HTTP stream handle must be closed after media advance"
+    );
+
+    // Context advance still revokes window state cleanly.
+    plugin
+        .event(scoped_event(1, gen_next_media, browse(201)), &mut host)
+        .unwrap();
+    let _ = host.pop();
+    assert_eq!(plugin.windows[&Id(1)].jobs.len(), 1);
+    plugin
+        .event(
+            scoped_event(
+                1,
+                gen_next_context,
+                HostEvent::StateChanged {
+                    generation: gen_next_context,
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(plugin.windows[&Id(1)].jobs.is_empty());
+    assert!(plugin.windows[&Id(1)].cache.is_none());
+}

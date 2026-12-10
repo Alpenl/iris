@@ -36,7 +36,8 @@ fn archive(extra: &str) -> Vec<u8> {
 fn archive_id(id: &str, extra: &str) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let json = format!(
-        r#"{{"id":"{id}","name":"test","version":"1","protocol":2,"abi":2,"entry":"plugin.wasm"{extra}}}"#
+        r#"{{"id":"{id}","name":"test","version":"1","api_version":"{}","protocol":2,"abi":2,"entry":"plugin.wasm"{extra}}}"#,
+        iris_api::PLUGIN_API_VERSION
     );
     for (name, bytes) in [("plugin.json", json.as_bytes()), ("plugin.wasm", b"wasm")] {
         writer

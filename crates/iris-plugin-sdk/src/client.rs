@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 pub struct Init {
     pub protocol: u32,
     pub abi: u32,
+    pub api_version: String,
     pub host_version: String,
     pub capabilities: BTreeSet<Capability>,
     pub features: BTreeSet<String>,
@@ -20,6 +21,7 @@ impl Init {
             HostEvent::Init {
                 protocol,
                 abi,
+                api_version,
                 host_version,
                 capabilities,
                 features,
@@ -27,6 +29,7 @@ impl Init {
             } => Some(Self {
                 protocol: *protocol,
                 abi: *abi,
+                api_version: api_version.clone(),
                 host_version: host_version.clone(),
                 capabilities: capabilities.clone(),
                 features: features.clone(),

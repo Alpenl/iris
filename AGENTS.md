@@ -73,3 +73,12 @@ cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D w
 # 4. 涉及插件 API / SDK / 官方插件源码时，校验官方 Wasm 包一致性
 python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 ```
+
+---
+
+## 4. 批量合并 PR 与发版协作准则
+
+1. **不私自打碎已绿 PR**：Review 已在 CI 全绿的 PR 时，先向用户汇报高优先级缺陷并确认处理策略（直接合并 / 汇总到最后一个 PR 统一修复 / 单独开 follow-up PR），不要逐个强推覆盖已绿提交导致串行重跑多轮 CI。
+2. **批量合并只在最终整合树上验一次**：连续合入多个 PR 时，不在每个中间 rebase 节点反复跑全套本地测试、`clippy` 或 Wasm 重建；只在最终整合好的代码树上集中跑一次验证。
+3. **合并后立即发版走单次 `main` Checks 闭环**：用户要求“合并后直接发下个版本”时，将版本号 bump 与 `CHANGELOG.md` 直接跟在合并之后提交到 `main`（不再额外开版本 bump PR 跑重复的 `pull_request` CI），只等待最终发版 commit 的一次受信任 `push` `Checks` 全绿后即打 tag 触发发布构建。
+

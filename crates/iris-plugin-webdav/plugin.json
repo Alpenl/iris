@@ -1,7 +1,8 @@
 {
   "id": "iris.webdav",
   "name": "WebDAV 远程存储",
-  "version": "0.0.26",
+  "version": "0.1.0",
+  "api_version": "0.0.1",
   "author": "Iris",
   "description": "异步浏览 NAS 与云盘 WebDAV 目录；每个服务器由宿主独立授权",
   "protocol": 2,

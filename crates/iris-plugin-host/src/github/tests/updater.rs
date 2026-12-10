@@ -9,7 +9,7 @@ fn malformed_archive() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
+    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"0.0.1","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
         .unwrap();
     zip.start_file("plugin.wasm", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -33,7 +33,10 @@ fn prepended_archive_is_accepted_only_by_zip_decoder() {
 }
 
 fn with_release(check: impl FnOnce(&PluginUpdaterConfig)) {
-    let bytes = malformed_archive();
+    with_release_bytes(malformed_archive(), check);
+}
+
+fn with_release_bytes(bytes: Vec<u8>, check: impl FnOnce(&PluginUpdaterConfig)) {
     let sha: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
         .as_ref()
         .iter()
@@ -130,9 +133,61 @@ fn update_check_rejects_zip_accepted_by_decoder_but_not_preflight() {
             },
         };
         assert_eq!(
-            execute_single_update_check(&target, config, &CancelToken::new()).unwrap_err(),
+            execute_single_update_check(&target, true, config, &CancelToken::new()).unwrap_err(),
             package_error(ErrorCode::InvalidArgument)
         );
+    });
+}
+
+#[test]
+fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"9.0.0","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
+        .unwrap();
+    zip.start_file("plugin.wasm", opts).unwrap();
+    zip.write_all(b"wasm").unwrap();
+    let archive_bytes = zip.finish().unwrap().into_inner();
+
+    let make_target = || GithubCheckTarget {
+        plugin_id: "test.example".into(),
+        plugin_name: "test".into(),
+        current_version: "1.0.0".into(),
+        source: GithubSourceRecord {
+            owner: "test".into(),
+            repo: "example".into(),
+            pinned_tag: None,
+            release_tag: Some("v1.0.0".into()),
+            archive_sha256: Some("0".repeat(64)),
+            auto_update: true,
+        },
+    };
+
+    // 1. Fresh install rejects incompatible api_version with localized diagnostic message.
+    with_release_bytes(archive_bytes.clone(), |config| {
+        let spec = GithubPluginSpec {
+            owner: "test".into(),
+            repo: "example".into(),
+            target: GithubPluginTarget::Latest,
+            asset_hint: None,
+        };
+        let err = execute_install_fetch(&spec, config, &CancelToken::new()).unwrap_err();
+        assert!(err.contains("9.0.0") && err.contains(iris_api::PLUGIN_API_VERSION));
+    });
+
+    // 2. Background check (!manual) skips incompatible api_version cleanly (`Ok(None)`).
+    with_release_bytes(archive_bytes.clone(), |config| {
+        let res = execute_single_update_check(&make_target(), false, config, &CancelToken::new())
+            .expect("background check should not fail on incompatible api_version");
+        assert!(res.is_none());
+    });
+
+    // 3. Manual check surfaces localized incompatibility error.
+    with_release_bytes(archive_bytes, |config| {
+        let err = execute_single_update_check(&make_target(), true, config, &CancelToken::new())
+            .unwrap_err();
+        assert!(err.contains("9.0.0") && err.contains(iris_api::PLUGIN_API_VERSION));
     });
 }
 

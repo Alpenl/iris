@@ -5,12 +5,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iris_api::v2::{ErrorCode, Id, Manifest};
+use iris_api::v2::{ErrorCode, Id};
 use iris_base::rt::{CancelToken, Deadline};
 
 use super::{
     Notice, PluginStatus, ReviewSummary,
-    jobs::{Work, guarded},
+    jobs::{DecisionResult, Work, guarded, guarded_detailed},
     worker::{PendingReview, Plugin, Worker},
 };
 use crate::{
@@ -43,8 +43,8 @@ impl Worker {
         let resources = self.config.runtime.resources.clone();
         self.submit(true, "review-github", move || Work::Reviewed {
             id,
-            result: guarded(|| {
-                Review::from_github(bytes, github, &installer, &resources, &worker_cancel)
+            result: guarded_detailed(|| {
+                Review::from_github_detailed(bytes, github, &installer, &resources, &worker_cancel)
             })
             .map(Box::new),
         })?;
@@ -77,9 +77,10 @@ impl Worker {
         self.submit(true, "github-upgrade", move || Work::GithubUpgraded {
             window,
             manual,
-            result: guarded(|| {
-                let decision = installer
-                    .apply_or_review_github_upgrade(bytes, github, manual, &resources, &cancel)?;
+            result: guarded_detailed(|| {
+                let decision = installer.apply_or_review_github_upgrade_detailed(
+                    bytes, github, manual, &resources, &cancel,
+                )?;
                 let manifest = match &decision {
                     GithubUpgradeDecision::Applied { installed, .. } => {
                         installer.read_prior_manifest(installed).map(Arc::new)
@@ -95,7 +96,7 @@ impl Worker {
         &mut self,
         window: Id,
         manual: bool,
-        result: Result<(GithubUpgradeDecision, Option<Arc<Manifest>>), ErrorCode>,
+        result: DecisionResult<GithubUpgradeDecision>,
     ) {
         match result {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
@@ -183,14 +184,14 @@ impl Worker {
                     log::warn!("failed to deliver GithubEscalated notice: {err:?}");
                 }
             }
-            Err(error) => {
+            Err((error, message)) => {
                 if error == ErrorCode::Cancelled && !manual {
                     log::info!(
                         "GitHub automatic update cancelled (policy changed or task cancelled)"
                     );
                 } else {
                     log::warn!("GitHub update execution failed: {error:?}");
-                    self.error(window, None, None, error, None);
+                    self.error(window, None, None, error, message);
                 }
             }
         }

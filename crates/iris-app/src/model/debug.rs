@@ -378,6 +378,7 @@ mod tests {
   "version": "0.0.15",
   "protocol": 2,
   "abi": 2,
+  "api_version": "0.0.1",
   "entry": null,
   "permissions": ["ui_theme"],
   "theme": {

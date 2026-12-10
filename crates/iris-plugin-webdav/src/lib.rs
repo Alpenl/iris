@@ -72,19 +72,15 @@ impl WebDav {
                 let Some(mut lease) = self.windows.checkout(window, generation) else {
                     return Err(ErrorCode::QuotaExceeded);
                 };
-                if let Some((old, next)) = lease.generation_changed() {
-                    // The host revokes the old scope before delivering this one;
-                    // directory pagination cache stays valid within the same context.
+                if let Some((old, next)) = lease.generation_changed()
+                    && old.context != next.context
+                {
+                    // Context advances revoke every per-window Control task and handle;
+                    // media/seek-only advances preserve in-flight Control HTTP/Storage jobs
+                    // and explicit `SourceResolve` cancellations arrive via `RequestCancelled`.
                     self.lost_scope(window);
-                    let same_context = old.context == next.context;
-                    let cache = same_context.then(|| lease.state.cache.take()).flatten();
-                    let editing = same_context.then(|| lease.state.editing.take()).flatten();
                     lease.state.ops.clear_revoked();
-                    lease.state = WindowState {
-                        cache,
-                        editing,
-                        ..Default::default()
-                    };
+                    lease.state = WindowState::default();
                 }
                 let result = self.window(window, &mut lease.state, *body, host);
                 self.windows.checkin(lease);

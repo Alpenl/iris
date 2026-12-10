@@ -149,6 +149,11 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) speed_ramp: Option<SpeedShortcutRamp>,
     pub(super) last_now_playing: Instant,
     pub(super) locale: UiLocale,
+    /// Armed by timeline scrub/click (`seek_percent`) until playback settles before EOF
+    /// or absorbs a single resulting `Ended(true)` without triggering auto-advance.
+    pub(super) scrub_seek_pending: bool,
+    /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
+    pub(super) frame_step_pending: bool,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -197,6 +202,8 @@ impl<S> PlaybackOrchestrator<S> {
             speed_ramp: None,
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             locale: UiLocale::default(),
+            scrub_seek_pending: false,
+            frame_step_pending: false,
         }
     }
 

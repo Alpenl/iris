@@ -205,6 +205,7 @@ impl<S> AppModel<S> {
 
     fn sync_resolved_locale(&mut self, locale: UiLocale) {
         self.active_locale = locale;
+        iris_plugin_host::PluginRegistry::set_error_locale(locale);
         self.playback.set_locale(locale);
         self.catalog.set_locale(locale);
         self.plugins.set_locale(locale);

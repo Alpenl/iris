@@ -10,9 +10,9 @@
 //! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[Settings]` `[Pin]` (`[SidebarToggle]` when `Side::Right`) |
-//!   compact 40px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with inactive
-//!   dimming & `#C42B1C` Close hover)
+//! - Right: `[UpdatePill?]` `[PresetPill]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
+//!   `[Pin]` + compact 40px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with
+//!   inactive dimming & `#C42B1C` Close hover)
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -127,8 +127,8 @@ fn titlebar_right_tool_order(is_macos: bool, directory_side: Side) -> &'static [
     match (is_macos, directory_side) {
         (true, Side::Left) => &[Pin, Settings],
         (true, Side::Right) => &[Pin, Settings, SidebarToggle],
-        (false, Side::Left) => &[Settings, Pin],
-        (false, Side::Right) => &[Settings, Pin, SidebarToggle],
+        (false, Side::Left) => &[Settings],
+        (false, Side::Right) => &[Settings, SidebarToggle],
     }
 }
 
@@ -221,10 +221,17 @@ pub(super) fn render_titlebar(
             .flex()
             .items_center()
             .gap(px(2.))
-            .pr(px(2.))
             .children(update_pill)
             .child(preset_pill)
             .children(right_tool_elements);
+        let win_control_group = div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children(pin_btn.take())
+            .child(win_controls(m, window, false, true, t));
 
         bar.child(
             div()
@@ -247,7 +254,7 @@ pub(super) fn render_titlebar(
         ))
         .child(right_tools)
         .child(titlebar_divider(hide_dividers, t, 2.))
-        .child(win_controls(m, window, false, true, t))
+        .child(win_control_group)
     }
 }
 
@@ -1726,14 +1733,14 @@ mod tests {
             titlebar_right_tool_order(true, Side::Right),
             &[Pin, Settings, SidebarToggle]
         );
-        assert_eq!(
-            titlebar_right_tool_order(false, Side::Left),
-            &[Settings, Pin]
-        );
-        assert_eq!(
-            titlebar_right_tool_order(false, Side::Right),
-            &[Settings, Pin, SidebarToggle]
-        );
+        // On Windows, Pin lives inside the dedicated 4-control caption cluster so
+        // SidebarToggle or the divider never splits Pin from [Min, Max, Close].
+        let win_left = titlebar_right_tool_order(false, Side::Left);
+        let win_right = titlebar_right_tool_order(false, Side::Right);
+        assert_eq!(win_left, &[Settings]);
+        assert_eq!(win_right, &[Settings, SidebarToggle]);
+        assert!(!win_left.contains(&Pin));
+        assert!(!win_right.contains(&Pin));
     }
 
     #[test]

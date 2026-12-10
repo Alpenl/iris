@@ -62,6 +62,7 @@ fn source() -> GithubSourceRecord {
 fn package(version: &str, secrets: bool) -> Vec<u8> {
     let manifest = serde_json::json!({
         "id": "test.github", "name": "GitHub", "version": version,
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "protocol": 2, "abi": 2, "entry": null,
         "permissions": if secrets { vec!["secrets"] } else { vec![] },
         "theme": {"name": "GitHub", "accent": "#4ea1ff"}

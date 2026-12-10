@@ -17,6 +17,9 @@ use std::{
     time::Duration,
 };
 
+pub(super) type DetailedError = (ErrorCode, Option<String>);
+pub(super) type DecisionResult<T> = Result<(T, Option<Arc<Manifest>>), DetailedError>;
+
 pub(super) struct Completed {
     pub work: Work,
     pub _lease: Reservation,
@@ -38,7 +41,7 @@ pub(super) enum Work {
     },
     Reviewed {
         id: Id,
-        result: Result<Box<Review>, ErrorCode>,
+        result: Result<Box<Review>, DetailedError>,
     },
     Installed {
         window: Id,
@@ -55,7 +58,7 @@ pub(super) enum Work {
     GithubUpgraded {
         window: Id,
         manual: bool,
-        result: Result<(GithubUpgradeDecision, Option<Arc<Manifest>>), ErrorCode>,
+        result: DecisionResult<GithubUpgradeDecision>,
     },
     GithubPolicyUpdated {
         window: Id,
@@ -67,13 +70,7 @@ pub(super) enum Work {
         window: Id,
         plugin: String,
         path: PathBuf,
-        result: Result<
-            (
-                crate::installation::DevReloadDecision,
-                Option<Arc<Manifest>>,
-            ),
-            ErrorCode,
-        >,
+        result: DecisionResult<crate::installation::DevReloadDecision>,
     },
 }
 impl Worker {
@@ -267,12 +264,12 @@ impl Worker {
                             }
                         }
                     }
-                    Err(error) => {
+                    Err((error, message)) => {
                         self.reviews.remove(&id);
                         self.review_slots.remove(&id);
                         #[cfg(any(debug_assertions, feature = "devtools"))]
                         self.dev_review_sources.remove(&id);
-                        self.error(window, None, Some(id), error, None);
+                        self.error(window, None, Some(id), error, message);
                     }
                 }
             }
@@ -606,8 +603,10 @@ impl Worker {
         let resources = self.config.runtime.resources.clone();
         self.submit(true, "review", move || Work::Reviewed {
             id,
-            result: guarded(|| Review::read(&path, &installer, &resources, &worker_cancel))
-                .map(Box::new),
+            result: guarded_detailed(|| {
+                Review::read_detailed(&path, &installer, &resources, &worker_cancel)
+            })
+            .map(Box::new),
         })?;
         self.reviews.insert(
             id,
@@ -647,4 +646,10 @@ pub(super) fn remove_installation_data(setup: &Setup, installation_id: &str) {
 }
 pub(super) fn guarded<T>(f: impl FnOnce() -> Result<T, ErrorCode>) -> Result<T, ErrorCode> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(ErrorCode::Internal))
+}
+pub(super) fn guarded_detailed<T>(
+    f: impl FnOnce() -> Result<T, (ErrorCode, Option<String>)>,
+) -> Result<T, (ErrorCode, Option<String>)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or(Err((ErrorCode::Internal, None)))
 }

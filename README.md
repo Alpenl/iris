@@ -146,7 +146,7 @@ The list below is the default Iris scheme. You can switch to the mpv or PotPlaye
 
 ## Plugins
 
-Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) sandbox against the headless `iris-api` protocol (`protocol: 2`, `ABI: 2`). Within the permissions a user grants, a plugin can:
+Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) sandbox against the headless `iris-api` protocol (`protocol: 2`, `ABI: 2`, `PLUGIN_API_VERSION = "0.0.1"`). Within the permissions a user grants, a plugin can:
 
 - Add multi-instance data sources and remote search.
 - Restyle the UI (colors, corner radius, bar heights) or hide the title bar for a cinema-style window. The host always keeps recovery paths available.
@@ -154,9 +154,9 @@ Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) s
 - Draw interactive vector HUDs over the viewport. There are 7 overlay node types.
 - Write structured logs, which the host rate-limits and redacts.
 
-Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides). Community themes and plugins can be discovered via the built-in read-only **Community Plugin & Theme Directory** (`examples/registry.json`, [Registry Spec](docs/PLUGIN_REGISTRY.md)) or installed directly from GitHub Releases using npm-style specifiers (`owner/repo`, `github:owner/repo`, or `owner/repo#v0.0.2` to pin a tag) with streaming `SHA-256` verification, native permission review, a grouped **Capability Audit Summary**, per-plugin diagnostics/quota drawers, and automatic background updates that preserve credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory includes four zero-Wasm declarative Theme v2 packs (`daylight-studio`, `nordic-glass`, `pot-studio`, `cinema-ui`) plus `watch-stats` and `virtual-audio` Wasm SDK examples, alongside the zero-dependency `scripts/iris-plugin.py` scaffolding and packaging CLI.
+Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides), versioned independently (`0.1.0`, targeting `api_version: "0.0.1"`). Community themes and plugins hosted under the [`iris-plugins`](https://github.com/iris-plugins) organization can be discovered via the built-in read-only **Community Plugin & Theme Directory** (`iris-plugins/.github/main/registry.json`, [Registry Spec](docs/PLUGIN_REGISTRY.md)) or installed directly from GitHub Releases using any `owner/repo` (`github:owner/repo`, `owner/repo#v0.0.2` to pin a tag) or local `.irisplugin` package with streaming `SHA-256` verification, API version compatibility checks (`0.0.1`), native permission review, a grouped **Capability Audit Summary**, per-plugin diagnostics/quota drawers, and automatic background updates that preserve credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory includes five zero-Wasm declarative Theme v2 packs (`slate-minimal`, `daylight-studio`, `nordic-glass`, `pot-studio`, `cinema-ui`) plus `watch-stats` and `virtual-audio` Wasm SDK examples, alongside the zero-dependency `scripts/iris-plugin.py` scaffolding and packaging CLI.
 
-Start with the [Plugin Development Guide](docs/PLUGINS.md).
+Start with the [Plugin Development Guide](docs/PLUGINS.md) and the [API 0.0.1 Migration Guide](docs/PLUGIN_API_0_0_1_MIGRATION.md).
 
 ## Data and privacy
 
@@ -224,6 +224,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` / `iris
 | [Changelog](CHANGELOG.md) | Release and continuous development history (`v0.0.7`–`v0.0.26`) |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, rendering stack, data flow |
 | [Plugin Development Guide](docs/PLUGINS.md) | Writing and packaging plugins |
+| [Plugin API 0.0.1 Migration](docs/PLUGIN_API_0_0_1_MIGRATION.md) | `api_version: "0.0.1"`, single-preset schema, version decoupling & `iris-plugins` org migration |
 | [Community Plugin Registry](docs/PLUGIN_REGISTRY.md) | Read-only `registry.json` schema, security model, capability audit & CI/hardware playbook |
 | [Plugin V2 Architecture](docs/PLUGIN_V2_ARCHITECTURE.md) | Full plugin contract, quotas and acceptance criteria |
 | [Plugin V2 Decisions](docs/PLUGIN_V2_DECISIONS.md) | Design decisions behind the plugin system |

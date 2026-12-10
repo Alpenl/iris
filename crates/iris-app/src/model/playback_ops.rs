@@ -248,7 +248,33 @@ impl<S: SessionPort> AppModel<S> {
                 QueueOrder::Shuffle => OnEof::Shuffle,
             };
         }
+        if self.workbench.settings.on_eof.is_loop_file() {
+            if st.is_live {
+                return OnEof::Pause;
+            }
+            return if self.last_non_loop_on_eof.is_loop_file() {
+                OnEof::Pause
+            } else {
+                self.last_non_loop_on_eof
+            };
+        }
         self.workbench.settings.on_eof
+    }
+
+    pub(super) fn clear_active_loop_for_queue(&mut self) -> WorkbenchDomainChanges {
+        if self.workbench.settings.on_eof.is_loop_file() {
+            let fallback = if self.last_non_loop_on_eof.is_loop_file() {
+                OnEof::Pause
+            } else {
+                self.last_non_loop_on_eof
+            };
+            self.set_on_eof(fallback)
+        } else if self.playback.session().state().loop_file {
+            let _ = self.playback.session_mut().execute(Command::SetLoop(false));
+            WorkbenchDomainChanges::empty()
+        } else {
+            WorkbenchDomainChanges::empty()
+        }
     }
 
     /// Applies a unified 5-state playback/loop mode selection across both standalone/playlist
@@ -259,24 +285,14 @@ impl<S: SessionPort> AppModel<S> {
     pub fn set_playback_mode(&mut self, mode: OnEof) -> (WorkbenchDomainChanges, bool) {
         let in_queue = self.is_queue_active_for_current();
         if in_queue {
-            let mut wb = WorkbenchDomainChanges::empty();
             let mut queue_changed = false;
             self.queue_stop_after_current = mode == OnEof::Pause;
-            if mode == OnEof::Loop {
-                wb = self.set_on_eof(OnEof::Loop);
+            let wb = if mode == OnEof::Loop {
+                self.set_on_eof(OnEof::Loop)
             } else {
                 // If persisted `on_eof` was `Loop`, restore the remembered non-loop setting so
                 // the next queued track does not re-enable `loop-file=inf` on `Session::load`.
-                if self.workbench.settings.on_eof.is_loop_file() {
-                    let fallback = if self.last_non_loop_on_eof.is_loop_file() {
-                        OnEof::Pause
-                    } else {
-                        self.last_non_loop_on_eof
-                    };
-                    wb = self.set_on_eof(fallback);
-                } else if self.playback.session().state().loop_file {
-                    let _ = self.playback.session_mut().execute(Command::SetLoop(false));
-                }
+                let wb = self.clear_active_loop_for_queue();
                 let target_order = match mode {
                     OnEof::Next => Some(QueueOrder::Sequential),
                     OnEof::RepeatAll => Some(QueueOrder::RepeatAll),
@@ -286,10 +302,12 @@ impl<S: SessionPort> AppModel<S> {
                 if let Some(order) = target_order
                     && self.catalog.queue_order() != order
                 {
-                    self.set_queue_order(order);
+                    self.catalog.set_queue_order(order);
+                    let _ = self.catalog.save_queue();
                     queue_changed = true;
                 }
-            }
+                wb
+            };
             return (wb, queue_changed);
         }
 
@@ -351,7 +369,10 @@ impl<S: SessionPort> AppModel<S> {
             effective_on_eof,
             now,
         );
-        if report.eof_outcome == EofOutcome::SaveAndSettle && self.queue_stop_after_current {
+        if report.eof_outcome == EofOutcome::SaveAndSettle
+            && report.eof_natural_settle
+            && self.queue_stop_after_current
+        {
             self.queue_stop_after_current = false;
         }
         report

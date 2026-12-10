@@ -26,8 +26,8 @@
 
 ```text
 <plugin-id>.irisplugin       # ZIP (Stored/Deflate)；开发态可为同名目录
-├── plugin.json             # protocol、abi、能力声明、网络范围、贡献项
-├── plugin.wasm             # 可选；纯声明式主题可省略 entry
+├── plugin.json             # protocol、abi、api_version、能力声明、网络范围、贡献项
+├── plugin.wasm             # 可选；纯声明式主题/预设可省略 entry
 └── assets/                 # 声明的静态资源
 ```
 
@@ -35,7 +35,7 @@
 - 设置中的安装选择器先校验不可变包快照，再审核授权和原子安装；失败保留旧版本。禁止运行包内原生可执行文件。
 - 安装审核保留已读取的不可变包内容，后台完成格式及 Wasm 编译校验；批准前不实例化或执行 start/init。审核有效期 5 分钟，协调器最多保留两份；批准绑定所展示的摘要、权限及旧安装记录，在安装锁内再次比对旧记录。期间换文件或另一窗口完成更新都不能偷换审核对象。ZIP 中央目录最多 4 MiB，先验证记录数量、偏移及范围，再交给 ZIP 库解析。
 - 校验 ZIP 条目数、压缩及展开总量；拒绝绝对路径、盘符/UNC、`..`、反斜杠歧义、NUL、符号链接/reparse 越界、重复路径和大小写折叠冲突。开发目录也验证最终路径归属，不把 ZIP 路径规则当作目录安全替代品。
-- 清单含 `protocol: 2`、`abi: 2`、`entry`、能力与网络范围声明；未知协议、必需能力、导入或不支持的 Wasm 特性拒绝加载。可选贡献项允许明确的能力发现与降级，不静默授予权限。
+- 清单含 `protocol: 2`、`abi: 2`、`api_version`（当前 `PLUGIN_API_VERSION = "0.0.1"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、不兼容 `api_version`（按 Cargo SemVer `^P` 语义：安装/审核/加载/自动更新阶段执行 `check_api_compatibility`；`Manifest::validate()` 仅校验格式以便读取已装旧清单）、必需能力、导入或不支持的 Wasm 特性拒绝加载。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
 - 首版上限：包 32 MiB、展开 64 MiB、1,024 项、单 Wasm 16 MiB、单清单 64 KiB。所有额度在读入/展开前及过程中核算。
 
 ### 2.2 身份、升级与凭据
@@ -302,7 +302,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 - 原生媒体详情提供评分、颜色和分页时间标记编辑，时间轴显示已保存标记。用户触发插件命令/控件时，宿主通过 `SelectionGranted { selection, media, count }` 仅授权当前可持久化媒体；句柄绑定安装、控制实例、媒体代次及 5 分钟有效期，撤销时在途作业继续持有配额直到退出。
 - `ReadAnnotation { request_id, selection, index, marker_offset }` 每次返回一个选中项、最多 32 个标记及下一页偏移；不返回 URI/本地路径。`EditAnnotation { request_id, selection, edit }` 通过 `AnnotationResult` 返回空成功列表或明确错误；读取成功列表包含一个 AnnotationPage。所有文件锁、读取、合并和原子写入均在后台完成，提交前复查撤销，提交成功后不因晚到取消回滚。UI 接受不可变快照并拒绝旧修订覆盖新快照；存在本地未提交编辑时拒绝替换。
 - SetTimelineMeta 的章节上限 1,000；heat 最多 256 个区间、intensity 0..100，skip 最多 64 个区间、标签 128 字节。每组区间有序不重叠、start < end、end 至多 7 天；总消息仍限 64 KiB。宿主显示热力和可点击跳过区域，提交元数据不自动跳转。
-- 主题为全局单选，保留对比度和退出无边框的护栏；命令 `context_menu: true` 仅贡献当前视口右键项，每插件 16 项、菜单总共 32 项。沿用 read_state/annotations 过滤，不授予浏览文件的隐式选择权限；工作区 presets 禁用/卸载时撤销运行期贡献，保留用户明确保存的个人设置。
+- 主题为全局单选，保留对比度和退出无边框的护栏；命令 `context_menu: true` 仅贡献当前视口右键项，每插件 16 项、菜单总共 32 项。沿用 read_state/annotations 过滤，不授予浏览文件的隐式选择权限；工作区单预设（每插件至多 1 个：`Manifest.preset` / `HostCommand::SetPreset { preset }` / `HostCommand::ActivatePreset { active }` 与单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`，规范 ID `plugin:<plugin_id>`）在禁用/卸载时撤销运行期贡献，保留用户明确保存的个人设置。
 
 ## 9. 权限矩阵与资源账本
 
@@ -359,11 +359,11 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 3. **官方包与交付演练**：构建 iris.guides/iris.webdav，准备 Rust Wasm 示例及打包流程；验证连接配置、凭据、稳定 source/media ID、收藏/续播、禁用状态和多实例行为。备份并测试失败回退；旧凭据在迁移成功前不删除。
 4. **一个切换变更**：同步提升 PROTOCOL_VERSION 到 2、更新所有示例/清单门禁/SDK fixtures、启用随包发现与发布打包、更新当前架构/开发文档，并删除 BuiltinPlugin、旧 process/Python 路径及已替代的内置实现。Windows 进程监管中被工具桥复用的通用部分应迁移保留，不能按旧目录整段误删。
 
-官方包在构建前生成到 `Resources/Plugins/`，归档与摘要索引一起嵌入宿主；源码戳和归档/规范内容双摘要可由构建脚本复核。启动扫描在后台先完成官方安装与迁移，再开放 ControlStore。迁移按安装身份记录完成日志，备份采用私有权限与内容寻址（每安装最多 8 份、每份不超过 16 MiB）；保留原 v1 文件和旧凭据，通用设置保持不变，仅在超长 WebDAV 连接 ID 被规范化时同步重写对应引用（见下段）。损坏记录不降级为空配置，只阻止对应安装加载；修正后可重试。已经存在的 v2 状态不由旧数据覆盖。
+官方包在构建前生成到 `Resources/Plugins/`，归档与摘要索引一起嵌入宿主；源码戳和归档/规范内容双摘要可由构建脚本复核。全仓实行三层版本解耦：7 个宿主 crate 随 `[workspace.package].version` 递增，`iris-api`/`iris-plugin-sdk` 固定遵循接口版本 `0.0.1`，官方插件（`iris.guides` / `iris.webdav`）与示例插件独立保持 `0.1.0`（声明 `"api_version": "0.0.1"`）；`scripts/build-official-plugins.py`（`root_cargo_closure`）在哈希输入时排除 `[workspace.package].version`，确保宿主版本号递增不改变 `Resources/Plugins/` 的 `source_sha256`。启动扫描在后台先完成官方安装与迁移，再开放 ControlStore。迁移按安装身份记录完成日志，备份采用私有权限与内容寻址（每安装最多 8 份、每份不超过 16 MiB）；保留原 v1 文件和旧凭据，通用设置保持不变，仅在超长 WebDAV 连接 ID 被规范化时同步重写对应引用（见下段）。损坏记录不降级为空配置，只阻止对应安装加载；修正后可重试。已经存在的 v2 状态不由旧数据覆盖。
 
 WebDAV 优先读取旧连接上的 `builtin.iris.webdav/<credential_key>`（缺省回退至 `builtin.iris.webdav/secret.<connection_id>`），复制到该官方安装的 `plugin-v2.<installation_id>` 凭据桶；若旧 URL 含账号密码，校验后将凭据转入系统存储并去除新配置中的 URL userinfo。长度不超过 48 字节的连接 ID 保持不变；超过 48 字节的旧连接 ID 确定性哈希映射为 `v1-<sha256_前16字节hex>` 以满足 64 字节 `is_valid_id` 约束，并同步重写 `locations.json`、`records.tsv`、`uri_records.tsv`、`recent.tsv`、`recent_uris.tsv` 与 `annotations.json` 中指向该旧连接 ID 的引用。旧 `allow_insecure_auth` 不迁移为网络授权，第一次使用仍须宿主 Origin/IP 与 HTTP 凭据确认。配置编辑先保存新的随机凭据键，再原子切换服务器列表引用；结果不确定时重读，旧凭据保留至明确成功回执。旧 A-B 插件的时间标记仅驻留内存，没有可迁移的持久记录；新的原生标注独立落库。
 
-切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。版本发布与协议切换分开管理，当前仅准许 0.0.x 的版本规则保持，0.1.0 发布需相应授权并同步版本门禁。
+切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.0.1"`）与官方/示例插件版本（`0.1.0`）各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
 
 ## 11. 演进路线图
 

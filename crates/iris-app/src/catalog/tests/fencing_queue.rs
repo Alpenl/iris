@@ -1283,4 +1283,41 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
     }
     let round2_unique: std::collections::HashSet<_> = round2.iter().cloned().collect();
     assert_eq!(round2_unique.len(), 4);
+
+    // Empty/filtered catalog (`len == 0`): manual Prev/Next while playing returns `Noop`,
+    // while EOF replay (`ended == true`) returns `ReplayCurrent`.
+    rig.catalog.set_local_directory(
+        LocalDirectory::default(),
+        &rig.plugins,
+        Some(&uris[0]),
+        uris[0].as_local_path(),
+    );
+    rig.player.state.ended = false;
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&uris[0]),
+            1,
+            true,
+            false,
+            Instant::now(),
+        ),
+        StepAction::Noop
+    ));
+    rig.player.state.ended = true;
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&uris[0]),
+            1,
+            true,
+            false,
+            Instant::now(),
+        ),
+        StepAction::ReplayCurrent
+    ));
 }

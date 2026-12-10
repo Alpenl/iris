@@ -40,9 +40,9 @@ pub use diagnostics::{
 pub use github::{
     DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_PLUGIN_REGISTRY_URL,
     GithubCheckTarget, GithubPluginSpec, GithubPluginTarget, GithubSourceRecord,
-    MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PluginRegistry, PluginUpdaterConfig,
-    PluginUpdaterEvent, PluginUpdaterHandle, RegistryEntry, RegistryKind, parse_github_plugin_spec,
-    parse_registry_json,
+    MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PLUGIN_REGISTRY_ORG, PluginRegistry,
+    PluginUpdaterConfig, PluginUpdaterEvent, PluginUpdaterHandle, RegistryEntry, RegistryKind,
+    parse_github_plugin_spec, parse_registry_json,
 };
 pub use hub::{
     Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ResolvedTimelineMeta,
@@ -71,6 +71,58 @@ pub use ui::{
     ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements,
     ThumbnailReceiver, TimelineLease, WindowAction, WindowSession, snapshot_from_input,
 };
+
+/// Formats a localized user-facing diagnostic when a plugin's declared `api_version`
+/// is incompatible with the host's [`iris_api::PLUGIN_API_VERSION`], returning `None` when compatible.
+pub fn format_api_incompatibility(
+    compat: &iris_api::ApiCompatibility,
+    locale: iris_core::locale::UiLocale,
+) -> Option<String> {
+    use iris_api::ApiCompatibility;
+    match compat {
+        ApiCompatibility::Compatible => None,
+        ApiCompatibility::MissingApiVersion => Some(match locale {
+            iris_core::locale::UiLocale::ZhHans => format!(
+                "插件未声明接口版本 api_version（当前宿主接口版本 {}），请更新插件或重新打包",
+                iris_api::PLUGIN_API_VERSION
+            ),
+            iris_core::locale::UiLocale::En => format!(
+                "plugin does not declare api_version (host expects {}); please update or repackage the plugin",
+                iris_api::PLUGIN_API_VERSION
+            ),
+        }),
+        ApiCompatibility::InvalidApiVersion { raw } => Some(match locale {
+            iris_core::locale::UiLocale::ZhHans => {
+                format!("插件声明的接口版本 api_version 无效：`{raw}`")
+            }
+            iris_core::locale::UiLocale::En => {
+                format!("plugin declares invalid api_version `{raw}`")
+            }
+        }),
+        ApiCompatibility::PluginTooOld { plugin, host } => Some(match locale {
+            iris_core::locale::UiLocale::ZhHans => {
+                format!("插件接口版本过旧（插件 {plugin}，宿主 {host}），请更新该插件")
+            }
+            iris_core::locale::UiLocale::En => {
+                format!(
+                    "plugin API version is too old (plugin {plugin}, host {host}); please update the plugin"
+                )
+            }
+        }),
+        ApiCompatibility::HostTooOld { plugin, host } => Some(match locale {
+            iris_core::locale::UiLocale::ZhHans => {
+                format!(
+                    "当前 Iris 宿主接口版本过旧（插件要求 {plugin}，宿主为 {host}），请更新 Iris"
+                )
+            }
+            iris_core::locale::UiLocale::En => {
+                format!(
+                    "Iris host plugin API is too old (plugin requires {plugin}, host is {host}); please update Iris"
+                )
+            }
+        }),
+    }
+}
 
 /// Maps a [`iris_core::bounded_json::BoundedJsonError`] to a protocol-2 [`iris_api::v2::ErrorCode`].
 pub(crate) const fn json_error(

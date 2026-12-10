@@ -31,7 +31,7 @@ use iris_app::{
 use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
 use iris_core::settings::AutoUpdateMode;
-use iris_plugin_host::{PluginHost, PluginUpdaterConfig, PluginUpdaterHandle};
+use iris_plugin_host::{PluginHost, PluginRegistry, PluginUpdaterConfig, PluginUpdaterHandle};
 
 use super::{IrisWindow, WindowShell};
 use crate::platform;
@@ -260,6 +260,11 @@ impl WindowManager {
         initial_paths: Vec<PathBuf>,
         cx: &mut App,
     ) -> anyhow::Result<()> {
+        let ui_locale = iris_core::locale::resolve_locale(
+            startup.settings().locale,
+            platform::system_locale_tag().as_deref(),
+        );
+        PluginRegistry::set_error_locale(ui_locale);
         let plugin_host = Arc::new(PluginHost::open_default(
             &startup.settings().disabled_plugins,
         ));
@@ -271,10 +276,6 @@ impl WindowManager {
             })),
         ));
         let mut updater = UpdaterController::live();
-        let ui_locale = iris_core::locale::resolve_locale(
-            startup.settings().locale,
-            platform::system_locale_tag().as_deref(),
-        );
         updater.set_locale(ui_locale);
         let updater_rx = updater.take_receiver();
 

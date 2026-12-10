@@ -535,8 +535,7 @@ impl Installer {
         } else {
             Provenance::User
         };
-        let package = Package::from_zip(&bytes, provenance).ok()?;
-        (package.digest == record.digest).then_some(package.manifest)
+        Package::read_prior_manifest_from_zip(&bytes, record.digest, &record.plugin_id, provenance)
     }
 
     pub(crate) fn read_prior_permissions(

@@ -89,7 +89,7 @@ pub(super) fn filter(
             }
             None
         }
-        HostEvent::PresetActivated { .. } | HostEvent::PresetDeactivated { .. } => None,
+        HostEvent::PresetActivated | HostEvent::PresetDeactivated => None,
         HostEvent::Tick { .. } => {
             if !read
                 && !grants.contains(&Capability::UiOverlay)
@@ -149,7 +149,7 @@ pub(super) fn global_command(command: &HostCommand) -> bool {
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetOverlay { .. }
             | HostCommand::SetTheme { .. }
-            | HostCommand::SetPresets { .. }
+            | HostCommand::SetPreset { .. }
             | HostCommand::Log { .. }
     )
 }

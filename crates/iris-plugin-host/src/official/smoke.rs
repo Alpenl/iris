@@ -53,6 +53,6 @@ pub fn check() -> Result<serde_json::Value, ErrorCode> {
         return Err(ErrorCode::Internal);
     }
     Ok(
-        serde_json::json!({"status":"ok","protocol":iris_api::PROTOCOL_VERSION,"abi":iris_api::v2::ABI_VERSION,"engine":RuntimeEngine::TARGET,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"debug":cfg!(debug_assertions),"plugins":rows}),
+        serde_json::json!({"status":"ok","protocol":iris_api::PROTOCOL_VERSION,"abi":iris_api::v2::ABI_VERSION,"api_version":iris_api::PLUGIN_API_VERSION,"engine":RuntimeEngine::TARGET,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"debug":cfg!(debug_assertions),"plugins":rows}),
     )
 }

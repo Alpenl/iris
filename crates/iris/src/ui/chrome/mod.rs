@@ -552,7 +552,23 @@ impl WindowShell {
         self.overlays.toggle_popover(kind);
         self.reconcile_input_focus(window, cx);
         match self.overlays.popover {
-            Some(PopoverKind::Presets) => self.wake_cursor(cx),
+            Some(PopoverKind::Presets) => {
+                self.wake_cursor(cx);
+                let vp_w = f32::from(window.viewport_size().width);
+                let t = ThemeTokens::of(cx);
+                if self.popover_anchor(PopoverKind::Presets).is_none()
+                    && (self.show_overlay_titlebar() || self.has_sidebar_bottom_entries(vp_w, t))
+                {
+                    let weak = cx.weak_entity();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.overlays.popover == Some(PopoverKind::Presets) {
+                                this.notify_ui(cx);
+                            }
+                        });
+                    });
+                }
+            }
             Some(_) => self.reveal_dock(cx),
             None => {
                 self.reconcile_hover_bottom_bars(window, cx);

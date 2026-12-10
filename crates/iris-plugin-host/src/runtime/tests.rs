@@ -29,7 +29,7 @@ fn package(reply: &str, permissions: Vec<Capability>, fields: &[&str]) -> Vec<u8
         (func (export "iris_on_event") (param i32 i32) (result i64) i64.const {output}))"#
     ))
     .unwrap();
-    let mut manifest = serde_json::json!({"id":"fixture.runtime","name":"Runtime","version":"1","protocol":2,"abi":2,"entry":"plugin.wasm","permissions":permissions});
+    let mut manifest = serde_json::json!({"id":"fixture.runtime","name":"Runtime","version":"1","api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,"abi":2,"entry":"plugin.wasm","permissions":permissions});
     if !fields.is_empty() {
         manifest["sensitive_keys"] = serde_json::json!(fields);
     }
@@ -489,4 +489,181 @@ fn only_control_load_registers_package_redaction() {
     );
     control.stop();
     wait(|| control.is_quiescent());
+}
+
+#[test]
+fn control_load_rejects_incompatible_api_version_with_diagnostic() {
+    let wasm = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1 2)
+        (func (export "iris_abi_version") (result i32) i32.const 2)
+        (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+        (func (export "iris_dealloc") (param i32 i32))
+        (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0))"#,
+    )
+    .unwrap();
+
+    for (suffix, api_ver) in [("missing", None), ("future", Some("9.0.0"))] {
+        let root = std::env::temp_dir().join(format!(
+            "iris-v2-runtime-api-{suffix}-{}-{}",
+            std::process::id(),
+            next_id().unwrap()
+        ));
+        let resources = Resources::new().unwrap();
+        let setup = Setup {
+            resources: resources.clone(),
+            state_directory: root.join("state"),
+            temporary_directory: root.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        };
+        let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+        let mut manifest = serde_json::json!({
+            "id": format!("fixture.api_{suffix}"),
+            "name": "ApiGate",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": []
+        });
+        if let Some(ver) = api_ver {
+            manifest["api_version"] = serde_json::json!(ver);
+        }
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
+            ("plugin.wasm", wasm.clone()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
+        let installed = installer
+            .install(
+                &bytes,
+                Approval {
+                    digest,
+                    grants: BTreeSet::new(),
+                    network: NetworkDeclaration::default(),
+                    previous: None,
+                },
+            )
+            .unwrap();
+
+        assert!(installer.read_prior_manifest(&installed).is_some());
+        let err = match Control::load(
+            &installer,
+            installed.clone(),
+            setup.clone(),
+            &CancelToken::new(),
+        ) {
+            Ok(_) => panic!("expected Control::load to fail for api_version={api_ver:?}"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ErrorCode::Unsupported);
+
+        let snap = resources.diagnostics.snapshot(
+            &installed.plugin_id,
+            Some(&installed.installation_id),
+            &resources.ledger,
+        );
+        let last_err = snap
+            .last_error
+            .expect("Control::load should record HostError diagnostic");
+        assert!(
+            last_err.message.contains(iris_api::PLUGIN_API_VERSION),
+            "expected diagnostic `{}` to include host PLUGIN_API_VERSION",
+            last_err.message
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Simulate a pre-0.0.1 installed archive containing retired `"presets": [...]` and no `api_version`.
+    let root = std::env::temp_dir().join(format!(
+        "iris-v2-runtime-legacy-presets-{}-{}",
+        std::process::id(),
+        next_id().unwrap()
+    ));
+    let resources = Resources::new().unwrap();
+    let setup = Setup {
+        resources: resources.clone(),
+        state_directory: root.join("state"),
+        temporary_directory: root.join("temp"),
+        vault: CredentialVault::in_memory(),
+        wake: Arc::new(|| {}),
+    };
+    let installer = Installer::new(root.join("packages"), resources.ledger.clone());
+    let legacy_manifest = serde_json::json!({
+        "id": "fixture.legacy_presets",
+        "name": "Legacy Preset Plugin",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": [],
+        "presets": [{"id": "cinema", "name": "Cinema"}]
+    });
+    let manifest_bytes = serde_json::to_vec(&legacy_manifest).unwrap();
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("plugin.json", manifest_bytes.as_slice()),
+        ("plugin.wasm", wasm.as_slice()),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    let archive_bytes = zip.finish().unwrap().into_inner();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for (path, bytes) in [
+        ("plugin.json", manifest_bytes.as_slice()),
+        ("plugin.wasm", wasm.as_slice()),
+    ] {
+        hash.update(&(path.len() as u64).to_le_bytes());
+        hash.update(path.as_bytes());
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    let digest: [u8; 32] = hash.finish().as_ref().try_into().unwrap();
+    let object = "fixture.legacy_presets-legacy.irisplugin".to_owned();
+    std::fs::create_dir_all(root.join("packages/objects")).unwrap();
+    std::fs::write(root.join("packages/objects").join(&object), &archive_bytes).unwrap();
+    let installed = crate::installation::Installed {
+        plugin_id: "fixture.legacy_presets".into(),
+        installation_id: "inst-legacy-presets".into(),
+        digest,
+        object,
+        grants: BTreeSet::new(),
+        network: NetworkDeclaration::default(),
+        github: None,
+    };
+
+    let prior = installer
+        .read_prior_manifest(&installed)
+        .expect("read_prior_manifest must still recover metadata for legacy presets archive");
+    assert_eq!(prior.name, "Legacy Preset Plugin");
+    assert_eq!(prior.version, "0.1.0");
+    assert_eq!(prior.api_version, None);
+
+    let err = match Control::load(
+        &installer,
+        installed.clone(),
+        setup.clone(),
+        &CancelToken::new(),
+    ) {
+        Ok(_) => panic!("Control::load must reject legacy presets archive"),
+        Err(err) => err,
+    };
+    assert_eq!(err, ErrorCode::Unsupported);
+    let snap = resources.diagnostics.snapshot(
+        &installed.plugin_id,
+        Some(&installed.installation_id),
+        &resources.ledger,
+    );
+    let last_err = snap
+        .last_error
+        .expect("Control::load should record localized API incompatibility diagnostic");
+    assert!(last_err.message.contains(iris_api::PLUGIN_API_VERSION));
+    let _ = std::fs::remove_dir_all(&root);
 }

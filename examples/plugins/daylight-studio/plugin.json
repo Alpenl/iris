@@ -1,7 +1,8 @@
 {
   "id": "example.daylight-studio",
   "name": "晴日工作室",
-  "version": "0.0.26",
+  "version": "0.1.0",
+  "api_version": "0.0.1",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

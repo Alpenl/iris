@@ -54,6 +54,8 @@ pub struct Manifest {
     pub protocol: u32,
     pub abi: u32,
     #[serde(default)]
+    pub api_version: Option<String>,
+    #[serde(default)]
     pub author: String,
     #[serde(default)]
     pub description: String,
@@ -82,15 +84,25 @@ pub struct Manifest {
     /// Optional declared command ID surfaced as a "Settings" button in Settings → Plugins.
     #[serde(default)]
     pub settings_command_id: Option<String>,
-    /// Optional declarative workspace presets contributed by this plugin (max 16).
+    /// Optional declarative workspace preset contributed by this plugin (at most one).
     #[serde(default)]
-    pub presets: Vec<PresetSpec>,
+    pub preset: Option<PresetSpec>,
 }
 
 impl Manifest {
+    /// Checks whether this manifest's declared `api_version` is compatible with `host_api`.
+    pub fn check_api_compatibility(&self, host_api: &str) -> crate::ApiCompatibility {
+        crate::check_api_compatibility(self.api_version.as_deref(), host_api)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.protocol != crate::PROTOCOL_VERSION || self.abi != super::ABI_VERSION {
             return Err("unsupported protocol or ABI");
+        }
+        if let Some(api_version) = &self.api_version
+            && (api_version.len() > 32 || crate::ApiVersion::parse(api_version).is_none())
+        {
+            return Err("invalid api_version");
         }
         if !crate::is_valid_id(&self.id)
             || self.name.trim().is_empty()
@@ -107,8 +119,8 @@ impl Manifest {
         {
             return Err("entry must be plugin.wasm");
         }
-        if self.entry.is_none() && self.theme.is_none() && self.presets.is_empty() {
-            return Err("missing module, declarative theme, or presets");
+        if self.entry.is_none() && self.theme.is_none() && self.preset.is_none() {
+            return Err("missing module, declarative theme, or preset");
         }
         let unique: std::collections::BTreeSet<_> = self.permissions.iter().collect();
         if unique.len() != self.permissions.len() {
@@ -164,7 +176,9 @@ impl Manifest {
         {
             return Err("invalid settings command");
         }
-        PresetSpec::validate_all(&self.presets)?;
+        if let Some(preset) = &self.preset {
+            preset.validate()?;
+        }
         Ok(())
     }
 }
@@ -275,6 +289,24 @@ mod tests {
         m.subscribe_events = vec!["seeked".into(), "seeked".into()];
         assert!(m.validate().is_err());
         m.subscribe_events = vec!["bad event".into()];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_api_version_validation_and_compatibility() {
+        let mut m = sample_manifest();
+        assert_eq!(m.api_version, None);
+        assert!(m.validate().is_ok());
+        assert_eq!(
+            m.check_api_compatibility(crate::PLUGIN_API_VERSION),
+            crate::ApiCompatibility::MissingApiVersion
+        );
+
+        m.api_version = Some("0.0.1".into());
+        assert!(m.validate().is_ok());
+        assert!(m.check_api_compatibility("0.0.1").is_compatible());
+
+        m.api_version = Some("invalid".into());
         assert!(m.validate().is_err());
     }
 }

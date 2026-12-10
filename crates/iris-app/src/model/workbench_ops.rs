@@ -385,10 +385,10 @@ impl<S> AppModel<S> {
     /// The plugin whose active preset took the whole sidebar (`layout.exclusive_sidebar`).
     /// While set, only that plugin's panel, toolbar buttons and status badges are shown.
     pub fn exclusive_sidebar_plugin(&self) -> Option<&str> {
-        let (plugin_id, preset_id) =
+        let plugin_id =
             iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)?;
         self.plugins
-            .preset_claims_sidebar(plugin_id, preset_id)
+            .preset_claims_sidebar(plugin_id)
             .then_some(plugin_id)
     }
 
@@ -548,14 +548,12 @@ impl<S: SessionPort> AppModel<S> {
     /// restores Graphite appearance + `"default"` preset, and pushes restored settings to playback.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
         let mut plugin_outcome = PluginBatchOutcome::default();
-        if let Some((pid, local_id)) =
+        if let Some(pid) =
             iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
         {
             let pid = pid.to_owned();
-            let local_id = local_id.to_owned();
-            let out = self.with_plugin_ctx(|ctrl, ctx| {
-                ctrl.send_preset_deactivated(ctx, &pid, &local_id, now)
-            });
+            let out =
+                self.with_plugin_ctx(|ctrl, ctx| ctrl.send_preset_deactivated(ctx, &pid, now));
             plugin_outcome.merge(out);
         }
         self.plugins.clear_deferred_preset_activation();
@@ -620,14 +618,10 @@ impl<S: SessionPort> AppModel<S> {
         )?;
         let mut plugin_outcome = PluginBatchOutcome::default();
         if outcome.settings_changed {
-            if let Some((old_pid, old_local_id)) =
-                iris_core::preset::parse_plugin_preset_id(&prev_active_preset)
-            {
+            if let Some(old_pid) = iris_core::preset::parse_plugin_preset_id(&prev_active_preset) {
                 let old_pid = old_pid.to_owned();
-                let old_local_id = old_local_id.to_owned();
-                let out = self.with_plugin_ctx(|ctrl, ctx| {
-                    ctrl.send_preset_deactivated(ctx, &old_pid, &old_local_id, now)
-                });
+                let out = self
+                    .with_plugin_ctx(|ctrl, ctx| ctrl.send_preset_deactivated(ctx, &old_pid, now));
                 plugin_outcome.merge(out);
             }
             self.plugins.clear_deferred_preset_activation();

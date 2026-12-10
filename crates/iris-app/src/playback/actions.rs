@@ -155,7 +155,19 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Replays the active track from `0` without reopening the stream.
     pub fn replay_current(&mut self) -> PlaybackActionOutcome {
-        let cmd = if self.session.state().ended {
+        let st = self.session.state();
+        if !st.loaded
+            || st.is_live
+            || !matches!(
+                self.session.kind(),
+                Some(iris_core::library::Kind::Video | iris_core::library::Kind::Audio)
+            )
+        {
+            return PlaybackActionOutcome::default();
+        }
+        self.scrub_seek_pending = false;
+        self.frame_step_pending = false;
+        let cmd = if st.ended {
             Command::SetPaused(false)
         } else {
             Command::SeekAbsolute(0.0)
@@ -172,7 +184,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 self.locale.pick("上一帧", "Prev Frame"),
             )
         };
-        self.execute_with_osd(cmd, Some(label.into()))
+        let out = self.execute_with_osd(cmd, Some(label.into()));
+        if forward && out.error.is_none() {
+            self.frame_step_pending = true;
+        }
+        out
     }
 
     fn remember_nonzero_volume(&mut self, volume: f64) {
@@ -715,7 +731,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         } else {
             Command::SeekPercentFast(pct)
         };
-        self.session.execute(cmd)
+        let res = self.session.execute(cmd);
+        if res.is_ok() {
+            self.scrub_seek_pending = true;
+        }
+        res
     }
 
     pub fn transform_view(&mut self, zoom: f64, pan: [f64; 2]) -> anyhow::Result<()> {

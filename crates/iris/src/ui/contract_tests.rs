@@ -1872,7 +1872,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     let empty = PluginDomainChanges::default();
     assert!(should_repaint_plugin_outcome(
         DirtySlots {
-            presets: true,
+            preset: true,
             ..Default::default()
         },
         false,

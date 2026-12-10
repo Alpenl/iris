@@ -11,9 +11,6 @@ use crate::workbench::{
     deserialize_opt_enum_or_none,
 };
 
-/// Maximum number of presets a single plugin may declare (manifest or runtime `SetPresets`).
-pub const MAX_PLUGIN_PRESETS: usize = 16;
-
 /// Known host built-in visual theme IDs that plugin presets may safely reference.
 pub const BUILTIN_THEME_IDS: &[&str] = &["graphite", "oled", "nord", "warm", "daylight", "paper"];
 
@@ -188,10 +185,9 @@ pub struct PresetPlaybackSpec {
     pub single_click_pause: Option<bool>,
 }
 
-/// Named workspace preset contributed by a plugin via `Manifest.presets` or `HostCommand::SetPresets`.
+/// Named workspace preset contributed by a plugin via `Manifest.preset` or `HostCommand::SetPreset`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PresetSpec {
-    pub id: String,
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -207,27 +203,20 @@ pub struct PresetSpec {
 }
 
 impl PresetSpec {
-    pub fn validate_all(presets: &[Self]) -> Result<(), &'static str> {
-        if presets.len() > MAX_PLUGIN_PRESETS {
-            return Err("too many plugin presets");
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for p in presets {
-            if !crate::is_valid_id(&p.id)
-                || p.id.len() > 64
-                || p.name.trim().is_empty()
-                || p.name.len() > 64
-                || p.description.as_ref().is_some_and(|d| d.len() > 160)
-                || p.icon
-                    .as_ref()
-                    .is_some_and(|ic| !crate::is_valid_id(ic) || ic.len() > 64)
-                || p.open_source_id
-                    .as_ref()
-                    .is_some_and(|sid| !crate::is_valid_id(sid) || sid.len() > 128)
-                || !seen.insert(p.id.as_str())
-            {
-                return Err("invalid plugin preset");
-            }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 64
+            || self.description.as_ref().is_some_and(|d| d.len() > 160)
+            || self
+                .icon
+                .as_ref()
+                .is_some_and(|ic| !crate::is_valid_id(ic) || ic.len() > 64)
+            || self
+                .open_source_id
+                .as_ref()
+                .is_some_and(|sid| !crate::is_valid_id(sid) || sid.len() > 128)
+        {
+            return Err("invalid plugin preset");
         }
         Ok(())
     }
@@ -244,7 +233,6 @@ mod tests {
     #[test]
     fn preset_spec_roundtrips_and_degrades_future_enums() {
         let raw = r#"{
-            "id": "bilibili_mode",
             "name": "B站模式",
             "description": "弹幕工具栏与右侧分区",
             "icon": "layers",
@@ -268,8 +256,8 @@ mod tests {
             "open_source_id": "bili_main"
         }"#;
         let spec: PresetSpec = serde_json::from_str(raw).unwrap();
-        assert!(PresetSpec::validate_all(std::slice::from_ref(&spec)).is_ok());
-        assert_eq!(spec.id, "bilibili_mode");
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.name, "B站模式");
         assert_eq!(spec.open_source_id.as_deref(), Some("bili_main"));
         let layout = spec.layout.as_ref().unwrap();
         assert_eq!(layout.theme, Some(PresetThemeSpec::SelfTheme));

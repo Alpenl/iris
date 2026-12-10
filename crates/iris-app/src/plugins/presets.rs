@@ -282,7 +282,7 @@ fn convert_plugin_preset_with_context<'w>(
         .map(|l| convert_layout_spec(plugin_id, info, l))
         .filter(|l| *l != LayoutPatch::default());
     let mut preset = WorkspacePreset {
-        id: plugin_preset_id(plugin_id, &spec.id),
+        id: plugin_preset_id(plugin_id),
         name: spec.name.clone(),
         description: spec.description.clone().unwrap_or_default(),
         origin: PresetOrigin::Plugin {
@@ -309,25 +309,18 @@ fn convert_plugin_preset_with_context<'w>(
     preset
 }
 
-/// Whether `plugin_id`'s preset `preset_id` takes the whole sidebar right now: it sets
+/// Whether `plugin_id`'s preset takes the whole sidebar right now: it sets
 /// `layout.exclusive_sidebar`, the plugin holds `UiSidebar`, and its sidebar panel is up.
 /// Without a panel the normal sidebar stays, so a crashed plugin never leaves it empty.
-pub(super) fn preset_claims_sidebar(
-    window: &WindowSession,
-    plugin_id: &str,
-    preset_id: &str,
-) -> bool {
-    window.presets().into_iter().any(|(pid, _, spec)| {
-        pid == plugin_id
-            && spec.id == preset_id
-            && spec
-                .layout
-                .as_ref()
-                .is_some_and(|l| l.exclusive_sidebar == Some(true))
-    }) && window
-        .list()
-        .iter()
-        .any(|p| p.id == plugin_id && p.has_capability(Capability::UiSidebar))
+pub(super) fn preset_claims_sidebar(window: &WindowSession, plugin_id: &str) -> bool {
+    window
+        .preset_for(plugin_id)
+        .and_then(|spec| spec.layout.as_ref())
+        .is_some_and(|l| l.exclusive_sidebar == Some(true))
+        && window
+            .list()
+            .iter()
+            .any(|p| p.id == plugin_id && p.has_capability(Capability::UiSidebar))
         && window
             .sidebar_panels()
             .iter()
@@ -357,41 +350,37 @@ pub(super) fn plugin_presets_as_workspace(window: &WindowSession) -> Vec<Workspa
         .collect()
 }
 
-/// Resolves a single plugin preset by canonical `"plugin:<pid>:<id>"` without converting
+/// Resolves a single plugin preset by canonical `"plugin:<pid>"` without converting
 /// unrelated presets across other plugins.
 pub(super) fn find_plugin_preset(window: &WindowSession, full_id: &str) -> Option<WorkspacePreset> {
-    let (target_pid, target_local_id) = parse_plugin_preset_id(full_id)?;
-    let (pid, pname, spec) = window
-        .presets()
-        .into_iter()
-        .find(|(pid, _, spec)| *pid == target_pid && spec.id == target_local_id)?;
-    let info = window.list().iter().find(|p| p.id == pid);
+    let target_pid = parse_plugin_preset_id(full_id)?;
+    let spec = window.preset_for(target_pid)?;
+    let info = window.list().iter().find(|p| p.id == target_pid);
+    let pname = info
+        .and_then(|p| p.binding.as_ref())
+        .map_or(target_pid, |b| b.manifest.name.as_str());
     let mut cached_sources = None;
     Some(convert_plugin_preset_with_context(
         window,
         &mut cached_sources,
         info,
-        pid,
+        target_pid,
         pname,
         spec,
     ))
 }
 
-/// Resolves only the display name of a single plugin preset by canonical `"plugin:<pid>:<id>"`.
+/// Resolves only the display name of a single plugin preset by canonical `"plugin:<pid>"`.
 pub(super) fn find_plugin_preset_name(window: &WindowSession, full_id: &str) -> Option<String> {
-    let (target_pid, target_local_id) = parse_plugin_preset_id(full_id)?;
-    window
-        .presets()
-        .into_iter()
-        .find(|(pid, _, spec)| *pid == target_pid && spec.id == target_local_id)
-        .map(|(_, _, spec)| spec.name.clone())
+    let target_pid = parse_plugin_preset_id(full_id)?;
+    window.preset_for(target_pid).map(|spec| spec.name.clone())
 }
 
-/// Returns canonical `"plugin:<pid>:<id>"` IDs for all enabled plugin presets in display order.
+/// Returns canonical `"plugin:<pid>"` IDs for all enabled plugin presets in display order.
 pub(super) fn plugin_preset_ids(window: &WindowSession) -> Vec<String> {
     window
         .presets()
         .into_iter()
-        .map(|(pid, _, spec)| plugin_preset_id(pid, &spec.id))
+        .map(|(pid, _, _)| plugin_preset_id(pid))
         .collect()
 }

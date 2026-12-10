@@ -132,7 +132,7 @@ pub struct PluginController {
     window: WindowSession,
     last_tick: Instant,
     deferred: Vec<(String, String)>,
-    deferred_preset_activation: Option<(String, String)>,
+    deferred_preset_activation: Option<String>,
     browse: BrowseState,
     stream: StreamPlaybackState,
     consent: HostConsentState,
@@ -432,22 +432,17 @@ impl PluginController {
         presets::find_plugin_preset_name(&self.window, full_id)
     }
 
-    pub(crate) fn preset_claims_sidebar(&self, plugin_id: &str, preset_id: &str) -> bool {
-        presets::preset_claims_sidebar(&self.window, plugin_id, preset_id)
+    pub(crate) fn preset_claims_sidebar(&self, plugin_id: &str) -> bool {
+        presets::preset_claims_sidebar(&self.window, plugin_id)
     }
 
     pub(crate) fn plugin_preset_ids(&self) -> Vec<String> {
         presets::plugin_preset_ids(&self.window)
     }
 
-    /// Raw manifest/runtime preset specifications contributed by `plugin_id` (if enabled).
-    pub fn presets_for_plugin(&self, plugin_id: &str) -> Vec<iris_api::PresetSpec> {
-        self.window
-            .presets()
-            .into_iter()
-            .filter(|(pid, _, _)| *pid == plugin_id)
-            .map(|(_, _, spec)| spec.clone())
-            .collect()
+    /// Raw manifest/runtime preset specification contributed by `plugin_id` (if enabled).
+    pub fn preset_for_plugin(&self, plugin_id: &str) -> Option<iris_api::PresetSpec> {
+        self.window.preset_for(plugin_id).cloned()
     }
 
     pub fn url_resolvers(&self, url: Option<&str>) -> Vec<(String, String)> {

@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.0.26"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2882,14 +2882,14 @@ dependencies = [
 
 [[package]]
 name = "iris-example-virtual-audio"
-version = "0.0.26"
+version = "0.1.0"
 dependencies = [
  "iris-plugin-sdk",
 ]
 
 [[package]]
 name = "iris-example-watch-stats"
-version = "0.0.26"
+version = "0.1.0"
 dependencies = [
  "iris-plugin-sdk",
 ]
@@ -2900,7 +2900,7 @@ version = "0.0.26"
 
 [[package]]
 name = "iris-plugin-guides"
-version = "0.0.26"
+version = "0.1.0"
 dependencies = [
  "iris-plugin-sdk",
 ]
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.0.26"
+version = "0.0.1"
 dependencies = [
  "iris-api",
  "serde",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-webdav"
-version = "0.0.26"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",

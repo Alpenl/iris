@@ -238,7 +238,9 @@ fn render_preset_row(
     let mono_font = ThemeFonts::of(cx).mono;
     let desc = p_str::preset_display_description(loc, preset);
     let plugin_badge = match &preset.origin {
-        PresetOrigin::Plugin { plugin_name, .. } => Some(plugin_name.clone()),
+        PresetOrigin::Plugin { plugin_name, .. } if plugin_name.trim() != label.as_ref().trim() => {
+            Some(plugin_name.clone())
+        }
         _ => None,
     };
     let target_id = preset.id.clone();
@@ -454,7 +456,7 @@ mod tests {
     fn presets_model_aligns_scroll_child_indices_sticky_footer_and_clamps_focus() {
         let mut all = PresetManager::builtin_presets();
         all.push(WorkspacePreset {
-            id: "plugin:demo:focus".into(),
+            id: "plugin:demo".into(),
             name: "Demo Focus".into(),
             description: String::new(),
             origin: PresetOrigin::Plugin {
@@ -490,7 +492,7 @@ mod tests {
         assert_eq!(entries[5].scroll_child, Some(8));
         assert_eq!(
             entries[5].action,
-            PopoverAction::ActivatePreset("plugin:demo:focus".into())
+            PopoverAction::ActivatePreset("plugin:demo".into())
         );
         // Divider at 9, custom header at 10 -> custom preset at 11.
         assert_eq!(entries[6].scroll_child, Some(11));
