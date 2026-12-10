@@ -159,6 +159,27 @@ impl NetworkExecutor {
         Ok((handle, busy))
     }
 
+    /// Reclaims any HTTP handles whose cancellation token has already fired
+    /// (for example a `SourceResolve` / `SourceBrowse` handle cancelled via
+    /// `request_cancel` after `HttpStart` was delivered to the guest).
+    /// Drops removed handles after releasing `handles` so quota reservations
+    /// and sockets tear down cleanly without holding the map lock.
+    fn reap_cancelled_http(&self) {
+        let dead: Vec<Arc<HttpHandle>> = {
+            let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let cancelled_keys: Vec<u64> = handles
+                .http
+                .iter()
+                .filter_map(|(&id, handle)| handle.cancel.is_cancelled().then_some(id))
+                .collect();
+            cancelled_keys
+                .into_iter()
+                .filter_map(|id| handles.http.remove(&id))
+                .collect()
+        };
+        drop(dead);
+    }
+
     fn opened(&self, id: u64, value: serde_json::Value) -> IoOutcome {
         let weak = Arc::downgrade(&self.0);
         IoOutcome::new(value, None).on_discard(move || {
@@ -247,6 +268,7 @@ impl Executor for NetworkExecutor {
                 let body = body_handle
                     .map(|id| blobs.get(&id.0).cloned().ok_or(ErrorCode::StaleHandle))
                     .transpose()?;
+                self.reap_cancelled_http();
                 let mut amounts = vec![
                     (Resource::Http, 1),
                     (Resource::Handle, 1),
@@ -422,17 +444,25 @@ impl Executor for NetworkExecutor {
                 .is_some_and(|old| old.context != generation.context);
             handles.generation = Some(generation);
             let sockets = std::mem::take(&mut handles.sockets);
-            let http = if !self.0.http_context_scoped || context_changed {
-                std::mem::take(&mut handles.http)
+            let http: Vec<Arc<HttpHandle>> = if !self.0.http_context_scoped || context_changed {
+                std::mem::take(&mut handles.http).into_values().collect()
             } else {
-                BTreeMap::new()
+                let cancelled_keys: Vec<u64> = handles
+                    .http
+                    .iter()
+                    .filter_map(|(&id, handle)| handle.cancel.is_cancelled().then_some(id))
+                    .collect();
+                cancelled_keys
+                    .into_iter()
+                    .filter_map(|id| handles.http.remove(&id))
+                    .collect()
             };
             (sockets, http)
         };
         for (_, handle) in sockets {
             handle.socket.close();
         }
-        for (_, handle) in old {
+        for handle in old {
             handle.cancel.cancel();
         }
     }

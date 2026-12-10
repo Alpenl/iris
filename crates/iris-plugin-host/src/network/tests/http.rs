@@ -777,3 +777,131 @@ fn control_http_handle_survives_media_advance_and_closes_on_context_change() {
     server.join().unwrap();
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+#[test]
+fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start() {
+    let (url, _rx, server) = server(vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndead",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nkill",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext",
+    ]);
+    let ledger = Ledger::default();
+    let grant = NetworkGrant::new(
+        "http-tests".into(),
+        BTreeSet::from([Capability::NetHttp]),
+        NetworkDeclaration::default(),
+        &ledger,
+    )
+    .unwrap();
+    let origin = grant
+        .confirm_origin(&url, TransportKind::Http, &["127.0.0.1".parse().unwrap()])
+        .unwrap();
+    let executor =
+        NetworkExecutor::new_control(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
+
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let ctx_with = |generation, cancel| TaskContext {
+        instance_id: Id(1),
+        window: Some(Id(1)),
+        owner: "http-tests".into(),
+        role: Role::Control,
+        generation,
+        cancel,
+        ledger: ledger.clone(),
+    };
+
+    executor.generation_changed(gen0);
+    let live_cancel = HttpCancel::default();
+    let resolve_cancel = HttpCancel::default();
+    let opened_live = run(executor
+        .prepare(
+            start(&url, origin, false, false),
+            &BTreeMap::new(),
+            ctx_with(gen0, live_cancel.clone()),
+        )
+        .unwrap())
+    .unwrap();
+    let h_live = handle(&opened_live);
+    drop(opened_live);
+
+    let opened_resolve = run(executor
+        .prepare(
+            start(&url, origin, false, false),
+            &BTreeMap::new(),
+            ctx_with(gen0, resolve_cancel.clone()),
+        )
+        .unwrap())
+    .unwrap();
+    let h_resolve = handle(&opened_resolve);
+    drop(opened_resolve);
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 2);
+
+    // Rapid episode switch cancels SourceResolve's request_cancel and advances media generation:
+    // the cancelled handle must be reclaimed immediately while the live Control handle survives.
+    resolve_cancel.cancel();
+    executor.generation_changed(gen_next_media);
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
+    assert_eq!(executor.close(h_resolve.0), Err(ErrorCode::StaleHandle));
+
+    let live_read = run(executor
+        .prepare(
+            Task::HttpRead {
+                handle: h_live,
+                len: 16,
+            },
+            &BTreeMap::new(),
+            ctx_with(gen_next_media, HttpCancel::default()),
+        )
+        .unwrap())
+    .unwrap();
+    assert_eq!(live_read.blob.unwrap().bytes, b"live");
+    executor.close(h_live.0).unwrap();
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 0);
+
+    // Cancelling a request-scoped handle without advance_window (e.g. cancelled SourceBrowse)
+    // must be reaped before reserving ControlHttp on the subsequent HttpStart.
+    let browse_cancel = HttpCancel::default();
+    let opened_browse = run(executor
+        .prepare(
+            start(&url, origin, false, false),
+            &BTreeMap::new(),
+            ctx_with(gen_next_media, browse_cancel.clone()),
+        )
+        .unwrap())
+    .unwrap();
+    let h_browse = handle(&opened_browse);
+    drop(opened_browse);
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
+
+    browse_cancel.cancel();
+    let opened_next = run(executor
+        .prepare(
+            start(&url, origin, false, false),
+            &BTreeMap::new(),
+            ctx_with(gen_next_media, HttpCancel::default()),
+        )
+        .unwrap())
+    .unwrap();
+    let h_next = handle(&opened_next);
+    drop(opened_next);
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 1);
+    assert_eq!(executor.close(h_browse.0), Err(ErrorCode::StaleHandle));
+
+    executor.close(h_next.0).unwrap();
+    assert_eq!(ledger.used(None, Resource::ControlHttp), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+
+    executor.stop();
+    drop(grant);
+    server.join().unwrap();
+}
