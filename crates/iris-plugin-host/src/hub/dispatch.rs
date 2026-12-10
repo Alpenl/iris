@@ -22,21 +22,22 @@ impl Worker {
                 }
             }
             Command::Open { inbox, snapshot } => {
-                if self.window.is_some() {
-                    self.close_active_window();
-                }
                 let (closed, generation) = {
                     let state = inbox.lock();
                     (state.closed, state.generation)
                 };
-                if closed {
+                if closed || self.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
                     return;
                 }
-                self.window = Some(Window {
-                    inbox,
-                    snapshot,
-                    generation,
-                });
+                let id = inbox.id;
+                self.windows.insert(
+                    id,
+                    Window {
+                        inbox,
+                        snapshot,
+                        generation,
+                    },
+                );
                 self.dirty = true;
             }
             Command::Advance { window, generation } => {
@@ -49,13 +50,13 @@ impl Worker {
                 let mut failed = Vec::new();
                 let mut refreshed_access = Vec::new();
                 for (id, plugin) in &mut self.plugins {
-                    if plugin.attached == Some(window)
+                    if plugin.attached.contains(&window)
                         && let Some(control) = &mut plugin.control
                     {
                         if plugin.failure.is_some() {
                             if generation.media != old_generation.media {
                                 let _ = control.close_window(window);
-                                plugin.attached = None;
+                                plugin.attached.remove(&window);
                             }
                             continue;
                         }
@@ -152,11 +153,13 @@ impl Worker {
                     state.enabled = false;
                     state.restart = false;
                     state.status = PluginStatus::Stopping;
-                    if let (Ok(record), Some(win)) = (&state.record, &self.window) {
-                        win.inbox
-                            .lock()
-                            .requests
-                            .cancel_owner(&record.installation_id);
+                    if let Ok(record) = &state.record {
+                        for win in self.windows.values() {
+                            win.inbox
+                                .lock()
+                                .requests
+                                .cancel_owner(&record.installation_id);
+                        }
                     }
                     self.dirty = true;
                 }
@@ -339,7 +342,7 @@ impl Worker {
         if let Some(error) = plugin.failure {
             return Err(error);
         }
-        if !plugin.enabled || plugin.attached != Some(window) {
+        if !plugin.enabled || !plugin.attached.contains(&window) {
             return Err(ErrorCode::Backpressure);
         }
         let control = plugin.control.as_ref().ok_or(ErrorCode::Backpressure)?;
@@ -405,8 +408,7 @@ impl Worker {
 
     pub(crate) fn cancellations(&mut self) {
         let mut failed = Vec::new();
-        if let Some(window) = &self.window {
-            let window_id = window.inbox.id;
+        for (&window_id, window) in &self.windows {
             let (faults, all) = {
                 let mut state = window.inbox.lock();
                 (
@@ -422,7 +424,7 @@ impl Worker {
                 let Some(control) = &plugin.control else {
                     continue;
                 };
-                if plugin.attached != Some(window_id) {
+                if !plugin.attached.contains(&window_id) {
                     continue;
                 }
                 for id in ids {
@@ -450,137 +452,183 @@ impl Worker {
         let Some(binding) = self.plugins[plugin].binding.clone().filter(|b| b.is_live()) else {
             return;
         };
-        let Some((window, current_gen)) = self.window.as_ref().map(|w| (w.inbox.id, w.generation))
-        else {
-            return;
-        };
-        if update.window.is_some_and(|target| target != window) {
-            return;
-        }
-        if update.window.is_some() && update.generation.context != current_gen.context {
-            return;
-        }
-        let update = Arc::new(update);
-        let same_media = update.window.is_none() || update.generation == current_gen;
-        let mut indices = Vec::new();
-        for (index, command) in update.commands.iter().enumerate() {
-            let result = match command {
-                HostCommand::SetSources { .. } | HostCommand::Log { .. } => Ok(()), // shared catalog / host logging owns these commands
-                HostCommand::RequestOrigin { request_id, origin } => self.request_origin(
-                    window,
-                    binding.clone(),
-                    update.generation,
-                    *request_id,
-                    origin,
-                ),
-                HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
-                    window,
-                    binding.clone(),
-                    update.generation,
-                    *request_id,
-                    (**page).clone(),
-                ),
-                HostCommand::ResolveStream { request_id, media } => {
-                    if !same_media {
-                        Err(ErrorCode::StaleHandle)
-                    } else {
-                        self.playback(window, binding.clone(), update.clone(), *request_id, media)
-                    }
-                }
-                HostCommand::SourceError {
-                    request_id,
-                    message,
-                } => {
-                    let Some(state) = self.active_window(window) else {
-                        return;
-                    };
-                    let result = state.inbox.lock().requests.fail(
-                        &binding.installed.installation_id,
-                        *request_id,
-                        update.generation.context,
-                    );
-                    if result.is_ok() {
-                        self.config.runtime.resources.diagnostics.record_error(
-                            plugin,
-                            DiagnosticSource::HostError,
-                            ErrorCode::IoError,
-                            &format!("数据源请求 #{}: {message}", request_id.0),
-                        );
-                        self.error(
-                            window,
-                            Some(plugin.into()),
-                            Some(*request_id),
-                            ErrorCode::IoError,
-                            Some(message.clone()),
-                        );
-                    }
-                    result
-                }
-                _ => {
-                    if same_media || is_slot_command(command) {
-                        indices.push(index);
-                    }
-                    Ok(())
-                }
+        if let Some(window) = update.window {
+            let Some(current_gen) = self.active_window(window).map(|w| w.generation) else {
+                return;
             };
-            if let Err(error) = result {
-                if matches!(
-                    error,
-                    ErrorCode::Denied | ErrorCode::InvalidArgument | ErrorCode::BadState
-                ) {
-                    self.fail_plugin(plugin, error);
-                    return;
-                }
-                // Late/cancelled source responses are discarded, not allowed
-                // to replace a newer view or to start unsolicited playback.
-                if !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled) {
-                    if let HostCommand::RequestOrigin { request_id, origin } = command {
-                        let notified = self
-                            .plugins
-                            .get(plugin)
-                            .and_then(|p| p.control.as_ref())
-                            .is_some_and(|control| {
-                                control
-                                    .send(
-                                        window,
-                                        HostEvent::OriginGranted {
-                                            request_id: *request_id,
-                                            origin: origin.clone(),
-                                            grant: None,
-                                            insecure_auth: false,
-                                        },
-                                    )
-                                    .is_ok()
-                            });
-                        self.error(
-                            window,
-                            Some(plugin.into()),
-                            (!notified).then_some(*request_id),
-                            error,
-                            None,
-                        );
-                    } else {
-                        let request = match command {
-                            HostCommand::ProvideSourcePage { request_id, .. }
-                            | HostCommand::ResolveStream { request_id, .. } => Some(*request_id),
-                            _ => None,
+            if update.generation.context != current_gen.context {
+                return;
+            }
+            let update = Arc::new(update);
+            let same_media = update.generation == current_gen;
+            let mut indices = Vec::new();
+            for (index, command) in update.commands.iter().enumerate() {
+                let result = match command {
+                    HostCommand::SetSources { .. } | HostCommand::Log { .. } => Ok(()), // shared catalog / host logging owns these commands
+                    HostCommand::RequestOrigin { request_id, origin } => self.request_origin(
+                        window,
+                        binding.clone(),
+                        update.generation,
+                        *request_id,
+                        origin,
+                    ),
+                    HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
+                        window,
+                        binding.clone(),
+                        update.generation,
+                        *request_id,
+                        (**page).clone(),
+                    ),
+                    HostCommand::ResolveStream { request_id, media } => {
+                        if !same_media {
+                            Err(ErrorCode::StaleHandle)
+                        } else {
+                            self.playback(
+                                window,
+                                binding.clone(),
+                                update.clone(),
+                                *request_id,
+                                media,
+                            )
+                        }
+                    }
+                    HostCommand::SourceError {
+                        request_id,
+                        message,
+                    } => {
+                        let Some(state) = self.active_window(window) else {
+                            return;
                         };
-                        self.error(window, Some(plugin.into()), request, error, None);
+                        let result = state.inbox.lock().requests.fail(
+                            &binding.installed.installation_id,
+                            *request_id,
+                            update.generation.context,
+                        );
+                        if result.is_ok() {
+                            self.config.runtime.resources.diagnostics.record_error(
+                                plugin,
+                                DiagnosticSource::HostError,
+                                ErrorCode::IoError,
+                                &format!("数据源请求 #{}: {message}", request_id.0),
+                            );
+                            self.error(
+                                window,
+                                Some(plugin.into()),
+                                Some(*request_id),
+                                ErrorCode::IoError,
+                                Some(message.clone()),
+                            );
+                        }
+                        result
+                    }
+                    _ => {
+                        if same_media || is_slot_command(command) {
+                            indices.push(index);
+                        }
+                        Ok(())
+                    }
+                };
+                if let Err(error) = result {
+                    if matches!(
+                        error,
+                        ErrorCode::Denied | ErrorCode::InvalidArgument | ErrorCode::BadState
+                    ) {
+                        self.fail_plugin(plugin, error);
+                        return;
+                    }
+                    // Late/cancelled source responses are discarded, not allowed
+                    // to replace a newer view or to start unsolicited playback.
+                    if !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled) {
+                        if let HostCommand::RequestOrigin { request_id, origin } = command {
+                            let notified = self
+                                .plugins
+                                .get(plugin)
+                                .and_then(|p| p.control.as_ref())
+                                .is_some_and(|control| {
+                                    control
+                                        .send(
+                                            window,
+                                            HostEvent::OriginGranted {
+                                                request_id: *request_id,
+                                                origin: origin.clone(),
+                                                grant: None,
+                                                insecure_auth: false,
+                                            },
+                                        )
+                                        .is_ok()
+                                });
+                            self.error(
+                                window,
+                                Some(plugin.into()),
+                                (!notified).then_some(*request_id),
+                                error,
+                                None,
+                            );
+                        } else {
+                            let request = match command {
+                                HostCommand::ProvideSourcePage { request_id, .. }
+                                | HostCommand::ResolveStream { request_id, .. } => {
+                                    Some(*request_id)
+                                }
+                                _ => None,
+                            };
+                            self.error(window, Some(plugin.into()), request, error, None);
+                        }
                     }
                 }
             }
+            if !indices.is_empty()
+                && let Some(win) = self.active_window(window)
+                && win
+                    .inbox
+                    .push(Notice::Commands(Commands {
+                        binding,
+                        update,
+                        indices,
+                    }))
+                    .is_err()
+            {
+                self.fail_plugin(plugin, ErrorCode::Backpressure);
+            }
+            return;
         }
-        if !indices.is_empty()
-            && let Some(win) = self.active_window(window)
-            && win
-                .inbox
-                .push(Notice::Commands(Commands {
-                    binding,
-                    update,
-                    indices,
-                }))
-                .is_err()
-        {
+
+        // Global (`window == None`) update (e.g. from `Init`): retain a bounded replay copy
+        // for late-joining windows and fan out to all currently open windows.
+        let update = Arc::new(update);
+        let indices: Vec<usize> = update
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, cmd)| {
+                (!matches!(
+                    cmd,
+                    HostCommand::SetSources { .. } | HostCommand::Log { .. }
+                ))
+                .then_some(ix)
+            })
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let commands = Commands {
+            binding,
+            update,
+            indices,
+        };
+        if let Some(state) = self.plugins.get_mut(plugin) {
+            if state.global_updates.len() >= 8 {
+                state.global_updates.remove(0);
+            }
+            state.global_updates.push(commands.clone());
+        }
+        let mut backpressured = false;
+        for win in self.windows.values() {
+            if win.inbox.push(Notice::Commands(commands.clone())).is_err() {
+                backpressured = true;
+            }
+        }
+        if backpressured {
             self.fail_plugin(plugin, ErrorCode::Backpressure);
         }
     }

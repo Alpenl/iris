@@ -36,7 +36,7 @@ struct WindowScope {
 struct State {
     instance: Option<Id>,
     global_generation: Option<Generation>,
-    window: Option<(Id, WindowScope)>,
+    windows: BTreeMap<Id, WindowScope>,
     stopped: bool,
     transactions: BTreeMap<u64, Arc<Transaction>>,
 }
@@ -79,7 +79,7 @@ impl AuthExecutor {
             state: Mutex::new(State {
                 instance: None,
                 global_generation: None,
-                window: None,
+                windows: BTreeMap::new(),
                 stopped: false,
                 transactions: BTreeMap::new(),
             }),
@@ -87,13 +87,13 @@ impl AuthExecutor {
     }
     pub(crate) fn open_window(&self, window: Id, generation: Generation, browser: BrowserOpen) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.window = Some((
+        state.windows.insert(
             window,
             WindowScope {
                 generation: Some(generation),
                 browser,
             },
-        ));
+        );
     }
     fn bind(&self, context: &TaskContext) -> Result<(), ErrorCode> {
         if context.role != Role::Control || context.owner != self.0.network.owner() {
@@ -118,11 +118,7 @@ impl AuthExecutor {
                 state.global_generation = Some(context.generation);
             }
             Some(win) => {
-                let (_, scope) = state
-                    .window
-                    .as_mut()
-                    .filter(|(id, _)| *id == win)
-                    .ok_or(ErrorCode::StaleHandle)?;
+                let scope = state.windows.get_mut(&win).ok_or(ErrorCode::StaleHandle)?;
                 if scope
                     .generation
                     .is_some_and(|g| g.context != context.generation.context)
@@ -217,8 +213,8 @@ impl AuthExecutor {
                 let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 let scope_gen = match transaction.window {
                     None => state.global_generation,
-                    Some(win) => match state.window.as_ref().filter(|(id, _)| *id == win) {
-                        Some((_, scope)) => scope.generation,
+                    Some(win) => match state.windows.get(&win) {
+                        Some(scope) => scope.generation,
                         None => return Err(ErrorCode::Cancelled),
                     },
                 };
@@ -275,11 +271,9 @@ impl AuthExecutor {
             let browser = match context.window {
                 None => self.0.browser.clone(),
                 Some(win) => state
-                    .window
-                    .as_ref()
-                    .filter(|(active, _)| *active == win)
+                    .windows
+                    .get(&win)
                     .ok_or(ErrorCode::StaleHandle)?
-                    .1
                     .browser
                     .clone(),
             };
@@ -391,7 +385,7 @@ impl Executor for AuthExecutor {
         let transactions = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stopped = true;
-            state.window = None;
+            state.windows.clear();
             std::mem::take(&mut state.transactions)
         };
         for (_, transaction) in transactions {
@@ -427,8 +421,7 @@ impl Executor for AuthExecutor {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             let cancel_all = match generation {
                 Some(next) => {
-                    if let Some((_, scope)) = state.window.as_mut().filter(|(id, _)| *id == window)
-                    {
+                    if let Some(scope) = state.windows.get_mut(&window) {
                         let context_changed = scope
                             .generation
                             .is_some_and(|old| old.context != next.context);
@@ -439,9 +432,7 @@ impl Executor for AuthExecutor {
                     }
                 }
                 None => {
-                    if state.window.as_ref().is_some_and(|(id, _)| *id == window) {
-                        state.window = None;
-                    }
+                    state.windows.remove(&window);
                     true
                 }
             };

@@ -413,8 +413,8 @@ fn run(
     diag: &ActorDiag,
 ) -> Result<(), ErrorCode> {
     while let Some(mut message) = shared.next() {
-        let (global, window_ctx) = shared.contexts();
-        instance.retain_contexts(global, window_ctx);
+        let (global, windows) = shared.contexts();
+        instance.retain_contexts(global, &windows);
         if matches!(message, Message::Sweep) {
             continue;
         }

@@ -25,6 +25,7 @@ use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
 use super::strings::presets as p_str;
 use super::views::model_listener;
+use super::window_manager::WindowManager;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 impl WindowShell {
@@ -248,7 +249,49 @@ impl WindowShell {
                     return;
                 }
                 let resolver = self.form_value("url-resolver").to_owned();
-                if !self.open_user_url(&url, &resolver, cx) {
+                if self.app.window_occupancy().is_protected() {
+                    let trimmed = url.trim();
+                    if trimmed.is_empty() {
+                        self.overlays.dialog_error = Some(
+                            loc.pick("请输入要打开的媒体或网页地址", "Enter a media or page URL")
+                                .into(),
+                        );
+                        self.notify_ui(cx);
+                        return;
+                    }
+                    let direct_only = resolver == "direct"
+                        || (resolver == "auto"
+                            && self.plugins().url_resolvers(Some(trimmed)).is_empty());
+                    if direct_only
+                        && matches!(
+                            iris_app::parse_direct_stream_input_for(loc, trimmed, None),
+                            iris_app::DirectStreamTarget::Empty
+                                | iris_app::DirectStreamTarget::InvalidScheme
+                        )
+                    {
+                        self.overlays.dialog_error = Some(
+                            loc.pick(
+                                "仅支持合法的 http:// 或 https:// 媒体地址",
+                                "Only valid http:// or https:// media URLs are supported",
+                            )
+                            .into(),
+                        );
+                        self.notify_ui(cx);
+                        return;
+                    }
+                    let wid = self.window_id;
+                    let url_owned = url;
+                    let resolver_owned = resolver;
+                    cx.defer(move |cx| {
+                        WindowManager::route_open_user_url_from_window(
+                            wid,
+                            iris_app::OpenOrigin::InAppExplicit,
+                            url_owned,
+                            resolver_owned,
+                            cx,
+                        );
+                    });
+                } else if !self.open_user_url(&url, &resolver, cx) {
                     return;
                 }
                 self.overlays.dialog = None;
@@ -353,6 +396,8 @@ impl WindowShell {
             }
             BuiltinDialog::InstallGithubPlugin => {
                 let spec = self.form_value("github_plugin_spec").trim().to_string();
+                let wid = self.window_id;
+                WindowManager::set_plugin_updater_target(wid, cx);
                 match self.app.install_plugin_from_github(&spec) {
                     Ok(out) => {
                         self.overlays.dialog = None;
@@ -360,6 +405,7 @@ impl WindowShell {
                         self.text_inputs.active_form_key = None;
                         self.focus.focus(w);
                         self.apply_plugin_outcome(out, Some(w), cx);
+                        cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
                         self.touch_dock_if_visible(cx);
                         self.notify_ui(cx);
                     }

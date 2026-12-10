@@ -200,6 +200,12 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                     let loc = this.ui_locale();
                                     let pruned = this.app.prune_missing_local_records();
                                     this.catalog_ui.hovered_recent_row = None;
+                                    if pruned > 0 {
+                                        let wid = this.window_id;
+                                        cx.defer(move |cx| {
+                                            super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                                        });
+                                    }
                                     this.notify_ui(cx);
                                     let msg = if pruned == 0 {
                                         loc.pick(
@@ -245,6 +251,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                     let loc = this.ui_locale();
                                     this.app.clear_recent();
                                     this.catalog_ui.hovered_recent_row = None;
+                                    let wid = this.window_id;
+                                    cx.defer(move |cx| {
+                                        super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                                    });
                                     this.notify_ui(cx);
                                     this.show_toast(
                                         loc.pick("已清空最近播放记录", "Recent history cleared"),
@@ -348,6 +358,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                     .on_click(model_listener(model, move |this, _, _, cx| {
                                         let loc = this.ui_locale();
                                         this.app.reset_progress(&uri_reset);
+                                        let wid = this.window_id;
+                                        cx.defer(move |cx| {
+                                            super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                                        });
                                         cx.stop_propagation();
                                         this.notify_ui(cx);
                                         this.show_toast(
@@ -366,6 +380,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                                     .on_click(model_listener(model, move |this, _, _, cx| {
                                         let loc = this.ui_locale();
                                         if this.app.remove_recent(&uri_remove) {
+                                            let wid = this.window_id;
+                                            cx.defer(move |cx| {
+                                                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                                            });
                                             let remaining =
                                                 this.catalog().store().recent().len().min(20);
                                             this.catalog_ui.hovered_recent_row =
@@ -496,7 +514,18 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.catalog_ui.hovered_recent_row = None;
-                    this.open_media_uri(&uri, stored_title.clone(), cx);
+                    let wid = this.window_id;
+                    let target_uri = uri.clone();
+                    let target_title = stored_title.clone();
+                    cx.defer(move |cx| {
+                        super::super::window_manager::WindowManager::route_open_media_uri_from_window(
+                            wid,
+                            iris_app::OpenOrigin::InAppExplicit,
+                            target_uri,
+                            target_title,
+                            cx,
+                        );
+                    });
                     this.notify_ui(cx);
                 }))
         });
@@ -558,6 +587,10 @@ fn bookmark_card(
         if this.confirm_destructive(confirm_key.clone(), cx) {
             let loc = this.ui_locale();
             this.app.remove_bookmark(&bm_id);
+            let wid = this.window_id;
+            cx.defer(move |cx| {
+                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+            });
             this.notify_ui(cx);
             this.show_toast(loc.pick("已移除书签", "Bookmark removed"), cx);
         }

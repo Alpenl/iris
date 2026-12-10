@@ -774,7 +774,18 @@ impl WindowShell {
                 self.browse_plugin_source(&plugin_id, &source_id, None, None, None, cx);
             }
             PaletteTarget::Bookmark(bm) => self.open_bookmark(&bm, cx),
-            PaletteTarget::RecentMedia { uri, title } => self.open_media_uri(&uri, title, cx),
+            PaletteTarget::RecentMedia { uri, title } => {
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    super::window_manager::WindowManager::route_open_media_uri_from_window(
+                        wid,
+                        iris_app::OpenOrigin::InAppExplicit,
+                        uri,
+                        title,
+                        cx,
+                    );
+                });
+            }
             PaletteTarget::PinLocation => self.pin_current_location(cx),
             PaletteTarget::Chapter(ix) => {
                 let out = self.app.playback_mut().select_chapter(ix);

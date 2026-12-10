@@ -2,7 +2,7 @@
 //! lifecycle reconciliation, stream side-effect coordination, and thumbnail fetch
 //! forwarding on [`super::AppModel`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ use super::AppModel;
 use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
     OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext, PluginController,
-    PluginSideEffect,
+    PluginGithubMirror, PluginSideEffect,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -380,6 +380,39 @@ impl<S: SessionPort> AppModel<S> {
         let mut out = self.plugins.open_plugin_github_review(plugin_id);
         self.reconcile_plugin_outcome(&mut out);
         out
+    }
+
+    pub fn active_playing_plugin_ids(&self) -> BTreeSet<String> {
+        self.plugins
+            .active_playing_plugin_ids(self.playback.session())
+    }
+
+    pub fn drain_shared_github_updater_events(
+        &mut self,
+        active_plugins_elsewhere: &BTreeSet<String>,
+    ) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.drain_shared_github_updater_events(ctx, active_plugins_elsewhere)
+        })
+    }
+
+    pub fn flush_shared_idle_github_updates(
+        &mut self,
+        active_plugins_elsewhere: &BTreeSet<String>,
+    ) -> PluginBatchOutcome {
+        let mut out = self
+            .plugins
+            .flush_shared_idle_github_updates(self.playback.session(), active_plugins_elsewhere);
+        self.reconcile_plugin_outcome(&mut out);
+        out
+    }
+
+    pub fn export_plugin_github_mirror(&self) -> PluginGithubMirror {
+        self.plugins.export_github_mirror()
+    }
+
+    pub fn apply_plugin_github_mirror(&mut self, mirror: &PluginGithubMirror) -> bool {
+        self.plugins.apply_github_mirror(mirror)
     }
 
     pub fn approve_host_consent(&mut self) -> PluginBatchOutcome {

@@ -33,11 +33,7 @@ impl Control {
         {
             return Err(ErrorCode::Denied);
         }
-        let (_, state) = self
-            .window
-            .as_ref()
-            .filter(|(id, _)| *id == window)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let state = self.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
         if state.generation != generation {
             return Err(ErrorCode::StaleHandle);
         }

@@ -448,16 +448,23 @@ fn coordinator_routes_live_source_requests_and_stops_stream_on_window_close() {
     let pkg_path = setup_runtime_package(&dir);
     let host = PluginHost::open_in(dir.path(), CredentialVault::in_memory(), &[], false).unwrap();
     let (mut first, _) = host.open_window(&[], "dark");
-    let (mut second, _) = host.open_window(&[], "dark");
-    assert!(!second.is_connected());
+    let (second, _) = host.open_window(&[], "dark");
+    let (third, _) = host.open_window(&[], "dark");
+    let (fourth, _) = host.open_window(&[], "dark");
+    assert!(first.is_connected());
+    assert!(second.is_connected());
+    assert!(third.is_connected());
+    assert!(fourth.is_connected());
+    let (mut fifth, _) = host.open_window(&[], "dark");
+    assert!(!fifth.is_connected());
     assert!(matches!(
-        second.poll().notices.as_slice(),
+        fifth.poll().notices.as_slice(),
         [Notice::Error {
-            code: ErrorCode::Backpressure,
+            code: ErrorCode::QuotaExceeded,
             ..
         }]
     ));
-    drop(second);
+    drop((second, third, fourth, fifth));
 
     install_and_wait_ready(&mut first, &pkg_path, "test.runtime");
     assert_eq!(host.control_stores_used(), 1);

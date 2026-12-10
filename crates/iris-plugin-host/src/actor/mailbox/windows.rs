@@ -2,19 +2,21 @@ use super::{Mailbox, Message, WindowContext};
 use crate::ledger::Resource;
 use iris_api::v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role};
 use iris_base::net::http_client::HttpCancel;
+use std::collections::BTreeMap;
 
 fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
 }
 impl Mailbox {
-    pub(crate) fn contexts(&self) -> (Generation, Option<(Id, Generation)>) {
+    pub(crate) fn contexts(&self) -> (Generation, BTreeMap<Id, Generation>) {
         let state = self.lock();
         (
             state.generation,
             state
-                .window
-                .as_ref()
-                .map(|(id, scope)| (*id, scope.generation)),
+                .windows
+                .iter()
+                .map(|(&id, scope)| (id, scope.generation))
+                .collect(),
         )
     }
     pub(crate) fn is_current(&self, window: Option<Id>, generation: Generation) -> bool {
@@ -23,9 +25,10 @@ impl Mailbox {
             return false;
         }
         match window {
-            Some(id) => state.window.as_ref().is_some_and(|(active, scope)| {
-                *active == id && scope.ready && scope.generation == generation
-            }),
+            Some(id) => state
+                .windows
+                .get(&id)
+                .is_some_and(|scope| scope.ready && scope.generation == generation),
             None => same(state.generation, generation),
         }
     }
@@ -40,12 +43,10 @@ impl Mailbox {
         }
         match window {
             Some(id) => state
-                .window
-                .as_ref()
-                .filter(|(active, scope)| {
-                    *active == id && scope.ready && scope.generation.context == generation.context
-                })
-                .map(|(_, scope)| scope.generation),
+                .windows
+                .get(&id)
+                .filter(|scope| scope.ready && scope.generation.context == generation.context)
+                .map(|scope| scope.generation),
             None => (state.generation.context == generation.context).then_some(state.generation),
         }
     }
@@ -124,12 +125,11 @@ impl Mailbox {
             if self.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
             }
-            if let Some((active, _)) = &state.window {
-                return Err(if *active == window {
-                    ErrorCode::BadState
-                } else {
-                    ErrorCode::QuotaExceeded
-                });
+            if state.windows.contains_key(&window) {
+                return Err(ErrorCode::BadState);
+            }
+            if state.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
+                return Err(ErrorCode::QuotaExceeded);
             }
             if state.closed.len() >= 8 {
                 return Err(ErrorCode::QuotaExceeded);
@@ -137,7 +137,7 @@ impl Mailbox {
             if state.events.len() >= 32 {
                 return Err(ErrorCode::Backpressure);
             }
-            state.window = Some((
+            state.windows.insert(
                 window,
                 WindowContext {
                     generation,
@@ -146,14 +146,14 @@ impl Mailbox {
                     ready: false,
                     _lease: lease,
                 },
-            ));
+            );
         }
         self.executor.window_changed(window, Some(generation));
         let mut state = self.lock();
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        let Some((_, scope)) = state.window.as_ref().filter(|(id, _)| *id == window) else {
+        let Some(scope) = state.windows.get(&window) else {
             drop(state);
             self.executor.window_changed(window, None);
             return Err(ErrorCode::StaleHandle);
@@ -162,18 +162,18 @@ impl Mailbox {
             return Err(ErrorCode::StaleHandle);
         }
         if state.events.len() >= 32 {
-            let removed = state.window.take();
+            let removed = state.windows.remove(&window);
             state.events.retain(|m| m.window() != Some(window));
             state.completions.retain(|m| m.window() != Some(window));
             drop(state);
-            if let Some((_, scope)) = removed {
+            if let Some(scope) = removed {
                 scope.cancel.cancel();
                 scope.context_cancel.cancel();
             }
             self.executor.window_changed(window, None);
             return Err(ErrorCode::Backpressure);
         }
-        if let Some((_, scope)) = state.window.as_mut() {
+        if let Some(scope) = state.windows.get_mut(&window) {
             scope.ready = true;
         }
         state.events.push_back(Message::Event {
@@ -200,10 +200,9 @@ impl Mailbox {
             if self.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
             }
-            let (_, scope) = state
-                .window
-                .as_mut()
-                .filter(|(id, _)| *id == window)
+            let scope = state
+                .windows
+                .get_mut(&window)
                 .ok_or(ErrorCode::StaleHandle)?;
             if !scope.ready {
                 return Err(ErrorCode::Backpressure);
@@ -240,7 +239,7 @@ impl Mailbox {
         }
         self.executor.window_changed(window, Some(generation));
         let mut state = self.lock();
-        let Some((_, scope)) = state.window.as_mut().filter(|(id, _)| *id == window) else {
+        let Some(scope) = state.windows.get_mut(&window) else {
             drop(state);
             self.executor.window_changed(window, None);
             return Err(ErrorCode::StaleHandle);
@@ -255,10 +254,9 @@ impl Mailbox {
     pub(crate) fn close_window(&self, window: Id) -> Result<(), ErrorCode> {
         let (cancel, context_cancel) = {
             let mut state = self.lock();
-            if state.window.as_ref().is_none_or(|(id, _)| *id != window) {
+            let Some(scope) = state.windows.remove(&window) else {
                 return Err(ErrorCode::StaleHandle);
-            }
-            let (_, scope) = state.window.take().unwrap();
+            };
             state.events.retain(|m| m.window() != Some(window));
             state.completions.retain(|m| m.window() != Some(window));
             state.sweep = true;
@@ -361,11 +359,7 @@ impl Mailbox {
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        let (_, scope) = state
-            .window
-            .as_ref()
-            .filter(|(id, _)| *id == window)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
         if scope.generation != generation {
             return Err(ErrorCode::StaleHandle);
         }
@@ -454,17 +448,16 @@ mod tests {
                 if self.cancel.is_cancelled() {
                     return Err(ErrorCode::Cancelled);
                 }
-                if let Some((active, _)) = &state.window {
-                    return Err(if *active == window {
-                        ErrorCode::BadState
-                    } else {
-                        ErrorCode::QuotaExceeded
-                    });
+                if state.windows.contains_key(&window) {
+                    return Err(ErrorCode::BadState);
+                }
+                if state.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
+                    return Err(ErrorCode::QuotaExceeded);
                 }
                 if state.closed.len() >= 8 {
                     return Err(ErrorCode::QuotaExceeded);
                 }
-                state.window = Some((
+                state.windows.insert(
                     window,
                     WindowContext {
                         generation,
@@ -473,11 +466,11 @@ mod tests {
                         ready: false,
                         _lease: lease,
                     },
-                ));
+                );
             }
             self.executor.window_changed(window, Some(generation));
             let mut state = self.lock();
-            let Some((_, scope)) = state.window.as_mut().filter(|(id, _)| *id == window) else {
+            let Some(scope) = state.windows.get_mut(&window) else {
                 drop(state);
                 self.executor.window_changed(window, None);
                 return Err(ErrorCode::StaleHandle);

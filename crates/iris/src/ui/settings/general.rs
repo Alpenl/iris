@@ -234,6 +234,12 @@ fn data_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("prune-missing", cx) {
             let pruned = this.app.prune_missing_local_records();
+            if pruned > 0 {
+                let wid = this.window_id;
+                cx.defer(move |cx| {
+                    super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                });
+            }
             let cur = this.ui_locale();
             this.notify_ui(cx);
             this.show_toast(s_str::pruned_missing_toast(cur, pruned), cx);
@@ -249,6 +255,10 @@ fn data_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-recent", cx) {
             this.app.clear_recent();
+            let wid = this.window_id;
+            cx.defer(move |cx| {
+                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+            });
             this.notify_ui(cx);
             let cur = this.ui_locale();
             this.show_toast(s_str::cleared_recent_toast(cur), cx);
@@ -264,6 +274,12 @@ fn data_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-progress", cx) {
             let n = this.app.clear_progress();
+            if n > 0 {
+                let wid = this.window_id;
+                cx.defer(move |cx| {
+                    super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                });
+            }
             let cur = this.ui_locale();
             this.notify_ui(cx);
             this.show_toast(s_str::cleared_progress_toast(cur, n), cx);

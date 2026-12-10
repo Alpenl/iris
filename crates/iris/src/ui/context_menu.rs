@@ -29,6 +29,7 @@ use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
 use super::state::BuiltinDialog;
 use super::views::model_listener;
+use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
 use crate::platform::{self, reveal_in_file_manager_label};
 use crate::theme::ThemeTokens;
@@ -83,6 +84,12 @@ enum ContextAction {
     ToggleMaximize,
     Quit,
     MediaOpen {
+        uri: MediaUri,
+        title: String,
+        is_folder: bool,
+        folder_id: Option<String>,
+    },
+    MediaOpenInNewWindow {
         uri: MediaUri,
         title: String,
         is_folder: bool,
@@ -690,6 +697,19 @@ fn media_context_entries(
             folder_id: folder_id.map(str::to_owned),
         },
     ));
+    out.push(ContextEntry::item(
+        "cm-m-open-new-window",
+        Some(Icon::Plus),
+        loc.pick("在新窗口中打开", "Open in New Window"),
+        None,
+        false,
+        ContextAction::MediaOpenInNewWindow {
+            uri: uri.clone(),
+            title: title.to_owned(),
+            is_folder,
+            folder_id: folder_id.map(str::to_owned),
+        },
+    ));
 
     if let Some(k) = kind {
         out.push(ContextEntry::item(
@@ -1054,6 +1074,24 @@ impl WindowShell {
                     self.open_media_uri(&uri, Some(title), cx);
                 }
             }
+            ContextAction::MediaOpenInNewWindow {
+                uri,
+                title,
+                is_folder,
+                folder_id,
+            } => {
+                self.notify_ui(cx);
+                let wid = self.window_id;
+                let action = if is_folder {
+                    WindowLaunchAction::Folder { uri, folder_id }
+                } else {
+                    WindowLaunchAction::MediaUri {
+                        uri,
+                        title: Some(title),
+                    }
+                };
+                cx.defer(move |cx| WindowManager::spawn_window_with_action(Some(wid), action, cx));
+            }
             ContextAction::MediaToggleQueue {
                 uri,
                 title,
@@ -1086,10 +1124,14 @@ impl WindowShell {
                     self.catalog_ui.favorite_scan = None;
                 }
                 self.scan_visible_favorites(cx);
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
                 self.notify_ui(cx);
             }
             ContextAction::MediaResetProgress(uri) => {
                 self.app.reset_progress(&uri);
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
                 self.notify_ui(cx);
             }
             ContextAction::CopyText(copy_str) => {

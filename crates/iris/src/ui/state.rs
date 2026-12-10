@@ -1,6 +1,7 @@
 //! Cohesive UI domain state structs: overlays, dialogs, window-local catalog GPUI
 //! handles, scrub/pointer tracking, escape-dismissal priority, and bounded LRU thumbnail cache.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -248,6 +249,21 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
+    pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,
+}
+
+impl CatalogUiState {
+    pub(in crate::ui) fn mark_pending_remote_search_clear(&self, dir_gen: u64) {
+        self.pending_remote_search_clear_gen.set(Some(dir_gen));
+    }
+
+    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {
+        self.pending_remote_search_clear_gen.set(None);
+    }
+
+    pub(in crate::ui) fn take_pending_remote_search_clear(&self, current_gen: u64) -> bool {
+        self.pending_remote_search_clear_gen.take() == Some(current_gen)
+    }
 }
 
 /// Structured shortcut recording conflict kept alive until dismissed or resolved.

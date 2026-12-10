@@ -12,8 +12,7 @@ use iris_api::{Color, RemoteResource, Widget};
 use super::super::super::views::model_listener;
 use super::super::overlay::resolve_overlay_color;
 use super::super::{
-    InlineSvgCache, InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM,
-    custom_plugin_icon,
+    InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM, custom_plugin_icon,
 };
 use super::{
     RowMode, WidgetCx, WidgetSurface, hstack, render_widget_node, trunc_txt, txt, vstack,
@@ -723,9 +722,11 @@ pub(super) fn render_image(
             .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
         let trimmed = svg_doc.trim();
         let lookup = ctx
-            .cx
-            .try_global::<InlineSvgCache>()
-            .and_then(|cache| cache.lookup(ctx.pid, trimmed, target_w, target_h));
+            .model
+            .read(ctx.cx)
+            .plugin_ui
+            .inline_svgs
+            .lookup(ctx.pid, trimmed, target_w, target_h);
         match lookup {
             Some(InlineSvgLookup::Ready(render_img)) => Some(
                 img(render_img)
@@ -737,9 +738,11 @@ pub(super) fn render_image(
             None => {
                 if let Some(prep) = prepare_normalized_svg(trimmed, target_w, target_h) {
                     let can_schedule = ctx
-                        .cx
-                        .try_global::<InlineSvgCache>()
-                        .is_none_or(|cache| cache.try_reserve_frame_slot(ctx.pid));
+                        .model
+                        .read(ctx.cx)
+                        .plugin_ui
+                        .inline_svgs
+                        .try_reserve_frame_slot(ctx.pid);
                     if can_schedule {
                         let weak = ctx.model.downgrade();
                         let req = InlineSvgRequest {

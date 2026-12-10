@@ -63,7 +63,14 @@ fn window_blob_handles_are_scoped_and_expired_on_seek_or_close() {
         seek: Id(1),
         ..gen_a
     };
-    guest.retain_contexts(gen_a, Some((Id(1), next)));
+    let live_both = BTreeMap::from([(Id(1), next), (Id(2), gen_b)]);
+    guest.retain_contexts(gen_a, &live_both);
+    assert!(guest.store.data().blobs.is_empty());
+    assert_eq!(ledger.used(None, Resource::Handle), 1);
+    guest.select_context(Some(Id(2)), gen_b);
+    assert!(guest.store.data().blobs.contains_key(&second));
+    let live_one = BTreeMap::from([(Id(1), next)]);
+    guest.retain_contexts(gen_a, &live_one);
     assert!(guest.store.data().blobs.is_empty());
     assert_eq!(ledger.used(None, Resource::Handle), 0);
     guest.select_context(Some(Id(1)), next);

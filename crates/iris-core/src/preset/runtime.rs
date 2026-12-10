@@ -247,6 +247,26 @@ impl PresetRuntime {
         &self.baseline
     }
 
+    /// Synchronizes the clean personal baseline from a sibling window without writing
+    /// to disk, ensuring future edits or shutdown saves never clobber peer changes.
+    pub fn sync_external_baseline(&mut self, baseline: Settings) {
+        self.plugin_capture_baseline = baseline.disabled_plugins.clone();
+        self.observed_plugins = baseline.disabled_plugins.clone();
+        self.baseline = baseline;
+    }
+
+    /// Applies shutdown-only session metrics (`volume`, `speed`, and optional window
+    /// geometry/mode) directly onto the clean baseline and persists without letting
+    /// window-local toggles (`always_on_top`, `directory_open`) clobber peer edits.
+    pub fn commit_shutdown_fields(&mut self, apply: impl FnOnce(&mut Settings)) {
+        let mut next = self.baseline.clone();
+        apply(&mut next);
+        if self.baseline != next {
+            self.baseline = next;
+            self.persist_baseline();
+        }
+    }
+
     pub fn is_settings_write_blocked(&self) -> bool {
         self.settings_write_blocked
     }

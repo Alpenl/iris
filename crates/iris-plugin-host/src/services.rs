@@ -65,7 +65,7 @@ struct WindowScope {
 
 struct State {
     stopped: bool,
-    active: Option<(Id, WindowScope)>,
+    active: BTreeMap<Id, WindowScope>,
     retired: Vec<WindowScope>,
 }
 
@@ -117,7 +117,7 @@ impl ControlServices {
             storage,
             state: Mutex::new(State {
                 stopped: false,
-                active: None,
+                active: BTreeMap::new(),
                 retired: Vec::new(),
             }),
         })
@@ -147,18 +147,17 @@ impl ControlServices {
         if state.stopped {
             return Err(ErrorCode::Cancelled);
         }
-        if let Some((active_id, _)) = &state.active {
-            return Err(if *active_id == window {
-                ErrorCode::BadState
-            } else {
-                ErrorCode::Backpressure
-            });
+        if state.active.contains_key(&window) {
+            return Err(ErrorCode::BadState);
+        }
+        if state.active.len() >= crate::MAX_PLUGIN_WINDOWS {
+            return Err(ErrorCode::QuotaExceeded);
         }
         // Retired scopes continue to occupy capacity until all I/O exits.
-        if state.retired.len() >= 4 {
+        if state.retired.len() >= crate::MAX_PLUGIN_WINDOWS {
             return Err(ErrorCode::Backpressure);
         }
-        state.active = Some((
+        state.active.insert(
             window,
             WindowScope {
                 generation,
@@ -166,7 +165,7 @@ impl ControlServices {
                 files: files.clone(),
                 _lease: lease,
             },
-        ));
+        );
         drop(state);
         self.auth.open_window(window, generation, browser);
         self.storage.window_changed(window, Some(generation));
@@ -189,11 +188,7 @@ impl ControlServices {
             return Err(ErrorCode::Cancelled);
         }
         if let Some(id) = window {
-            let (_, scope) = state
-                .active
-                .as_ref()
-                .filter(|(active_id, _)| *active_id == id)
-                .ok_or(ErrorCode::StaleHandle)?;
+            let scope = state.active.get(&id).ok_or(ErrorCode::StaleHandle)?;
             if scope.generation.context != generation.context {
                 return Err(ErrorCode::StaleHandle);
             }
@@ -213,11 +208,7 @@ impl ControlServices {
         match window {
             None => Ok((self.global_network.clone(), self.global_files.clone())),
             Some(id) => {
-                let (_, scope) = state
-                    .active
-                    .as_ref()
-                    .filter(|(active_id, _)| *active_id == id)
-                    .ok_or(ErrorCode::StaleHandle)?;
+                let scope = state.active.get(&id).ok_or(ErrorCode::StaleHandle)?;
                 if generation.is_some_and(|g| g != scope.generation) {
                     return Err(ErrorCode::StaleHandle);
                 }
@@ -297,15 +288,16 @@ impl Executor for ControlServices {
             if state.stopped {
                 return;
             }
-            if state.active.as_ref().is_none_or(|(id, _)| *id != window) {
-                return;
-            }
             if let Some(generation) = generation {
-                let (_, scope) = state.active.as_mut().unwrap();
+                let Some(scope) = state.active.get_mut(&window) else {
+                    return;
+                };
                 scope.generation = generation;
                 (scope.network.clone(), scope.files.clone())
             } else {
-                let (_, scope) = state.active.take().unwrap();
+                let Some(scope) = state.active.remove(&window) else {
+                    return;
+                };
                 let target = (scope.network.clone(), scope.files.clone());
                 state.retired.push(scope);
                 target
@@ -337,7 +329,7 @@ impl Executor for ControlServices {
                 return;
             }
             state.stopped = true;
-            if let Some((_, active)) = state.active.take() {
+            for (_, active) in std::mem::take(&mut state.active) {
                 state.retired.push(active);
             }
             state
@@ -366,8 +358,8 @@ impl Executor for ControlServices {
             && self.storage.is_quiescent()
             && state
                 .active
-                .as_ref()
-                .is_none_or(|(_, s)| s.network.is_quiescent() && s.files.is_quiescent())
+                .values()
+                .all(|s| s.network.is_quiescent() && s.files.is_quiescent())
             && state
                 .retired
                 .iter()

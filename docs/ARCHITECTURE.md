@@ -182,7 +182,7 @@ NSWindow contentView
 
 ## 5. Wasm 插件、授权网络与媒体管道
 
-`iris-api::v2` 定义包和控制消息，`iris-plugin-sdk` 提供 Guest ABI；独立的 `iris-plugin-host` 负责 Pulley64 字节码执行、安装、资源账本、网络与流。单窗口绑定显式 `PluginHost` 实例（无全局单例），每安装身份一个 ControlStore，每路 Guest 流独立 StreamStore。所有耗时 I/O 返回请求 ID 后在后台完成，UI 不等待线程退出。
+`iris-api::v2` 定义包和控制消息，`iris-plugin-sdk` 提供 Guest ABI；独立的 `iris-plugin-host` 负责 Pulley64 字节码执行、安装、资源账本、网络与流。进程级 `WindowManager` 显式持有共享 `Arc<PluginHost>`（无全局静态单例）供多个独立播放器窗口复用，支持最多 `MAX_PLUGIN_WINDOWS = 4` 个并发插件窗口会话（第 5+ 窗口优雅降级为原生播放），每安装身份一个 ControlStore，每路 Guest 流独立 StreamStore；插件内联 SVG 光栅缓存（`InlineSvgCache`）归各自 `WindowShell` 持有并在关窗时随窗口释放纹理。所有耗时 I/O 返回请求 ID 后在后台完成，UI 不等待线程退出。
 
 官方 `iris.guides` 与 `iris.webdav` 使用公开 SDK 编译成可复现 Wasm 包，构建时嵌入并校验摘要，遵守同样的授权与配额。A-B 循环归原生 Session；旧 BuiltinPlugin/stdio/Python 插件运行时已移除。用户包经设置中的宿主审核安装，更新增权不静默通过。
 
@@ -233,7 +233,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `PluginRelayListener` | `iris-v2-relay` | 4 / 插件 | 12 | `Ledger` `Resource::Relay` 超限拒绝 | `Relay::stop` 取消会话并唤醒 `mio::Poll`，`Relay::is_quiescent` 确认强引用归零 |
 | `PluginRelayWorker` | `iris-v2-range` | 8 / 中继 | 32 | 超限或起线程失败立即回 `503 Busy` | 子 `CancelToken` 绑定回环 `TcpStream`，Range 结束或取消后递减活跃计数退出 |
 | `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 后台检查或流式校验解压完成后自动退出；关窗时触发 `CancelToken` 中断在途下载 |
-| `PluginUpdater` | `iris-plugin-updater` | 1 / `PluginController` | 窗口数 | 每句柄单实例串行执行安装拉取与更新巡检 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，关窗触发 `CancelToken` 中断退出 |
+| `PluginUpdater` | `iris-plugin-updater` | 1 / `WindowManager` | 1 | 应用级共享单实例串行执行安装拉取、社区目录与更新巡检，结果路由至发起窗口/MRU 窗口 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，应用退出触发 `CancelToken` 中断退出 |
 
 ### 统一取消与截止时间原语
 
@@ -258,7 +258,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 8. 调试控制管道
 
-`crates/iris/src/{debug.rs,ui/debug_cmd.rs}`、`crates/iris-app/src/model/debug.rs` 与 `crates/iris-plugin-host/src/{installation/dev.rs,hub/dev_ops.rs}`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。逐行读取 `key`、`move`、`click`、`snap`、`resize`、`open`、`filter`、`state`、`ui`、`ui_json`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit`。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
+`crates/iris/src/{debug.rs,ui/debug_cmd.rs,ui/window_manager.rs}`、`crates/iris-app/src/model/debug.rs` 与 `crates/iris-plugin-host/src/{installation/dev.rs,hub/dev_ops.rs}`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 由应用级 `WindowManager` 持有单条监听（`ControlPipe` 上限 1），指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。除支持全局窗口管理指令 `windows`、`new-window [path]`、`focus-window <ix>`、`open-external <path>` 外，其余 `key`、`move`、`click`、`snap`、`resize`、`open`、`filter`、`state`、`ui`、`ui_json`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit` 均路由至当前 MRU 焦点窗口。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
 
 - 合成鼠标事件必须在 GPUI update 之外发出：macOS 发送 NSEvent，Windows 发送原生窗口消息，均经 GPUI 正常命中测试。
 - `snap`：macOS 用 `CGWindowListCreateImage`；Windows 捕获窗口占据的可见桌面区域，不能用于被遮挡窗口的自动像素对比。
@@ -271,7 +271,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 - 媒体和所在目录只读；设置（`settings.conf`，含 6 个已退役旧键的 `RETIRED_KEYS` 零报错前向兼容）、快捷键（`keymap.json`）、常驻书签（`locations.json`）、持久化播放队列（`queue.json`）、媒体标注（`annotations.json`）、日志、收藏进度（`records.tsv`）、最近打开（`recent.tsv`）与外部插件（`plugins-v2/`）全部保存在系统应用数据目录，不往媒体目录写隐藏文件或缓存（缩略图底条仅驻留内存）。上述配置文件均采用 Fail-Closed 保护，读盘或解析失败时锁定写回并保留磁盘原件。
 - 便携配置备份与还原（`crates/iris-core/src/backup.rs`、`crates/iris-app/src/workbench/backup.rs`）以有界 JSON（`<= 2 MiB`、`deny_unknown_fields`）打包 `settings.conf`、`keymap.json` 与可选 `locations.json`（已移除退役的 `presets.json` 与 `layout.json`），**严格排除** `CredentialVault`、插件凭据/Cookie、`records.tsv`、`recent.tsv`、`annotations.json` 与 `queue.json`，并在导出时抹除本机 `screenshot_dir`。导入前对所有目标存储执行全量 Fail-Closed `write_blocked` 检查，任一受保护即中止且零改动。
 - Windows 用 `Local\Iris.Player.Batch.<用户 SID>` 互斥量识别当前登录会话的播放器。后启动的进程通过同用户双向管道 `\\.\pipe\iris-open-batch-v2-<会话号>-<用户 SID>` 发送绝对路径并授予前台窗口权限。消息使用有界 UTF-16LE 路径批次，两端核对会话号，主窗口接收后确认。连接、读写或确认超时后，后启动的进程以失败状态退出。`IRIS_SETTINGS` 实例独立运行。
-- 命令行参数、Finder 的本地文件 URL、文件选择器和视口拖放都把一次选择交给 `open_paths`。单个媒体沿用同目录浏览。多个媒体按选择顺序排队，所选目录在队列中展开一层，同一文件保留首次出现的位置。混选的外挂字幕等待本次媒体加载后依次挂载，单独选中的字幕挂载到正在播放或正在打开的音视频。切换媒体会使上一批待挂载字幕失效。
+- 命令行参数、Finder 的本地文件 URL、Windows 单实例 IPC 转发、文件选择器、打开 URL、最近记录与视口拖放均经 `iris-app::window_routing` 与 `WindowManager` 路由：当目标窗口处于受保护占用态（视频加载/播放/暂停/播完、音频播放中或媒体加载中）时，新打开的媒体/文件夹在层叠偏移（`+28px`）的新窗口中打开而绝不覆盖当前窗口；纯外挂字幕仍挂载至当前/目标窗口，`.irisplugin` 安装包在目标窗口触发权限审核。每个窗口内部沿用 `open_paths` 规则：单个媒体同目录浏览，多个媒体按序排队，目录展开一层，混选字幕等待本次媒体加载后依次挂载。应用退出时先收口后台窗口（仅刷盘 `Store` 进度，不覆盖 `settings.conf`），最后由 MRU 焦点窗口落盘权威窗口几何与音量/倍速。
 
 ### 应用更新与插件更新
 

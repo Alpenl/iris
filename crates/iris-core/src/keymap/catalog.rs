@@ -527,6 +527,15 @@ pub const ACTIONS: &[ActionEntry] = &[
     ),
     // Window & workspace
     act(
+        "new_window",
+        C_WIN,
+        CTX_WS,
+        "secondary-n",
+        "secondary-n",
+        "secondary-n",
+        "secondary-n",
+    ),
+    act(
         "toggle_directory",
         C_WIN,
         CTX_WS_SAFE,

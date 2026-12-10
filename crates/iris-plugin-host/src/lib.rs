@@ -53,6 +53,11 @@ pub use network::consent::SavedOrigin;
 pub use official::smoke::check as check_embedded_runtime;
 pub use overlay::{OverlayFrame, OverlayGlyphLease, PaintCue};
 pub use product::{PluginHost, plugins_dir};
+
+/// Maximum number of concurrent host windows attached to a shared [`PluginHost`],
+/// aligned with `iris_plugin_sdk::window::MAX_WINDOWS` for zero-change ABI v2 compatibility.
+/// Native playback windows beyond this cap still open cleanly in degraded native-only mode.
+pub const MAX_PLUGIN_WINDOWS: usize = 4;
 pub use requests::{AcceptedPage, BrowseTarget, RequestTarget, RequestTicket};
 pub use runtime::BackgroundResult;
 pub use selection::{HostAnnotationJob, HostAnnotationLease, annotation_error_code};

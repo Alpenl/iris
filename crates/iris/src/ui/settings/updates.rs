@@ -229,8 +229,19 @@ pub(super) fn render_update_section(
                 t,
                 model,
                 |this, next_mode, _, cx| {
-                    if let Some(wb) = this.app.set_auto_update_mode(next_mode, Instant::now()) {
+                    let changed = this
+                        .app
+                        .set_auto_update_mode(next_mode, Instant::now());
+                    let should_sync_updater = changed.is_some() || next_mode == AutoUpdateMode::Off;
+                    if let Some(wb) = changed {
                         this.apply_workbench_changes(wb, None, cx);
+                    }
+                    if should_sync_updater {
+                        cx.defer(move |cx| {
+                            super::super::window_manager::WindowManager::on_auto_update_mode_changed(
+                                next_mode, cx,
+                            );
+                        });
                     }
                 },
             ),
