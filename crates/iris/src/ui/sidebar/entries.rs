@@ -6,16 +6,18 @@
 //! controls that already live in the sidebar's own action strips.
 
 use gpui::{
-    AnyElement, App, Div, ElementId, Entity, InteractiveElement, MouseButton, MouseDownEvent,
-    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas,
-    div, prelude::FluentBuilder, px,
+    AnyElement, App, Div, Entity, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use iris_api::SidebarEntryPlacement;
 use iris_app::EffectiveShellConfig;
 
 use super::super::WindowShell;
 use super::super::actions::{OpenSettings, ToggleAlwaysOnTop};
-use super::super::kit::{compact_icon_button, icon, icon_button, icon_button_disabled, tip};
+use super::super::kit::{
+    compact_icon_button, compact_icon_button_disabled, icon_button, icon_button_disabled, tip,
+};
 use super::super::state::PopoverKind;
 use super::super::strings::presets as p_str;
 use super::super::titlebar::{
@@ -81,6 +83,7 @@ pub(in crate::ui) fn can_merge_entries_into_controls_header(
     shell: EffectiveShellConfig,
     needs_controls_header: bool,
     sidebar_w: f32,
+    control_h_sm: f32,
     control_h_md: f32,
 ) -> bool {
     if !needs_controls_header
@@ -92,35 +95,8 @@ pub(in crate::ui) fn can_merge_entries_into_controls_header(
     if is_macos {
         sidebar_w >= macos_minimal_controls_width() + 2.0 * control_h_md + 16.0
     } else {
-        sidebar_w >= windows_minimal_controls_width(control_h_md) + 3.0 * control_h_md + 22.0
+        sidebar_w >= windows_minimal_controls_width() + 3.0 * control_h_sm + 18.0
     }
-}
-
-fn compact_icon_button_disabled(
-    id: impl Into<ElementId>,
-    glyph: Icon,
-    on: bool,
-    accent_when_on: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let fg = if on && accent_when_on {
-        t.accent
-    } else {
-        t.text_dim
-    };
-    div()
-        .id(id)
-        .h(t.control_h_sm)
-        .min_w(t.control_h_sm)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .opacity(0.45)
-        .cursor_default()
-        .when(on, |d| d.bg(t.selected))
-        .child(icon(glyph, 14., fg))
 }
 
 fn build_sidebar_app_menu_button(
@@ -384,11 +360,12 @@ pub(super) fn render_minimal_controls_crown(
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
     let modal_open = m.has_active_modal();
-    let ctrl_h = f32::from(t.control_h_md);
-    let presets_btn = build_sidebar_presets_button(model, m, modal_open, false, t);
-    let settings_btn = build_sidebar_settings_button(model, m, modal_open, false, t);
+    let compact = !platform::IS_MACOS;
+    let presets_btn = build_sidebar_presets_button(model, m, modal_open, compact, t);
+    let settings_btn = build_sidebar_settings_button(model, m, modal_open, compact, t);
 
     if platform::IS_MACOS {
+        let ctrl_h = f32::from(t.control_h_md);
         let left_reserve = macos_minimal_controls_width() + 2.0;
         let pill_room = sidebar_w - left_reserve - 2.0 * ctrl_h - 18.0;
         let update_pill: Option<AnyElement> = (pill_room >= 52.0)
@@ -424,9 +401,10 @@ pub(super) fn render_minimal_controls_crown(
             .child(presets_btn)
             .child(settings_btn)
     } else {
-        let right_reserve = windows_minimal_controls_width(ctrl_h) + 4.0;
-        let app_menu_btn = build_sidebar_app_menu_button(model, m, modal_open, false, t);
-        let pill_room = sidebar_w - right_reserve - 3.0 * ctrl_h - 22.0;
+        let ctrl_h = f32::from(t.control_h_sm);
+        let right_reserve = windows_minimal_controls_width() + 2.0;
+        let app_menu_btn = build_sidebar_app_menu_button(model, m, modal_open, true, t);
+        let pill_room = sidebar_w - right_reserve - 3.0 * ctrl_h - 14.0;
         let update_pill: Option<AnyElement> = (pill_room >= 52.0)
             .then(|| render_update_pill_for(model, m, modal_open, t, "sb", pill_room.min(168.0)))
             .flatten();
@@ -436,11 +414,11 @@ pub(super) fn render_minimal_controls_crown(
             .w_full()
             .h(t.titlebar_h)
             .flex_none()
-            .pl(px(6.))
+            .pl(px(4.))
             .pr(px(right_reserve))
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(2.))
             .child(app_menu_btn)
             .child(settings_btn)
             .child(presets_btn)
@@ -633,38 +611,41 @@ mod tests {
         assert!(win_std + 20.0 + 4.0 * 24.0 + 20.0 <= 220.0 + 0.01);
 
         let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
-        // Windows right sidebar merges into top crown at >= 281px (1.0x) / >= 321px (1.35x),
-        // falling back cleanly to the bottom strip on narrower widths without colliding with
-        // `minimal-win-controls`.
+        // Windows right sidebar merges into top crown at >= 250px (1.0x, incl. 256px default) /
+        // >= 274px (1.35x), falling back cleanly to the bottom strip on narrower widths without
+        // colliding with `minimal-win-controls`.
         assert!(!can_merge_entries_into_controls_header(
-            false, minimal, true, 220.0, 28.0
+            false, minimal, true, 220.0, 24.0, 28.0
         ));
         assert!(!can_merge_entries_into_controls_header(
-            false, minimal, true, 280.0, 28.0
+            false, minimal, true, 249.0, 24.0, 28.0
         ));
         assert!(can_merge_entries_into_controls_header(
-            false, minimal, true, 288.0, 28.0
-        ));
-        assert!(!can_merge_entries_into_controls_header(
-            false, minimal, true, 288.0, 38.0
+            false, minimal, true, 250.0, 24.0, 28.0
         ));
         assert!(can_merge_entries_into_controls_header(
-            false, minimal, true, 324.0, 38.0
+            false, minimal, true, 256.0, 24.0, 28.0
+        ));
+        assert!(!can_merge_entries_into_controls_header(
+            false, minimal, true, 273.0, 32.0, 38.0
+        ));
+        assert!(can_merge_entries_into_controls_header(
+            false, minimal, true, 274.0, 32.0, 38.0
         ));
         // macOS left sidebar merges into top crown at >= 179px (1.0x) / >= 199px (1.35x)
         // (both well below MIN_DIRECTORY_WIDTH = 216px).
         assert!(!can_merge_entries_into_controls_header(
-            true, minimal, true, 160.0, 28.0
+            true, minimal, true, 160.0, 24.0, 28.0
         ));
         assert!(can_merge_entries_into_controls_header(
-            true, minimal, true, 180.0, 28.0
+            true, minimal, true, 180.0, 24.0, 28.0
         ));
         assert!(can_merge_entries_into_controls_header(
-            true, minimal, true, 220.0, 38.0
+            true, minimal, true, 220.0, 32.0, 38.0
         ));
         // Opposite-side sidebars (`needs_controls_header = false`) keep their entry strip.
         assert!(!can_merge_entries_into_controls_header(
-            false, minimal, false, 320.0, 28.0
+            false, minimal, false, 320.0, 24.0, 28.0
         ));
     }
 }

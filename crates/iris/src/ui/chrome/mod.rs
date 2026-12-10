@@ -618,6 +618,7 @@ impl WindowShell {
             shell,
             needs_controls_header,
             width,
+            f32::from(t.control_h_sm),
             f32::from(t.control_h_md),
         )
     }

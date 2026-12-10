@@ -430,6 +430,7 @@ pub(in crate::ui) fn render_sidebar(
         shell,
         needs_controls_header,
         width,
+        f32::from(t.control_h_sm),
         f32::from(t.control_h_md),
     );
     let controls_header_spacer = if merge_entries_into_crown {
