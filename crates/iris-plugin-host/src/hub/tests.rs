@@ -382,16 +382,27 @@ fn origin_consent_cannot_be_approved_by_reopened_window_or_after_close() {
     let review = review.unwrap();
     assert_eq!(review.origin, "http://192.168.1.50:5244");
     assert!(review.private && review.plaintext);
-    assert!(matches!(
-        hub.open_window(Generation::default(), None),
-        Err(ErrorCode::Backpressure)
-    ));
     let path = f
         .setup
         .state_directory
         .join("origins")
         .join(format!("{}.json", record.installation_id));
+    let (sibling, _) = hub.open_window(Generation::default(), None).unwrap();
+    sibling.confirm_origin(review.id, true, false).unwrap();
+    wait(|| {
+        sibling.poll().iter().any(|n| {
+            matches!(
+                n,
+                Notice::Error {
+                    code: ErrorCode::Denied,
+                    ..
+                }
+            )
+        })
+    });
     assert!(!path.exists());
+    sibling.shutdown();
+    drop(sibling);
     first.shutdown();
     assert!(matches!(
         first.confirm_origin(review.id, true, false),
