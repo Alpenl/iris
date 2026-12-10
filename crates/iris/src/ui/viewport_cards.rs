@@ -2,9 +2,9 @@
 //! recent `MediaUri` history, and bottom photo thumbnail filmstrip.
 
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
-    canvas, div, img, prelude::FluentBuilder, px,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
@@ -236,9 +236,28 @@ pub(super) fn render_empty_state(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    // A preset that owns the sidebar is a single-plugin mode: no local files, sources or recents.
+    if m.app.exclusive_sidebar_plugin().is_some() {
+        return div()
+            .absolute()
+            .inset_0()
+            .bg(t.window_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(24.))
+            .text_size(t.text_lg)
+            .text_color(t.text_dim)
+            .text_center()
+            .child(loc.pick(
+                "从侧栏选一个开始播放",
+                "Pick something in the sidebar to start playing",
+            ))
+            .into_any_element();
+    }
     let store = m.catalog().store();
     let recents: Vec<(MediaUri, Option<String>, String)> = store
         .recent()
@@ -607,6 +626,7 @@ pub(super) fn render_empty_state(
                         }),
                 ),
         )
+        .into_any_element()
 }
 
 pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
