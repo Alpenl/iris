@@ -112,7 +112,7 @@ fn wait(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
-fn controls_share_global_budget_and_single_window_media_lifetime_tracks_reopen() {
+fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurrent_windows() {
     let f = Fixture::new(r#"{"ok":[]}"#, vec![Capability::MediaSource]);
     let mut control = f.load();
     wait(|| control.status() == Status::Ready);
@@ -127,19 +127,25 @@ fn controls_share_global_budget_and_single_window_media_lifetime_tracks_reopen()
     );
     let a = Control::new_window_id().unwrap();
     let b = Control::new_window_id().unwrap();
+    let c = Control::new_window_id().unwrap();
+    let d = Control::new_window_id().unwrap();
+    let e = Control::new_window_id().unwrap();
     let gen_a = Generation {
         media: Id(1),
         ..Generation::default()
     };
     let browser: crate::auth::BrowserOpen = Arc::new(|_, _, _| Err(ErrorCode::Denied));
-    control
-        .attach_window(a, gen_a, None, browser.clone())
-        .unwrap();
+    for win in [a, b, c, d] {
+        control
+            .attach_window(win, gen_a, None, browser.clone())
+            .unwrap();
+    }
     assert_eq!(
-        control.attach_window(b, gen_a, None, browser.clone()).err(),
-        Some(ErrorCode::Backpressure)
+        control.attach_window(e, gen_a, None, browser.clone()).err(),
+        Some(ErrorCode::QuotaExceeded)
     );
-    let media_a = control.window.as_ref().unwrap().1.media.clone();
+    let media_a = control.windows[&a].media.clone();
+    let media_b = control.windows[&b].media.clone();
     control
         .advance_window(
             a,
@@ -163,13 +169,20 @@ fn controls_share_global_budget_and_single_window_media_lifetime_tracks_reopen()
         )
         .unwrap();
     assert!(media_a.is_cancelled());
+    assert!(
+        !media_b.is_cancelled(),
+        "advancing window A must not cancel window B's media relay"
+    );
     control.close_window(a).unwrap();
+    assert!(!media_b.is_cancelled());
 
-    control.attach_window(b, gen_a, None, browser).unwrap();
-    let media_b = control.window.as_ref().unwrap().1.media.clone();
+    control.attach_window(e, gen_a, None, browser).unwrap();
+    let media_e = control.windows[&e].media.clone();
     assert!(control.playback_permit(b, gen_a).is_ok());
+    assert!(control.playback_permit(e, gen_a).is_ok());
     control.stop();
     assert!(media_b.is_cancelled());
+    assert!(media_e.is_cancelled());
     wait(|| control.is_quiescent());
     drop(control);
     wait(|| f.setup.resources.ledger.used(None, Resource::HostBytes) == 0);

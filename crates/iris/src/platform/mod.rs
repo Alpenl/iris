@@ -40,6 +40,7 @@ pub(crate) use windows::{snapshot_window, synth_mouse};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::RenderImage;
 use image::ImageDecoder as _;
@@ -82,6 +83,33 @@ pub(crate) fn system_locale_tag() -> Option<String> {
         return Some(tag);
     }
     iris_core::locale::detect_env_locale_tag()
+}
+
+/// Pure ref-count transition helper for process-wide sleep prevention (Windows
+/// `SetThreadExecutionState`), ensuring `ES_DISPLAY_REQUIRED` stays asserted while
+/// any window is actively playing video and only clears when the count reaches zero.
+///
+/// Returns `Some(true)` on the `0 -> 1` edge (acquire), `Some(false)` on the `1 -> 0`
+/// edge (release), or `None` when the OS power state does not need to change.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn step_sleep_preventer_refcount(
+    active_count: &AtomicUsize,
+    slot_active: &mut bool,
+    want_active: bool,
+) -> Option<bool> {
+    if want_active == *slot_active {
+        return None;
+    }
+    *slot_active = want_active;
+    if want_active {
+        let prev = active_count.fetch_add(1, Ordering::AcqRel);
+        (prev == 0).then_some(true)
+    } else {
+        let prev = active_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .unwrap_or(0);
+        (prev == 1).then_some(false)
+    }
 }
 
 /// Active monitor geometry in the same logical coordinates as `gpui::Window::bounds()`,
@@ -331,7 +359,48 @@ pub(crate) fn apply_exif_orientation(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_remote_thumbnail, macos_cocoa_frame, win32_outer_rect_for_client};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        decode_remote_thumbnail, macos_cocoa_frame, step_sleep_preventer_refcount,
+        win32_outer_rect_for_client,
+    };
+
+    #[test]
+    fn sleep_preventer_refcount_only_toggles_os_on_zero_boundary() {
+        let count = AtomicUsize::new(0);
+        let mut win1 = false;
+        let mut win2 = false;
+
+        // Idempotent false -> no OS call.
+        assert_eq!(
+            step_sleep_preventer_refcount(&count, &mut win1, false),
+            None
+        );
+        // Window 1 starts playing: 0 -> 1 acquires OS sleep prevention.
+        assert_eq!(
+            step_sleep_preventer_refcount(&count, &mut win1, true),
+            Some(true)
+        );
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        // Idempotent true -> no duplicate OS call.
+        assert_eq!(step_sleep_preventer_refcount(&count, &mut win1, true), None);
+        // Window 2 also starts playing: 1 -> 2 keeps OS asserted without redundant call.
+        assert_eq!(step_sleep_preventer_refcount(&count, &mut win2, true), None);
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        // Window 1 pauses/closes: 2 -> 1 must NOT clear OS sleep prevention while Window 2 plays.
+        assert_eq!(
+            step_sleep_preventer_refcount(&count, &mut win1, false),
+            None
+        );
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        // Window 2 pauses/closes: 1 -> 0 releases OS sleep prevention.
+        assert_eq!(
+            step_sleep_preventer_refcount(&count, &mut win2, false),
+            Some(false)
+        );
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn macos_cocoa_frame_roundtrips_with_gpui_screen_local_bounds_across_displays() {

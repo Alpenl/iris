@@ -74,6 +74,7 @@ actions!(
         ToggleSlideshow,
         OpenNextMedia,
         OpenPreviousMedia,
+        NewWindow,
         OpenFile,
         OpenFolder,
         OpenStreamUrl,
@@ -174,6 +175,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "open_file" => KeyBinding::new(key, OpenFile, Some(ctx)),
         "open_folder" => KeyBinding::new(key, OpenFolder, Some(ctx)),
         "open_url" => KeyBinding::new(key, OpenStreamUrl, Some(ctx)),
+        "new_window" => KeyBinding::new(key, NewWindow, Some(ctx)),
         "toggle_favorite" => KeyBinding::new(key, ToggleFavorite, Some(ctx)),
         "quit" => KeyBinding::new(key, Quit, Some(ctx)),
         "exit_fullscreen" => KeyBinding::new(key, ExitFullscreen, Some(ctx)),
@@ -388,6 +390,7 @@ impl WindowShell {
             "open_url" | "open_stream_url" => {
                 self.open_stream_url_action(&OpenStreamUrl, window, cx)
             }
+            "new_window" => self.new_window(&NewWindow, window, cx),
             "import_playlist" => self.prompt_import_playlist(window, cx),
             "export_playlist" => self.prompt_export_playlist(window, cx),
             "copy_markers_markdown" => self.copy_markers_markdown(cx),
@@ -488,6 +491,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_slideshow))
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
+        .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))
         .on_action(model_listener(model, WindowShell::open_stream_url_action))
@@ -529,10 +533,11 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
     }
     app_items.push(MenuItem::action(action_title(locale, "quit"), Quit));
 
-    let mut file_items = vec![MenuItem::action(
-        action_title(locale, "open_file"),
-        OpenFile,
-    )];
+    let mut file_items = vec![
+        MenuItem::action(action_title(locale, "new_window"), NewWindow),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "open_file"), OpenFile),
+    ];
     if !platform::IS_MACOS {
         file_items.push(MenuItem::action(
             action_title(locale, "open_folder"),

@@ -64,36 +64,49 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn single_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy() {
+fn multi_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy() {
     let f = Fixture::new();
     let gen0 = Generation::default();
     let browser: BrowserOpen = Arc::new(|_, _, _| Err(ErrorCode::Denied));
 
-    f.services
-        .open_window(Id(1), gen0, browser.clone())
-        .unwrap();
+    for id in 1..=crate::MAX_PLUGIN_WINDOWS as u64 {
+        f.services
+            .open_window(Id(id), gen0, browser.clone())
+            .unwrap();
+    }
     assert_eq!(
         f.services.open_window(Id(1), gen0, browser.clone()).err(),
         Some(ErrorCode::BadState)
     );
     assert_eq!(
-        f.services.open_window(Id(2), gen0, browser.clone()).err(),
-        Some(ErrorCode::Backpressure)
+        f.services
+            .open_window(
+                Id(crate::MAX_PLUGIN_WINDOWS as u64 + 1),
+                gen0,
+                browser.clone()
+            )
+            .err(),
+        Some(ErrorCode::QuotaExceeded)
     );
     // Zero temp directories created until an artifact is actually opened.
     assert!(!f.root.join("temp").exists());
 
-    // Closing the active window frees the slot and rejects stale calls.
+    // Closing window 1 frees a slot and rejects stale calls without affecting window 2.
     f.services.window_changed(Id(1), None);
     assert_eq!(
         f.services.close_in(Some(Id(1)), 99),
         Err(ErrorCode::StaleHandle)
     );
     f.services
-        .open_window(Id(2), gen0, browser.clone())
+        .open_window(
+            Id(crate::MAX_PLUGIN_WINDOWS as u64 + 1),
+            gen0,
+            browser.clone(),
+        )
         .unwrap();
 
-    // Advancing window 2 rejects tasks tagged with window 2's old generation while accepting gen1.
+    // Advancing window 2 rejects tasks tagged with window 2's old generation while accepting gen1
+    // and leaving window 3 unaffected at gen0.
     let gen1 = Generation {
         media: Id(2),
         ..gen0
@@ -135,6 +148,26 @@ fn single_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy
                 },
                 &BTreeMap::new(),
                 ok_ctx,
+            )
+            .is_ok()
+    );
+    let w3_ctx = TaskContext {
+        instance_id: Id(1),
+        window: Some(Id(3)),
+        owner: OWNER.into(),
+        role: Role::Control,
+        generation: gen0,
+        cancel: iris_base::net::http_client::HttpCancel::default(),
+        ledger: f.ledger.clone(),
+    };
+    assert!(
+        f.services
+            .prepare(
+                Task::ArtifactBegin {
+                    format: ArtifactFormat::Text,
+                },
+                &BTreeMap::new(),
+                w3_ctx,
             )
             .is_ok()
     );

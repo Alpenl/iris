@@ -11,8 +11,8 @@ use iris_core::catalog::SidebarMode;
 use super::WindowShell;
 use super::actions::{TakeScreenshot, ToggleFullscreen};
 use super::chrome::DirectoryPopup;
-use super::plugin_ui::InlineSvgCache;
 use super::views::should_repaint_plugin_outcome;
+use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 
 fn sidebar_slider_drag_owner(scope: &str) -> Option<&str> {
     let rest = scope.strip_prefix("sb:")?;
@@ -98,6 +98,7 @@ impl WindowShell {
     pub(super) fn poll_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (outcome, _) = self.app.poll_plugins(Instant::now());
         self.apply_plugin_outcome(outcome, Some(window), cx);
+        self.try_dispatch_pending_launch_action(Some(window), cx);
     }
 
     /// Applies [`PluginBatchOutcome`]: dispatches platform/GPUI side effects in deterministic
@@ -120,9 +121,6 @@ impl WindowShell {
             sidebar_plugins_visible,
         );
 
-        if outcome.dirty_slots.sidebar || outcome.dirty_slots.modal || d.modal_changed {
-            let _ = cx.default_global::<InlineSvgCache>();
-        }
         if d.close_overlays {
             self.overlays.close_all();
         }
@@ -174,7 +172,7 @@ impl WindowShell {
                 self.schedule_loading_indicator(generation, cx);
             }
             if let Some(np) = np_update {
-                self.apply_now_playing_snapshot(np);
+                self.apply_now_playing_snapshot(np, cx);
             }
             match effect {
                 PluginSideEffect::ShowToast { message, is_error } => {
@@ -358,7 +356,8 @@ impl WindowShell {
                     self.active_mut().image.reset();
                     self.sleep_preventer
                         .set_active(self.app.playback().should_prevent_sleep());
-                    self.sync_now_playing(true);
+                    self.sync_now_playing(true, cx);
+                    cx.defer(WindowManager::maybe_flush_deferred_github_updates);
                     dirty = true;
                 }
                 PluginSideEffect::ScheduleOverlayWake { delay } => {
@@ -652,6 +651,17 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
         self.apply_workbench_changes(wb, None, cx);
         self.reconcile_plugin_presets(None, cx);
+        if !enabled {
+            let wid = self.window_id;
+            let pid = id.to_owned();
+            cx.defer(move |cx| {
+                WindowManager::broadcast_plugin_lifecycle(
+                    wid,
+                    PluginLifecycleBroadcast::Disabled(pid),
+                    cx,
+                );
+            });
+        }
         self.notify_ui(cx);
     }
 
@@ -668,6 +678,15 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
         self.apply_workbench_changes(wb, None, cx);
         self.reconcile_plugin_presets(None, cx);
+        let wid = self.window_id;
+        let pid = id.to_owned();
+        cx.defer(move |cx| {
+            WindowManager::broadcast_plugin_lifecycle(
+                wid,
+                PluginLifecycleBroadcast::Uninstalled(pid),
+                cx,
+            );
+        });
         self.notify_ui(cx);
     }
 
@@ -688,6 +707,63 @@ impl WindowShell {
             self.overlays.plugin_detail = None;
             self.overlays.reset_settings_scroll();
         }
+        let wid = self.window_id;
+        cx.defer(move |cx| {
+            WindowManager::broadcast_plugin_lifecycle(
+                wid,
+                PluginLifecycleBroadcast::Reloaded(enabled_ids),
+                cx,
+            );
+        });
+        self.sync_viewport_effects(cx);
+        self.notify_ui(cx);
+    }
+
+    /// Cleans up window-local plugin UI state (active slider drag, sidebar form buffers,
+    /// plugin detail page, per-window SVG cache, and theme/preset fallbacks) when a sibling
+    /// window disables, uninstalls, reloads, or resets plugins.
+    pub(super) fn on_peer_plugin_lifecycle(
+        &mut self,
+        event: &PluginLifecycleBroadcast,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PluginLifecycleBroadcast::Disabled(pid) => {
+                self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+            }
+            PluginLifecycleBroadcast::Uninstalled(pid) => {
+                self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
+                    self.overlays.plugin_detail = None;
+                    self.overlays.reset_settings_scroll();
+                }
+            }
+            PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
+                self.plugin_ui.active_slider_drag = None;
+                self.clear_all_inline_svgs(Some(window), cx);
+                self.text_inputs
+                    .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
+            }
+            PluginLifecycleBroadcast::ResetAppearance(cleared_ids) => {
+                for pid in cleared_ids {
+                    self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                }
+                self.plugin_ui.active_slider_drag = None;
+            }
+        }
+        self.poll_plugins(window, cx);
+        let detail_missing = self
+            .overlays
+            .plugin_detail
+            .as_deref()
+            .is_some_and(|id| !self.app.plugins().list().iter().any(|info| info.id == id));
+        if detail_missing {
+            self.overlays.plugin_detail = None;
+            self.overlays.reset_settings_scroll();
+        }
+        self.reconcile_plugin_presets(Some(window), cx);
+        self.sync_theme_tokens(cx);
         self.sync_viewport_effects(cx);
         self.notify_ui(cx);
     }
@@ -698,10 +774,13 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
+        let wid = self.window_id;
+        WindowManager::set_plugin_updater_target(wid, cx);
         let (started, count) =
             self.app
                 .check_github_plugin_updates(true, only_plugin, Instant::now());
         if started {
+            cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
             if only_plugin.is_some() {
                 self.show_toast(
                     loc.pick("正在检查插件更新…", "Checking plugin updates…"),
@@ -766,8 +845,11 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wid = self.window_id;
+        WindowManager::set_plugin_updater_target(wid, cx);
         let out = self.app.open_plugin_github_review(plugin_id);
         self.apply_plugin_outcome(out, Some(window), cx);
+        cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
         self.notify_ui(cx);
     }
 }

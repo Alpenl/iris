@@ -12,9 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, BorrowAppContext as _, Context, Entity, Global, Image, ImageFormat,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderImage, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
+    AnyElement, App, Context, Entity, Image, ImageFormat, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement,
+    Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{RemoteResource, SidebarPanel, StatusBadge};
 
@@ -124,8 +124,6 @@ pub(in crate::ui) struct InlineSvgCache {
     clock: Cell<u64>,
     frame_scheduled: Cell<usize>,
 }
-
-impl Global for InlineSvgCache {}
 
 impl InlineSvgCache {
     fn next_tick(&self) -> u64 {
@@ -588,9 +586,10 @@ impl WindowShell {
         if !self.plugin_has_widget_surface(&req.owner) {
             return;
         }
-        let started = cx.update_default_global::<InlineSvgCache, _>(|cache, _| {
-            cache.begin_raster(&req.owner, &req.svg, req.width, req.height)
-        });
+        let started = self
+            .plugin_ui
+            .inline_svgs
+            .begin_raster(&req.owner, &req.svg, req.width, req.height);
         let Some((key, expected_gen)) = started else {
             return;
         };
@@ -621,9 +620,10 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let owner_active = self.plugin_has_widget_surface(&key.owner);
-        let (stored, evicted) = cx.update_default_global::<InlineSvgCache, _>(|cache, _| {
-            cache.finish_raster(key, expected_gen, decoded, owner_active)
-        });
+        let (stored, evicted) =
+            self.plugin_ui
+                .inline_svgs
+                .finish_raster(key, expected_gen, decoded, owner_active);
         self.drop_inline_svg_images(evicted, None, cx);
         if stored {
             self.notify_ui(cx);
@@ -636,10 +636,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !cx.has_global::<InlineSvgCache>() {
-            return;
-        }
-        let dropped = cx.update_global::<InlineSvgCache, _>(|cache, _| cache.evict_owner(owner));
+        let dropped = self.plugin_ui.inline_svgs.evict_owner(owner);
         self.drop_inline_svg_images(dropped, window, cx);
     }
 
@@ -648,9 +645,6 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !cx.has_global::<InlineSvgCache>() {
-            return;
-        }
         let active_owners: Vec<String> = {
             let mut owners: Vec<String> = self
                 .plugins()
@@ -667,9 +661,10 @@ impl WindowShell {
             }
             owners
         };
-        let dropped = cx.update_global::<InlineSvgCache, _>(|cache, _| {
-            cache.retain_owners(|owner| active_owners.iter().any(|active| active == owner))
-        });
+        let dropped = self
+            .plugin_ui
+            .inline_svgs
+            .retain_owners(|owner| active_owners.iter().any(|active| active == owner));
         self.drop_inline_svg_images(dropped, window, cx);
     }
 
@@ -678,10 +673,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !cx.has_global::<InlineSvgCache>() {
-            return;
-        }
-        let dropped = cx.update_global::<InlineSvgCache, _>(|cache, _| cache.clear_all());
+        let dropped = self.plugin_ui.inline_svgs.clear_all();
         self.drop_inline_svg_images(dropped, window, cx);
     }
 
@@ -878,10 +870,8 @@ pub(in crate::ui) fn render_plugin_sidebar(
     window: &Window,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    if let Some(cache) = cx.try_global::<InlineSvgCache>() {
-        cache.reset_frame_budget();
-    }
     let m = model.read(cx);
+    m.plugin_ui.inline_svgs.reset_frame_budget();
     let loc = m.ui_locale();
     let panels: Vec<(String, SidebarPanel)> = m
         .visible_sidebar_panels()
@@ -1059,10 +1049,8 @@ pub(in crate::ui) fn render_plugin_modal(
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    if let Some(cache) = cx.try_global::<InlineSvgCache>() {
-        cache.reset_frame_budget();
-    }
     let m = model.read(cx);
+    m.plugin_ui.inline_svgs.reset_frame_budget();
     if m.has_host_consent() {
         return None;
     }

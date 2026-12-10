@@ -48,6 +48,7 @@ pub(in crate::ui) struct PluginUiState {
     pub(in crate::ui) overlay_wake: Option<gpui::Task<()>>,
     pub(super) glyphs: overlay::GlyphCache,
     pub(super) thumbnails: ThumbnailCache<Arc<RenderImage>>,
+    pub(in crate::ui) inline_svgs: super::plugin_ui::InlineSvgCache,
     pub(super) marker_page: usize,
     pub(in crate::ui) expanded_diagnostics: Option<String>,
     pub(in crate::ui) active_slider_drag: Option<String>,

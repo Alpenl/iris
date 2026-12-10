@@ -417,7 +417,7 @@ impl Executor for WindowIo {
 
 #[test]
 #[ignore = "requires compiled Rust guest; run scripts/test-plugin-v2.py"]
-fn single_window_enforces_exclusivity_cancellation_and_clean_reopen() {
+fn multi_window_enforces_isolation_cancellation_and_four_window_cap() {
     let engine = RuntimeEngine::new().unwrap();
     let module = engine
         .compile(&guest("IRIS_V2_RUST_GUEST"), &CancelToken::new())
@@ -428,7 +428,7 @@ fn single_window_enforces_exclusivity_cancellation_and_clean_reopen() {
         engine,
         module,
         role: Role::Control,
-        owner: "singlewindow".into(),
+        owner: "multiwindow".into(),
         grants: BTreeSet::from([Capability::NetHttp, Capability::Notifications]),
         ledger: ledger.clone(),
         io: IoPool::new().unwrap(),
@@ -447,20 +447,23 @@ fn single_window_enforces_exclusivity_cancellation_and_clean_reopen() {
         seek: Id(1),
         ..first
     };
-    actor.open_window(Id(101), first).unwrap();
+    for id in [Id(101), Id(102), Id(103), Id(104)] {
+        actor.open_window(id, first).unwrap();
+    }
     assert_eq!(
-        actor.open_window(Id(102), first),
+        actor.open_window(Id(105), first),
         Err(ErrorCode::QuotaExceeded)
     );
     let slow = br#"{"event":"command","id":"slow","snapshot":null}"#.to_vec();
     actor.send_window(Id(101), first, slow.clone()).unwrap();
+    actor.send_window(Id(102), first, slow).unwrap();
     until(
-        || pending.lock().unwrap().len() == 1,
+        || pending.lock().unwrap().len() == 2,
         Duration::from_secs(3),
     );
     actor.advance_window(Id(101), next).unwrap();
     assert!(pending.lock().unwrap()[&Id(101)].0.cancel.is_cancelled());
-    assert_eq!(ledger.used(None, Resource::Task), 1);
+    assert!(!pending.lock().unwrap()[&Id(102)].0.cancel.is_cancelled());
     let (_, done_a) = pending.lock().unwrap().remove(&Id(101)).unwrap();
     done_a(Ok(IoOutcome::new(serde_json::json!({"status":200}), None)));
     actor
@@ -486,13 +489,8 @@ fn single_window_enforces_exclusivity_cancellation_and_clean_reopen() {
     );
     drop(update);
 
+    // Closing window 101 does not disturb window 102's in-flight request.
     actor.close_window(Id(101)).unwrap();
-    actor.open_window(Id(102), first).unwrap();
-    actor.send_window(Id(102), first, slow).unwrap();
-    until(
-        || pending.lock().unwrap().contains_key(&Id(102)),
-        Duration::from_secs(3),
-    );
     let (_, done_b) = pending.lock().unwrap().remove(&Id(102)).unwrap();
     done_b(Ok(IoOutcome::new(serde_json::json!({"status":200}), None)));
     let mut received = None;
@@ -510,7 +508,9 @@ fn single_window_enforces_exclusivity_cancellation_and_clean_reopen() {
         matches!(update.commands.as_slice(), [HostCommand::ShowToast { message }] if message == "completed")
     );
     drop(update);
-    actor.close_window(Id(102)).unwrap();
+    for id in [Id(102), Id(103), Id(104)] {
+        actor.close_window(id).unwrap();
+    }
     actor.stop();
     until(|| actor.is_quiescent(), Duration::from_secs(3));
     for resource in [

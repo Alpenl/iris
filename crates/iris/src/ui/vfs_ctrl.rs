@@ -19,6 +19,7 @@ use iris_core::player::RemoteMediaRequest;
 
 use super::WindowShell;
 use super::state::AutoLoadMoreKey;
+use super::window_manager::WindowManager;
 
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
@@ -33,7 +34,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_search_on_navigation(&mut self) {
-        super::sidebar::clear_pending_remote_search_clear();
+        self.catalog_ui.clear_pending_remote_search_clear();
         if !self.text_inputs.search_input.is_empty() || !self.catalog().search_query().is_empty() {
             self.text_inputs.search_input.clear();
             self.app.set_search_query(String::new());
@@ -84,6 +85,15 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
     }
 
+    pub(super) fn refresh_shared_stores(&mut self, cx: &mut Context<Self>) {
+        let favs_changed = self.app.refresh_shared_stores();
+        self.sync_favorite_scan_handle();
+        if favs_changed {
+            self.scan_visible_favorites(cx);
+        }
+        self.notify_ui(cx);
+    }
+
     pub(super) fn toggle_current_location_bookmark(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self
             .catalog()
@@ -91,6 +101,8 @@ impl WindowShell {
             .map(str::to_owned)
         {
             self.app.remove_bookmark(&id);
+            let wid = self.window_id;
+            cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
             self.notify_ui(cx);
             let loc = self.ui_locale();
             self.show_toast(loc.pick("已移除常驻书签", "Bookmark removed"), cx);
@@ -102,6 +114,8 @@ impl WindowShell {
     pub(super) fn pin_current_location(&mut self, cx: &mut Context<Self>) {
         match self.app.pin_current_location() {
             Ok(bm) => {
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
                 self.notify_ui(cx);
                 let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
                 self.show_toast(format!("{prefix} · {}", bm.name), cx);
@@ -118,6 +132,8 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.app.pin_bookmark(name.clone(), uri, folder_id);
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
         self.notify_ui(cx);
         let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
         self.show_toast(format!("{prefix} · {name}"), cx);

@@ -88,29 +88,39 @@ mod webdav_config;
 
 #[test]
 #[ignore = "build official packages with scripts/test-plugin-v2-official.py"]
-fn official_guides_wasm_persists_state_across_single_window_reopen() {
+fn official_guides_wasm_supports_concurrent_windows_and_persists_state_across_reopen() {
     let fixture = Fixture::load("IRIS_V2_GUIDES_PACKAGE");
     let mut one = fixture.open_window();
-    let mut second = fixture.open_window();
-    assert!(!second.is_connected());
+    let mut two = fixture.open_window();
+    let three = fixture.open_window();
+    let four = fixture.open_window();
+    assert!(
+        one.is_connected() && two.is_connected() && three.is_connected() && four.is_connected()
+    );
+    let mut fifth = fixture.open_window();
+    assert!(!fifth.is_connected());
     assert!(matches!(
-        second.poll().notices.as_slice(),
+        fifth.poll().notices.as_slice(),
         [Notice::Error {
-            code: ErrorCode::Backpressure,
+            code: ErrorCode::QuotaExceeded,
             ..
         }]
     ));
-    drop(second);
+    drop((three, four, fifth));
 
     wait(|| {
-        let ready = one.is_ready("iris.guides");
+        let ready1 = one.is_ready("iris.guides");
+        let ready2 = two.is_ready("iris.guides");
         one.poll();
-        ready
+        two.poll();
+        ready1
+            && ready2
             && one
                 .list()
                 .iter()
                 .any(|p| p.id == "iris.guides" && p.status == iris_plugin_host::PluginStatus::Ready)
             && !one.sidebar_panels().is_empty()
+            && !two.sidebar_panels().is_empty()
     });
     assert_eq!(fixture.host.control_stores_used(), 1);
     one.send_to(
@@ -133,6 +143,8 @@ fn official_guides_wasm_persists_state_across_single_window_reopen() {
             )
         })
     });
+    // Closing window 2 must not disrupt window 1's active guides plugin session.
+    drop(two);
     one.send_to(
         "iris.guides",
         HostEvent::Command {

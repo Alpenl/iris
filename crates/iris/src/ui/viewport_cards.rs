@@ -547,6 +547,12 @@ pub(super) fn render_empty_state(
                                                                 this.app.clear_recent();
                                                                 this.catalog_ui.hovered_recent_row =
                                                                     None;
+                                                                let wid = this.window_id;
+                                                                cx.defer(move |cx| {
+                                                                    super::window_manager::WindowManager::broadcast_store_sync(
+                                                                        wid, cx,
+                                                                    );
+                                                                });
                                                                 this.notify_ui(cx);
                                                                 let loc = this.ui_locale();
                                                                 this.show_toast(

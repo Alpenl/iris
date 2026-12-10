@@ -603,3 +603,40 @@ fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network
     assert!(reloaded.recent().contains(&unc_share));
     assert!(reloaded.recent().contains(&remote_http));
 }
+
+#[test]
+fn refresh_from_disk_merges_sibling_window_updates_without_losing_local_edits() {
+    let dir = TestDir::new("multi-window-refresh");
+    let media_a = MediaUri::Local(dir.path().join("alpha.mp4"));
+    let media_b = MediaUri::Local(dir.path().join("beta.mp4"));
+
+    // Window A and Window B both load the same store directory.
+    let mut win_a = Store::load_from_dir(dir.path());
+    let mut win_b = Store::load_from_dir(dir.path());
+
+    // Window A marks `media_a` as favorite, records progress, pushes recent, and flushes to disk.
+    assert!(win_a.toggle_favorite(&media_a));
+    assert!(win_a.remember(&media_a, 42.0, 200.0, false));
+    win_a.push_recent(&media_a);
+    win_a.save();
+
+    // Window B has an unsaved local progress update on `media_b`.
+    assert!(win_b.remember(&media_b, 17.5, 180.0, false));
+
+    // Window B refreshes from disk after receiving a sibling store-sync notification.
+    // Because Window B had dirty local edits, `refresh_from_disk()` merges and commits
+    // them atomically under `records.lock`, clearing `dirty` while preserving both
+    // Window A's disk updates and Window B's local edits.
+    win_b.refresh_from_disk();
+    assert!(win_b.is_favorite(&media_a));
+    assert_eq!(win_b.resume(&media_a), 42.0);
+    assert!(win_b.recent().contains(&media_a));
+    assert_eq!(win_b.resume(&media_b), 17.5);
+    assert!(!win_b.is_dirty());
+
+    // Disk immediately contains BOTH Window A's favorite/progress and Window B's progress.
+    let final_disk = Store::load_from_dir(dir.path());
+    assert!(final_disk.is_favorite(&media_a));
+    assert_eq!(final_disk.resume(&media_a), 42.0);
+    assert_eq!(final_disk.resume(&media_b), 17.5);
+}

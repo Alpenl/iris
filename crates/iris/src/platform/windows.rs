@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -259,6 +260,8 @@ pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
     }
 }
 
+static ACTIVE_SLEEP_PREVENTERS: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Default)]
 pub(crate) struct SleepPreventer {
     active: bool,
@@ -269,12 +272,15 @@ impl SleepPreventer {
         Self { active: false }
     }
     pub(crate) fn set_active(&mut self, active: bool) {
-        if active == self.active {
+        let Some(edge) = super::step_sleep_preventer_refcount(
+            &ACTIVE_SLEEP_PREVENTERS,
+            &mut self.active,
+            active,
+        ) else {
             return;
-        }
-        self.active = active;
+        };
         unsafe {
-            let flags = if active {
+            let flags = if edge {
                 ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
             } else {
                 ES_CONTINUOUS
@@ -625,6 +631,11 @@ fn smtc_playback_rate(speed: f64) -> f64 {
 }
 
 impl MediaKeyBridge {
+    /// Windows SMTC is attached per HWND via [`Self::attach`], not process-wide.
+    pub(crate) fn attach_app() -> Option<(Self, UnboundedReceiver<MediaKey>)> {
+        None
+    }
+
     pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<MediaKey>)> {
         match Self::for_window(hwnd(window)?) {
             Ok(bridge) => Some(bridge),

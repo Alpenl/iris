@@ -126,11 +126,7 @@ impl WindowAccess {
 impl Control {
     pub(crate) fn window_access(&self, window: Id) -> Result<WindowAccess, ErrorCode> {
         self.live()?;
-        let (_, state) = self
-            .window
-            .as_ref()
-            .filter(|(id, _)| *id == window)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let state = self.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
         Ok(WindowAccess {
             instance: self.control_id,
             generation: state.generation,

@@ -187,17 +187,22 @@ fn wasm_fixture_recognizes_both_json_member_orders() {
 }
 
 #[test]
-fn single_window_enforces_exclusivity_and_allows_clean_reopen() {
+fn multi_window_supports_four_concurrent_windows_and_enforces_cap() {
     let mut f = Fixture::new();
     let record = f.install("test.windows");
     let hub = f.hub();
     let (first, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (second, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (third, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (fourth, _) = hub.open_window(Generation::default(), None).unwrap();
     assert!(matches!(
         hub.open_window(Generation::default(), None),
-        Err(ErrorCode::Backpressure)
+        Err(ErrorCode::QuotaExceeded)
     ));
     wait(|| toast(&first));
+    wait(|| toast(&second));
     assert!(ready(&first, "test.windows"));
+    assert!(ready(&second, "test.windows"));
     assert_eq!(
         f.resources
             .ledger
@@ -206,11 +211,18 @@ fn single_window_enforces_exclusivity_and_allows_clean_reopen() {
     );
     ping(&first, "test.windows");
     wait(|| toast(&first));
-    first.shutdown();
-    let (second, _) = hub.open_window(Generation::default(), None).unwrap();
-    wait(|| toast(&second));
     ping(&second, "test.windows");
     wait(|| toast(&second));
+
+    // Closing window 1 keeps window 2 alive on the same ControlStore and frees a slot for window 5.
+    first.shutdown();
+    ping(&second, "test.windows");
+    wait(|| toast(&second));
+    let (fifth, _) = hub.open_window(Generation::default(), None).unwrap();
+    wait(|| toast(&fifth));
+    ping(&fifth, "test.windows");
+    wait(|| toast(&fifth));
+
     let binding = second.catalog().plugins[0].binding.clone().unwrap();
     second.set_enabled("test.windows", false).unwrap();
     wait(|| !binding.is_live());
@@ -222,7 +234,14 @@ fn single_window_enforces_exclusivity_and_allows_clean_reopen() {
             .iter()
             .any(|p| p.status == PluginStatus::Disabled)
     );
-    drop((first, second, binding, hub));
+    assert!(
+        fifth
+            .catalog()
+            .plugins
+            .iter()
+            .any(|p| p.status == PluginStatus::Disabled)
+    );
+    drop((first, second, third, fourth, fifth, binding, hub));
     wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
 }
 
@@ -363,16 +382,27 @@ fn origin_consent_cannot_be_approved_by_reopened_window_or_after_close() {
     let review = review.unwrap();
     assert_eq!(review.origin, "http://192.168.1.50:5244");
     assert!(review.private && review.plaintext);
-    assert!(matches!(
-        hub.open_window(Generation::default(), None),
-        Err(ErrorCode::Backpressure)
-    ));
     let path = f
         .setup
         .state_directory
         .join("origins")
         .join(format!("{}.json", record.installation_id));
+    let (sibling, _) = hub.open_window(Generation::default(), None).unwrap();
+    sibling.confirm_origin(review.id, true, false).unwrap();
+    wait(|| {
+        sibling.poll().iter().any(|n| {
+            matches!(
+                n,
+                Notice::Error {
+                    code: ErrorCode::Denied,
+                    ..
+                }
+            )
+        })
+    });
     assert!(!path.exists());
+    sibling.shutdown();
+    drop(sibling);
     first.shutdown();
     assert!(matches!(
         first.confirm_origin(review.id, true, false),

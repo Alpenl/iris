@@ -1,6 +1,7 @@
 //! Coordinator worker operations for GitHub plugin package review, silent
 //! same-origin upgrade with capability/network escalation gating, and policy updates.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,7 +132,8 @@ impl Worker {
                             control: None,
                             loading: None,
                             restart: enabled,
-                            attached: None,
+                            attached: BTreeSet::new(),
+                            global_updates: Vec::new(),
                         },
                     );
                 }

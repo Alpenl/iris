@@ -18,7 +18,7 @@ use std::{
 struct BindingState {
     instance: Option<Id>,
     global_generation: Option<Generation>,
-    window: Option<(Id, Generation, HttpCancel)>,
+    windows: BTreeMap<Id, (Generation, HttpCancel)>,
 }
 
 struct Inner {
@@ -49,7 +49,7 @@ impl StorageExecutor {
             binding: Mutex::new(BindingState {
                 instance: None,
                 global_generation: None,
-                window: None,
+                windows: BTreeMap::new(),
             }),
         })))
     }
@@ -187,9 +187,9 @@ impl Executor for StorageExecutor {
                 }
                 binding.global_generation = Some(context.generation);
             }
-            Some(win) => match &mut binding.window {
-                Some((active, win_gen, cancel)) => {
-                    if *active != win || win_gen.context != context.generation.context {
+            Some(win) => match binding.windows.get_mut(&win) {
+                Some((win_gen, cancel)) => {
+                    if win_gen.context != context.generation.context {
                         return Err(ErrorCode::StaleHandle);
                     }
                     *win_gen = context.generation;
@@ -198,11 +198,14 @@ impl Executor for StorageExecutor {
                         .map_err(|_| ErrorCode::Cancelled)?;
                 }
                 None => {
+                    if binding.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
+                        return Err(ErrorCode::QuotaExceeded);
+                    }
                     let cancel = HttpCancel::default();
                     cancel
                         .link(&context.cancel)
                         .map_err(|_| ErrorCode::Cancelled)?;
-                    binding.window = Some((win, context.generation, cancel));
+                    binding.windows.insert(win, (context.generation, cancel));
                 }
             },
         }
@@ -227,14 +230,15 @@ impl Executor for StorageExecutor {
     }
     fn stop(&self) {
         self.0.cancel.cancel();
-        let window = self
-            .0
-            .binding
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .window
-            .take();
-        if let Some((_, _, cancel)) = window {
+        let windows = std::mem::take(
+            &mut self
+                .0
+                .binding
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .windows,
+        );
+        for (_, (_, cancel)) in windows {
             cancel.cancel();
         }
     }
@@ -249,29 +253,18 @@ impl Executor for StorageExecutor {
         let cancel = {
             let mut binding = self.0.binding.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(generation) = generation {
-                match &mut binding.window {
-                    Some((active, old_gen, _))
-                        if *active == window && old_gen.context == generation.context =>
-                    {
+                match binding.windows.get_mut(&window) {
+                    Some((old_gen, _)) if old_gen.context == generation.context => {
                         *old_gen = generation;
                         None
                     }
-                    _ => {
-                        let prev =
-                            binding
-                                .window
-                                .replace((window, generation, HttpCancel::default()));
-                        prev.map(|(_, _, c)| c)
-                    }
+                    _ => binding
+                        .windows
+                        .insert(window, (generation, HttpCancel::default()))
+                        .map(|(_, c)| c),
                 }
-            } else if binding
-                .window
-                .as_ref()
-                .is_some_and(|(id, _, _)| *id == window)
-            {
-                binding.window.take().map(|(_, _, c)| c)
             } else {
-                None
+                binding.windows.remove(&window).map(|(_, c)| c)
             }
         };
         if let Some(cancel) = cancel {

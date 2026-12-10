@@ -4,20 +4,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
-use iris_app::ActiveSource;
+use iris_app::{ActiveSource, OpenOrigin};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
 
 use super::WindowShell;
 use super::actions::{
     ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    JumpToTime, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
+    JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
     RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
     ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
     ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BuiltinDialog, EscapeStep};
+use super::window_manager::WindowManager;
 use crate::platform;
 
 fn format_screenshot_stamp() -> String {
@@ -74,6 +75,8 @@ impl WindowShell {
             self.catalog_ui.favorite_scan = None;
         }
         self.scan_visible_favorites(cx);
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
         self.notify_ui(cx);
         self.show_toast(
             if added {
@@ -660,6 +663,15 @@ impl WindowShell {
         self.zoom_at(-0.25, None, cx);
     }
 
+    pub(super) fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_modal() {
+            return;
+        }
+        self.overlays.close_menus();
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::spawn_new_empty_window(Some(wid), cx));
+    }
+
     pub(super) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
@@ -675,8 +687,16 @@ impl WindowShell {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.open_paths_in(paths, Some(window), cx);
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    let wid = this.window_id;
+                    cx.defer(move |cx| {
+                        WindowManager::route_open_paths_from_window(
+                            wid,
+                            OpenOrigin::InAppExplicit,
+                            paths,
+                            cx,
+                        );
+                    });
                 });
             }
         })
@@ -702,8 +722,16 @@ impl WindowShell {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.open_paths_in(paths, Some(window), cx);
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    let wid = this.window_id;
+                    cx.defer(move |cx| {
+                        WindowManager::route_open_paths_from_window(
+                            wid,
+                            OpenOrigin::InAppExplicit,
+                            paths,
+                            cx,
+                        );
+                    });
                 });
             }
         })

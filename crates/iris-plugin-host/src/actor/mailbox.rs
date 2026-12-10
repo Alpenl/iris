@@ -139,7 +139,7 @@ struct State {
     completions: VecDeque<Message>,
     reads: BTreeMap<u64, ReadPending>,
     prefer_completion: bool,
-    window: Option<(Id, WindowContext)>,
+    windows: BTreeMap<Id, WindowContext>,
     sweep: bool,
     closed: VecDeque<Message>,
 }
@@ -195,7 +195,7 @@ impl Mailbox {
                 completions: VecDeque::new(),
                 reads: BTreeMap::new(),
                 prefer_completion: true,
-                window: None,
+                windows: BTreeMap::new(),
                 sweep: false,
                 closed: VecDeque::new(),
             }),
@@ -245,11 +245,7 @@ impl Mailbox {
             if read.is_some() || self.role != Role::Control {
                 return Err(ErrorCode::Denied);
             }
-            let (_, scope) = state
-                .window
-                .as_ref()
-                .filter(|(id, _)| *id == window)
-                .ok_or(ErrorCode::StaleHandle)?;
+            let scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
             if !scope.ready {
                 return Err(ErrorCode::Backpressure);
             }
@@ -458,7 +454,7 @@ impl Mailbox {
         if !self.cancel.cancel() {
             return;
         }
-        let (cancel, context_cancel, reads, window) = {
+        let (cancel, context_cancel, reads, windows) = {
             let mut state = self.lock();
             state.status = Status::Stopping;
             state.events.clear();
@@ -468,12 +464,12 @@ impl Mailbox {
                 std::mem::take(&mut state.io_cancel),
                 std::mem::take(&mut state.context_io_cancel),
                 std::mem::take(&mut state.reads),
-                state.window.take(),
+                std::mem::take(&mut state.windows),
             )
         };
         cancel.cancel();
         context_cancel.cancel();
-        if let Some((_, scope)) = window {
+        for (_, scope) in windows {
             scope.cancel.cancel();
             scope.context_cancel.cancel();
         }

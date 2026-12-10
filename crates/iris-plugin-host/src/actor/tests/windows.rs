@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn single_window_advance_close_and_reopen_enforce_exclusivity() {
+fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
     let shared = Mailbox::new(
         "windows".into(),
         Role::Control,
@@ -17,26 +17,39 @@ fn single_window_advance_close_and_reopen_enforce_exclusivity() {
         seek: Id(5),
         ..Generation::default()
     };
-    shared.open_window(Id(1), first).unwrap();
+    for id in 1..=crate::MAX_PLUGIN_WINDOWS as u64 {
+        shared.open_window(Id(id), first).unwrap();
+    }
+    assert_eq!(shared.open_window(Id(1), first), Err(ErrorCode::BadState));
     assert_eq!(
-        shared.open_window(Id(2), first),
+        shared.open_window(Id(crate::MAX_PLUGIN_WINDOWS as u64 + 1), first),
         Err(ErrorCode::QuotaExceeded)
     );
-    assert_eq!(shared.open_window(Id(1), first), Err(ErrorCode::BadState));
     let a = shared.io_context(None, Some(Id(1))).unwrap();
+    let b_live = shared.io_context(None, Some(Id(2))).unwrap();
     let global = shared.io_context(None, None).unwrap();
     let command = br#"{"event":"command","id":"test","snapshot":null}"#.to_vec();
     shared.send_window(Id(1), first, command.clone()).unwrap();
+    shared.send_window(Id(2), first, command.clone()).unwrap();
     let next = Generation {
         media: Id(2),
         ..Generation::default()
     };
     shared.advance_window(Id(1), next).unwrap();
     assert!(a.cancel.is_cancelled());
+    assert!(!b_live.cancel.is_cancelled());
     assert!(!global.cancel.is_cancelled());
     assert!(!shared.is_current(Some(Id(1)), first));
     assert!(shared.is_current(Some(Id(1)), next));
+    assert!(shared.is_current(Some(Id(2)), first));
     assert!(matches!(shared.next(), Some(Message::Sweep)));
+    assert!(matches!(
+        shared.next(),
+        Some(Message::Event {
+            window: Some(Id(2)),
+            ..
+        })
+    ));
     assert_eq!(
         shared.send_window(Id(1), first, command.clone()),
         Err(ErrorCode::StaleHandle)
@@ -48,6 +61,7 @@ fn single_window_advance_close_and_reopen_enforce_exclusivity() {
     let current = shared.io_context(None, Some(Id(1))).unwrap();
     shared.close_window(Id(1)).unwrap();
     assert!(current.cancel.is_cancelled());
+    assert!(!b_live.cancel.is_cancelled());
     assert!(!global.cancel.is_cancelled());
     assert!(matches!(shared.next(), Some(Message::Sweep)));
     assert!(matches!(
@@ -59,19 +73,22 @@ fn single_window_advance_close_and_reopen_enforce_exclusivity() {
         Err(ErrorCode::StaleHandle)
     );
 
-    shared.open_window(Id(2), first).unwrap();
-    let b = shared.io_context(None, Some(Id(2))).unwrap();
-    shared.send_window(Id(2), first, command).unwrap();
+    // Closing window 1 frees a slot for window 5 while windows 2..=4 remain live.
+    let w5 = Id(crate::MAX_PLUGIN_WINDOWS as u64 + 1);
+    shared.open_window(w5, first).unwrap();
+    let c = shared.io_context(None, Some(w5)).unwrap();
+    shared.send_window(w5, first, command).unwrap();
     assert!(matches!(
         shared.next(),
         Some(Message::Event {
-            window: Some(Id(2)),
+            window: Some(id),
             ..
-        })
+        }) if id == w5
     ));
     shared.stop();
     assert!(global.cancel.is_cancelled());
-    assert!(b.cancel.is_cancelled());
+    assert!(b_live.cancel.is_cancelled());
+    assert!(c.cancel.is_cancelled());
     assert_eq!(shared.ledger.used(None, Resource::Handle), 0);
     assert_eq!(shared.ledger.used(None, Resource::HostBytes), 0);
 }

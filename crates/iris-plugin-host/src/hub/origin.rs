@@ -104,19 +104,17 @@ impl Worker {
         Ok(())
     }
     pub(crate) fn origin_reviewed(&mut self, id: Id, result: Result<OriginReview, ErrorCode>) {
-        let active = self
-            .window
-            .as_ref()
-            .map(|w| (w.inbox.id, w.generation, w.inbox.clone()));
+        let pending_window = self.origins.get(&id).map(|p| p.window);
+        let active = pending_window
+            .and_then(|win_id| self.windows.get(&win_id))
+            .map(|w| (w.generation, w.inbox.clone()));
         let Some(pending) = self.origins.get_mut(&id) else {
             self.origin_slots.remove(&id);
             return;
         };
         pending.working = false;
         let result = result.and_then(|review| {
-            let (_, win_gen, inbox) = active
-                .filter(|(win_id, _, _)| *win_id == pending.window)
-                .ok_or(ErrorCode::StaleHandle)?;
+            let (win_gen, inbox) = active.ok_or(ErrorCode::StaleHandle)?;
             if !pending.binding.is_live() || win_gen.context != pending.generation.context {
                 return Err(ErrorCode::StaleHandle);
             }
@@ -242,18 +240,15 @@ impl Worker {
         }
     }
     pub(crate) fn expire_origins(&mut self) {
-        let active = self
-            .window
-            .as_ref()
-            .map(|w| (w.inbox.id, w.generation.context));
         let expired: Vec<_> = self
             .origins
             .iter()
             .filter_map(|(id, r)| {
-                (!r.binding.is_live()
-                    || r.expires <= Instant::now()
-                    || active != Some((r.window, r.generation.context)))
-                .then_some(*id)
+                let window_live = self
+                    .windows
+                    .get(&r.window)
+                    .is_some_and(|w| w.generation.context == r.generation.context);
+                (!r.binding.is_live() || r.expires <= Instant::now() || !window_live).then_some(*id)
             })
             .collect();
         for id in expired {

@@ -1,5 +1,6 @@
 use super::{
-    Binding, Catalog, Config, Inbox, Notice, PluginInfo, PluginStatus, Shared, SourceSnapshot,
+    Binding, Catalog, Commands, Config, Inbox, Notice, PluginInfo, PluginStatus, Shared,
+    SourceSnapshot,
     jobs::{Completed, Work},
 };
 use crate::{
@@ -31,7 +32,8 @@ pub(super) struct Plugin {
     pub control: Option<Control>,
     pub loading: Option<(Id, CancelToken)>,
     pub restart: bool,
-    pub attached: Option<Id>,
+    pub attached: BTreeSet<Id>,
+    pub global_updates: Vec<Commands>,
 }
 impl Plugin {
     pub(crate) fn stop(&mut self) {
@@ -44,7 +46,8 @@ impl Plugin {
         if let Some(control) = &mut self.control {
             control.stop();
         }
-        self.attached = None;
+        self.attached.clear();
+        self.global_updates.clear();
         self.sources = None;
     }
     pub(crate) fn wants_control_reap(&self, has_window: bool) -> bool {
@@ -77,7 +80,7 @@ pub(super) struct Worker {
     pub load_pool: WorkPool,
     pub disk_pool: WorkPool,
     pub plugins: BTreeMap<String, Plugin>,
-    pub window: Option<Window>,
+    pub windows: BTreeMap<Id, Window>,
     pub reviews: BTreeMap<Id, PendingReview>,
     pub review_slots: BTreeSet<Id>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -106,7 +109,7 @@ impl Worker {
             )?,
             disk_pool: WorkPool::new("setup", iris_base::rt::budget::PLUGIN_SETUP_IO_WORKERS, 8)?,
             plugins: BTreeMap::new(),
-            window: None,
+            windows: BTreeMap::new(),
             reviews: BTreeMap::new(),
             review_slots: BTreeSet::new(),
             #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -126,11 +129,11 @@ impl Worker {
     }
 
     pub(crate) fn active_window(&self, id: Id) -> Option<&Window> {
-        self.window.as_ref().filter(|w| w.inbox.id == id)
+        self.windows.get(&id)
     }
 
     pub(crate) fn active_window_mut(&mut self, id: Id) -> Option<&mut Window> {
-        self.window.as_mut().filter(|w| w.inbox.id == id)
+        self.windows.get_mut(&id)
     }
 
     pub(crate) fn run(mut self) {
@@ -159,7 +162,7 @@ impl Worker {
             self.expire_reviews();
             self.expire_origins();
             self.poll_plugins();
-            if !self.shutdown && self.window.is_some() {
+            if !self.shutdown && !self.windows.is_empty() {
                 self.pump();
             }
             self.publish();
@@ -170,20 +173,20 @@ impl Worker {
             {
                 return;
             }
-            let has_window = self.window.is_some();
+            let has_window = !self.windows.is_empty();
             let cleaning = !self.retiring.is_empty()
                 || self.plugins.values().any(|p| {
                     p.wants_control_reap(has_window)
                         && p.control.as_ref().is_some_and(|c| !c.is_quiescent())
                 });
             let pending_attach = !self.shutdown
-                && self.window.as_ref().is_some_and(|win| {
+                && self.windows.keys().any(|win_id| {
                     self.plugins.values().any(|p| {
                         p.enabled
                             && p.control.as_ref().is_some_and(|c| {
                                 matches!(c.status(), Status::Ready | Status::Initializing)
                             })
-                            && p.attached != Some(win.inbox.id)
+                            && !p.attached.contains(win_id)
                     })
                 });
             let timeout = if cleaning || pending_attach {
@@ -222,9 +225,8 @@ impl Worker {
         }
     }
 
-    pub(super) fn close_active_window(&mut self) {
-        if let Some(window) = self.window.take() {
-            let id = window.inbox.id;
+    pub(super) fn close_window(&mut self, id: Id) {
+        if let Some(window) = self.windows.remove(&id) {
             {
                 let mut state = window.inbox.lock();
                 state.closed = true;
@@ -235,10 +237,7 @@ impl Worker {
                 }
             }
             for plugin in self.plugins.values_mut() {
-                if plugin
-                    .attached
-                    .take_if(|attached| *attached == id)
-                    .is_some()
+                if plugin.attached.remove(&id)
                     && let Some(control) = &mut plugin.control
                 {
                     let _ = control.close_window(id);
@@ -248,14 +247,15 @@ impl Worker {
     }
 
     fn close_windows(&mut self) {
-        if self
-            .window
-            .as_ref()
-            .is_some_and(|w| self.shutdown || w.inbox.is_closed())
-        {
-            self.close_active_window();
+        let closing: Vec<Id> = self
+            .windows
+            .iter()
+            .filter_map(|(&id, w)| (self.shutdown || w.inbox.is_closed()).then_some(id))
+            .collect();
+        for id in closing {
+            self.close_window(id);
         }
-        if self.window.is_none() || self.shutdown {
+        if self.windows.is_empty() || self.shutdown {
             for plugin in self.plugins.values_mut() {
                 plugin.stop();
                 // Reload after the next window attaches, not while dormant.
@@ -265,12 +265,11 @@ impl Worker {
     }
 
     fn expire_reviews(&mut self) {
-        let active_id = self.window.as_ref().map(|w| w.inbox.id);
         let stale: Vec<_> = self
             .reviews
             .iter()
             .filter_map(|(id, r)| {
-                (r.expires.is_expired() || active_id != Some(r.window)).then_some(*id)
+                (r.expires.is_expired() || !self.windows.contains_key(&r.window)).then_some(*id)
             })
             .collect();
         for id in stale {
@@ -278,7 +277,7 @@ impl Worker {
                 #[cfg(any(debug_assertions, feature = "devtools"))]
                 self.dev_review_sources.remove(&id);
                 let expired = review.expires.is_expired();
-                let window_gone = active_id != Some(review.window);
+                let window_gone = !self.windows.contains_key(&review.window);
                 if review.review.is_some() {
                     self.review_slots.remove(&id);
                 }
@@ -351,7 +350,7 @@ impl Worker {
                 }
             } else if plugin.loading.is_some() {
                 PluginStatus::Loading
-            } else if plugin.restart || self.window.is_none() {
+            } else if plugin.restart || self.windows.is_empty() {
                 PluginStatus::Dormant
             } else {
                 plugin.status
@@ -362,7 +361,7 @@ impl Worker {
             }
             // An ordinary control trap may leave authorized independent
             // media alive. Keep that Control until an explicit stop/reload.
-            if plugin.wants_control_reap(self.window.is_some())
+            if plugin.wants_control_reap(!self.windows.is_empty())
                 && plugin.control.as_ref().is_some_and(Control::is_quiescent)
             {
                 plugin.control.take();
@@ -397,9 +396,10 @@ impl Worker {
         if !self.official_reviews.is_empty() {
             self.surface_official_reviews();
         }
-        let Some(window_id) = self.window.as_ref().map(|w| w.inbox.id) else {
+        let window_ids: Vec<Id> = self.windows.keys().copied().collect();
+        if window_ids.is_empty() {
             return;
-        };
+        }
         let ids: Vec<_> = self.plugins.keys().cloned().collect();
         for id in ids {
             let plugin = &self.plugins[&id];
@@ -423,7 +423,9 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|c| matches!(c.status(), Status::Ready | Status::Initializing))
             {
-                self.attach_window(&id, window_id);
+                for &window_id in &window_ids {
+                    self.attach_window(&id, window_id);
+                }
             }
         }
     }
@@ -459,7 +461,7 @@ impl Worker {
             .catalog
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = catalog;
-        if let Some(window) = &self.window {
+        for (&win_id, window) in &self.windows {
             let allowed: BTreeSet<_> = self
                 .plugins
                 .values()
@@ -471,7 +473,7 @@ impl Worker {
                                 | PluginStatus::Stopping
                                 | PluginStatus::Disabled
                         )
-                        && p.attached == Some(window.inbox.id)
+                        && p.attached.contains(&win_id)
                 })
                 .filter_map(|p| {
                     p.binding
@@ -578,29 +580,27 @@ impl Worker {
     }
 
     fn fail_plugin_requests(&self, id: &str, installation_id: &str, error: ErrorCode) {
-        let Some(window) = &self.window else {
-            return;
-        };
-        let window_id = window.inbox.id;
-        let ids = {
-            let mut state = window.inbox.lock();
-            let ready_playback_ids: BTreeSet<Id> = state
-                .notices
-                .iter()
-                .filter_map(|n| match n {
-                    Notice::Playback { ticket, .. } => Some(ticket.id),
-                    _ => None,
-                })
-                .collect();
-            state
-                .requests
-                .cancel_owner(installation_id)
-                .into_iter()
-                .filter(|req_id| !ready_playback_ids.contains(req_id))
-                .collect::<Vec<_>>()
-        };
-        for req_id in ids {
-            self.error(window_id, Some(id.to_owned()), Some(req_id), error, None);
+        for (&window_id, window) in &self.windows {
+            let ids = {
+                let mut state = window.inbox.lock();
+                let ready_playback_ids: BTreeSet<Id> = state
+                    .notices
+                    .iter()
+                    .filter_map(|n| match n {
+                        Notice::Playback { ticket, .. } => Some(ticket.id),
+                        _ => None,
+                    })
+                    .collect();
+                state
+                    .requests
+                    .cancel_owner(installation_id)
+                    .into_iter()
+                    .filter(|req_id| !ready_playback_ids.contains(req_id))
+                    .collect::<Vec<_>>()
+            };
+            for req_id in ids {
+                self.error(window_id, Some(id.to_owned()), Some(req_id), error, None);
+            }
         }
     }
 

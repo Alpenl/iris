@@ -4,6 +4,7 @@
 #![cfg(any(debug_assertions, feature = "devtools"))]
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, PoisonError},
     time::Duration,
@@ -223,7 +224,8 @@ impl Worker {
                             control: None,
                             loading: None,
                             restart: true,
-                            attached: None,
+                            attached: BTreeSet::new(),
+                            global_updates: Vec::new(),
                         },
                     );
                 }

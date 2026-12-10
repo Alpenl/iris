@@ -16,10 +16,9 @@ impl Control {
         generation: Generation,
     ) -> Result<(), ErrorCode> {
         self.live()?;
-        let (_, state) = self
-            .window
-            .as_mut()
-            .filter(|(id, _)| *id == window)
+        let state = self
+            .windows
+            .get_mut(&window)
             .ok_or(ErrorCode::StaleHandle)?;
         let old = state.generation;
         if generation == old {
@@ -44,10 +43,7 @@ impl Control {
         Ok(())
     }
     pub(crate) fn close_window(&mut self, window: Id) -> Result<(), ErrorCode> {
-        if self.window.as_ref().is_none_or(|(id, _)| *id != window) {
-            return Err(ErrorCode::StaleHandle);
-        }
-        let (_, state) = self.window.take().unwrap();
+        let state = self.windows.remove(&window).ok_or(ErrorCode::StaleHandle)?;
         state.media.cancel();
         if let Some(actor) = &self.actor {
             actor.close_window(window)?;
@@ -88,11 +84,7 @@ impl Control {
         user_initiated: bool,
     ) -> Result<(), ErrorCode> {
         self.live()?;
-        let (_, state) = self
-            .window
-            .as_ref()
-            .filter(|(id, _)| *id == window)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let state = self.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
         let stale = event_generation_stale(&event, state.generation);
         if stale {
             return Err(ErrorCode::StaleHandle);
@@ -214,7 +206,7 @@ impl Control {
         }
         self.stopped = true;
         self.network.revoke();
-        if let Some((_, state)) = self.window.take() {
+        for (_, state) in std::mem::take(&mut self.windows) {
             state.media.cancel();
         }
         if let Some(actor) = &self.actor {

@@ -52,7 +52,12 @@ impl WindowShell {
         self.overlays.reset_settings_scroll();
         let dir = self.plugins().plugin_directory();
         if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
+            let wid = self.window_id;
+            super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
             let _ = self.app.refresh_plugin_directory();
+            cx.defer(move |cx| {
+                super::super::window_manager::WindowManager::broadcast_github_mirror(wid, cx);
+            });
         }
         self.notify_ui(cx);
     }
