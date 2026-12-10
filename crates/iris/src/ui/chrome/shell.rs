@@ -690,7 +690,18 @@ mod tests {
     fn app_menu_placement_anchors_dynamically_for_titlebar_and_sidebar_edges() {
         let vp = size(px(1280.), px(800.));
 
-        // Classic top-left titlebar button opens below.
+        // Classic top-left titlebar button opens below (compact 30px Windows & 36px heights;
+        // `ax = 4.0` clamps to the 6px viewport margin).
+        let win_tb_btn = Bounds::new(point(px(4.), px(3.)), size(px(24.), px(24.)));
+        let win_tb_place = compute_app_menu_placement(Some(win_tb_btn), vp, 264.0, 30.0, false);
+        assert_eq!(win_tb_place.left, 6.0);
+        assert_eq!(win_tb_place.vertical, AppMenuVerticalAnchor::Top(31.0));
+        assert_eq!(win_tb_place.max_h, 420.0);
+
+        let no_anchor_win_tb = compute_app_menu_placement(None, vp, 264.0, 30.0, false);
+        assert_eq!(no_anchor_win_tb.left, 6.0);
+        assert_eq!(no_anchor_win_tb.vertical, AppMenuVerticalAnchor::Top(32.0));
+
         let tb_btn = Bounds::new(point(px(6.), px(4.)), size(px(28.), px(28.)));
         let tb_place = compute_app_menu_placement(Some(tb_btn), vp, 264.0, 36.0, false);
         assert_eq!(tb_place.left, 6.0);

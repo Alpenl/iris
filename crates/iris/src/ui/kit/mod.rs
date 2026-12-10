@@ -126,6 +126,34 @@ pub(in crate::ui) fn compact_icon_button(
         }))
 }
 
+/// Non-interactive muted `control_h_sm` icon button for dense toolbars when a modal blocks actions.
+pub(in crate::ui) fn compact_icon_button_disabled(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    on: bool,
+    accent_when_on: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let fg = if on && accent_when_on {
+        t.accent
+    } else {
+        t.text_dim
+    };
+    div()
+        .id(id)
+        .h(t.control_h_sm)
+        .min_w(t.control_h_sm)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .opacity(0.45)
+        .cursor_default()
+        .when(on, |d| d.bg(t.selected))
+        .child(icon(glyph, 14., fg))
+}
+
 /// Non-interactive muted icon button for boundary/disabled toolbar states.
 pub(super) fn icon_button_disabled(
     id: impl Into<ElementId>,

@@ -32,7 +32,13 @@ pub(crate) const SPACE_SM: f32 = 8.;
 pub(crate) const SPACE_MD: f32 = 12.;
 pub(crate) const SPACE_LG: f32 = 16.;
 
-const TITLEBAR_H: f32 = 36.;
+const MACOS_TITLEBAR_H: f32 = 36.;
+const WINDOWS_TITLEBAR_H: f32 = 30.;
+const TITLEBAR_H: f32 = if cfg!(target_os = "macos") {
+    MACOS_TITLEBAR_H
+} else {
+    WINDOWS_TITLEBAR_H
+};
 /// The control bar under the picture; floating in fullscreen or Floating chrome style.
 const DOCK_H: f32 = 36.;
 /// Padding for fullscreen overlays such as the media title and info panel.
@@ -595,7 +601,8 @@ mod tests {
 
     use super::contrast::{MIN_BRAND_CONTRAST, contrast, relative_luminance};
     use super::{
-        BUILTIN_THEMES, DOCK_H, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens, parse_hex_rgba,
+        BUILTIN_THEMES, DOCK_H, MACOS_TITLEBAR_H, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens,
+        WINDOWS_TITLEBAR_H, parse_hex_rgba,
     };
 
     #[test]
@@ -913,5 +920,33 @@ mod tests {
         assert!(f32::from(max_t.row_h) >= 29.0);
         assert_eq!(super::theme_preview_colors("oled"), (0x000000, 0xFF5B1F));
         assert_eq!(super::theme_preview_colors("glacier"), (0x0B0E14, 0x38BDF8));
+
+        // Verify both macOS (36px) and compact Windows (30px) default titlebar heights
+        // preserve anti-clipping and button clearance across all scale factors.
+        for (base_tb, expected_1x) in [(MACOS_TITLEBAR_H, 36.0), (WINDOWS_TITLEBAR_H, 30.0)] {
+            let spec = UiThemeSpec {
+                titlebar_height: Some(base_tb),
+                ..Default::default()
+            };
+            assert_eq!(
+                ThemeTokens::resolve("graphite", Some(&spec)).titlebar_h,
+                px(expected_1x)
+            );
+            for scale in [0.85, 1.0, 1.2, 1.35] {
+                let t = ThemeTokens::resolve_scaled("graphite", Some(&spec), scale);
+                assert!(
+                    f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.,
+                    "base_tb={base_tb} scale={scale}: titlebar_h={:?} text_md={:?}",
+                    t.titlebar_h,
+                    t.text_md
+                );
+                assert!(
+                    f32::from(t.titlebar_h) >= f32::from(t.control_h_sm) + 6.,
+                    "base_tb={base_tb} scale={scale}: titlebar_h={:?} control_h_sm={:?}",
+                    t.titlebar_h,
+                    t.control_h_sm
+                );
+            }
+        }
     }
 }
