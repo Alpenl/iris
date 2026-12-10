@@ -534,3 +534,146 @@ fn wrap_window_event_matches_typed_host_event_wire_format() {
     .unwrap();
     assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
 }
+
+#[test]
+fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel() {
+    use iris_api::v2::task::Task;
+    use std::sync::Mutex;
+
+    struct Capture(Arc<Mutex<Vec<(TaskContext, Completion)>>>);
+    impl Executor for Capture {
+        fn prepare(
+            &self,
+            _: Task,
+            _: &BTreeMap<u64, Arc<Blob>>,
+            context: TaskContext,
+        ) -> Result<Operation, ErrorCode> {
+            let captured = self.0.clone();
+            Ok(Operation::deferred(move |done| {
+                captured.lock().unwrap().push((context, done));
+                Ok(())
+            }))
+        }
+        fn close(&self, _: u64) -> Result<(), ErrorCode> {
+            Err(ErrorCode::StaleHandle)
+        }
+        fn stop(&self) {}
+    }
+
+    let sample_http = Task::HttpStart {
+        method: "POST".into(),
+        url: "https://example.com/sync".into(),
+        headers: Vec::new(),
+        body_handle: None,
+        stream_body: false,
+        follow_redirects: false,
+        timeout_ms: Some(5000),
+        origin_grant: None,
+    };
+    assert!(super::super::mailbox::is_context_scoped_task(
+        Role::Control,
+        &sample_http
+    ));
+    assert!(!super::super::mailbox::is_context_scoped_task(
+        Role::Stream,
+        &sample_http
+    ));
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::new(
+        Mailbox::new(
+            "control-http-scope".into(),
+            Role::Control,
+            Generation::default(),
+            BTreeSet::new(),
+            Ledger::default(),
+            Arc::new(Capture(captured.clone())),
+            Arc::new(|| {}),
+        )
+        .unwrap(),
+    );
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_context = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+    shared.open_window(Id(1), gen0).unwrap();
+
+    let mut bridge = Bridge {
+        shared: shared.clone(),
+        io: IoPool::new().unwrap(),
+        generation: gen0,
+        read: None,
+        window: Some(Id(1)),
+        request_cancel: None,
+    };
+    let sync_op = bridge
+        .submit(sample_http.clone(), &BTreeMap::new())
+        .unwrap();
+
+    let resolve_cancel = HttpCancel::default();
+    bridge.on_request(Some(resolve_cancel.clone()));
+    let _resolve_op = bridge
+        .submit(sample_http.clone(), &BTreeMap::new())
+        .unwrap();
+    bridge.on_request(None);
+
+    // Media-only advance preserves non-request-cancelled Control HTTP; explicit request_cancel
+    // (such as SourceResolve cancellation on media switch) still cancels immediately.
+    shared.advance_window(Id(1), gen_next_media).unwrap();
+    let (sync_ctx, sync_done) = {
+        let mut list = captured.lock().unwrap();
+        let resolve_entry = list.pop().unwrap();
+        let sync_entry = list.pop().unwrap();
+        assert!(!sync_entry.0.cancel.is_cancelled());
+        resolve_cancel.cancel();
+        assert!(resolve_entry.0.cancel.is_cancelled());
+        (resolve_entry.1)(Err(ErrorCode::Cancelled));
+        sync_entry
+    };
+    assert!(!sync_ctx.cancel.is_cancelled());
+    sync_done(Ok(IoOutcome::new(serde_json::json!({"status":200}), None)));
+    assert_eq!(
+        shared.current_context_generation(Some(Id(1)), gen0),
+        Some(gen_next_media)
+    );
+
+    // Drain Sweep, WindowOpened-not-present, and verify sync_op's context-scoped completion survived.
+    let mut saw_sync_completion = false;
+    for _ in 0..4 {
+        match shared.next() {
+            Some(Message::Completed {
+                operation,
+                window: Some(Id(1)),
+                context_scoped: true,
+                result: Ok(_),
+                ..
+            }) if operation == sync_op => {
+                saw_sync_completion = true;
+                break;
+            }
+            Some(Message::Sweep | Message::Completed { .. }) => continue,
+            other => panic!("unexpected message: {}", other.is_some()),
+        }
+    }
+    assert!(saw_sync_completion);
+
+    // Context advance cancels in-flight Control HTTP cleanly.
+    bridge.on_event(gen_next_media, None);
+    let _ctx_op = bridge.submit(sample_http, &BTreeMap::new()).unwrap();
+    shared.advance_window(Id(1), gen_next_context).unwrap();
+    let (ctx_ctx, ctx_done) = captured.lock().unwrap().pop().unwrap();
+    assert!(ctx_ctx.cancel.is_cancelled());
+    ctx_done(Err(ErrorCode::Cancelled));
+    shared.stop();
+}

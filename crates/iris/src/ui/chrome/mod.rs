@@ -585,6 +585,13 @@ impl WindowShell {
             || self.plugin_ui.active_slider_drag.is_some()
     }
 
+    pub(in crate::ui) fn sidebar_bottom_entries_pinned(&self) -> bool {
+        super::sidebar::sidebar_bottom_entries_pinned(
+            self.shell_presentation().docked_titlebar,
+            &self.settings().active_preset,
+        )
+    }
+
     pub(in crate::ui) fn sidebar_bottom_held_by_popover(&self) -> bool {
         self.overlays.popover == Some(PopoverKind::Presets)
             || (self.app_menu_visible() && self.overlays.is_app_menu_from_sidebar())
@@ -633,7 +640,7 @@ impl WindowShell {
         t: ThemeTokens,
     ) -> bool {
         let vp_w = f32::from(viewport.width);
-        if !self.has_sidebar_bottom_entries(vp_w, t) {
+        if !self.has_sidebar_bottom_entries(vp_w, t) || self.sidebar_bottom_entries_pinned() {
             return false;
         }
         let floating = self.is_fullscreen();

@@ -443,9 +443,13 @@ fn multi_window_enforces_isolation_cancellation_and_four_window_cap() {
         media: Id(1),
         ..Generation::default()
     };
-    let next = Generation {
-        seek: Id(1),
+    let media_next = Generation {
+        media: Id(2),
         ..first
+    };
+    let next = Generation {
+        context: Id(1),
+        ..media_next
     };
     for id in [Id(101), Id(102), Id(103), Id(104)] {
         actor.open_window(id, first).unwrap();
@@ -461,6 +465,11 @@ fn multi_window_enforces_isolation_cancellation_and_four_window_cap() {
         || pending.lock().unwrap().len() == 2,
         Duration::from_secs(3),
     );
+    // Media-only advance preserves in-flight Control HTTP within the same context.
+    actor.advance_window(Id(101), media_next).unwrap();
+    assert!(!pending.lock().unwrap()[&Id(101)].0.cancel.is_cancelled());
+    assert!(!pending.lock().unwrap()[&Id(102)].0.cancel.is_cancelled());
+    // Context advance cancels window 101's in-flight Control HTTP without disturbing window 102.
     actor.advance_window(Id(101), next).unwrap();
     assert!(pending.lock().unwrap()[&Id(101)].0.cancel.is_cancelled());
     assert!(!pending.lock().unwrap()[&Id(102)].0.cancel.is_cancelled());

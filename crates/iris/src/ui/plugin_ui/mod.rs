@@ -977,6 +977,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
                     pid.len()
                 )))
                 .w_full()
+                .flex_none()
                 .p(px(0.))
                 .rounded(t.radius_lg)
                 .overflow_hidden()

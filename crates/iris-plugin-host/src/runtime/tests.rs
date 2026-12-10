@@ -201,6 +201,20 @@ fn global_callback_cannot_issue_window_playback_commands() {
         matches!(control.status(), Status::Failed(ErrorCode::Denied))
     });
     assert!(control.stopped);
+    let diag = f.setup.resources.diagnostics.snapshot(
+        &f.installed.plugin_id,
+        None,
+        &f.setup.resources.ledger,
+    );
+    let last_err = diag
+        .last_error
+        .expect("quarantine must record a diagnostic error");
+    assert_eq!(last_err.code, Some(ErrorCode::Denied));
+    assert!(
+        last_err.message.contains("SeekAbsolute"),
+        "expected violating command name in quarantine diagnostic, got: {}",
+        last_err.message
+    );
     wait(|| control.is_quiescent());
 }
 
