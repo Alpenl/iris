@@ -1284,13 +1284,15 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
     let round2_unique: std::collections::HashSet<_> = round2.iter().cloned().collect();
     assert_eq!(round2_unique.len(), 4);
 
-    // Empty/filtered catalog (`len == 0`): manual Prev/Next while playing returns `Noop`,
+    // Empty/filtered catalog (`len == 0`) with an item that was never in a browsed list
+    // (e.g. a direct URL): manual Prev/Next returns `Noop`,
     // while EOF replay (`ended == true`) returns `ReplayCurrent`.
+    let outside = MediaUri::Local(rig.dir.0.join("outside.mp4"));
     rig.catalog.set_local_directory(
         LocalDirectory::default(),
         &rig.plugins,
-        Some(&uris[0]),
-        uris[0].as_local_path(),
+        Some(&outside),
+        outside.as_local_path(),
     );
     rig.player.state.ended = false;
     assert!(matches!(
@@ -1298,7 +1300,7 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.plugins,
             &mut rig.player,
             &rig.settings,
-            Some(&uris[0]),
+            Some(&outside),
             1,
             true,
             false,
@@ -1312,7 +1314,7 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.plugins,
             &mut rig.player,
             &rig.settings,
-            Some(&uris[0]),
+            Some(&outside),
             1,
             true,
             false,
@@ -1320,4 +1322,64 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
         ),
         StepAction::ReplayCurrent
     ));
+}
+
+#[test]
+fn catalog_step_follows_play_source_after_browsing_elsewhere() {
+    let mut rig = CatalogRig::new("catalog-play-source");
+    let mk = |dir: &str, names: &[&str]| {
+        let d = rig.dir.0.join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in names {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        d
+    };
+    let a = mk("A", &["a1.mp4", "a2.mp4", "a3.mp4"]);
+    let b = mk("B", &["b1.mp4", "b2.mp4"]);
+    let open_dir = |rig: &mut CatalogRig, dir: &std::path::Path, cur: &MediaUri| {
+        let scan = library::scan_local_or_share(dir);
+        rig.catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.to_path_buf()),
+                entries: scan.entries,
+                subfolders: Vec::new(),
+            },
+            &rig.plugins,
+            Some(cur),
+            cur.as_local_path(),
+        );
+    };
+    let step = |rig: &mut CatalogRig, cur: &MediaUri, wrap: bool| {
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(cur),
+            1,
+            wrap,
+            false,
+            Instant::now(),
+        )
+    };
+    let a1 = MediaUri::Local(a.join("a1.mp4"));
+    let a2 = MediaUri::Local(a.join("a2.mp4"));
+    let a3 = MediaUri::Local(a.join("a3.mp4"));
+
+    open_dir(&mut rig, &a, &a1);
+    assert!(matches!(step(&mut rig, &a1, false), StepAction::OpenCatalogItem(it) if it.uri == a2));
+
+    // Browsing folder B while a1 plays must not change what plays next.
+    open_dir(&mut rig, &b, &a1);
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&a1), 1));
+    assert!(matches!(step(&mut rig, &a1, false), StepAction::OpenCatalogItem(it) if it.uri == a2));
+    assert!(matches!(step(&mut rig, &a3, false), StepAction::EndOfList));
+    assert!(matches!(step(&mut rig, &a3, true), StepAction::OpenCatalogItem(it) if it.uri == a1));
+
+    // Starting an item from B makes B the source.
+    let b1 = MediaUri::Local(b.join("b1.mp4"));
+    let b2 = MediaUri::Local(b.join("b2.mp4"));
+    open_dir(&mut rig, &b, &b1);
+    open_dir(&mut rig, &a, &b1);
+    assert!(matches!(step(&mut rig, &b1, false), StepAction::OpenCatalogItem(it) if it.uri == b2));
 }

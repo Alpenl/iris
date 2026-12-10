@@ -368,6 +368,9 @@ impl CatalogController {
         if let Some(&slot) = self.uri_slots().get(cur) {
             self.current_playable_number = slot.playable_pos.map(|p| p + 1);
             self.filmstrip_index = slot.photo_index.unwrap_or(0);
+            if slot.playable_pos.is_some() {
+                self.capture_play_source(cur);
+            }
         } else {
             self.current_playable_number = None;
             self.filmstrip_index = 0;
@@ -625,6 +628,41 @@ impl CatalogController {
         self.filmstrip_index = filmstrip_index;
         self.rows = rows;
         self.built_rows_key = rows_key;
+        if let (Some(_), Some(cur)) = (self.current_playable_number, current_uri) {
+            self.capture_play_source(cur);
+        }
+    }
+
+    /// Remembers the active view's playable list as the source `Next` follows, once the
+    /// current item is found in it. Re-captures only when the list actually changed.
+    fn capture_play_source(&mut self, current: &MediaUri) {
+        let same = self.play_source.as_ref().is_some_and(|src| {
+            src.positions.contains_key(current)
+                && src.items.len() == self.playable_indices.len()
+                && src
+                    .items
+                    .iter()
+                    .zip(&self.playable_indices)
+                    .all(|(a, &ix)| a.uri == self.items[ix].uri)
+        });
+        if same {
+            return;
+        }
+        let items: Vec<CatalogItem> = self
+            .playable_indices
+            .iter()
+            .map(|&ix| self.items[ix].clone())
+            .collect();
+        let mut positions = HashMap::with_capacity(items.len());
+        for (pos, item) in items.iter().enumerate() {
+            positions.entry(item.uri.clone()).or_insert(pos);
+        }
+        self.play_source = Some(super::PlaySource {
+            items,
+            positions,
+            shuffle_seed: self.catalog_shuffle_seed,
+            shuffle_plan: self.catalog_shuffle_plan.clone(),
+        });
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter, current_uri: Option<&MediaUri>) {
