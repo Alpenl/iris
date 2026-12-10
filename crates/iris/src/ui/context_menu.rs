@@ -27,7 +27,7 @@ use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
-use super::state::BuiltinDialog;
+use super::state::{BuiltinDialog, PopoverKind};
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
@@ -78,6 +78,8 @@ enum ContextAction {
         plugin_id: String,
         command_id: String,
     },
+    ReturnDefaultPreset,
+    OpenPresetsPopover,
     OpenSettings,
     ResetAppearance,
     MinimizeWindow,
@@ -309,7 +311,8 @@ fn build_context_entries(
                 ));
             }
         }
-        // Escape guardrails: Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu;
+        // Escape guardrails: Preset escape (when a non-default preset or non-standard shell is
+        // active), Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu;
         // on Windows when titlebar is hidden, also expose window controls & Quit as escape entries.
         let loc = m.ui_locale();
         let pres = m.shell_presentation();
@@ -317,6 +320,11 @@ fn build_context_entries(
             || pres.overlay_titlebar_enabled
             || m.effective_shell_config().dock == DockMode::Hidden;
         entries.push(ContextEntry::Divider);
+        entries.extend(viewport_preset_escape_entries(
+            loc,
+            &m.settings().active_preset,
+            non_standard_shell,
+        ));
         entries.push(ContextEntry::item(
             "cm-vp-settings",
             Some(Icon::Settings),
@@ -371,6 +379,36 @@ fn build_context_entries(
     }
 
     entries
+}
+
+fn viewport_preset_escape_entries(
+    loc: UiLocale,
+    active_preset: &str,
+    non_standard_shell: bool,
+) -> Vec<ContextEntry> {
+    let mut out = Vec::new();
+    let non_default = active_preset != "default";
+    if non_default {
+        out.push(ContextEntry::item(
+            "cm-vp-return-default-preset",
+            Some(Icon::Refresh),
+            super::strings::presets::return_default_preset_action(loc),
+            None,
+            true,
+            ContextAction::ReturnDefaultPreset,
+        ));
+    }
+    if non_default || non_standard_shell {
+        out.push(ContextEntry::item(
+            "cm-vp-switch-preset",
+            Some(Icon::Layers),
+            super::strings::presets::switch_preset_action(loc),
+            None,
+            false,
+            ContextAction::OpenPresetsPopover,
+        ));
+    }
+    out
 }
 
 fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<ContextEntry> {
@@ -1031,6 +1069,12 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.invoke_plugin_command(&plugin_id, &command_id, w, cx);
             }
+            ContextAction::ReturnDefaultPreset => {
+                self.activate_preset("default", Some(w), cx);
+            }
+            ContextAction::OpenPresetsPopover => {
+                self.toggle_popover(PopoverKind::Presets, w, cx);
+            }
             ContextAction::OpenSettings => {
                 self.open_settings(&OpenSettings, w, cx);
             }
@@ -1139,6 +1183,61 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 self.show_toast(loc.pick("已复制到剪贴板", "Copied to clipboard"), cx);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::locale::UiLocale;
+
+    use super::{ContextAction, ContextEntry, viewport_preset_escape_entries};
+
+    #[test]
+    fn viewport_preset_escape_entries_cover_non_default_presets_and_non_standard_shells() {
+        assert!(viewport_preset_escape_entries(UiLocale::ZhHans, "default", false).is_empty());
+
+        let minimal_default = viewport_preset_escape_entries(UiLocale::En, "default", true);
+        assert_eq!(minimal_default.len(), 1);
+        assert!(matches!(
+            &minimal_default[0],
+            ContextEntry::Item {
+                id,
+                label,
+                active_accent: false,
+                action: ContextAction::OpenPresetsPopover,
+                ..
+            } if id.as_ref() == "cm-vp-switch-preset" && label.as_ref() == "Switch Preset…"
+        ));
+
+        for non_standard in [false, true] {
+            let entries = viewport_preset_escape_entries(
+                UiLocale::ZhHans,
+                "plugin:hongguo:binge-16-9",
+                non_standard,
+            );
+            assert_eq!(entries.len(), 2);
+            assert!(matches!(
+                &entries[0],
+                ContextEntry::Item {
+                    id,
+                    label,
+                    active_accent: true,
+                    action: ContextAction::ReturnDefaultPreset,
+                    ..
+                } if id.as_ref() == "cm-vp-return-default-preset"
+                    && label.as_ref() == "退回默认预设"
+            ));
+            assert!(matches!(
+                &entries[1],
+                ContextEntry::Item {
+                    id,
+                    label,
+                    active_accent: false,
+                    action: ContextAction::OpenPresetsPopover,
+                    ..
+                } if id.as_ref() == "cm-vp-switch-preset" && label.as_ref() == "切换预设…"
+            ));
         }
     }
 }

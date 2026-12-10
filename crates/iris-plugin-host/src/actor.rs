@@ -21,6 +21,7 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread_named};
+pub(crate) use mailbox::command_name;
 use mailbox::{Mailbox, Message};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},

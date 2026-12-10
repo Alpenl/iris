@@ -216,19 +216,29 @@ fn should_reshape_for_bounds(
     grew_past_truncation || overflows_bounds
 }
 
-fn same_font_fields(a: &TextStyle, b: &TextStyle) -> bool {
-    a.font_family == b.font_family
-        && a.font_weight == b.font_weight
-        && a.font_style == b.font_style
-        && a.font_features == b.font_features
-        && a.font_fallbacks == b.font_fallbacks
-}
-
 fn same_decoration_fields(a: &TextStyle, b: &TextStyle) -> bool {
     a.color == b.color
         && a.background_color == b.background_color
         && a.underline == b.underline
         && a.strikethrough == b.strikethrough
+}
+
+/// Applies only paint-time decoration overrides (`color` / `background_color` / `underline` /
+/// `strikethrough`) on top of the layout-time `TextStyle`.
+///
+/// GPUI 0.2.2's interactive `Div::paint` (`hover` / `active` / `group_hover`) refines its
+/// `StyleRefinement` against `Style::default()` before merging `text_style()`, which resets
+/// inherited `font_size` (`1rem`), `font_family`, `font_weight`, and `text_align` back to
+/// defaults whenever a hover block touches only `text_color` or `bg`. Re-shaping with those
+/// corrupted font metrics would measure wider glyphs inside the layout bounds and spuriously
+/// truncate button labels into `"..."`.
+fn merge_paint_decoration(layout_style: &TextStyle, paint_style: &TextStyle) -> TextStyle {
+    let mut merged = layout_style.clone();
+    merged.color = paint_style.color;
+    merged.background_color = paint_style.background_color;
+    merged.underline = paint_style.underline;
+    merged.strikethrough = paint_style.strikethrough;
+    merged
 }
 
 fn shape_line_unwrapped(
@@ -696,50 +706,41 @@ impl Element for EllipsisText {
             return;
         }
         let paint_style = window.text_style();
-        let text_align = paint_style.text_align;
+        let text_align = cell.text_style.text_align;
 
         // `Div` resolves `.hover()` / `.active()` / `.group_hover()` styles in
-        // `paint()` (after `request_layout` and `prepaint`). Re-decorate via
-        // `LineLayoutCache` when paint-time styling diverges from layout time.
-        let paint_font_size = paint_style.font_size.to_pixels(window.rem_size());
-        let font_changed =
-            paint_font_size != cell.font_size || !same_font_fields(&paint_style, &cell.text_style);
+        // `paint()` (after `request_layout` and `prepaint`). Keep the layout-time
+        // font metrics and alignment intact and overlay only paint-time decoration
+        // fields so GPUI's hover text-style refinement never triggers spurious
+        // re-truncation.
         let decoration_changed = !same_decoration_fields(&paint_style, &cell.text_style);
 
         let redecorated;
-        let active_lines = if font_changed {
-            let target_w = finite_non_negative_width(bounds.size.width);
-            redecorated = shape_text_lines(
-                &cell.text,
-                &paint_style,
-                ShapeMetrics {
-                    font_size: paint_font_size,
-                    line_height: inner.line_height,
-                    max_lines: cell.max_lines,
-                },
-                Some(target_w),
-                window,
-                cx,
-            )
-            .lines;
-            if redecorated.is_empty() {
-                return;
-            }
-            redecorated.as_slice()
-        } else if decoration_changed {
+        let active_lines = if decoration_changed {
+            let merged_style = merge_paint_decoration(&cell.text_style, &paint_style);
             redecorated = match &inner.lines {
                 ShapedLines::Empty => ShapedLines::Empty,
                 ShapedLines::One(line) => ShapedLines::from_opt(shape_line_unwrapped(
                     line.text.clone(),
-                    &paint_style,
+                    &merged_style,
                     cell.font_size,
                     window,
                 )),
                 ShapedLines::Two(pair) => {
                     let [l1, l2] = pair.as_ref();
                     match (
-                        shape_line_unwrapped(l1.text.clone(), &paint_style, cell.font_size, window),
-                        shape_line_unwrapped(l2.text.clone(), &paint_style, cell.font_size, window),
+                        shape_line_unwrapped(
+                            l1.text.clone(),
+                            &merged_style,
+                            cell.font_size,
+                            window,
+                        ),
+                        shape_line_unwrapped(
+                            l2.text.clone(),
+                            &merged_style,
+                            cell.font_size,
+                            window,
+                        ),
                     ) {
                         (Some(a), Some(b)) => ShapedLines::two(a, b),
                         (Some(a), None) | (None, Some(a)) => ShapedLines::one(a),
@@ -999,17 +1000,38 @@ mod tests {
     }
 
     #[test]
-    fn style_field_comparators_detect_hover_color_and_font_changes() {
+    fn merge_paint_decoration_preserves_layout_font_metrics_and_alignment() {
         let base = TextStyle::default();
-        let mut hovered = base.clone();
-        hovered.color = gpui::white();
-        assert!(same_font_fields(&base, &hovered));
-        assert!(!same_decoration_fields(&base, &hovered));
+        let mut layout = base.clone();
+        layout.font_family = SharedString::from("PingFang SC");
+        layout.font_size = px(12.).into();
+        layout.font_weight = gpui::FontWeight::MEDIUM;
+        layout.text_align = gpui::TextAlign::Center;
+        layout.color = gpui::black();
 
-        let mut bold = base.clone();
-        bold.font_weight = gpui::FontWeight::BOLD;
-        assert!(!same_font_fields(&base, &bold));
-        assert!(same_decoration_fields(&base, &bold));
+        // Simulate GPUI 0.2.2 interactive hover refinement resetting font_size/family/weight/align
+        // back to TextStyle::default() while updating only hover color and underline.
+        let mut hovered = base;
+        hovered.color = gpui::white();
+        hovered.underline = Some(gpui::UnderlineStyle {
+            thickness: px(1.),
+            color: Some(gpui::white()),
+            wavy: false,
+        });
+
+        assert!(!same_decoration_fields(&layout, &hovered));
+        let merged = merge_paint_decoration(&layout, &hovered);
+        assert_eq!(merged.font_family, layout.font_family);
+        assert_eq!(merged.font_size, layout.font_size);
+        assert_eq!(merged.font_weight, layout.font_weight);
+        assert_eq!(merged.text_align, layout.text_align);
+        assert_eq!(merged.color, hovered.color);
+        assert_eq!(merged.underline, hovered.underline);
+        assert!(same_decoration_fields(&merged, &hovered));
+
+        let mut font_only = layout.clone();
+        font_only.font_weight = gpui::FontWeight::BOLD;
+        assert!(same_decoration_fields(&layout, &font_only));
     }
 
     #[test]

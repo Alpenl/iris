@@ -306,7 +306,10 @@ fn follow(
         if !seen.insert((request.method.clone(), request.url.as_str().to_owned())) {
             return Err(ErrorCode::InvalidArgument);
         }
-        let mut allow_pool = true;
+        // Only idempotent methods (`GET` / `HEAD`) may check out a pooled keep-alive socket:
+        // a half-closed idle peer socket cannot be safely retried for non-idempotent requests
+        // such as `POST`, and would otherwise surface spurious `IoError` failures.
+        let mut allow_pool = is_idempotent(&request.method);
         let response = loop {
             let connection = match begin(
                 &request,

@@ -439,9 +439,35 @@ pub(super) fn render_minimal_controls_crown(
     }
 }
 
+/// Keeps the sidebar bottom entry strip pinned visible as a docked footer whenever the
+/// titlebar is not docked and a non-default preset is active, ensuring users always have
+/// a visible Presets / Settings escape hatch without hovering blind or covering scrolled rows.
+pub(in crate::ui) fn sidebar_bottom_entries_pinned(
+    docked_titlebar: bool,
+    active_preset: &str,
+) -> bool {
+    !docked_titlebar && active_preset != "default"
+}
+
+pub(super) fn should_show_sidebar_bottom_entries(
+    merge_entries_into_crown: bool,
+    entries_pos: SidebarEntriesPosition,
+    docked_titlebar: bool,
+    active_preset: &str,
+    hovered: bool,
+    held_by_popover: bool,
+) -> bool {
+    !merge_entries_into_crown
+        && entries_pos == SidebarEntriesPosition::Bottom
+        && (sidebar_bottom_entries_pinned(docked_titlebar, active_preset)
+            || hovered
+            || held_by_popover)
+}
+
 pub(super) fn render_sidebar_entries(
     model: &Entity<WindowShell>,
     at_top: bool,
+    pinned_bottom: bool,
     floating: bool,
     sidebar_w: f32,
     scrollbar_right_inset: f32,
@@ -498,18 +524,21 @@ pub(super) fn render_sidebar_entries(
                 .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         })
         .when(!at_top, |d| {
-            d.absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .bg(t.overlay)
+            d.when(pinned_bottom, |d| d.relative().flex_none())
+                .when(!pinned_bottom, |d| {
+                    d.absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .bg(t.overlay)
+                        .occlude()
+                })
                 .border_t_1()
                 .border_color(if !hide_dividers {
                     t.line_strong
                 } else {
                     t.line
                 })
-                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -536,7 +565,8 @@ mod tests {
 
     use super::{
         SidebarEntriesPosition, can_merge_entries_into_controls_header,
-        resolve_sidebar_entries_position, sidebar_entries_bar_height, update_pill_width_budget,
+        resolve_sidebar_entries_position, should_show_sidebar_bottom_entries,
+        sidebar_bottom_entries_pinned, sidebar_entries_bar_height, update_pill_width_budget,
     };
 
     #[test]
@@ -646,6 +676,71 @@ mod tests {
         // Opposite-side sidebars (`needs_controls_header = false`) keep their entry strip.
         assert!(!can_merge_entries_into_controls_header(
             false, minimal, false, 320.0, 24.0, 28.0
+        ));
+    }
+
+    #[test]
+    fn non_default_preset_without_docked_titlebar_pins_sidebar_bottom_entries() {
+        assert!(!sidebar_bottom_entries_pinned(true, "default"));
+        assert!(!sidebar_bottom_entries_pinned(true, "cinema"));
+        assert!(!sidebar_bottom_entries_pinned(false, "default"));
+        assert!(sidebar_bottom_entries_pinned(false, "cinema"));
+        assert!(sidebar_bottom_entries_pinned(
+            false,
+            "plugin:hongguo:binge-16-9"
+        ));
+
+        // Default preset in titlebar-less layout still requires hover or open popover.
+        assert!(!should_show_sidebar_bottom_entries(
+            false,
+            SidebarEntriesPosition::Bottom,
+            false,
+            "default",
+            false,
+            false,
+        ));
+        assert!(should_show_sidebar_bottom_entries(
+            false,
+            SidebarEntriesPosition::Bottom,
+            false,
+            "default",
+            true,
+            false,
+        ));
+        assert!(should_show_sidebar_bottom_entries(
+            false,
+            SidebarEntriesPosition::Bottom,
+            false,
+            "default",
+            false,
+            true,
+        ));
+
+        // Non-default preset in titlebar-less layout stays visible without hover.
+        assert!(should_show_sidebar_bottom_entries(
+            false,
+            SidebarEntriesPosition::Bottom,
+            false,
+            "plugin:hongguo:binge-16-9",
+            false,
+            false,
+        ));
+        // Merged top-crown or non-bottom placement never shows a duplicate bottom strip.
+        assert!(!should_show_sidebar_bottom_entries(
+            true,
+            SidebarEntriesPosition::Bottom,
+            false,
+            "plugin:hongguo:binge-16-9",
+            false,
+            false,
+        ));
+        assert!(!should_show_sidebar_bottom_entries(
+            false,
+            SidebarEntriesPosition::Top,
+            false,
+            "plugin:hongguo:binge-16-9",
+            false,
+            false,
         ));
     }
 }

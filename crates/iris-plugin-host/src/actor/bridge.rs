@@ -44,7 +44,7 @@ impl Bridge {
         blobs: &BTreeMap<u64, Arc<Blob>>,
     ) -> Result<u64, ErrorCode> {
         let shared = &self.shared;
-        let context_scoped = mailbox::is_context_scoped_task(&task);
+        let context_scoped = mailbox::is_context_scoped_task(shared.role, &task);
         let mailbox::IoContext {
             generation,
             cancel,

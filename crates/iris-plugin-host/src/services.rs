@@ -91,7 +91,7 @@ impl ControlServices {
         cleaner: CleanerQueue,
     ) -> Result<Self, ErrorCode> {
         let global_network =
-            NetworkExecutor::new(network_grant.clone(), ledger.clone(), BTreeSet::new())?;
+            NetworkExecutor::new_control(network_grant.clone(), ledger.clone(), BTreeSet::new())?;
         let global_files = FileExecutor::with_cleaner(
             FileSetup {
                 network: network_grant.clone(),
@@ -136,7 +136,7 @@ impl ControlServices {
             &self.owner,
             &[(Resource::Handle, 1), (Resource::HostBytes, 4096)],
         )?;
-        let network = NetworkExecutor::new(
+        let network = NetworkExecutor::new_control(
             self.network_grant.clone(),
             self.ledger.clone(),
             BTreeSet::new(),
@@ -196,6 +196,27 @@ impl ControlServices {
         Ok(())
     }
 
+    fn window_network_context(
+        &self,
+        window: Option<Id>,
+        generation: Generation,
+    ) -> Result<NetworkExecutor, ErrorCode> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return Err(ErrorCode::Cancelled);
+        }
+        match window {
+            None => Ok(self.global_network.clone()),
+            Some(id) => {
+                let scope = state.active.get(&id).ok_or(ErrorCode::StaleHandle)?;
+                if scope.generation.context != generation.context {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                Ok(scope.network.clone())
+            }
+        }
+    }
+
     fn window_executors(
         &self,
         window: Option<Id>,
@@ -244,8 +265,11 @@ impl Executor for ControlServices {
             Task::OriginLookup { .. }
             | Task::HttpStart { .. }
             | Task::HttpRead { .. }
-            | Task::HttpWrite { .. }
-            | Task::WsConnect { .. }
+            | Task::HttpWrite { .. } => {
+                let network = self.window_network_context(context.window, context.generation)?;
+                network.prepare(task, blobs, context)
+            }
+            Task::WsConnect { .. }
             | Task::WsRead { .. }
             | Task::WsWrite { .. }
             | Task::TcpConnect { .. }

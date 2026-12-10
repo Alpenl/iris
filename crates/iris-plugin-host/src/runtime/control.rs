@@ -141,14 +141,32 @@ impl Control {
             return None;
         }
         let update = self.actor.as_ref()?.poll()?;
-        if update.window.is_none()
-            && update
+        if update.window.is_none() {
+            let disallowed: Vec<&'static str> = update
                 .commands
                 .iter()
-                .any(|command| !events::global_command(command))
-        {
-            self.quarantine(ErrorCode::Denied);
-            return None;
+                .filter(|command| !events::global_command(command))
+                .map(crate::actor::command_name)
+                .collect();
+            if !disallowed.is_empty() {
+                let names = disallowed.join(", ");
+                logging::event_kv(
+                    EventLevel::Warn,
+                    "plugin",
+                    "quarantine",
+                    &[
+                        ("plugin", self.installed.plugin_id.as_str()),
+                        ("error", "Denied"),
+                        ("reason", "window_command_outside_window_context"),
+                        ("commands", names.as_str()),
+                    ],
+                );
+                self.quarantine_with_detail(
+                    ErrorCode::Denied,
+                    &format!("插件控制实例已隔离 (Denied): 非窗口上下文禁止返回指令 {names}"),
+                );
+                return None;
+            }
         }
         for command in &update.commands {
             match command {
@@ -196,6 +214,17 @@ impl Control {
             DiagnosticSource::HostError,
             error,
             &format!("插件控制实例已隔离 ({error:?})"),
+        );
+        self.quarantined = Some(error);
+        self.stop();
+    }
+
+    fn quarantine_with_detail(&mut self, error: ErrorCode, detail: &str) {
+        self.setup.resources.diagnostics.record_error(
+            &self.installed.plugin_id,
+            DiagnosticSource::HostError,
+            error,
+            detail,
         );
         self.quarantined = Some(error);
         self.stop();

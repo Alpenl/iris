@@ -47,6 +47,7 @@ struct Inner {
     cookies: Arc<CookieJar>,
     handles: Mutex<Handles>,
     stream_origins: BTreeSet<Id>,
+    http_context_scoped: bool,
     stopped: AtomicBool,
     activity: Activity,
 }
@@ -61,12 +62,33 @@ impl NetworkExecutor {
         ledger: Ledger,
         stream_origins: BTreeSet<Id>,
     ) -> Result<Self, ErrorCode> {
+        Self::create(grant, ledger, stream_origins, false)
+    }
+
+    /// Creates a `Role::Control` network executor whose HTTP handles survive media/seek
+    /// advances within the same `generation.context` (matching `StorageExecutor` /
+    /// `AuthExecutor`), while sockets remain bound to media/seek generations.
+    pub(crate) fn new_control(
+        grant: NetworkGrant,
+        ledger: Ledger,
+        stream_origins: BTreeSet<Id>,
+    ) -> Result<Self, ErrorCode> {
+        Self::create(grant, ledger, stream_origins, true)
+    }
+
+    fn create(
+        grant: NetworkGrant,
+        ledger: Ledger,
+        stream_origins: BTreeSet<Id>,
+        http_context_scoped: bool,
+    ) -> Result<Self, ErrorCode> {
         let cookies = Arc::new(CookieJar::new_public(grant.clone(), &ledger)?);
         Ok(Self(Arc::new(Inner {
             grant,
             ledger,
             cookies,
             stream_origins,
+            http_context_scoped,
             stopped: AtomicBool::new(false),
             activity: Activity::default(),
             handles: Mutex::new(Handles {
@@ -78,7 +100,15 @@ impl NetworkExecutor {
         })))
     }
 
-    fn bind(&self, context: &TaskContext) -> Result<(), ErrorCode> {
+    fn generation_stale(&self, current: Generation, expected: Generation, http: bool) -> bool {
+        if http && self.0.http_context_scoped {
+            current.context != expected.context
+        } else {
+            current.media != expected.media || current.seek != expected.seek
+        }
+    }
+
+    fn bind(&self, context: &TaskContext, http: bool) -> Result<(), ErrorCode> {
         if context.owner != self.0.grant.owner()
             || self.0.stopped.load(Ordering::Acquire)
             || context.cancel.is_cancelled()
@@ -89,9 +119,10 @@ impl NetworkExecutor {
         if handles.instance.is_some_and(|id| id != context.instance_id) {
             return Err(ErrorCode::Denied);
         }
-        if handles.generation.is_some_and(|g| {
-            g.media != context.generation.media || g.seek != context.generation.seek
-        }) {
+        if handles
+            .generation
+            .is_some_and(|g| self.generation_stale(g, context.generation, http))
+        {
             return Err(ErrorCode::StaleHandle);
         }
         handles.instance = Some(context.instance_id);
@@ -100,7 +131,7 @@ impl NetworkExecutor {
     }
 
     fn handle(&self, id: Id, context: &TaskContext) -> Result<(Arc<HttpHandle>, Busy), ErrorCode> {
-        self.bind(context)?;
+        self.bind(context, true)?;
         let handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
         let handle = handles
             .http
@@ -108,8 +139,7 @@ impl NetworkExecutor {
             .cloned()
             .ok_or(ErrorCode::StaleHandle)?;
         if handle.instance != context.instance_id
-            || handle.generation.media != context.generation.media
-            || handle.generation.seek != context.generation.seek
+            || self.generation_stale(handle.generation, context.generation, true)
         {
             return Err(ErrorCode::StaleHandle);
         }
@@ -127,6 +157,27 @@ impl NetworkExecutor {
             .link(&handle.cancel)
             .map_err(|_| ErrorCode::Cancelled)?;
         Ok((handle, busy))
+    }
+
+    /// Reclaims any HTTP handles whose cancellation token has already fired
+    /// (for example a `SourceResolve` / `SourceBrowse` handle cancelled via
+    /// `request_cancel` after `HttpStart` was delivered to the guest).
+    /// Drops removed handles after releasing `handles` so quota reservations
+    /// and sockets tear down cleanly without holding the map lock.
+    fn reap_cancelled_http(&self) {
+        let dead: Vec<Arc<HttpHandle>> = {
+            let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let cancelled_keys: Vec<u64> = handles
+                .http
+                .iter()
+                .filter_map(|(&id, handle)| handle.cancel.is_cancelled().then_some(id))
+                .collect();
+            cancelled_keys
+                .into_iter()
+                .filter_map(|id| handles.http.remove(&id))
+                .collect()
+        };
+        drop(dead);
     }
 
     fn opened(&self, id: u64, value: serde_json::Value) -> IoOutcome {
@@ -151,7 +202,14 @@ impl Executor for NetworkExecutor {
         blobs: &BTreeMap<u64, Arc<Blob>>,
         context: TaskContext,
     ) -> Result<Operation, ErrorCode> {
-        self.bind(&context)?;
+        let http_task = matches!(
+            task,
+            Task::OriginLookup { .. }
+                | Task::HttpStart { .. }
+                | Task::HttpRead { .. }
+                | Task::HttpWrite { .. }
+        );
+        self.bind(&context, http_task)?;
         match task {
             Task::OriginLookup { origin } => {
                 if context.role != Role::Control {
@@ -210,6 +268,7 @@ impl Executor for NetworkExecutor {
                 let body = body_handle
                     .map(|id| blobs.get(&id.0).cloned().ok_or(ErrorCode::StaleHandle))
                     .transpose()?;
+                self.reap_cancelled_http();
                 let mut amounts = vec![
                     (Resource::Http, 1),
                     (Resource::Handle, 1),
@@ -265,9 +324,9 @@ impl Executor for NetworkExecutor {
                     let mut handles = this.0.handles.lock().unwrap_or_else(|e| e.into_inner());
                     if this.0.stopped.load(Ordering::Acquire)
                         || context.cancel.is_cancelled()
-                        || handles.generation.is_some_and(|g| {
-                            g.media != context.generation.media || g.seek != context.generation.seek
-                        })
+                        || handles
+                            .generation
+                            .is_some_and(|g| this.generation_stale(g, context.generation, true))
                     {
                         return Err(ErrorCode::Cancelled);
                     }
@@ -380,16 +439,30 @@ impl Executor for NetworkExecutor {
     fn generation_changed(&self, generation: Generation) {
         let (sockets, old) = {
             let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let context_changed = handles
+                .generation
+                .is_some_and(|old| old.context != generation.context);
             handles.generation = Some(generation);
-            (
-                std::mem::take(&mut handles.sockets),
-                std::mem::take(&mut handles.http),
-            )
+            let sockets = std::mem::take(&mut handles.sockets);
+            let http: Vec<Arc<HttpHandle>> = if !self.0.http_context_scoped || context_changed {
+                std::mem::take(&mut handles.http).into_values().collect()
+            } else {
+                let cancelled_keys: Vec<u64> = handles
+                    .http
+                    .iter()
+                    .filter_map(|(&id, handle)| handle.cancel.is_cancelled().then_some(id))
+                    .collect();
+                cancelled_keys
+                    .into_iter()
+                    .filter_map(|id| handles.http.remove(&id))
+                    .collect()
+            };
+            (sockets, http)
         };
         for (_, handle) in sockets {
             handle.socket.close();
         }
-        for (_, handle) in old {
+        for handle in old {
             handle.cancel.cancel();
         }
     }

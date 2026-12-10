@@ -123,6 +123,14 @@ pub(in crate::ui) const fn manage_presets_action(loc: UiLocale) -> &'static str 
     loc.pick("管理全部预设…", "Manage Presets…")
 }
 
+pub(in crate::ui) const fn return_default_preset_action(loc: UiLocale) -> &'static str {
+    loc.pick("退回默认预设", "Return to Default Preset")
+}
+
+pub(in crate::ui) const fn switch_preset_action(loc: UiLocale) -> &'static str {
+    loc.pick("切换预设…", "Switch Preset…")
+}
+
 // ── Save / Edit dialogs ───────────────────────────────────────────────────────
 
 pub(in crate::ui) const fn save_dialog_title(loc: UiLocale) -> &'static str {
@@ -681,6 +689,14 @@ mod tests {
             (
                 fallback_default_toast(UiLocale::ZhHans),
                 fallback_default_toast(UiLocale::En),
+            ),
+            (
+                return_default_preset_action(UiLocale::ZhHans),
+                return_default_preset_action(UiLocale::En),
+            ),
+            (
+                switch_preset_action(UiLocale::ZhHans),
+                switch_preset_action(UiLocale::En),
             ),
         ];
         for &(zh, en) in static_pairs {

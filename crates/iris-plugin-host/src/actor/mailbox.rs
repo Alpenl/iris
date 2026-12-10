@@ -18,7 +18,7 @@ use std::{
 };
 mod windows;
 
-pub(super) fn is_context_scoped_task(task: &Task) -> bool {
+pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
     matches!(
         task,
         Task::StateRead { .. }
@@ -28,7 +28,14 @@ pub(super) fn is_context_scoped_task(task: &Task) -> bool {
             | Task::SecretWrite { .. }
             | Task::BeginAuth { .. }
             | Task::OpenAuth { .. }
-    )
+    ) || (role == Role::Control
+        && matches!(
+            task,
+            Task::OriginLookup { .. }
+                | Task::HttpStart { .. }
+                | Task::HttpRead { .. }
+                | Task::HttpWrite { .. }
+        ))
 }
 
 pub(super) enum Message {
@@ -661,7 +668,7 @@ impl Mailbox {
     }
 }
 
-fn command_name(command: &HostCommand) -> &'static str {
+pub(crate) fn command_name(command: &HostCommand) -> &'static str {
     match command {
         HostCommand::TogglePlayback => "TogglePlayback",
         HostCommand::SetPaused { .. } => "SetPaused",
