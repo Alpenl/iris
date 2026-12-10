@@ -527,7 +527,12 @@ impl CatalogController {
         if self.is_queue_active(current) {
             return can_step_queue(&self.queue, current, delta);
         }
-        self.playable_count > 1 || plugins.can_step_playlist(current, delta)
+        let in_source = current.is_some_and(|u| {
+            self.play_source
+                .as_ref()
+                .is_some_and(|src| src.items.len() > 1 && src.positions.contains_key(u))
+        });
+        self.playable_count > 1 || in_source || plugins.can_step_playlist(current, delta)
     }
 
     /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when active,
@@ -561,7 +566,14 @@ impl CatalogController {
         }
 
         let cur_ix = current.and_then(|u| self.uri_slots().get(u)?.playable_pos);
-        let catalog_has_siblings = self.playable_indices.len() > 1 && cur_ix.is_some();
+        // The view no longer holds the current item (the user browsed elsewhere): keep
+        // following the list playback was started from.
+        let source_ix = match (cur_ix, current, &self.play_source) {
+            (None, Some(u), Some(src)) if src.items.len() > 1 => src.positions.get(u).copied(),
+            _ => None,
+        };
+        let catalog_has_siblings =
+            (self.playable_indices.len() > 1 && cur_ix.is_some()) || source_ix.is_some();
         let playlist_step = (!catalog_has_siblings || plugins.playlist().len() > 1)
             .then(|| {
                 self.with_plugin_parts(|store, active_source| {
@@ -582,6 +594,23 @@ impl CatalogController {
             };
         }
 
+        if let (Some(ix), Some(src)) = (source_ix, self.play_source.as_mut()) {
+            let len = src.items.len();
+            return match step_playable(
+                len,
+                Some(ix),
+                delta,
+                wrap,
+                shuffle,
+                &mut src.shuffle_plan,
+                &mut src.shuffle_seed,
+            ) {
+                PlayableStep::Replay => StepAction::ReplayCurrent,
+                PlayableStep::Open(next) => StepAction::OpenCatalogItem(src.items[next].clone()),
+                PlayableStep::End => StepAction::EndOfList,
+            };
+        }
+
         let len = self.playable_indices.len();
         if len == 0 {
             let can_eof_replay = wrap
@@ -595,81 +624,104 @@ impl CatalogController {
                 StepAction::Noop
             };
         }
-        if len == 1 {
-            return if wrap {
-                if cur_ix == Some(0) {
-                    StepAction::ReplayCurrent
-                } else {
-                    StepAction::OpenCatalogItem(self.items[self.playable_indices[0]].clone())
-                }
-            } else if cur_ix.is_some() {
-                StepAction::EndOfList
+        match step_playable(
+            len,
+            cur_ix,
+            delta,
+            wrap,
+            shuffle,
+            &mut self.catalog_shuffle_plan,
+            &mut self.catalog_shuffle_seed,
+        ) {
+            PlayableStep::Replay => StepAction::ReplayCurrent,
+            PlayableStep::Open(ix) => {
+                StepAction::OpenCatalogItem(self.items[self.playable_indices[ix]].clone())
+            }
+            PlayableStep::End => StepAction::EndOfList,
+        }
+    }
+}
+
+enum PlayableStep {
+    Replay,
+    Open(usize),
+    End,
+}
+
+/// Steps through `len >= 1` playable slots, honoring wrap and the lazily built shuffle plan.
+fn step_playable(
+    len: usize,
+    cur_ix: Option<usize>,
+    delta: isize,
+    wrap: bool,
+    shuffle: bool,
+    plan: &mut Vec<usize>,
+    seed: &mut u64,
+) -> PlayableStep {
+    if len == 1 {
+        return if wrap {
+            if cur_ix == Some(0) {
+                PlayableStep::Replay
             } else {
-                StepAction::OpenCatalogItem(self.items[self.playable_indices[0]].clone())
-            };
-        }
-        let next_ix = if shuffle {
-            if self.catalog_shuffle_plan.len() != len {
-                self.catalog_shuffle_plan =
-                    iris_core::catalog::build_shuffle_plan(len, self.catalog_shuffle_seed);
+                PlayableStep::Open(0)
             }
-            let cur_slot =
-                cur_ix.and_then(|ix| self.catalog_shuffle_plan.iter().position(|&p| p == ix));
-            match cur_slot {
-                Some(slot) => {
-                    let raw = slot as isize + delta;
-                    if raw >= 0 && (raw as usize) < len {
-                        Some(self.catalog_shuffle_plan[raw as usize])
-                    } else if wrap {
-                        self.catalog_shuffle_seed = self.catalog_shuffle_seed.wrapping_add(1);
-                        self.catalog_shuffle_plan = if delta < 0 {
-                            iris_core::catalog::build_shuffle_plan_avoiding_last(
-                                len,
-                                self.catalog_shuffle_seed,
-                                cur_ix,
-                            )
-                        } else {
-                            iris_core::catalog::build_shuffle_plan_avoiding_first(
-                                len,
-                                self.catalog_shuffle_seed,
-                                cur_ix,
-                            )
-                        };
-                        if delta < 0 {
-                            self.catalog_shuffle_plan.last().copied()
-                        } else {
-                            self.catalog_shuffle_plan.first().copied()
-                        }
-                    } else {
-                        None
-                    }
-                }
-                None => {
-                    if delta < 0 {
-                        self.catalog_shuffle_plan.last().copied()
-                    } else {
-                        self.catalog_shuffle_plan.first().copied()
-                    }
-                }
-            }
+        } else if cur_ix.is_some() {
+            PlayableStep::End
         } else {
-            match cur_ix {
-                Some(i) => {
-                    let raw = i as isize + delta;
-                    if wrap {
-                        Some(raw.rem_euclid(len as isize) as usize)
-                    } else if raw >= 0 && (raw as usize) < len {
-                        Some(raw as usize)
-                    } else {
-                        None
-                    }
-                }
-                None => Some(if delta < 0 { len - 1 } else { 0 }),
-            }
+            PlayableStep::Open(0)
         };
-        match next_ix {
-            Some(ix) => StepAction::OpenCatalogItem(self.items[self.playable_indices[ix]].clone()),
-            None => StepAction::EndOfList,
+    }
+    let next_ix = if shuffle {
+        if plan.len() != len {
+            *plan = iris_core::catalog::build_shuffle_plan(len, *seed);
         }
+        let cur_slot = cur_ix.and_then(|ix| plan.iter().position(|&p| p == ix));
+        match cur_slot {
+            Some(slot) => {
+                let raw = slot as isize + delta;
+                if raw >= 0 && (raw as usize) < len {
+                    Some(plan[raw as usize])
+                } else if wrap {
+                    *seed = seed.wrapping_add(1);
+                    *plan = if delta < 0 {
+                        iris_core::catalog::build_shuffle_plan_avoiding_last(len, *seed, cur_ix)
+                    } else {
+                        iris_core::catalog::build_shuffle_plan_avoiding_first(len, *seed, cur_ix)
+                    };
+                    if delta < 0 {
+                        plan.last().copied()
+                    } else {
+                        plan.first().copied()
+                    }
+                } else {
+                    None
+                }
+            }
+            None => {
+                if delta < 0 {
+                    plan.last().copied()
+                } else {
+                    plan.first().copied()
+                }
+            }
+        }
+    } else {
+        match cur_ix {
+            Some(i) => {
+                let raw = i as isize + delta;
+                if wrap {
+                    Some(raw.rem_euclid(len as isize) as usize)
+                } else if raw >= 0 && (raw as usize) < len {
+                    Some(raw as usize)
+                } else {
+                    None
+                }
+            }
+            None => Some(if delta < 0 { len - 1 } else { 0 }),
+        }
+    };
+    match next_ix {
+        Some(ix) => PlayableStep::Open(ix),
+        None => PlayableStep::End,
     }
 }

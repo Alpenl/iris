@@ -82,6 +82,16 @@ impl CatalogCounts {
     }
 }
 
+/// Playable list captured from the view the current item was started in, so `Next`
+/// keeps following that list while the user browses other folders.
+#[derive(Debug, Default)]
+struct PlaySource {
+    items: Vec<CatalogItem>,
+    positions: HashMap<MediaUri, usize>,
+    shuffle_seed: u64,
+    shuffle_plan: Vec<usize>,
+}
+
 /// RAII guard cancelling an in-flight remote stream probe on replacement or drop.
 struct RemoteLoadCancel(HttpCancel);
 
@@ -107,6 +117,7 @@ pub struct CatalogController {
     playable_indices: Vec<usize>,
     catalog_shuffle_seed: u64,
     catalog_shuffle_plan: Vec<usize>,
+    play_source: Option<PlaySource>,
     uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
     playable_count: usize,
     current_playable_number: Option<usize>,
@@ -184,6 +195,7 @@ impl CatalogController {
             playable_indices: Vec::new(),
             catalog_shuffle_seed: 0,
             catalog_shuffle_plan: Vec::new(),
+            play_source: None,
             uri_slots: OnceLock::new(),
             playable_count: 0,
             current_playable_number: None,
