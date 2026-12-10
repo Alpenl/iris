@@ -31,9 +31,6 @@ impl<S: SessionPort> AppModel<S> {
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
         }
-        if self.reconcile_sidebar_mode() {
-            out.dirty_slots.sidebar = true;
-        }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
         }

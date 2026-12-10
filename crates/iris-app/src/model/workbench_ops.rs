@@ -398,76 +398,18 @@ impl<S> AppModel<S> {
             .is_none_or(|owner| owner == plugin_id)
     }
 
-    /// The sidebar tab on screen. An exclusive plugin preset pins `Plugins` without touching
-    /// the stored tab, so leaving the preset shows the user's own tab again.
+    /// The sidebar page on screen. An exclusive plugin preset keeps both pages; it only
+    /// locks the root of `Browse` to its plugin.
     pub fn sidebar_mode(&self) -> SidebarMode {
-        if self.exclusive_sidebar_plugin().is_some() {
-            SidebarMode::Plugins
-        } else {
-            self.catalog.sidebar_mode()
-        }
-    }
-
-    /// Zero-allocation slice of visible sidebar tabs: `[Files, Sources, Queue]` plus `Plugins`
-    /// ONLY when at least one plugin sidebar panel is active, or just `Plugins` while an
-    /// exclusive plugin preset owns the sidebar.
-    pub fn effective_sidebar_tabs_slice(&self) -> &'static [SidebarMode] {
-        if self.exclusive_sidebar_plugin().is_some() {
-            return &[SidebarMode::Plugins];
-        }
-        const BASE_TABS: &[SidebarMode] =
-            &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue];
-        const WITH_PLUGINS: &[SidebarMode] = &[
-            SidebarMode::Files,
-            SidebarMode::Sources,
-            SidebarMode::Queue,
-            SidebarMode::Plugins,
-        ];
-        if self.plugins.has_sidebar_panels() {
-            WITH_PLUGINS
-        } else {
-            BASE_TABS
-        }
-    }
-
-    /// Returns visible sidebar tabs: `[Files, Sources, Queue]` plus `Plugins` ONLY when
-    /// at least one plugin sidebar panel is active.
-    pub fn effective_sidebar_tabs(&self) -> Vec<SidebarMode> {
-        self.effective_sidebar_tabs_slice().to_vec()
-    }
-
-    /// Automatically falls back from `SidebarMode::Plugins` to `SidebarMode::Files` when no
-    /// plugin sidebar panels remain active.
-    pub fn reconcile_sidebar_mode(&mut self) -> bool {
-        if self.catalog.sidebar_mode() == SidebarMode::Plugins && !self.plugins.has_sidebar_panels()
-        {
-            self.catalog.set_sidebar_mode(SidebarMode::Files);
-            return true;
-        }
-        false
+        self.catalog.sidebar_mode()
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
-        let target = if mode == SidebarMode::Plugins && !self.plugins.has_sidebar_panels() {
-            SidebarMode::Files
-        } else {
-            mode
-        };
-        self.catalog.set_sidebar_mode(target);
+        self.catalog.set_sidebar_mode(mode);
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
-        if self.exclusive_sidebar_plugin().is_some() {
-            return SidebarMode::Plugins;
-        }
-        let tabs = self.effective_sidebar_tabs_slice();
-        let cur = self.catalog.sidebar_mode();
-        let next = tabs
-            .iter()
-            .position(|&m| m == cur)
-            .map_or(SidebarMode::Files, |ix| tabs[(ix + 1) % tabs.len()]);
-        self.catalog.set_sidebar_mode(next);
-        next
+        self.catalog.cycle_sidebar_mode()
     }
 
     pub fn set_auto_update_mode(
@@ -747,7 +689,6 @@ impl<S: SessionPort> AppModel<S> {
                 }
             }
         }
-        let _ = self.reconcile_sidebar_mode();
         Ok((outcome, plugin_outcome))
     }
 

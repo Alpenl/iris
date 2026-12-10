@@ -45,7 +45,7 @@ def _make_snapshot(**overrides) -> dict:
         "chrome_style_pref": "auto",
         "effective_chrome_style": "standard",
         "directory_open": False,
-        "sidebar_tabs": ["files", "sources", "queue"],
+        "sidebar_tabs": ["playlist", "browse"],
         "dock_visible": True,
         "chrome_visible": True,
         "consent_open": False,
@@ -437,6 +437,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
 
     def test_detects_bounds_overlaps_and_plugin_slot_violations(self):
         overlapping = _make_snapshot(
+            sidebar_tabs=["playlist"],
             bounds={
                 "settings": {"x": 80.0, "y": 4.0, "w": 28.0, "h": 28.0},
                 "sidebar_toggle": {"x": 90.0, "y": 4.0, "w": 28.0, "h": 28.0},
@@ -458,7 +459,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertTrue(any("settings" in e and "sidebar_toggle" in e for e in errs), msg=errs)
         self.assertTrue(any("overlaps bounds.dock" in e for e in errs), msg=errs)
         self.assertTrue(any("toolbar_visible=13 exceeds cap 12" in e for e in errs), msg=errs)
-        self.assertTrue(any("'plugins' tab" in e for e in errs), msg=errs)
+        self.assertTrue(any("'browse' page" in e for e in errs), msg=errs)
         self.assertTrue(any("status_total=0 < expected minimum 1" in e for e in errs), msg=errs)
 
     def test_responsive_toolbar_cap_tracks_window_width(self):
@@ -1198,7 +1199,7 @@ while True:
                 "chrome_style_pref": state["pref"],
                 "effective_chrome_style": eff,
                 "directory_open": state["dir_open"],
-                "sidebar_tabs": ["files", "sources", "queue", "plugins"],
+                "sidebar_tabs": ["playlist", "browse"],
                 "dock_visible": dock_vis,
                 "chrome_visible": True,
                 "consent_open": state["pending_review"] is not None,

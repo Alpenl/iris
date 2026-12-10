@@ -84,7 +84,7 @@ impl AppModel<Session> {
             .startup_preset_transition
             .as_ref()
             .and_then(|t| t.sidebar_mode)
-            .unwrap_or(SidebarMode::Files);
+            .unwrap_or(SidebarMode::Browse);
         let catalog = CatalogController::load(
             startup_sidebar_mode,
             workbench.settings.sort_by,
@@ -126,7 +126,7 @@ impl AppModel<Session> {
             .startup_preset_transition
             .as_ref()
             .and_then(|t| t.sidebar_mode)
-            .unwrap_or(SidebarMode::Files);
+            .unwrap_or(SidebarMode::Browse);
         let catalog = CatalogController::load(
             startup_sidebar_mode,
             workbench.settings.sort_by,

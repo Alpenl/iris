@@ -17,7 +17,7 @@ use super::actions::{
     ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
-use super::state::{BuiltinDialog, EscapeStep};
+use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
 use super::window_manager::WindowManager;
 use crate::platform;
 
@@ -362,7 +362,10 @@ impl WindowShell {
         } else if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
             self.apply_workbench_changes(wb, Some(window), cx);
         }
-        self.app.set_sidebar_mode(SidebarMode::Files);
+        self.app.set_sidebar_mode(SidebarMode::Browse);
+        if self.effective_browse_page() == BrowsePage::Home {
+            self.catalog_ui.browse_page = BrowsePage::Location;
+        }
         self.sync_view_timer(cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
         self.text_inputs.search_open = !self.text_inputs.search_open;

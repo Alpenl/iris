@@ -168,7 +168,7 @@ pub fn can_step_queue(
 
 impl CatalogController {
     /// Closes any active plugin browse view, bumps `dir_generation`, switches to `ActiveSource::Local`
-    /// (`SidebarMode::Files`), and rebuilds local rows.
+    /// (`SidebarMode::Browse`), and rebuilds local rows.
     pub fn browse_local_source(
         &mut self,
         plugins: &mut PluginController,
@@ -180,7 +180,7 @@ impl CatalogController {
         self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
         self.built_rows_key = None;
-        self.sidebar_mode = SidebarMode::Files;
+        self.sidebar_mode = SidebarMode::Browse;
         self.rebuild_rows(plugins, current_uri, current_local);
         out
     }
@@ -224,7 +224,7 @@ impl CatalogController {
         if started && is_new_view {
             self.plugin_sort_override = None;
             self.built_rows_key = None;
-            self.sidebar_mode = SidebarMode::Files;
+            self.sidebar_mode = SidebarMode::Browse;
         }
         (started, out)
     }
@@ -431,7 +431,7 @@ impl CatalogController {
                 self.plugin_sort_override = None;
                 self.active_source = ActiveSource::Local;
                 self.built_rows_key = None;
-                self.sidebar_mode = SidebarMode::Files;
+                self.sidebar_mode = SidebarMode::Browse;
                 BookmarkAction::OpenLocal(path.clone())
             }
             MediaUri::Plugin {
@@ -439,7 +439,7 @@ impl CatalogController {
                 source_id,
                 entry_id,
             } => {
-                self.sidebar_mode = SidebarMode::Files;
+                self.sidebar_mode = SidebarMode::Browse;
                 let folder_id = bm
                     .folder_id
                     .clone()
@@ -524,6 +524,13 @@ impl CatalogController {
         current: Option<&MediaUri>,
         delta: isize,
     ) -> bool {
+        if delta > 0
+            && (self.queue_return.is_some()
+                || current
+                    .is_some_and(|u| !self.queue.is_empty() && !self.queue.owns_or_anchored(u)))
+        {
+            return true;
+        }
         if self.is_queue_active(current) {
             return can_step_queue(&self.queue, current, delta);
         }
@@ -549,6 +556,11 @@ impl CatalogController {
         shuffle: bool,
         now: Instant,
     ) -> StepAction {
+        if let Some(action) = self.step_queue_cut_in(
+            plugins, player, settings, current, delta, wrap, shuffle, now,
+        ) {
+            return action;
+        }
         if self.is_queue_active(current) {
             let next_q = if let Some(u) = current {
                 self.queue.advance_with_order(u, delta, wrap).cloned()
@@ -639,6 +651,143 @@ impl CatalogController {
             }
             PlayableStep::End => StepAction::EndOfList,
         }
+    }
+}
+
+impl CatalogController {
+    /// 插队: `Next` on a source item plays the queue first, consuming each queued item it
+    /// leaves, then hands back to the source item after the one the queue cut in on.
+    /// Returns `None` when the legacy queue / source stepping applies.
+    #[allow(clippy::too_many_arguments)]
+    fn step_queue_cut_in<P: SessionPort>(
+        &mut self,
+        plugins: &mut PluginController,
+        player: &mut P,
+        settings: &Settings,
+        current: Option<&MediaUri>,
+        delta: isize,
+        wrap: bool,
+        shuffle: bool,
+        now: Instant,
+    ) -> Option<StepAction> {
+        let cur = current?;
+        let in_queue = self.queue.contains(cur);
+        if self.queue_return.is_some() && !in_queue {
+            // The user opened something else since: the hand-back point is stale.
+            self.queue_return = None;
+        }
+        if delta <= 0 {
+            return None;
+        }
+        if self.queue_return.is_none() {
+            if self.queue.is_empty() || self.queue.owns_or_anchored(cur) {
+                return None;
+            }
+            let plugin_next = plugins.playlist_position(current).and_then(|(pid, ix)| {
+                let next = plugins.playlist().get(ix + 1)?.clone();
+                Some((pid.to_owned(), next))
+            });
+            self.queue_return = Some(super::QueueReturn {
+                anchor: cur.clone(),
+                plugin_next,
+            });
+            let head = self.queue.items().first()?.clone();
+            return Some(StepAction::OpenMediaUri {
+                uri: head.uri,
+                title: Some(head.title),
+            });
+        }
+        // Playing a queued item that cut in: consume it, then the next queued one.
+        let ix = self.queue.position_of(cur)?;
+        if let Some(done) = self.queue.remove_at(ix) {
+            self.queue_played.retain(|q| q.uri != done.uri);
+            self.queue_played.push(done);
+            if self.queue_played.len() > super::QUEUE_PLAYED_CAP {
+                self.queue_played.remove(0);
+            }
+        }
+        if let Some(next) = self
+            .queue
+            .items()
+            .get(ix)
+            .or_else(|| self.queue.items().first())
+            .cloned()
+        {
+            return Some(StepAction::OpenMediaUri {
+                uri: next.uri,
+                title: Some(next.title),
+            });
+        }
+        let back = self.queue_return.take()?;
+        if let Some((pid, entry)) = back.plugin_next {
+            let out = self.with_plugin_parts(|store, active_source| {
+                let ctx = PluginContext {
+                    player: &mut *player,
+                    store,
+                    settings,
+                    active_source,
+                };
+                plugins.resolve_entry(
+                    ctx,
+                    &pid,
+                    &entry.source_id,
+                    &entry.entry_id,
+                    Some(entry.title.clone()),
+                    None,
+                    now,
+                )
+            });
+            return Some(StepAction::PluginPlaylist(out));
+        }
+        Some(self.step(
+            plugins,
+            player,
+            settings,
+            Some(&back.anchor),
+            delta,
+            wrap,
+            shuffle,
+            now,
+        ))
+    }
+
+    /// Source item playback returns to after the queue that cut in runs out.
+    pub fn queue_return_anchor(&self) -> Option<&MediaUri> {
+        self.queue_return.as_ref().map(|r| &r.anchor)
+    }
+
+    /// Marks the queue as cutting in on `anchor` (a source item), so playing a queued
+    /// row from the playlist page hands back to the source afterwards.
+    pub fn begin_queue_cut_in(&mut self, plugins: &PluginController, anchor: Option<&MediaUri>) {
+        match anchor {
+            Some(a) if !self.queue.contains(a) => {
+                let plugin_next = plugins.playlist_position(anchor).and_then(|(pid, ix)| {
+                    let next = plugins.playlist().get(ix + 1)?.clone();
+                    Some((pid.to_owned(), next))
+                });
+                self.queue_return = Some(super::QueueReturn {
+                    anchor: a.clone(),
+                    plugin_next,
+                });
+            }
+            Some(_) => {}
+            None => self.queue_return = None,
+        }
+    }
+
+    /// Title and playable items of the list `Next` follows, plus `uri`'s index in it.
+    pub fn play_source_view(
+        &self,
+        uri: Option<&MediaUri>,
+    ) -> Option<(&str, &[CatalogItem], Option<usize>)> {
+        let src = self.play_source.as_ref()?;
+        let pos = uri.and_then(|u| src.positions.get(u).copied());
+        Some((src.title.as_str(), src.items.as_slice(), pos))
+    }
+
+    /// Queue items already played this session after cutting in (oldest first).
+    pub fn queue_played(&self) -> &[QueueItem] {
+        &self.queue_played
     }
 }
 

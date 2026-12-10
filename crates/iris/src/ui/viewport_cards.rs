@@ -14,7 +14,7 @@ use iris_core::player::format_time;
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
 use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon};
-use super::state::BuiltinDialog;
+use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -434,7 +434,10 @@ pub(super) fn render_empty_state(
                                         .on_click(model_listener(model, |this, _, _, cx| {
                                             this.catalog_ui.hovered_queue_row = None;
                                             this.catalog_ui.hovered_recent_row = None;
-                                            this.set_sidebar_mode(SidebarMode::Sources, cx);
+                                            this.catalog_ui.browse_page = BrowsePage::Home;
+                                            this.catalog_ui.browse_page_gen =
+                                                this.catalog().dir_generation();
+                                            this.set_sidebar_mode(SidebarMode::Browse, cx);
                                         })),
                                 )
                                 .child(

@@ -20,7 +20,9 @@ use std::time::Instant;
 use iris_base::net::http_client::HttpCancel;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
 pub use iris_core::catalog::QueueOrder;
-use iris_core::catalog::{CatalogItem, LocalDirectory, MediaFilter, PlayQueue, SidebarMode};
+use iris_core::catalog::{
+    CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, SidebarMode,
+};
 use iris_core::library::{ScanResult, SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -86,11 +88,25 @@ impl CatalogCounts {
 /// keeps following that list while the user browses other folders.
 #[derive(Debug, Default)]
 struct PlaySource {
+    title: String,
     items: Vec<CatalogItem>,
     positions: HashMap<MediaUri, usize>,
     shuffle_seed: u64,
     shuffle_plan: Vec<usize>,
 }
+
+/// Where playback returns once queued items that cut in (插队) have all played.
+#[derive(Clone, Debug)]
+struct QueueReturn {
+    /// Source item that was playing when the queue cut in.
+    anchor: MediaUri,
+    /// Next entry of the plugin playlist the anchor came from, captured up front because
+    /// the host drops that playlist as soon as a non-plugin queue item opens.
+    plugin_next: Option<(String, iris_api::v2::source::PlaylistEntry)>,
+}
+
+/// Session-only cap on the 已播放 (played queue items) list.
+const QUEUE_PLAYED_CAP: usize = 50;
 
 /// RAII guard cancelling an in-flight remote stream probe on replacement or drop.
 struct RemoteLoadCancel(HttpCancel);
@@ -118,6 +134,8 @@ pub struct CatalogController {
     catalog_shuffle_seed: u64,
     catalog_shuffle_plan: Vec<usize>,
     play_source: Option<PlaySource>,
+    queue_return: Option<QueueReturn>,
+    queue_played: Vec<QueueItem>,
     uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
     playable_count: usize,
     current_playable_number: Option<usize>,
@@ -196,6 +214,8 @@ impl CatalogController {
             catalog_shuffle_seed: 0,
             catalog_shuffle_plan: Vec::new(),
             play_source: None,
+            queue_return: None,
+            queue_played: Vec::new(),
             uri_slots: OnceLock::new(),
             playable_count: 0,
             current_playable_number: None,
@@ -246,10 +266,8 @@ impl CatalogController {
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
         let next = match self.sidebar_mode {
-            SidebarMode::Files => SidebarMode::Sources,
-            SidebarMode::Sources => SidebarMode::Queue,
-            SidebarMode::Queue => SidebarMode::Plugins,
-            SidebarMode::Plugins => SidebarMode::Files,
+            SidebarMode::Playlist => SidebarMode::Browse,
+            SidebarMode::Browse => SidebarMode::Playlist,
         };
         self.sidebar_mode = next;
         next

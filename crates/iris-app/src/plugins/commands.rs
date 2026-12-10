@@ -315,6 +315,24 @@ impl PluginController {
         ))
     }
 
+    /// Owning plugin id and index of `current` in the live plugin playlist.
+    pub fn playlist_position(&self, current: Option<&MediaUri>) -> Option<(&str, usize)> {
+        let binding = self
+            .stream
+            .playlist_binding
+            .as_ref()
+            .filter(|b| b.is_live())?;
+        let pid = binding.installed.plugin_id.as_str();
+        let index = find_plugin_playlist_index_any(
+            &self.stream.playlist,
+            pid,
+            self.stream.stream_plugin.as_deref(),
+            self.stream.playlist_current.as_ref(),
+            current,
+        )?;
+        Some((pid, index))
+    }
+
     pub fn can_step_playlist(&self, current: Option<&MediaUri>, delta: isize) -> bool {
         let Some(binding) = &self.stream.playlist_binding else {
             return false;

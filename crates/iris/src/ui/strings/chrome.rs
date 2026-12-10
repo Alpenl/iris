@@ -10,10 +10,8 @@ use iris_core::player::AudioDevice;
 
 pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMode) -> &'static str {
     match mode {
-        SidebarMode::Files => locale.pick("文件", "Files"),
-        SidebarMode::Sources => locale.pick("媒体库", "Library"),
-        SidebarMode::Queue => locale.pick("队列", "Queue"),
-        SidebarMode::Plugins => locale.pick("插件", "Plugins"),
+        SidebarMode::Playlist => locale.pick("播放列表", "Playlist"),
+        SidebarMode::Browse => locale.pick("浏览", "Browse"),
     }
 }
 

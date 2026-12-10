@@ -89,10 +89,8 @@ fn json_opt_f32(val: Option<f32>) -> String {
 
 fn sidebar_mode_str(mode: SidebarMode) -> &'static str {
     match mode {
-        SidebarMode::Files => "files",
-        SidebarMode::Sources => "sources",
-        SidebarMode::Queue => "queue",
-        SidebarMode::Plugins => "plugins",
+        SidebarMode::Playlist => "playlist",
+        SidebarMode::Browse => "browse",
     }
 }
 
@@ -274,6 +272,22 @@ impl WindowShell {
                 }
             }
             "open" => self.open_path(Path::new(arg), cx),
+            "sidebar" => {
+                let (mode, page) = match arg {
+                    "playlist" => (SidebarMode::Playlist, None),
+                    "browse" => (SidebarMode::Browse, None),
+                    "home" => (SidebarMode::Browse, Some(super::state::BrowsePage::Home)),
+                    _ => {
+                        eprintln!("[iris/control] sidebar: expected playlist|browse|home");
+                        return;
+                    }
+                };
+                match page {
+                    Some(page) => self.show_browse_page(page, cx),
+                    None => self.set_sidebar_mode(mode, cx),
+                }
+                eprintln!("[iris/control] sidebar {arg}");
+            }
             "filter" => {
                 let applied = self.app.debug_apply_filter(arg);
                 self.sync_favorite_scan_handle();
@@ -569,7 +583,7 @@ mod tests {
             sidebar_entries_visible: false,
             effective_sidebar_width: 280.0,
             directory_open: false,
-            sidebar_tabs: &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue],
+            sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
             dock_visible: false,
             chrome_visible: true,
             consent_open: true,
@@ -600,7 +614,7 @@ mod tests {
         assert!(json.contains("\"active_plugin_theme_loaded\":true"));
         assert!(json.contains("\"chrome_style_pref\":\"auto\""));
         assert!(json.contains("\"effective_chrome_style\":\"floating\""));
-        assert!(json.contains("\"sidebar_tabs\":[\"files\",\"sources\",\"queue\"]"));
+        assert!(json.contains("\"sidebar_tabs\":[\"playlist\",\"browse\"]"));
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
@@ -620,7 +634,7 @@ mod tests {
             sidebar_entries_visible: true,
             effective_sidebar_width: 240.0,
             directory_open: true,
-            sidebar_tabs: &[SidebarMode::Files, SidebarMode::Sources, SidebarMode::Queue],
+            sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
             dock_visible: false,
             chrome_visible: false,
             consent_open: false,

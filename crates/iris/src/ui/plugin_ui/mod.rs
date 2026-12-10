@@ -20,7 +20,7 @@ use iris_api::{RemoteResource, SidebarPanel, StatusBadge};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
-use super::kit::{ellipsis_text, panel_header, surface_card, tip};
+use super::kit::{ellipsis_text, tip};
 use super::state::PopoverKind;
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -865,8 +865,10 @@ pub(in crate::ui) fn render_plugin_status_slot(
     )
 }
 
+/// Renders `plugin_id`'s sidebar panel as a 浏览 page body (the breadcrumb above names it).
 pub(in crate::ui) fn render_plugin_sidebar(
     model: &Entity<WindowShell>,
+    plugin_id: &str,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -876,6 +878,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
     let panels: Vec<(String, SidebarPanel)> = m
         .visible_sidebar_panels()
         .into_iter()
+        .filter(|(pid, _)| *pid == plugin_id)
         .map(|(pid, p)| (pid.to_string(), p.clone()))
         .collect();
     let empty = panels.is_empty();
@@ -971,26 +974,17 @@ pub(in crate::ui) fn render_plugin_sidebar(
             );
         }
         panel_els.push(
-            surface_card(0., t)
+            div()
                 .id(SharedString::from(format!(
                     "plugin-panel:{}:{pid}",
                     pid.len()
                 )))
                 .w_full()
                 .flex_none()
-                .p(px(0.))
-                .rounded(t.radius_lg)
-                .overflow_hidden()
-                .child(panel_header(panel_data.title, None, None, t, cx))
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .children(section_els),
-                )
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(section_els)
                 .into_any_element(),
         );
     }
@@ -1027,8 +1021,8 @@ pub(in crate::ui) fn render_plugin_sidebar(
                             .text_size(t.text_md)
                             .text_color(t.text_dim)
                             .child(loc.pick(
-                                "没有提供侧栏面板的启用插件",
-                                "No enabled plugins provide a sidebar panel",
+                                "该插件当前没有面板内容",
+                                "This plugin has no panel content right now",
                             )),
                     )
                     .child(

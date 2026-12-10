@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Context, Pixels, RenderImage, SharedString};
 use iris_app::{ThumbnailCache, ViewTimerSlot, run_view_timer};
-use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
 use crate::assets::Icon;
@@ -164,8 +163,7 @@ impl WindowShell {
     }
 
     fn desired_view_timers(&self) -> BTreeMap<ViewTimerSlot, (String, u32)> {
-        let sidebar_visible =
-            self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Plugins;
+        let sidebar_visible = self.visible_plugin_panel().is_some();
         let modal_timer = self.plugins().active_modal_timer();
         let sidebar_timers = if sidebar_visible {
             self.plugins().sidebar_panel_timers()

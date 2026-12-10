@@ -271,9 +271,6 @@ impl PluginController {
             if dirty.theme {
                 self.refresh_theme_summary();
             }
-            if dirty.sidebar {
-                self.refresh_sidebar_presence();
-            }
         }
         for action in actions {
             if action.is_live(self.window.generation()) {
@@ -1317,10 +1314,8 @@ pub(super) fn convert_owned_queue_items(
 
 fn map_sidebar_mode_to_api(mode: SidebarMode) -> ApiSidebarTab {
     match mode {
-        SidebarMode::Files => ApiSidebarTab::Files,
-        SidebarMode::Sources => ApiSidebarTab::Sources,
-        SidebarMode::Queue => ApiSidebarTab::Queue,
-        SidebarMode::Plugins => ApiSidebarTab::Plugins,
+        SidebarMode::Browse => ApiSidebarTab::Files,
+        SidebarMode::Playlist => ApiSidebarTab::Queue,
     }
 }
 

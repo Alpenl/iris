@@ -236,7 +236,7 @@ impl<S: SessionPort> AppModel<S> {
         }
 
         // 5. Apply optional plugin source navigation BEFORE sidebar_mode so `browse_plugin_source`
-        //    (which resets `sidebar_mode = SidebarMode::Files`) never clobbers an explicit preset tab.
+        //    (which resets `sidebar_mode = SidebarMode::Browse`) never clobbers an explicit preset tab.
         if let Some((src_pid, src_id)) = step.transition.open_source {
             let source_ready = self
                 .plugins

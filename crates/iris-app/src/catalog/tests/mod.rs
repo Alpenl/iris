@@ -45,7 +45,7 @@ impl CatalogRig {
         let catalog = CatalogController::with_stores(
             locations,
             store,
-            SidebarMode::Files,
+            SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
             now,
@@ -641,7 +641,7 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     rig.install_plugin("demo.cloud", &[Capability::MediaSource], &[], &wat);
     rig.wait_for_source("demo.cloud", "drive");
 
-    rig.catalog.set_sidebar_mode(SidebarMode::Sources);
+    rig.catalog.set_sidebar_mode(SidebarMode::Browse);
     let (started, _) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
         "demo.cloud",
@@ -652,7 +652,7 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         Instant::now(),
     );
     assert!(started);
-    assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Files);
+    assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Browse);
 
     wait_until("page 1 loaded", || {
         let _ = rig.poll(Instant::now());
@@ -922,7 +922,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     let mut catalog = CatalogController::with_stores(
         LocationStore::load_from(&dir.0.join("locations.json")),
         Store::load_from_dir(&dir.0.join("store")),
-        SidebarMode::Files,
+        SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
         now,

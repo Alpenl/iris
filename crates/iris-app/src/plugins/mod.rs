@@ -144,7 +144,6 @@ pub struct PluginController {
     workspace_meta: WorkspaceSnapshotMeta,
     selected_theme_plugin: Option<String>,
     cached_theme_summary: Option<(Arc<iris_plugin_host::Binding>, ActiveThemeSummary)>,
-    cached_sidebar_bindings: Vec<Arc<iris_plugin_host::Binding>>,
     cached_state_listener_bindings: Vec<Arc<iris_plugin_host::Binding>>,
     last_state_snapshot: Option<PlaybackSnapshot>,
     last_state_media_uri: Option<iris_core::media_uri::MediaUri>,
@@ -241,7 +240,6 @@ impl PluginController {
             },
             selected_theme_plugin: theme_id.strip_prefix("plugin:").map(str::to_owned),
             cached_theme_summary: None,
-            cached_sidebar_bindings: Vec::new(),
             cached_state_listener_bindings: Vec::new(),
             last_state_snapshot: None,
             last_state_media_uri: None,
@@ -325,10 +323,6 @@ impl PluginController {
             .any(|b| b.is_live())
     }
 
-    pub(crate) fn has_sidebar_panels(&self) -> bool {
-        self.cached_sidebar_bindings.iter().any(|b| b.is_live())
-    }
-
     pub(crate) fn active_theme_summary(&self) -> Option<&ActiveThemeSummary> {
         self.cached_theme_summary
             .as_ref()
@@ -357,26 +351,6 @@ impl PluginController {
         });
     }
 
-    pub(super) fn refresh_sidebar_presence(&mut self) {
-        self.cached_sidebar_bindings.clear();
-        let panels = self.window.sidebar_panels();
-        if panels.is_empty() {
-            return;
-        }
-        for (pid, _) in panels {
-            if let Some(binding) = self
-                .window
-                .list()
-                .iter()
-                .find(|p| p.id == pid)
-                .and_then(|p| p.binding.as_ref())
-                .filter(|b| b.is_live())
-            {
-                self.cached_sidebar_bindings.push(binding.clone());
-            }
-        }
-    }
-
     pub(super) fn refresh_state_listeners(&mut self) {
         self.cached_state_listener_bindings.clear();
         if !self.window.has_state_listeners() {
@@ -400,7 +374,6 @@ impl PluginController {
 
     pub(super) fn refresh_window_slot_cache(&mut self) {
         self.refresh_theme_summary();
-        self.refresh_sidebar_presence();
         self.refresh_state_listeners();
     }
 
@@ -1103,10 +1076,8 @@ fn aspect_wire_name(aspect: AspectMode) -> &'static str {
 
 fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
     match mode {
-        SidebarMode::Files => "files",
-        SidebarMode::Sources => "sources",
-        SidebarMode::Queue => "queue",
-        SidebarMode::Plugins => "plugins",
+        SidebarMode::Browse => "files",
+        SidebarMode::Playlist => "queue",
     }
 }
 

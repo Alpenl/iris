@@ -494,7 +494,7 @@ impl WindowShell {
                 } => {
                     let fid = folder_id.or(Some(entry_id));
                     self.browse_plugin_source(&plugin_id, &source_id, fid, None, None, cx);
-                    self.set_sidebar_mode(SidebarMode::Files, cx);
+                    self.set_sidebar_mode(SidebarMode::Browse, cx);
                 }
                 other => self.open_media_uri(&other, None, cx),
             },
