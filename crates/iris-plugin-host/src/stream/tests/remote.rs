@@ -817,3 +817,130 @@ fn probe_and_stash_falls_back_to_bounded_range_and_remembers_strict_origin() {
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+#[test]
+fn primary_failure_cancels_hanging_non_default_audio_and_subtitle_attachments() {
+    use crate::{pool::IoPool, stream::prepare::Preparation};
+    use iris_api::{
+        SourceEntryKind,
+        v2::stream::{Attachment, StreamSource, StreamSpec},
+    };
+    use std::time::{Duration, Instant};
+
+    let (_, grant, ledger) = factory();
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+
+    let spawn_hanging = |label: &'static str, tx: std::sync::mpsc::Sender<&'static str>| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/{label}", listener.local_addr().unwrap());
+        let th = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if sock.read_exact(&mut b).is_err() {
+                    return;
+                }
+                req.push(b[0]);
+            }
+            let _ = tx.send(label);
+            // Stall response headers until the cancelled client closes the socket.
+            let mut drain = [0u8; 16];
+            let _ = sock.read(&mut drain);
+        });
+        (url, th)
+    };
+
+    let (default_audio_url, a0_th) = spawn_hanging("a0", arrived_tx.clone());
+    let (extra_audio_url, a1_th) = spawn_hanging("a1", arrived_tx.clone());
+    let (sub_url, sub_th) = spawn_hanging("sub", arrived_tx);
+
+    // Primary waits briefly until all 3 attachments are in-flight, then fails immediately.
+    let primary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_url = format!("http://{}/primary", primary_listener.local_addr().unwrap());
+    let primary_th = std::thread::spawn(move || {
+        let (mut sock, _) = primary_listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).unwrap();
+            req.push(b[0]);
+        }
+        for _ in 0..3 {
+            let _ = arrived_rx.recv_timeout(Duration::from_secs(2));
+        }
+        sock.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    });
+
+    let spec = StreamSpec {
+        source_id: Some("test".into()),
+        entry_id: Some("cancel-fast".into()),
+        title: Some("Cancel Fast".into()),
+        kind: Some(SourceEntryKind::Video),
+        is_live: false,
+        source: StreamSource::DirectHttp {
+            primary: resource(&grant, &primary_url),
+            fallback_urls: Vec::new(),
+            identity: None,
+        },
+        variants: Vec::new(),
+        active_variant: None,
+        audio_tracks: vec![
+            Attachment {
+                id: "a0".into(),
+                label: "Default".into(),
+                lang: None,
+                resource: resource(&grant, &default_audio_url),
+                default: true,
+            },
+            Attachment {
+                id: "a1".into(),
+                label: "Commentary".into(),
+                lang: None,
+                resource: resource(&grant, &extra_audio_url),
+                default: false,
+            },
+        ],
+        subtitles: vec![Attachment {
+            id: "s0".into(),
+            label: "EN".into(),
+            lang: Some("en".into()),
+            resource: resource(&grant, &sub_url),
+            default: false,
+        }],
+    };
+
+    let io = IoPool::new().unwrap();
+    let started = Instant::now();
+    let res = Preparation {
+        network: grant.clone(),
+        ledger: ledger.clone(),
+        generation: Generation::default(),
+        guest: None,
+        io: Some(io),
+    }
+    .prepare(
+        &spec,
+        &std::collections::BTreeMap::new(),
+        &HttpCancel::default(),
+    );
+    let elapsed = started.elapsed();
+
+    assert!(res.is_err(), "primary 500 must fail preparation");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "primary failure should cancel non-default audio and subtitle probes immediately, took {elapsed:?}"
+    );
+
+    primary_th.join().unwrap();
+    a0_th.join().unwrap();
+    a1_th.join().unwrap();
+    sub_th.join().unwrap();
+    drop(grant);
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}

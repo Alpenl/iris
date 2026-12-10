@@ -144,12 +144,12 @@ fn begin(
     if cancel.is_cancelled() {
         return Err((ErrorCode::Cancelled, false));
     }
-    let proxy_key = route_key_for_url(&request.url, grant.bypass_proxy(&request.url));
+    let lookup_proxy_key = route_key_for_url(&request.url, grant.bypass_proxy(&request.url));
     let mut reused = false;
     let (mut transport, registration, proxy_mode) = if allow_pool
         && !streaming
         && let Some(pooled) = grant
-            .checkout_pooled(&request.url, &proxy_key)
+            .checkout_pooled(&request.url, &lookup_proxy_key)
             .map_err(|e| (e, false))?
     {
         grant
@@ -160,7 +160,14 @@ fn begin(
             .register(pooled.tcp_stream())
             .map_err(|_| (ErrorCode::Cancelled, false))?;
         reused = true;
-        (pooled, reg, HttpProxyMode::DirectOrTunnel)
+        let mode = if lookup_proxy_key.is_direct() {
+            HttpProxyMode::Direct
+        } else {
+            HttpProxyMode::Tunnel {
+                route: lookup_proxy_key,
+            }
+        };
+        (pooled, reg, mode)
     } else {
         let scope = NetworkScope::authorized(request.url.clone(), grant.clone())
             .map_err(|_| (ErrorCode::Denied, false))?;
@@ -175,19 +182,22 @@ fn begin(
     transport
         .set_body_deadline(Some(deadline))
         .map_err(|e| (io_error(e, &grant, &cancel), reused))?;
-    let pool_meta = if !streaming && matches!(proxy_mode, HttpProxyMode::DirectOrTunnel) {
-        let peer_addr = if proxy_key.is_direct() {
-            transport.peer_addr().ok()
-        } else {
-            None
-        };
-        Some(PoolMeta {
-            url: request.url.clone(),
-            proxy: proxy_key,
-            peer_addr,
-        })
-    } else {
+    let pool_meta = if streaming {
         None
+    } else {
+        match &proxy_mode {
+            HttpProxyMode::Direct => transport.peer_addr().ok().map(|peer_addr| PoolMeta {
+                url: request.url.clone(),
+                proxy: ProxyRouteKey::direct(),
+                peer_addr: Some(peer_addr),
+            }),
+            HttpProxyMode::Tunnel { route } => Some(PoolMeta {
+                url: request.url.clone(),
+                proxy: route.clone(),
+                peer_addr: None,
+            }),
+            HttpProxyMode::ForwardProxy { .. } => None,
+        }
     };
     let origin = Origin::of(&request.url).map_err(|e| (e, reused))?;
     let host = if origin.host.contains(':') {

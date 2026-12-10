@@ -825,3 +825,88 @@ fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_fallback() {
+    use super::super::{HttpProxyMode, connect_authorized_with_resolver, connect_http_transport};
+    use super::route_key_for_url;
+
+    struct ResetProxy;
+    impl Drop for ResetProxy {
+        fn drop(&mut self) {
+            set_test_proxy(None);
+        }
+    }
+
+    let _guard = SERIAL_PROXY_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetProxy;
+
+    // 1. Live HTTP CONNECT tunnel must report `HttpProxyMode::Tunnel { route }` matching the proxy.
+    let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_thread = std::thread::spawn(move || {
+        let (mut sock, _) = proxy_listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).unwrap();
+            req.push(b[0]);
+        }
+        sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+    });
+
+    set_test_proxy(Some(&format!("http://127.0.0.1:{}", proxy_addr.port())));
+    let tunnel_url = Url::parse("http://media.example.com:8080/video.mp4").unwrap();
+    let expected_route = route_key_for_url(&tunnel_url, false);
+    assert!(!expected_route.is_direct());
+    let cancel = HttpCancel::default();
+    let (_transport, _reg, tunnel_mode) = connect_http_transport(
+        &tunnel_url,
+        &NetworkScope::new(tunnel_url.clone()),
+        &cancel,
+        Some(Instant::now() + Duration::from_secs(5)),
+    )
+    .unwrap();
+    assert_eq!(
+        tunnel_mode,
+        HttpProxyMode::Tunnel {
+            route: expected_route
+        }
+    );
+    proxy_thread.join().unwrap();
+
+    // 2. Closed loopback proxy falls back to direct TCP and MUST report `HttpProxyMode::Direct`
+    //    so callers record the direct `peer_addr` and never poison the proxy pool key.
+    let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let origin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (_sock, _) = origin_listener.accept().unwrap();
+    });
+
+    set_test_proxy(Some(&format!("http://127.0.0.1:{closed_port}")));
+    let fallback_url = Url::parse(&format!(
+        "http://media.example.com:{}/video.mp4",
+        origin_addr.port()
+    ))
+    .unwrap();
+    assert!(!route_key_for_url(&fallback_url, false).is_direct());
+    let (transport, _reg, fallback_mode) = connect_authorized_with_resolver(
+        &fallback_url,
+        &NetworkScope::new(fallback_url.clone()),
+        &cancel,
+        Some(Instant::now() + Duration::from_secs(5)),
+        false,
+        true,
+        &|_, _, _, _| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .unwrap();
+    assert_eq!(fallback_mode, HttpProxyMode::Direct);
+    assert_eq!(transport.peer_addr().unwrap(), origin_addr);
+    drop(transport);
+    origin_thread.join().unwrap();
+}

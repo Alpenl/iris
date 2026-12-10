@@ -91,6 +91,10 @@ impl ProxyRouteKey {
         Self(None)
     }
 
+    pub(super) fn from_endpoint(ep: ProxyEndpoint) -> Self {
+        Self(Some(ep))
+    }
+
     pub fn is_direct(&self) -> bool {
         self.0.is_none()
     }

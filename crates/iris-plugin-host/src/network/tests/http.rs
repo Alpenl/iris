@@ -558,3 +558,55 @@ fn keep_alive_pool_retries_stale_socket_and_respects_connection_close() {
     drop(grant);
     thread.join().unwrap();
 }
+
+#[test]
+fn keep_alive_pool_drops_direct_socket_without_peer_addr() {
+    use iris_base::net::http_client::{
+        HttpCancel, NetworkScope, connect_http_transport, proxy::ProxyRouteKey,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/direct-only", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (_s1, _) = listener.accept().unwrap();
+        let (_s2, _) = listener.accept().unwrap();
+    });
+
+    let (grant, executor, origin, ledger) = setup(&url);
+    let (req_grant, parsed) = grant
+        .request_normalized(
+            &url,
+            crate::network::TransportKind::Http,
+            Some(origin),
+            crate::ledger::Activity::default(),
+        )
+        .unwrap();
+    let scope = NetworkScope::authorized(parsed.clone(), req_grant.clone()).unwrap();
+    let cancel = HttpCancel::default();
+
+    // Direct socket with `peer_addr == None` must be rejected fail-closed by `return_pooled`.
+    let (transport1, _reg1, _) = connect_http_transport(&parsed, &scope, &cancel, None).unwrap();
+    req_grant.return_pooled(&parsed, ProxyRouteKey::direct(), transport1, None);
+    assert!(
+        req_grant
+            .checkout_pooled(&parsed, &ProxyRouteKey::direct())
+            .unwrap()
+            .is_none()
+    );
+
+    // Direct socket with verified `Some(peer_addr)` is pooled and re-checked on checkout.
+    let (transport2, _reg2, _) = connect_http_transport(&parsed, &scope, &cancel, None).unwrap();
+    let addr2 = transport2.peer_addr().unwrap();
+    req_grant.return_pooled(&parsed, ProxyRouteKey::direct(), transport2, Some(addr2));
+    assert!(
+        req_grant
+            .checkout_pooled(&parsed, &ProxyRouteKey::direct())
+            .unwrap()
+            .is_some()
+    );
+
+    executor.stop();
+    drop((req_grant, grant));
+    server.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}

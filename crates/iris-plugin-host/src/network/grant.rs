@@ -713,6 +713,9 @@ impl RequestGrant {
         let Ok(origin) = Origin::of(url) else {
             return;
         };
+        if proxy.is_direct() && peer_addr.is_none() {
+            return;
+        }
         if let Some(addr) = peer_addr
             && self.check_address(url, addr).is_err()
         {

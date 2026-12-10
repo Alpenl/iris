@@ -98,6 +98,20 @@ impl IoPool {
 }
 
 fn try_submit_immediate(lane: &Arc<Lane>, owner: &str, job: Job) -> Result<(), Job> {
+    try_submit_immediate_with(lane, owner, job, |name, entry| {
+        spawn_thread_named(ThreadRole::PluginPoolWorker, name, entry).map(|_| ())
+    })
+}
+
+fn try_submit_immediate_with<F>(
+    lane: &Arc<Lane>,
+    owner: &str,
+    job: Job,
+    mut spawn_worker: F,
+) -> Result<(), Job>
+where
+    F: FnMut(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
     let mut state = lane.state.lock().unwrap_or_else(|e| e.into_inner());
     let active_total: usize = state.active.values().sum();
     let owner_active = state.active.get(owner).copied().unwrap_or(0);
@@ -126,21 +140,23 @@ fn try_submit_immediate(lane: &Arc<Lane>, owner: &str, job: Job) -> Result<(), J
         state.next_worker = state.next_worker.wrapping_add(1);
         state.spawned += 1;
         let thread_lane = lane.clone();
-        if spawn_thread_named(
-            ThreadRole::PluginPoolWorker,
+        if spawn_worker(
             &format!("{}-io-{worker_id}", lane.name),
-            move || worker(thread_lane),
+            Box::new(move || worker(thread_lane)),
         )
         .is_err()
         {
             state.spawned -= 1;
-            if state.spawned == 0 {
+            if state.spawned < needed {
                 let rolled_back = state.jobs.get_mut(owner).and_then(VecDeque::pop_back);
                 if state.jobs.get(owner).is_some_and(VecDeque::is_empty) {
                     state.jobs.remove(owner);
                     state.order.retain(|o| o != owner);
                 }
                 state.queued -= 1;
+                if state.queued > 0 {
+                    lane.ready.notify_all();
+                }
                 if let Some(job) = rolled_back {
                     return Err(job);
                 }
@@ -435,5 +451,40 @@ mod tests {
                 "busy"
             );
         }
+    }
+
+    #[test]
+    fn try_submit_immediate_rolls_back_on_worker_spawn_failure_while_active() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let disp = workers_with_timeout("spawn-fail", 4, 16, 8, 4, Duration::from_secs(5));
+        {
+            // Simulate being called from inside the sole active worker on this lane:
+            // `spawned == 1`, `active["owner"] == 1`, so `needed` becomes `2`.
+            let mut state = disp.0.state.lock().unwrap();
+            state.spawned = 1;
+            state.active.insert("owner".into(), 1);
+        }
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_job = ran.clone();
+        let res = try_submit_immediate_with(
+            &disp.0,
+            "owner",
+            Box::new(move || ran_job.store(true, Ordering::SeqCst)),
+            |_, _| Err(std::io::Error::other("simulated thread spawn failure")),
+        );
+
+        let returned =
+            res.expect_err("spawn failure with no idle worker must roll back and return Err(job)");
+        {
+            let state = disp.0.state.lock().unwrap();
+            assert_eq!(state.queued, 0);
+            assert_eq!(state.spawned, 1);
+            assert!(state.jobs.is_empty());
+            assert!(state.order.is_empty());
+        }
+        returned();
+        assert!(ran.load(Ordering::SeqCst));
     }
 }

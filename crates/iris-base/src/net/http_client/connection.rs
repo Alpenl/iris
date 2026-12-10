@@ -181,11 +181,14 @@ pub fn validate_stream_url(raw: &str) -> Result<Url> {
     validate_parsed_stream_url(parsed)
 }
 
-/// Framing mode for an HTTP/1.1 request sent over [`connect_http_transport`].
+/// Framing mode and actual transport route for an HTTP/1.1 request sent over
+/// [`connect_http_transport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpProxyMode {
-    /// Direct connection or tunneled (`CONNECT` / `SOCKS5`) stream: use origin-form target.
-    DirectOrTunnel,
+    /// Direct connection to the origin: use origin-form target.
+    Direct,
+    /// Tunneled (`CONNECT` / `SOCKS5`) stream through the resolved proxy: use origin-form target.
+    Tunnel { route: proxy::ProxyRouteKey },
     /// Plain `http://` over an HTTP forward proxy: use absolute-URI target and attach
     /// `Proxy-Authorization` (if present) only on this hop.
     ForwardProxy { proxy_auth: Option<String> },
@@ -559,7 +562,7 @@ pub fn connect_http_transport(
 /// In `ForwardProxy` mode, strips userinfo and fragment so credentials never enter the request line.
 pub fn http_request_target(url: &Url, mode: &HttpProxyMode) -> String {
     match mode {
-        HttpProxyMode::DirectOrTunnel => {
+        HttpProxyMode::Direct | HttpProxyMode::Tunnel { .. } => {
             url[url::Position::BeforePath..url::Position::AfterQuery].to_owned()
         }
         HttpProxyMode::ForwardProxy { .. } => {
@@ -606,7 +609,7 @@ fn connect_authorized_with_resolver(
     };
 
     let mut checked_addrs = None;
-    let mut proxy_mode = HttpProxyMode::DirectOrTunnel;
+    let mut proxy_mode = HttpProxyMode::Direct;
     let proxied = if !scope.bypasses_proxy(url)
         && let Some(proxy_ep) = proxy::resolve_for_url(url)
     {
@@ -631,7 +634,13 @@ fn connect_authorized_with_resolver(
             deadline,
             scope,
         ) {
-            Ok(pair) => pair,
+            Ok(Some(pair)) => {
+                proxy_mode = HttpProxyMode::Tunnel {
+                    route: proxy::ProxyRouteKey::from_endpoint(proxy_ep),
+                };
+                Some(pair)
+            }
+            Ok(None) => None,
             Err(err)
                 if allow_http_forward_proxy
                     && url.scheme() == "http"

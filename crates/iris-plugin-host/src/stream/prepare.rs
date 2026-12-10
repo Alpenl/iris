@@ -483,11 +483,11 @@ fn prepare_attachment(
                 return Err(ErrorCode::Unsupported);
             }
         } else {
-            ensure_non_adaptive_prefix(&reader, cancel)?;
+            ensure_non_adaptive_prefix(&reader, session_cancel)?;
         }
         Ok((reader, "bin"))
     } else {
-        let fetched = factory.fetch(&attachment.resource, cancel, 10 << 20)?;
+        let fetched = factory.fetch(&attachment.resource, session_cancel, 10 << 20)?;
         let extension = subtitle_format(&fetched.bytes)?;
         let reader = MemoryReader::new(fetched.bytes.clone(), factory.owner(), factory.ledger())?;
         Ok((Arc::new(reader) as Arc<dyn Reader>, extension))
