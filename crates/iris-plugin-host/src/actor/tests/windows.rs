@@ -747,8 +747,6 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
         context: Id(1),
     };
     shared.open_window(Id(1), gen0).unwrap();
-    // Drain initial WindowOpened event.
-    assert!(matches!(shared.next(), Some(Message::Event { .. })));
 
     let mut bridge = Bridge {
         shared: shared.clone(),

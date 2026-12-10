@@ -626,18 +626,26 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         hash.update(bytes);
     }
     let digest: [u8; 32] = hash.finish().as_ref().try_into().unwrap();
-    let object = "fixture.legacy_presets-legacy.irisplugin".to_owned();
+    let installation_id = "0123456789abcdef0123456789abcdef".to_owned();
+    let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let object = format!("{installation_id}-{digest_hex}.irisplugin");
     std::fs::create_dir_all(root.join("packages/objects")).unwrap();
+    std::fs::create_dir_all(root.join("packages/installed")).unwrap();
     std::fs::write(root.join("packages/objects").join(&object), &archive_bytes).unwrap();
     let installed = crate::installation::Installed {
         plugin_id: "fixture.legacy_presets".into(),
-        installation_id: "inst-legacy-presets".into(),
+        installation_id,
         digest,
         object,
         grants: BTreeSet::new(),
         network: NetworkDeclaration::default(),
         github: None,
     };
+    std::fs::write(
+        root.join("packages/installed/fixture.legacy_presets.json"),
+        serde_json::to_vec(&installed).unwrap(),
+    )
+    .unwrap();
 
     let prior = installer
         .read_prior_manifest(&installed)
