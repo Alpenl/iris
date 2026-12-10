@@ -621,7 +621,7 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
         .child(inner)
 }
 
-/// Fullscreen directory popup above the dock, on the configured side.
+/// Floating directory drawer (fullscreen, or a narrow window) on the configured side.
 fn fullscreen_dir_popup(
     model: &Entity<WindowShell>,
     dir_side: Side,
@@ -678,6 +678,7 @@ pub(in crate::ui) fn render_viewport(
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
     let dir_popup_open = m.overlays.dir_popup.is_open();
+    let sidebar_floats = m.sidebar_floats();
     let focus = m.focus.clone();
 
     let kc = build_viewport_key_context_with_sidebar_nav(
@@ -785,15 +786,20 @@ pub(in crate::ui) fn render_viewport(
         })
         .when(show_filmstrip, |d| {
             d.children(super::viewport_cards::render_photo_filmstrip(
-                model, fullscreen, window, t, cx,
+                model, window, t, cx,
             ))
         })
-        .when(fullscreen && dir_popup_open, |d| {
+        .when(sidebar_floats && dir_popup_open, |d| {
             let popup_bottom = if floating_dock && chrome_visible {
                 dock_h + floating_geom.margin_bottom
             } else {
                 0.
             };
+            // In a window the drawer covers the video: dim it so the sidebar reads as on top.
+            // Clicks on the scrim fall through to the viewport, which closes the drawer.
+            let d = d.when(!fullscreen, |d| {
+                d.child(div().absolute().inset_0().bg(gpui::black().opacity(0.4)))
+            });
             d.child(fullscreen_dir_popup(
                 model,
                 dir_side,

@@ -22,7 +22,7 @@ pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
 pub use settings_ops::{
     SidebarWidthParams, apply_appearance_reset_defaults, compute_auto_sidebar_width,
-    max_sidebar_width, resolve_responsive_sidebar_width,
+    max_sidebar_width, resolve_responsive_sidebar_width, sidebar_floats_at,
 };
 pub use shortcuts::ShortcutRecordOutcome;
 pub use window_fit::{

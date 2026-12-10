@@ -644,7 +644,6 @@ pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
 
 pub(super) fn render_photo_filmstrip(
     model: &Entity<WindowShell>,
-    fullscreen: bool,
     window: &Window,
     t: ThemeTokens,
     cx: &App,
@@ -658,7 +657,7 @@ pub(super) fn render_photo_filmstrip(
     let cur_ix = m.catalog().filmstrip_index();
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
-    let sidebar_w = if !fullscreen && m.settings().directory_open {
+    let sidebar_w = if m.docked_sidebar_open() {
         m.effective_sidebar_width_for(vp_w, false)
     } else {
         0.

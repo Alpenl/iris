@@ -671,7 +671,7 @@ pub(super) fn render_image(
             let m = ctx.model.read(ctx.cx);
             let sb_w = m.effective_sidebar_width_for(
                 f32::from(window.viewport_size().width),
-                m.is_fullscreen(),
+                m.sidebar_floats(),
             );
             (sb_w - 40.).clamp(120., 480.)
         }

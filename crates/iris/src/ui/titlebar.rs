@@ -276,7 +276,7 @@ pub(super) fn render_minimal_window_controls(
     let modal_open = m.has_active_modal();
     let blocking_overlay = m.has_blocking_overlay();
     let hide_dividers = m.hide_shell_dividers();
-    let dir_open = m.settings().directory_open;
+    let dir_open = m.docked_sidebar_open();
     let dir_side = m.settings().directory_side;
     let vw = f32::from(window.viewport_size().width);
     let sidebar_w = m.effective_sidebar_width_for(vw, false);
@@ -923,7 +923,7 @@ pub(in crate::ui) fn render_minimal_top_bar(
     let win_w = f32::from(window.viewport_size().width);
     let controls_over_bar = resolve_minimal_controls_backdrop(
         platform::IS_MACOS,
-        m.settings().directory_open,
+        m.docked_sidebar_open(),
         m.settings().directory_side,
         m.effective_sidebar_width_for(win_w, false),
     ) == MinimalControlsBackdrop::FloatingOverlay;

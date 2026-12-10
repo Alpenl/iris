@@ -275,12 +275,23 @@ impl WindowShell {
             self.effective_shell_config(),
             self.is_fullscreen(),
             self.playback_view().kind().is_some(),
-            self.settings().directory_open,
+            self.docked_sidebar_open(),
         )
     }
 
+    /// The sidebar shows as an overlay drawer over the video: always in fullscreen, and in
+    /// windows too narrow to dock it (see [`iris_app::sidebar_floats_at`]).
+    pub(in crate::ui) fn sidebar_floats(&self) -> bool {
+        self.is_fullscreen() || iris_app::sidebar_floats_at(self.chrome.last_viewport_w)
+    }
+
+    /// The sidebar is open and docked beside the video, taking layout width.
+    pub(in crate::ui) fn docked_sidebar_open(&self) -> bool {
+        !self.sidebar_floats() && self.settings().directory_open
+    }
+
     pub(in crate::ui) fn effective_sidebar_width(&self) -> f32 {
-        self.effective_sidebar_width_for(self.chrome.last_viewport_w, self.is_fullscreen())
+        self.effective_sidebar_width_for(self.chrome.last_viewport_w, self.sidebar_floats())
     }
 
     pub(in crate::ui) fn effective_sidebar_width_for(
@@ -380,7 +391,7 @@ impl WindowShell {
             self.shell_presentation(),
             self.is_fullscreen(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.settings().directory_open,
+            self.docked_sidebar_open(),
         )
     }
 
@@ -390,7 +401,7 @@ impl WindowShell {
             self.is_fullscreen(),
             self.show_overlay_titlebar(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.settings().directory_open,
+            self.docked_sidebar_open(),
         )
     }
 }
@@ -678,7 +689,7 @@ mod tests {
             })
         };
         assert_eq!(base(280.0, false, None, false, 1280.0), 280.0);
-        assert_eq!(base(280.0, true, None, false, 1280.0), 256.0);
+        assert_eq!(base(280.0, true, None, false, 1280.0), 301.0);
         assert_eq!(base(280.0, false, Some(220.0), false, 1280.0), 220.0);
         assert_eq!(base(280.0, false, Some(100.0), false, 1280.0), 160.0);
         assert_eq!(base(280.0, false, Some(999.0), false, 0.0), 640.0);

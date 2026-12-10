@@ -16,7 +16,7 @@ use super::{
     InitialWindowMode, InitialWindowState, ShortcutRecordOutcome, SidebarWidthParams,
     StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
     compute_auto_sidebar_width, initial_window_size, initial_window_state, max_sidebar_width,
-    resolve_responsive_sidebar_width,
+    resolve_responsive_sidebar_width, sidebar_floats_at,
 };
 
 struct TempWorkbenchDir {
@@ -599,21 +599,31 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
     assert_eq!(max_sidebar_width(f32::NAN, false), MAX_DIRECTORY_WIDTH);
     assert_eq!(max_sidebar_width(f32::INFINITY, true), MAX_DIRECTORY_WIDTH);
     assert_eq!(max_sidebar_width(400.0, false), 180.0);
-    assert!((max_sidebar_width(480.0, false) - 182.4).abs() < 0.01);
-    assert!((max_sidebar_width(800.0, false) - 304.0).abs() < 0.01);
-    assert!((max_sidebar_width(1280.0, false) - 486.4).abs() < 0.01);
-    assert!((max_sidebar_width(1440.0, false) - 547.2).abs() < 0.01);
-    assert_eq!(max_sidebar_width(800.0, true), 752.0);
+    assert_eq!(max_sidebar_width(480.0, false), 180.0);
+    assert!((max_sidebar_width(800.0, false) - 264.0).abs() < 0.01);
+    // At the dock threshold the cap meets the 272 auto floor.
+    assert!((max_sidebar_width(824.0, false) - 271.92).abs() < 0.01);
+    assert!((max_sidebar_width(1280.0, false) - 422.4).abs() < 0.01);
+    assert!((max_sidebar_width(1440.0, false) - 475.2).abs() < 0.01);
+    assert_eq!(max_sidebar_width(800.0, true), 736.0);
     assert_eq!(max_sidebar_width(200.0, true), 180.0);
+
+    // 1b. Windows narrower than 824 float the sidebar over the video.
+    assert!(sidebar_floats_at(760.0));
+    assert!(sidebar_floats_at(823.9));
+    assert!(!sidebar_floats_at(824.0));
+    assert!(!sidebar_floats_at(1280.0));
+    assert!(!sidebar_floats_at(0.0));
+    assert!(!sidebar_floats_at(f32::NAN));
 
     // 2. `compute_auto_sidebar_width` across breakpoints at 1.0x (Compact vs Comfortable).
     let compact_cases = [
-        (800.0, 216.0),
-        (1024.0, 216.0),
-        (1280.0, 256.0),
-        (1440.0, 288.0),
-        (1920.0, 312.0),
-        (3840.0, 312.0),
+        (800.0, 272.0),
+        (1024.0, 272.0),
+        (1280.0, 301.0),
+        (1440.0, 338.0),
+        (1920.0, 360.0),
+        (3840.0, 360.0),
     ];
     for (ref_w, expected) in compact_cases {
         assert_eq!(
@@ -624,12 +634,12 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
     }
 
     let comfortable_cases = [
-        (800.0, 216.0),
-        (1024.0, 216.0),
-        (1280.0, 256.0),
-        (1440.0, 288.0),
-        (1920.0, 336.0),
-        (3840.0, 336.0),
+        (800.0, 272.0),
+        (1024.0, 272.0),
+        (1280.0, 301.0),
+        (1440.0, 338.0),
+        (1920.0, 384.0),
+        (3840.0, 384.0),
     ];
     for (ref_w, expected) in comfortable_cases {
         assert_eq!(
@@ -639,31 +649,31 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
         );
     }
 
-    // 3. Scaled breakpoints at 1.25x (floor=270, ceil=390 Compact / 420 Comfortable) & 0.85x.
+    // 3. Scaled breakpoints at 1.25x (floor=340, ceil=450 Compact / 480 Comfortable) & 0.85x.
     assert_eq!(
         compute_auto_sidebar_width(1280.0, 1.25, SidebarRowDensity::Compact),
-        270.0
+        340.0
     );
     assert_eq!(
         compute_auto_sidebar_width(1920.0, 1.25, SidebarRowDensity::Compact),
-        384.0
+        450.0
     );
     assert_eq!(
         compute_auto_sidebar_width(3840.0, 1.25, SidebarRowDensity::Compact),
-        390.0
+        450.0
     );
     assert_eq!(
         compute_auto_sidebar_width(3840.0, 1.25, SidebarRowDensity::Comfortable),
-        420.0
+        480.0
     );
     assert_eq!(
         compute_auto_sidebar_width(3840.0, 0.85, SidebarRowDensity::Comfortable),
-        332.0
+        380.0
     );
     // Non-finite ref_width/ui_scale fall back safely to 1280 / 1.0.
     assert_eq!(
         compute_auto_sidebar_width(f32::NAN, f32::NAN, SidebarRowDensity::Comfortable),
-        256.0
+        301.0
     );
 
     // 4. `resolve_responsive_sidebar_width` precedence & viewport safety clamp.
@@ -702,7 +712,7 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
             shell_hint_overridden: true,
             ..base
         }),
-        336.0
+        384.0
     );
     // Priority 3: manual custom width applies when auto_width == false, capped on narrow docked viewport.
     assert_eq!(
@@ -724,7 +734,7 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
         }),
         max_sidebar_width(800.0, false)
     );
-    // Floating fullscreen sidebar keeps wider cap (`viewport_w - 48`).
+    // Floating (fullscreen or narrow-window) sidebar keeps wider cap (`viewport_w - 64`).
     assert_eq!(
         resolve_responsive_sidebar_width(SidebarWidthParams {
             auto_width: false,
@@ -749,7 +759,7 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
         viewport_w: 0.0,
         floating: false,
     });
-    assert_eq!(fit_inset_w, 326.0);
+    assert_eq!(fit_inset_w, 384.0);
 }
 
 #[test]
@@ -788,7 +798,7 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
     assert!(commit_changes.changed && commit_changes.layout_changed);
     let reloaded = Settings::load_from(&settings_file);
     assert!(!reloaded.directory_width_auto);
-    assert!((reloaded.directory_width - 304.0).abs() < 1.0);
+    assert!((reloaded.directory_width - 264.0).abs() < 1.0);
 
     // `reset_directory_width_auto` re-enables responsive auto width and persists.
     let auto_changes = wb.reset_directory_width_auto();

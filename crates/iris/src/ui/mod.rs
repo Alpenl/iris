@@ -638,7 +638,7 @@ impl WindowShell {
             && self.overlays.popover.is_none()
             && self.overlays.context_menu.is_none()
             && (!self.windowed_titlebar_hidden()
-                || (self.settings().directory_open
+                || (self.docked_sidebar_open()
                     && self.effective_shell_config().shows_sidebar_entries()))
     }
 
@@ -748,6 +748,11 @@ impl WindowShell {
         let vp_w = f32::from(vp_size.width);
         if vp_w.is_finite() && vp_w > 0. {
             self.chrome.last_viewport_w = vp_w;
+            // Widened past the dock threshold: the docked sidebar takes over the drawer.
+            if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+                self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+                self.catalog_ui.sidebar_kb_active = false;
+            }
         }
         self.chrome
             .geometry
@@ -1010,6 +1015,11 @@ impl Render for IrisWindow {
             self.model.update(cx, |m, _| {
                 if update_vw {
                     m.chrome.last_viewport_w = live_vw;
+                    // Widened past the dock threshold: the docked sidebar takes over the drawer.
+                    if !m.sidebar_floats() && m.overlays.dir_popup.is_open() {
+                        m.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+                        m.catalog_ui.sidebar_kb_active = false;
+                    }
                 }
                 if clear_sb_bottom {
                     m.chrome.sidebar_bottom_hover = false;
@@ -1174,7 +1184,7 @@ impl Render for IrisWindow {
 
         let resizing = m.chrome.resizing_dir.is_some();
         let hide_cursor = fullscreen && !m.cursor_shown() && !m.has_host_consent();
-        let dir_open = m.settings().directory_open;
+        let dir_open = m.docked_sidebar_open();
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
         let context_menu = m.overlays.context_menu.clone();

@@ -754,10 +754,18 @@ impl WindowShell {
                 );
             }
             DirRow::Item(item) => {
-                if item.is_folder() {
+                let is_folder = item.is_folder();
+                if is_folder {
                     self.catalog_ui.dir_focus_index = None;
                 }
                 self.open_catalog_item(item, cx);
+                // A drawer over the video gets out of the way once something starts playing.
+                if !is_folder && self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+                    self.overlays.dir_popup = super::chrome::DirectoryPopup::Hidden;
+                    self.catalog_ui.sidebar_kb_active = false;
+                    self.sync_view_timer(cx);
+                    self.notify_ui(cx);
+                }
             }
         }
     }

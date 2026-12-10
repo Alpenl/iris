@@ -701,8 +701,8 @@ impl WindowShell {
                 super::chrome::compute_dock_available_width(
                     total,
                     self.is_fullscreen(),
-                    self.settings().directory_open,
-                    self.effective_sidebar_width_for(total, self.is_fullscreen()),
+                    self.docked_sidebar_open(),
+                    self.effective_sidebar_width_for(total, self.sidebar_floats()),
                     dock_floating,
                     floating_geom,
                 )

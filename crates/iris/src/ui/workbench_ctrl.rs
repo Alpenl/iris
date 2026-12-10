@@ -275,7 +275,7 @@ impl WindowShell {
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.app.set_sidebar_mode(mode);
-        if !self.is_fullscreen() {
+        if !self.sidebar_floats() {
             if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
                 self.apply_workbench_changes(wb, None, cx);
             }

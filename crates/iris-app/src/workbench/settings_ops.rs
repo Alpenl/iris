@@ -16,17 +16,22 @@ use super::{WorkbenchController, WorkbenchDomainChanges};
 /// Minimum logical sidebar width preserved even on narrow viewports.
 const HARD_MIN_SIDEBAR_W: f32 = 180.0;
 /// Minimum horizontal viewport span preserved for the media canvas when a docked sidebar is open.
-const MIN_DOCKED_MEDIA_W: f32 = 240.0;
+const MIN_DOCKED_MEDIA_W: f32 = 480.0;
 /// Maximum share of viewport width a docked sidebar may occupy.
-const MAX_DOCKED_SIDEBAR_RATIO: f32 = 0.38;
-/// Horizontal margin subtracted on narrow viewports for floating/fullscreen sidebars.
-const FLOATING_SIDEBAR_MARGIN_W: f32 = 48.0;
+const MAX_DOCKED_SIDEBAR_RATIO: f32 = 0.33;
+/// Horizontal margin left uncovered beside a floating (overlay) sidebar.
+const FLOATING_SIDEBAR_MARGIN_W: f32 = 64.0;
+/// Below this window width the sidebar floats over the video instead of docking beside it:
+/// docking would squeeze the video under [`MIN_DOCKED_MEDIA_W`] or the sidebar under its floor.
+pub const MIN_DOCKED_SIDEBAR_WINDOW_W: f32 = 824.0;
+/// Responsive sidebar width floor at `1.0x` scale.
+const AUTO_SIDEBAR_BASE_FLOOR_W: f32 = 272.0;
 /// Base responsive sidebar width ceiling at `1.0x` scale in compact mode.
-const AUTO_SIDEBAR_BASE_CEIL_W: f32 = 312.0;
+const AUTO_SIDEBAR_BASE_CEIL_W: f32 = 360.0;
 /// Extra responsive width ceiling in 2x Comfortable cover-row mode (scaled by `ui_scale`).
 const AUTO_SIDEBAR_COMFORTABLE_BONUS_W: f32 = 24.0;
-/// Proportional auto-width ratio (`20%` of `ref_width`, CSS `clamp(floor, 20vw, ceil)`).
-const AUTO_SIDEBAR_RATIO: f32 = 0.20;
+/// Proportional auto-width ratio (`23.5%` of `ref_width`, CSS `clamp(floor, 23.5vw, ceil)`).
+const AUTO_SIDEBAR_RATIO: f32 = 0.235;
 /// Session-only plugin `shell.sidebar_width` clamp range (matches [`crate::EffectiveShellConfig`]).
 const MIN_SHELL_SIDEBAR_HINT_W: f32 = 160.0;
 const MAX_SHELL_SIDEBAR_HINT_W: f32 = 640.0;
@@ -58,8 +63,8 @@ pub struct SidebarWidthParams {
 
 /// Returns the hard runtime maximum sidebar width for `viewport_w` in logical pixels.
 ///
-/// - `floating`: `(viewport_w - 48.0).max(180.0)`
-/// - docked: `(viewport_w * 0.38).min(viewport_w - 240.0).max(180.0)`
+/// - `floating`: `(viewport_w - 64.0).max(180.0)`
+/// - docked: `(viewport_w * 0.33).min(viewport_w - 480.0).max(180.0)`
 /// - non-finite or `<= 0.0` `viewport_w`: [`MAX_DIRECTORY_WIDTH`]
 pub fn max_sidebar_width(viewport_w: f32, floating: bool) -> f32 {
     if !viewport_w.is_finite() || viewport_w <= 0.0 {
@@ -74,7 +79,13 @@ pub fn max_sidebar_width(viewport_w: f32, floating: bool) -> f32 {
     }
 }
 
-/// Computes the CSS `clamp(floor, 20vw, ceil)` automatic sidebar width for `ref_width`,
+/// Returns `true` when a window this wide shows the sidebar as an overlay drawer rather than
+/// docked beside the video (non-finite or `<= 0` widths stay docked).
+pub fn sidebar_floats_at(viewport_w: f32) -> bool {
+    viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < MIN_DOCKED_SIDEBAR_WINDOW_W
+}
+
+/// Computes the CSS `clamp(floor, 23.5vw, ceil)` automatic sidebar width for `ref_width`,
 /// `ui_scale`, and `density`, rounded to whole logical pixels.
 pub fn compute_auto_sidebar_width(
     ref_width: f32,
@@ -96,7 +107,7 @@ pub fn compute_auto_sidebar_width(
     } else {
         0.0
     };
-    let floor = (MIN_DIRECTORY_WIDTH * s.max(1.0)).round();
+    let floor = (AUTO_SIDEBAR_BASE_FLOOR_W * s.max(1.0)).round();
     let ceil = (AUTO_SIDEBAR_BASE_CEIL_W * s.max(1.0) + density_bonus).round();
     (ref_w * AUTO_SIDEBAR_RATIO).clamp(floor, ceil).round()
 }
