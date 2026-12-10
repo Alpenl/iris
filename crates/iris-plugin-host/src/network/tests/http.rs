@@ -745,7 +745,8 @@ fn control_http_handle_survives_media_advance_and_closes_on_context_change() {
         )
         .unwrap())
     .unwrap();
-    assert_eq!(read.blob.unwrap().bytes, b"sync");
+    assert_eq!(read.blob.as_ref().unwrap().bytes, b"sync");
+    drop(read);
     executor.close(h1.0).unwrap();
 
     // Context advance closes and rejects open Control HTTP handles.
@@ -864,7 +865,8 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
         )
         .unwrap())
     .unwrap();
-    assert_eq!(live_read.blob.unwrap().bytes, b"live");
+    assert_eq!(live_read.blob.as_ref().unwrap().bytes, b"live");
+    drop(live_read);
     executor.close(h_live.0).unwrap();
     assert_eq!(ledger.used(None, Resource::ControlHttp), 0);
 
