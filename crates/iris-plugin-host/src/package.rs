@@ -207,6 +207,45 @@ impl Package {
         Some(manifest)
     }
 
+    /// Best-effort diagnostic explaining why an archive that failed strict manifest
+    /// decoding is an unmigrated pre-`0.0.1` plugin (for example using retired top-level
+    /// `"presets"` or `"chrome"` keys). Returns `None` for malformed ZIPs (preserving
+    /// preflight rejection) or unrelated schema errors.
+    pub(crate) fn diagnose_legacy_incompatibility(
+        bytes: &[u8],
+        locale: iris_core::locale::UiLocale,
+    ) -> Option<String> {
+        let files = Self::extract_zip_files(bytes).ok()?;
+        let raw = files.get("plugin.json")?;
+        let obj = iris_core::bounded_json::decode::<serde_json::Value>(raw, MESSAGE_LIMIT)
+            .ok()?
+            .as_object()?
+            .clone();
+        if obj.get("protocol").and_then(serde_json::Value::as_u64) != Some(2)
+            || obj.get("id").and_then(serde_json::Value::as_str).is_none()
+        {
+            return None;
+        }
+        if obj.contains_key("presets") {
+            return Some(match locale {
+                iris_core::locale::UiLocale::ZhHans => format!(
+                    "该插件使用了已废弃的 presets 字段且未适配当前插件接口版本 {}（需迁移至单数 preset 并声明 api_version），请等待插件更新",
+                    iris_api::PLUGIN_API_VERSION
+                ),
+                iris_core::locale::UiLocale::En => format!(
+                    "plugin manifest uses retired `presets` field and is not updated for host plugin API {} (requires singular `preset` and `api_version`); please wait for the plugin to update",
+                    iris_api::PLUGIN_API_VERSION
+                ),
+            });
+        }
+        let api_ver = obj.get("api_version").and_then(serde_json::Value::as_str);
+        let compat = iris_api::check_api_compatibility(api_ver, iris_api::PLUGIN_API_VERSION);
+        if obj.contains_key("chrome") || !compat.is_compatible() {
+            return crate::format_api_incompatibility(&compat, locale);
+        }
+        None
+    }
+
     pub(crate) fn read_zip(path: &Path, provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
         let file = std::fs::File::open(path).map_err(|_| ErrorCode::IoError)?;
         let bytes = read_bounded(file, PACKAGE_LIMIT)?;

@@ -537,9 +537,18 @@ fn execute_install_fetch(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = Package::from_zip(&bytes, Provenance::User)
-        .map_err(package_error)?
-        .manifest;
+    let manifest = match Package::from_zip(&bytes, Provenance::User) {
+        Ok(pkg) => pkg.manifest,
+        Err(ErrorCode::InvalidArgument) => {
+            if let Some(msg) =
+                Package::diagnose_legacy_incompatibility(&bytes, crate::github::error_locale())
+            {
+                return Err(msg);
+            }
+            return Err(package_error(ErrorCode::InvalidArgument));
+        }
+        Err(err) => return Err(package_error(err)),
+    };
     let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
     if !compat.is_compatible()
         && let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
@@ -614,9 +623,25 @@ fn execute_single_update_check(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = Package::from_zip(&bytes, Provenance::User)
-        .map_err(package_error)?
-        .manifest;
+    let manifest = match Package::from_zip(&bytes, Provenance::User) {
+        Ok(pkg) => pkg.manifest,
+        Err(ErrorCode::InvalidArgument) => {
+            if let Some(msg) =
+                Package::diagnose_legacy_incompatibility(&bytes, crate::github::error_locale())
+            {
+                if !manual {
+                    log::info!(
+                        "Skipping background GitHub update for {}: legacy incompatible plugin manifest",
+                        target.plugin_id
+                    );
+                    return Ok(None);
+                }
+                return Err(msg);
+            }
+            return Err(package_error(ErrorCode::InvalidArgument));
+        }
+        Err(err) => return Err(package_error(err)),
+    };
     if manifest.id != target.plugin_id {
         return Err(format!(
             "远端插件包 ID（{}）与已安装插件（{}）不一致，已拦截更新",

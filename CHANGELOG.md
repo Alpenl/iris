@@ -6,6 +6,19 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.28] — 2026-12-10
+
+### Changed
+- **Fast Post-Update Relaunch (Windows & macOS)**:
+  - **Windows (`iris-updater`)**: Replaced 100ms `Get-Process` polling and unconditional 150ms post-exit sleep with native Win32 kernel `Process.WaitForExit` + per-file retry on transient lock; replaced double full-tree ~100MB byte copies with O(1) same-volume `[System.IO.File]::Move` swap (keeping full rollback and cross-volume copy fallback); moved backup/staging cleanup, shortcut mtime bumps, `Add-Type`/`SHChangeNotify`, and `ie4uinit.exe -show` to run asynchronously after launching the updated `iris.exe`.
+  - **macOS (`iris-updater`)**: Cut exit-wait polling interval to 50ms, skipped redundant whole-bundle `xattr -cr` on same-volume `mv` (already cleared during staging verification), and moved old-bundle/staging removal and `lsregister -f` to execute after `/usr/bin/open -n` launches the updated `Iris.app`.
+
+### Fixed
+- **Clear Legacy Plugin API Incompatibility Diagnostics (`iris-plugin-host`)**:
+  - Detected unmigrated pre-`0.0.1` plugin archives (such as those containing the retired top-level `"presets"` array) during GitHub install, manual update check, and local `.irisplugin` review so Iris reports a clear localized API-incompatibility message instead of a generic malformed-package error, while silently skipping them during background update checks.
+
+---
+
 ## [v0.0.27] — 2026-12-10
 
 ### Added

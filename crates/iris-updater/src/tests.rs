@@ -1823,40 +1823,42 @@ fn swap_scripts_include_platform_icon_cache_refresh_hooks() {
     let touch_pos = mac
         .find("/usr/bin/touch \"$TARGET_APP\"")
         .expect("macOS swap script must touch replaced bundle");
-    let lsreg_pos = mac
-        .find("\"$LSREGISTER\" -f \"$TARGET_APP\"")
-        .expect("macOS swap script must force-register replaced bundle with LaunchServices");
     let open_pos = mac
         .find("/usr/bin/open -n \"$TARGET_APP\"")
         .expect("macOS swap script must relaunch via open");
+    let lsreg_pos = mac
+        .find("\"$LSREGISTER\" -f \"$TARGET_APP\"")
+        .expect("macOS swap script must force-register replaced bundle with LaunchServices");
     assert!(
-        touch_pos < lsreg_pos && lsreg_pos < open_pos,
-        "macOS swap script must touch and lsregister before relaunching"
+        touch_pos < open_pos && open_pos < lsreg_pos,
+        "macOS swap script must touch immediately, relaunch first, then run lsregister asynchronously after open"
     );
 
     let win = super::apply::WINDOWS_SWAP_PS1;
-    let copy_pos = win
-        .find("Copy-TreeLiteral $env:IRIS_UPD_SRC $env:IRIS_UPD_DST")
-        .expect("Windows swap script must copy staged payload");
-    let notify_pos = win
-        .find("$shellType::SHChangeNotify(")
-        .expect("Windows swap script must invoke SHChangeNotify");
+    let apply_pos = win
+        .find("Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST")
+        .expect("Windows swap script must apply staged payload");
+    let relaunch_pos = win
+        .find("Relaunching updated application:")
+        .expect("Windows swap script must relaunch application");
     let touch_lnk_pos = win
         .find("SetLastWriteTimeUtc")
         .expect("Windows swap script must bump existing .lnk timestamps");
     let add_type_pos = win
         .find("Add-Type")
         .expect("Windows swap script must bind SHChangeNotify via Add-Type");
+    let notify_pos = win
+        .find("$shellType::SHChangeNotify(")
+        .expect("Windows swap script must invoke SHChangeNotify");
     let ie4_pos = win
         .find("ie4uinit.exe")
         .expect("Windows swap script must invoke ie4uinit.exe -show");
-    let relaunch_pos = win
-        .find("Relaunching updated application:")
-        .expect("Windows swap script must relaunch application");
     assert!(!win.contains('"'));
-    assert!(copy_pos < touch_lnk_pos && touch_lnk_pos < add_type_pos);
-    assert!(add_type_pos < notify_pos && notify_pos < relaunch_pos);
-    assert!(copy_pos < ie4_pos && ie4_pos < relaunch_pos);
+    assert!(win.contains("[System.IO.File]::Move"));
+    assert!(win.contains(".WaitForExit($waitMs)"));
+    assert!(apply_pos < relaunch_pos);
+    assert!(relaunch_pos < touch_lnk_pos && touch_lnk_pos < add_type_pos);
+    assert!(add_type_pos < notify_pos && relaunch_pos < ie4_pos);
     assert!(win.contains("0x00002000"));
     assert!(win.contains("0x08000000"));
     assert!(win.contains("0x1005"));

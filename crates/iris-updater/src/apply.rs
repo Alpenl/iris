@@ -42,12 +42,13 @@ RELAUNCH_MODE="$5"
 WAIT_TICKS="$6"
 
 i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt "$WAIT_TICKS" ]; do
-  sleep 0.1
+MAX_STEPS=$((WAIT_TICKS * 2))
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt "$MAX_STEPS" ]; do
+  sleep 0.05
   i=$((i + 1))
 done
 if kill -0 "$PID" 2>/dev/null; then
-  echo "Update aborted: PID $PID still running after $((i / 10)).$((i % 10)) seconds; installation directory unchanged; staging directory: $STAGE_DIR" >&2
+  echo "Update aborted: PID $PID still running after $((i / 20)).$(((i % 20) / 2)) seconds; installation directory unchanged; staging directory: $STAGE_DIR" >&2
   exit 2
 fi
 
@@ -55,12 +56,14 @@ BACKUP_APP="${TARGET_APP}.old.$$"
 STAGE_LOCAL="${TARGET_APP}.new.$$"
 rm -rf "$STAGE_LOCAL" "$BACKUP_APP"
 
+COPIED_CROSS_FS=0
 if mv "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
   :
 elif [ -x /usr/bin/ditto ] && /usr/bin/ditto "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
-  :
+  COPIED_CROSS_FS=1
 else
   cp -Rp "$STAGED_APP" "$STAGE_LOCAL"
+  COPIED_CROSS_FS=1
 fi
 
 if [ -e "$TARGET_APP" ]; then
@@ -68,19 +71,23 @@ if [ -e "$TARGET_APP" ]; then
 fi
 
 if mv "$STAGE_LOCAL" "$TARGET_APP"; then
-  rm -rf "$BACKUP_APP" "$STAGE_DIR"
-  if [ -x /usr/bin/xattr ]; then
-    /usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
-  fi
   if [ -x /usr/bin/touch ]; then
     /usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
   fi
-  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-  if [ -x "$LSREGISTER" ]; then
-    "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
+  if [ "$COPIED_CROSS_FS" = "1" ] && [ -x /usr/bin/xattr ]; then
+    /usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+  CLEANUP_STAGE="${STAGE_DIR}.cleanup.$$"
+  if ! mv "$STAGE_DIR" "$CLEANUP_STAGE" 2>/dev/null; then
+    CLEANUP_STAGE="$STAGE_DIR"
   fi
   if [ "$RELAUNCH_MODE" = "open" ] && [ -x /usr/bin/open ]; then
     /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$BACKUP_APP" "$CLEANUP_STAGE"
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
   fi
 else
   echo "Update replacement failed; restoring $BACKUP_APP to $TARGET_APP" >&2
@@ -99,15 +106,32 @@ try {
   $targetPid = [int]$env:IRIS_UPD_PID
   $waitTicks = [int]$env:IRIS_UPD_WAIT_TICKS
   [Console]::Out.WriteLine(('Starting Windows update swap (mode={0}, pid={1}, dst={2})' -f $env:IRIS_UPD_MODE, $targetPid, $env:IRIS_UPD_DST))
-  for ($i = 0; $i -lt $waitTicks; $i++) {
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 100
+  $waitMs = $waitTicks * 100
+  $stillAlive = $false
+  try {
+    $oldProc = [System.Diagnostics.Process]::GetProcessById($targetPid)
+    try {
+      if (-not $oldProc.WaitForExit($waitMs)) { $stillAlive = $true }
+    } finally {
+      $oldProc.Dispose()
+    }
+  } catch [System.ArgumentException] {
+  } catch {
+    $maxSteps = $waitTicks * 2
+    for ($i = 0; $i -lt $maxSteps; $i++) {
+      if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 50
+    }
+    if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { $stillAlive = $true }
   }
-  if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {
-    [Console]::Error.WriteLine(('Update aborted: PID {0} still running after {1} seconds; installation directory unchanged; staging directory: {2}' -f $targetPid, ($i / 10.0), $env:IRIS_UPD_STAGE))
+  if ($stillAlive) {
+    [Console]::Error.WriteLine(('Update aborted: PID {0} still running after {1} seconds; installation directory unchanged; staging directory: {2}' -f $targetPid, ($waitTicks / 10.0), $env:IRIS_UPD_STAGE))
     exit 2
   }
-  Start-Sleep -Milliseconds 150
+  $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
+  if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
+  $backupDir = $null
+  $cleanupStage = $null
   if ($env:IRIS_UPD_MODE -eq 'inno') {
     $installerPsi = New-Object System.Diagnostics.ProcessStartInfo
     $installerPsi.FileName = $env:IRIS_UPD_SRC
@@ -130,38 +154,78 @@ try {
       exit 3
     }
   } else {
-    function Copy-TreeLiteral([string]$src, [string]$dst) {
-      if (-not (Test-Path -LiteralPath $dst)) {
+    function Move-OrCopyFile([string]$srcFile, [string]$dstFile, [bool]$useMove) {
+      $parent = [System.IO.Path]::GetDirectoryName($dstFile)
+      if ($parent -and -not [System.IO.Directory]::Exists($parent)) {
+        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+      }
+      for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+          if ([System.IO.File]::Exists($dstFile)) {
+            [System.IO.File]::SetAttributes($dstFile, [System.IO.FileAttributes]::Normal)
+            if ($useMove) { [System.IO.File]::Delete($dstFile) }
+          }
+          if ($useMove) {
+            [System.IO.File]::Move($srcFile, $dstFile)
+          } else {
+            [System.IO.File]::Copy($srcFile, $dstFile, $true)
+          }
+          return
+        } catch {
+          if ($attempt -eq 19) { throw }
+          Start-Sleep -Milliseconds 25
+        }
+      }
+    }
+    function Restore-TreeLiteral([string]$src, [string]$dst, [bool]$useMove) {
+      if (-not [System.IO.Directory]::Exists($src)) { return }
+      if (-not [System.IO.Directory]::Exists($dst)) {
         [System.IO.Directory]::CreateDirectory($dst) | Out-Null
       }
       Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
         $target = [System.IO.Path]::Combine($dst, $_.Name)
         if ($_.PSIsContainer) {
-          Copy-TreeLiteral $_.FullName $target
+          Restore-TreeLiteral $_.FullName $target $useMove
         } else {
-          if ([System.IO.File]::Exists($target)) {
-            [System.IO.File]::SetAttributes($target, [System.IO.FileAttributes]::Normal)
-          }
-          [System.IO.File]::Copy($_.FullName, $target, $true)
+          Move-OrCopyFile $_.FullName $target $useMove
         }
       }
     }
-    $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
-    if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
+    function Apply-TreeFast([string]$src, [string]$dst, [string]$bak, [bool]$useMove, [System.Collections.ArrayList]$swappedList) {
+      if (-not [System.IO.Directory]::Exists($dst)) {
+        [System.IO.Directory]::CreateDirectory($dst) | Out-Null
+      }
+      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
+        $target = [System.IO.Path]::Combine($dst, $_.Name)
+        $bakTarget = [System.IO.Path]::Combine($bak, $_.Name)
+        if ($_.PSIsContainer) {
+          Apply-TreeFast $_.FullName $target $bakTarget $useMove $swappedList
+        } else {
+          if ([System.IO.File]::Exists($target)) {
+            if (-not [System.IO.File]::Exists($bakTarget)) {
+              Move-OrCopyFile $target $bakTarget $useMove
+            }
+          }
+          Move-OrCopyFile $_.FullName $target $useMove
+          $null = $swappedList.Add(@($_.FullName, $target))
+        }
+      }
+    }
     $backupDir = [System.IO.Path]::Combine($backupRoot, ('.iris-backup-' + $PID))
     if (Test-Path -LiteralPath $backupDir) {
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
-    $backedUp = $false
+    $dstFull = [System.IO.Path]::GetFullPath($env:IRIS_UPD_DST).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $bakFull = [System.IO.Path]::GetFullPath($backupDir)
+    $sameVol = [System.IO.Path]::GetPathRoot($dstFull).Equals([System.IO.Path]::GetPathRoot($bakFull), [System.StringComparison]::OrdinalIgnoreCase)
+    $swapped = New-Object System.Collections.ArrayList
     try {
-      if (Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-        Copy-TreeLiteral $env:IRIS_UPD_DST $backupDir
+      if (-not [System.IO.Directory]::Exists($env:IRIS_UPD_SRC)) {
+        throw ('Staged payload directory missing: ' + $env:IRIS_UPD_SRC)
       }
-      $backedUp = $true
       if ($env:IRIS_UPD_MODE -eq 'dir_delta') {
         if ($env:IRIS_UPD_DELETE_LIST -and (Test-Path -LiteralPath $env:IRIS_UPD_DELETE_LIST)) {
-          $dstFull = [System.IO.Path]::GetFullPath($env:IRIS_UPD_DST).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
           Get-Content -LiteralPath $env:IRIS_UPD_DELETE_LIST -Encoding UTF8 | ForEach-Object {
             $rel = $_.Trim()
             if (-not $rel) { return }
@@ -169,17 +233,28 @@ try {
             $lc = $norm.ToLowerInvariant()
             if ($lc -eq 'unins000.exe' -or $lc -eq 'unins000.dat' -or $lc -eq 'unins001.exe' -or $lc -eq 'unins001.dat') { return }
             $cand = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($env:IRIS_UPD_DST, $norm))
-            if ($cand.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
-              [System.IO.File]::SetAttributes($cand, [System.IO.FileAttributes]::Normal)
-              Remove-Item -LiteralPath $cand -Force
+            if ($cand.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase) -and [System.IO.File]::Exists($cand)) {
+              $bakPath = [System.IO.Path]::Combine($backupDir, $norm)
+              Move-OrCopyFile $cand $bakPath $sameVol
+              if (-not $sameVol) {
+                [System.IO.File]::SetAttributes($cand, [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::Delete($cand)
+              }
             }
           }
         }
       } else {
         Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-          ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+          ForEach-Object {
+            $bakPath = [System.IO.Path]::Combine($backupDir, $_.Name)
+            Move-OrCopyFile $_.FullName $bakPath $sameVol
+            if (-not $sameVol) {
+              [System.IO.File]::SetAttributes($_.FullName, [System.IO.FileAttributes]::Normal)
+              [System.IO.File]::Delete($_.FullName)
+            }
+          }
       }
-      Copy-TreeLiteral $env:IRIS_UPD_SRC $env:IRIS_UPD_DST
+      Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST $backupDir $sameVol $swapped
       if ($env:IRIS_UPD_MODE -eq 'dir_delta' -and $env:IRIS_UPD_VERSION) {
         try {
           $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1'
@@ -189,22 +264,59 @@ try {
           }
         } catch { }
       }
-      Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     } catch {
-      if (Test-Path -LiteralPath $backupDir) {
-        if ($backedUp) {
-          try {
-            if (Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-              Copy-TreeLiteral $backupDir $env:IRIS_UPD_DST
+      try {
+        if ($sameVol) {
+          for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
+            $pair = $swapped[$k]
+            if ([System.IO.File]::Exists($pair[1])) {
+              try { Move-OrCopyFile $pair[1] $pair[0] $true } catch { }
             }
-            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-          } catch { }
+          }
         } else {
-          Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+          for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
+            $pair = $swapped[$k]
+            if ([System.IO.File]::Exists($pair[1])) {
+              try {
+                [System.IO.File]::SetAttributes($pair[1], [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::Delete($pair[1])
+              } catch { }
+            }
+          }
         }
+        Restore-TreeLiteral $backupDir $env:IRIS_UPD_DST $sameVol
+      } catch { }
+      if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
       }
       throw
     }
+  }
+  if ($env:IRIS_UPD_STAGE -and [System.IO.Directory]::Exists($env:IRIS_UPD_STAGE)) {
+    $cleanupStage = [System.IO.Path]::Combine($backupRoot, ('.iris-stage-' + $PID))
+    try {
+      [System.IO.Directory]::Move($env:IRIS_UPD_STAGE, $cleanupStage)
+    } catch {
+      $cleanupStage = $env:IRIS_UPD_STAGE
+    }
+  }
+  [Console]::Out.WriteLine(('Relaunching updated application: {0}' -f $env:IRIS_UPD_EXE))
+  $relaunchPsi = New-Object System.Diagnostics.ProcessStartInfo
+  $relaunchPsi.FileName = $env:IRIS_UPD_EXE
+  $relaunchPsi.WorkingDirectory = $env:IRIS_UPD_DST
+  $relaunchPsi.UseShellExecute = $true
+  $null = [System.Diagnostics.Process]::Start($relaunchPsi)
+  if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if ($cleanupStage) {
+    for ($c = 0; $c -lt 5; $c++) {
+      if (-not (Test-Path -LiteralPath $cleanupStage)) { break }
+      Remove-Item -LiteralPath $cleanupStage -Recurse -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $cleanupStage) { Start-Sleep -Milliseconds 100 }
+    }
+  }
+  if ($env:IRIS_UPD_MODE -ne 'inno') {
     $existingLnks = @()
     try {
       $lnkCandidates = @()
@@ -265,15 +377,6 @@ try {
       }
     } catch { }
   }
-  if ($env:IRIS_UPD_STAGE -and (Test-Path -LiteralPath $env:IRIS_UPD_STAGE)) {
-    Remove-Item -LiteralPath $env:IRIS_UPD_STAGE -Recurse -Force -ErrorAction SilentlyContinue
-  }
-  [Console]::Out.WriteLine(('Relaunching updated application: {0}' -f $env:IRIS_UPD_EXE))
-  $relaunchPsi = New-Object System.Diagnostics.ProcessStartInfo
-  $relaunchPsi.FileName = $env:IRIS_UPD_EXE
-  $relaunchPsi.WorkingDirectory = $env:IRIS_UPD_DST
-  $relaunchPsi.UseShellExecute = $true
-  $null = [System.Diagnostics.Process]::Start($relaunchPsi)
 } catch {
   if ($env:IRIS_UPD_MODE -eq 'portable') {
     [Console]::Error.WriteLine(('Portable update failed: {0}; installation directory may be incomplete; staged package path: {1}; download the full package again from the release page.' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))

@@ -189,6 +189,45 @@ fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install(
             .unwrap_err();
         assert!(err.contains("9.0.0") && err.contains(iris_api::PLUGIN_API_VERSION));
     });
+
+    // 4. Legacy pre-0.0.1 archive with retired `"presets"` array reports clear incompatibility
+    //    rather than a generic malformed-package error, and skips cleanly on background checks.
+    let mut legacy_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    legacy_zip.start_file("plugin.json", opts).unwrap();
+    legacy_zip
+        .write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","protocol":2,"abi":2,"entry":"plugin.wasm","presets":[{"id":"old","name":"Old"}]}"#)
+        .unwrap();
+    legacy_zip.start_file("plugin.wasm", opts).unwrap();
+    legacy_zip.write_all(b"wasm").unwrap();
+    let legacy_bytes = legacy_zip.finish().unwrap().into_inner();
+
+    with_release_bytes(legacy_bytes.clone(), |config| {
+        let spec = GithubPluginSpec {
+            owner: "test".into(),
+            repo: "example".into(),
+            target: GithubPluginTarget::Latest,
+            asset_hint: None,
+        };
+        let err = execute_install_fetch(&spec, config, &CancelToken::new()).unwrap_err();
+        assert!(
+            err.contains("presets") && err.contains(iris_api::PLUGIN_API_VERSION),
+            "unexpected legacy install error: {err}"
+        );
+    });
+    with_release_bytes(legacy_bytes.clone(), |config| {
+        let res = execute_single_update_check(&make_target(), false, config, &CancelToken::new())
+            .expect("background check should skip legacy presets archive cleanly");
+        assert!(res.is_none());
+    });
+    with_release_bytes(legacy_bytes, |config| {
+        let err = execute_single_update_check(&make_target(), true, config, &CancelToken::new())
+            .unwrap_err();
+        assert!(
+            err.contains("presets") && err.contains(iris_api::PLUGIN_API_VERSION),
+            "unexpected legacy manual update error: {err}"
+        );
+    });
 }
 
 #[test]

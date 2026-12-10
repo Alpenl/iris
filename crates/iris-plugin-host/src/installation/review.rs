@@ -117,7 +117,18 @@ impl Review {
         } else {
             Provenance::User
         };
-        let package = Package::from_zip(&bytes, provenance).map_err(|err| (err, None))?;
+        let package = match Package::from_zip(&bytes, provenance) {
+            Ok(pkg) => pkg,
+            Err(ErrorCode::InvalidArgument) => {
+                if let Some(msg) =
+                    Package::diagnose_legacy_incompatibility(&bytes, crate::github::error_locale())
+                {
+                    return Err((ErrorCode::Unsupported, Some(msg)));
+                }
+                return Err((ErrorCode::InvalidArgument, None));
+            }
+            Err(err) => return Err((err, None)),
+        };
         check_manifest_api_compat(&package.manifest)?;
         let module = package
             .wasm()
