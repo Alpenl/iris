@@ -2432,3 +2432,175 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
 
     host.shutdown();
 }
+
+#[test]
+fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows() {
+    use std::io::Write as _;
+
+    let dir = TempAppDir::new("multi-window-preset-guard");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let store_dir = dir.join("store");
+    let locations_file = dir.join("locations.json");
+    let plugins_dir = dir.join("plugins-v2");
+    let media = dir.join("sample.mp4");
+    std::fs::write(&media, b"mp4").unwrap();
+
+    let now = Instant::now();
+    let startup_1 = StartupWorkbench::from_paths(settings_file.clone(), keymap_file);
+    let host = Arc::new(
+        PluginHost::open_in(
+            &plugins_dir,
+            CredentialVault::in_memory(),
+            &startup_1.settings().disabled_plugins,
+            false,
+        )
+        .expect("open shared plugin host"),
+    );
+    let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
+
+    let build_win = |wb: crate::workbench::WorkbenchController| {
+        let (plugins, _wake) = PluginController::open_shared_window(
+            Arc::clone(&host),
+            Arc::clone(&gh_updater),
+            &wb.settings().disabled_plugins,
+            &wb.settings().theme_id,
+            Vec::new(),
+            now,
+        );
+        let catalog = CatalogController::with_stores(
+            LocationStore::load_from(&locations_file),
+            Store::load_from_dir(&store_dir),
+            SidebarMode::Files,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
+        );
+        let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
+        let playback = PlaybackOrchestrator::new(MockAppSession::new(media.clone(), trace), now);
+        AppModel::from_parts(playback, catalog, plugins, wb)
+    };
+
+    // 1. Install a declarative plugin on Window 1 and wait until it is synced + Ready.
+    let mut win1 = build_win(startup_1.workbench);
+    let mut bytes = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("plugin.json", opts).unwrap();
+        let manifest = serde_json::json!({
+            "id": "vendor.dyn-preset",
+            "name": "Dynamic Preset Plugin",
+            "version": "1.0.0",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": ["ui_theme"],
+            "theme": {
+                "mode": "dark",
+                "window_bg": "#111317"
+            },
+            "presets": [{ "id": "manifest-mode", "name": "Manifest Mode" }]
+        });
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    let pkg_path = dir.join("dyn-preset.irisplugin");
+    std::fs::write(&pkg_path, &bytes).unwrap();
+    let _ = win1.review_plugin_package(pkg_path);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !win1.plugins().has_host_consent() && Instant::now() < deadline {
+        let _ = win1.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = win1.approve_host_consent();
+    while !win1.plugins().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
+        let _ = win1.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        win1.plugins().is_synced("vendor.dyn-preset"),
+        "Window 1 must sync vendor.dyn-preset"
+    );
+
+    // Simulate an active dynamic plugin preset (`HostCommand::SetPresets` not in manifest)
+    // and active plugin theme on Window 1.
+    win1.workbench.settings.active_preset = "plugin:vendor.dyn-preset/runtime-only".into();
+    win1.workbench.settings.theme_id = "plugin:vendor.dyn-preset".into();
+
+    // 2. Window 2 opens before polling `attach_window` replay: shared Catalog already lists
+    //    `vendor.dyn-preset` as Ready, but `is_synced` is still false.
+    let mut win2 = build_win(win1.clone_workbench_for_secondary_window().workbench);
+    assert!(win2.plugins().window().is_connected());
+    assert!(
+        win2.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.dyn-preset" && p.status == PluginStatus::Ready),
+        "shared Catalog already reports vendor.dyn-preset as Ready on Window 2"
+    );
+    assert!(!win2.plugins().is_synced("vendor.dyn-preset"));
+    assert!(
+        win2.plugins()
+            .is_plugin_attaching_or_loading("vendor.dyn-preset")
+    );
+    assert!(
+        win2.reconcile_plugin_presets(Some((1280., 800.)), Instant::now())
+            .is_none(),
+        "attaching Window 2 must NOT downgrade Window 1's active dynamic plugin preset"
+    );
+    assert_eq!(
+        win2.settings().active_preset,
+        "plugin:vendor.dyn-preset/runtime-only"
+    );
+    assert!(
+        !settings_file.exists(),
+        "attaching Window 2 must not overwrite settings.conf with default preset"
+    );
+
+    // 3. Fill remaining plugin window slots (Windows 3 & 4), then open Window 5 (native-only
+    //    overflow where `!is_connected()`).
+    let win3 = build_win(win1.clone_workbench_for_secondary_window().workbench);
+    let win4 = build_win(win1.clone_workbench_for_secondary_window().workbench);
+    let mut win5 = build_win(win1.clone_workbench_for_secondary_window().workbench);
+    assert!(win3.plugins().window().is_connected());
+    assert!(win4.plugins().window().is_connected());
+    assert!(
+        !win5.plugins().window().is_connected(),
+        "5th concurrent window must degrade to disconnected native-only"
+    );
+    assert!(
+        win5.reconcile_plugin_presets(Some((1280., 800.)), Instant::now())
+            .is_none(),
+        "disconnected 5th window must NEVER downgrade sibling windows' active plugin preset"
+    );
+    assert_eq!(
+        win5.settings().active_preset,
+        "plugin:vendor.dyn-preset/runtime-only"
+    );
+
+    // 4. Once Window 2 finishes syncing `vendor.dyn-preset` (and `runtime-only` genuinely does
+    //    not exist in its replayed slots), `reconcile_plugin_presets` DOES fall back to default.
+    while !win2.plugins().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
+        let _ = win2.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(win2.plugins().is_synced("vendor.dyn-preset"));
+    assert!(
+        !win2
+            .plugins()
+            .is_plugin_attaching_or_loading("vendor.dyn-preset")
+    );
+    let fallback = win2
+        .reconcile_plugin_presets(Some((1280., 800.)), Instant::now())
+        .expect("synced window must fall back when active plugin preset genuinely vanished");
+    assert_eq!(fallback.active_preset_id, "default");
+
+    win5.shutdown_plugins();
+    win4.shutdown_plugins();
+    win3.shutdown_plugins();
+    win2.shutdown_plugins();
+    win1.shutdown_plugins();
+    host.shutdown();
+}

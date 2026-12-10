@@ -191,15 +191,18 @@ impl Worker {
                 let access = control.window_access(window).ok();
                 let installation_id = control.installed().installation_id.clone();
                 let replay = state.global_updates.clone();
+                // Enqueue replayed global UI updates (`SetTheme`, `SetPresets`, etc.) BEFORE
+                // publishing `ready`, so any `WindowSession::poll()` observing `ready` is
+                // guaranteed to drain all replayed commands in the same poll cycle.
+                for commands in replay {
+                    let _ = inbox.push(Notice::Commands(commands));
+                }
                 {
                     let mut inbox_state = inbox.lock();
                     if let Some(access) = access {
                         inbox_state.access.insert(access.owner.clone(), access);
                     }
                     inbox_state.ready.insert(installation_id);
-                }
-                for commands in replay {
-                    let _ = inbox.push(Notice::Commands(commands));
                 }
                 inbox.notify();
             }

@@ -290,6 +290,27 @@ impl PluginController {
         self.window.is_ready(plugin_id)
     }
 
+    /// Returns `true` only after this window has polled and synced `plugin_id`'s
+    /// attached state (including replayed global `SetTheme` / `SetPresets` commands).
+    pub fn is_synced(&self, plugin_id: &str) -> bool {
+        self.window.is_synced(plugin_id)
+    }
+
+    /// Returns `true` when `plugin_id` is enabled in the catalog and still loading or
+    /// awaiting this window's initial `attach_window` replay.
+    pub fn is_plugin_attaching_or_loading(&self, plugin_id: &str) -> bool {
+        self.list().iter().any(|p| {
+            p.id == plugin_id
+                && p.enabled
+                && (matches!(
+                    p.status,
+                    iris_plugin_host::PluginStatus::Dormant
+                        | iris_plugin_host::PluginStatus::Loading
+                ) || (p.status == iris_plugin_host::PluginStatus::Ready
+                    && !self.window.is_synced(plugin_id)))
+        })
+    }
+
     pub fn generation(&self) -> Generation {
         self.window.generation()
     }

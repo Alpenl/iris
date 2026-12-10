@@ -105,6 +105,13 @@ impl WindowSession {
         self.client.is_ready(plugin)
     }
 
+    /// Returns `true` only after this window has polled at least once and observed
+    /// `plugin` as attached + ready (meaning any replayed global commands such as
+    /// `SetTheme` / `SetPresets` have already been applied to this window's slots).
+    pub fn is_synced(&self, plugin: &str) -> bool {
+        self.catalog_synced && self.enabled(plugin)
+    }
+
     pub fn generation(&self) -> Generation {
         self.client.generation()
     }

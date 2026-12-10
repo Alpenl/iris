@@ -624,16 +624,17 @@ fn refresh_from_disk_merges_sibling_window_updates_without_losing_local_edits() 
     assert!(win_b.remember(&media_b, 17.5, 180.0, false));
 
     // Window B refreshes from disk after receiving a sibling store-sync notification.
+    // Because Window B had dirty local edits, `refresh_from_disk()` merges and commits
+    // them atomically under `records.lock`, clearing `dirty` while preserving both
+    // Window A's disk updates and Window B's local edits.
     win_b.refresh_from_disk();
     assert!(win_b.is_favorite(&media_a));
     assert_eq!(win_b.resume(&media_a), 42.0);
     assert!(win_b.recent().contains(&media_a));
-    // Window B's unsaved local edit on `media_b` must survive the refresh!
     assert_eq!(win_b.resume(&media_b), 17.5);
-    assert!(win_b.is_dirty());
+    assert!(!win_b.is_dirty());
 
-    // Flushing Window B preserves BOTH Window A's favorite/progress and Window B's progress.
-    win_b.save();
+    // Disk immediately contains BOTH Window A's favorite/progress and Window B's progress.
     let final_disk = Store::load_from_dir(dir.path());
     assert!(final_disk.is_favorite(&media_a));
     assert_eq!(final_disk.resume(&media_a), 42.0);

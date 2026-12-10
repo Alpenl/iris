@@ -481,7 +481,7 @@ impl<S: SessionPort> AppModel<S> {
                     || (wanted_enabled && p.status == PluginStatus::Disabled)
                     || ((p.enabled || wanted_enabled)
                         && p.status == PluginStatus::Ready
-                        && !self.plugins.is_ready(src_pid)))
+                        && !self.plugins.is_synced(src_pid)))
         })
     }
 
@@ -493,6 +493,12 @@ impl<S: SessionPort> AppModel<S> {
         window_size: Option<(f32, f32)>,
         now: Instant,
     ) -> Option<PresetSwitchOutcome> {
+        // Native-only overflow windows (5th+ concurrent window beyond `MAX_PLUGIN_WINDOWS`)
+        // have no connected plugin session and must never downgrade active plugin presets
+        // or clear deferred plugin navigation on behalf of sibling windows.
+        if !self.plugins.window().is_connected() {
+            return None;
+        }
         // 0. Deferred `open_source` from a cold-startup custom preset awaiting plugin discovery.
         if let Some((src_pid, src_id)) = self.workbench.pending_startup_open_source.clone() {
             let source_ready = self
@@ -547,15 +553,10 @@ impl<S: SessionPort> AppModel<S> {
                 ));
             }
             if let Some((owner_pid, _)) = parse_plugin_preset_id(&wanted) {
-                let still_loading = self.plugins.list().iter().any(|p| {
-                    p.id == owner_pid
-                        && p.enabled
-                        && matches!(p.status, PluginStatus::Dormant | PluginStatus::Loading)
-                });
-                if still_loading {
+                if self.plugins.is_plugin_attaching_or_loading(owner_pid) {
                     return None;
                 }
-                // Plugin is missing, disabled, failed, or ready without declaring `wanted`.
+                // Plugin is missing, disabled, failed, or synced without declaring `wanted`.
                 self.workbench.pending_startup_preset = None;
                 return self.switch_preset("default", window_size, now);
             }
@@ -567,15 +568,9 @@ impl<S: SessionPort> AppModel<S> {
         let active_id = self.workbench.settings.active_preset.clone();
         if let Some((owner_pid, _)) = parse_plugin_preset_id(&active_id)
             && self.find_preset(&active_id).is_none()
+            && !self.plugins.is_plugin_attaching_or_loading(owner_pid)
         {
-            let still_loading = self.plugins.list().iter().any(|p| {
-                p.id == owner_pid
-                    && p.enabled
-                    && matches!(p.status, PluginStatus::Dormant | PluginStatus::Loading)
-            });
-            if !still_loading {
-                return self.switch_preset("default", window_size, now);
-            }
+            return self.switch_preset("default", window_size, now);
         }
         None
     }

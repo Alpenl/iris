@@ -30,6 +30,22 @@ impl WindowShell {
         self.chrome.cached_shell_config =
             EffectiveShellConfig::resolve(self.settings().chrome_style, plugin_theme.as_ref())
                 .with_fit_window_to_video(self.settings().fit_window_to_video);
+        // Never let a newly opening secondary window (before plugin replay) or a disconnected
+        // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
+        // with a Graphite fallback.
+        let preserve_peer_plugin_theme = plugin_theme.is_none()
+            && theme_id.starts_with("plugin:")
+            && WindowManager::has_other_windows(self.window_id, cx)
+            && (!self.plugins().window().is_connected()
+                || theme_id
+                    .strip_prefix("plugin:")
+                    .is_some_and(|pid| self.plugins().is_plugin_attaching_or_loading(pid)));
+        if preserve_peer_plugin_theme {
+            if self.chrome.startup_synced {
+                self.sync_shell_transitions(cx);
+            }
+            return;
+        }
         let _ = crate::assets::set_theme_icon_overrides(plugin_theme.as_ref().map(|p| &p.icons));
         let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme.as_ref(), scale);
         let fonts = ThemeFonts::resolve(
