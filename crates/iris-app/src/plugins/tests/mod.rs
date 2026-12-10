@@ -579,7 +579,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     assert!(rig.ctrl.can_step_playlist(Some(&target_uri), 1));
 
     // Step playlist forward (`ep1` -> `ep2`).
-    let step_out = rig
+    let step_out = match rig
         .ctrl
         .step_playlist(
             PluginContext {
@@ -594,7 +594,11 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             false,
             Instant::now(),
         )
-        .expect("step playlist");
+        .expect("step playlist")
+    {
+        super::PluginPlaylistStep::Outcome(out) => out,
+        other => panic!("expected Outcome(resolve ep2), got {other:?}"),
+    };
     assert!(
         step_out
             .effects
@@ -612,7 +616,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
 
     // Non-wrapping step past end of playlist emits end-of-playlist toast without resolving.
     let ep2_uri = rig.player.uri.clone();
-    let end_out = rig
+    let end_out = match rig
         .ctrl
         .step_playlist(
             PluginContext {
@@ -627,14 +631,18 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             false,
             Instant::now(),
         )
-        .unwrap();
+        .unwrap()
+    {
+        super::PluginPlaylistStep::Outcome(out) => out,
+        other => panic!("expected Outcome(end toast), got {other:?}"),
+    };
     assert!(end_out.effects.iter().any(|e| matches!(
         e,
         PluginSideEffect::ShowToast { message, .. } if message.contains("已播完插件播放列表")
     )));
 
     // Wrapping step (`RepeatAll`) at end of 2-item playlist wraps back to `ep1`.
-    let wrap_out = rig
+    let wrap_out = match rig
         .ctrl
         .step_playlist(
             PluginContext {
@@ -649,7 +657,11 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             false,
             Instant::now(),
         )
-        .expect("wrapping step playlist");
+        .expect("wrapping step playlist")
+    {
+        super::PluginPlaylistStep::Outcome(out) => out,
+        other => panic!("expected Outcome(wrap ep1), got {other:?}"),
+    };
     assert!(
         wrap_out
             .effects
@@ -662,7 +674,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
 
     // Shuffle-repeat step (`wrap = true, shuffle = true`) on 2-item playlist avoids immediate
     // back-to-back repeat (`ep1` -> `ep2` -> `ep1`).
-    let shuf_out = rig
+    let shuf_out = match rig
         .ctrl
         .step_playlist(
             PluginContext {
@@ -677,7 +689,11 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             true,
             Instant::now(),
         )
-        .expect("shuffle step playlist");
+        .expect("shuffle step playlist")
+    {
+        super::PluginPlaylistStep::Outcome(out) => out,
+        other => panic!("expected Outcome(shuffle ep2), got {other:?}"),
+    };
     assert!(
         shuf_out
             .effects
@@ -687,7 +703,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         let _ = rig.poll(Instant::now());
         rig.player.uri == ep2_uri
     });
-    let shuf_wrap_out = rig
+    let shuf_wrap_out = match rig
         .ctrl
         .step_playlist(
             PluginContext {
@@ -702,7 +718,11 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             true,
             Instant::now(),
         )
-        .expect("shuffle wrap step playlist");
+        .expect("shuffle wrap step playlist")
+    {
+        super::PluginPlaylistStep::Outcome(out) => out,
+        other => panic!("expected Outcome(shuffle wrap ep1), got {other:?}"),
+    };
     assert!(
         shuf_wrap_out
             .effects
@@ -712,6 +732,61 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         let _ = rig.poll(Instant::now());
         rig.player.uri == Some(target_uri.clone())
     });
+
+    // Single-item plugin playlist (`len == 1`) under RepeatAll / Shuffle replays in place
+    // (`ReplayCurrent`) without calling `resolve_entry` or tearing down the active stream.
+    rig.ctrl.stream.playlist.truncate(1);
+    rig.ctrl.stream.playlist_shuffle_plan.clear();
+    assert!(!rig.ctrl.can_step_playlist(Some(&target_uri), 1));
+    for shuffle in [false, true] {
+        assert!(matches!(
+            rig.ctrl.step_playlist(
+                PluginContext {
+                    player: &mut rig.player,
+                    store: &mut rig.store,
+                    settings: &rig.settings,
+                    active_source: &mut rig.active_source,
+                },
+                Some(&target_uri),
+                1,
+                true,
+                shuffle,
+                Instant::now(),
+            ),
+            Some(super::PluginPlaylistStep::ReplayCurrent)
+        ));
+        assert!(!rig.ctrl.has_pending_resolve());
+    }
+    let solo_end = match rig
+        .ctrl
+        .step_playlist(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+            },
+            Some(&target_uri),
+            1,
+            false,
+            false,
+            Instant::now(),
+        )
+        .expect("single-item non-wrapping end")
+    {
+        super::PluginPlaylistStep::Outcome(out) => out,
+        other => panic!("expected Outcome(end toast) for solo playlist, got {other:?}"),
+    };
+    assert!(
+        !solo_end
+            .effects
+            .contains(&PluginSideEffect::MediaResolveStarted)
+    );
+    assert!(solo_end.effects.iter().any(|e| matches!(
+        e,
+        PluginSideEffect::ShowToast { message, .. } if message.contains("已播完插件播放列表")
+    )));
+    assert!(!rig.ctrl.has_pending_resolve());
 
     // Seed `last_state_snapshot` before disabling the streaming plugin.
     let _ = rig.ctrl.broadcast_state_changed(

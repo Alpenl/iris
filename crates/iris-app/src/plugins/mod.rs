@@ -39,6 +39,7 @@ use iris_plugin_host::{
     WindowSession,
 };
 
+pub use commands::PluginPlaylistStep;
 pub use consent::REVIEW_EXPIRY;
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,

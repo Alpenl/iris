@@ -1243,29 +1243,38 @@ fn on_eof_loop_file_property_and_optimistic_set_loop_across_all_five_modes() {
     );
     assert!(!machine.state.loop_file);
 
-    // `Command::SetLoop` updates `state.loop_file` optimistically alongside emitting the mpv op.
+    // Live streams force `loop-file=no` even if `Command::SetLoop(true)` is issued.
+    let live_ops = machine
+        .reduce_pure_command(&Command::SetLoop(true))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.loop_file);
+    assert_eq!(
+        live_ops,
+        vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]
+    );
+
+    // Switching back to a non-live file allows `Command::SetLoop` to update `state.loop_file`
+    // optimistically alongside emitting `MpvOp::cmd_async`.
+    machine.on_eof = OnEof::Pause;
+    let _ = machine.begin_load(
+        3,
+        identity("file:///clip2.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(!machine.state.loop_file);
     let ops = machine
         .reduce_pure_command(&Command::SetLoop(true))
         .unwrap()
         .unwrap();
     assert!(machine.state.loop_file);
-    assert_eq!(
-        ops,
-        vec![MpvOp::SetPropertyString {
-            name: "loop-file".into(),
-            value: "inf".into(),
-        }]
-    );
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "inf"])]);
     let ops = machine
         .reduce_pure_command(&Command::SetLoop(false))
         .unwrap()
         .unwrap();
     assert!(!machine.state.loop_file);
-    assert_eq!(
-        ops,
-        vec![MpvOp::SetPropertyString {
-            name: "loop-file".into(),
-            value: "no".into(),
-        }]
-    );
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]);
 }

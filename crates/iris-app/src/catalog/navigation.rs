@@ -16,8 +16,8 @@ use iris_core::settings::Settings;
 
 use super::CatalogController;
 use crate::plugins::{
-    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SessionPort,
-    remote_search_query,
+    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
+    SessionPort, remote_search_query,
 };
 
 /// Resolved target action when opening a [`PinnedBookmark`].
@@ -569,8 +569,11 @@ impl CatalogController {
             };
             plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
         });
-        if let Some(out) = playlist_step {
-            return StepAction::PluginPlaylist(out);
+        if let Some(step) = playlist_step {
+            return match step {
+                PluginPlaylistStep::Outcome(out) => StepAction::PluginPlaylist(out),
+                PluginPlaylistStep::ReplayCurrent => StepAction::ReplayCurrent,
+            };
         }
 
         let len = self.playable_indices.len();

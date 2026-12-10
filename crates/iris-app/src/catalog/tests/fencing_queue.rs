@@ -602,7 +602,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         }],
     })
     .unwrap();
-    let make_resolve = |entry_id: &str| {
+    let make_resolve = |entry_id: &str, playlist: Vec<PlaylistEntry>| {
         serde_json::to_string(&Reply::Ok {
             ok: vec![HostCommand::ResolveStream {
                 request_id: Id(999_999_991),
@@ -627,24 +627,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                         audio_tracks: Vec::new(),
                         subtitles: Vec::new(),
                     },
-                    playlist: vec![
-                        PlaylistEntry {
-                            source_id: "feed".into(),
-                            entry_id: "ep1".into(),
-                            title: "EP1".into(),
-                            kind: None,
-                            duration: None,
-                            subtitle: None,
-                        },
-                        PlaylistEntry {
-                            source_id: "feed".into(),
-                            entry_id: "ep2".into(),
-                            title: "EP2".into(),
-                            kind: None,
-                            duration: None,
-                            subtitle: None,
-                        },
-                    ],
+                    playlist,
                     start_position_secs: None,
                     chapters: Vec::new(),
                     heat: Vec::new(),
@@ -656,14 +639,42 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         .replace("999999991", "{{REQ}}")
         .replace("999999992", "{{GRANT}}")
     };
-    let resolve_ep1 = make_resolve("ep1");
-    let resolve_ep2 = make_resolve("ep2");
+    let two_ep_playlist = vec![
+        PlaylistEntry {
+            source_id: "feed".into(),
+            entry_id: "ep1".into(),
+            title: "EP1".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
+        },
+        PlaylistEntry {
+            source_id: "feed".into(),
+            entry_id: "ep2".into(),
+            title: "EP2".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
+        },
+    ];
+    let solo_playlist = vec![PlaylistEntry {
+        source_id: "feed".into(),
+        entry_id: "ep9".into(),
+        title: "Solo".into(),
+        kind: None,
+        duration: None,
+        subtitle: None,
+    }];
+    let resolve_ep1 = make_resolve("ep1", two_ep_playlist.clone());
+    let resolve_ep2 = make_resolve("ep2", two_ep_playlist);
+    let resolve_solo = make_resolve("ep9", solo_playlist);
     let resolve_wat = build_routed_wat(
         &[
             (b"w_opened", &init_feed),
             (b"auth_org", &req_origin),
             (b"id\":\"ep1", &resolve_ep1),
             (b"id\":\"ep2", &resolve_ep2),
+            (b"id\":\"ep9", &resolve_solo),
         ],
         r#"{"ok":[]}"#,
     );
@@ -773,6 +784,73 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         ),
         StepAction::PluginPlaylist(_)
     ));
+
+    // Single-item plugin playlist (`len == 1`) maps to `StepAction::ReplayCurrent` on RepeatAll
+    // and Shuffle without re-resolving or falling through to the unrelated local folder.
+    let plugins = &mut rig.plugins;
+    let player = &mut rig.player;
+    let settings = &rig.settings;
+    let _ = rig.catalog.with_plugin_parts(|store, active_source| {
+        plugins.resolve_entry(
+            PluginContext {
+                player,
+                store,
+                settings,
+                active_source,
+            },
+            "demo.playlist",
+            "feed",
+            "ep9",
+            Some("Solo".into()),
+            None,
+            Instant::now(),
+        )
+    });
+    wait_until("single-item playlist committed on resolve", || {
+        let _ = rig.poll(Instant::now());
+        rig.plugins.playlist().len() == 1 && !rig.plugins.has_pending_resolve()
+    });
+    let solo_uri = MediaUri::Plugin {
+        plugin_id: "demo.playlist".into(),
+        source_id: "feed".into(),
+        entry_id: "ep9".into(),
+    };
+    assert!(!rig.plugins.can_step_playlist(Some(&solo_uri), 1));
+    for shuffle in [false, true] {
+        assert!(matches!(
+            rig.catalog.step(
+                &mut rig.plugins,
+                &mut rig.player,
+                &rig.settings,
+                Some(&solo_uri),
+                1,
+                true,
+                shuffle,
+                Instant::now(),
+            ),
+            StepAction::ReplayCurrent
+        ));
+        assert!(!rig.plugins.has_pending_resolve());
+    }
+    match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&solo_uri),
+        1,
+        false,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::PluginPlaylist(out) => {
+            assert!(
+                !out.effects
+                    .contains(&crate::PluginSideEffect::MediaResolveStarted)
+            );
+            assert!(!rig.plugins.has_pending_resolve());
+        }
+        other => panic!("expected end-of-playlist outcome for solo plugin playlist, got {other:?}"),
+    }
 }
 
 #[test]
