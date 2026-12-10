@@ -55,11 +55,23 @@ pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-pub(in crate::ui) const fn on_eof_options(loc: UiLocale) -> [(&'static str, OnEof); 3] {
+pub(in crate::ui) const fn on_eof_label(loc: UiLocale, mode: OnEof) -> &'static str {
+    match mode {
+        OnEof::Pause => loc.pick("播完暂停", "Pause at End"),
+        OnEof::Next => loc.pick("顺序连播", "Play Next"),
+        OnEof::RepeatAll => loc.pick("列表循环", "Repeat All"),
+        OnEof::Loop => loc.pick("单曲循环", "Repeat One"),
+        OnEof::Shuffle => loc.pick("随机循环", "Shuffle"),
+    }
+}
+
+pub(in crate::ui) const fn on_eof_options(loc: UiLocale) -> [(&'static str, OnEof); 5] {
     [
-        (loc.pick("停在末帧", "Pause at End"), OnEof::Pause),
-        (loc.pick("播放下一项", "Play Next"), OnEof::Next),
-        (loc.pick("单曲循环", "Loop"), OnEof::Loop),
+        (on_eof_label(loc, OnEof::Pause), OnEof::Pause),
+        (on_eof_label(loc, OnEof::Next), OnEof::Next),
+        (on_eof_label(loc, OnEof::RepeatAll), OnEof::RepeatAll),
+        (on_eof_label(loc, OnEof::Loop), OnEof::Loop),
+        (on_eof_label(loc, OnEof::Shuffle), OnEof::Shuffle),
     ]
 }
 
@@ -166,8 +178,8 @@ pub(in crate::ui) const fn on_eof_copy(loc: UiLocale) -> (&'static str, &'static
     (
         loc.pick("播完后行为", "End-of-File Action"),
         loc.pick(
-            "视频播放到片尾时的动作",
-            "Action when video reaches the end",
+            "视频或音频播放到结尾时的循环与连播行为",
+            "Loop and auto-next behavior when media reaches the end",
         ),
     )
 }

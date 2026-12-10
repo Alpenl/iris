@@ -19,7 +19,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
-use iris_core::settings::Settings;
+use iris_core::settings::{OnEof, Settings};
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 use iris_updater::{UpdaterEvent, UpdaterState};
 
@@ -55,6 +55,8 @@ pub struct AppModel<S = Session> {
     pub(crate) updater: UpdaterController,
     pub(crate) system_locale_tag: Option<String>,
     pub(crate) active_locale: UiLocale,
+    pub(crate) last_non_loop_on_eof: OnEof,
+    pub(crate) queue_stop_after_current: bool,
 }
 
 impl AppModel<Session> {
@@ -152,6 +154,11 @@ impl<S> AppModel<S> {
         plugins: PluginController,
         workbench: WorkbenchController,
     ) -> Self {
+        let last_non_loop_on_eof = if workbench.settings.on_eof.is_loop_file() {
+            OnEof::Pause
+        } else {
+            workbench.settings.on_eof
+        };
         Self {
             playback,
             catalog,
@@ -160,6 +167,8 @@ impl<S> AppModel<S> {
             updater: UpdaterController::disabled(),
             system_locale_tag: None,
             active_locale: UiLocale::default(),
+            last_non_loop_on_eof,
+            queue_stop_after_current: false,
         }
     }
 
@@ -503,6 +512,7 @@ impl<S: SessionPort> AppModel<S> {
         let always_on_top = self.workbench.settings.always_on_top;
         let sidebar_open = self.workbench.settings.directory_open;
         let sidebar_mode = self.catalog.sidebar_mode();
+        let effective_on_eof = self.effective_playback_mode();
         let meta = self.plugins.workspace_meta_mut();
         update_string_in_place(&mut meta.locale, locale);
         update_string_in_place(&mut meta.theme_mode, theme_mode);
@@ -510,6 +520,7 @@ impl<S: SessionPort> AppModel<S> {
         meta.always_on_top = always_on_top;
         meta.sidebar_open = sidebar_open;
         meta.sidebar_mode = sidebar_mode;
+        meta.on_eof = effective_on_eof;
     }
 
     pub(super) fn sync_plugin_queue_fields(&mut self) {

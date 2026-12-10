@@ -15,19 +15,21 @@ use iris_core::catalog::QueueItem;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::settings::{Side, SidebarRowDensity};
+use iris_core::settings::{OnEof, Side, SidebarRowDensity};
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
-    RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop,
-    TogglePause,
+    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, OpenCommandPalette, OpenFile,
+    OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
+    ToggleInfo, ToggleLoop, TogglePause,
 };
+use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
 use super::state::{BuiltinDialog, PopoverKind};
+use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
@@ -55,6 +57,7 @@ pub(super) struct ContextMenu {
 #[derive(Clone, Debug)]
 enum ContextAction {
     TogglePause,
+    CyclePlaybackMode,
     ToggleLoop,
     CycleAbLoop,
     ClearAbLoop,
@@ -434,19 +437,32 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
             false,
             ContextAction::TogglePause,
         ));
-        out.push(ContextEntry::item(
-            "cm-vp-loop",
-            Some(Icon::Repeat),
-            if st.loop_file {
-                loc.pick("取消单曲循环", "Disable Loop")
-            } else {
-                loc.pick("开启单曲循环", "Enable Loop")
-            },
-            m.key_hint("toggle_loop"),
-            st.loop_file,
-            ContextAction::ToggleLoop,
-        ));
         if !st.is_live {
+            let mode = m.app.effective_playback_mode();
+            out.push(ContextEntry::item(
+                "cm-vp-playback-mode",
+                Some(playback_mode_icon(mode)),
+                format!(
+                    "{} · {}",
+                    loc.pick("播放模式", "Playback Mode"),
+                    on_eof_label(loc, mode),
+                ),
+                m.key_hint("cycle_playback_mode"),
+                mode != OnEof::Pause,
+                ContextAction::CyclePlaybackMode,
+            ));
+            out.push(ContextEntry::item(
+                "cm-vp-loop",
+                Some(Icon::RepeatOne),
+                if mode == OnEof::Loop {
+                    loc.pick("取消单曲循环", "Disable Repeat One")
+                } else {
+                    loc.pick("开启单曲循环", "Enable Repeat One")
+                },
+                m.key_hint("toggle_loop"),
+                mode == OnEof::Loop,
+                ContextAction::ToggleLoop,
+            ));
             out.push(ContextEntry::item(
                 "cm-vp-ab",
                 Some(Icon::Repeat),
@@ -920,6 +936,10 @@ impl WindowShell {
             ContextAction::TogglePause => {
                 self.notify_ui(cx);
                 self.toggle_pause(&TogglePause, w, cx);
+            }
+            ContextAction::CyclePlaybackMode => {
+                self.notify_ui(cx);
+                self.cycle_playback_mode(&CyclePlaybackMode, w, cx);
             }
             ContextAction::ToggleLoop => {
                 self.notify_ui(cx);

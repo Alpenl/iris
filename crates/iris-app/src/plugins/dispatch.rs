@@ -741,9 +741,21 @@ impl PluginController {
                         ctx.player.set_private_identity(private);
                         self.stream.scoped_released = false;
                         self.stream.stream_plugin = Some(pid.clone());
+                        let same_playlist =
+                            self.stream
+                                .playlist_binding
+                                .as_ref()
+                                .is_some_and(|b| b.installed.plugin_id == *pid)
+                                && self.stream.playlist.len() == playlist.len()
+                                && self.stream.playlist.iter().zip(playlist.iter()).all(
+                                    |(a, b)| a.source_id == b.source_id && a.entry_id == b.entry_id,
+                                );
                         self.stream.playlist_current = playlist_current;
                         self.stream.playlist = playlist;
                         self.stream.playlist_binding = Some(binding.clone());
+                        if !same_playlist {
+                            self.stream.playlist_shuffle_plan.clear();
+                        }
                         self.stream.clear_resolved_timeline();
                         if has_resolved_chapters {
                             out.domain.timeline_changed = true;
@@ -1026,6 +1038,7 @@ fn snapshot_matches_live_state<P: SessionPort>(
         ab_end,
         chapters,
         loop_file,
+        on_eof,
         aspect,
         rotation,
         hflip,
@@ -1098,6 +1111,7 @@ fn snapshot_matches_live_state<P: SessionPort>(
         || theme_mode.as_deref()
             != (!meta.theme_mode.is_empty()).then_some(meta.theme_mode.as_str())
         || queue_order.as_deref() != Some(queue_order_wire_name(meta.queue_order))
+        || on_eof.as_deref() != Some(meta.on_eof.wire_name())
     {
         return false;
     }
@@ -1189,6 +1203,7 @@ pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &Playbac
         ab_end,
         chapters,
         loop_file,
+        on_eof,
         aspect,
         rotation,
         hflip,
@@ -1237,6 +1252,7 @@ pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &Playbac
         || *ab_end != next.ab_end
         || *chapters != next.chapters
         || *loop_file != next.loop_file
+        || *on_eof != next.on_eof
         || *aspect != next.aspect
         || *rotation != next.rotation
         || *hflip != next.hflip

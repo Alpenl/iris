@@ -1431,4 +1431,64 @@ mod tests {
         assert_eq!(settings.theme_id, "plugin:my-daily-theme");
         assert_eq!(settings.seek_step, 5.0);
     }
+
+    #[test]
+    fn preset_playback_on_eof_supports_repeat_all_and_shuffle_with_baseline_isolation() {
+        let dir = TestDir::new("presets-on-eof-modes");
+        let presets_path = dir.join("presets.json");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings {
+            on_eof: OnEof::Next,
+            ..Settings::default()
+        };
+        settings.save_to(&settings_path).unwrap();
+
+        let mut mgr = PresetManager::load_from(&presets_path);
+        for (id, mode) in [
+            ("binge-repeat", OnEof::RepeatAll),
+            ("music-shuffle", OnEof::Shuffle),
+        ] {
+            mgr.save_custom(WorkspacePreset {
+                id: id.into(),
+                name: id.into(),
+                description: String::new(),
+                origin: PresetOrigin::Custom,
+                layout: None,
+                playback: Some(PlaybackPatch {
+                    on_eof: Some(mode),
+                    ..Default::default()
+                }),
+                plugins: None,
+                open_source: None,
+            })
+            .unwrap();
+        }
+        let reloaded = PresetManager::load_from(&presets_path);
+        assert_eq!(
+            reloaded
+                .get("binge-repeat")
+                .and_then(|p| p.playback.as_ref())
+                .and_then(|pb| pb.on_eof),
+            Some(OnEof::RepeatAll)
+        );
+        assert_eq!(
+            reloaded
+                .get("music-shuffle")
+                .and_then(|p| p.playback.as_ref())
+                .and_then(|pb| pb.on_eof),
+            Some(OnEof::Shuffle)
+        );
+
+        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        rt.switch_to_preset(
+            "music-shuffle",
+            reloaded.get("music-shuffle"),
+            &mut settings,
+            PresetLayout::default(),
+        );
+        assert_eq!(settings.on_eof, OnEof::Shuffle);
+        rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
+        assert_eq!(settings.on_eof, OnEof::Next);
+        assert_eq!(Settings::load_from(&settings_path).on_eof, OnEof::Next);
+    }
 }

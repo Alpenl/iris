@@ -216,6 +216,9 @@ impl<S: SessionPort> AppModel<S> {
 
         // 4. Push updated playback settings, speed, and aspect onto the live playback session.
         let active_settings = self.workbench.settings.clone();
+        if !active_settings.on_eof.is_loop_file() {
+            self.last_non_loop_on_eof = active_settings.on_eof;
+        }
         self.playback.session_mut().apply_settings(&active_settings);
         if let Some(speed) = step.transition.speed
             && let Err(err) = self

@@ -23,7 +23,9 @@ const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
 impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let report = self.app.process_session_updates(batch, now);
+        let report = self
+            .app
+            .process_session_updates(batch, self.chrome.scrub.seeking, now);
         let changes = report.changes;
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
@@ -161,20 +163,17 @@ impl WindowShell {
         }
 
         if report.eof_outcome != EofOutcome::None {
+            self.save_progress_sync();
             let eof_out = self.app.broadcast_plugin_media_ended(now);
             self.apply_plugin_outcome(eof_out, None, cx);
             cx.defer(WindowManager::maybe_flush_deferred_github_updates);
         }
 
-        match report.eof_outcome {
-            EofOutcome::None => {}
-            EofOutcome::SaveAndStepNext => {
-                self.save_progress_sync();
-                self.step(1, false, cx);
-            }
-            EofOutcome::SaveAndSettle => {
-                self.save_progress_sync();
-            }
+        if let EofOutcome::SaveAndStepNext { wrap, shuffle } = report.eof_outcome
+            && !self.media_load_pending()
+            && self.playback_view().state().ended
+        {
+            self.step_with_mode(1, wrap, shuffle, cx);
         }
 
         for osd in report.osd_messages {

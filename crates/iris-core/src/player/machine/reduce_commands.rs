@@ -413,15 +413,15 @@ impl PlayerMachine {
                 self.state.audio_eq_preset = *preset;
                 Some(Ok(vec![MpvOp::cmd_async(&["set", "af", preset.mpv_af()])]))
             }
-            Command::SetLoop(enable) => Some(Ok(vec![MpvOp::cmd_async(&[
-                "set",
-                "loop-file",
-                if *enable && !self.state.is_live {
-                    "inf"
-                } else {
-                    "no"
-                },
-            ])])),
+            Command::SetLoop(enable) => {
+                let effective = *enable && !self.state.is_live;
+                self.state.loop_file = effective;
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "loop-file",
+                    if effective { "inf" } else { "no" },
+                ])]))
+            }
             Command::SetAspect(mode) => {
                 self.state.aspect = *mode;
                 let (aspect_str, panscan) = match mode {

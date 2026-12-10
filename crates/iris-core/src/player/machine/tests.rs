@@ -1209,3 +1209,72 @@ fn coalesce_updates_preserves_order_barriers_and_distinct_entry_ids() {
     assert!(matches!(out[3].event, SessionEvent::Paused(true)));
     assert!(matches!(out[4].event, SessionEvent::Position(p) if p == 4.0));
 }
+
+#[test]
+fn on_eof_loop_file_property_and_optimistic_set_loop_across_all_five_modes() {
+    use crate::settings::OnEof;
+
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    for mode in OnEof::ALL {
+        machine.on_eof = mode;
+        assert_eq!(
+            machine.loop_value(false),
+            if mode == OnEof::Loop { "inf" } else { "no" }
+        );
+        assert_eq!(machine.loop_value(true), "no");
+    }
+
+    // `begin_load` syncs `state.loop_file` from `on_eof` for non-live streams and disables for live.
+    machine.on_eof = OnEof::Loop;
+    let _ = machine.begin_load(
+        1,
+        identity("file:///clip.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(machine.state.loop_file);
+    let _ = machine.begin_load(
+        2,
+        identity("https://live.example.com/stream.m3u8", Kind::Video),
+        true,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(!machine.state.loop_file);
+
+    // Live streams force `loop-file=no` even if `Command::SetLoop(true)` is issued.
+    let live_ops = machine
+        .reduce_pure_command(&Command::SetLoop(true))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.loop_file);
+    assert_eq!(
+        live_ops,
+        vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]
+    );
+
+    // Switching back to a non-live file allows `Command::SetLoop` to update `state.loop_file`
+    // optimistically alongside emitting `MpvOp::cmd_async`.
+    machine.on_eof = OnEof::Pause;
+    let _ = machine.begin_load(
+        3,
+        identity("file:///clip2.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(!machine.state.loop_file);
+    let ops = machine
+        .reduce_pure_command(&Command::SetLoop(true))
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.loop_file);
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "inf"])]);
+    let ops = machine
+        .reduce_pure_command(&Command::SetLoop(false))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.loop_file);
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]);
+}

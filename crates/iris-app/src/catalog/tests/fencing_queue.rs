@@ -454,6 +454,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         Some(&plugin_uri),
         1,
         false,
+        false,
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri, title } => {
@@ -468,6 +469,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &rig.settings,
         Some(&http_uri),
         1,
+        false,
         false,
         Instant::now(),
     ) {
@@ -497,6 +499,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         Some(&u1),
         1,
         false,
+        false,
         Instant::now(),
     ) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, u2),
@@ -508,6 +511,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &rig.settings,
         Some(&u2),
         1,
+        false,
         false,
         Instant::now(),
     ) {
@@ -553,6 +557,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         Some(&p1_uri),
         1,
         false,
+        false,
         Instant::now(),
     ) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),
@@ -597,7 +602,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         }],
     })
     .unwrap();
-    let make_resolve = |entry_id: &str| {
+    let make_resolve = |entry_id: &str, playlist: Vec<PlaylistEntry>| {
         serde_json::to_string(&Reply::Ok {
             ok: vec![HostCommand::ResolveStream {
                 request_id: Id(999_999_991),
@@ -622,24 +627,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                         audio_tracks: Vec::new(),
                         subtitles: Vec::new(),
                     },
-                    playlist: vec![
-                        PlaylistEntry {
-                            source_id: "feed".into(),
-                            entry_id: "ep1".into(),
-                            title: "EP1".into(),
-                            kind: None,
-                            duration: None,
-                            subtitle: None,
-                        },
-                        PlaylistEntry {
-                            source_id: "feed".into(),
-                            entry_id: "ep2".into(),
-                            title: "EP2".into(),
-                            kind: None,
-                            duration: None,
-                            subtitle: None,
-                        },
-                    ],
+                    playlist,
                     start_position_secs: None,
                     chapters: Vec::new(),
                     heat: Vec::new(),
@@ -651,14 +639,42 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         .replace("999999991", "{{REQ}}")
         .replace("999999992", "{{GRANT}}")
     };
-    let resolve_ep1 = make_resolve("ep1");
-    let resolve_ep2 = make_resolve("ep2");
+    let two_ep_playlist = vec![
+        PlaylistEntry {
+            source_id: "feed".into(),
+            entry_id: "ep1".into(),
+            title: "EP1".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
+        },
+        PlaylistEntry {
+            source_id: "feed".into(),
+            entry_id: "ep2".into(),
+            title: "EP2".into(),
+            kind: None,
+            duration: None,
+            subtitle: None,
+        },
+    ];
+    let solo_playlist = vec![PlaylistEntry {
+        source_id: "feed".into(),
+        entry_id: "ep9".into(),
+        title: "Solo".into(),
+        kind: None,
+        duration: None,
+        subtitle: None,
+    }];
+    let resolve_ep1 = make_resolve("ep1", two_ep_playlist.clone());
+    let resolve_ep2 = make_resolve("ep2", two_ep_playlist);
+    let resolve_solo = make_resolve("ep9", solo_playlist);
     let resolve_wat = build_routed_wat(
         &[
             (b"w_opened", &init_feed),
             (b"auth_org", &req_origin),
             (b"id\":\"ep1", &resolve_ep1),
             (b"id\":\"ep2", &resolve_ep2),
+            (b"id\":\"ep9", &resolve_solo),
         ],
         r#"{"ok":[]}"#,
     );
@@ -763,10 +779,78 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             Some(&ep2_uri),
             -1,
             false,
+            false,
             Instant::now(),
         ),
         StepAction::PluginPlaylist(_)
     ));
+
+    // Single-item plugin playlist (`len == 1`) maps to `StepAction::ReplayCurrent` on RepeatAll
+    // and Shuffle without re-resolving or falling through to the unrelated local folder.
+    let plugins = &mut rig.plugins;
+    let player = &mut rig.player;
+    let settings = &rig.settings;
+    let _ = rig.catalog.with_plugin_parts(|store, active_source| {
+        plugins.resolve_entry(
+            PluginContext {
+                player,
+                store,
+                settings,
+                active_source,
+            },
+            "demo.playlist",
+            "feed",
+            "ep9",
+            Some("Solo".into()),
+            None,
+            Instant::now(),
+        )
+    });
+    wait_until("single-item playlist committed on resolve", || {
+        let _ = rig.poll(Instant::now());
+        rig.plugins.playlist().len() == 1 && !rig.plugins.has_pending_resolve()
+    });
+    let solo_uri = MediaUri::Plugin {
+        plugin_id: "demo.playlist".into(),
+        source_id: "feed".into(),
+        entry_id: "ep9".into(),
+    };
+    assert!(!rig.plugins.can_step_playlist(Some(&solo_uri), 1));
+    for shuffle in [false, true] {
+        assert!(matches!(
+            rig.catalog.step(
+                &mut rig.plugins,
+                &mut rig.player,
+                &rig.settings,
+                Some(&solo_uri),
+                1,
+                true,
+                shuffle,
+                Instant::now(),
+            ),
+            StepAction::ReplayCurrent
+        ));
+        assert!(!rig.plugins.has_pending_resolve());
+    }
+    match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&solo_uri),
+        1,
+        false,
+        false,
+        Instant::now(),
+    ) {
+        StepAction::PluginPlaylist(out) => {
+            assert!(
+                !out.effects
+                    .contains(&crate::PluginSideEffect::MediaResolveStarted)
+            );
+            assert!(!rig.plugins.has_pending_resolve());
+        }
+        other => panic!("expected end-of-playlist outcome for solo plugin playlist, got {other:?}"),
+    }
 }
 
 #[test]
@@ -793,6 +877,7 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         Some(&uri(3)),
         1,
         false,
+        false,
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(4)),
@@ -807,6 +892,7 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         &rig.settings,
         Some(&uri(1)),
         1,
+        false,
         false,
         Instant::now(),
     ) {
@@ -830,6 +916,7 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         None,
         1,
         false,
+        true,
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => got,
@@ -844,6 +931,7 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         Some(&cur),
         1,
         false,
+        true,
         Instant::now(),
     ) {
         visited.push(nxt.clone());
@@ -858,6 +946,7 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         Some(&cur),
         -1,
         false,
+        true,
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => {
@@ -1011,4 +1100,187 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         std::fs::read_to_string(&queue_file).unwrap(),
         corrupt_payload
     );
+}
+
+#[test]
+fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_current() {
+    let mut rig = CatalogRig::new("catalog-loop-modes");
+    let single_dir = rig.dir.0.join("Single");
+    std::fs::create_dir_all(&single_dir).unwrap();
+    let solo = single_dir.join("solo.mp4");
+    std::fs::write(&solo, b"solo").unwrap();
+    let solo_uri = MediaUri::Local(solo.clone());
+
+    // Single-item local folder: `wrap = false` ends list, `wrap = true` replays in place.
+    let single_scan = library::scan_local_or_share(&single_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(single_dir),
+            entries: single_scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&solo_uri),
+        Some(solo.as_path()),
+    );
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&solo_uri),
+            1,
+            false,
+            false,
+            Instant::now(),
+        ),
+        StepAction::EndOfList
+    ));
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&solo_uri),
+            1,
+            true,
+            false,
+            Instant::now(),
+        ),
+        StepAction::ReplayCurrent
+    ));
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&solo_uri),
+            1,
+            true,
+            true,
+            Instant::now(),
+        ),
+        StepAction::ReplayCurrent
+    ));
+
+    // Single-item PlayQueue with RepeatAll/Shuffle also returns `ReplayCurrent`.
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(solo_uri.clone(), "Solo", Kind::Video))
+    );
+    rig.catalog.set_queue_order(QueueOrder::RepeatAll);
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&solo_uri),
+            1,
+            true,
+            false,
+            Instant::now(),
+        ),
+        StepAction::ReplayCurrent
+    ));
+    rig.catalog.set_queue_order(QueueOrder::Shuffle);
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&solo_uri),
+            1,
+            true,
+            true,
+            Instant::now(),
+        ),
+        StepAction::ReplayCurrent
+    ));
+    rig.catalog.clear_queue();
+
+    // Multi-item local folder: `shuffle = true, wrap = true` visits every item per round
+    // and never repeats the last item immediately across round boundaries.
+    let multi_dir = rig.dir.0.join("Multi");
+    std::fs::create_dir_all(&multi_dir).unwrap();
+    let mut uris = Vec::new();
+    for i in 1..=4 {
+        let p = multi_dir.join(format!("ep0{i}.mp4"));
+        std::fs::write(&p, b"ep").unwrap();
+        uris.push(MediaUri::Local(p));
+    }
+    let multi_scan = library::scan_local_or_share(&multi_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(multi_dir),
+            entries: multi_scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&uris[0]),
+        uris[0].as_local_path(),
+    );
+
+    let first = match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        None,
+        1,
+        true,
+        true,
+        Instant::now(),
+    ) {
+        StepAction::OpenCatalogItem(it) => it.uri,
+        other => panic!("expected first shuffled catalog item, got {other:?}"),
+    };
+    let mut cur = first.clone();
+    let mut round1 = vec![cur.clone()];
+    for _ in 0..3 {
+        match rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&cur),
+            1,
+            true,
+            true,
+            Instant::now(),
+        ) {
+            StepAction::OpenCatalogItem(it) => {
+                assert_ne!(it.uri, cur, "shuffle must never repeat consecutively");
+                cur = it.uri;
+                round1.push(cur.clone());
+            }
+            other => panic!("expected round1 item, got {other:?}"),
+        }
+    }
+    let round1_unique: std::collections::HashSet<_> = round1.iter().cloned().collect();
+    assert_eq!(round1_unique.len(), 4);
+
+    // Crossing into round 2 must re-seed and avoid immediately repeating the last item of round 1.
+    let mut round2 = Vec::new();
+    for _ in 0..4 {
+        match rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&cur),
+            1,
+            true,
+            true,
+            Instant::now(),
+        ) {
+            StepAction::OpenCatalogItem(it) => {
+                assert_ne!(
+                    it.uri, cur,
+                    "round boundary shuffle must avoid immediate repeat"
+                );
+                cur = it.uri;
+                round2.push(cur.clone());
+            }
+            other => panic!("expected round2 item, got {other:?}"),
+        }
+    }
+    let round2_unique: std::collections::HashSet<_> = round2.iter().cloned().collect();
+    assert_eq!(round2_unique.len(), 4);
 }

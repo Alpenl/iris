@@ -78,6 +78,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "speed_up" => locale.pick("加速播放", "Increase Speed"),
         "reset_speed" => locale.pick("恢复原速 (1.0×)", "Reset Speed (1.0×)"),
         "toggle_loop" => locale.pick("切换单曲循环", "Toggle Loop"),
+        "cycle_playback_mode" => locale.pick("切换播放循环模式", "Cycle Playback Loop Mode"),
         "cycle_ab_loop" => locale.pick("设置 A / B 点或清除区间", "Set / Clear A-B Loop"),
         "clear_ab_loop" => locale.pick("清除 A-B 循环", "Clear A-B Loop"),
         "prev_chapter" => locale.pick("上一章节", "Previous Chapter"),
@@ -168,6 +169,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "speed_up" => "speed faster rate js jiasu beisu",
         "reset_speed" => "speed reset normal 1x ys yuansu",
         "toggle_loop" => "loop repeat xh xunhuan danqu",
+        "cycle_playback_mode" => {
+            "loop repeat shuffle next mode playback xh xunhuan suiji lianbo bofang moshi"
+        }
         "cycle_ab_loop" => "ab loop point qj qujian xunhuan",
         "clear_ab_loop" => "ab clear qc qingchu",
         "prev_chapter" => "chapter prev syzj shangyizhangjie",

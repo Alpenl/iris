@@ -423,7 +423,26 @@ impl WindowShell {
 
     /// Unified previous/next navigation delegated to [`iris_app::AppModel::step_media`].
     pub(super) fn step(&mut self, delta: isize, wrap: bool, cx: &mut Context<Self>) {
-        match self.app.step_media(delta, wrap, Instant::now()) {
+        let action = self.app.step_media(delta, wrap, Instant::now());
+        self.apply_step_action(action, wrap, cx);
+    }
+
+    /// Explicit mode-parameterized step used by EOF auto-advance (`Next` / `RepeatAll` / `Shuffle`).
+    pub(super) fn step_with_mode(
+        &mut self,
+        delta: isize,
+        wrap: bool,
+        shuffle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self
+            .app
+            .step_media_with_mode(delta, wrap, shuffle, Instant::now());
+        self.apply_step_action(action, wrap, cx);
+    }
+
+    fn apply_step_action(&mut self, action: StepAction, wrap: bool, cx: &mut Context<Self>) {
+        match action {
             StepAction::OpenMediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);
             }
@@ -432,6 +451,11 @@ impl WindowShell {
             }
             StepAction::PluginPlaylist(out) => {
                 self.apply_plugin_outcome(out, None, cx);
+            }
+            StepAction::ReplayCurrent => {
+                let out = self.app.playback_mut().replay_current();
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
             }
             StepAction::EndOfQueue => {
                 if !wrap {

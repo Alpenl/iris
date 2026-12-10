@@ -107,7 +107,9 @@ pub enum PresetOsdAnchor {
 pub enum PresetOnEof {
     Pause,
     Next,
+    RepeatAll,
     Loop,
+    Shuffle,
 }
 
 /// ASS/SSA subtitle override mode targeted by a plugin preset.
@@ -297,8 +299,15 @@ mod tests {
         assert_eq!(future_layout.sidebar_mode, None);
         assert_eq!(future_layout.osd_anchor, None);
 
+        let repeat_pb: PresetPlaybackSpec =
+            serde_json::from_str(r#"{"on_eof":"repeat_all"}"#).unwrap();
+        assert_eq!(repeat_pb.on_eof, Some(PresetOnEof::RepeatAll));
+        let shuffle_pb: PresetPlaybackSpec =
+            serde_json::from_str(r#"{"on_eof":"shuffle"}"#).unwrap();
+        assert_eq!(shuffle_pb.on_eof, Some(PresetOnEof::Shuffle));
+
         let future_pb: PresetPlaybackSpec = serde_json::from_str(
-            r#"{"on_eof":"shuffle","sub_ass_override":"custom","deinterlace":"bob","audio_channels":"surround","audio_eq_preset":"rock","aspect":"ultrawide","photo_default":"fill"}"#,
+            r#"{"on_eof":"future_mode","sub_ass_override":"custom","deinterlace":"bob","audio_channels":"surround","audio_eq_preset":"rock","aspect":"ultrawide","photo_default":"fill"}"#,
         )
         .unwrap();
         assert_eq!(future_pb.on_eof, None);

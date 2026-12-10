@@ -13,9 +13,18 @@ use super::ports::{
 };
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PluginSourceView, SOURCE_TIMEOUT,
-    SourceErrorKind, build_browse_target, find_plugin_playlist_index, remote_search_query,
-    save_player_progress_sync, select_url_resolver, validate_resolve_args,
+    SourceErrorKind, build_browse_target, find_plugin_playlist_index,
+    find_plugin_playlist_index_any, remote_search_query, save_player_progress_sync,
+    select_url_resolver, validate_resolve_args,
 };
+
+/// Outcome of stepping an active plugin-supplied `ResolvedMedia.playlist`.
+#[derive(Debug)]
+pub enum PluginPlaylistStep {
+    Outcome(PluginBatchOutcome),
+    /// Single-item wrapping loop: replay the active stream from `0` without re-resolving.
+    ReplayCurrent,
+}
 
 impl PluginController {
     pub fn handle_source_error(
@@ -341,33 +350,97 @@ impl PluginController {
         current: Option<&MediaUri>,
         delta: isize,
         wrap: bool,
+        shuffle: bool,
         now: Instant,
-    ) -> Option<PluginBatchOutcome> {
+    ) -> Option<PluginPlaylistStep> {
         let binding = self.stream.playlist_binding.as_ref()?;
         if !binding.is_live() {
             return None;
         }
         let plugin = binding.installed.plugin_id.clone();
-        let index = find_plugin_playlist_index(
+        let index = find_plugin_playlist_index_any(
             &self.stream.playlist,
             &plugin,
             self.stream.stream_plugin.as_deref(),
             self.stream.playlist_current.as_ref(),
             current,
         )?;
-        let next = index as isize + delta;
-        let len = self.stream.playlist.len() as isize;
-        if !wrap && !(0..len).contains(&next) {
-            let mut out = PluginBatchOutcome::default();
-            out.push_toast(
-                self.locale
-                    .pick("已播完插件播放列表", "Reached end of plugin playlist"),
-                false,
-            );
-            return Some(out);
+        let len = self.stream.playlist.len();
+        if len == 1 {
+            return if wrap {
+                Some(PluginPlaylistStep::ReplayCurrent)
+            } else {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(
+                    self.locale
+                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                    false,
+                );
+                Some(PluginPlaylistStep::Outcome(out))
+            };
         }
-        let item = self.stream.playlist[next.rem_euclid(len) as usize].clone();
-        Some(self.resolve_entry(
+        let target_idx = if shuffle {
+            if self.stream.playlist_shuffle_plan.len() != len {
+                self.stream.playlist_shuffle_plan =
+                    iris_core::catalog::build_shuffle_plan(len, self.stream.playlist_shuffle_seed);
+            }
+            let cur_slot = self
+                .stream
+                .playlist_shuffle_plan
+                .iter()
+                .position(|&ix| ix == index)
+                .unwrap_or(0);
+            let next_slot = cur_slot as isize + delta;
+            if (0..len as isize).contains(&next_slot) {
+                self.stream.playlist_shuffle_plan[next_slot as usize]
+            } else if !wrap {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(
+                    self.locale
+                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                    false,
+                );
+                return Some(PluginPlaylistStep::Outcome(out));
+            } else {
+                self.stream.playlist_shuffle_seed =
+                    self.stream.playlist_shuffle_seed.wrapping_add(1);
+                self.stream.playlist_shuffle_plan = if delta < 0 {
+                    iris_core::catalog::build_shuffle_plan_avoiding_last(
+                        len,
+                        self.stream.playlist_shuffle_seed,
+                        Some(index),
+                    )
+                } else {
+                    iris_core::catalog::build_shuffle_plan_avoiding_first(
+                        len,
+                        self.stream.playlist_shuffle_seed,
+                        Some(index),
+                    )
+                };
+                if delta < 0 {
+                    *self.stream.playlist_shuffle_plan.last()?
+                } else {
+                    *self.stream.playlist_shuffle_plan.first()?
+                }
+            }
+        } else {
+            let next = index as isize + delta;
+            if !wrap && !(0..len as isize).contains(&next) {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(
+                    self.locale
+                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                    false,
+                );
+                return Some(PluginPlaylistStep::Outcome(out));
+            }
+            next.rem_euclid(len as isize) as usize
+        };
+        if target_idx == index && wrap {
+            return Some(PluginPlaylistStep::ReplayCurrent);
+        }
+        let item = self.stream.playlist[target_idx].clone();
+        Some(PluginPlaylistStep::Outcome(self.resolve_entry(
             ctx,
             &plugin,
             &item.source_id,
@@ -375,7 +448,7 @@ impl PluginController {
             Some(item.title),
             None,
             now,
-        ))
+        )))
     }
 
     pub fn open_user_url<P: SessionPort>(
@@ -553,6 +626,7 @@ impl PluginController {
                 self.stream
                     .playlist
                     .retain(|entry| entry.source_id != target_sid);
+                self.stream.playlist_shuffle_plan.clear();
                 if self
                     .stream
                     .playlist_current

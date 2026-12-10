@@ -919,7 +919,16 @@ mod tests {
             SidebarRowDensity::Compact.toggle(),
             SidebarRowDensity::Comfortable
         );
-        written(&[OnEof::Pause, OnEof::Next, OnEof::Loop]);
+        written(&[
+            OnEof::Pause,
+            OnEof::Next,
+            OnEof::RepeatAll,
+            OnEof::Loop,
+            OnEof::Shuffle,
+        ]);
+        // Unknown future `on_eof` values leave the default intact without blocking writes.
+        let future_eof = Settings::parse_conf_text("on_eof = future_loop_mode\n").unwrap();
+        assert_eq!(future_eof.on_eof, OnEof::Pause);
         written(&[Hwdec::AutoSafe, Hwdec::Off]);
         written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
         written(&[VideoWheel::Volume, VideoWheel::None]);

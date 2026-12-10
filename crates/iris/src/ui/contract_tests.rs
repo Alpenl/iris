@@ -1827,6 +1827,21 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
+
+    // PopoverKind::PlaybackMode toggles cleanly, supersedes other overlays, and dismisses on Esc.
+    ov.open_settings(Some(SettingsTab::Playback));
+    assert!(ov.settings_open);
+    ov.toggle_popover(PopoverKind::PlaybackMode);
+    assert_eq!(ov.popover, Some(PopoverKind::PlaybackMode));
+    assert!(!ov.settings_open);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buffers, false, false),
+        EscapeStep::ClosePopover
+    );
+    assert!(ov.popover.is_none());
+    ov.toggle_popover(PopoverKind::PlaybackMode);
+    ov.toggle_popover(PopoverKind::PlaybackMode);
+    assert!(ov.popover.is_none());
     ov.open_dialog_over_settings(BuiltinDialog::SavePreset {
         scope: iris_core::preset::PresetCaptureScope::default(),
     });

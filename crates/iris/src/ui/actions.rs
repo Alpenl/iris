@@ -29,6 +29,7 @@ actions!(
         SpeedUp,
         ResetSpeed,
         ToggleLoop,
+        CyclePlaybackMode,
         CycleAbLoop,
         ClearAbLoop,
         ToggleDirectory,
@@ -128,6 +129,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "speed_up" => KeyBinding::new(key, SpeedUp, Some(ctx)),
         "reset_speed" => KeyBinding::new(key, ResetSpeed, Some(ctx)),
         "toggle_loop" => KeyBinding::new(key, ToggleLoop, Some(ctx)),
+        "cycle_playback_mode" => KeyBinding::new(key, CyclePlaybackMode, Some(ctx)),
         "cycle_ab_loop" => KeyBinding::new(key, CycleAbLoop, Some(ctx)),
         "clear_ab_loop" => KeyBinding::new(key, ClearAbLoop, Some(ctx)),
         "toggle_directory" => KeyBinding::new(key, ToggleDirectory, Some(ctx)),
@@ -340,6 +342,7 @@ impl WindowShell {
             "speed_up" => self.step_speed_fine(1, cx),
             "reset_speed" => self.reset_speed(&ResetSpeed, window, cx),
             "toggle_loop" => self.toggle_loop(&ToggleLoop, window, cx),
+            "cycle_playback_mode" => self.cycle_playback_mode(&CyclePlaybackMode, window, cx),
             "cycle_ab_loop" => self.cycle_ab_loop(&CycleAbLoop, window, cx),
             "clear_ab_loop" => self.clear_ab_loop(&ClearAbLoop, window, cx),
             "toggle_directory" => self.toggle_directory(&ToggleDirectory, window, cx),
@@ -445,6 +448,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::speed_up))
         .on_action(model_listener(model, WindowShell::reset_speed))
         .on_action(model_listener(model, WindowShell::toggle_loop))
+        .on_action(model_listener(model, WindowShell::cycle_playback_mode))
         .on_action(model_listener(model, WindowShell::cycle_ab_loop))
         .on_action(model_listener(model, WindowShell::clear_ab_loop))
         .on_action(model_listener(model, WindowShell::toggle_directory))
@@ -594,6 +598,10 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
             MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
             MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
             MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
+            MenuItem::action(
+                action_title(locale, "cycle_playback_mode"),
+                CyclePlaybackMode,
+            ),
             MenuItem::separator(),
             MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
             MenuItem::action(action_title(locale, "next_chapter"), NextChapter),

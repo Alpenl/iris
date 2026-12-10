@@ -88,6 +88,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Synchronizes plugin stream ownership, catalog rows, recent history, and initial photo view
     /// mode immediately after a local, remote, or plugin-admitted media load succeeds.
     pub fn finish_media_open(&mut self) {
+        self.queue_stop_after_current = false;
         self.plugins.sync_media_open_state(self.playback.session());
         let (cur_uri, share_identity, title) = {
             let session = self.playback.session();
@@ -134,6 +135,17 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn step_media(&mut self, delta: isize, wrap: bool, now: Instant) -> StepAction {
+        let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
+        self.step_media_with_mode(delta, wrap, shuffle, now)
+    }
+
+    pub fn step_media_with_mode(
+        &mut self,
+        delta: isize,
+        wrap: bool,
+        shuffle: bool,
+        now: Instant,
+    ) -> StepAction {
         let cur = self
             .playback
             .pending_path()
@@ -147,6 +159,7 @@ impl<S: SessionPort> AppModel<S> {
             cur.as_ref(),
             delta,
             wrap,
+            shuffle,
             now,
         );
         if let StepAction::PluginPlaylist(ref mut out) = action {
@@ -391,6 +404,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn clear_queue(&mut self) {
+        self.queue_stop_after_current = false;
         self.catalog.clear_queue();
         let _ = self.catalog.save_queue();
     }
@@ -415,11 +429,13 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_queue_order(&mut self, order: QueueOrder) {
+        self.queue_stop_after_current = false;
         self.catalog.set_queue_order(order);
         let _ = self.catalog.save_queue();
     }
 
     pub fn cycle_queue_order(&mut self) -> QueueOrder {
+        self.queue_stop_after_current = false;
         let next = self.catalog.cycle_queue_order();
         let _ = self.catalog.save_queue();
         next

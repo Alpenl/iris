@@ -79,6 +79,7 @@ impl ActionEntry {
             | "speed_up"
             | "reset_speed"
             | "toggle_loop"
+            | "cycle_playback_mode"
             | "cycle_ab_loop"
             | "clear_ab_loop"
             | "prev_chapter"
@@ -118,6 +119,7 @@ impl ActionEntry {
             | "speed_up"
             | "reset_speed"
             | "toggle_loop"
+            | "cycle_playback_mode"
             | "cycle_ab_loop"
             | "clear_ab_loop"
             | "prev_chapter"
@@ -251,6 +253,15 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-l",
         "alt-l",
         "secondary-l",
+    ),
+    act(
+        "cycle_playback_mode",
+        C_PLAY,
+        CTX_VID,
+        "shift-l",
+        "alt-shift-l",
+        "shift-l",
+        "shift-l",
     ),
     act(
         "cycle_ab_loop",

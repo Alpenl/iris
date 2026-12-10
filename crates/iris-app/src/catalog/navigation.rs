@@ -16,8 +16,8 @@ use iris_core::settings::Settings;
 
 use super::CatalogController;
 use crate::plugins::{
-    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SessionPort,
-    remote_search_query,
+    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
+    SessionPort, remote_search_query,
 };
 
 /// Resolved target action when opening a [`PinnedBookmark`].
@@ -69,6 +69,8 @@ pub enum StepAction {
     },
     OpenCatalogItem(CatalogItem),
     PluginPlaylist(PluginBatchOutcome),
+    /// Single-item wrapping loop: replay the active track from `0` without reopening the stream.
+    ReplayCurrent,
     EndOfQueue,
     EndOfList,
     Noop,
@@ -539,15 +541,17 @@ impl CatalogController {
         current: Option<&MediaUri>,
         delta: isize,
         wrap: bool,
+        shuffle: bool,
         now: Instant,
     ) -> StepAction {
         if self.is_queue_active(current) {
             let next_q = if let Some(u) = current {
-                self.queue.step_with_order(u, delta, wrap).cloned()
+                self.queue.advance_with_order(u, delta, wrap).cloned()
             } else {
                 self.queue.first_for_step(delta).cloned()
             };
             return match next_q {
+                Some(q) if current == Some(&q.uri) => StepAction::ReplayCurrent,
                 Some(q) => StepAction::OpenMediaUri {
                     uri: q.uri,
                     title: Some(q.title),
@@ -563,29 +567,95 @@ impl CatalogController {
                 settings,
                 active_source,
             };
-            plugins.step_playlist(ctx, current, delta, wrap, now)
+            plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
         });
-        if let Some(out) = playlist_step {
-            return StepAction::PluginPlaylist(out);
+        if let Some(step) = playlist_step {
+            return match step {
+                PluginPlaylistStep::Outcome(out) => StepAction::PluginPlaylist(out),
+                PluginPlaylistStep::ReplayCurrent => StepAction::ReplayCurrent,
+            };
         }
 
         let len = self.playable_indices.len();
         if len == 0 {
-            return StepAction::Noop;
+            return if wrap && current.is_some() {
+                StepAction::ReplayCurrent
+            } else {
+                StepAction::Noop
+            };
         }
         let cur_ix = current.and_then(|u| self.uri_slots().get(u)?.playable_pos);
-        let next_ix = match cur_ix {
-            Some(i) => {
-                let raw = i as isize + delta;
-                if wrap {
-                    Some(raw.rem_euclid(len as isize) as usize)
-                } else if raw >= 0 && (raw as usize) < len {
-                    Some(raw as usize)
+        if len == 1 {
+            return if wrap {
+                if cur_ix == Some(0) {
+                    StepAction::ReplayCurrent
                 } else {
-                    None
+                    StepAction::OpenCatalogItem(self.items[self.playable_indices[0]].clone())
+                }
+            } else if cur_ix.is_some() {
+                StepAction::EndOfList
+            } else {
+                StepAction::OpenCatalogItem(self.items[self.playable_indices[0]].clone())
+            };
+        }
+        let next_ix = if shuffle {
+            if self.catalog_shuffle_plan.len() != len {
+                self.catalog_shuffle_plan =
+                    iris_core::catalog::build_shuffle_plan(len, self.catalog_shuffle_seed);
+            }
+            let cur_slot =
+                cur_ix.and_then(|ix| self.catalog_shuffle_plan.iter().position(|&p| p == ix));
+            match cur_slot {
+                Some(slot) => {
+                    let raw = slot as isize + delta;
+                    if raw >= 0 && (raw as usize) < len {
+                        Some(self.catalog_shuffle_plan[raw as usize])
+                    } else if wrap {
+                        self.catalog_shuffle_seed = self.catalog_shuffle_seed.wrapping_add(1);
+                        self.catalog_shuffle_plan = if delta < 0 {
+                            iris_core::catalog::build_shuffle_plan_avoiding_last(
+                                len,
+                                self.catalog_shuffle_seed,
+                                cur_ix,
+                            )
+                        } else {
+                            iris_core::catalog::build_shuffle_plan_avoiding_first(
+                                len,
+                                self.catalog_shuffle_seed,
+                                cur_ix,
+                            )
+                        };
+                        if delta < 0 {
+                            self.catalog_shuffle_plan.last().copied()
+                        } else {
+                            self.catalog_shuffle_plan.first().copied()
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    if delta < 0 {
+                        self.catalog_shuffle_plan.last().copied()
+                    } else {
+                        self.catalog_shuffle_plan.first().copied()
+                    }
                 }
             }
-            None => Some(if delta < 0 { len - 1 } else { 0 }),
+        } else {
+            match cur_ix {
+                Some(i) => {
+                    let raw = i as isize + delta;
+                    if wrap {
+                        Some(raw.rem_euclid(len as isize) as usize)
+                    } else if raw >= 0 && (raw as usize) < len {
+                        Some(raw as usize)
+                    } else {
+                        None
+                    }
+                }
+                None => Some(if delta < 0 { len - 1 } else { 0 }),
+            }
         };
         match next_ix {
             Some(ix) => StepAction::OpenCatalogItem(self.items[self.playable_indices[ix]].clone()),

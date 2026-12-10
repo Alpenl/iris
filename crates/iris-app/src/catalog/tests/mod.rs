@@ -973,6 +973,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         Some(&alpha_uri),
         1,
         true,
+        false,
         now,
     ) {
         StepAction::OpenCatalogItem(it) => assert_ne!(it.uri, alpha_uri),
@@ -1011,6 +1012,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         Some(&alpha_uri),
         1,
         true,
+        false,
         now,
     ) {
         StepAction::OpenCatalogItem(it) => assert_eq!(it.name, "中文影片_Mix.mp4"),

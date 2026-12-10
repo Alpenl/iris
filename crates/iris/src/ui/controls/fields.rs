@@ -5,9 +5,10 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
+use iris_core::settings::OnEof;
 
 use super::super::WindowShell;
-use super::super::actions::ToggleLoop;
+use super::super::actions::CyclePlaybackMode;
 use super::super::kit::{
     ellipsis_text, ghost, hstack, icon, icon_button, icon_button_disabled, icon_on_ghost,
     text_button, tip,
@@ -15,6 +16,7 @@ use super::super::kit::{
 use super::super::plugin_ui::overlay::resolve_overlay_color;
 use super::super::plugin_ui::{plugin_icon_svg, visible_toolbar_limit};
 use super::super::state::PopoverKind;
+use super::super::strings::settings::media::on_eof_label;
 use super::super::views::model_listener;
 use super::anchor_wrap;
 use crate::assets::Icon;
@@ -215,29 +217,72 @@ pub(super) fn step_button(
         }))
 }
 
-pub(super) fn loop_button(
+pub(in crate::ui) const fn playback_mode_icon(mode: OnEof) -> Icon {
+    match mode {
+        OnEof::Pause => Icon::Repeat,
+        OnEof::Next => Icon::PlayNext,
+        OnEof::RepeatAll => Icon::Repeat,
+        OnEof::Loop => Icon::RepeatOne,
+        OnEof::Shuffle => Icon::Shuffle,
+    }
+}
+
+pub(super) fn playback_mode_button(
     model: &Entity<WindowShell>,
-    looping: bool,
+    mode: OnEof,
+    is_live: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let lbl = if looping {
-        loc.pick("关闭单曲循环", "Disable Loop")
+    if is_live {
+        return icon_button_disabled("loop", Icon::Repeat, false, t)
+            .tooltip(tip(
+                loc.pick(
+                    "直播流不支持循环模式",
+                    "Loop modes unavailable for live streams",
+                ),
+                None,
+            ))
+            .into_any_element();
+    }
+    let pop_open = m.overlays.popover == Some(PopoverKind::PlaybackMode);
+    let active = mode != OnEof::Pause;
+    let glyph = playback_mode_icon(mode);
+    let slot = m.chrome.probes.anchor_loop.clone();
+    let tip_txt = format!(
+        "{} · {} · {}",
+        loc.pick("播放模式", "Playback Mode"),
+        on_eof_label(loc, mode),
+        loc.pick("点击选择，右键切换", "Click to pick, right-click to cycle"),
+    );
+    let btn = ghost(
+        ("loop", (mode as usize) * 2 + usize::from(pop_open)),
+        active || pop_open,
+        t,
+    )
+    .child(if active {
+        icon(glyph, 16., t.accent)
     } else {
-        loc.pick("单曲循环", "Loop")
-    };
-    ghost(("loop", usize::from(looping)), looping, t)
-        .child(if looping {
-            icon(Icon::Repeat, 16., t.accent)
-        } else {
-            icon_on_ghost(Icon::Repeat, t.text_dim, t)
-        })
-        .tooltip(m.act_tip(lbl, "toggle_loop"))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_loop(&ToggleLoop, w, cx);
-        }))
+        icon_on_ghost(glyph, if pop_open { t.text } else { t.text_dim }, t)
+    })
+    .tooltip(tip(tip_txt, m.key_hint("cycle_playback_mode")))
+    .on_click(model_listener(model, |this, _, w, cx| {
+        this.toggle_popover(PopoverKind::PlaybackMode, w, cx);
+    }))
+    .on_mouse_down(
+        MouseButton::Right,
+        model_listener(model, |this, _, w, cx| {
+            if this.overlays.popover.take().is_some() {
+                this.overlays.popover_index = None;
+                this.touch_dock_if_visible(cx);
+            }
+            this.cycle_playback_mode(&CyclePlaybackMode, w, cx);
+            cx.stop_propagation();
+        }),
+    );
+    anchor_wrap(slot, btn).into_any_element()
 }
 
 pub(super) fn speed_button(

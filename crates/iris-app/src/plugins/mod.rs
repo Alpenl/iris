@@ -32,12 +32,14 @@ use iris_api::{
 use iris_core::catalog::{QueueOrder, SidebarMode};
 use iris_core::locale::UiLocale;
 use iris_core::player::AspectMode;
+use iris_core::settings::OnEof;
 use iris_core::store::Store;
 use iris_plugin_host::{
     OriginSummary, OverlayFrame, PluginHost, PluginInfo, PluginUpdaterHandle, ReviewSummary,
     WindowSession,
 };
 
+pub use commands::PluginPlaylistStep;
 pub use consent::REVIEW_EXPIRY;
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
@@ -88,6 +90,7 @@ pub(crate) struct WorkspaceSnapshotMeta {
     pub queue_len: u32,
     pub queue_index: Option<u32>,
     pub queue_order: QueueOrder,
+    pub on_eof: OnEof,
     pub video_fps: Option<f64>,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
@@ -735,6 +738,7 @@ impl PluginController {
             })
             .collect();
         snap.loop_file = st.loop_file;
+        snap.on_eof = Some(self.workspace_meta.on_eof.wire_name().to_owned());
         snap.aspect = Some(aspect_wire_name(st.aspect).to_owned());
         snap.rotation = st.rotation as i32;
         snap.hflip = st.hflip;

@@ -25,11 +25,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         batch: Vec<S::Update>,
         media_load_pending: bool,
         scoped_released: bool,
+        scrub_seeking: bool,
         on_eof: OnEof,
         now: Instant,
     ) -> PlaybackEventReport {
         let batch = S::coalesce_updates(batch);
         let was_ended = self.session.state().ended;
+        let was_paused = self.session.state().paused;
         let was_live = self.session.state().is_live;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
@@ -125,11 +127,16 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         let mut eof_outcome = EofOutcome::None;
         if saw_ended_now && !was_ended && !media_load_pending && !scoped_released && ended {
-            if matches!(kind, Some(Kind::Video | Kind::Audio))
-                && on_eof == OnEof::Next
-                && !loop_file
-            {
-                eof_outcome = EofOutcome::SaveAndStepNext;
+            let valid_av = matches!(kind, Some(Kind::Video | Kind::Audio))
+                && !self.session.state().is_live
+                && duration.is_finite()
+                && duration > 0.0;
+            let user_seek_at_eof = scrub_seeking || (was_paused && changes.seeked);
+            if valid_av && !loop_file && !user_seek_at_eof && on_eof.auto_advances() {
+                eof_outcome = EofOutcome::SaveAndStepNext {
+                    wrap: on_eof.wraps_on_eof(),
+                    shuffle: on_eof == OnEof::Shuffle,
+                };
             } else {
                 changes.ended_settled = true;
                 eof_outcome = EofOutcome::SaveAndSettle;

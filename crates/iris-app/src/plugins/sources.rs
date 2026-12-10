@@ -332,6 +332,8 @@ pub(super) struct StreamPlaybackState {
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_binding: Option<Arc<Binding>>,
     pub playlist_current: Option<(String, String)>,
+    pub playlist_shuffle_seed: u64,
+    pub playlist_shuffle_plan: Vec<usize>,
     pub active_stream_meta: Option<ActiveStreamMeta>,
     pub resolved_timeline: Option<(Arc<Binding>, Vec<HeatRange>, Vec<SkipRange>)>,
 }
@@ -353,6 +355,7 @@ impl StreamPlaybackState {
         self.playlist.clear();
         self.playlist_binding = None;
         self.playlist_current = None;
+        self.playlist_shuffle_plan.clear();
     }
 
     pub fn clear_resolved_timeline(&mut self) {
@@ -443,14 +446,14 @@ pub fn resolve_playlist_current(
         .map(|first| (first.source_id.clone(), first.entry_id.clone()))
 }
 
-pub fn find_plugin_playlist_index(
+pub(super) fn find_plugin_playlist_index_any(
     playlist: &[PlaylistEntry],
     playlist_plugin_id: &str,
     stream_plugin_id: Option<&str>,
     playlist_current: Option<&(String, String)>,
     current_uri: Option<&MediaUri>,
 ) -> Option<usize> {
-    if playlist.len() <= 1 {
+    if playlist.is_empty() {
         return None;
     }
     match current_uri {
@@ -482,6 +485,25 @@ pub fn find_plugin_playlist_index(
             .position(|p| p.source_id == *source_id && p.entry_id == *entry_id);
     }
     None
+}
+
+pub fn find_plugin_playlist_index(
+    playlist: &[PlaylistEntry],
+    playlist_plugin_id: &str,
+    stream_plugin_id: Option<&str>,
+    playlist_current: Option<&(String, String)>,
+    current_uri: Option<&MediaUri>,
+) -> Option<usize> {
+    if playlist.len() <= 1 {
+        return None;
+    }
+    find_plugin_playlist_index_any(
+        playlist,
+        playlist_plugin_id,
+        stream_plugin_id,
+        playlist_current,
+        current_uri,
+    )
 }
 
 pub fn remote_search_query(supports_search: bool, raw: &str) -> Option<String> {

@@ -68,7 +68,9 @@ fn map_on_eof(eof: PresetOnEof) -> OnEof {
     match eof {
         PresetOnEof::Pause => OnEof::Pause,
         PresetOnEof::Next => OnEof::Next,
+        PresetOnEof::RepeatAll => OnEof::RepeatAll,
         PresetOnEof::Loop => OnEof::Loop,
+        PresetOnEof::Shuffle => OnEof::Shuffle,
     }
 }
 
