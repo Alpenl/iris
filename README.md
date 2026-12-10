@@ -16,7 +16,7 @@
 Iris is a desktop media player for macOS and Windows. Playback is handled by [libmpv](https://mpv.io), the UI is written in Rust with [GPUI](https://www.gpui.rs), and decoding and color management stay in a native video layer. A sandboxed WebAssembly plugin system adds remote storage, UI customization and viewport overlays without touching the core.
 
 > [!WARNING]
-> Iris is in early development (**v0.0.25** — see [CHANGELOG.md](CHANGELOG.md)). Expect breaking changes. No signed or notarized release builds are published yet.
+> Iris is in early development (**v0.0.26** — see [CHANGELOG.md](CHANGELOG.md)). Expect breaking changes. No signed or notarized release builds are published yet.
 
 ## Table of contents
 
@@ -221,7 +221,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` / `iris
 
 | Document | Description |
 |---|---|
-| [Changelog](CHANGELOG.md) | Release and continuous development history (`v0.0.7`–`v0.0.25`) |
+| [Changelog](CHANGELOG.md) | Release and continuous development history (`v0.0.7`–`v0.0.26`) |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, rendering stack, data flow |
 | [Plugin Development Guide](docs/PLUGINS.md) | Writing and packaging plugins |
 | [Community Plugin Registry](docs/PLUGIN_REGISTRY.md) | Read-only `registry.json` schema, security model, capability audit & CI/hardware playbook |

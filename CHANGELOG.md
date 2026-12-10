@@ -6,6 +6,33 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.26] — 2026-12-10
+
+### Added
+- **Multi-Window Media Playback & Open Routing (PR #197)**:
+  - Added multi-window support with `WindowManager`, cascaded secondary window placement, explicit `New Window` (`Cmd/Ctrl+N`, Windows AppMenu, and media context menu "Open in New Window"), and smart open routing (`iris-app::window_routing`): opening another video, photo, folder, URL, drag-and-drop item, or recent item while the active window holds a video, actively playing audio, or an in-flight media load opens in a new cascaded window instead of overwriting the current window (while idle windows, failed-media cards, static photos, paused audio, and in-window navigation reuse the current window).
+  - Restored bounded multi-window plugin sessions (`MAX_PLUGIN_WINDOWS = 4`) on a shared `Arc<PluginHost>` with graceful native-only fallback for 5th+ windows, per-window `InlineSvgCache`, app-level singleton `PluginUpdaterHandle` / `UpdaterController` / macOS `MediaKeyBridge` / `IRIS_CONTROL` pipe, atomic ref-counted Windows `SleepPreventer`, cross-window workbench/plugin preset and theme sync, atomic `Store::refresh_from_disk` merges, and MRU-authoritative multi-window quit persistence.
+- **Minimal Top Info Bar & Native-Style macOS Pin Traffic Light (PR #193)**:
+  - Added a viewport-width Minimal-mode top hover info bar showing the media breadcrumb and playback info with window-drag and double-click zoom support.
+  - Rendered macOS Minimal-mode `Pin` as a native-style 4th blue traffic light positioned from runtime native button geometry (`platform::next_traffic_light_slot`), and sized the Standard/Floating traffic-light spacer dynamically so sidebar toggles stay clear of the zoom light on macOS 27.
+- **Exclusive Sidebar Plugin Presets (`exclusive_sidebar`, PR #194)**:
+  - Added `PresetLayoutSpec.exclusive_sidebar` (`iris-api` / `iris-plugin-sdk`) so a plugin preset holding `Capability::UiSidebar` can exclusively own the sidebar while active (hiding Files/Sources/Queue tabs, the plugin manager bar, other plugins' panels/toolbar buttons/status badges, and local open/recent actions in the empty viewport) without modifying the user's stored sidebar tab, with automatic fallback when no live panel is active.
+
+### Changed
+- **Plugin Playback Startup Latency Optimizations (PR #198)**:
+  - Added per-`NetworkGrant` HTTP/1.1 keep-alive connection pooling keyed by `(Origin, confirmed_origin_id, ProxyRouteKey)` with non-blocking idle liveness probes (handling TLS 1.3 `NewSessionTicket`), exact connected proxy-route tracking (eliminating loopback proxy fallback poisoning and maintaining fail-closed direct `peer_addr` SSRF re-checks), and transparent idempotent retry on mid-race stale sockets.
+  - Added zero-RTT probed continuous stream handoff in `RemoteReader` (with bounded `Range: bytes=0-4095` fallback remembered per origin for strict CDNs) and deadlock-free `IoPool::try_submit_immediate()` so primary video and audio/subtitle attachment probes overlap concurrently while cancelling immediately on primary failure.
+- **Compact Windows Titlebar & Unified Minimal Caption Strip (PR #196)**:
+  - Lowered default Windows titlebar height to `30px` (`26–41px` across `0.85×–1.35×` UI scale; macOS unchanged at `36px`) with compact `control_h_sm` Windows titlebar buttons, sleek `40px` OS caption buttons, a unified flush `4 × 40px` (`160px`) Minimal-mode caption strip (`Pin` + `Min`/`Max`/`Close`) preserving Win32 4px unmaximized `HTTOP` resize and Win11 Snap Layouts, and a tighter `250px` right-sidebar crown merge threshold.
+- **Vector App Icon Master & Refreshed macOS/Windows Icons (PR #191)**:
+  - Added pure-vector canonical `Resources/AppIcon.svg` (`1024×1024` Tri-Blade Optical Play Aperture SVG 1.1) and regenerated `Resources/AppIcon.icns` and `crates/iris/app.ico` from the vector master with packaging test coverage.
+
+### Fixed
+- **macOS Bash 3.2 CI Empty-Array Expansion (PR #192)**:
+  - Updated `.github/workflows/check.yml` rustup install steps to use bash 3.2-safe `${extra_args[@]+"${extra_args[@]}"}` expansion under `set -u`, preventing `macos (macos-15)` failures on PRs that do not touch official plugins.
+
+---
+
 ## [v0.0.25] — 2026-12-09
 
 ### Added
