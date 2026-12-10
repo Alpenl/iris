@@ -343,6 +343,10 @@ impl PluginController {
         presets::find_plugin_preset_name(&self.window, full_id)
     }
 
+    pub(crate) fn preset_claims_sidebar(&self, plugin_id: &str, preset_id: &str) -> bool {
+        presets::preset_claims_sidebar(&self.window, plugin_id, preset_id)
+    }
+
     pub(crate) fn plugin_preset_ids(&self) -> Vec<String> {
         presets::plugin_preset_ids(&self.window)
     }

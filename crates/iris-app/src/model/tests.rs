@@ -1199,6 +1199,113 @@ fn effective_sidebar_tabs_hides_empty_plugins_and_auto_falls_back_to_files() {
 }
 
 #[test]
+fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
+    let dir = TempAppDir::new("sidebar-exclusive");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let panel = |title: &str| {
+        Some(Box::new(SidebarPanel {
+            title: title.into(),
+            sections: Vec::new(),
+            timer: None,
+        }))
+    };
+    let show = |id: &str| CommandSpec {
+        id: id.into(),
+        title: "Show".into(),
+        subtitle: None,
+        shortcut_hint: None,
+        context_menu: false,
+    };
+
+    // The owner publishes its panel plus an exclusive preset; a second plugin shows its own panel.
+    let exclusive = |on: bool| iris_api::PresetSpec {
+        id: if on { "binge" } else { "plain" }.into(),
+        name: if on { "Binge" } else { "Plain" }.into(),
+        description: None,
+        icon: None,
+        layout: Some(iris_api::PresetLayoutSpec {
+            sidebar_mode: Some(iris_api::v2::SidebarTab::Plugins),
+            exclusive_sidebar: Some(on),
+            ..Default::default()
+        }),
+        playback: None,
+        open_source_id: None,
+    };
+    let owner_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetSidebar {
+                panel: panel("Owner"),
+            },
+            HostCommand::SetPresets {
+                presets: vec![exclusive(true), exclusive(false)],
+            },
+        ],
+    })
+    .unwrap();
+    let other_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSidebar {
+            panel: panel("Other"),
+        }],
+    })
+    .unwrap();
+    for (id, reply) in [("demo.owner", &owner_reply), ("demo.other", &other_reply)] {
+        let wat = build_simple_routed_wat(&[(b"show_pnl", reply)], &empty_reply);
+        let zip = package_model_plugin_zip(
+            id,
+            &[Capability::UiSidebar],
+            &[show("show_pnl")],
+            None,
+            &wat,
+        );
+        install_plugin_with_grants(
+            &mut app,
+            &dir,
+            id,
+            &zip,
+            BTreeSet::from([Capability::UiSidebar]),
+        );
+        let _ = app.invoke_plugin_command(id, "show_pnl", Instant::now());
+    }
+    let binge = iris_core::preset::plugin_preset_id("demo.owner", "binge");
+    let plain = iris_core::preset::plugin_preset_id("demo.owner", "plain");
+    wait_until_app("both panels and the presets published", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().sidebar_panels().len() == 2 && app.find_preset(&binge).is_some()
+    });
+    app.set_sidebar_mode(SidebarMode::Queue);
+    assert_eq!(app.exclusive_sidebar_plugin(), None);
+
+    // A preset without the flag keeps the normal sidebar.
+    let _ = app.switch_preset(&plain, None, Instant::now()).unwrap();
+    assert_eq!(app.exclusive_sidebar_plugin(), None);
+    assert_eq!(app.effective_sidebar_tabs().len(), 4);
+    assert!(app.plugin_surface_visible("demo.other"));
+
+    // The exclusive preset hides every tab but the owner's panel and hides other plugins.
+    app.set_sidebar_mode(SidebarMode::Queue);
+    let _ = app.switch_preset(&binge, None, Instant::now()).unwrap();
+    assert_eq!(app.exclusive_sidebar_plugin(), Some("demo.owner"));
+    assert_eq!(app.effective_sidebar_tabs(), vec![SidebarMode::Plugins]);
+    assert_eq!(app.sidebar_mode(), SidebarMode::Plugins);
+    assert!(app.plugin_surface_visible("demo.owner"));
+    assert!(!app.plugin_surface_visible("demo.other"));
+    app.set_sidebar_mode(SidebarMode::Files);
+    assert_eq!(app.sidebar_mode(), SidebarMode::Plugins);
+    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Plugins);
+    assert_eq!(app.sidebar_mode(), SidebarMode::Plugins);
+
+    // Leaving the preset gives the sidebar back.
+    let _ = app.switch_preset("default", None, Instant::now()).unwrap();
+    assert_eq!(app.exclusive_sidebar_plugin(), None);
+    assert_eq!(app.effective_sidebar_tabs().len(), 4);
+    assert!(app.plugin_surface_visible("demo.other"));
+
+    app.shutdown_plugins();
+}
+
+#[test]
 fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_single_file_policy() {
     let dir = TempAppDir::new("queue-eof");
     let trace = Rc::new(RefCell::new(Vec::new()));

@@ -149,6 +149,10 @@ pub struct PresetLayoutSpec {
     #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub osd_anchor: Option<PresetOsdAnchor>,
     pub window_size: Option<[f32; 2]>,
+    /// While this preset is active, the sidebar shows only this plugin's panel: no
+    /// Files/Sources/Queue tabs and no other plugin's panel, toolbar buttons or status badges.
+    /// Requires `Capability::UiSidebar`; ignored while the plugin has no live sidebar panel.
+    pub exclusive_sidebar: Option<bool>,
 }
 
 /// Sparse playback, subtitle, and audio policy patch declared by a plugin preset.

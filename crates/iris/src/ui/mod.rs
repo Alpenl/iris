@@ -475,6 +475,27 @@ impl WindowShell {
         self.app.plugins()
     }
 
+    /// Plugin sidebar panels on screen: only the owner's while an exclusive preset is active.
+    pub(in crate::ui) fn visible_sidebar_panels(&self) -> Vec<(&str, &iris_api::SidebarPanel)> {
+        let mut panels = self.plugins().sidebar_panels();
+        panels.retain(|(pid, _)| self.app.plugin_surface_visible(pid));
+        panels
+    }
+
+    /// Plugin toolbar buttons on screen: only the owner's while an exclusive preset is active.
+    pub(in crate::ui) fn visible_toolbar_buttons(&self) -> Vec<(&str, &iris_api::ToolbarButton)> {
+        let mut buttons = self.plugins().toolbar_buttons();
+        buttons.retain(|(pid, _)| self.app.plugin_surface_visible(pid));
+        buttons
+    }
+
+    /// Plugin status badges on screen: only the owner's while an exclusive preset is active.
+    pub(in crate::ui) fn visible_status_badges(&self) -> Vec<(&str, &iris_api::StatusBadge)> {
+        let mut badges = self.plugins().status_badges();
+        badges.retain(|(pid, _)| self.app.plugin_surface_visible(pid));
+        badges
+    }
+
     #[inline]
     pub(in crate::ui) fn ui_locale(&self) -> UiLocale {
         self.app.active_ui_locale()

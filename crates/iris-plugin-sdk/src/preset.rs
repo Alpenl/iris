@@ -148,6 +148,12 @@ impl PresetLayoutBuilder {
         self
     }
 
+    /// Gives this plugin the whole sidebar while the preset is active (requires `UiSidebar`).
+    pub fn exclusive_sidebar(mut self, exclusive: bool) -> Self {
+        self.spec.exclusive_sidebar = Some(exclusive);
+        self
+    }
+
     pub fn build(self) -> PresetLayoutSpec {
         self.spec
     }

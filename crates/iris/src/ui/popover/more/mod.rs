@@ -112,7 +112,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
         .and_then(|k| vis.map(|v| v.overflow_controls(k)))
         .unwrap_or_default();
     let has_stream_variant = active_stream_variant_label(m).is_some();
-    let has_plugin_toolbar = !m.plugins().toolbar_buttons().is_empty();
+    let has_plugin_toolbar = !m.visible_toolbar_buttons().is_empty();
     let has_overflow_rows = overflow.iter().any(|ctrl| match ctrl {
         DockOverflowControl::StreamVariant => has_stream_variant,
         DockOverflowControl::PluginToolbar => has_plugin_toolbar,

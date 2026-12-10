@@ -43,8 +43,7 @@ pub(super) fn render_plugin_toolbar_slot(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let buttons: Vec<(String, iris_api::ToolbarButton)> = m
-        .plugins()
-        .toolbar_buttons()
+        .visible_toolbar_buttons()
         .into_iter()
         .map(|(pid, b)| (pid.to_string(), b.clone()))
         .collect();
