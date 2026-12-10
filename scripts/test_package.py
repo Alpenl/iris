@@ -1755,8 +1755,12 @@ class GuestPolicyDriftTests(unittest.TestCase):
         import struct
 
         inputs = package.application_inputs()
+        self.assertIn("Resources/AppIcon.svg", inputs)
         self.assertIn("Resources/AppIcon.icns", inputs)
         self.assertIn("crates/iris/app.ico", inputs)
+
+        svg_text = (package.ROOT / "Resources/AppIcon.svg").read_text(encoding="utf-8").strip()
+        self.assertTrue(svg_text.startswith("<svg ") and svg_text.endswith("</svg>"))
 
         def parse_png_ihdr(data):
             self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
