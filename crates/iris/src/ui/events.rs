@@ -15,6 +15,7 @@ use iris_core::player::{self, SessionUpdate};
 
 use super::WindowShell;
 use super::views::should_repaint_playback;
+use super::window_manager::WindowManager;
 use crate::platform;
 
 const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
@@ -145,7 +146,7 @@ impl WindowShell {
         }
 
         if let Some(np) = report.now_playing_updated {
-            self.apply_now_playing_snapshot(np);
+            self.apply_now_playing_snapshot(np, cx);
         }
 
         if changes.affects_plugin_state() {
@@ -162,6 +163,7 @@ impl WindowShell {
         if report.eof_outcome != EofOutcome::None {
             let eof_out = self.app.broadcast_plugin_media_ended(now);
             self.apply_plugin_outcome(eof_out, None, cx);
+            cx.defer(WindowManager::maybe_flush_deferred_github_updates);
         }
 
         match report.eof_outcome {
@@ -244,8 +246,13 @@ impl WindowShell {
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
         self.ensure_filmstrip_thumbnails(cx);
-        self.sync_now_playing(true);
+        self.sync_now_playing(true, cx);
         self.announce_plugin_media_if_loaded(cx);
+        let wid = self.window_id;
+        cx.defer(move |cx| {
+            WindowManager::broadcast_store_sync(wid, cx);
+            WindowManager::maybe_flush_deferred_github_updates(cx);
+        });
         if self.overlays.info_open {
             self.app
                 .playback_mut()
@@ -292,7 +299,7 @@ impl WindowShell {
                 now_playing,
             } => {
                 if let Some(snapshot) = now_playing {
-                    self.apply_now_playing_snapshot(snapshot);
+                    self.apply_now_playing_snapshot(snapshot, cx);
                 }
                 self.sync_favorite_scan_handle();
                 self.active_mut().image.reset();
@@ -490,17 +497,25 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn sync_now_playing(&mut self, force: bool) {
+    pub(super) fn sync_now_playing(&mut self, force: bool, cx: &mut Context<Self>) {
         if let Some(snapshot) = self
             .app
             .playback_mut()
             .poll_now_playing(force, Instant::now())
         {
-            self.apply_now_playing_snapshot(snapshot);
+            self.apply_now_playing_snapshot(snapshot, cx);
         }
     }
 
-    pub(super) fn apply_now_playing_snapshot(&mut self, snapshot: Option<NowPlayingSnapshot>) {
+    pub(super) fn apply_now_playing_snapshot(
+        &mut self,
+        snapshot: Option<NowPlayingSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if platform::IS_MACOS {
+            cx.defer(WindowManager::refresh_macos_now_playing);
+            return;
+        }
         let Some(bridge) = &mut self.media_keys else {
             return;
         };

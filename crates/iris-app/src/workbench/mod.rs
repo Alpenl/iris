@@ -110,6 +110,16 @@ impl WorkbenchDomainChanges {
     }
 }
 
+/// Snapshot of shared workbench preferences broadcast between open windows when
+/// a user edits global settings, keymaps, or presets.
+#[derive(Clone, Debug)]
+pub struct WorkbenchSyncSnapshot {
+    pub baseline: Settings,
+    pub active_settings: Settings,
+    pub keymap: Keymap,
+    pub presets: PresetManager,
+}
+
 /// Snapshot of the host window's normal geometry and presentation mode captured for shutdown persistence.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowStateSnapshot {
@@ -417,42 +427,145 @@ impl WorkbenchController {
         blocked
     }
 
+    /// Exports a snapshot of shared preferences (`baseline`, `active_settings`, `keymap`,
+    /// and `presets`) so sibling windows can synchronize without writing to disk.
+    pub fn export_sync_snapshot(&self) -> WorkbenchSyncSnapshot {
+        WorkbenchSyncSnapshot {
+            baseline: self.preset_rt.baseline().clone(),
+            active_settings: self.settings.clone(),
+            keymap: self.keymap.clone(),
+            presets: self.presets.clone(),
+        }
+    }
+
+    /// Clones this workbench state into a [`StartupWorkbench`] for a newly spawned
+    /// secondary window, preserving Fail-Closed write-block flags while ensuring the
+    /// new window starts windowed and unpinned without mutating the shared baseline.
+    pub fn clone_for_secondary_window(&self) -> StartupWorkbench {
+        let mut settings = self.settings.clone();
+        settings.always_on_top = false;
+        settings.window_fullscreen = false;
+        settings.window_maximized = false;
+        StartupWorkbench {
+            workbench: Self {
+                settings,
+                settings_path: self.settings_path.clone(),
+                settings_write_blocked: self.settings_write_blocked,
+                presets: self.presets.clone(),
+                preset_rt: self.preset_rt.clone(),
+                pending_startup_preset: None,
+                startup_preset_transition: None,
+                pending_startup_open_source: None,
+                keymap: self.keymap.clone(),
+                locale: self.locale,
+            },
+        }
+    }
+
+    /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory without writing
+    /// to disk, preserving window-local layout/geometry/pin/volume/speed state.
+    pub fn apply_sync_snapshot(&mut self, snap: &WorkbenchSyncSnapshot) -> WorkbenchDomainChanges {
+        self.preset_rt.sync_external_baseline(snap.baseline.clone());
+
+        let mut merged = snap.active_settings.clone();
+        merged.directory_open = self.settings.directory_open;
+        merged.always_on_top = self.settings.always_on_top;
+        merged.window_width = self.settings.window_width;
+        merged.window_height = self.settings.window_height;
+        merged.window_x = self.settings.window_x;
+        merged.window_y = self.settings.window_y;
+        merged.window_maximized = self.settings.window_maximized;
+        merged.window_fullscreen = self.settings.window_fullscreen;
+        merged.volume = self.settings.volume;
+        merged.speed = self.settings.speed;
+
+        let mut changes = WorkbenchDomainChanges::empty();
+        if self.settings.theme_id != merged.theme_id
+            || self.settings.ui_font_scale != merged.ui_font_scale
+            || self.settings.ui_font != merged.ui_font
+            || self.settings.mono_font != merged.mono_font
+        {
+            changes.theme_changed = true;
+            changes.layout_changed = true;
+            changes.changed = true;
+        }
+        if self.settings.chrome_style != merged.chrome_style
+            || self.settings.fit_window_to_video != merged.fit_window_to_video
+            || self.settings.directory_side != merged.directory_side
+            || self.settings.directory_width != merged.directory_width
+            || self.settings.directory_width_auto != merged.directory_width_auto
+            || self.settings.sidebar_row_density != merged.sidebar_row_density
+            || self.settings.osd_anchor != merged.osd_anchor
+            || self.settings.photo_filmstrip != merged.photo_filmstrip
+        {
+            changes.layout_changed = true;
+            changes.changed = true;
+        }
+        if self.settings.locale != merged.locale {
+            changes.locale_changed = true;
+            changes.changed = true;
+        }
+        if self.settings != merged {
+            self.settings = merged;
+            changes.changed = true;
+        }
+        if self.keymap != snap.keymap {
+            self.keymap = snap.keymap.clone();
+            changes.keymap_changed = true;
+            changes.changed = true;
+        }
+        if self.presets.list() != snap.presets.list() {
+            self.presets = snap.presets.clone();
+            changes.changed = true;
+        }
+        changes
+    }
+
     /// Persists user-edited `volume`, `speed`, and optional window geometry/mode into
-    /// `settings.conf` during graceful window shutdown.
+    /// `settings.conf` during graceful window shutdown without letting window-local
+    /// toggles (`always_on_top`, `directory_open`) clobber peer windows' saved settings.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
         speed: f64,
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
-        self.settings.volume = Some(volume.clamp(0., self.settings.max_volume()));
-        if self.settings.remember_speed && !self.preset_rt.owns_speed() {
-            self.settings.speed = Some(speed.clamp(MIN_SPEED, MAX_SPEED));
-        }
-        if self.settings.remember_window_size
-            && let Some(snap) = window_state_to_save
-        {
-            if !self.preset_rt.owns_window_size()
-                && let Some((w, h)) = snap.normal_size
-                && w.is_finite()
-                && h.is_finite()
-                && w >= 480.
-                && h >= 300.
-            {
-                self.settings.window_width = Some(w);
-                self.settings.window_height = Some(h);
+        let clamped_vol = volume.clamp(0., self.settings.max_volume());
+        let save_speed = (self.settings.remember_speed && !self.preset_rt.owns_speed())
+            .then(|| speed.clamp(MIN_SPEED, MAX_SPEED));
+        let remember_win = self.settings.remember_window_size;
+        let owns_win_size = self.preset_rt.owns_window_size();
+
+        let apply_fields = |s: &mut Settings| {
+            s.volume = Some(clamped_vol);
+            if let Some(sp) = save_speed {
+                s.speed = Some(sp);
             }
-            if let Some((x, y)) = snap.normal_origin
-                && x.is_finite()
-                && y.is_finite()
-            {
-                self.settings.window_x = Some(x);
-                self.settings.window_y = Some(y);
+            if remember_win && let Some(snap) = window_state_to_save {
+                if !owns_win_size
+                    && let Some((w, h)) = snap.normal_size
+                    && w.is_finite()
+                    && h.is_finite()
+                    && w >= 480.
+                    && h >= 300.
+                {
+                    s.window_width = Some(w);
+                    s.window_height = Some(h);
+                }
+                if let Some((x, y)) = snap.normal_origin
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    s.window_x = Some(x);
+                    s.window_y = Some(y);
+                }
+                s.window_fullscreen = snap.fullscreen;
+                s.window_maximized = !snap.fullscreen && snap.maximized;
             }
-            self.settings.window_fullscreen = snap.fullscreen;
-            self.settings.window_maximized = !snap.fullscreen && snap.maximized;
-        }
-        self.save_settings();
+        };
+
+        apply_fields(&mut self.settings);
+        self.preset_rt.commit_shutdown_fields(apply_fields);
     }
 }
 

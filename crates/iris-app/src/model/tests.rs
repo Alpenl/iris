@@ -2276,3 +2276,159 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
 
     app.shutdown_plugins();
 }
+
+#[test]
+fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag() {
+    let dir = TempAppDir::new("multi-window-lifecycle");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let store_dir = dir.join("store");
+    let locations_file = dir.join("locations.json");
+    let plugins_dir = dir.join("plugins-v2");
+    let video_a = dir.join("clip_a.mp4");
+    let video_b = dir.join("clip_b.mp4");
+    std::fs::write(&video_a, b"a").unwrap();
+    std::fs::write(&video_b, b"b").unwrap();
+
+    let now = Instant::now();
+    let startup_a = StartupWorkbench::from_paths(settings_file.clone(), keymap_file);
+    let host = Arc::new(
+        PluginHost::open_in(
+            &plugins_dir,
+            CredentialVault::in_memory(),
+            &startup_a.settings().disabled_plugins,
+            false,
+        )
+        .expect("open shared plugin host"),
+    );
+    let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
+
+    let build_shared_model = |wb: crate::workbench::WorkbenchController,
+                              media: PathBuf,
+                              trace: Rc<RefCell<Vec<&'static str>>>| {
+        let (plugins, _wake) = PluginController::open_shared_window(
+            Arc::clone(&host),
+            Arc::clone(&gh_updater),
+            &wb.settings().disabled_plugins,
+            &wb.settings().theme_id,
+            Vec::new(),
+            now,
+        );
+        let catalog = CatalogController::with_stores(
+            LocationStore::load_from(&locations_file),
+            Store::load_from_dir(&store_dir),
+            SidebarMode::Files,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
+        );
+        let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
+        AppModel::from_parts(playback, catalog, plugins, wb)
+    };
+
+    let startup_b = startup_a.workbench.clone_for_secondary_window();
+    let trace_a = Rc::new(RefCell::<Vec<&'static str>>::default());
+    let trace_b = Rc::new(RefCell::<Vec<&'static str>>::default());
+    let mut win_a = build_shared_model(startup_a.workbench, video_a.clone(), trace_a.clone());
+    let mut win_b = build_shared_model(startup_b.workbench, video_b.clone(), trace_b.clone());
+
+    // 1. Occupancy classification matches the approved multi-window policy.
+    assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Video);
+    assert!(win_a.window_occupancy().is_protected());
+    win_a.playback.session_mut().kind = Some(Kind::Photo);
+    assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Photo);
+    assert!(!win_a.window_occupancy().is_protected());
+    win_a.playback.session_mut().kind = Some(Kind::Audio);
+    win_a.playback.session_mut().state.paused = false;
+    win_a.playback.session_mut().state.ended = false;
+    assert_eq!(
+        win_a.window_occupancy(),
+        crate::WindowOccupancy::AudioPlaying
+    );
+    assert!(win_a.window_occupancy().is_protected());
+    win_a.playback.session_mut().state.paused = true;
+    assert_eq!(
+        win_a.window_occupancy(),
+        crate::WindowOccupancy::AudioPaused
+    );
+    assert!(!win_a.window_occupancy().is_protected());
+    win_a.playback.session_mut().kind = None;
+    win_a.playback.session_mut().state.loaded = false;
+    win_a.playback.session_mut().local_path = None;
+    assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Idle);
+    assert!(!win_a.window_occupancy().is_protected());
+    // Restore video state for shutdown progress flush check.
+    win_a.playback.session_mut().kind = Some(Kind::Video);
+    win_a.playback.session_mut().state.loaded = true;
+    win_a.playback.session_mut().local_path = Some(video_a.clone());
+    win_a.playback.session_mut().state.time_pos = 33.0;
+    win_a.playback.session_mut().state.duration = 120.0;
+    win_a.playback.session_mut().state.volume = 25.0;
+
+    // 2. Shutting down background Window A with `persist_settings = false` flushes its Store
+    //    progress and shuts down ONLY its Session + WindowSession (NOT settings.conf, and NOT
+    //    the shared PluginHost!).
+    let mut coord_a = WindowShutdownCoordinator::default();
+    assert!(win_a.shutdown_with_coordinator_and_persist(
+        &mut coord_a,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((10.0, 20.0)),
+            normal_size: Some((700.0, 500.0)),
+            maximized: false,
+            fullscreen: false,
+        }),
+        false,
+        Instant::now(),
+        || trace_a.borrow_mut().push("sleep_off"),
+        || trace_a.borrow_mut().push("media_keys_off"),
+        || trace_a.borrow_mut().push("surface_drop"),
+    ));
+    assert_eq!(
+        trace_a.borrow().as_slice(),
+        &[
+            "sleep_off",
+            "media_keys_off",
+            "surface_drop",
+            "session_shutdown"
+        ],
+        "VideoSurface must drop strictly before Session::shutdown"
+    );
+    // Store progress from Window A was flushed, while settings.conf was NOT written with 700x500.
+    let store_after_a = Store::load_from_dir(&store_dir);
+    assert_eq!(store_after_a.resume(&MediaUri::Local(video_a)), 33.0);
+    assert!(
+        !settings_file.exists(),
+        "persist_settings=false must not write settings.conf"
+    );
+
+    // 3. Shared PluginHost stays alive for Window B (Window B can still poll plugins and a
+    //    new 3rd window session can still open cleanly against `host`).
+    let _ = win_b.poll_plugins(Instant::now());
+    let (probe_win, _probe_rx) = host.open_window(&[], "graphite");
+    probe_win.shutdown();
+
+    // 4. Focused/MRU Window B shuts down with `persist_settings = true`, persisting its own
+    //    authoritative geometry & volume cleanly.
+    win_b.playback.session_mut().state.volume = 88.0;
+    let mut coord_b = WindowShutdownCoordinator::default();
+    assert!(win_b.shutdown_with_coordinator_and_persist(
+        &mut coord_b,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((200.0, 140.0)),
+            normal_size: Some((1360.0, 820.0)),
+            maximized: false,
+            fullscreen: false,
+        }),
+        true,
+        Instant::now(),
+        || trace_b.borrow_mut().push("sleep_off"),
+        || trace_b.borrow_mut().push("media_keys_off"),
+        || trace_b.borrow_mut().push("surface_drop"),
+    ));
+    let saved = Settings::load_from(&settings_file);
+    assert_eq!(saved.volume, Some(88.0));
+    assert_eq!(saved.window_width, Some(1360.0));
+    assert_eq!(saved.window_height, Some(820.0));
+
+    host.shutdown();
+}

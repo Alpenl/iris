@@ -75,6 +75,10 @@ impl WindowShell {
                 self.apply_workbench_changes(outcome.workbench, Some(window), cx);
                 self.apply_plugin_outcome(plugin_out, Some(window), cx);
                 self.reconcile_plugin_presets(Some(window), cx);
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+                });
                 let loc = self.ui_locale();
                 self.show_toast(s_bk::restored_summary_toast(loc, &outcome.summary), cx);
             }

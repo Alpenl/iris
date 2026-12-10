@@ -309,6 +309,18 @@ impl Store {
         }
     }
 
+    /// Reloads on-disk records, recent items, and annotations while preserving and
+    /// merging any pending local edits under `records.lock` for multi-window sync.
+    pub fn refresh_from_disk(&mut self) {
+        let Some(dir) = self.target_dir() else {
+            return;
+        };
+        self.refresh_records = true;
+        self.refresh_recent = true;
+        self.save();
+        self.annotations = annotations::AnnotationStore::load(&dir);
+    }
+
     /// Unlike `save()`, waits up to 1 second for `records.lock` for the final save before shutdown.
     pub fn save_on_shutdown(&mut self) {
         if let Err(e) =

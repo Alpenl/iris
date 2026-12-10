@@ -141,6 +141,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_search" => locale.pick("搜索目录", "Search Folder"),
         "toggle_favorite" => locale.pick("收藏 / 取消收藏", "Favorite / Unfavorite"),
         "take_screenshot" => locale.pick("保存当前帧截图", "Save Screenshot"),
+        "new_window" => locale.pick("新建窗口", "New Window"),
         "toggle_directory" => locale.pick("展开 / 收起侧栏", "Toggle Sidebar"),
         "toggle_fullscreen" => locale.pick("切换全屏", "Toggle Fullscreen"),
         "cycle_window_size" => locale.pick("循环切换窗口大小", "Cycle Window Size"),
@@ -218,6 +219,7 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_search" => "search filter ss sousuo",
         "toggle_favorite" => "favorite star bookmark sc shoucang",
         "take_screenshot" => "screenshot capture snapshot jt jietu",
+        "new_window" => "new window multi open xjck xinjian chuangkou",
         "toggle_directory" => "sidebar directory panel cl celan mulu",
         "toggle_fullscreen" => "fullscreen qp quanping",
         "cycle_window_size" => {

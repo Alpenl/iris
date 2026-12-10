@@ -195,16 +195,22 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     let server = Server::new();
     let fixture = Fixture::load("IRIS_V2_WEBDAV_PACKAGE");
     let mut one = fixture.open_window();
-    let mut second = fixture.open_window();
-    assert!(!second.is_connected());
+    let two = fixture.open_window();
+    let three = fixture.open_window();
+    let four = fixture.open_window();
+    assert!(
+        one.is_connected() && two.is_connected() && three.is_connected() && four.is_connected()
+    );
+    let mut fifth = fixture.open_window();
+    assert!(!fifth.is_connected());
     assert!(matches!(
-        second.poll().notices.as_slice(),
+        fifth.poll().notices.as_slice(),
         [Notice::Error {
-            code: ErrorCode::Backpressure,
+            code: ErrorCode::QuotaExceeded,
             ..
         }]
     ));
-    drop(second);
+    drop((two, three, four, fifth));
 
     wait(|| {
         let ready = one.is_ready("iris.webdav");

@@ -8,7 +8,6 @@ mod files;
 mod queue;
 mod sources;
 
-pub(in crate::ui) use catalog_sync::clear_pending_remote_search_clear;
 pub(in crate::ui) use entries::{
     can_merge_entries_into_controls_header, sidebar_entries_bar_height,
 };

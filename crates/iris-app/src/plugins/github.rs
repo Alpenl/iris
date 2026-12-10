@@ -2,12 +2,13 @@
 //! update checks, playback-idle deferred hot-reloads, and capability escalation reviews.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iris_api::v2::Capability;
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
-    GithubCheckTarget, GithubPluginSpec, GithubSourceRecord, PluginUpdaterConfig,
+    GithubCheckTarget, GithubPluginSpec, GithubSourceRecord, PluginRegistry, PluginUpdaterConfig,
     PluginUpdaterEvent, PluginUpdaterHandle, parse_github_plugin_spec,
 };
 
@@ -48,8 +49,19 @@ struct EscalatedGithubUpgrade {
     meta: Option<PendingGithubReviewMeta>,
 }
 
+/// Lightweight app-wide mirror of GitHub installer / community directory state synced
+/// across open windows so Settings → Plugins reflects shared background progress.
+#[derive(Clone, Debug, Default)]
+pub struct PluginGithubMirror {
+    pub installing_spec: Option<String>,
+    pub checking_updates: bool,
+    pub directory_registry: Option<PluginRegistry>,
+    pub directory_loading: bool,
+    pub directory_last_error: Option<String>,
+}
+
 pub(super) struct GithubPluginOrchestrator {
-    pub handle: PluginUpdaterHandle,
+    pub handle: Arc<PluginUpdaterHandle>,
     pub installing_spec: Option<String>,
     pub installing_parsed: Option<GithubPluginSpec>,
     pub checking_updates: bool,
@@ -64,7 +76,7 @@ pub(super) struct GithubPluginOrchestrator {
 impl Default for GithubPluginOrchestrator {
     fn default() -> Self {
         Self {
-            handle: PluginUpdaterHandle::disabled(),
+            handle: Arc::new(PluginUpdaterHandle::disabled()),
             installing_spec: None,
             installing_parsed: None,
             checking_updates: false,
@@ -86,8 +98,83 @@ impl PluginController {
 
     /// Activates the GitHub plugin installer & auto-updater with custom endpoints (for loopback E2E tests).
     pub fn enable_github_updater_with_config(&mut self, config: PluginUpdaterConfig) {
-        self.github.handle.shutdown();
-        self.github.handle = PluginUpdaterHandle::new(config, self.window.waker());
+        if self.owns_github_updater {
+            self.github.handle.shutdown();
+        }
+        self.github.handle = Arc::new(PluginUpdaterHandle::new(config, self.window.waker()));
+        self.owns_github_updater = true;
+    }
+
+    pub fn export_github_mirror(&self) -> PluginGithubMirror {
+        PluginGithubMirror {
+            installing_spec: self.github.installing_spec.clone(),
+            checking_updates: self.github.checking_updates,
+            directory_registry: self.directory.registry.clone(),
+            directory_loading: self.directory.loading,
+            directory_last_error: self.directory.last_error.clone(),
+        }
+    }
+
+    pub fn apply_github_mirror(&mut self, mirror: &PluginGithubMirror) -> bool {
+        let mut changed = false;
+        if self.github.installing_spec != mirror.installing_spec {
+            self.github.installing_spec = mirror.installing_spec.clone();
+            if self.github.installing_spec.is_none() {
+                self.github.installing_parsed = None;
+            }
+            changed = true;
+        }
+        if self.github.checking_updates != mirror.checking_updates {
+            self.github.checking_updates = mirror.checking_updates;
+            changed = true;
+        }
+        if self.directory.loading != mirror.directory_loading {
+            self.directory.loading = mirror.directory_loading;
+            changed = true;
+        }
+        if self.directory.last_error != mirror.directory_last_error {
+            self.directory.last_error = mirror.directory_last_error.clone();
+            changed = true;
+        }
+        if let Some(reg) = &mirror.directory_registry {
+            let needs_update = self.directory.registry.as_ref().is_none_or(|cur| {
+                cur.updated_at != reg.updated_at || cur.entries.len() != reg.entries.len()
+            });
+            if needs_update {
+                self.directory.registry = Some(reg.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Returns the plugin ID(s) currently actively playing media inside this window.
+    pub fn active_playing_plugin_ids<P: SessionPort>(&self, player: &P) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        let st = player.state();
+        if !st.loaded || st.ended {
+            return ids;
+        }
+        if let Some(MediaUri::Plugin { plugin_id, .. }) = player.current_media_uri() {
+            ids.insert(plugin_id);
+        }
+        if !self.stream.scoped_released
+            && let Some(pid) = &self.stream.stream_plugin
+        {
+            ids.insert(pid.clone());
+        }
+        ids
+    }
+
+    /// Drains queued events from a shared app-level [`PluginUpdaterHandle`] on the
+    /// deterministic target window chosen by `WindowManager`, deferring automatic hot-reloads
+    /// whenever the plugin is actively playing in *any* open window.
+    pub fn drain_shared_github_updater_events<P: SessionPort>(
+        &mut self,
+        mut ctx: PluginContext<'_, P>,
+        active_plugins_elsewhere: &BTreeSet<String>,
+    ) -> PluginBatchOutcome {
+        self.drain_github_updater_events_ref(&mut ctx, Some(active_plugins_elsewhere))
     }
 
     pub fn is_github_installing(&self) -> Option<&str> {
@@ -354,9 +441,20 @@ impl PluginController {
         owns_uri || owns_stream
     }
 
+    /// Flushes deferred playback-idle GitHub plugin updates when neither this window nor
+    /// any sibling window (`active_plugins_elsewhere`) is actively playing the plugin.
+    pub fn flush_shared_idle_github_updates<P: SessionPort>(
+        &mut self,
+        player: &P,
+        active_plugins_elsewhere: &BTreeSet<String>,
+    ) -> PluginBatchOutcome {
+        self.flush_idle_github_updates_ref(player, Some(active_plugins_elsewhere))
+    }
+
     pub(super) fn flush_idle_github_updates_ref<P: SessionPort>(
         &mut self,
         player: &P,
+        active_plugins_elsewhere: Option<&BTreeSet<String>>,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if self.github.deferred_idle.is_empty() {
@@ -366,7 +464,10 @@ impl PluginController {
             .github
             .deferred_idle
             .keys()
-            .filter(|pid| !self.is_plugin_actively_playing(player, pid))
+            .filter(|pid| {
+                !active_plugins_elsewhere.is_some_and(|active| active.contains(*pid))
+                    && !self.is_plugin_actively_playing(player, pid)
+            })
             .cloned()
             .collect();
         for pid in ready_ids {
@@ -404,6 +505,7 @@ impl PluginController {
     pub(super) fn drain_github_updater_events_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
+        active_plugins_elsewhere: Option<&BTreeSet<String>>,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let events = self.github.handle.drain_events(32);
@@ -473,7 +575,12 @@ impl PluginController {
                         log::info!("Automatic update cancelled (policy changed): {plugin_id}");
                         continue;
                     }
-                    if !manual && self.is_plugin_actively_playing(ctx.player, &plugin_id) {
+                    let playing_elsewhere =
+                        active_plugins_elsewhere.is_some_and(|active| active.contains(&plugin_id));
+                    if !manual
+                        && (playing_elsewhere
+                            || self.is_plugin_actively_playing(ctx.player, &plugin_id))
+                    {
                         self.github.deferred_idle.insert(
                             plugin_id,
                             StagedIdleUpdate {

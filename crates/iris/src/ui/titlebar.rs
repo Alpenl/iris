@@ -25,7 +25,8 @@ use iris_core::settings::Side;
 
 use super::WindowShell;
 use super::actions::{
-    OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, ToggleAlwaysOnTop,
+    NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
+    ToggleAlwaysOnTop,
 };
 use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
@@ -342,6 +343,7 @@ pub(super) fn render_minimal_window_controls(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppMenuAction {
+    NewWindow,
     OpenFile,
     OpenFolder,
     OpenUrl,
@@ -353,6 +355,8 @@ enum AppMenuAction {
 }
 
 const APP_MENU_LAYOUT: &[Option<AppMenuAction>] = &[
+    Some(AppMenuAction::NewWindow),
+    None,
     Some(AppMenuAction::OpenFile),
     Some(AppMenuAction::OpenFolder),
     Some(AppMenuAction::OpenUrl),
@@ -396,6 +400,11 @@ impl WindowShell {
         self.overlays.close_app_menu();
         self.reconcile_hover_bottom_bars(window, cx);
         match action {
+            AppMenuAction::NewWindow => {
+                self.new_window(&NewWindow, window, cx);
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
             AppMenuAction::OpenFile => {
                 self.open_file(&OpenFile, window, cx);
                 self.wake_cursor(cx);
@@ -537,6 +546,12 @@ pub(super) fn render_app_menu(
                 return menu_divider(t).into_any_element();
             };
             let (id, glyph, label, shortcut) = match action {
+                AppMenuAction::NewWindow => (
+                    "app-menu-new-window",
+                    Icon::Plus,
+                    action_title(loc, "new_window"),
+                    m.key_hint("new_window"),
+                ),
                 AppMenuAction::OpenFile => (
                     "app-menu-open-file",
                     Icon::FolderOpen,

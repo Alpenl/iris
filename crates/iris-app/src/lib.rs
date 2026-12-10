@@ -9,6 +9,7 @@ pub mod model;
 pub mod playback;
 pub mod plugins;
 pub mod updater;
+pub mod window_routing;
 pub mod workbench;
 
 pub use iris_core::locale::{AppLocale, UiLocale};
@@ -47,22 +48,26 @@ pub use plugins::{
     MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS, OpenUrlOutcome,
     PLUGIN_AUTO_CHECK_INTERVAL, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
     PluginController, PluginDiagnosticsSnapshot, PluginDirectoryState, PluginDomainChanges,
-    PluginGithubCardState, PluginLogEntry, PluginModalState, PluginRegistry, PluginSideEffect,
-    PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem, RegistryEntry, RegistryKind,
-    StartedThumbnailFetch, ThumbKey, ThumbnailCache, ViewTimerSlot, api_to_resolved_chrome_style,
-    can_seek_skip_range, capability_audit_groups, error_code_label, error_code_label_for,
-    filtered_registry_entries, find_plugin_playlist_index, plugin_theme_options,
-    plugin_theme_status_for, remote_search_query, resolve_playlist_current, run_view_timer,
-    should_record_progress, should_suppress_playback_error_toast,
+    PluginGithubCardState, PluginGithubMirror, PluginLogEntry, PluginModalState, PluginRegistry,
+    PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
+    RegistryEntry, RegistryKind, StartedThumbnailFetch, ThumbKey, ThumbnailCache, ViewTimerSlot,
+    api_to_resolved_chrome_style, can_seek_skip_range, capability_audit_groups, error_code_label,
+    error_code_label_for, filtered_registry_entries, find_plugin_playlist_index,
+    plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
+    run_view_timer, should_record_progress, should_suppress_playback_error_toast,
 };
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
+pub use window_routing::{
+    OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, classify_open_paths,
+    is_plugin_package_path, route_open_request,
+};
 pub use workbench::{
     BackupImportOutcome, FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode, InitialWindowState,
     MIN_WINDOW_SIZE, PresetDeleteStep, PresetSaveStep, PresetSwitchStep, ResizeEdge,
     ShortcutRecordOutcome, SidebarWidthParams, StartupWorkbench, WindowFitAnchor,
     WindowStateSnapshot, WorkRect, WorkbenchController, WorkbenchDomainChanges,
-    apply_appearance_reset_defaults, aspect_within_deadband, compute_auto_sidebar_width,
-    compute_fitted_window_rect, compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
-    effective_video_display_size, fit_video_viewport_size, initial_window_size,
-    initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
+    WorkbenchSyncSnapshot, apply_appearance_reset_defaults, aspect_within_deadband,
+    compute_auto_sidebar_width, compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
+    constrain_aspect_resize_rect, effective_video_display_size, fit_video_viewport_size,
+    initial_window_size, initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
 };

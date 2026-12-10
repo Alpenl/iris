@@ -41,7 +41,7 @@
 
 | # | 结论 | 状态 |
 |---|---|---|
-| 3.1 | **会话挂在视口上，不挂在窗口上**：窗口持有独立的 `viewport: Viewport` 结构体（封装独立会话、画面层、矩形和照片变换，待真正实现同屏对比时再扩为多视口集合）。 | 已完成；不提前实现同屏对比 |
+| 3.1 | **会话挂在视口上，不挂在窗口上**：每个窗口持有独立的 `viewport: Viewport` 结构体（封装独立 `Session`、画面层、矩形和照片变换）。自 `v0.0.26` 起支持多个独立系统窗口并行播放（由进程级 `WindowManager` 统筹窗口路由、共享 `Arc<PluginHost>` 与单实例服务），同时保留视口级所有权以兼容未来的同屏对比扩展。 | 已完成（多窗口播放于 `v0.0.26` 落地；不提前实现单窗多视口同屏对比） |
 | 3.2 | **上下文驱动的输入**：键盘按 `Workspace` / `Viewport` / `SearchInput` / `CommandPalette` 与 `media` 匹配；指针与捏合手势经同样的状态策略解析。 | 已完成（`input.rs` + `platform/`） |
 | 3.3 | **许可走路线 B**：主程序 `MIT OR Apache-2.0`，保留商业 / 闭源扩展可能；媒体动态库独立遵守 LGPL。 | 已落实，见第 5 节 |
 | 3.4 | **媒体只读 + 路径做主键**：内核对媒体文件和目录永远只读，个人数据（设置、收藏、进度、最近打开、插件）全放应用数据目录，照片缩略图仅驻留内存。内容指纹重新匹配尚未做。 | 只读已遵守；收藏、进度与最近打开已实现（`store.rs`） |
@@ -75,6 +75,7 @@
 | 4.8 | 中期方向校准与全远程协议插件化收口（见 `DISCUSSIONS.md`）。HTTP(S) 播放通过会话专属 `PlaybackRelay`，内部仍用结构化 libmpv 命令。WebDAV 按标准插件协议实现，凭据按作用域存入系统安全凭据库，统一 `MediaUri`、`CatalogItem`、`PlayQueue` 和 `Store`（同期引入的工作区预设子系统已于 4.9 退役；早期基于行数的硬阻断门禁后续亦依 `AGENTS.md` §1.4 精简为纯架构红线校验）。 | 已完成 |
 | 4.9 | 宿主 UI 壳层与插件外观收口（A1 + B2）及两层自由度演进（#141 / #142）：A1 + B2 退役 `PresetManager`/`PresetRuntime`、`layout.json`、`ShellLayoutSpec`、`ChromeLayoutSpec` 与 `layout_editor`，保留 `RETIRED_KEYS` 零报错前向兼容；随后 #141 / #142 在不放松任何 OS/主机/数据安全红线的前提下确立“本体克制 + 插件能力最大化”两层原则：引入 `ChromeStyle::Minimal` 与声明式 `UiThemeSpec.shell: Option<UiShellSpec>`（由 `iris-app::EffectiveShellConfig` 统一仲裁）、剥离插件审美钳制（仅保留 `window_bg |= 0xFF`）、加固 `ResetAppearance` 逃生网（清空全部静/动态叠层并禁用大面积不透明遮罩循环插件）、开放响应宽度槽位（`UiStatus` 2..=6 + `SetStatuses`、`UiToolbar` 4/8/12）、增量布局/媒体控件与矢量叠层（`Row`/`Column`/`Card`/`Badge`/`Image`、`Polyline`/`Circle`、可调尺寸弹窗与可折叠分区）、补全播放/队列/源条目/内联 Blob 字幕/剪贴板/状态列举/公网子域 Cookie 与 `settings_command_id` 能力，并以 `decode_exact_with_open_keys`、`HostEvent::Unknown`、`Init.features` 与 opt-in `subscribe_events` 保障 `protocol: 2 / ABI: 2` 双向兼容。 | 已实现（待 macOS / Windows 实机验收） |
 | 4.10 | 工作区预设与插件模式（`presets_v1`）：在现代 `Theme × ChromeStyle` 模型上以稀疏覆盖（`1B+` 基线隔离，不复活已退役的 `layout.json` / `layout_editor` 及 4 个旧布尔键）恢复右上角标题栏预设下拉菜单、5 套内置场景预设（默认/沉浸观影/极简无框/精听学习/小窗置顶）、自定义预设保存（窗口尺寸为默认关闭的独立勾选项）与「设置 → 外观 → 工作区预设」管理页，同步纳入 `backup.rs` 便携备份与快捷键录制（`cycle_preset` + `preset:*`）；并向插件协议 2 开放 `Manifest.presets`、运行期 3 态 `HostCommand::SetPresets`、受用户交互门禁的 `HostCommand::ActivatePreset` 及单播生命周期事件 `HostEvent::{PresetActivated, PresetDeactivated}`（结构上禁止插件跨插件启停或引用其他插件主题，`theme: "self"` 与 `open_source_id` 分别受 `UiTheme`/`MediaSource` 能力约束）。 | 已实现（自动化测试通过，待 macOS / Windows 实机验收） |
+| 4.11 | 多窗口媒体播放（`v0.0.26`）：引入进程级 `WindowManager` GPUI 全局协调器与无头路由模块 `iris-app::window_routing`，当当前窗口正在观看视频、播放音频或加载媒体时，外部系统打开（macOS `on_open_urls`/Windows 单实例 IPC）、`文件 → 打开`/`打开 URL`/最近记录与视口拖放媒体自动在层叠新窗口中打开而不覆盖当前窗口（纯外挂字幕与 `.irisplugin` 安装包仍作用于原窗口；窗内翻页/目录/队列/书签留在当前窗口并新增右键「在新窗口中打开」与 `Cmd/Ctrl+N` 新建窗口）；各窗口独立播放声音与进度、共享进程级 `Arc<PluginHost>`（恢复 `MAX_PLUGIN_WINDOWS = 4` 并发会话，第 5+ 窗口优雅降级原生播放）、`Arc<PluginUpdaterHandle>`、`UpdaterController`、macOS `MediaKeyBridge`（活跃/播放窗口仲裁）与 `ControlPipe`，Windows 防休眠改用进程引用计数，`InlineSvgCache` 迁回每窗 `PluginUiState`，跨窗同步设置/书签/收藏并在多窗退出时由 MRU 焦点窗口独占落盘 `settings.conf`。 | 已实现（待 macOS / Windows CI 与实机验收） |
 
 ## 5. 许可：路线 B
 

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_api::TitlebarMode;
-use iris_app::{EffectiveShellConfig, PresetSwitchOutcome, WorkbenchDomainChanges};
+use iris_app::{
+    EffectiveShellConfig, PresetSwitchOutcome, WorkbenchDomainChanges, WorkbenchSyncSnapshot,
+};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
@@ -18,6 +20,7 @@ use super::actions::{app_menus, rebind_keys};
 use super::chrome::DirectoryPopup;
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
 use super::strings::presets as p_str;
+use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
@@ -128,6 +131,54 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
+            let wid = self.window_id;
+            cx.defer(move |cx| WindowManager::broadcast_workbench_sync(wid, cx));
+            self.notify_ui(cx);
+        }
+    }
+
+    /// Applies a [`WorkbenchSyncSnapshot`] broadcast from a sibling window without writing
+    /// to disk or re-broadcasting, keeping global preferences/themes/keymaps synchronized
+    /// while preserving window-local layout/geometry/pin state.
+    pub(super) fn apply_synced_workbench_snapshot(
+        &mut self,
+        snap: &WorkbenchSyncSnapshot,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = self.app.apply_workbench_sync_snapshot(snap);
+        if changes.theme_changed {
+            self.sync_theme_tokens(cx);
+            if self.auto_hide_chrome_active() && self.dock_is_visible() {
+                self.reveal_dock(cx);
+            }
+        } else if changes.layout_changed {
+            self.refresh_cached_shell_config();
+            if self.chrome.startup_synced {
+                self.sync_shell_transitions(cx);
+            }
+        }
+        if changes.theme_changed || changes.layout_changed {
+            if !self.auto_hide_chrome_active() || !self.dock_is_visible() {
+                self.chrome.chrome_visible = false;
+            }
+            if platform::IS_MACOS {
+                self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
+                if let Some(w) = window.as_deref() {
+                    self.sync_macos_traffic_lights(w, cx);
+                }
+            }
+            if let Some(w) = window.as_deref() {
+                self.sync_window_fit(w, cx);
+            } else {
+                self.schedule_sync_window_fit(cx);
+            }
+            self.sync_viewport_effects(cx);
+        }
+        if changes.locale_changed || changes.theme_changed || changes.layout_changed {
+            self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
+        }
+        if changes.changed {
             self.notify_ui(cx);
         }
     }
@@ -187,8 +238,17 @@ impl WindowShell {
         for pid in &outcome.cleared_sidebar_plugins {
             self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
         }
+        let cleared_ids = outcome.cleared_sidebar_plugins.clone();
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(outcome.workbench, Some(window), cx);
+        let wid = self.window_id;
+        cx.defer(move |cx| {
+            WindowManager::broadcast_plugin_lifecycle(
+                wid,
+                PluginLifecycleBroadcast::ResetAppearance(cleared_ids),
+                cx,
+            );
+        });
         self.notify_ui(cx);
         let loc = self.ui_locale();
         self.show_toast(

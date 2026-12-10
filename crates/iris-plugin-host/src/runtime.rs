@@ -24,7 +24,10 @@ use iris_api::v2::{
     ErrorCode, Generation, HostEvent, Id, Manifest, Role, source::SourceDescriptor,
 };
 use iris_base::rt::CancelToken;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 pub(super) use window::WindowState;
 
 struct LogRateLimiter {
@@ -62,7 +65,7 @@ pub(crate) struct Control {
     origins: OriginStore,
     services: Arc<ControlServices>,
     actor: Option<Actor>,
-    window: Option<(Id, WindowState)>,
+    windows: BTreeMap<Id, WindowState>,
     sources: Vec<SourceDescriptor>,
     log_limiter: LogRateLimiter,
     stopped: bool,
@@ -216,7 +219,7 @@ impl Control {
             origins,
             services,
             actor,
-            window: None,
+            windows: BTreeMap::new(),
             sources,
             log_limiter: LogRateLimiter::new(),
             stopped: false,

@@ -197,7 +197,12 @@ pub(super) fn render_plugin_directory(
             )
             .flex_none()
             .on_click(model_listener(model, |this, _, _, cx| {
+                let wid = this.window_id;
+                super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
                 let _ = this.app.refresh_plugin_directory();
+                cx.defer(move |cx| {
+                    super::super::window_manager::WindowManager::broadcast_github_mirror(wid, cx);
+                });
                 this.notify_ui(cx);
             })),
         );
@@ -340,11 +345,20 @@ pub(super) fn render_plugin_directory(
                 t,
             )
             .on_click(model_listener(model, move |this, _, w, cx| {
+                let wid = this.window_id;
+                super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
                 match this
                     .app
                     .install_registry_entry(&entry_id, env!("CARGO_PKG_VERSION"))
                 {
-                    Ok(out) => this.apply_plugin_outcome(out, Some(w), cx),
+                    Ok(out) => {
+                        this.apply_plugin_outcome(out, Some(w), cx);
+                        cx.defer(move |cx| {
+                            super::super::window_manager::WindowManager::broadcast_github_mirror(
+                                wid, cx,
+                            );
+                        });
+                    }
                     Err(err) => this.show_error_toast(err, cx),
                 }
             }))

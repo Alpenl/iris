@@ -607,6 +607,10 @@ fn favorite_star(
     row_action_icon(("dir-fav", ix), glyph, is_fav, false, t)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.app.toggle_favorite(&uri);
+            let wid = this.window_id;
+            cx.defer(move |cx| {
+                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+            });
             if !this.catalog().is_favorite_scan_in_flight() {
                 this.catalog_ui.favorite_scan = None;
             }
@@ -834,7 +838,8 @@ pub(super) fn render_sidebar_files(
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
-    if super::catalog_sync::take_pending_remote_search_clear(m.catalog().dir_generation())
+    if m.catalog_ui
+        .take_pending_remote_search_clear(m.catalog().dir_generation())
         && m.catalog().search_query().trim().is_empty()
         && m.active_plugin_remote_search_active()
     {

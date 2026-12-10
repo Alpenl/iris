@@ -433,6 +433,20 @@ impl UpdaterController {
         }
     }
 
+    /// Mirrors an externally owned app-level [`UpdaterState`] into a per-window controller
+    /// without emitting duplicate toasts.
+    pub fn mirror_state(&mut self, next: UpdaterState) -> UpdaterTransition {
+        let state_changed = self.state != next;
+        let titlebar_visible_changed =
+            state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
+        self.state = next;
+        UpdaterTransition {
+            titlebar_visible_changed,
+            state_changed,
+            toast: None,
+        }
+    }
+
     /// Spawns the detached OS replacement helper when `ReadyToRestart` is active.
     pub fn prepare_relaunch(&self) -> UpdateApplyAction {
         let loc = self.locale;

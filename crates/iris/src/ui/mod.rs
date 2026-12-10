@@ -46,9 +46,11 @@ mod vfs_ctrl;
 mod viewport;
 mod viewport_cards;
 mod views;
+pub(crate) mod window_manager;
 mod workbench_ctrl;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -59,18 +61,22 @@ use gpui::{
 };
 use iris_api::TitlebarMode;
 use iris_app::{
-    AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome,
+    AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
     PlaybackController, PlaybackView, PluginController, StartupWorkbench,
     WindowShutdownCoordinator,
 };
+use iris_core::catalog::SidebarMode;
 use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
+use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
 use iris_core::settings::{Settings, Side};
+use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 
-pub(crate) use actions::{HideApp, Quit, app_menus, rebind_keys};
+pub(crate) use actions::{HideApp, NewWindow, Quit, app_menus, rebind_keys};
+pub(crate) use window_manager::{WindowLaunchAction, WindowManager, resolve_window_placement};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
@@ -84,6 +90,7 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 /// Window-owned GPUI shell pairing headless [`iris_app::AppModel`] (whose internal fields are all
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
 pub(in crate::ui) struct WindowShell {
+    pub(in crate::ui) window_id: u64,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
@@ -97,17 +104,21 @@ pub(in crate::ui) struct WindowShell {
     sleep_preventer: SleepPreventer,
     _pinch_monitor: Option<PinchMonitor>,
     media_keys: Option<MediaKeyBridge>,
+    pending_launch_action: Option<WindowLaunchAction>,
+    _pending_launch_timeout: Option<Task<()>>,
     root_view: Option<WeakEntity<IrisWindow>>,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
     _plugin_events: Task<()>,
-    _updater_events: Task<()>,
 }
 
 impl WindowShell {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn new_shared(
+        window_id: u64,
         session: Session,
-        plugin_host: iris_plugin_host::PluginHost,
+        plugin_host: Arc<PluginHost>,
+        github_updater: Arc<PluginUpdaterHandle>,
         startup: StartupWorkbench,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -120,7 +131,7 @@ impl WindowShell {
         let opening_fullscreen = initial_window.mode == InitialWindowMode::Fullscreen;
         let opening_maximized = initial_window.mode == InitialWindowMode::Maximized;
         let (mut app, mut rx, mut plugin_wake_rx) =
-            AppModel::open_window(session, plugin_host, startup, now)
+            AppModel::open_shared_window(session, plugin_host, github_updater, startup, now)
                 .expect("open window app model");
         let ui_locale = app.set_system_locale_tag(platform::system_locale_tag());
         cx.set_global(ActiveLocale(ui_locale));
@@ -131,7 +142,11 @@ impl WindowShell {
             Ok((v, rx)) => (Some(v), Some(rx)),
             Err(e) => {
                 log::error!("video surface failed: {e:#}");
-                cx.quit();
+                if WindowManager::has_other_windows(window_id, cx) {
+                    window.remove_window();
+                } else {
+                    cx.quit();
+                }
                 (None, None)
             }
         };
@@ -209,21 +224,22 @@ impl WindowShell {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
                 this.snapshot_window_state(window, cx);
-                this.shutdown();
+                this.clear_all_inline_svgs(Some(window), cx);
+                this.shutdown_with_persist(true);
             });
+            WindowManager::on_window_closed(window_id, cx);
             true
         });
 
         let subscriptions = vec![
-            cx.on_app_quit(|this, _| {
-                this.shutdown();
-                async {}
-            }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.sync_window_and_viewport(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    let wid = this.window_id;
+                    cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
+                } else {
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -276,21 +292,6 @@ impl WindowShell {
             }
         });
 
-        let mut updater_rx = app.take_updater_receiver();
-        let updater_events = cx.spawn(async move |this, cx| {
-            let Some(ref mut rx) = updater_rx else {
-                return;
-            };
-            while let Some(ev) = rx.next().await {
-                if this
-                    .update(cx, |this, cx| this.on_updater_event(ev, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
         let pinch_monitor = PinchMonitor::attach(window).map(|(monitor, mut pinch_rx)| {
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = pinch_rx.next().await {
@@ -315,30 +316,13 @@ impl WindowShell {
             platform::sync_fullscreen_shell(window, true, app.settings().always_on_top);
         }
 
+        // On macOS, `attach` returns `None` because `WindowManager` owns the process-wide
+        // `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` bridge; on Windows, SMTC is per-HWND.
         let media_keys = MediaKeyBridge::attach(window).map(|(bridge, mut mk_rx)| {
             cx.spawn(async move |this, cx| {
                 while let Some(key) = mk_rx.next().await {
                     let ok = this.update(cx, |this, cx| {
-                        let input = match key {
-                            MediaKey::Play => MediaKeyInput::Play,
-                            MediaKey::Pause => MediaKeyInput::Pause,
-                            MediaKey::Toggle => MediaKeyInput::Toggle,
-                            MediaKey::Next => MediaKeyInput::Next,
-                            MediaKey::Prev => MediaKeyInput::Prev,
-                            MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
-                        };
-                        match this.app.playback_mut().handle_media_key(input) {
-                            MediaKeyOutcome::Ignored | MediaKeyOutcome::Executed => {}
-                            MediaKeyOutcome::StepQueue { delta } => this.step(delta, true, cx),
-                            MediaKeyOutcome::Failed(e) => {
-                                log::warn!("media key command failed: {e:#}");
-                                let loc = this.ui_locale();
-                                this.show_error_toast(
-                                    strings::errors::player_action_error(loc, &e),
-                                    cx,
-                                );
-                            }
-                        }
+                        this.handle_platform_media_key(key, cx);
                     });
                     if ok.is_err() {
                         break;
@@ -349,58 +333,11 @@ impl WindowShell {
             bridge
         });
 
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        if let Some(mut control) = crate::debug::control_channel() {
-            cx.spawn_in(window, async move |this, cx| {
-                while let Some(line) = control.next().await {
-                    if let Some(arg) = line.strip_prefix("key ") {
-                        let arg = arg.trim().to_string();
-                        let _ = cx.update(|window, cx| match gpui::Keystroke::parse(&arg) {
-                            Ok(k) => {
-                                let handled = window.dispatch_keystroke(k, cx);
-                                eprintln!("[iris/control] key {arg} handled={handled}");
-                            }
-                            Err(e) => eprintln!("[iris/control] bad keystroke {arg}: {e:?}"),
-                        });
-                        continue;
-                    }
-                    if let Some((c, x, y)) = debug_cmd::parse_mouse_command(&line) {
-                        let send = this.update_in(cx, |this, window, _| {
-                            let vp = window.viewport_size();
-                            let inside = x.is_finite()
-                                && y.is_finite()
-                                && x >= 0.
-                                && y >= 0.
-                                && x <= f32::from(vp.width)
-                                && y <= f32::from(vp.height);
-                            let send =
-                                platform::synth_mouse(window, c == "click", x as f64, y as f64);
-                            if send.is_some() {
-                                this.chrome.synth_pointer_active = inside;
-                            }
-                            send
-                        });
-                        if let Ok(Some(send)) = send {
-                            send();
-                            eprintln!("[iris/control] {c} {x} {y}");
-                        }
-                        continue;
-                    }
-                    if this
-                        .update_in(cx, |this, window, cx| this.debug_command(&line, window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-
         let initial_scale = window.scale_factor() as f64;
         let window_handle = window.window_handle();
 
         Self {
+            window_id,
             app,
             window_handle,
             focus,
@@ -420,17 +357,38 @@ impl WindowShell {
             sleep_preventer: SleepPreventer::new(),
             _pinch_monitor: pinch_monitor,
             media_keys,
+            pending_launch_action: None,
+            _pending_launch_timeout: None,
             root_view: None,
             _subscriptions: subscriptions,
             _events: events,
             _plugin_events: plugin_events,
-            _updater_events: updater_events,
+        }
+    }
+
+    pub(super) fn handle_platform_media_key(&mut self, key: MediaKey, cx: &mut Context<Self>) {
+        let input = match key {
+            MediaKey::Play => MediaKeyInput::Play,
+            MediaKey::Pause => MediaKeyInput::Pause,
+            MediaKey::Toggle => MediaKeyInput::Toggle,
+            MediaKey::Next => MediaKeyInput::Next,
+            MediaKey::Prev => MediaKeyInput::Prev,
+            MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
+        };
+        match self.app.playback_mut().handle_media_key(input) {
+            MediaKeyOutcome::Ignored | MediaKeyOutcome::Executed => {}
+            MediaKeyOutcome::StepQueue { delta } => self.step(delta, true, cx),
+            MediaKeyOutcome::Failed(e) => {
+                log::warn!("media key command failed: {e:#}");
+                let loc = self.ui_locale();
+                self.show_error_toast(strings::errors::player_action_error(loc, &e), cx);
+            }
         }
     }
 
     fn finish_startup(
         &mut self,
-        initial: Vec<PathBuf>,
+        launch_action: WindowLaunchAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -449,10 +407,101 @@ impl WindowShell {
         self.reconcile_plugin_presets(Some(window), cx);
         self.app.rebuild_directory_rows();
         self.sync_favorite_scan_handle();
-        self.open_paths_in(initial, Some(window), cx);
+        self.execute_launch_action(launch_action, Some(window), cx);
         self.sync_view_timer(cx);
         self.sync_window_and_viewport(window, cx);
-        self.start_updater_schedule(cx);
+    }
+
+    fn execute_launch_action(
+        &mut self,
+        action: WindowLaunchAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let needs_plugin_wait = match &action {
+            WindowLaunchAction::MediaUri {
+                uri: MediaUri::Plugin { plugin_id, .. },
+                ..
+            }
+            | WindowLaunchAction::Folder {
+                uri: MediaUri::Plugin { plugin_id, .. },
+                ..
+            } => !self.plugins().is_ready(plugin_id),
+            WindowLaunchAction::UserUrl { resolver, .. } => {
+                resolver != "direct" && self.plugins().list().is_empty()
+            }
+            _ => false,
+        };
+        if needs_plugin_wait {
+            self.pending_launch_action = Some(action);
+            self._pending_launch_timeout = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this._pending_launch_timeout = None;
+                    if let Some(pending) = this.pending_launch_action.take() {
+                        this.dispatch_launch_action_now(pending, None, cx);
+                    }
+                });
+            }));
+            return;
+        }
+        self.dispatch_launch_action_now(action, window, cx);
+    }
+
+    pub(super) fn try_dispatch_pending_launch_action(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let ready = match self.pending_launch_action.as_ref() {
+            None => return,
+            Some(
+                WindowLaunchAction::MediaUri {
+                    uri: MediaUri::Plugin { plugin_id, .. },
+                    ..
+                }
+                | WindowLaunchAction::Folder {
+                    uri: MediaUri::Plugin { plugin_id, .. },
+                    ..
+                },
+            ) => self.plugins().is_ready(plugin_id),
+            Some(WindowLaunchAction::UserUrl { .. }) => !self.plugins().list().is_empty(),
+            Some(_) => true,
+        };
+        if ready && let Some(action) = self.pending_launch_action.take() {
+            self._pending_launch_timeout = None;
+            self.dispatch_launch_action_now(action, window, cx);
+        }
+    }
+
+    fn dispatch_launch_action_now(
+        &mut self,
+        action: WindowLaunchAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WindowLaunchAction::Paths(paths) => self.open_paths_in(paths, window, cx),
+            WindowLaunchAction::MediaUri { uri, title } => {
+                self.open_media_uri(&uri, title, cx);
+            }
+            WindowLaunchAction::Folder { uri, folder_id } => match uri {
+                MediaUri::Local(path) => self.open_path(&path, cx),
+                MediaUri::Plugin {
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                } => {
+                    let fid = folder_id.or(Some(entry_id));
+                    self.browse_plugin_source(&plugin_id, &source_id, fid, None, None, cx);
+                    self.set_sidebar_mode(SidebarMode::Files, cx);
+                }
+                other => self.open_media_uri(&other, None, cx),
+            },
+            WindowLaunchAction::UserUrl { url, resolver } => {
+                let _ = self.open_user_url(&url, &resolver, cx);
+            }
+        }
     }
 
     #[inline]
@@ -722,27 +771,34 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
     }
 
-    /// Captures final window geometry/mode, runs graceful shutdown, and closes the window.
-    pub(super) fn close_window(&mut self, window: &mut Window, cx: &App) {
+    /// Captures final window geometry/mode, drops per-window SVG textures, runs graceful
+    /// shutdown, unregisters from `WindowManager`, and closes only this window.
+    pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
-        self.shutdown();
+        self.clear_all_inline_svgs(Some(window), cx);
+        self.shutdown_with_persist(true);
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::on_window_closed(wid, cx));
         window.remove_window();
     }
 
     /// Single explicit window shutdown coordinator used by window close, frameless close buttons,
-    /// `on_app_quit`, and `Drop` fallback. Destroys `VideoSurface` strictly BEFORE `Session::shutdown()`.
-    pub(super) fn shutdown(&mut self) {
+    /// `WindowManager::shutdown_all_for_quit`, and `Drop` fallback.
+    /// Destroys `VideoSurface` strictly BEFORE `Session::shutdown()`.
+    pub(super) fn shutdown_with_persist(&mut self, persist_settings: bool) {
         if self.shutdown.is_done() {
             return;
         }
         self.catalog_ui.store_flush.take();
-        let window_state_to_save = Some(self.chrome.geometry.shutdown_snapshot());
+        let window_state_to_save =
+            persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;
         let media_keys = &mut self.media_keys;
         let viewport = &self.viewport;
-        let _ = self.app.shutdown_with_coordinator(
+        let _ = self.app.shutdown_with_coordinator_and_persist(
             &mut self.shutdown,
             window_state_to_save,
+            persist_settings,
             Instant::now(),
             || sleep_preventer.set_active(false),
             || {
@@ -755,7 +811,7 @@ impl WindowShell {
 
 impl Drop for WindowShell {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown_with_persist(false);
     }
 }
 
@@ -769,19 +825,32 @@ pub(crate) struct IrisWindow {
 }
 
 impl IrisWindow {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_shared(
+        window_id: u64,
         session: Session,
-        plugin_host: iris_plugin_host::PluginHost,
+        plugin_host: Arc<PluginHost>,
+        github_updater: Arc<PluginUpdaterHandle>,
         startup: StartupWorkbench,
-        initial: Vec<PathBuf>,
+        launch_action: WindowLaunchAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let model = cx.new(|cx| WindowShell::new(session, plugin_host, startup, window, cx));
+        let model = cx.new(|cx| {
+            WindowShell::new_shared(
+                window_id,
+                session,
+                plugin_host,
+                github_updater,
+                startup,
+                window,
+                cx,
+            )
+        });
         let root_view = Some(cx.weak_entity());
         model.update(cx, |m, cx| {
             m.root_view = root_view;
-            m.finish_startup(initial, window, cx);
+            m.finish_startup(launch_action, window, cx);
         });
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             this.last_window_dark = None;
@@ -808,6 +877,10 @@ impl IrisWindow {
             drag_exit_watch: None,
             _appearance_subscription: appearance_subscription,
         }
+    }
+
+    pub(super) fn shell_entity(&self) -> Entity<WindowShell> {
+        self.model.clone()
     }
 
     pub(crate) fn open_paths(
@@ -1051,9 +1124,15 @@ impl Render for IrisWindow {
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
         let show_drop_overlay = has_active_drag && !m.has_active_modal();
-        let drop_label = m
-            .ui_locale()
-            .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles");
+        let drop_label = if m.app.window_occupancy().is_protected() {
+            m.ui_locale().pick(
+                "松开以在新窗口打开媒体，或加载字幕",
+                "Drop to Open Media in New Window or Load Subtitles",
+            )
+        } else {
+            m.ui_locale()
+                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles")
+        };
 
         let root = div()
             .id("root")
@@ -1105,11 +1184,20 @@ impl Render for IrisWindow {
         actions::bind_window_actions(root, &self.model)
             .on_drop(model_listener(
                 &self.model,
-                |this, paths: &ExternalPaths, window, cx| {
+                |this, paths: &ExternalPaths, _window, cx| {
                     if this.has_active_modal() {
                         return;
                     }
-                    this.open_paths_in(paths.paths().to_vec(), Some(window), cx);
+                    let wid = this.window_id;
+                    let dropped = paths.paths().to_vec();
+                    cx.defer(move |cx| {
+                        WindowManager::route_open_paths_from_window(
+                            wid,
+                            OpenOrigin::DropOnWindow,
+                            dropped,
+                            cx,
+                        );
+                    });
                 },
             ))
             .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
@@ -1222,11 +1310,20 @@ impl Render for IrisWindow {
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
                         .on_drop(model_listener(
                             &self.model,
-                            |this, paths: &ExternalPaths, window, cx| {
+                            |this, paths: &ExternalPaths, _window, cx| {
                                 if this.has_active_modal() {
                                     return;
                                 }
-                                this.open_paths_in(paths.paths().to_vec(), Some(window), cx);
+                                let wid = this.window_id;
+                                let dropped = paths.paths().to_vec();
+                                cx.defer(move |cx| {
+                                    WindowManager::route_open_paths_from_window(
+                                        wid,
+                                        OpenOrigin::DropOnWindow,
+                                        dropped,
+                                        cx,
+                                    );
+                                });
                             },
                         ))
                         .child(

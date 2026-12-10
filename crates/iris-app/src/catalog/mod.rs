@@ -403,6 +403,24 @@ impl CatalogController {
             })
     }
 
+    /// Reloads bookmarks (`locations.json`), `Store` (`records.tsv`/`recent.tsv`/annotations),
+    /// and reconciles favorite URIs + in-flight flush state for cross-window sync.
+    pub fn refresh_shared_stores(&mut self) -> bool {
+        self.locations.reload();
+        self.store.refresh_from_disk();
+        self.reconcile_plugin_store_edits();
+        let next_favs = self.store.favorites();
+        let favs_changed = self.favorite_uris != next_favs;
+        if favs_changed {
+            self.favorite_uris = next_favs;
+            self.counts.favorite = self.favorite_uris.len();
+            self.favorite_scan_generation = self.favorite_scan_generation.wrapping_add(1);
+            self.favorite_scan_in_flight = None;
+            self.built_rows_key = None;
+        }
+        favs_changed
+    }
+
     /// Synchronizes `LocationStore` and catalog rows from a [`crate::PluginDomainChanges`] batch.
     pub fn apply_plugin_domain_changes(
         &mut self,

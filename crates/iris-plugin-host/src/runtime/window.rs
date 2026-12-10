@@ -28,12 +28,11 @@ impl Control {
         browser: BrowserOpen,
     ) -> Result<(), ErrorCode> {
         self.live()?;
-        if let Some((active, _)) = &self.window {
-            return Err(if *active == window {
-                ErrorCode::BadState
-            } else {
-                ErrorCode::Backpressure
-            });
+        if self.windows.contains_key(&window) {
+            return Err(ErrorCode::BadState);
+        }
+        if self.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
+            return Err(ErrorCode::QuotaExceeded);
         }
         let snapshot = snapshot.filter(|_| {
             self.installed
@@ -52,7 +51,7 @@ impl Control {
             self.services.window_changed(window, None);
             return Err(error);
         }
-        self.window = Some((
+        self.windows.insert(
             window,
             WindowState {
                 generation,
@@ -60,7 +59,7 @@ impl Control {
                 media: HttpCancel::default(),
                 attachments: Arc::new(AttachmentRegistry::default()),
             },
-        ));
+        );
         Ok(())
     }
 }

@@ -34,7 +34,8 @@ use iris_core::locale::UiLocale;
 use iris_core::player::AspectMode;
 use iris_core::store::Store;
 use iris_plugin_host::{
-    OriginSummary, OverlayFrame, PluginHost, PluginInfo, ReviewSummary, WindowSession,
+    OriginSummary, OverlayFrame, PluginHost, PluginInfo, PluginUpdaterHandle, ReviewSummary,
+    WindowSession,
 };
 
 pub use consent::REVIEW_EXPIRY;
@@ -44,7 +45,7 @@ pub use directory::{
     filtered_registry_entries, plugin_theme_options, plugin_theme_status_for,
 };
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
-pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
+pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror};
 pub use iris_plugin_host::{
     DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
     MAX_DIAGNOSTIC_PLUGINS, PluginDiagnosticsSnapshot, PluginLogEntry, PluginRegistry, QuotaItem,
@@ -122,7 +123,9 @@ pub(crate) struct ActiveThemeSummary {
 
 /// Single authoritative owner of plugin orchestration state across an application window.
 pub struct PluginController {
-    host: PluginHost,
+    host: Arc<PluginHost>,
+    owns_host: bool,
+    owns_github_updater: bool,
     window: WindowSession,
     last_tick: Instant,
     deferred: Vec<(String, String)>,
@@ -148,9 +151,57 @@ pub struct PluginController {
 }
 
 impl PluginController {
-    /// Opens a window session against `host`, seeding initial theme overrides and deferred commands.
+    /// Opens a window session against an owned `host`, seeding initial theme overrides and deferred commands.
     pub fn open_window(
         host: PluginHost,
+        disabled_plugins: &[String],
+        theme_id: &str,
+        deferred: Vec<(String, String)>,
+        now: Instant,
+    ) -> (Self, UnboundedReceiver<()>) {
+        Self::open_window_inner(
+            Arc::new(host),
+            true,
+            Arc::new(PluginUpdaterHandle::disabled()),
+            true,
+            disabled_plugins,
+            theme_id,
+            deferred,
+            now,
+        )
+    }
+
+    /// Opens a window session against a shared app-level `Arc<PluginHost>` and shared
+    /// singleton `Arc<PluginUpdaterHandle>`. Closing this window shuts down only its
+    /// [`WindowSession`], leaving the shared `PluginHost` and GitHub updater alive for
+    /// sibling windows until app quit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_shared_window(
+        host: Arc<PluginHost>,
+        github_updater: Arc<PluginUpdaterHandle>,
+        disabled_plugins: &[String],
+        theme_id: &str,
+        deferred: Vec<(String, String)>,
+        now: Instant,
+    ) -> (Self, UnboundedReceiver<()>) {
+        Self::open_window_inner(
+            host,
+            false,
+            github_updater,
+            false,
+            disabled_plugins,
+            theme_id,
+            deferred,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_window_inner(
+        host: Arc<PluginHost>,
+        owns_host: bool,
+        github_updater: Arc<PluginUpdaterHandle>,
+        owns_github_updater: bool,
         disabled_plugins: &[String],
         theme_id: &str,
         deferred: Vec<(String, String)>,
@@ -161,8 +212,12 @@ impl PluginController {
         if window.active_modal().is_some() {
             modal.mark_focus_pending();
         }
+        let mut github = GithubPluginOrchestrator::default();
+        github.handle = github_updater;
         let mut ctrl = Self {
             host,
+            owns_host,
+            owns_github_updater,
             window,
             last_tick: now,
             deferred,
@@ -173,7 +228,7 @@ impl PluginController {
             modal,
             overlay_frame: None,
             annotations: AnnotationJobState::default(),
-            github: GithubPluginOrchestrator::default(),
+            github,
             directory: PluginDirectoryState::default(),
             workspace_meta: WorkspaceSnapshotMeta {
                 locale: "zh-hans".into(),
@@ -203,15 +258,24 @@ impl PluginController {
         self.locale
     }
 
-    /// Shuts down the active window session before tearing down the underlying `PluginHost`.
+    /// Shuts down the active window session, and tears down the underlying `PluginHost`
+    /// and `PluginUpdaterHandle` only when exclusively owned by this controller.
     pub fn shutdown(&self) {
-        self.github.handle.shutdown();
+        if self.owns_github_updater {
+            self.github.handle.shutdown();
+        }
         self.window.shutdown();
-        self.host.shutdown();
+        if self.owns_host {
+            self.host.shutdown();
+        }
     }
 
     pub fn host(&self) -> &PluginHost {
         &self.host
+    }
+
+    pub fn shared_host(&self) -> Arc<PluginHost> {
+        Arc::clone(&self.host)
     }
 
     pub fn window(&self) -> &WindowSession {
@@ -999,7 +1063,9 @@ impl PluginController {
             &mut self.modal,
             now,
         ));
-        out.merge(self.flush_idle_github_updates_ref(ctx.player));
+        if self.owns_github_updater {
+            out.merge(self.flush_idle_github_updates_ref(ctx.player, None));
+        }
         out
     }
 }

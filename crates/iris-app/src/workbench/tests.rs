@@ -817,3 +817,80 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
     assert_eq!(wb.settings().directory_width, DEFAULT_DIRECTORY_WIDTH);
     assert!(wb.settings().directory_width_auto);
 }
+
+#[test]
+fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown_clobber() {
+    let dir = TempWorkbenchDir::new("multi-window-sync");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    let mut win_a =
+        StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    win_a.settings.always_on_top = true;
+    win_a.settings.window_fullscreen = true;
+    win_a.settings.window_maximized = true;
+    win_a.settings.directory_open = true;
+
+    // 1. Secondary clone starts windowed & unpinned, inheriting global preferences and paths.
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().window_fullscreen);
+    assert!(!win_b.settings().window_maximized);
+    assert_eq!(
+        initial_window_state(win_b.settings()).mode,
+        InitialWindowMode::Windowed
+    );
+
+    // Give Window B its own window-local layout, pin, geometry, volume, and speed.
+    win_b.settings.directory_open = false;
+    win_b.settings.always_on_top = false;
+    win_b.settings.window_width = Some(900.0);
+    win_b.settings.window_height = Some(600.0);
+    win_b.settings.volume = Some(55.0);
+    win_b.settings.speed = Some(1.5);
+
+    // 2. Window A edits global theme + locale, exports a snapshot, and Window B applies it.
+    let _ = win_a.set_theme_id("daylight");
+    let _ = win_a.set_locale(iris_core::locale::AppLocale::En);
+    let snap = win_a.export_sync_snapshot();
+
+    let delta = win_b.apply_sync_snapshot(&snap);
+    assert!(delta.changed);
+    assert!(delta.theme_changed);
+    assert!(delta.locale_changed);
+    assert_eq!(win_b.settings().theme_id, "daylight");
+    assert_eq!(win_b.settings().locale, iris_core::locale::AppLocale::En);
+    // Window B's local state stays isolated.
+    assert!(!win_b.settings().directory_open);
+    assert!(!win_b.settings().always_on_top);
+    assert_eq!(win_b.settings().window_width, Some(900.0));
+    assert_eq!(win_b.settings().volume, Some(55.0));
+    assert_eq!(win_b.settings().speed, Some(1.5));
+
+    // 3. Window B persists shutdown fields (volume/speed/geometry) -> must NOT clobber
+    //    Window A's saved theme or locale on disk.
+    win_b.persist_shutdown_baseline(
+        65.0,
+        1.25,
+        Some(WindowStateSnapshot {
+            normal_origin: Some((120.0, 90.0)),
+            normal_size: Some((1024.0, 680.0)),
+            maximized: false,
+            fullscreen: false,
+        }),
+    );
+    let on_disk = Settings::load_from(&settings_file);
+    assert_eq!(on_disk.theme_id, "daylight");
+    assert_eq!(on_disk.locale, iris_core::locale::AppLocale::En);
+    assert_eq!(on_disk.volume, Some(65.0));
+    assert_eq!(on_disk.window_width, Some(1024.0));
+    assert_eq!(on_disk.window_height, Some(680.0));
+
+    // 4. Fail-Closed `write_blocked` propagates into secondary windows so they never overwrite
+    //    a corrupt settings file either.
+    std::fs::write(&settings_file, "corrupted_without_equals_sign\n").unwrap();
+    let blocked_a = StartupWorkbench::from_paths(settings_file, keymap_file).workbench;
+    assert!(blocked_a.is_settings_write_blocked());
+    let blocked_b = blocked_a.clone_for_secondary_window().workbench;
+    assert!(blocked_b.is_settings_write_blocked());
+}

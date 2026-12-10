@@ -43,7 +43,9 @@ impl PluginController {
         let report = self.window.poll();
         self.bind_current_file(ctx.player);
         let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
-        out.merge(self.drain_github_updater_events_ref(&mut ctx));
+        if self.owns_github_updater {
+            out.merge(self.drain_github_updater_events_ref(&mut ctx, None));
+        }
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         out.merge(self.run_deferred_commands_ref(&mut ctx, now));
         out

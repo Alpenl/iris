@@ -48,10 +48,14 @@ impl Instance {
             services.on_window(window);
         }
     }
-    pub(crate) fn retain_contexts(&mut self, global: Generation, window: Option<(Id, Generation)>) {
+    pub(crate) fn retain_contexts(
+        &mut self,
+        global: Generation,
+        windows: &BTreeMap<Id, Generation>,
+    ) {
         let live = |w: Option<Id>, generation: Generation| match w {
             None => same_session(global, generation),
-            Some(w) => window.is_some_and(|(active, g)| active == w && g == generation),
+            Some(w) => windows.get(&w).is_some_and(|&g| g == generation),
         };
         if !self.parked.is_empty() {
             self.parked.retain(|w, scope| live(*w, scope.generation));

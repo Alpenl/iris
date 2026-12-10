@@ -705,7 +705,9 @@ pub(crate) struct MediaKeyBridge {
 }
 
 impl MediaKeyBridge {
-    pub(crate) fn attach(_window: &gpui::Window) -> Option<(Self, UnboundedReceiver<MediaKey>)> {
+    /// Attaches a single process-wide macOS `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter`
+    /// bridge managed by `WindowManager` across all open windows.
+    pub(crate) fn attach_app() -> Option<(Self, UnboundedReceiver<MediaKey>)> {
         unsafe {
             if dlopen(
                 c"/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer".as_ptr(),
@@ -745,6 +747,12 @@ impl MediaKeyBridge {
                 rx,
             ))
         }
+    }
+
+    /// macOS `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` are process-wide singletons
+    /// attached via [`Self::attach_app`] in `WindowManager`, not per window.
+    pub(crate) fn attach(_window: &gpui::Window) -> Option<(Self, UnboundedReceiver<MediaKey>)> {
+        None
     }
 
     fn set_commands_enabled(&self, enabled: bool) {

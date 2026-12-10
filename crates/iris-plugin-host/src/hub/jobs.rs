@@ -155,7 +155,7 @@ impl Worker {
     }
     pub(crate) fn attach_window(&mut self, plugin: &str, window: Id) {
         let state = &self.plugins[plugin];
-        if state.attached == Some(window) {
+        if state.attached.contains(&window) {
             return;
         }
         let Some(binding) = state.binding.clone().filter(|b| b.is_live()) else {
@@ -187,15 +187,19 @@ impl Worker {
         };
         match control.attach_window(window, generation, snapshot, browser) {
             Ok(()) => {
-                state.attached = Some(window);
+                state.attached.insert(window);
                 let access = control.window_access(window).ok();
                 let installation_id = control.installed().installation_id.clone();
+                let replay = state.global_updates.clone();
                 {
                     let mut inbox_state = inbox.lock();
                     if let Some(access) = access {
                         inbox_state.access.insert(access.owner.clone(), access);
                     }
                     inbox_state.ready.insert(installation_id);
+                }
+                for commands in replay {
+                    let _ = inbox.push(Notice::Commands(commands));
                 }
                 inbox.notify();
             }
@@ -226,11 +230,7 @@ impl Worker {
                     return;
                 };
                 let window = pending.window;
-                let active_inbox = self
-                    .window
-                    .as_ref()
-                    .filter(|w| w.inbox.id == window)
-                    .map(|w| w.inbox.clone());
+                let active_inbox = self.windows.get(&window).map(|w| w.inbox.clone());
                 match result {
                     Ok(review) => {
                         let summary = self
@@ -311,7 +311,8 @@ impl Worker {
                                     control: None,
                                     loading: None,
                                     restart: true,
-                                    attached: None,
+                                    attached: BTreeSet::new(),
+                                    global_updates: Vec::new(),
                                 },
                             );
                         }
@@ -383,7 +384,7 @@ impl Worker {
         let scan = match result {
             Ok(scan) => scan,
             Err(error) => {
-                if let Some(window_id) = self.window.as_ref().map(|w| w.inbox.id) {
+                if let Some(&window_id) = self.windows.keys().next() {
                     self.error(window_id, None, None, error, None);
                 }
                 return;
@@ -442,7 +443,8 @@ impl Worker {
                         control: None,
                         loading: None,
                         restart: enabled,
-                        attached: None,
+                        attached: BTreeSet::new(),
+                        global_updates: Vec::new(),
                     },
                 );
             }
@@ -463,7 +465,11 @@ impl Worker {
         self.dirty = true;
     }
     pub(crate) fn surface_official_reviews(&mut self) {
-        let Some((window, inbox)) = self.window.as_ref().map(|w| (w.inbox.id, w.inbox.clone()))
+        let Some((window, inbox)) = self
+            .windows
+            .values()
+            .next()
+            .map(|w| (w.inbox.id, w.inbox.clone()))
         else {
             return;
         };
@@ -514,7 +520,7 @@ impl Worker {
         }
     }
     fn loaded(&mut self, id: &str, ticket: Id, result: Result<Control, ErrorCode>) {
-        let has_window = self.window.is_some();
+        let has_window = !self.windows.is_empty();
         let Some(state) = self.plugins.get_mut(id) else {
             return;
         };

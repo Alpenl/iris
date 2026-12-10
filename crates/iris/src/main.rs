@@ -19,13 +19,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use futures::StreamExt;
-use gpui::{
-    App, AppContext as _, Application, Bounds, DisplayId, Pixels, Size, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
-};
-use iris_app::{InitialWindowMode, InitialWindowState, StartupWorkbench};
+use gpui::{App, Application};
+use iris_app::StartupWorkbench;
 use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
-use iris_core::{logging, media_uri::MediaUri, player::Session};
+use iris_core::{logging, media_uri::MediaUri};
 
 fn cli_help(locale: UiLocale) -> &'static str {
     locale.pick(
@@ -198,84 +195,6 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
-fn centered_on_display(
-    desired_size: Size<Pixels>,
-    display: Option<Bounds<Pixels>>,
-) -> Bounds<Pixels> {
-    if let Some(d) = display {
-        let w = desired_size
-            .width
-            .min((d.size.width - px(24.)).max(px(480.)));
-        let h = desired_size
-            .height
-            .min((d.size.height - px(48.)).max(px(300.)));
-        Bounds::centered_at(d.center(), size(w, h))
-    } else {
-        Bounds::new(point(px(0.), px(0.)), desired_size)
-    }
-}
-
-fn display_matches_candidate(d: Bounds<Pixels>, candidate: Bounds<Pixels>) -> bool {
-    if d.contains(&candidate.center()) {
-        return true;
-    }
-    let overlap_x = candidate.right().min(d.right()) - candidate.left().max(d.left());
-    let top_min = d.origin.y - px(8.);
-    let top_max = d.origin.y + d.size.height - px(60.);
-    overlap_x >= px(120.) && candidate.top() >= top_min && candidate.top() <= top_max
-}
-
-fn resolve_window_placement<Id: Copy>(
-    initial: InitialWindowState,
-    displays: &[(Id, Bounds<Pixels>)],
-    primary: Option<(Id, Bounds<Pixels>)>,
-) -> (WindowBounds, Option<Id>) {
-    let desired = size(px(initial.size.0), px(initial.size.1));
-    let fallback_display = primary.or_else(|| displays.first().copied());
-    let (bounds, display_id) = if let Some((x, y)) = initial.origin {
-        let candidate = Bounds::new(point(px(x), px(y)), desired);
-        let center = candidate.center();
-        let matched = primary
-            .filter(|&(_, d)| d.contains(&center))
-            .or_else(|| displays.iter().copied().find(|&(_, d)| d.contains(&center)))
-            .or_else(|| primary.filter(|&(_, d)| display_matches_candidate(d, candidate)))
-            .or_else(|| {
-                displays
-                    .iter()
-                    .copied()
-                    .find(|&(_, d)| display_matches_candidate(d, candidate))
-            });
-        if let Some((id, d)) = matched {
-            let w = desired.width.clamp(px(480.), d.size.width.max(px(480.)));
-            let h = desired.height.clamp(px(300.), d.size.height.max(px(300.)));
-            let min_y = d.origin.y;
-            let max_y = (d.origin.y + d.size.height - px(60.)).max(min_y);
-            let clamped_y = candidate.origin.y.clamp(min_y, max_y);
-            (
-                Bounds::new(point(candidate.origin.x, clamped_y), size(w, h)),
-                Some(id),
-            )
-        } else {
-            (
-                centered_on_display(desired, fallback_display.map(|(_, b)| b)),
-                fallback_display.map(|(id, _)| id),
-            )
-        }
-    } else {
-        (
-            centered_on_display(desired, fallback_display.map(|(_, b)| b)),
-            fallback_display.map(|(id, _)| id),
-        )
-    };
-
-    let window_bounds = match initial.mode {
-        InitialWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
-        InitialWindowMode::Maximized => WindowBounds::Maximized(bounds),
-        InitialWindowMode::Windowed => WindowBounds::Windowed(bounds),
-    };
-    (window_bounds, display_id)
-}
-
 fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
@@ -315,14 +234,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         }
     });
     app.on_reopen(|cx| {
-        if let Some(window) = cx.windows().into_iter().next() {
-            let _ = window.update(cx, |_, window, cx| {
-                window.activate_window();
-                cx.activate(true);
-            });
-        } else {
-            cx.activate(true);
-        }
+        ui::WindowManager::activate_or_reopen(cx);
     });
     app.run(move |cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(vec![
@@ -350,18 +262,10 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         platform::sync_app_menus();
         cx.on_action(|_: &ui::Quit, cx| cx.quit());
         cx.on_action(|_: &ui::HideApp, cx| cx.hide());
+        cx.on_action(|_: &ui::NewWindow, cx| {
+            ui::WindowManager::spawn_new_empty_window(None, cx);
+        });
 
-        let session = match Session::new() {
-            Ok(m) => m,
-            Err(e) => {
-                log::error!("player initialization: {e:#}");
-                cx.quit();
-                return;
-            }
-        };
-
-        let plugin_host =
-            iris_plugin_host::PluginHost::open_default(&startup.settings().disabled_plugins);
         let initial_tokens = theme::ThemeTokens::resolve_scaled(
             &startup.settings().theme_id,
             None,
@@ -374,50 +278,17 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             None,
         ));
 
-        let displays: Vec<(DisplayId, Bounds<Pixels>)> = cx
-            .displays()
-            .into_iter()
-            .map(|d| (d.id(), d.bounds()))
-            .collect();
-        let primary = cx.primary_display().map(|d| (d.id(), d.bounds()));
-        let (window_bounds, display_id) =
-            resolve_window_placement(startup.initial_window_state(), &displays, primary);
-
-        let traffic_light_position = platform::IS_MACOS.then(|| {
-            let tb_h = f32::from(initial_tokens.titlebar_h);
-            let top_inset = ((tb_h - 16.) * 0.5).clamp(4., 12.);
-            point(px(12.), px(top_inset))
-        });
-        let options = WindowOptions {
-            window_bounds: Some(window_bounds),
-            display_id,
-            titlebar: Some(TitlebarOptions {
-                title: Some("Iris".into()),
-                appears_transparent: true,
-                traffic_light_position,
-            }),
-            window_min_size: Some(size(px(480.), px(300.))),
-            window_background: WindowBackgroundAppearance::Opaque,
-            app_id: Some("app.iris.player".into()),
-            ..Default::default()
-        };
-        let window = match cx.open_window(options, move |window, cx| {
-            cx.new(|cx| ui::IrisWindow::new(session, plugin_host, startup, initial, window, cx))
-        }) {
-            Ok(window) => window,
-            Err(e) => {
-                log::error!("opening window: {e:#}");
-                cx.quit();
-                return;
-            }
-        };
+        if let Err(e) = ui::WindowManager::bootstrap(startup, initial, cx) {
+            log::error!("opening initial window: {e:#}");
+            cx.quit();
+            return;
+        }
         cx.spawn(async move |cx| {
             while let Some(paths) = open_rx.next().await {
-                let opened = window.update(cx, |this, window, cx| {
-                    window.activate_window();
-                    this.open_paths(paths, window, cx);
-                });
-                if opened.is_err() {
+                if cx
+                    .update(|cx| ui::WindowManager::route_external_open(paths, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -426,16 +297,20 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         #[cfg(target_os = "windows")]
         cx.spawn(async move |cx| {
             while let Some(request) = instance_rx.next().await {
-                let opened = window.update(cx, |this, window, cx| {
+                let forwarded = cx.update(|cx| {
                     if request.ack.send(()).is_ok() {
-                        window.activate_window();
-                        this.open_paths(request.paths, window, cx);
+                        ui::WindowManager::route_external_open(request.paths, cx);
                     }
                 });
-                if opened.is_err() {
+                if forwarded.is_err() {
                     break;
                 }
             }
+        })
+        .detach();
+        cx.on_app_quit(|cx| {
+            ui::WindowManager::shutdown_all_for_quit(cx);
+            async {}
         })
         .detach();
         cx.on_window_closed(|cx| {
@@ -460,7 +335,8 @@ mod tests {
     use iris_core::locale::UiLocale;
     use iris_core::media_uri::MediaUri;
 
-    use super::{Invocation, parse_args, resolve_window_placement, ui};
+    use super::ui::{self, resolve_window_placement};
+    use super::{Invocation, parse_args};
 
     #[test]
     fn cli_validates_all_options_and_preserves_literal_paths() {
@@ -504,6 +380,7 @@ mod tests {
                 })
                 .collect();
             for expected in [
+                ui::strings::actions::action_title(locale, "new_window"),
                 ui::strings::actions::action_title(locale, "open_file"),
                 ui::strings::actions::action_title(locale, "open_settings"),
                 ui::strings::actions::action_title(locale, "toggle_loop"),

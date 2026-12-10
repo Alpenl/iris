@@ -1,5 +1,5 @@
-//! Single-window coordinator and single-lock [`Inbox`]. UI entry points only perform
-//! bounded validation/enqueue; compilation, disk and playback setup use workers.
+//! Bounded multi-window coordinator (up to [`crate::MAX_PLUGIN_WINDOWS`]) and single-lock [`Inbox`].
+//! UI entry points only perform bounded validation/enqueue; compilation, disk and playback setup use workers.
 mod client;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod dev_ops;
@@ -105,6 +105,7 @@ pub struct ReviewSummary {
     pub github: Option<GithubSourceRecord>,
     _lease: Reservation,
 }
+#[derive(Clone)]
 pub struct Commands {
     pub(crate) binding: Arc<Binding>,
     pub(crate) update: Arc<Update>,
@@ -387,7 +388,7 @@ struct Gate {
     shutdown: bool,
     commands: VecDeque<Command>,
     completed: VecDeque<jobs::Completed>,
-    window: Option<(Id, Weak<Inbox>)>,
+    windows: BTreeMap<Id, Weak<Inbox>>,
     diagnostics: DiagnosticsStore,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     dev_sources: BTreeMap<String, PathBuf>,
@@ -499,20 +500,18 @@ impl Hub {
             _lease: lease,
         });
         let mut gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if gate
-            .window
-            .as_ref()
-            .is_some_and(|(_, w)| w.upgrade().is_none_or(|w| w.is_closed()))
-        {
-            gate.window = None;
-        }
+        gate.windows
+            .retain(|_, w| w.upgrade().is_some_and(|w| !w.is_closed()));
         if gate.shutdown {
             return Err(ErrorCode::Cancelled);
         }
-        if gate.window.is_some() || gate.commands.len() >= 64 {
+        if gate.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        if gate.commands.len() >= 64 {
             return Err(ErrorCode::Backpressure);
         }
-        gate.window = Some((id, Arc::downgrade(&inbox)));
+        gate.windows.insert(id, Arc::downgrade(&inbox));
         gate.commands.push_back(Command::Open {
             inbox: inbox.clone(),
             snapshot,
