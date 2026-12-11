@@ -489,9 +489,11 @@ pub(in crate::ui) fn visible_toolbar_limit(norm_width: f32) -> usize {
     } else {
         0.
     };
-    if w >= 1120. {
+    // A 900-wide dock already carries transport, status, quality, audio, speed, volume,
+    // favorite and More/Fullscreen; eight plugin buttons there pushed Fullscreen off-screen.
+    if w >= 1440. {
         12
-    } else if w >= 760. {
+    } else if w >= 1120. {
         8
     } else {
         4
@@ -1713,10 +1715,11 @@ mod tests {
 
         assert_eq!(visible_toolbar_limit(f32::NAN), 4);
         assert_eq!(visible_toolbar_limit(-100.), 4);
-        assert_eq!(visible_toolbar_limit(759.9), 4);
-        assert_eq!(visible_toolbar_limit(760.), 8);
-        assert_eq!(visible_toolbar_limit(1119.9), 8);
-        assert_eq!(visible_toolbar_limit(1120.), 12);
+        assert_eq!(visible_toolbar_limit(893.), 4);
+        assert_eq!(visible_toolbar_limit(1119.9), 4);
+        assert_eq!(visible_toolbar_limit(1120.), 8);
+        assert_eq!(visible_toolbar_limit(1439.9), 8);
+        assert_eq!(visible_toolbar_limit(1440.), 12);
         assert_eq!(visible_toolbar_limit(1920.), 12);
         assert_eq!(status_badge_label_max_w(true, 1.0), 110.);
         assert_eq!(status_badge_label_max_w(false, 1.0), 136.);

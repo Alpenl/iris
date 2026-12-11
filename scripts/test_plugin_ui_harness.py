@@ -469,18 +469,17 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             (-100.0, 4),
             (0.0, 4),
             (560.0, 4),
-            (759.9, 4),
-            (760.0, 8),
-            (960.0, 8),
-            (1119.9, 8),
-            (1120.0, 12),
+            (960.0, 4),
+            (1119.9, 4),
+            (1120.0, 8),
+            (1439.9, 8),
             (1440.0, 12),
         ):
             self.assertEqual(harness.visible_toolbar_limit(width), expected, msg=f"width={width!r}")
 
         for (win_w, win_h), cap in (
             ((560.0, 320.0), 4),
-            ((960.0, 640.0), 8),
+            ((1200.0, 760.0), 8),
             ((1440.0, 900.0), 12),
         ):
             base_bounds = {

@@ -20,11 +20,11 @@ pub(in crate::ui) const fn include_bookmarks_label(loc: UiLocale) -> &'static st
 }
 
 pub(in crate::ui) const fn export_file_btn(loc: UiLocale) -> &'static str {
-    loc.pick("导出备份文件…", "Export Backup…")
+    loc.pick("导出备份文件", "Export Backup")
 }
 
 pub(in crate::ui) const fn import_file_btn(loc: UiLocale) -> &'static str {
-    loc.pick("导入备份文件…", "Import Backup…")
+    loc.pick("导入备份文件", "Import Backup")
 }
 
 pub(in crate::ui) const fn copy_bundle_btn(loc: UiLocale) -> &'static str {

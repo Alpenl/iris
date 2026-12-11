@@ -220,7 +220,7 @@ pub(super) fn render_media_error_card(
                         .child(
                             bordered_button(
                                 "media-err-open",
-                                super::strings::actions::action_title(loc, "open_file"),
+                                button_title(loc, "open_file"),
                                 false,
                                 t,
                             )
@@ -356,7 +356,7 @@ pub(super) fn render_empty_state(
                                         "open-file",
                                         Icon::FolderOpen,
                                         false,
-                                        super::strings::actions::action_title(loc, "open_file"),
+                                        button_title(loc, "open_file"),
                                         open_local_key,
                                     )
                                     .on_click(model_listener(model, |this, _, w, cx| {
@@ -369,7 +369,7 @@ pub(super) fn render_empty_state(
                                             "open-folder",
                                             Icon::Folder,
                                             false,
-                                            super::strings::actions::action_title(
+                                            button_title(
                                                 loc,
                                                 "open_folder",
                                             ),
@@ -385,7 +385,7 @@ pub(super) fn render_empty_state(
                                         "open-remote-stream",
                                         Icon::Globe,
                                         true,
-                                        super::strings::chrome::open_stream_label(loc),
+                                        super::strings::chrome::open_stream_dialog_title(loc),
                                         open_url_key,
                                     )
                                     .on_click(model_listener(model, |this, _, w, cx| {
@@ -448,7 +448,7 @@ pub(super) fn render_empty_state(
                                             cx.stop_propagation();
                                         })
                                         .child(icon(Icon::Command, 11., t.text_faint))
-                                        .child(super::strings::actions::action_title(
+                                        .child(button_title(
                                             loc,
                                             "open_palette",
                                         ))
@@ -786,4 +786,9 @@ pub(super) fn render_photo_filmstrip(
                     })),
             ),
     )
+}
+
+/// Command titles carry the menu-style trailing "…"; on a plain button it reads as noise.
+fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
+    super::strings::actions::action_title(loc, id).trim_end_matches('…')
 }

@@ -154,7 +154,20 @@ pub(in crate::ui) fn select_row(
 /// Computes the uniform sidebar row height in logical pixels for the active `density`,
 /// scaling sidebar lists without mutating global [`ThemeTokens::row_h`].
 pub(in crate::ui) fn sidebar_row_height(t: ThemeTokens, density: SidebarRowDensity) -> f32 {
-    (f32::from(t.row_h) * density.row_height_multiplier()).round()
+    let base = (f32::from(t.row_h) * density.row_height_multiplier()).round();
+    if density.is_comfortable() {
+        // Two title lines + the meta line + vertical padding must fit, or long titles'
+        // second line slides under the meta row.
+        let title_h = (f32::from(t.text_md) * 1.25).ceil() * 2.;
+        base.max((title_h + 2. + comfortable_meta_line_h(t) + 10.).ceil())
+    } else {
+        base
+    }
+}
+
+/// Fixed line height of the meta row under a comfortable row's title.
+fn comfortable_meta_line_h(t: ThemeTokens) -> f32 {
+    (f32::from(t.text_xs) * 1.6).round()
 }
 
 /// Cover thumbnail `(width, height)` in logical pixels for 2x `Comfortable` media rows (16:9).
@@ -393,6 +406,7 @@ pub(in crate::ui) fn media_row(
                 div()
                     .w_full()
                     .min_w(px(0.))
+                    .h(px(comfortable_meta_line_h(t)))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -742,10 +756,10 @@ mod tests {
         let compact_h = sidebar_row_height(t, SidebarRowDensity::Compact);
         let comfortable_h = sidebar_row_height(t, SidebarRowDensity::Comfortable);
         assert_eq!(compact_h, 28.);
-        assert_eq!(comfortable_h, 56.);
+        assert_eq!(comfortable_h, 58.);
         assert_eq!(f32::from(t.row_h), 28.);
-        assert_eq!(comfortable_cover_size(comfortable_h), (78., 44.));
-        assert_eq!(comfortable_icon_tile_size(comfortable_h), 36.);
+        assert_eq!(comfortable_cover_size(comfortable_h), (82., 46.));
+        assert_eq!(comfortable_icon_tile_size(comfortable_h), 38.);
 
         let scaled = ThemeTokens::resolve_scaled("graphite", None, 1.35);
         let scaled_h = sidebar_row_height(scaled, SidebarRowDensity::Comfortable);

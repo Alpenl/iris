@@ -255,7 +255,7 @@ pub(super) fn render_plugin_directory(
                 on_enter: None,
             },
             placeholder: s_ws::plugin_dir_search_placeholder(loc).into(),
-            height: px(28.),
+            height: px((34. * t.ui_scale).round()),
             leading_icon: Some(Icon::Search),
             borderless: false,
         },

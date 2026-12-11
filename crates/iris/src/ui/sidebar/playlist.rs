@@ -927,7 +927,7 @@ fn queue_tools(
         .child(
             compact_icon_button(("pl-q-add", ix), Icon::Plus, false, false, t)
                 .tooltip(tip(
-                    loc.pick("追加文件到播放队列…", "Add Files to Queue…"),
+                    loc.pick("追加文件到播放队列", "Add Files to Queue"),
                     None,
                 ))
                 .on_click(model_listener(model, |this, _, w, cx| {

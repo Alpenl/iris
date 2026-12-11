@@ -887,27 +887,6 @@ impl CatalogController {
         }
     }
 
-    pub fn titlebar_folder_label(&self, has_remote_session_uri: bool) -> String {
-        let loc = self.locale;
-        if !self.active_source.is_local() {
-            self.active_source
-                .display_badge()
-                .unwrap_or_else(|| loc.pick("远程数据源", "Remote Source").into())
-        } else {
-            self.local_dir
-                .folder()
-                .and_then(Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    if has_remote_session_uri {
-                        loc.pick("远程媒体", "Remote Media").into()
-                    } else {
-                        loc.pick("未打开", "No Media").into()
-                    }
-                })
-        }
-    }
-
     pub fn photo_counter_strings(
         &self,
         current_uri: Option<&MediaUri>,

@@ -20,7 +20,7 @@ use super::super::strings::settings::media::on_eof_label;
 use super::super::views::model_listener;
 use super::anchor_wrap;
 use crate::assets::Icon;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::ThemeTokens;
 
 /// Minimum baseline plugin toolbar buttons rendered inline on narrow docks before `+N`.
 pub(in crate::ui) const MAX_VISIBLE_TOOLBAR_BUTTONS: usize = 4;
@@ -175,18 +175,20 @@ pub(super) fn render_variant_selector(
         "{} · {label}",
         loc.pick("切换清晰度 / 播放线路", "Switch Quality / Stream")
     );
-    let btn = ghost(("variants", usize::from(var_pop)), var_pop, t)
-        .px(px(6.))
-        .border_1()
-        .border_color(if var_pop { t.accent } else { t.line })
-        .font_family(ThemeFonts::of(cx).mono)
-        .text_size(t.text_sm)
-        .when(var_pop, |d| d.text_color(t.accent))
+    // Plugins label variants like "480P 清晰 · HEVC"; the dock shows the head (the quality),
+    // the tooltip and popover carry the full label.
+    let short = label
+        .split(" · ")
+        .next()
+        .unwrap_or(&label)
+        .trim()
+        .to_string();
+    let btn = text_button(("variants", usize::from(var_pop)), short, t, cx)
+        .when(var_pop, |d| d.bg(t.selected).text_color(t.accent))
         .tooltip(tip(tip_text, None))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::Variants, w, cx);
-        }))
-        .child(ellipsis_text(label).max_w(px((96. * t.ui_scale).round())));
+        }));
     Some(anchor_wrap(slot, btn))
 }
 

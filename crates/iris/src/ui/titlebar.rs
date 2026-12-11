@@ -1275,10 +1275,20 @@ fn render_title_breadcrumb(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .or_else(|| session.current_title().map(str::to_string))?;
-    let remote_badge = !m.catalog().active_source().is_local();
-    let folder = m
-        .catalog()
-        .titlebar_folder_label(session.current_uri().is_some());
+    // Name where the playing item comes from, not what the sidebar happens to browse.
+    let local_parent = session
+        .current()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let remote_badge = local_parent.is_none();
+    let folder = local_parent.unwrap_or_else(|| {
+        m.plugins()
+            .active_stream_meta()
+            .and_then(|meta| meta.plugin_id.as_deref())
+            .map(|pid| m.plugins().display_name(pid))
+            .unwrap_or_else(|| m.ui_locale().pick("远程媒体", "Remote Media").to_string())
+    });
     // Prioritize filename on narrow windows by collapsing the folder prefix below 680px.
     let show_folder = !folder.is_empty() && win_w >= 680.;
     let folder_cap = (win_w * 0.15).clamp(56., 128.);

@@ -194,9 +194,9 @@ def visible_toolbar_limit(width: float) -> int:
     if not _is_real_number(width) or width < 0.0:
         return 4
     w = float(width)
-    if w >= 1120.0:
+    if w >= 1440.0:
         return 12
-    if w >= 760.0:
+    if w >= 1120.0:
         return 8
     return 4
 

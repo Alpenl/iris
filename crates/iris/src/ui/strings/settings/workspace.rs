@@ -67,12 +67,12 @@ pub(in crate::ui) const fn install_github_btn(loc: UiLocale, installing: bool) -
     if installing {
         loc.pick("正在拉取…", "Fetching…")
     } else {
-        loc.pick("GitHub 仓库…", "GitHub Repository…")
+        loc.pick("GitHub 仓库", "GitHub Repository")
     }
 }
 
 pub(in crate::ui) const fn install_local_pkg_btn(loc: UiLocale) -> &'static str {
-    loc.pick("本地安装包…", "Local Package…")
+    loc.pick("本地安装包", "Local Package")
 }
 
 pub(in crate::ui) const fn check_updates_btn(loc: UiLocale, checking: bool) -> &'static str {
@@ -268,7 +268,7 @@ pub(in crate::ui) const fn plugin_settings_btn(loc: UiLocale) -> &'static str {
 }
 
 pub(in crate::ui) const fn plugin_remove_btn(loc: UiLocale) -> &'static str {
-    loc.pick("删除…", "Remove…")
+    loc.pick("删除", "Remove")
 }
 
 pub(in crate::ui) const fn plugin_official_note(loc: UiLocale) -> &'static str {
@@ -292,7 +292,7 @@ pub(in crate::ui) const fn developer_mode_copy(loc: UiLocale) -> (&'static str, 
 }
 
 pub(in crate::ui) const fn dev_plugin_dir_btn(loc: UiLocale) -> &'static str {
-    loc.pick("开发目录…", "Dev Folder…")
+    loc.pick("开发目录", "Dev Folder")
 }
 
 pub(in crate::ui) const fn dev_plugin_dir_prompt(loc: UiLocale) -> &'static str {
@@ -681,8 +681,8 @@ pub(in crate::ui) const fn plugin_dir_kind_label(
 
 pub(in crate::ui) const fn plugin_dir_search_placeholder(loc: UiLocale) -> &'static str {
     loc.pick(
-        "搜索目录名称、标签、作者或插件 ID…",
-        "Filter directory by name, tag, author, or plugin ID…",
+        "搜索插件名称、标签、作者或 ID",
+        "Search by name, tag, author, or ID",
     )
 }
 
@@ -710,11 +710,11 @@ pub(in crate::ui) const fn plugin_dir_installed_btn(loc: UiLocale) -> &'static s
 }
 
 pub(in crate::ui) const fn plugin_dir_install_btn(loc: UiLocale) -> &'static str {
-    loc.pick("安装…", "Install…")
+    loc.pick("安装", "Install")
 }
 
 pub(in crate::ui) const fn plugin_dir_switch_source_btn(loc: UiLocale) -> &'static str {
-    loc.pick("切换至目录版…", "Switch to Listed…")
+    loc.pick("切换至目录版", "Switch to Listed")
 }
 
 pub(in crate::ui) fn plugin_dir_api_incompat_badge(
