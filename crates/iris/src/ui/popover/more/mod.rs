@@ -5,6 +5,7 @@
 
 mod sections;
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -571,7 +572,7 @@ pub(super) fn render_more_popover(
                     hstack(6.)
                         .text_size(t.text_xs)
                         .text_color(t.text_dim)
-                        .child(icon(Icon::Aspect, 12., t.text_faint))
+                        .child(icon(Icon::Aspect, IconSize::Sm, t.text_faint, t))
                         .child(loc.pick("画面比例", "Aspect Ratio")),
                 )
                 .child(segmented(
@@ -624,7 +625,7 @@ pub(super) fn render_more_popover(
                         .min_w(px(0.))
                         .text_size(t.text_xs)
                         .text_color(t.text_dim)
-                        .child(icon(Icon::Photo, 12., t.text_faint))
+                        .child(icon(Icon::Photo, IconSize::Sm, t.text_faint, t))
                         .child(ellipsis_text(loc.pick("照片幻灯片", "Photo Slideshow")).flex_1()),
                 )
                 .when(ss_active, |d| {

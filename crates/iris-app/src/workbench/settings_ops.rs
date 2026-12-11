@@ -3,11 +3,10 @@
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_UI_FONT_SCALE,
-    DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH,
-    MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH,
-    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor,
-    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, VideoWheel,
+    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_WINDOW_SIZE, DockStyle,
+    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE,
+    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor,
+    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoWheel,
     WheelAction, WindowFrame,
 };
 
@@ -80,7 +79,7 @@ pub struct SidebarWidthParams {
     pub auto_width: bool,
     /// Active sidebar list density (adds width headroom in 2x Comfortable cover mode).
     pub density: SidebarRowDensity,
-    /// Global UI font scale (`settings.ui_font_scale`).
+    /// `UiSize::layout_scale()` of the active size.
     pub ui_scale: f32,
     /// Reference width for proportional auto sizing (live `viewport_w` normally, or a stable
     /// screen work-area width such as `work_w * 0.85` under Fit-to-Video to avoid resize loops).
@@ -202,10 +201,10 @@ pub fn compute_auto_sidebar_width(
     } else {
         DEFAULT_WINDOW_SIZE.0
     };
-    let s = if ui_scale.is_finite() {
-        ui_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    let s = if ui_scale.is_finite() && ui_scale > 0. {
+        ui_scale
     } else {
-        DEFAULT_UI_FONT_SCALE
+        UiSize::Standard.layout_scale()
     };
     let density_bonus = if density.is_comfortable() {
         AUTO_SIDEBAR_COMFORTABLE_BONUS_W * s
@@ -269,7 +268,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.osd_anchor = OsdAnchor::TopCenter;
     settings.always_on_top = false;
-    settings.ui_font_scale = DEFAULT_UI_FONT_SCALE;
+    settings.ui_size = UiSize::Standard;
     settings.ui_font.clear();
     settings.mono_font.clear();
 }
@@ -332,24 +331,27 @@ impl WorkbenchController {
     }
 
     /// Resets all appearance fields (`theme_id`, `chrome_style`, `osd_anchor`, `always_on_top`,
-    /// `ui_font_scale`, `ui_font`, `mono_font`) back to Graphite defaults, resets `active_preset`
+    /// `ui_size`, `ui_font`, `mono_font`) back to Graphite defaults, resets `active_preset`
     /// to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
         self.finish_appearance_reset(None)
     }
 
-    pub fn step_ui_font_scale(&mut self, delta: f32) -> WorkbenchDomainChanges {
-        self.settings.ui_font_scale = (((self.settings.ui_font_scale + delta) * 100.).round()
-            / 100.)
-            .clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
+    pub fn set_ui_size(&mut self, size: UiSize) -> WorkbenchDomainChanges {
+        if self.settings.ui_size == size {
+            return WorkbenchDomainChanges::default();
+        }
+        self.settings.ui_size = size;
         self.save_settings();
         WorkbenchDomainChanges::theme()
     }
 
-    pub fn reset_ui_font_scale(&mut self) -> WorkbenchDomainChanges {
-        self.settings.ui_font_scale = DEFAULT_UI_FONT_SCALE;
-        self.save_settings();
-        WorkbenchDomainChanges::theme()
+    pub fn step_ui_size(&mut self, delta: i32) -> WorkbenchDomainChanges {
+        self.set_ui_size(self.settings.ui_size.step(delta))
+    }
+
+    pub fn reset_ui_size(&mut self) -> WorkbenchDomainChanges {
+        self.set_ui_size(UiSize::Standard)
     }
 
     pub fn set_directory_side(&mut self, side: Side) -> Option<WorkbenchDomainChanges> {

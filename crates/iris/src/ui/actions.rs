@@ -82,6 +82,9 @@ actions!(
         OpenFolder,
         OpenStreamUrl,
         ResetAppearance,
+        UiSizeUp,
+        UiSizeDown,
+        UiSizeReset,
         ToggleFavorite,
         HideApp,
         CloseWindow,
@@ -185,6 +188,9 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "toggle_favorite" => KeyBinding::new(key, ToggleFavorite, Some(ctx)),
         "quit" => KeyBinding::new(key, Quit, Some(ctx)),
         "exit_fullscreen" => KeyBinding::new(key, ExitFullscreen, Some(ctx)),
+        "ui_size_up" => KeyBinding::new(key, UiSizeUp, Some(ctx)),
+        "ui_size_down" => KeyBinding::new(key, UiSizeDown, Some(ctx)),
+        "ui_size_reset" => KeyBinding::new(key, UiSizeReset, Some(ctx)),
         "reset_appearance" => KeyBinding::new(key, ResetAppearance, Some(ctx)),
         _ => return,
     };
@@ -330,6 +336,33 @@ impl WindowShell {
             .map(SharedString::from)
     }
 
+    fn ui_size_up(&mut self, _: &UiSizeUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_ui_size(1, cx);
+    }
+
+    fn ui_size_down(&mut self, _: &UiSizeDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_ui_size(-1, cx);
+    }
+
+    fn ui_size_reset(&mut self, _: &UiSizeReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_ui_size(0, cx);
+    }
+
+    fn change_ui_size(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let changes = if delta == 0 {
+            self.app.workbench_mut().reset_ui_size()
+        } else {
+            self.app.workbench_mut().step_ui_size(delta)
+        };
+        self.apply_workbench_changes(changes, None, cx);
+        let loc = self.ui_locale();
+        let mut message = super::strings::presets::ui_size_label(self.settings().ui_size, loc);
+        if let Some(key) = self.key_hint("ui_size_reset") {
+            message.push_str(&format!(" · {key} {}", loc.pick("恢复", "Reset")));
+        }
+        self.show_toast(message, cx);
+    }
+
     pub(super) fn reset_appearance_action(
         &mut self,
         _: &ResetAppearance,
@@ -422,6 +455,9 @@ impl WindowShell {
             "export_playlist" => self.prompt_export_playlist(window, cx),
             "copy_markers_markdown" => self.copy_markers_markdown(cx),
             "copy_markers_ffmetadata" => self.copy_markers_ffmetadata(cx),
+            "ui_size_up" => self.ui_size_up(&UiSizeUp, window, cx),
+            "ui_size_down" => self.ui_size_down(&UiSizeDown, window, cx),
+            "ui_size_reset" => self.ui_size_reset(&UiSizeReset, window, cx),
             "reset_appearance" => self.reset_appearance(window, cx),
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => cx.quit(),
@@ -532,6 +568,9 @@ pub(super) fn bind_window_actions(
             model,
             WindowShell::trigger_plugin_command_action,
         ))
+        .on_action(model_listener(model, WindowShell::ui_size_up))
+        .on_action(model_listener(model, WindowShell::ui_size_down))
+        .on_action(model_listener(model, WindowShell::ui_size_reset))
         .on_action(model_listener(model, WindowShell::reset_appearance_action))
         .on_action(model_listener(model, WindowShell::toggle_favorite))
         .on_action(model_listener(

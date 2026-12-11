@@ -9,6 +9,7 @@ mod playlist;
 mod queue;
 mod sources;
 
+use crate::ui::kit::IconSize;
 pub(in crate::ui) use entries::{
     can_merge_entries_into_controls_header, sidebar_bottom_entries_pinned,
     sidebar_entries_bar_height,
@@ -240,8 +241,9 @@ fn files_action_bar(
                     )
                     .child(icon(
                         if is_local { Icon::Folder } else { Icon::Globe },
-                        13.,
+                        IconSize::Sm,
                         if is_local { t.text_dim } else { t.accent },
+                        t,
                     ))
                     .child(
                         ellipsis_text(title)

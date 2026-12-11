@@ -450,13 +450,10 @@ fn convert_svg_render_image_to_bgra(raw: &RenderImage) -> Option<(Arc<RenderImag
 /// Scale-aware maximum label width for a plugin status badge (`110px` compact / `136px` regular)
 /// so wide plugin badges never crowd host transport controls or clip `More`/`Fullscreen`.
 fn status_badge_label_max_w(compact: bool, ui_scale: f32) -> f32 {
-    let scale = if ui_scale.is_finite() {
-        ui_scale.clamp(
-            iris_core::settings::MIN_UI_FONT_SCALE,
-            iris_core::settings::MAX_UI_FONT_SCALE,
-        )
+    let scale = if ui_scale.is_finite() && ui_scale > 0. {
+        ui_scale
     } else {
-        1.0
+        iris_core::settings::UiSize::Standard.layout_scale()
     };
     let base = if compact { 110. } else { 136. };
     (base * scale).round()
@@ -503,15 +500,15 @@ pub(in crate::ui) fn visible_toolbar_limit(norm_width: f32) -> usize {
     }
 }
 
-pub(in crate::ui) fn plugin_icon_svg(path: SharedString, size: f32, color: Rgba) -> Svg {
-    svg()
-        .path(path)
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
+pub(in crate::ui) fn plugin_icon_svg(path: SharedString, size: gpui::Pixels, color: Rgba) -> Svg {
+    svg().path(path).size(size).flex_none().text_color(color)
 }
 
-pub(in crate::ui) fn custom_plugin_icon(name: &str, size: f32, color: Rgba) -> Option<Svg> {
+pub(in crate::ui) fn custom_plugin_icon(
+    name: &str,
+    size: gpui::Pixels,
+    color: Rgba,
+) -> Option<Svg> {
     crate::assets::custom_icon_path(name).map(|path| plugin_icon_svg(path, size, color))
 }
 
@@ -713,15 +710,7 @@ impl WindowShell {
                     floating_geom,
                 )
             });
-        let scale = self.settings().ui_font_scale;
-        let scale = if scale.is_finite() {
-            scale.clamp(
-                iris_core::settings::MIN_UI_FONT_SCALE,
-                iris_core::settings::MAX_UI_FONT_SCALE,
-            )
-        } else {
-            1.0
-        };
+        let scale = self.settings().ui_size.layout_scale();
         if raw_w.is_finite() {
             raw_w.max(0.) / scale
         } else {
@@ -1733,7 +1722,7 @@ mod tests {
         assert_eq!(status_badge_label_max_w(true, 1.0), 110.);
         assert_eq!(status_badge_label_max_w(false, 1.0), 136.);
         assert_eq!(status_badge_label_max_w(true, 1.35), 149.);
-        assert_eq!(status_badge_label_max_w(false, f32::NAN), 136.);
+        assert_eq!(status_badge_label_max_w(false, f32::NAN), 147.);
     }
 
     #[test]

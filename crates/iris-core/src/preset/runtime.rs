@@ -12,14 +12,14 @@ use crate::catalog::SidebarMode;
 use crate::player::AspectMode;
 use crate::settings::{
     MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS,
-    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED,
-    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
-    MIN_UI_FONT_SCALE, Settings, sanitize_sub_font,
+    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, Settings,
+    sanitize_sub_font,
 };
 
 use super::{
     ALL_BITS, PluginPatch, PresetLayout, PresetTransition, WorkspacePreset, copy_masked_fields,
-    default_directory_width, default_ui_font_scale, field_matches, mask, set_plugin_disabled,
+    default_directory_width, field_matches, mask, set_plugin_disabled,
 };
 
 /// In-memory revert state tracking fields owned by the currently active preset.
@@ -93,13 +93,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (l.always_on_top, always_on_top, ON_TOP),
             (l.photo_filmstrip, photo_filmstrip, FILMSTRIP),
             (l.osd_anchor, osd_anchor, OSD_ANCHOR),
-            (
-                l.ui_font_scale
-                    .filter(|s| s.is_finite())
-                    .map(|s| s.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)),
-                ui_font_scale,
-                UI_FONT_SCALE
-            ),
+            (l.ui_size, ui_size, UI_SIZE),
         }
         if let Some(w) = l
             .directory_width
@@ -743,9 +737,6 @@ impl PresetRuntime {
         let mut to_save = self.baseline.clone();
         if !to_save.directory_width.is_finite() {
             to_save.directory_width = default_directory_width();
-        }
-        if !to_save.ui_font_scale.is_finite() {
-            to_save.ui_font_scale = default_ui_font_scale();
         }
         if let Err(e) = to_save.save_to(path) {
             log::error!("saving baseline settings to {} failed: {e}", path.display());

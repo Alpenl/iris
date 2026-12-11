@@ -236,11 +236,13 @@ impl<S> AppModel<S> {
     }
 
     /// Synchronizes the active plugin theme with `settings.theme_id` and returns
-    /// `(theme_id, plugin_theme_spec, ui_font_scale)` for resolving UI `ThemeTokens`.
+    /// `(theme_id, plugin_theme_spec, ui_size)` for resolving UI `ThemeTokens`.
     ///
     /// If a persisted `"plugin:<id>"` theme is rejected by permissions or validation, falls back
     /// cleanly to `"graphite"` instead of silently swallowing the error.
-    pub fn select_active_theme(&mut self) -> (String, Option<UiThemeSpec>, f32) {
+    pub fn select_active_theme(
+        &mut self,
+    ) -> (String, Option<UiThemeSpec>, iris_core::settings::UiSize) {
         let theme_id = self.workbench.settings.theme_id.clone();
         let plugin_theme = match self.plugins.select_theme(&theme_id) {
             Ok(spec) => spec,
@@ -274,7 +276,7 @@ impl<S> AppModel<S> {
         (
             self.workbench.settings.theme_id.clone(),
             plugin_theme,
-            self.workbench.settings.ui_font_scale,
+            self.workbench.settings.ui_size,
         )
     }
 

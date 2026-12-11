@@ -8,9 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DockStyle,
-    MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity,
-    WindowFrame,
+    DEFAULT_DIRECTORY_WIDTH, DEFAULT_WINDOW_SIZE, DockStyle, MAX_DIRECTORY_WIDTH,
+    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, UiSize, WindowFrame,
 };
 
 use super::{
@@ -51,6 +50,26 @@ impl Drop for TempWorkbenchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn ui_size_steps_stop_at_bounds_and_noop_does_not_save() {
+    let dir = TempWorkbenchDir::new("ui-size-steps");
+    let path = dir.join("settings.conf");
+    let mut wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    assert_eq!(wb.settings().ui_size, UiSize::Standard);
+    assert!(wb.step_ui_size(-1).theme_changed);
+    assert_eq!(wb.settings().ui_size, UiSize::Small);
+    std::fs::write(&path, "# marker\n").unwrap();
+    assert!(!wb.step_ui_size(-1).changed);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# marker\n");
+    for _ in 0..3 {
+        wb.step_ui_size(1);
+    }
+    assert_eq!(wb.settings().ui_size, UiSize::XLarge);
+    assert!(!wb.step_ui_size(1).changed);
+    assert!(wb.reset_ui_size().theme_changed);
+    assert_eq!(wb.settings().ui_size, UiSize::Standard);
 }
 
 #[test]
@@ -102,7 +121,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let _ = wb.set_osd_anchor(OsdAnchor::TopRight);
     let (pinned, pin_changes) = wb.toggle_always_on_top();
     assert!(pinned && pin_changes.always_on_top_changed == Some(true));
-    let _ = wb.step_ui_font_scale(0.25);
+    let _ = wb.step_ui_size(1);
     let _ = wb.set_ui_font("Inter");
     let _ = wb.set_mono_font("JetBrains Mono");
     let _ = wb.set_directory_side(Side::Right);
@@ -119,7 +138,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().dock_style, DockStyle::Standard);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!wb.settings().always_on_top);
-    assert!((wb.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
+    assert_eq!(wb.settings().ui_size, UiSize::Standard);
     assert!(wb.settings().ui_font.is_empty());
     assert!(wb.settings().mono_font.is_empty());
     // Non-appearance user preferences stay intact.
@@ -137,7 +156,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(disk_after_reset.window_frame, WindowFrame::Standard);
     assert_eq!(disk_after_reset.osd_anchor, OsdAnchor::TopCenter);
     assert!(!disk_after_reset.always_on_top);
-    assert!((disk_after_reset.ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
+    assert_eq!(disk_after_reset.ui_size, UiSize::Standard);
     assert!(disk_after_reset.ui_font.is_empty());
     assert!(disk_after_reset.mono_font.is_empty());
 
@@ -673,7 +692,7 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
         compute_auto_sidebar_width(3840.0, 0.85, SidebarRowDensity::Comfortable),
         380.0
     );
-    // Non-finite ref_width/ui_scale fall back safely to 1280 / 1.0.
+    // Non-finite inputs fall back to the default viewport and Standard size.
     assert_eq!(
         compute_auto_sidebar_width(f32::NAN, f32::NAN, SidebarRowDensity::Comfortable),
         301.0

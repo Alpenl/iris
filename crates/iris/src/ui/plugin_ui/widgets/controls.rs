@@ -422,7 +422,7 @@ impl WidgetCx<'_> {
                 dispatch_widget_value(this, target, next_s.into(), w, cx);
             }))
             .child(lbl)
-            .child(check_indicator(cur, 14., t))
+            .child(check_indicator(cur, t))
             .into_any_element()
     }
 

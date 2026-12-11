@@ -164,6 +164,7 @@ fn convert_layout_spec(
         always_on_top: has_control.then_some(spec.always_on_top).flatten(),
         photo_filmstrip: spec.photo_filmstrip,
         osd_anchor: spec.osd_anchor.map(map_osd_anchor),
+        ui_size: None,
         ui_font_scale: None,
     }
 }

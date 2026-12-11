@@ -2,6 +2,7 @@
 //! active preset status card, built-in / plugin / custom preset management,
 //! save/update/duplicate/edit/delete (2-click confirm) actions.
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
@@ -235,8 +236,9 @@ fn render_preset_card(
                         .items_start()
                         .child(div().pt(px(2.)).child(render_preset_icon(
                             &preset.origin,
-                            14.,
+                            IconSize::Sm,
                             if active { t.accent } else { t.text_dim },
+                            t,
                         )))
                         .child(
                             vstack(3.)

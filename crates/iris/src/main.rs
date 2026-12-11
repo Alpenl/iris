@@ -269,7 +269,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         let initial_tokens = theme::ThemeTokens::resolve_scaled(
             &startup.settings().theme_id,
             None,
-            startup.settings().ui_font_scale,
+            startup.settings().ui_size,
         );
         cx.set_global(initial_tokens);
         cx.set_global(theme::ThemeFonts::resolve(

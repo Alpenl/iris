@@ -1,6 +1,7 @@
 //! Reusable playback control widgets (step buttons, loop, speed selector,
 //! stream quality variant trigger, and capped plugin toolbar button slot).
 
+use crate::ui::kit::IconSize;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
@@ -82,11 +83,11 @@ pub(super) fn render_plugin_toolbar_slot(
             }));
         if let Some(path) = icon_path {
             let svg_icon = if let Some(col) = custom_col {
-                plugin_icon_svg(path, 16., col)
+                plugin_icon_svg(path, t.icon_md, col)
             } else if hi {
-                plugin_icon_svg(path, 16., t.accent)
+                plugin_icon_svg(path, t.icon_md, t.accent)
             } else {
-                plugin_icon_svg(path, 16., t.text_dim)
+                plugin_icon_svg(path, t.icon_md, t.text_dim)
                     .group_hover("ghost", move |s| s.text_color(t.text))
             };
             return base.child(svg_icon);
@@ -103,7 +104,7 @@ pub(super) fn render_plugin_toolbar_slot(
             .text_color(col);
         base.px(px(if compact { 5. } else { 7. }))
             .gap(px(4.))
-            .child(icon(Icon::Puzzle, 14., glyph_col))
+            .child(icon(Icon::Puzzle, IconSize::Sm, glyph_col, t))
             .child(lbl)
     });
 
@@ -261,7 +262,7 @@ pub(super) fn playback_mode_button(
         t,
     )
     .child(if active {
-        icon(glyph, 16., t.accent)
+        icon(glyph, IconSize::Md, t.accent, t)
     } else {
         icon_on_ghost(glyph, if pop_open { t.text } else { t.text_dim }, t)
     })

@@ -45,6 +45,7 @@ enum PaletteTarget {
     Host(&'static str),
     ResetAppearance,
     Theme(String),
+    UiSize(iris_core::settings::UiSize),
     ActivatePreset(String),
     SavePreset,
     OpenUrl,
@@ -572,6 +573,18 @@ impl WindowShell {
             secondary_dynamic.push(entry);
         }
 
+        for size in iris_core::settings::UiSize::ALL {
+            let cur = if self.settings().ui_size == size {
+                active_tag
+            } else {
+                ""
+            };
+            secondary_dynamic.push(PaletteEntry::new(
+                format!("{}{cur}", p_str::ui_size_label(size, loc)),
+                "",
+                PaletteTarget::UiSize(size),
+            ));
+        }
         for th in BUILTIN_THEMES {
             let cur = if self.settings().theme_id.eq_ignore_ascii_case(th.id) {
                 active_tag
@@ -753,6 +766,10 @@ impl WindowShell {
                 _ => {}
             },
             PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),
+            PaletteTarget::UiSize(size) => {
+                let changes = self.app.workbench_mut().set_ui_size(size);
+                self.apply_workbench_changes(changes, Some(window), cx);
+            }
             PaletteTarget::Theme(id) => {
                 self.select_theme_id(&id, Some(window), cx);
             }
