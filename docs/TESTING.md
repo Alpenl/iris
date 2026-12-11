@@ -89,13 +89,13 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 
 | 检查项 | 验收要点 | macOS | Windows |
 |---|---|---|---|
-| 空态与首次启动 | 首次冷启动默认收起侧栏（`directory_open = false`）、纯媒体底栏隐藏、左上 `SidebarToggle` 与右上 `Settings` 清晰可见 | 未执行 | 未执行 |
-| `Theme × ChromeStyle` 优先级 | 切换内置与 5 套示例主题（含 `slate-minimal`），验证「跟随主题」按 `theme.shell` / `preferred_chrome_style` 生效、显式选择 `Standard`/`Floating`/`DualRow`/`Minimal` 覆盖主题建议 | 未执行 | 未执行 |
-| `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行 | 未执行 |
-| 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行 | 未执行 |
-| 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行 | 未执行 |
-| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行 | 未执行 |
-| 旧配置兼容与 `ResetAppearance` | 载入含 6 个退役旧键的 `settings.conf` 无报错且保留未知键；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观，便携备份仅含 3 段配置 | 未执行 | 未执行 |
+| 空态与首次启动 | 首次冷启动默认收起侧栏（`directory_open = false`）、纯媒体底栏隐藏、左上 `SidebarToggle` 与右上 `Settings` 清晰可见 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness） |
+| `Theme × ChromeStyle` 优先级 | 切换内置与 5 套示例主题（含 `slate-minimal`），验证「跟随主题」按 `theme.shell` / `preferred_chrome_style` 生效、显式选择 `Standard`/`Floating`/`DualRow`/`Minimal` 覆盖主题建议 | 未执行（以 CI 为准） | 通过（v0.0.29 165 组矩阵契约零错；175% DPI 仅底栏 0.57pt 物理像素舍入超 0.5pt 容差） |
+| `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness） |
+| 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness 560×320） |
+| 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行（以 CI 为准） | 部分通过（v0.0.29 色彩/对比度/极简壳层通过；本机桌面会话 `snap` 返回 `0x80070005`，未执行像素差对拍） |
+| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
+| 旧配置兼容与 `ResetAppearance` | 载入含 6 个退役旧键的 `settings.conf` 无报错且保留未知键；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观，便携备份仅含 3 段配置 | 未执行（以 CI 为准） | 通过（v0.0.29 `Ctrl+Alt+Shift+R` 恢复 + 损坏 `settings.conf` Fail-Closed 字节零改写） |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）
 
@@ -143,15 +143,15 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | 停靠侧栏与布局 | 混用 `Tab`、`⌘F`/`Ctrl+F`、命令面板切换目录/插件侧栏与设置开关保持同步 | #1 | `R-09`、`R-11`、`R-12` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 底栏时间、悬停气泡、章节菜单、OSD、音频卡片及原生 A-B 循环（含 `>1h` `H:MM:SS`）格式一致 | #1 | `R-10` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 设置 → 快捷键中 `R / Shift+R / H / Shift+H` 展示与实际视频/看图旋转、水平/垂直翻转行为一致 | #1 | `R-10`、`R-12` | 未执行 | 未执行 |
-| 外观风格与恢复默认 | 内置与示例插件主题（含 `preferred_chrome_style` 与 `theme.shell`）配合 `ChromeStyle`（跟随/标准/悬浮/双行/极简）切换正常，`Floating` 展开侧栏自动停靠，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 / A1+B2 | `R-12` / A1+B2 | 未执行 | 未执行 |
+| 外观风格与恢复默认 | 内置与示例插件主题（含 `preferred_chrome_style` 与 `theme.shell`）配合 `ChromeStyle`（跟随/标准/悬浮/双行/极简）切换正常，`Floating` 展开侧栏自动停靠，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 / A1+B2 | `R-12` / A1+B2 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗验证） |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows `d3d11va` 硬解、`FLIP_DISCARD`、窗口/最大化/全屏切换与实时拖拽缩放正常 | #1 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows 跨显示器移动窗口时后台 ICC 配置文件自动更新且播放不中断 | #1 | `R-10` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows D3D11 设备重置（`DXGI_ERROR_DEVICE_REMOVED`）/ 锁屏唤醒后视频与照片画面正常恢复，DirectComposition 叠层正常 | #1、#15 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |
-| 原生视频层与停机契约 | 正常关窗、`⌘Q` / `Alt+F4` 与退出路径严格先销毁 `VideoSurface` 再执行 `Session::shutdown()`，退出码 `0` 且不卡死 | #36、#38 | `R-10`、`R-12` | 未执行 | 未执行 |
+| 原生视频层与停机契约 | 正常关窗、`⌘Q` / `Alt+F4` 与退出路径严格先销毁 `VideoSurface` 再执行 `Session::shutdown()`，退出码 `0` 且不卡死 | #36、#38 | `R-10`、`R-12` | 未执行（以 CI 为准） | 通过（v0.0.29 多轮实窗退出码 `0`、0 残留） |
 | WIC 缩略图与 EXIF | 照片缩略图条（`G`）解码（Windows 走原生 WIC，macOS 走平台图像管线），JPEG/HEIC/PNG 含 EXIF 方向（1/3/6/8）方向与色彩正常 | #1 | `R-11` | 未执行 | 未执行 |
 | 中文 IME / 浮层 / 置顶 / 防休眠 | 目录虚拟滚动、拖拽调宽、搜索栏与命令面板中文 IME 组合输入、两段式 `Esc`、剪贴板粘贴及文本框按键隔离（`!TextInput`）正常 | #1 | `R-11`、`R-12` | 未执行 | 未执行 |
 | 中文 IME / 浮层 / 置顶 / 防休眠 | 右键上下文菜单、锚定浮层互斥、窗口置顶（`T`）与活跃视频播放期间防休眠（暂停/停止释放）正常 | #1 | `R-10`、`R-12` | 未执行 | 未执行 |
-| Wasm 插件启停与增强/网络流 | Wasm 插件（`pulley64` 沙箱，含官方 `iris.guides` / `iris.webdav` 与示例插件）加载、启停与退出正常（Windows 无控制台弹窗，退出后零残留线程/私有临时目录） | #1（替代表征）、#13 | `R-08`、`R-09`、`R-12`、`R-13` | 未执行 | 未执行 |
+| Wasm 插件启停与增强/网络流 | Wasm 插件（`pulley64` 沙箱，含官方 `iris.guides` / `iris.webdav` 与示例插件）加载、启停与退出正常（Windows 无控制台弹窗，退出后零残留线程/私有临时目录） | #1（替代表征）、#13 | `R-08`、`R-09`、`R-12`、`R-13` | 未执行（以 CI 为准） | 通过（v0.0.29 内置 `iris.guides`/`iris.webdav` + 5 示例主题加载、退出 0 残留） |
 | Wasm 插件启停与增强/网络流 | 媒体增强（外挂字幕/音轨、LUT、时间轴章节/热力）、插件远程缩略图与视口时间窗口叠层（时钟同步与暂停停刷）正常 | #34 | `R-08`、`R-09`、`R-10` | 未执行 | 未执行 |
 | Wasm 插件启停与增强/网络流 | 直连网络流、受控 HLS 重写播放、插件三模流（`DirectHttp` / `RandomAccess` / `VirtualHls`） | #32、#33 | `R-03`、`R-06`、`R-07`、`R-08` | 未执行 | 未执行 |
 | 单实例转发 | 单实例 IPC 转发（`crates/iris/src/instance.rs`）：二次打开含空格/中文路径的本地媒体与字幕正确转发至主实例（macOS 同步核验外部打开入口） | #1 | `R-11`、`R-12` | 未执行 | 未执行 |
@@ -435,6 +435,44 @@ Windows 媒体库已在 WSL 中从固定源码实际编译：mpv `d11ffba253def0
   - `python3 -B scripts/test-plugin-v2-examples.py --release` 与 `python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins`。
 - **未实机验证（待 macOS Apple Silicon/Intel 与 Windows 11 实体机验收）**：
   - 完整逐项点验清单及 Track 2A（原生色彩管理照片管线）/ Track 2B（HDR / EDR）硬件门控说明见 [docs/PLUGIN_REGISTRY.md §4](PLUGIN_REGISTRY.md#4-v008v0011-双平台-ci-与实机验收操作手册)。
+
+### v0.0.29 Windows x64 实窗验证记录（2026-12-11，main 5a7951d）
+
+环境：Windows 11 x64（主屏 175% DPI 缩放，逻辑工作区 `2194.3×1234.3`），`cargo build --locked -p iris --features devtools`（`iris.exe --version` 输出 `Iris 0.0.29`），独立隔离 `IRIS_SETTINGS` / `IRIS_LOG_DIR` / `IRIS_PLUGINS_V2` 与 Windows 命名管道 `IRIS_CONTROL`。**本轮未在本地执行 macOS 实体机验证，macOS 构建与无头测试验收均以 GitHub Actions `macos-15` CI 为准。**
+
+- **#141 · Layer 2 UI 与插件外观回归**：
+  - 无头脚本单测 `python -B -m unittest -v scripts/test_plugin_ui_harness.py`：**29 项运行（27 通过，2 跳过 Unix domain socket mock IPC）**。
+  - 实窗 `scripts/plugin-ui-harness.py --bin iris.exe`：
+    - `empty_state` 通过（`directory_open=false`、`dock_visible=false`、`bounds.dock=null`、`sidebar_tabs=["playlist","browse"]`、`installed_plugins=["iris.guides","iris.webdav"]`）；
+    - `plugin_loading` 5 套示例主题（`cinema-ui`、`daylight-studio`、`nordic-glass`、`pot-studio`、`slate-minimal`）全部加载通过（`watch-stats` 未预构建 `.irisplugin`，按预期跳过）；
+    - `minimal_shell`（`example.slate-minimal`）全项通过；
+    - `matrix_sweep` 全部 **165 组**（3 窗口尺寸 × 11 主题 × 5 风格）色彩、对比度、红相、亮度单调性、控件防重叠与壳层契约 **0 错误**（81 组直接通过；其余 84 组及 `playback_activation` / `reset_appearance` / `plugins_and_idle` 唯一告警均为 175% DPI 下 `bounds.dock` 底缘 `y=865.71 + h=34.86 = 900.57` 超出 `900.0` 共 `0.57pt`，恰为 1 物理像素 `1/1.75pt` 舍入超过脚本 `0.5pt` 容差）；
+    - `reset_appearance` 确认 `Ctrl+Alt+Shift+R` 触发（`handled_shortcut=true`），因当前桌面会话 GDI `snap` 返回 Win32 `0x80070005`（拒绝访问），未执行像素差对比；
+    - `plugins_and_idle` 隐藏侧栏静置 `2.0s` 实测 `renders: 506 -> 506`（**增量 `0`**，零空转）。
+- **#173 · 打包与应用图标验证**：
+  - `python -B scripts/test_package.py`：**93 项运行（91 通过，2 跳过）**，覆盖 `Resources/AppIcon.icns`、`crates/iris/app.ico`、macOS `CFBundleIconFile`、增量升级与 Windows 安装器图标刷新。
+  - Win32 资源探测（`LoadLibraryExW` + `FindResourceW(h, 1, RT_GROUP_ICON=14)`）：确认 `iris.exe` 已嵌入资源 ID `1`（`RT_GROUP_ICON` `104` 字节）。
+- **#155 · Windows Fit-to-Video 实窗验证**（`fit_window_to_video = on` + `Minimal`）：
+  - `16:9`（`1280×720`）：窗口与 `video_rect` 稳定于 `1349.1×758.9`（纵横比误差 **`0.064pt <= 1pt`**）；
+  - `4:3`（`960×720`）：稳定于 `1168.0×876.0`（纵横比误差 **`0.000pt`**）；
+  - `9:16`（`720×1280`）：稳定于 `500.0×889.1`（纵横比误差 **`0.143pt`**）；超竖屏 `1:3`（`400×1200`）干净钳制在最小宽度 **`480.0×1186.3`**；
+  - `f` 全屏往返：`1349.1×758.9 -> 2194.3×1234.3 (fullscreen=true) -> 1349.1×758.9 (fullscreen=false)`，还原误差 **`[0.0, 0.0]`**；
+  - `Enter` 窗口尺寸循环：`1349.1×758.9 -> 2194.3×1234.3 (fullscreen=true) -> 1280.0×720.0 (fullscreen=false)` 正常切换。
+- **#176 · Windows 侧栏切换视频表面同步**（`fit_window_to_video = on`，`16:9` 视频）：
+  - 左/右侧栏（`Side::Left` / `Side::Right`）分别验证：`Tab` 展开后 `effective_sidebar_width=384.0`，`video_rect` 准确对齐 `[384.0, 0.0, 965.14, 758.86]`（左）与 `[0.0, 0.0, 965.14, 758.86]`（右）；收起及 **30ms 快速双按 `Tab`**、连续 3 轮反复切换后 `video_rect` 均严格恢复 `[0.0, 0.0, 1349.14, 758.86]`，无错位漂移。
+- **#177 · Windows Minimal 无标题栏与侧栏控制**：
+  - `set_chrome_style minimal` 实测 `shell.minimal=true`、`shell.titlebar_hidden=true`、`shell.titlebar_mode="hidden"`；
+  - 验证右侧自适应（`272.0px`，`video_rect=[0.0, 0.0, 828.0, 700.0]`）、右侧窄宽（配置 `200px` 钳制至 `MIN_DIRECTORY_WIDTH=216.0px`，`video_rect=[0.0, 0.0, 884.0, 700.0]`）及左侧窄宽（`216.0px`，`video_rect=[216.0, 0.0, 884.0, 700.0]`）展开/收起均对齐且退出码 `0`。
+- **#206 · Windows 824px 响应式侧栏阈值**：
+  - 自动宽度：`1000×700`（`>= 824`）停靠展开 `effective_sidebar_width=272.0`、`popup=false`、`video_rect=[272.0, 30.29, 728.0, 669.71]`；缩至 `760×600`（`< 824`）切换为浮层抽屉，`Tab` 打开抽屉（`popup=true`）时视口保持全宽 `video_rect=[0.0, 30.29, 760.0, 569.71]` 不受挤压；拉回 `1000×700` 自动恢复停靠且收起浮层（`dir=true`、`popup=false`、`video_rect.w=728.0`）。
+  - 手动宽度 `300px`：`1000×700` 停靠 `video_rect.w=700.0`，`760×600` 浮层抽屉 `dir_w=300.0`（`min(300, 760-64)=300`）且视口维持 `760.0`，拉回 `1000×700` 恢复停靠 `700.0`。
+- **#207 · 双页侧栏（播放列表 / 浏览 / 首页）**：
+  - 打开含 3 个合成视频的目录，`ui_json.sidebar_tabs` 为 `["playlist", "browse"]`；依次执行 `sidebar playlist`（`sb_mode=Playlist`）、`sidebar browse`（`sb_mode=Browse`、`rows=4`）与 `sidebar home`（`sb_mode=Browse`）切换正常，退出码 `0`。
+- **#114 · Windows 核心回归与退出清理**：
+  - 本地 `1280×720` 视频与同名外挂 `.srt` 字幕自动加载通过（`track-list` 检出外挂字幕轨）；暂停后 `Right` / `Left` 跳转 `1.0s -> 6.0s -> 1.0s` 精确；合成 `1200×800` PNG 照片打开后 `=` 放大至 `video-zoom=0.25`、`0` 复位 `0.0`；
+  - 损坏 `settings.conf`（103 字节，缺 `=` 分隔符）Fail-Closed 测试：启动后切换样式、侧栏与窗口尺寸并退出（退出码 `0`），磁盘文件保持 **103 字节逐字节完全一致**；
+  - 全部实窗会话退出码均为 `0`，结束后 `Win32_Process` 检查 `iris.exe` 残留进程数为 **`0`**。
+
 
 
 
