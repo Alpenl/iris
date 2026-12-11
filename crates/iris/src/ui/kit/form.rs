@@ -52,7 +52,14 @@ pub(in crate::ui) fn setting_row(
                     )
                 }),
         )
-        .child(div().flex_shrink_0().max_w_full().child(control))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .max_w_full()
+                .child(control),
+        )
 }
 
 /// Compact framed action/chip button (`active = true` highlights `t.accent` border).
