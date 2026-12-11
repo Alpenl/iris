@@ -6,6 +6,22 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.32] — 2026-12-11
+
+### Added
+- **Standalone Frameless Window Toggle Button & Retired `minimal` Preset (PR #237)**:
+  - Added a dedicated `Icon::Frameless` (`Resources/Icons/frameless.svg`) toggle button beside the preset pill in the titlebar (preserving the Windows `[Pin, Min, Max, Close]` 4-control cluster) and mirrored it in the frameless sidebar crown and bottom fallback strip, so users can toggle frameless mode freely on top of any active plugin/workspace preset.
+  - Removed the redundant built-in `minimal` preset from `PresetManager::builtin_presets()` while migrating legacy `active_preset = minimal` on startup and portable backup import to `default` + `WindowFrame::Frameless` (without clobbering any user-defined custom preset named `minimal`).
+- **About Settings Tab (PR #237)**:
+  - Added a 7th Settings navigation tab **About** (`SettingsTab::About`, accessible via `1..=7`, `[` / `]`, and global settings search), moved Software Version & Auto-Update into it, and added direct links to the GitHub repository (`Alpenl/iris`), plugin organization (`iris-plugins`), Releases, Issues, and private Security Advisories.
+
+### Fixed
+- **Settings Input Compression, Highlight Polish & Plugin Display Names (PR #237)**:
+  - Added `.min_h(field_h)` to `render_text_field` and `.flex_none()` to the `#settings-scroll` content wrapper and left-rail search box so Taffy no longer squashes the Plugin Directory search bar (`34px`) or other settings text fields when tabs overflow vertically.
+  - Scoped the Appearance custom-font Apply button highlight to unapplied edits (`fonts_dirty`), toned down the installed-card button highlight in Plugin Discover, switched remaining plugin install/uninstall/update toast messages to use `display_name` instead of raw plugin IDs, and removed the trailing ellipsis on the Settings Presets primary button.
+
+---
+
 ## [v0.0.31] — 2026-12-11
 
 ### Added
