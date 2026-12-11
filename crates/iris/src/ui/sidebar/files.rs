@@ -1304,19 +1304,7 @@ pub(super) fn render_sidebar_files(
 
                     let quick_bookmarks: Vec<_> =
                         m.catalog().bookmarks().iter().take(3).cloned().collect();
-                    let store = m.catalog().store();
-                    let quick_recents: Vec<_> = store
-                        .recent()
-                        .iter()
-                        .take(3)
-                        .map(|u| {
-                            (
-                                u.clone(),
-                                store.recent_title(u).map(str::to_owned),
-                                store.recent_display_name(u),
-                            )
-                        })
-                        .collect();
+                    let quick_recents = m.app.browse_home_recent_items(3);
                     let has_quick = !quick_bookmarks.is_empty() || !quick_recents.is_empty();
                     let cta = vstack(12.)
                         .w_full()
@@ -1370,7 +1358,10 @@ pub(super) fn render_sidebar_files(
                                     .when(!quick_recents.is_empty(), |col| {
                                         col.child(section_label(loc.pick("最近播放", "Recent"), t))
                                             .children(quick_recents.into_iter().enumerate().map(
-                                                |(i, (uri, stored_title, label))| {
+                                                |(i, item)| {
+                                                    let uri = item.uri;
+                                                    let stored_title = item.title;
+                                                    let label = item.display_name;
                                                     let glyph = match &uri {
                                                         MediaUri::Local(p) => {
                                                             match library::kind_of(p) {

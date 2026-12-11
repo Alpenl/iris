@@ -258,17 +258,8 @@ pub(super) fn render_empty_state(
             ))
             .into_any_element();
     }
-    let store = m.catalog().store();
-    let recents: Vec<(MediaUri, Option<String>, String)> = store
-        .recent()
-        .iter()
-        .take(6)
-        .map(|uri| {
-            let stored_title = store.recent_title(uri).map(str::to_owned);
-            let label = store.recent_display_name(uri);
-            (uri.clone(), stored_title, label)
-        })
-        .collect();
+    let privacy_mode = m.settings().privacy_mode;
+    let recents = m.app.browse_home_recent_items(6);
     let split_open = !cx.can_select_mixed_files_and_dirs();
     let open_local_key = m.key_hint("open_file");
     let open_folder_key = if split_open {
@@ -475,6 +466,37 @@ pub(super) fn render_empty_state(
                                         })),
                                 ),
                         )
+                        .when(privacy_mode, |d| {
+                            d.child(
+                                div()
+                                    .id("empty-privacy-pill")
+                                    .mt(px(2.))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded_full()
+                                    .bg(t.panel)
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_dim)
+                                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(t.accent))
+                                    .child(loc.pick(
+                                        "隐私模式已开启 · 不记录播放历史（点击关闭）",
+                                        "Privacy Mode On · Playback history paused (Click to turn off)",
+                                    ))
+                                    .on_click(model_listener(model, |this, _, w, cx| {
+                                        this.set_privacy_mode(false, Some(w), cx);
+                                    })),
+                            )
+                        })
                         .when(!recents.is_empty(), |d| {
                             d.child(
                                 div()
@@ -547,22 +569,12 @@ pub(super) fn render_empty_state(
                                                                 "clear-recent",
                                                                 cx,
                                                             ) {
-                                                                this.app.clear_recent();
-                                                                this.catalog_ui.hovered_recent_row =
-                                                                    None;
-                                                                let wid = this.window_id;
-                                                                cx.defer(move |cx| {
-                                                                    super::window_manager::WindowManager::broadcast_store_sync(
-                                                                        wid, cx,
-                                                                    );
-                                                                });
-                                                                this.notify_ui(cx);
+                                                                this.clear_recent_and_os_history(
+                                                                    cx,
+                                                                );
                                                                 let loc = this.ui_locale();
                                                                 this.show_toast(
-                                                                    loc.pick(
-                                                                        "已清除最近打开记录",
-                                                                        "Cleared recent items",
-                                                                    ),
+                                                                    super::strings::settings::cleared_recent_and_taskbar_toast(loc),
                                                                     cx,
                                                                 );
                                                             }
@@ -571,7 +583,10 @@ pub(super) fn render_empty_state(
                                             ),
                                     )
                                     .children(recents.into_iter().enumerate().map(
-                                        |(i, (uri, stored_title, label))| {
+                                        |(i, item)| {
+                                            let uri = item.uri;
+                                            let stored_title = item.title;
+                                            let label = item.display_name;
                                             let (glyph, badge, remote) = match &uri {
                                                 MediaUri::Local(p) => {
                                                     let g = match library::kind_of(p) {

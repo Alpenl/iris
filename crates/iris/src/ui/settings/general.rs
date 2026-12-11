@@ -130,6 +130,49 @@ fn startup_window_section(
     .into_any_element()
 }
 
+fn privacy_mode_section(
+    model: &Entity<WindowShell>,
+    privacy_mode: bool,
+    confirm_recent: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let clear_btn = confirm_button(
+        "privacy-clear-recent-btn",
+        s_str::clear_recent_and_taskbar_btn(loc),
+        confirm_recent,
+        loc,
+        t,
+    )
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if this.confirm_destructive("clear-recent", cx) {
+            this.clear_recent_and_os_history(cx);
+            let cur = this.ui_locale();
+            this.show_toast(s_str::cleared_recent_and_taskbar_toast(cur), cx);
+        }
+    }));
+
+    vstack(8.)
+        .w_full()
+        .child(setting_row(
+            s_str::privacy_mode_title(loc),
+            s_str::privacy_mode_hint(loc),
+            segmented(
+                "set-privacy-mode",
+                &s_str::privacy_mode_options(loc),
+                privacy_mode,
+                t,
+                model,
+                |this, val, w, cx| {
+                    this.set_privacy_mode(val, Some(w), cx);
+                },
+            ),
+            t,
+        ))
+        .child(hstack(6.).w_full().justify_end().child(clear_btn))
+        .into_any_element()
+}
+
 fn reveal_path_row(
     btn_id: &'static str,
     title: &'static str,
@@ -247,21 +290,16 @@ fn data_section(
     }));
     let clear_recent = confirm_button(
         "clear-recent-btn",
-        s_str::clear_recent_btn(loc),
+        s_str::clear_recent_and_taskbar_btn(loc),
         confirm_recent,
         loc,
         t,
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-recent", cx) {
-            this.app.clear_recent();
-            let wid = this.window_id;
-            cx.defer(move |cx| {
-                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-            });
-            this.notify_ui(cx);
+            this.clear_recent_and_os_history(cx);
             let cur = this.ui_locale();
-            this.show_toast(s_str::cleared_recent_toast(cur), cx);
+            this.show_toast(s_str::cleared_recent_and_taskbar_toast(cur), cx);
         }
     }));
     let clear_progress = confirm_button(
@@ -349,6 +387,13 @@ pub(super) fn settings_general(
             .child(startup_window_section(
                 model,
                 s.remember_window_size,
+                loc,
+                t,
+            ))
+            .child(privacy_mode_section(
+                model,
+                s.privacy_mode,
+                m.is_confirming("clear-recent"),
                 loc,
                 t,
             ))

@@ -67,6 +67,7 @@ impl<S: SessionPort> AppModel<S> {
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
+            self.workbench.settings.privacy_mode,
             now,
         );
     }
@@ -77,6 +78,7 @@ impl<S: SessionPort> AppModel<S> {
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
+            self.workbench.settings.privacy_mode,
             now,
         )
     }
@@ -98,8 +100,12 @@ impl<S: SessionPort> AppModel<S> {
                 session.current_title().map(str::to_owned),
             )
         };
-        self.catalog
-            .record_media_opened(cur_uri, share_identity, title.as_deref());
+        self.catalog.record_media_opened(
+            cur_uri,
+            share_identity,
+            title.as_deref(),
+            self.workbench.settings.privacy_mode,
+        );
         self.catalog
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
         self.playback
@@ -182,6 +188,19 @@ impl<S: SessionPort> AppModel<S> {
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
         crate::sidebar_pages::PlaylistPage::build(&self.catalog, &self.plugins, cur.as_ref())
+    }
+
+    /// Continue-watching / recent items visible on the Browse home and empty-state surfaces.
+    /// Returns an empty list whenever `settings.privacy_mode` is enabled.
+    pub fn browse_home_recent_items(
+        &self,
+        limit: usize,
+    ) -> Vec<crate::sidebar_pages::BrowseRecentItem> {
+        crate::sidebar_pages::browse_home_recent_items(
+            &self.catalog,
+            self.workbench.settings.privacy_mode,
+            limit,
+        )
     }
 
     /// Before a queued row is opened from the 播放列表 page: when a source item is

@@ -43,6 +43,7 @@ actions!(
         ToggleAlwaysOnTop,
         ToggleInfo,
         CyclePreset,
+        TogglePrivacyMode,
         TakeScreenshot,
         CycleAspect,
         ToggleSubs,
@@ -142,6 +143,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "toggle_always_on_top" => KeyBinding::new(key, ToggleAlwaysOnTop, Some(ctx)),
         "toggle_info" => KeyBinding::new(key, ToggleInfo, Some(ctx)),
         "cycle_preset" => KeyBinding::new(key, CyclePreset, Some(ctx)),
+        "toggle_privacy_mode" => KeyBinding::new(key, TogglePrivacyMode, Some(ctx)),
         "take_screenshot" => KeyBinding::new(key, TakeScreenshot, Some(ctx)),
         "cycle_aspect" => KeyBinding::new(key, CycleAspect, Some(ctx)),
         "toggle_subs" => KeyBinding::new(key, ToggleSubs, Some(ctx)),
@@ -353,6 +355,7 @@ impl WindowShell {
             "toggle_always_on_top" => self.toggle_always_on_top(&ToggleAlwaysOnTop, window, cx),
             "toggle_info" => self.toggle_info(&ToggleInfo, window, cx),
             "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
+            "toggle_privacy_mode" => self.toggle_privacy_mode(&TogglePrivacyMode, window, cx),
             "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
             "cycle_aspect" => self.cycle_aspect(&CycleAspect, window, cx),
             "toggle_fullscreen" => self.toggle_fullscreen(&ToggleFullscreen, window, cx),
@@ -459,6 +462,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_always_on_top))
         .on_action(model_listener(model, WindowShell::toggle_info))
         .on_action(model_listener(model, WindowShell::cycle_preset_action))
+        .on_action(model_listener(model, WindowShell::toggle_privacy_mode))
         .on_action(model_listener(model, WindowShell::activate_preset_action))
         .on_action(model_listener(model, WindowShell::take_screenshot))
         .on_action(model_listener(model, WindowShell::cycle_aspect))
@@ -521,6 +525,10 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
 
     let mut app_items = vec![
         MenuItem::action(action_title(locale, "open_settings"), OpenSettings),
+        MenuItem::action(
+            action_title(locale, "toggle_privacy_mode"),
+            TogglePrivacyMode,
+        ),
         MenuItem::separator(),
     ];
     if platform::IS_MACOS {

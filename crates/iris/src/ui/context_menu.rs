@@ -21,7 +21,7 @@ use super::WindowShell;
 use super::actions::{
     ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, OpenCommandPalette, OpenFile,
     OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleInfo, ToggleLoop, TogglePause,
+    ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
@@ -75,6 +75,7 @@ enum ContextAction {
     OpenCommandPalette,
     ToggleDirectory,
     ToggleSidebarRowDensity,
+    TogglePrivacyMode,
     ToggleAlwaysOnTop,
     RevealLocal(PathBuf),
     PluginCommand {
@@ -684,6 +685,7 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
     }
 
     let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
+    let privacy_mode = m.settings().privacy_mode;
     out.push(ContextEntry::Divider);
     out.push(ContextEntry::item(
         "cm-sbf-row-density",
@@ -696,6 +698,22 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         None,
         comfortable_rows,
         ContextAction::ToggleSidebarRowDensity,
+    ));
+    out.push(ContextEntry::item(
+        "cm-sbf-privacy-mode",
+        Some(if privacy_mode {
+            Icon::Check
+        } else {
+            Icon::Info
+        }),
+        if privacy_mode {
+            loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
+        } else {
+            loc.pick("开启隐私模式", "Enable Privacy Mode")
+        },
+        m.key_hint("toggle_privacy_mode"),
+        privacy_mode,
+        ContextAction::TogglePrivacyMode,
     ));
 
     let bookmarks = m.catalog().bookmarks();
@@ -1074,6 +1092,9 @@ impl WindowShell {
                     },
                     cx,
                 );
+            }
+            ContextAction::TogglePrivacyMode => {
+                self.toggle_privacy_mode(&TogglePrivacyMode, w, cx);
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);

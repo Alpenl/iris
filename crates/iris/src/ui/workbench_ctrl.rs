@@ -195,6 +195,9 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
+            if self.settings().privacy_mode {
+                self.catalog_ui.hovered_recent_row = None;
+            }
             self.notify_ui(cx);
         }
     }
@@ -240,6 +243,45 @@ impl WindowShell {
     ) {
         let wb = self.app.set_fit_window_to_video(pref);
         self.apply_workbench_changes(wb, window, cx);
+    }
+
+    pub(in crate::ui) fn set_privacy_mode(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_app_menu();
+        let wb = self.app.set_privacy_mode(enabled);
+        let changed = wb.changed;
+        if enabled {
+            self.catalog_ui.hovered_recent_row = None;
+            platform::clear_os_recent_documents();
+        }
+        self.apply_workbench_changes(wb, window, cx);
+        if changed {
+            let loc = self.ui_locale();
+            self.show_toast(
+                if enabled {
+                    loc.pick(
+                        "已开启隐私模式（不记录历史并已清理任务栏记录）",
+                        "Privacy Mode Enabled (history hidden & taskbar cleared)",
+                    )
+                } else {
+                    loc.pick("已关闭隐私模式", "Privacy Mode Disabled")
+                },
+                cx,
+            );
+        }
+    }
+
+    pub(in crate::ui) fn clear_recent_and_os_history(&mut self, cx: &mut Context<Self>) {
+        self.app.clear_recent();
+        self.catalog_ui.hovered_recent_row = None;
+        platform::clear_os_recent_documents();
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+        self.notify_ui(cx);
     }
 
     /// Guardrail #3: One-click safety escape that disables `UiTheme` plugins, clears

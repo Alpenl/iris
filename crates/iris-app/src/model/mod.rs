@@ -340,6 +340,7 @@ impl<S: SessionPort> AppModel<S> {
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
+            self.workbench.settings.privacy_mode,
             now,
         );
         let (volume, speed) = {
@@ -477,6 +478,7 @@ impl<S: SessionPort> AppModel<S> {
                     progress,
                     workbench.settings.resume_playback,
                     plugins.scoped_released(),
+                    workbench.settings.privacy_mode,
                     now,
                 );
                 if persist_settings {

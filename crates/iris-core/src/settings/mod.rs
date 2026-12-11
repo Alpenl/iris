@@ -148,6 +148,9 @@ pub struct Settings {
     pub auto_update: AutoUpdateMode,
     /// UI language preference (`system`, `zh-hans`, or `en`).
     pub locale: AppLocale,
+    /// Privacy mode: stops recording recent/progress history, hides history UI,
+    /// and clears OS taskbar/recent-documents entries.
+    pub privacy_mode: bool,
 }
 
 impl Default for Settings {
@@ -215,6 +218,7 @@ impl Default for Settings {
             mono_font: String::new(),
             auto_update: AutoUpdateMode::AutoDownload,
             locale: AppLocale::System,
+            privacy_mode: false,
         }
     }
 }
@@ -618,6 +622,7 @@ const FIELDS: &[Field] = &[
     field!(mono_font: opt_text max 128),
     field!(auto_update: enum),
     field!(locale: enum),
+    field!(privacy_mode: bool),
 ];
 
 /// The window size is written only as a finite pair, clamped to the accepted range.
@@ -725,6 +730,7 @@ mod tests {
             mono_font: "JetBrains Mono".into(),
             auto_update: AutoUpdateMode::NotifyOnly,
             locale: AppLocale::En,
+            privacy_mode: true,
         };
         custom.save_to(&file).unwrap();
         let loaded = Settings::load_from(&file);
@@ -866,7 +872,7 @@ mod tests {
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
              disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nchrome_style = auto\nfit_window_to_video = auto\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
-             ui_font_scale = 1.00\nauto_update = auto\nlocale = system\n"
+             ui_font_scale = 1.00\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
         );
     }
 
@@ -1252,5 +1258,44 @@ mod tests {
             SidebarRowDensity::Comfortable
         );
         assert!(future_checked.settings.directory_width_auto);
+    }
+
+    #[test]
+    fn privacy_mode_roundtrip_defaults_invalid_values_and_unknown_key_preservation() {
+        let dir = crate::test_util::TestDir::new("settings-privacy-mode");
+        let file = dir.join("settings.conf");
+
+        // Default is `false`.
+        assert!(!Settings::default().privacy_mode);
+
+        // Save with `privacy_mode = true` while preserving unknown future keys.
+        std::fs::write(&file, "future_privacy_flag = keep_me\n").unwrap();
+        let enabled = Settings {
+            privacy_mode: true,
+            ..Settings::default()
+        };
+        enabled.save_to(&file).unwrap();
+        let saved_text = std::fs::read_to_string(&file).unwrap();
+        assert!(saved_text.contains("privacy_mode = true\n"));
+        assert!(saved_text.contains("future_privacy_flag = keep_me\n"));
+        let checked = Settings::load_from_checked(&file);
+        assert!(!checked.write_blocked);
+        assert!(checked.settings.privacy_mode);
+
+        // Invalid boolean token falls back cleanly to default `false` without blocking writes.
+        std::fs::write(&file, "privacy_mode = maybe\n").unwrap();
+        let invalid = Settings::load_from_checked(&file);
+        assert!(!invalid.write_blocked);
+        assert!(!invalid.settings.privacy_mode);
+
+        // Explicit `false` roundtrip.
+        let disabled = Settings {
+            privacy_mode: false,
+            ..Settings::default()
+        };
+        disabled.save_to(&file).unwrap();
+        let disabled_text = std::fs::read_to_string(&file).unwrap();
+        assert!(disabled_text.contains("privacy_mode = false\n"));
+        assert!(!Settings::load_from(&file).privacy_mode);
     }
 }

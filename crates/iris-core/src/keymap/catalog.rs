@@ -611,6 +611,15 @@ pub const ACTIONS: &[ActionEntry] = &[
         "alt-w",
     ),
     act(
+        "toggle_privacy_mode",
+        C_WIN,
+        CTX_WS,
+        "secondary-shift-n",
+        "secondary-shift-n",
+        "secondary-shift-n",
+        "secondary-shift-n",
+    ),
+    act(
         "quit",
         C_WIN,
         CTX_WS,

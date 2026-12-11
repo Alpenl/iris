@@ -291,6 +291,16 @@ impl<S> AppModel<S> {
         self.workbench.set_chrome_style(pref)
     }
 
+    /// Updates persisted `settings.privacy_mode` cleanly.
+    pub fn set_privacy_mode(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench.set_privacy_mode(enabled)
+    }
+
+    /// Toggles persisted `settings.privacy_mode` and returns `(enabled, changes)`.
+    pub fn toggle_privacy_mode(&mut self) -> (bool, WorkbenchDomainChanges) {
+        self.workbench.toggle_privacy_mode()
+    }
+
     /// Validates and selects `theme_id` (built-in or `"plugin:<id>"`).
     ///
     /// Propagates `Err(ThemeSelectError { code: ErrorCode::Denied, .. })` when a plugin lacks

@@ -57,6 +57,7 @@ pub use plugins::{
     plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
     run_view_timer, should_record_progress, should_suppress_playback_error_toast,
 };
+pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use window_routing::{
     OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, classify_open_paths,

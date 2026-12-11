@@ -339,6 +339,7 @@ impl PluginController {
                     ctx.store,
                     ctx.settings.resume_playback,
                     self.stream.scoped_released,
+                    ctx.settings.privacy_mode,
                 );
                 self.window.clear_active_stream();
                 if let Err(err) = ctx.player.stop() {
@@ -608,11 +609,13 @@ impl PluginController {
                     } else if !p.breadcrumbs.is_empty() {
                         view.breadcrumbs = p.breadcrumbs.clone();
                     }
-                    ctx.store.backfill_plugin_recent_titles(
-                        pid,
-                        &p.source_id,
-                        p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
-                    );
+                    if !ctx.settings.privacy_mode {
+                        ctx.store.backfill_plugin_recent_titles(
+                            pid,
+                            &p.source_id,
+                            p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
+                        );
+                    }
                     self.browse.page_binding = Some(binding);
                     self.browse.push_page(page);
                     out.domain.catalog_changed = true;
@@ -695,6 +698,7 @@ impl PluginController {
                     ctx.store,
                     ctx.settings.resume_playback,
                     self.stream.scoped_released,
+                    ctx.settings.privacy_mode,
                 );
                 let stored_resume = if !private && ctx.settings.resume_playback && !playback.is_live
                 {

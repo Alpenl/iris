@@ -89,14 +89,16 @@ impl CatalogController {
         }
     }
 
-    /// Records `progress` into in-memory `Store` edits when `resume_playback && !scoped_released`.
+    /// Records `progress` into in-memory `Store` edits when
+    /// `resume_playback && !scoped_released && !privacy_mode`.
     pub fn record_progress(
         &mut self,
         progress: Option<PlayerProgress>,
         resume_playback: bool,
         scoped_released: bool,
+        privacy_mode: bool,
     ) -> bool {
-        if !should_record_progress(resume_playback, scoped_released) {
+        if privacy_mode || !should_record_progress(resume_playback, scoped_released) {
             return false;
         }
         let Some(progress) = progress else {
@@ -128,12 +130,13 @@ impl CatalogController {
         progress: Option<PlayerProgress>,
         resume_playback: bool,
         scoped_released: bool,
+        privacy_mode: bool,
         now: Instant,
     ) -> Option<StoreFlushIntent> {
         if now.saturating_duration_since(self.last_save) < SAVE_EVERY {
             return None;
         }
-        self.record_progress(progress, resume_playback, scoped_released);
+        self.record_progress(progress, resume_playback, scoped_released, privacy_mode);
         self.last_save = now;
         self.begin_store_flush()
     }
@@ -194,9 +197,17 @@ impl CatalogController {
         progress: Option<PlayerProgress>,
         resume_playback: bool,
         scoped_released: bool,
+        privacy_mode: bool,
         now: Instant,
     ) {
-        self.save_progress_with(progress, resume_playback, scoped_released, now, Store::save);
+        self.save_progress_with(
+            progress,
+            resume_playback,
+            scoped_released,
+            privacy_mode,
+            now,
+            Store::save,
+        );
     }
 
     /// Synchronously flushes pending state during shutdown, invalidating in-flight async receipts.
@@ -207,12 +218,14 @@ impl CatalogController {
         progress: Option<PlayerProgress>,
         resume_playback: bool,
         scoped_released: bool,
+        privacy_mode: bool,
         now: Instant,
     ) {
         self.save_progress_with(
             progress,
             resume_playback,
             scoped_released,
+            privacy_mode,
             now,
             Store::save_on_shutdown,
         );
@@ -234,10 +247,11 @@ impl CatalogController {
         progress: Option<PlayerProgress>,
         resume_playback: bool,
         scoped_released: bool,
+        privacy_mode: bool,
         now: Instant,
         save: fn(&mut Store),
     ) {
-        self.record_progress(progress, resume_playback, scoped_released);
+        self.record_progress(progress, resume_playback, scoped_released, privacy_mode);
         self.flush_state.in_flight_id = None;
         self.flush_state.mutated_during_flush = false;
         if self.store.is_dirty() {
@@ -248,13 +262,18 @@ impl CatalogController {
     }
 
     /// Records a newly opened media item or local folder into `recent.tsv` while strictly
-    /// suppressing private-identity streams and tokenized HTTP URLs (`!uri.may_share_identity()`).
+    /// suppressing privacy mode, private-identity streams, and tokenized HTTP URLs
+    /// (`!uri.may_share_identity()`).
     pub fn record_media_opened(
         &mut self,
         current_uri: Option<MediaUri>,
         may_share_identity: bool,
         current_title: Option<&str>,
+        privacy_mode: bool,
     ) {
+        if privacy_mode {
+            return;
+        }
         if let Some(uri) = current_uri {
             if may_share_identity {
                 let title = match &uri {

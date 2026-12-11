@@ -794,6 +794,9 @@ impl WindowShell {
         if self.shutdown.is_done() {
             return;
         }
+        if self.settings().privacy_mode {
+            platform::clear_os_recent_documents();
+        }
         self.catalog_ui.store_flush.take();
         let window_state_to_save =
             persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());

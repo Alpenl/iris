@@ -385,6 +385,21 @@ impl WorkbenchController {
         self.set_remember_window_size(!self.settings.remember_window_size)
     }
 
+    pub fn set_privacy_mode(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.privacy_mode == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.privacy_mode = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_privacy_mode(&mut self) -> (bool, WorkbenchDomainChanges) {
+        let next = !self.settings.privacy_mode;
+        let changes = self.set_privacy_mode(next);
+        (next, changes)
+    }
+
     pub(crate) fn set_auto_update_mode(
         &mut self,
         mode: AutoUpdateMode,
