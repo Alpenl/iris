@@ -6,7 +6,8 @@ use gpui::{
     ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px,
 };
-use iris_app::ActiveSource;
+use iris_app::sidebar_pages::BrowseLocation;
+use iris_app::{ActiveSource, SourceHealth};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
@@ -23,6 +24,14 @@ use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+fn provider_short_name<'a>(plugin_id: &str, spec_label: &'a str) -> &'a str {
+    if plugin_id == "iris.webdav" {
+        "WebDAV"
+    } else {
+        spec_label.trim()
+    }
+}
 
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
 /// vs `+ 添加百度网盘`).
@@ -170,6 +179,24 @@ pub(super) fn render_plugin_panel_page(
 }
 
 impl WindowShell {
+    /// Opens one specific plugin source (e.g. a top-level WebDAV server in 位置).
+    pub(in crate::ui) fn open_plugin_source(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let browsing = matches!(
+            self.catalog().active_source(),
+            ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id && ps.source_id == source_id
+        );
+        if browsing {
+            self.show_browse_page(BrowsePage::Location, cx);
+            return;
+        }
+        self.browse_plugin_source(plugin_id, source_id, None, None, None, cx);
+    }
+
     /// Opens a plugin's location: its active source if already browsing it, else its first source.
     pub(in crate::ui) fn open_plugin_location(
         &mut self,
@@ -274,12 +301,13 @@ fn chevron(t: ThemeTokens) -> Div {
         .child("›")
 }
 
-/// 位置: the local folder, pinned bookmarks, and one entry per source plugin.
+/// 位置: local folder, pinned bookmarks, standalone remote servers (e.g. each WebDAV server),
+/// and grouped entries for multi-tab source plugins.
 fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let active_plugin: Option<String> = match m.catalog().active_source() {
-        ActiveSource::Plugin(ps) => Some(ps.plugin_id.clone()),
+    let active_source: Option<(String, String)> = match m.catalog().active_source() {
+        ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
         ActiveSource::Local => None,
     };
     let local_title = m
@@ -301,36 +329,96 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         }));
 
     let media_sources = m.plugins().media_sources();
-    let groups = iris_app::sidebar_pages::group_sources_by_plugin(&media_sources);
-    let plugin_rows: Vec<Stateful<Div>> = groups
-        .iter()
-        .filter(|g| m.app.plugin_surface_visible(g.plugin_id))
+    let locations = iris_app::sidebar_pages::browse_locations(&media_sources);
+    let plugin_rows: Vec<Stateful<Div>> = locations
+        .into_iter()
+        .filter(|loc_item| match loc_item {
+            BrowseLocation::Standalone { plugin_id, .. } => m.app.plugin_surface_visible(plugin_id),
+            BrowseLocation::PluginGroup(g) => m.app.plugin_surface_visible(g.plugin_id),
+        })
         .enumerate()
-        .map(|(i, g)| {
-            let pid = g.plugin_id.to_owned();
-            let glyph = super::super::plugin_runtime::source_icon_for_name(g.icon);
-            let is_active = active_plugin.as_deref() == Some(g.plugin_id);
-            home_row(
-                ("home-loc-plugin", i),
-                glyph,
-                g.plugin_name.to_owned(),
-                is_active,
-                row_h,
-                t,
-            )
-            .when(g.sources.len() > 1, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(g.sources.len().to_string()),
+        .map(|(i, loc_item)| match loc_item {
+            BrowseLocation::Standalone {
+                plugin_id,
+                source: descriptor,
+                ..
+            } => {
+                let pid = plugin_id.to_owned();
+                let sid = descriptor.id.clone();
+                let sname = descriptor.name.clone();
+                let configurable = descriptor.configurable;
+                let removable = descriptor.removable;
+                let glyph =
+                    super::super::plugin_runtime::source_icon_for_name(descriptor.icon.as_deref());
+                let is_active = active_source
+                    .as_ref()
+                    .is_some_and(|(p, s)| p == plugin_id && s == &descriptor.id);
+                let health_dot = m
+                    .plugins()
+                    .source_health(plugin_id, &descriptor.id)
+                    .map(|h| {
+                        let col = match h {
+                            SourceHealth::Connected => super::super::plugin_ui::connected_green(t),
+                            SourceHealth::Failed => t.danger,
+                        };
+                        div().flex_none().size(px(6.)).rounded_full().bg(col)
+                    });
+                let pid_menu = pid.clone();
+                let sid_menu = sid.clone();
+                let sname_menu = sname.clone();
+                home_row(("home-loc-src", i), glyph, sname, is_active, row_h, t)
+                    .children(health_dot)
+                    .child(chevron(t))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                            this.overlays.open_context_menu(ContextMenu {
+                                pos: ev.position,
+                                target: ContextTarget::PluginSource {
+                                    plugin_id: pid_menu.clone(),
+                                    source_id: sid_menu.clone(),
+                                    source_name: sname_menu.clone(),
+                                    configurable,
+                                    removable,
+                                },
+                            });
+                            this.reconcile_input_focus(w, cx);
+                            cx.stop_propagation();
+                            this.notify_ui(cx);
+                        }),
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.open_plugin_source(&pid, &sid, cx);
+                    }))
+            }
+            BrowseLocation::PluginGroup(g) => {
+                let pid = g.plugin_id.to_owned();
+                let glyph = super::super::plugin_runtime::source_icon_for_name(g.icon);
+                let is_active = active_source
+                    .as_ref()
+                    .is_some_and(|(p, _)| p == g.plugin_id);
+                home_row(
+                    ("home-loc-plugin", i),
+                    glyph,
+                    g.plugin_name.to_owned(),
+                    is_active,
+                    row_h,
+                    t,
                 )
-            })
-            .child(chevron(t))
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                this.open_plugin_location(&pid, cx);
-            }))
+                .when(g.sources.len() > 1, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint)
+                            .child(g.sources.len().to_string()),
+                    )
+                })
+                .child(chevron(t))
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.open_plugin_location(&pid, cx);
+                }))
+            }
         })
         .collect();
 
@@ -352,7 +440,8 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
     let providers = m.plugins().source_providers();
     let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
         let cmd = spec.add_command_id;
-        let label = format_add_provider_label(loc, &spec.label);
+        let short_name = provider_short_name(&pid, &spec.label).to_owned();
+        let label = format_add_provider_label(loc, &short_name);
         button(
             ("src-provider-add", i),
             label,
@@ -361,7 +450,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             t,
         )
         .on_click(model_listener(model, move |this, _, w, cx| {
-            this.invoke_plugin_command(&pid, &cmd, w, cx);
+            this.open_inline_source_add(&pid, &cmd, short_name.clone(), w, cx);
         }))
     });
     let actions_row = div()

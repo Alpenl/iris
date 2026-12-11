@@ -309,8 +309,8 @@ pub(super) fn error(request_id: Id, message: impl Into<String>) -> Vec<HostComma
         message: message.into(),
     }]
 }
-pub(super) fn failure(request: Id, code: ErrorCode) -> Vec<HostCommand> {
-    let message = match code {
+pub(super) fn failure_message(code: ErrorCode) -> &'static str {
+    match code {
         ErrorCode::Denied => {
             "还没允许 Iris 连接这台服务器，或者地址是 http:// 而没允许明文发送密码。重新打开这个位置并在弹出的确认里允许；能用 https:// 的话换成 https://。"
         }
@@ -325,6 +325,8 @@ pub(super) fn failure(request: Id, code: ErrorCode) -> Vec<HostCommand> {
         ErrorCode::Cancelled => "已停止读取这个文件夹。需要时重新打开就行。",
         ErrorCode::Timeout => "服务器太久没有回应。确认 NAS 开着、和这台电脑在同一网络，再重试。",
         _ => "没能读到这个文件夹。检查地址对不对、这个账号有没有这个文件夹的权限，再重试。",
-    };
-    error(request, message)
+    }
+}
+pub(super) fn failure(request: Id, code: ErrorCode) -> Vec<HostCommand> {
+    error(request, failure_message(code))
 }

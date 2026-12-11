@@ -44,6 +44,7 @@ pub(super) enum WidgetSurface<'a> {
     Modal {
         modal_id: &'a str,
         modal_w: f32,
+        inline_sidebar: bool,
         on_submit: FormEnterCallback,
         window: &'a Window,
     },
@@ -155,6 +156,7 @@ fn dispatch_widget_value(
     if let Some(mk) = modal_key {
         this.app.clear_plugin_modal_error();
         this.set_form_value(mk, next_val.clone());
+        this.reconcile_input_focus(w, cx);
         if let Some(act) = explicit_act {
             this.invoke_plugin_widget_action(pid, act, Some(next_val), w, cx);
         } else {
@@ -484,6 +486,13 @@ pub(super) fn render_widget_node(
             | Widget::Image { width: Some(_), .. }
     );
     let is_modal = matches!(surface, WidgetSurface::Modal { .. });
+    let inline_sidebar_modal = matches!(
+        surface,
+        WidgetSurface::Modal {
+            inline_sidebar: true,
+            ..
+        }
+    );
     let loc = model.read(cx).ui_locale();
     let fonts = ThemeFonts::of(cx);
     let ctx = WidgetCx {
@@ -514,14 +523,19 @@ pub(super) fn render_widget_node(
                 .as_ref()
                 .map(|c| resolve_overlay_color(c, 1.0, t))
                 .unwrap_or(if muted { t.text_dim } else { t.text });
-            let sz = size
-                .filter(|s| s.is_finite())
-                .map_or(t.text_sm, |s| px(s.clamp(8., 64.)));
+            let sz = size.filter(|s| s.is_finite()).map_or(
+                if inline_sidebar_modal && muted {
+                    t.text_xs
+                } else {
+                    t.text_sm
+                },
+                |s| px(s.clamp(8., 64.)),
+            );
             txt(text, sz, col)
                 .font_family(if mono { fonts.mono } else { fonts.ui })
                 .when(bold, |d| d.font_weight(FontWeight::BOLD))
                 .when(
-                    is_modal && depth == 0 && row_mode == RowMode::Stacked,
+                    is_modal && !inline_sidebar_modal && depth == 0 && row_mode == RowMode::Stacked,
                     |d| {
                         d.p(px(8.))
                             .rounded(t.radius_md)

@@ -371,7 +371,11 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
                 .hover(|s| s.bg(t.hover).text_color(t.text))
                 .child(loc.pick("首页", "Home"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, |this, _, _, cx| {
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
+                    {
+                        this.cancel_active_plugin_modal(Some(w), cx);
+                    }
                     this.show_browse_page(BrowsePage::Home, cx);
                 })),
         )
@@ -479,6 +483,10 @@ fn page_switch(
                     this.catalog_ui.hovered_recent_row = None;
                     this.catalog_ui.source_tab_dropdown_open = false;
                     this.plugin_ui.active_slider_drag = None;
+                    if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
+                    {
+                        this.cancel_active_plugin_modal(Some(w), cx);
+                    }
                     if target == SidebarMode::Browse && this.app.sidebar_mode() == target {
                         // Clicking 浏览 again goes back to its root.
                         this.catalog_ui.browse_page = BrowsePage::Home;
@@ -503,6 +511,11 @@ impl WindowShell {
         let Some(pid) = self.app.exclusive_sidebar_plugin() else {
             if self.catalog_ui.browse_page_gen != self.catalog().dir_generation() {
                 return BrowsePage::Location;
+            }
+            if self.catalog_ui.browse_page == BrowsePage::InlineForm
+                && self.catalog_ui.inline_form.is_none()
+            {
+                return BrowsePage::Home;
             }
             return self.catalog_ui.browse_page.clone();
         };
@@ -734,6 +747,9 @@ pub(in crate::ui) fn render_sidebar(
         (SidebarMode::Browse, BrowsePage::PluginPanel(pid)) => {
             sources::render_plugin_panel_page(model, &pid, compact_header, window, cx)
                 .into_any_element()
+        }
+        (SidebarMode::Browse, BrowsePage::InlineForm) => {
+            super::plugin_ui::render_inline_plugin_form(model, window, cx).into_any_element()
         }
     };
 

@@ -96,6 +96,8 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
             auth_hint: None,
             loading: false,
             error: None,
+            has_loaded: true,
+            stale_listing: false,
             remote_search_query: None,
         }))
     };

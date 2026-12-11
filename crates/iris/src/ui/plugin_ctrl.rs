@@ -11,6 +11,7 @@ use iris_core::catalog::SidebarMode;
 use super::WindowShell;
 use super::actions::{TakeScreenshot, ToggleFullscreen};
 use super::chrome::DirectoryPopup;
+use super::state::{BrowsePage, InlinePluginForm};
 use super::views::should_repaint_plugin_outcome;
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 
@@ -52,12 +53,31 @@ fn should_clear_slider_drag(
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn is_inline_form_expecting(&self, pid: &str) -> bool {
+        self.catalog_ui
+            .inline_form
+            .as_ref()
+            .is_some_and(|f| f.plugin_id == pid)
+    }
+
+    /// True when the active plugin modal is hosted inline inside the 浏览 sidebar
+    /// instead of a floating center modal dialog.
+    pub(in crate::ui) fn is_active_plugin_modal_inline(&self) -> bool {
+        !self.has_host_consent()
+            && self.sidebar_is_visible()
+            && self.app.sidebar_mode() == SidebarMode::Browse
+            && self
+                .plugins()
+                .active_modal()
+                .is_some_and(|(pid, _)| self.is_inline_form_expecting(pid))
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
         self.has_host_consent()
             || self.overlays.settings_open
             || self.overlays.palette_open
             || self.overlays.dialog.is_some()
-            || self.plugins().active_modal().is_some()
+            || (self.plugins().active_modal().is_some() && !self.is_active_plugin_modal_inline())
     }
 
     /// Single source of truth for any overlay that blocks background playback / workspace shortcuts.
@@ -121,7 +141,31 @@ impl WindowShell {
         );
 
         if d.close_overlays {
-            self.overlays.close_all();
+            if self.catalog_ui.inline_form.is_some() {
+                self.overlays.close_menus();
+                self.overlays.close_settings();
+                self.overlays.palette_open = false;
+                self.overlays.dialog = None;
+                self.overlays.dialog_error = None;
+                self.overlays.pending_confirm = None;
+            } else {
+                self.overlays.close_all();
+            }
+        }
+        if d.modal_changed
+            && self.plugins().active_modal().is_none()
+            && self.catalog_ui.inline_form.is_some()
+        {
+            self.catalog_ui.inline_form = None;
+            if self.catalog_ui.browse_page == BrowsePage::InlineForm {
+                self.catalog_ui.browse_page = if self.catalog().active_source().is_local() {
+                    BrowsePage::Home
+                } else {
+                    BrowsePage::Location
+                };
+                self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+            }
+            dirty = true;
         }
         if self.has_host_consent() || self.plugins().active_modal().is_some() {
             self.overlays.close_app_menu();
@@ -513,7 +557,54 @@ impl WindowShell {
         if !self.app.take_plugin_modal_focus_pending() {
             return;
         }
-        if self.app.plugins().active_modal().is_some() {
+        if let Some((pid, modal)) = self.app.plugins().active_modal() {
+            let pid = pid.to_owned();
+            let modal_id = modal.id.clone();
+            if self.is_inline_form_expecting(&pid) {
+                self.overlays.close_menus();
+                self.overlays.close_settings();
+                self.overlays.palette_open = false;
+                self.overlays.dialog = None;
+                self.overlays.dialog_error = None;
+                self.overlays.pending_confirm = None;
+                self.app.set_sidebar_mode(SidebarMode::Browse);
+                self.catalog_ui.browse_page = BrowsePage::InlineForm;
+                self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+                let focus_field = self
+                    .catalog_ui
+                    .inline_form
+                    .as_mut()
+                    .and_then(|f| f.focus_field.take());
+                let modal_ref = self.app.plugins().active_modal();
+                let mut focus_input = self.text_inputs.sync_plugin_modal(modal_ref);
+                if let Some(field_id) = focus_field {
+                    let visible = self.app.plugins().active_modal().is_some_and(|(p, md)| {
+                        let auth_val = super::plugin_ui::webdav_modal_auth_value(
+                            p,
+                            md,
+                            &self.text_inputs.form_fields,
+                        );
+                        super::plugin_ui::is_webdav_field_visible(p, &md.id, &field_id, &auth_val)
+                    });
+                    let target_key = format!("modal:{pid}:{modal_id}:{field_id}");
+                    if visible && self.text_inputs.form_fields.contains_key(&target_key) {
+                        self.text_inputs.active_form_key = Some(target_key);
+                        focus_input = true;
+                    }
+                }
+                let current_modal_input = self
+                    .text_inputs
+                    .active_form_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("modal:"))
+                    && self.text_inputs.form_focus.is_focused(window);
+                if focus_input {
+                    self.text_inputs.form_focus.focus(window);
+                } else if !current_modal_input {
+                    self.focus.focus(window);
+                }
+                return;
+            }
             self.overlays.close_all();
         }
         let modal = self.app.plugins().active_modal();
@@ -532,6 +623,28 @@ impl WindowShell {
         }
     }
 
+    /// Sends `ModalSubmit` with optional synthetic fields (e.g. `_probe = "test" | "save"`),
+    /// keeping the modal open and preserving user-entered `modal:*` fields until the plugin replies.
+    pub(super) fn submit_active_plugin_modal_with_extra(
+        &mut self,
+        extra: &[(&str, &str)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text_inputs = &self.text_inputs;
+        let out = self.app.submit_active_plugin_modal(
+            |pid, modal| {
+                let mut values = text_inputs.collect_modal_values(pid, modal);
+                for &(k, v) in extra {
+                    values.insert(k.to_owned(), v.to_owned());
+                }
+                values
+            },
+            Instant::now(),
+        );
+        self.apply_plugin_outcome(out, Some(window), cx);
+    }
+
     /// Sends `ModalSubmit` while keeping the modal open and preserving user-entered
     /// `modal:*` fields until the plugin validates and replies `CloseModal`.
     pub(super) fn submit_active_plugin_modal(
@@ -539,12 +652,66 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text_inputs = &self.text_inputs;
-        let out = self.app.submit_active_plugin_modal(
-            |pid, modal| text_inputs.collect_modal_values(pid, modal),
-            Instant::now(),
+        let is_webdav_form = self.plugins().active_modal().is_some_and(|(pid, modal)| {
+            pid == "iris.webdav" && matches!(modal.id.as_str(), "webdav.add" | "webdav.edit")
+        });
+        if is_webdav_form {
+            self.submit_active_plugin_modal_with_extra(&[("_probe", "save")], window, cx);
+        } else {
+            self.submit_active_plugin_modal_with_extra(&[], window, cx);
+        }
+    }
+
+    /// Opens a plugin's add-location command as an inline 浏览 sidebar form.
+    pub(in crate::ui) fn open_inline_source_add(
+        &mut self,
+        plugin_id: &str,
+        command_id: &str,
+        add_label: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins().active_modal().is_some() {
+            self.cancel_active_plugin_modal(Some(window), cx);
+        }
+        self.catalog_ui.inline_form = Some(InlinePluginForm {
+            plugin_id: plugin_id.to_owned(),
+            editing_source: None,
+            add_label: add_label.into(),
+            focus_field: None,
+        });
+        self.show_browse_page(BrowsePage::InlineForm, cx);
+        self.invoke_plugin_command(plugin_id, command_id, window, cx);
+    }
+
+    /// Opens a plugin location's Configure form inline inside the 浏览 sidebar,
+    /// optionally focusing a specific field (such as `"secret"` from `更新密码`).
+    pub(in crate::ui) fn open_inline_source_edit(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        source_name: &str,
+        focus_field: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins().active_modal().is_some() {
+            self.cancel_active_plugin_modal(Some(window), cx);
+        }
+        self.catalog_ui.inline_form = Some(InlinePluginForm {
+            plugin_id: plugin_id.to_owned(),
+            editing_source: Some((source_id.to_owned(), source_name.to_owned())),
+            add_label: source_name.to_owned(),
+            focus_field: focus_field.map(str::to_owned),
+        });
+        self.show_browse_page(BrowsePage::InlineForm, cx);
+        self.manage_plugin_source(
+            plugin_id,
+            source_id,
+            iris_api::SourceManageAction::Configure,
+            window,
+            cx,
         );
-        self.apply_plugin_outcome(out, Some(window), cx);
     }
 
     /// Unconditionally dismisses the active plugin modal (`Esc` / Cancel / scrim click),
@@ -554,7 +721,28 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let inline = self.catalog_ui.inline_form.take();
+        if inline.is_some() && self.catalog_ui.browse_page == BrowsePage::InlineForm {
+            let return_to_location = inline
+                .as_ref()
+                .and_then(|f| f.editing_source.as_ref())
+                .is_some_and(|(sid, _)| {
+                    matches!(
+                        self.catalog().active_source(),
+                        iris_app::ActiveSource::Plugin(ps) if ps.source_id == *sid
+                    )
+                });
+            self.catalog_ui.browse_page = if return_to_location {
+                BrowsePage::Location
+            } else {
+                BrowsePage::Home
+            };
+            self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+        }
         let Some(out) = self.app.cancel_active_plugin_modal(Instant::now()) else {
+            if inline.is_some() {
+                self.notify_ui(cx);
+            }
             return;
         };
         if self
@@ -638,6 +826,18 @@ impl WindowShell {
     ) {
         self.text_inputs.clear_plugin_sidebar_fields(id);
         self.evict_plugin_inline_svgs(id, window, cx);
+        if self
+            .catalog_ui
+            .inline_form
+            .as_ref()
+            .is_some_and(|f| f.plugin_id == id)
+        {
+            self.catalog_ui.inline_form = None;
+            if self.catalog_ui.browse_page == BrowsePage::InlineForm {
+                self.catalog_ui.browse_page = BrowsePage::Home;
+                self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+            }
+        }
         if self
             .plugin_ui
             .active_slider_drag

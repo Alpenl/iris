@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use iris_plugin_sdk::{
     api::{
-        PluginModal, is_valid_id,
+        Color, PluginModal, is_valid_id,
         v2::{HostCommand, source::SourceDescriptor},
     },
     ui::{self, ModalBuilder},
@@ -66,7 +66,7 @@ pub(super) fn source_descriptors(servers: &[WebDavConnection]) -> Vec<SourceDesc
         .collect()
 }
 
-fn allocate_id(servers: &[WebDavConnection], name: &str, endpoint: &str) -> String {
+pub(super) fn allocate_id(servers: &[WebDavConnection], name: &str, endpoint: &str) -> String {
     let slug = |raw: &str| -> String {
         let mut out = String::new();
         for ch in raw.chars() {
@@ -102,6 +102,14 @@ fn allocate_id(servers: &[WebDavConnection], name: &str, endpoint: &str) -> Stri
 }
 
 pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool) -> PluginModal {
+    build_modal_with_probe(existing, has_secret, None)
+}
+
+pub(super) fn build_modal_with_probe(
+    existing: Option<&WebDavConnection>,
+    has_secret: bool,
+    probe_items: Option<usize>,
+) -> PluginModal {
     let (modal_id, title) = match existing {
         Some(c) => (EDIT_MODAL_ID, format!("编辑 WebDAV · {}", c.name)),
         None => (ADD_MODAL_ID, "添加 WebDAV".into()),
@@ -109,7 +117,8 @@ pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool)
     let (auth_key, username) = match existing.map(|c| &c.auth) {
         Some(WebDavAuth::Basic { username }) => ("basic", username.as_str()),
         Some(WebDavAuth::Bearer) => ("bearer", ""),
-        _ => ("none", ""),
+        Some(WebDavAuth::None) => ("none", ""),
+        None => ("basic", ""),
     };
     let base_val = existing
         .map(|c| {
@@ -125,7 +134,7 @@ pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool)
     } else {
         "存进系统钥匙串，不写进配置文件"
     };
-    ModalBuilder::new(modal_id, title)
+    let mut builder = ModalBuilder::new(modal_id, title)
         .subtitle("NAS、Nextcloud、AList、dufs 这类 WebDAV 存储都可以。")
         .input(
             "name",
@@ -155,8 +164,16 @@ pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool)
         .secret_input("secret", "密码", "选「令牌」时在这里填令牌")
         .label(sec_hint, true, false)
         .input("base_path", "从哪个文件夹开始", base_val, "/Movies")
-        .label("可留空，从根目录开始", true, false)
-        .submit_label("保存")
+        .label("可留空，从根目录开始", true, false);
+    if let Some(count) = probe_items {
+        builder = builder.badge(
+            format!("✓ 已连通 · {count} 项"),
+            Some(Color::Hex("#34D399".into())),
+            None,
+        );
+    }
+    builder
+        .submit_label("保存并连接")
         .cancel_label("取消")
         .build()
 }

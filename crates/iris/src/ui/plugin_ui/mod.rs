@@ -16,11 +16,12 @@ use gpui::{
     MouseButton, ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement,
     Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
 };
-use iris_api::{RemoteResource, SidebarPanel, StatusBadge};
+use iris_api::{PluginModal, RemoteResource, SidebarPanel, StatusBadge, Widget};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
-use super::kit::{ellipsis_text, tip};
+use super::kit::text_field::TextInputState;
+use super::kit::{ButtonSize, ButtonVariant, button, ellipsis_text, hstack, tip, vstack};
 use super::state::PopoverKind;
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -1039,6 +1040,420 @@ pub(in crate::ui) fn render_plugin_sidebar(
         .children(panel_els)
 }
 
+pub(in crate::ui) fn connected_green(t: ThemeTokens) -> Rgba {
+    if t.is_dark() {
+        gpui::rgba(0x34D399FF)
+    } else {
+        gpui::rgba(0x16803CFF)
+    }
+}
+
+pub(in crate::ui) fn is_webdav_form_modal(pid: &str, modal_id: &str) -> bool {
+    pid == "iris.webdav" && matches!(modal_id, "webdav.add" | "webdav.edit")
+}
+
+pub(in crate::ui) fn webdav_modal_auth_value(
+    pid: &str,
+    modal: &PluginModal,
+    form_fields: &HashMap<String, TextInputState>,
+) -> String {
+    if !is_webdav_form_modal(pid, &modal.id) {
+        return String::new();
+    }
+    let key = format!("modal:{pid}:{}:auth", modal.id);
+    if let Some(st) = form_fields.get(&key) {
+        return st.text().to_owned();
+    }
+    modal
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Select { id, selected, .. } if id == "auth" => Some(selected.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "basic".into())
+}
+
+pub(in crate::ui) fn is_webdav_field_visible(
+    pid: &str,
+    modal_id: &str,
+    field_id: &str,
+    auth: &str,
+) -> bool {
+    if !is_webdav_form_modal(pid, modal_id) {
+        return true;
+    }
+    match field_id {
+        "username" => auth == "basic",
+        "secret" => auth != "none",
+        _ => true,
+    }
+}
+
+fn prepare_webdav_widgets(
+    pid: &str,
+    modal_id: &str,
+    auth: &str,
+    widgets: Vec<Widget>,
+) -> (Vec<Widget>, Option<String>) {
+    if !is_webdav_form_modal(pid, modal_id) {
+        return (widgets, None);
+    }
+    let mut out = Vec::with_capacity(widgets.len());
+    let mut probe_status = None;
+    let mut skip_secret_hint = false;
+    for widget in widgets {
+        if skip_secret_hint {
+            skip_secret_hint = false;
+            if matches!(widget, Widget::Label { muted: true, .. }) {
+                continue;
+            }
+        }
+        match widget {
+            Widget::Badge { text, .. } if text.starts_with("✓ ") => {
+                probe_status = Some(text);
+            }
+            Widget::Input {
+                id,
+                mut label,
+                value,
+                mut placeholder,
+                secret,
+                action_id,
+            } => {
+                if !is_webdav_field_visible(pid, modal_id, &id, auth) {
+                    if id == "secret" {
+                        skip_secret_hint = true;
+                    }
+                    continue;
+                }
+                if id == "secret" && auth == "bearer" {
+                    label = Some("令牌".into());
+                    placeholder = "输入访问令牌".into();
+                } else if id == "secret" && auth == "basic" {
+                    placeholder = "输入密码".into();
+                }
+                out.push(Widget::Input {
+                    id,
+                    label,
+                    value,
+                    placeholder,
+                    secret,
+                    action_id,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    (out, probe_status)
+}
+
+/// Inline sidebar form page (`首页 / 添加位置 / WebDAV` or `首页 / <server> / 编辑`)
+/// backed by the active plugin's declarative [`PluginModal`].
+pub(in crate::ui) fn render_inline_plugin_form(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let m = model.read(cx);
+    m.plugin_ui.inline_svgs.reset_frame_budget();
+    let t = ThemeTokens::of(cx);
+    let loc = m.ui_locale();
+    let exclusive = m.app.exclusive_sidebar_plugin().is_some();
+    let hide_dividers = m.hide_shell_dividers();
+    let inline = m.catalog_ui.inline_form.clone();
+
+    let mut crumbs = hstack(4.).flex_1().min_w(px(0.)).when(!exclusive, |d| {
+        d.child(super::sidebar::home_crumb(model, loc, t))
+    });
+    if let Some(form) = &inline {
+        if let Some((_, source_name)) = &form.editing_source {
+            let name = source_name.clone();
+            crumbs = crumbs
+                .child(
+                    div()
+                        .id("sb-inline-form-crumb-src")
+                        .min_w(px(0.))
+                        .px(px(3.))
+                        .rounded(t.radius_sm)
+                        .cursor_pointer()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                        .child(ellipsis_text(name))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(model_listener(model, |this, _, w, cx| {
+                            this.cancel_active_plugin_modal(Some(w), cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(loc.pick("编辑", "Edit")),
+                );
+        } else {
+            crumbs = crumbs
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(loc.pick("添加位置", "Add Location")),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child("/"),
+                )
+                .child(
+                    ellipsis_text(form.add_label.clone())
+                        .text_size(t.text_sm)
+                        .text_color(t.text),
+                );
+        }
+    }
+
+    let header = div()
+        .w_full()
+        .flex_none()
+        .px(px(10.))
+        .py(px(6.))
+        .flex()
+        .items_center()
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
+        .child(crumbs);
+
+    let active_modal = m.plugins().active_modal().and_then(|(pid, md)| {
+        inline
+            .as_ref()
+            .filter(|f| f.plugin_id == pid)
+            .map(|_| (pid.to_owned(), md.clone()))
+    });
+
+    let body: AnyElement = if let Some((pid, modal)) = active_modal {
+        let is_webdav = is_webdav_form_modal(&pid, &modal.id);
+        let auth_val = webdav_modal_auth_value(&pid, &modal, &m.text_inputs.form_fields);
+        let (widgets, probe_status) =
+            prepare_webdav_widgets(&pid, &modal.id, &auth_val, modal.widgets);
+        let is_submitting = m.plugins().modal().is_submitting(&pid, &modal.id);
+        let modal_error = m
+            .plugins()
+            .modal()
+            .error()
+            .map(|err| SharedString::from(err.to_owned()));
+        let submit_label = if is_submitting {
+            loc.pick("连接中…", "Connecting…").into()
+        } else {
+            modal
+                .submit_label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| loc.pick("保存并连接", "Save & Connect").into())
+        };
+        let cancel_label = modal
+            .cancel_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
+        let submit_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
+            this.submit_active_plugin_modal(w, cx);
+        });
+        let sb_w = m.effective_sidebar_width_for(
+            f32::from(window.viewport_size().width),
+            m.sidebar_floats(),
+        );
+        let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
+        let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
+        for (wi, widget) in widgets.into_iter().enumerate() {
+            widget_nodes.push(render_plugin_widget(
+                model,
+                &pid,
+                wi,
+                widget,
+                WidgetSurface::Modal {
+                    modal_id: &modal.id,
+                    modal_w: sb_w,
+                    inline_sidebar: true,
+                    on_submit: submit_cb.clone(),
+                    window,
+                },
+                &mut missing_thumbs,
+                t,
+                cx,
+            ));
+        }
+        if !missing_thumbs.is_empty() {
+            let weak = model.downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.request_widget_thumbnails(missing_thumbs, cx);
+                });
+            });
+        }
+        let error_banner = modal_error.as_ref().map(|err| {
+            hstack(6.)
+                .w_full()
+                .items_start()
+                .p(px(8.))
+                .rounded(t.radius_md)
+                .bg(t.card_bg)
+                .border_1()
+                .border_color(t.danger)
+                .child(
+                    div()
+                        .flex_none()
+                        .mt(px(4.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(t.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(t.text_xs)
+                        .text_color(t.danger)
+                        .child(err.clone()),
+                )
+        });
+        let probe_line = probe_status
+            .filter(|_| modal_error.is_none())
+            .map(|status| {
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(connected_green(t))
+                    .child(status)
+            });
+        let footer = (!modal.hide_footer).then(|| {
+            vstack(6.)
+                .w_full()
+                .pt(px(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            button(
+                                "inline-form-submit",
+                                submit_label,
+                                ButtonVariant::Primary,
+                                ButtonSize::Sm,
+                                t,
+                            )
+                            .when(is_submitting, |d| d.opacity(0.55).cursor_default())
+                            .when(!is_submitting, |d| {
+                                d.on_click(model_listener(model, |this, _, w, cx| {
+                                    this.submit_active_plugin_modal(w, cx);
+                                }))
+                            }),
+                        )
+                        .when(is_webdav, |d| {
+                            d.child(
+                                button(
+                                    "inline-form-test",
+                                    loc.pick("测试连接", "Test"),
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Sm,
+                                    t,
+                                )
+                                .when(is_submitting, |b| b.opacity(0.55).cursor_default())
+                                .when(!is_submitting, |b| {
+                                    b.on_click(model_listener(model, |this, _, w, cx| {
+                                        this.submit_active_plugin_modal_with_extra(
+                                            &[("_probe", "test")],
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            )
+                        })
+                        .child(
+                            button(
+                                "inline-form-cancel",
+                                cancel_label,
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, w, cx| {
+                                    this.cancel_active_plugin_modal(Some(w), cx);
+                                },
+                            )),
+                        ),
+                )
+                .children(probe_line)
+        });
+
+        div()
+            .id("sidebar-inline-form-scroll")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when_some(modal.subtitle.filter(|s| !s.trim().is_empty()), |d, sub| {
+                d.child(div().text_size(t.text_xs).text_color(t.text_dim).child(sub))
+            })
+            .children(widget_nodes)
+            .children(error_banner)
+            .children(footer)
+            .into_any_element()
+    } else {
+        vstack(10.)
+            .w_full()
+            .flex_1()
+            .p(px(12.))
+            .child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(loc.pick("正在加载表单…", "Loading form…")),
+            )
+            .child(
+                div().child(
+                    button(
+                        "inline-form-loading-cancel",
+                        loc.pick("取消", "Cancel"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.cancel_active_plugin_modal(Some(w), cx);
+                    })),
+                ),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(body)
+}
+
 pub(in crate::ui) fn render_plugin_modal(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -1046,7 +1461,7 @@ pub(in crate::ui) fn render_plugin_modal(
 ) -> Option<AnyElement> {
     let m = model.read(cx);
     m.plugin_ui.inline_svgs.reset_frame_budget();
-    if m.has_host_consent() {
+    if m.has_host_consent() || m.is_active_plugin_modal_inline() {
         return None;
     }
     let loc = m.ui_locale();
@@ -1097,9 +1512,11 @@ pub(in crate::ui) fn render_plugin_modal(
         this.cancel_active_plugin_modal(Some(w), cx);
     });
 
-    let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(modal.widgets.len());
+    let auth_val = webdav_modal_auth_value(&pid, &modal, &m.text_inputs.form_fields);
+    let (widgets, probe_status) = prepare_webdav_widgets(&pid, &modal.id, &auth_val, modal.widgets);
+    let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
     let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
-    for (wi, widget) in modal.widgets.into_iter().enumerate() {
+    for (wi, widget) in widgets.into_iter().enumerate() {
         widget_nodes.push(render_plugin_widget(
             model,
             &pid,
@@ -1108,6 +1525,7 @@ pub(in crate::ui) fn render_plugin_modal(
             WidgetSurface::Modal {
                 modal_id: &modal.id,
                 modal_w,
+                inline_sidebar: false,
                 on_submit: submit_cb.clone(),
                 window,
             },
@@ -1115,6 +1533,15 @@ pub(in crate::ui) fn render_plugin_modal(
             t,
             cx,
         ));
+    }
+    if let Some(status) = probe_status.filter(|_| modal_error.is_none()) {
+        widget_nodes.push(
+            div()
+                .text_size(t.text_xs)
+                .text_color(connected_green(t))
+                .child(status)
+                .into_any_element(),
+        );
     }
     if !missing_thumbs.is_empty() {
         let weak = model.downgrade();
@@ -1169,9 +1596,9 @@ mod tests {
 
     use super::{
         InlineSvgCache, InlineSvgLookup, MAX_INLINE_SVG_GLOBAL, MAX_INLINE_SVG_PER_PLUGIN,
-        MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, premul_rgba_to_straight_bgra,
-        resolve_modal_dimensions, status_badge_label_max_w, visible_status_badge_limit,
-        visible_toolbar_limit,
+        MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, is_webdav_field_visible,
+        premul_rgba_to_straight_bgra, prepare_webdav_widgets, resolve_modal_dimensions,
+        status_badge_label_max_w, visible_status_badge_limit, visible_toolbar_limit,
     };
 
     fn dummy_img(w: u32, h: u32) -> Arc<RenderImage> {
@@ -1323,5 +1750,95 @@ mod tests {
             resolve_modal_dimensions(1280., 800., 36., Some(f32::NAN), Some(f32::INFINITY)),
             (460., 540.)
         );
+    }
+
+    #[test]
+    fn webdav_form_filters_auth_fields_and_extracts_probe_badge() {
+        use iris_api::Widget;
+
+        assert!(is_webdav_field_visible(
+            "iris.webdav",
+            "webdav.add",
+            "username",
+            "basic"
+        ));
+        assert!(is_webdav_field_visible(
+            "iris.webdav",
+            "webdav.add",
+            "secret",
+            "basic"
+        ));
+        assert!(!is_webdav_field_visible(
+            "iris.webdav",
+            "webdav.add",
+            "username",
+            "bearer"
+        ));
+        assert!(is_webdav_field_visible(
+            "iris.webdav",
+            "webdav.add",
+            "secret",
+            "bearer"
+        ));
+        assert!(!is_webdav_field_visible(
+            "iris.webdav",
+            "webdav.add",
+            "secret",
+            "none"
+        ));
+        assert!(is_webdav_field_visible(
+            "other.plugin",
+            "webdav.add",
+            "secret",
+            "none"
+        ));
+
+        let sample = vec![
+            Widget::Input {
+                id: "username".into(),
+                label: Some("用户名".into()),
+                value: String::new(),
+                placeholder: String::new(),
+                secret: false,
+                action_id: None,
+            },
+            Widget::Input {
+                id: "secret".into(),
+                label: Some("密码".into()),
+                value: String::new(),
+                placeholder: String::new(),
+                secret: true,
+                action_id: None,
+            },
+            Widget::Label {
+                text: "存进系统钥匙串".into(),
+                muted: true,
+                mono: false,
+                color: None,
+                size: None,
+                bold: false,
+            },
+            Widget::Badge {
+                text: "✓ 已连通 · 9 项".into(),
+                color: None,
+                bg: None,
+                icon: None,
+                action_id: None,
+            },
+        ];
+
+        let (bearer_widgets, probe) =
+            prepare_webdav_widgets("iris.webdav", "webdav.add", "bearer", sample.clone());
+        assert_eq!(probe.as_deref(), Some("✓ 已连通 · 9 项"));
+        assert_eq!(bearer_widgets.len(), 2);
+        assert!(matches!(
+            &bearer_widgets[0],
+            Widget::Input { id, label, .. } if id == "secret" && label.as_deref() == Some("令牌")
+        ));
+
+        let (none_widgets, probe_none) =
+            prepare_webdav_widgets("iris.webdav", "webdav.add", "none", sample);
+        assert_eq!(probe_none.as_deref(), Some("✓ 已连通 · 9 项"));
+        assert!(none_widgets.is_empty());
     }
 }

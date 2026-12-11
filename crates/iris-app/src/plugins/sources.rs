@@ -40,6 +40,10 @@ pub struct PluginSourceView {
     pub auth_hint: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
+    /// True once at least one page loaded cleanly for this source view.
+    pub has_loaded: bool,
+    /// True when `error` is set and the displayed rows are preserved from the last-seen listing.
+    pub stale_listing: bool,
     /// Trimmed remote search query that produced the current server-side page set, if any.
     pub remote_search_query: Option<String>,
 }
@@ -116,6 +120,15 @@ pub enum StreamReply {
     },
 }
 
+const MAX_LAST_SEEN_SOURCES: usize = 8;
+
+/// Last-seen connection status of a plugin media source in this window session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceHealth {
+    Connected,
+    Failed,
+}
+
 #[derive(Default)]
 pub(super) struct BrowseState {
     pub view: Option<(String, Id)>,
@@ -126,6 +139,12 @@ pub(super) struct BrowseState {
     /// O(1) index from `(source_id, entry_id)` -> `(page_index, entry_index)` across `pages`,
     /// preserving first-match semantics of linear page scans.
     entry_index: HashMap<(String, String), (usize, usize)>,
+    /// Bounded cache of the last successful page set per `(plugin_id, source_id, folder_id)`
+    /// so failed loads can render that folder's last-seen directory dimmed underneath the
+    /// inline error card without cross-contaminating sibling folders.
+    last_seen_pages: HashMap<(String, String, Option<String>), Vec<Arc<AcceptedPage>>>,
+    /// Per-source connection health observed in this window session.
+    source_health: HashMap<(String, String), SourceHealth>,
     pub page_binding: Option<Arc<Binding>>,
     pub source_filters: Vec<SourceFilter>,
     pub filter_values: BTreeMap<String, String>,
@@ -269,21 +288,114 @@ impl BrowseState {
             .flat_map(|p| &p.page.entries)
     }
 
+    pub fn save_last_seen(&mut self, plugin_id: &str, source_id: &str, folder_id: Option<&str>) {
+        self.source_health.insert(
+            (plugin_id.to_owned(), source_id.to_owned()),
+            SourceHealth::Connected,
+        );
+        if self.pages.is_empty() {
+            return;
+        }
+        let key = (
+            plugin_id.to_owned(),
+            source_id.to_owned(),
+            folder_id.map(str::to_owned),
+        );
+        if !self.last_seen_pages.contains_key(&key)
+            && self.last_seen_pages.len() >= MAX_LAST_SEEN_SOURCES
+            && let Some(evict_key) = self.last_seen_pages.keys().next().cloned()
+        {
+            self.last_seen_pages.remove(&evict_key);
+        }
+        self.last_seen_pages.insert(key, self.pages.clone());
+    }
+
+    pub fn mark_source_failed(&mut self, plugin_id: &str, source_id: &str) {
+        self.source_health.insert(
+            (plugin_id.to_owned(), source_id.to_owned()),
+            SourceHealth::Failed,
+        );
+    }
+
+    pub fn source_health(&self, plugin_id: &str, source_id: &str) -> Option<SourceHealth> {
+        self.source_health
+            .get(&(plugin_id, source_id) as &dyn PairKey)
+            .copied()
+    }
+
+    pub fn restore_last_seen(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<&str>,
+    ) -> bool {
+        if !self.pages.is_empty() {
+            return true;
+        }
+        let key = (
+            plugin_id.to_owned(),
+            source_id.to_owned(),
+            folder_id.map(str::to_owned),
+        );
+        let Some(cached) = self.last_seen_pages.get(&key).cloned() else {
+            return false;
+        };
+        if cached.is_empty() {
+            return false;
+        }
+        for page in cached {
+            self.push_page(page);
+        }
+        true
+    }
+
+    pub fn evict_last_seen(&mut self, pid: Option<&str>, sid: Option<&str>) {
+        let keep = |p: &str, s: &str| !(pid.is_none_or(|x| p == x) && sid.is_none_or(|x| s == x));
+        self.last_seen_pages.retain(|(p, s, _), _| keep(p, s));
+        self.source_health.retain(|(p, s), _| keep(p, s));
+    }
+
+    pub fn retain_live_sources(&mut self, mut is_live: impl FnMut(&str, &str) -> bool) {
+        self.last_seen_pages.retain(|(p, s, _), _| is_live(p, s));
+        self.source_health.retain(|(p, s), _| is_live(p, s));
+    }
+
     pub fn close_view(
         &mut self,
         window: &WindowSession,
         active_source: &mut ActiveSource,
     ) -> PluginBatchOutcome {
+        self.close_view_inner(window, active_source, true)
+    }
+
+    pub fn close_view_keeping_pages(
+        &mut self,
+        window: &WindowSession,
+        active_source: &mut ActiveSource,
+    ) -> PluginBatchOutcome {
+        self.close_view_inner(window, active_source, false)
+    }
+
+    fn close_view_inner(
+        &mut self,
+        window: &WindowSession,
+        active_source: &mut ActiveSource,
+        clear_pages: bool,
+    ) -> PluginBatchOutcome {
         if let Some((plugin, view)) = self.view.take() {
             let _ = window.close_view(&plugin, view);
         }
         self.cancel_browse(active_source);
-        self.clear_pages();
-        self.page_binding = None;
+        if clear_pages {
+            self.clear_pages();
+            self.page_binding = None;
+        }
         self.source_filters.clear();
         self.filter_values.clear();
         let mut out = PluginBatchOutcome::default();
-        out.effects.push(PluginSideEffect::ResetThumbnails);
+        if clear_pages {
+            out.effects.push(PluginSideEffect::ResetThumbnails);
+        }
         out
     }
 }
@@ -661,4 +773,38 @@ pub(super) fn build_browse_target(
 
 pub(super) fn should_fallback_error_toast(matched_source: bool, code: ErrorCode) -> bool {
     !matched_source && code != ErrorCode::Cancelled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BrowseState, SourceHealth};
+
+    #[test]
+    fn browse_state_tracks_source_health_and_eviction() {
+        let mut browse = BrowseState::default();
+        assert_eq!(browse.source_health("iris.webdav", "nas"), None);
+
+        browse.save_last_seen("iris.webdav", "nas", None);
+        assert_eq!(
+            browse.source_health("iris.webdav", "nas"),
+            Some(SourceHealth::Connected)
+        );
+
+        browse.mark_source_failed("iris.webdav", "nas");
+        assert_eq!(
+            browse.source_health("iris.webdav", "nas"),
+            Some(SourceHealth::Failed)
+        );
+        // Without cached pages, restore_last_seen cleanly reports false.
+        assert!(!browse.restore_last_seen("iris.webdav", "nas", Some("/Movies")));
+
+        // Retaining live sources prunes removed non-active sources.
+        browse.retain_live_sources(|p, s| !(p == "iris.webdav" && s == "nas"));
+        assert_eq!(browse.source_health("iris.webdav", "nas"), None);
+
+        // Evicting a removed source drops health state too.
+        browse.mark_source_failed("iris.webdav", "nas-2");
+        browse.evict_last_seen(Some("iris.webdav"), Some("nas-2"));
+        assert_eq!(browse.source_health("iris.webdav", "nas-2"), None);
+    }
 }

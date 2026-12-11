@@ -135,14 +135,22 @@ impl Cache {
                 .into()
         };
         let serial = self.serial.0;
-        let page = PageBuilder::new(&self.conn.id, title)
+        let mut page = PageBuilder::new(&self.conn.id, title)
             // The host binds replies to the exact requested identity. None and
             // Some("/") share a DAV path, but remain distinct browse targets.
             .folder_id(folder_id.map(str::to_owned))
-            .parent_id(self.listing.parent_path.clone())
-            .push_paged(items.map(PageItem::into_source_entry), offset, |next| {
-                format!("{serial}:{next}")
-            })?;
+            .parent_id(self.listing.parent_path.clone());
+        if self.listing.path != "/" {
+            let mut acc = String::new();
+            for seg in self.listing.path.split('/').filter(|s| !s.is_empty()) {
+                acc.push('/');
+                acc.push_str(seg);
+                page = page.breadcrumb(Some(acc.clone()), seg);
+            }
+        }
+        let page = page.push_paged(items.map(PageItem::into_source_entry), offset, |next| {
+            format!("{serial}:{next}")
+        })?;
         Ok(vec![page.into_command(request)])
     }
     pub fn resolve(

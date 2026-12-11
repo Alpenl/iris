@@ -920,7 +920,19 @@ impl WindowShell {
         if key.starts_with("modal:") {
             !self.has_host_consent()
                 && self.plugins().active_modal().is_some_and(|(pid, modal)| {
-                    TextInputBuffers::modal_has_input_key(pid, modal, key)
+                    if !TextInputBuffers::modal_has_input_key(pid, modal, key) {
+                        return false;
+                    }
+                    let prefix = format!("modal:{pid}:{}:", modal.id);
+                    let field_id = key.strip_prefix(&prefix).unwrap_or(key);
+                    let auth_val = super::super::plugin_ui::webdav_modal_auth_value(
+                        pid,
+                        modal,
+                        &self.text_inputs.form_fields,
+                    );
+                    super::super::plugin_ui::is_webdav_field_visible(
+                        pid, &modal.id, field_id, &auth_val,
+                    )
                 })
         } else if key.starts_with("sb:") {
             self.visible_plugin_panel().is_some()

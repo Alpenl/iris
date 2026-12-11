@@ -161,41 +161,54 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let targets: Vec<(String, Option<usize>)> =
-            if let Some((pid, modal)) = self.plugins().active_modal() {
-                TextInputBuffers::modal_input_targets(pid, modal)
-            } else if matches!(
-                self.overlays.dialog,
-                Some(BuiltinDialog::SavePreset { .. } | BuiltinDialog::EditPreset { .. })
-            ) {
-                vec![("preset_name".into(), None), ("preset_desc".into(), None)]
-            } else if self.overlays.settings_open
-                && self.overlays.dialog.is_none()
-                && self.overlays.settings_tab == SettingsTab::Appearance
-                && self.overlays.appearance_view == AppearanceView::ThemeFonts
-                && self
-                    .form_value(settings_keys::GLOBAL_SEARCH)
-                    .trim()
-                    .is_empty()
-                && self.text_inputs.active_form_key.as_deref() != Some(settings_keys::GLOBAL_SEARCH)
-            {
-                let ui_seed = self.settings().ui_font.clone();
-                let mono_seed = self.settings().mono_font.clone();
-                self.text_inputs
-                    .form_fields
-                    .entry(settings_keys::UI_FONT.into())
-                    .or_insert_with(|| TextInputState::with_text(ui_seed));
-                self.text_inputs
-                    .form_fields
-                    .entry(settings_keys::MONO_FONT.into())
-                    .or_insert_with(|| TextInputState::with_text(mono_seed));
-                vec![
-                    (settings_keys::UI_FONT.into(), None),
-                    (settings_keys::MONO_FONT.into(), None),
-                ]
-            } else {
-                Vec::new()
-            };
+        let targets: Vec<(String, Option<usize>)> = if let Some((pid, modal)) =
+            self.plugins().active_modal()
+        {
+            let auth_val = super::plugin_ui::webdav_modal_auth_value(
+                pid,
+                modal,
+                &self.text_inputs.form_fields,
+            );
+            let prefix = format!("modal:{pid}:{}:", modal.id);
+            TextInputBuffers::modal_input_targets(pid, modal)
+                .into_iter()
+                .filter(|(key, _)| {
+                    let field_id = key.strip_prefix(&prefix).unwrap_or(key);
+                    super::plugin_ui::is_webdav_field_visible(pid, &modal.id, field_id, &auth_val)
+                })
+                .collect()
+        } else if matches!(
+            self.overlays.dialog,
+            Some(BuiltinDialog::SavePreset { .. } | BuiltinDialog::EditPreset { .. })
+        ) {
+            vec![("preset_name".into(), None), ("preset_desc".into(), None)]
+        } else if self.overlays.settings_open
+            && self.overlays.dialog.is_none()
+            && self.overlays.settings_tab == SettingsTab::Appearance
+            && self.overlays.appearance_view == AppearanceView::ThemeFonts
+            && self
+                .form_value(settings_keys::GLOBAL_SEARCH)
+                .trim()
+                .is_empty()
+            && self.text_inputs.active_form_key.as_deref() != Some(settings_keys::GLOBAL_SEARCH)
+        {
+            let ui_seed = self.settings().ui_font.clone();
+            let mono_seed = self.settings().mono_font.clone();
+            self.text_inputs
+                .form_fields
+                .entry(settings_keys::UI_FONT.into())
+                .or_insert_with(|| TextInputState::with_text(ui_seed));
+            self.text_inputs
+                .form_fields
+                .entry(settings_keys::MONO_FONT.into())
+                .or_insert_with(|| TextInputState::with_text(mono_seed));
+            vec![
+                (settings_keys::UI_FONT.into(), None),
+                (settings_keys::MONO_FONT.into(), None),
+            ]
+        } else {
+            Vec::new()
+        };
         if targets.is_empty() {
             return;
         }

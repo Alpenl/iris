@@ -587,6 +587,8 @@ impl PluginController {
                     }
                     let p = &page.page;
                     view.error = None;
+                    view.has_loaded = true;
+                    view.stale_listing = false;
                     view.folder_id = p.folder_id.clone();
                     view.parent_id = p.parent_id.clone();
                     view.title = p.title.clone();
@@ -609,6 +611,9 @@ impl PluginController {
                     } else if !p.breadcrumbs.is_empty() {
                         view.breadcrumbs = p.breadcrumbs.clone();
                     }
+                    let pid_saved = pid.clone();
+                    let source_id_saved = p.source_id.clone();
+                    let folder_id_saved = p.folder_id.clone();
                     if !ctx.settings.privacy_mode {
                         ctx.store.backfill_plugin_recent_titles(
                             pid,
@@ -618,6 +623,11 @@ impl PluginController {
                     }
                     self.browse.page_binding = Some(binding);
                     self.browse.push_page(page);
+                    self.browse.save_last_seen(
+                        &pid_saved,
+                        &source_id_saved,
+                        folder_id_saved.as_deref(),
+                    );
                     out.domain.catalog_changed = true;
                 }
             }

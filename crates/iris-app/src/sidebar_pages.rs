@@ -91,6 +91,111 @@ pub fn browse_home_recent_items(
         .collect()
 }
 
+/// Whether a media source represents an independent user-managed location
+/// (e.g. a WebDAV server) promoted directly into Browse Home 「位置」 rather
+/// than folded under its plugin's group.
+pub fn is_standalone_location_source(desc: &SourceDescriptor) -> bool {
+    desc.configurable || desc.removable
+}
+
+/// An entry in Browse Home 「位置」 contributed by media-source plugins:
+/// either an independent user-managed location (e.g. a WebDAV server) or
+/// a plugin whose non-configurable sources fold into one location with tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowseLocation<'a> {
+    /// One standalone server/location promoted directly into 「位置」.
+    Standalone {
+        plugin_id: &'a str,
+        plugin_name: &'a str,
+        source: &'a SourceDescriptor,
+    },
+    /// One plugin's sources folded into a single 「位置」 entry.
+    PluginGroup(PluginLocation<'a>),
+}
+
+impl<'a> BrowseLocation<'a> {
+    pub fn plugin_id(&self) -> &'a str {
+        match self {
+            Self::Standalone { plugin_id, .. } => plugin_id,
+            Self::PluginGroup(group) => group.plugin_id,
+        }
+    }
+}
+
+/// Organizes `(plugin_id, plugin_name, source)` triples into Browse Home 「位置」
+/// entries, promoting configurable/removable sources (such as WebDAV servers) to
+/// top-level entries while folding multi-tab plugin sources by `plugin_id`.
+pub fn browse_locations<'a>(
+    sources: &[(&'a str, &'a str, &'a SourceDescriptor)],
+) -> Vec<BrowseLocation<'a>> {
+    let mut out: Vec<BrowseLocation<'a>> = Vec::new();
+    for &(pid, pname, desc) in sources {
+        if is_standalone_location_source(desc) {
+            out.push(BrowseLocation::Standalone {
+                plugin_id: pid,
+                plugin_name: pname,
+                source: desc,
+            });
+        } else if let Some(BrowseLocation::PluginGroup(loc)) = out
+            .iter_mut()
+            .find(|entry| matches!(entry, BrowseLocation::PluginGroup(g) if g.plugin_id == pid))
+        {
+            loc.sources.push(desc);
+        } else {
+            out.push(BrowseLocation::PluginGroup(PluginLocation {
+                plugin_id: pid,
+                plugin_name: pname,
+                icon: desc.icon.as_deref(),
+                sources: vec![desc],
+            }));
+        }
+    }
+    out
+}
+
+/// Actionable inline recovery path for a failed plugin source browse request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceErrorRecovery {
+    /// Credentials were rejected (401/403 / bad password/token): primary CTA opens
+    /// Edit focused directly on the secret field.
+    UpdateCredentials,
+    /// Endpoint/path/protocol configuration issue (e.g. Digest auth, 404, quota):
+    /// offers Edit Settings alongside Retry.
+    EditSettings,
+    /// Transient / network / timeout / consent failure: primary CTA retries.
+    Retry,
+}
+
+/// Classifies a plugin source error message into its primary inline recovery action.
+pub fn classify_source_error(message: &str, configurable: bool) -> SourceErrorRecovery {
+    if !configurable {
+        return SourceErrorRecovery::Retry;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("digest") {
+        return SourceErrorRecovery::EditSettings;
+    }
+    if message.contains("用户名或密码")
+        || message.contains("认证失败")
+        || message.contains("密码或令牌")
+        || lower.contains("unauthorized")
+        || lower.contains("auth failed")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return SourceErrorRecovery::UpdateCredentials;
+    }
+    if message.contains("从哪个文件夹开始")
+        || message.contains("检查地址")
+        || message.contains("地址要以")
+        || message.contains("找不到这个目录")
+        || message.contains("跳转到了别处")
+    {
+        return SourceErrorRecovery::EditSettings;
+    }
+    SourceErrorRecovery::Retry
+}
+
 /// One plugin's sources folded into a single 位置 entry on the browse home.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginLocation<'a> {
@@ -436,6 +541,83 @@ mod tests {
         );
         assert_eq!(groups[1].plugin_id, "hg");
         assert_eq!(groups[1].sources.len(), 1);
+    }
+
+    #[test]
+    fn browse_locations_promotes_standalone_sources_and_groups_tabbed_plugins() {
+        let mut nas_a = src("home-nas", "家里的 NAS", Some("globe"));
+        nas_a.configurable = true;
+        nas_a.removable = true;
+        let mut nas_b = src("work-dav", "公司 Nextcloud", Some("globe"));
+        nas_b.configurable = true;
+        nas_b.removable = true;
+        let bili_fav = src("fav", "哔哩哔哩 · 收藏", Some("bilibili"));
+        let bili_later = src("later", "哔哩哔哩 · 稍后再看", Some("clock"));
+
+        let list = [
+            ("iris.webdav", "WebDAV 远程存储", &nas_a),
+            ("bili", "哔哩哔哩", &bili_fav),
+            ("iris.webdav", "WebDAV 远程存储", &nas_b),
+            ("bili", "哔哩哔哩", &bili_later),
+        ];
+        let locs = browse_locations(&list);
+        assert_eq!(locs.len(), 3);
+        assert!(matches!(
+            locs[0],
+            BrowseLocation::Standalone {
+                plugin_id: "iris.webdav",
+                source,
+                ..
+            } if source.id == "home-nas" && source.name == "家里的 NAS"
+        ));
+        assert!(matches!(
+            &locs[1],
+            BrowseLocation::PluginGroup(g) if g.plugin_id == "bili" && g.sources.len() == 2
+        ));
+        assert!(matches!(
+            locs[2],
+            BrowseLocation::Standalone {
+                plugin_id: "iris.webdav",
+                source,
+                ..
+            } if source.id == "work-dav"
+        ));
+    }
+
+    #[test]
+    fn classify_source_error_routes_auth_config_and_transient_failures() {
+        assert_eq!(
+            classify_source_error(
+                "服务器说用户名或密码不对。如果最近在 NAS 上改过密码，这里也要更新。",
+                true
+            ),
+            SourceErrorRecovery::UpdateCredentials
+        );
+        assert_eq!(
+            classify_source_error(
+                "服务器要求用 Digest 方式登录，Iris 现在只支持账号密码（Basic）和令牌（Bearer）。",
+                true
+            ),
+            SourceErrorRecovery::EditSettings
+        );
+        assert_eq!(
+            classify_source_error(
+                "这个文件夹里的东西太多，一次读不完。把「从哪个文件夹开始」改到更深一层再试。",
+                true
+            ),
+            SourceErrorRecovery::EditSettings
+        );
+        assert_eq!(
+            classify_source_error(
+                "服务器太久没有回应。确认 NAS 开着、和这台电脑在同一网络，再重试。",
+                true
+            ),
+            SourceErrorRecovery::Retry
+        );
+        assert_eq!(
+            classify_source_error("服务器说用户名或密码不对。", false),
+            SourceErrorRecovery::Retry
+        );
     }
 
     #[test]

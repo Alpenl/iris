@@ -3,6 +3,7 @@ mod browse;
 mod config;
 mod media;
 mod modal;
+mod probe;
 mod protocol;
 
 use iris_plugin_sdk::{
@@ -21,6 +22,7 @@ use std::collections::BTreeMap;
 enum WindowOp {
     Config,
     Job(Id),
+    Probe(u64),
 }
 
 #[derive(Default)]
@@ -30,12 +32,23 @@ struct WindowState {
     cache: Option<browse::Cache>,
     config: Option<config::Transaction>,
     editing: Option<String>,
+    probe: Option<probe::ProbeJob>,
+    probe_seq: u64,
+    last_probe: Option<probe::ProbeReceipt>,
 }
 impl WindowState {
     fn cancel(&mut self, request: Id, host: &mut impl Host) {
         self.ops
             .cancel_where(host, |op| matches!(op, WindowOp::Job(id) if *id == request));
         if let Some(job) = self.jobs.remove(&request) {
+            job.cancel(host);
+        }
+    }
+    fn cancel_probe(&mut self, host: &mut impl Host) {
+        if let Some(job) = self.probe.take() {
+            let seq = job.seq;
+            self.ops
+                .cancel_where(host, |op| matches!(op, WindowOp::Probe(s) if *s == seq));
             job.cancel(host);
         }
     }
@@ -152,6 +165,9 @@ impl WebDav {
                 Some(WindowOp::Config) => {
                     return self.config_completed(window, state, result, host);
                 }
+                Some(WindowOp::Probe(seq)) => {
+                    return Ok(self.probe_completed(window, state, seq, result, host));
+                }
                 Some(WindowOp::Job(request)) => request,
                 None => return Ok(Vec::new()),
             };
@@ -200,6 +216,13 @@ impl WebDav {
             insecure_auth,
         } = event
         {
+            if state
+                .probe
+                .as_ref()
+                .is_some_and(|p| p.origin_request_id == request_id && p.waiting_origin())
+            {
+                return Ok(self.probe_origin_granted(state, origin, grant, insecure_auth, host));
+            }
             let Some(mut job) = state.jobs.remove(&request_id) else {
                 return Ok(Vec::new());
             };
@@ -251,6 +274,8 @@ impl WebDav {
         }
         let commands = match event {
             HostEvent::Command { id, .. } | HostEvent::Action { id, .. } if id == "add_server" => {
+                state.cancel_probe(host);
+                state.last_probe = None;
                 state.editing = None;
                 vec![HostCommand::OpenModal {
                     modal: Box::new(modal::build_modal(None, false)),
@@ -262,6 +287,8 @@ impl WebDav {
                 };
                 match action {
                     SourceManageAction::Configure => {
+                        state.cancel_probe(host);
+                        state.last_probe = None;
                         state.editing = Some(conn.id.clone());
                         vec![HostCommand::OpenModal {
                             modal: Box::new(modal::build_modal(
@@ -271,14 +298,21 @@ impl WebDav {
                         }]
                     }
                     SourceManageAction::Remove => {
+                        state.cancel_probe(host);
+                        state.last_probe = None;
                         self.remove_config(window, state, &source_id, host)
                     }
                 }
             }
-            HostEvent::ModalSubmit { id, values } => {
-                self.save_config(window, state, &id, &values, host)
-            }
+            HostEvent::ModalSubmit { id, values } => match values.get("_probe").map(String::as_str)
+            {
+                Some("test") => self.start_probe(window, state, &id, &values, false, host),
+                Some("save") => self.start_probe(window, state, &id, &values, true, host),
+                _ => self.save_config(window, state, &id, &values, host),
+            },
             HostEvent::ModalCancel { id } => {
+                state.cancel_probe(host);
+                state.last_probe = None;
                 if id == modal::EDIT_MODAL_ID {
                     state.editing = None;
                 }
@@ -348,6 +382,215 @@ impl WebDav {
         };
         Ok(commands)
     }
+    fn start_probe(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        modal_id: &str,
+        values: &BTreeMap<String, String>,
+        save_after: bool,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        if save_after && self.config_owner.is_some() {
+            return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
+        }
+        let validated = match modal::validate_modal_submit(
+            &self.servers,
+            modal_id,
+            state.editing.as_deref(),
+            values,
+        ) {
+            Ok(value) => value,
+            Err(e) => return modal::toast(e),
+        };
+        if save_after
+            && let Some(receipt) = state.last_probe.as_ref()
+            && receipt.conn == validated.conn
+            && receipt.secret == validated.secret
+        {
+            let count = receipt.item_count;
+            state.cancel_probe(host);
+            return self.commit_validated_config(
+                window,
+                state,
+                modal_id,
+                validated,
+                Some(count),
+                true,
+                host,
+            );
+        }
+        state.cancel_probe(host);
+        state.last_probe = None;
+        state.probe_seq = state.probe_seq.wrapping_add(1).max(1);
+        let seq = state.probe_seq;
+        match probe::ProbeJob::start(seq, modal_id.to_owned(), save_after, validated, host) {
+            Ok((job, op)) => {
+                if let Err(code) = state.ops.track(op, WindowOp::Probe(seq)) {
+                    host.close(op);
+                    job.cancel(host);
+                    return modal::toast(probe::error_message(code));
+                }
+                state.probe = Some(job);
+                Vec::new()
+            }
+            Err(code) => modal::toast(probe::error_message(code)),
+        }
+    }
+
+    fn probe_origin_granted(
+        &mut self,
+        state: &mut WindowState,
+        origin: String,
+        grant: Option<Id>,
+        insecure_auth: bool,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        let Some(mut job) = state.probe.take() else {
+            return Vec::new();
+        };
+        let seq = job.seq;
+        match job
+            .authorized(origin, grant, insecure_auth, host)
+            .and_then(|op| {
+                state
+                    .ops
+                    .track(op, WindowOp::Probe(seq))
+                    .inspect_err(|_| host.close(op))
+            }) {
+            Ok(()) => {
+                state.probe = Some(job);
+                Vec::new()
+            }
+            Err(code) => {
+                job.cancel(host);
+                modal::toast(probe::error_message(code))
+            }
+        }
+    }
+
+    fn revalidate_probed_server(
+        &self,
+        state: &WindowState,
+        modal_id: &str,
+        validated: &mut modal::ValidatedServer,
+    ) -> Result<(), &'static str> {
+        if modal_id == modal::EDIT_MODAL_ID {
+            if state.editing.as_deref() != Some(validated.conn.id.as_str()) {
+                return Err("这个位置已经被移除了。需要的话重新添加一次。");
+            }
+            let Some(current) = self.servers.iter().find(|c| c.id == validated.conn.id) else {
+                return Err("这个位置已经被移除了。需要的话重新添加一次。");
+            };
+            if validated.secret.is_none()
+                && validated.conn.auth != protocol::WebDavAuth::None
+                && (current.auth != validated.conn.auth
+                    || Some(config::secret_key(current)) != validated.conn.credential_key)
+            {
+                return Err("这个位置的凭据刚在另一个窗口改过。请重新打开编辑后再保存。");
+            }
+        } else if modal_id == modal::ADD_MODAL_ID {
+            if self.servers.len() >= 32 {
+                return Err("最多只能添加 32 个 WebDAV 位置。先移除不用的再添加。");
+            }
+            if self.servers.iter().any(|c| c.id == validated.conn.id) {
+                validated.conn.id = modal::allocate_id(
+                    &self.servers,
+                    &validated.conn.name,
+                    &validated.conn.endpoint,
+                );
+            }
+        } else {
+            return Err("这个表单已经过期。请关掉它重新打开。");
+        }
+        Ok(())
+    }
+
+    fn probe_completed(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        seq: u64,
+        result: Value,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        let Some(mut job) = state.probe.take() else {
+            return Vec::new();
+        };
+        if job.seq != seq {
+            job.cancel(host);
+            return Vec::new();
+        }
+        match job.complete(result, host) {
+            Ok(probe::Progress::Pending { commands, next_op }) => {
+                if let Some(op) = next_op
+                    && let Err(code) = state.ops.track(op, WindowOp::Probe(seq))
+                {
+                    host.close(op);
+                    job.cancel(host);
+                    return modal::toast(probe::error_message(code));
+                }
+                state.probe = Some(job);
+                commands
+            }
+            Ok(probe::Progress::Ready { item_count }) => {
+                if let Err(msg) =
+                    self.revalidate_probed_server(state, &job.modal_id, &mut job.validated)
+                {
+                    state.last_probe = None;
+                    return modal::toast(msg);
+                }
+                state.last_probe = Some(probe::ProbeReceipt {
+                    conn: job.validated.conn.clone(),
+                    secret: job.validated.secret.clone(),
+                    item_count,
+                });
+                if job.save_after {
+                    self.commit_validated_config(
+                        window,
+                        state,
+                        &job.modal_id,
+                        job.validated,
+                        Some(item_count),
+                        true,
+                        host,
+                    )
+                } else {
+                    let existing = if job.modal_id == modal::EDIT_MODAL_ID {
+                        let Some(found) = state
+                            .editing
+                            .as_deref()
+                            .filter(|id| *id == job.validated.conn.id)
+                            .and_then(|id| self.servers.iter().find(|c| c.id == id))
+                        else {
+                            state.last_probe = None;
+                            return modal::toast("这个位置已经被移除了。需要的话重新添加一次。");
+                        };
+                        Some(found)
+                    } else {
+                        None
+                    };
+                    let has_secret = existing.is_some_and(|c| c.auth != protocol::WebDavAuth::None);
+                    vec![HostCommand::OpenModal {
+                        modal: Box::new(modal::build_modal_with_probe(
+                            existing,
+                            has_secret,
+                            Some(item_count),
+                        )),
+                    }]
+                }
+            }
+            Ok(probe::Progress::Failed(message)) => {
+                job.cancel(host);
+                modal::toast(message)
+            }
+            Err(code) => {
+                job.cancel(host);
+                modal::toast(probe::error_message(code))
+            }
+        }
+    }
+
     fn start_job(
         &self,
         state: &mut WindowState,

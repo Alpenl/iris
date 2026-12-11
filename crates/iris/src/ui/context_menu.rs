@@ -40,6 +40,13 @@ use crate::theme::ThemeTokens;
 pub(super) enum ContextTarget {
     Viewport,
     SidebarFolder,
+    PluginSource {
+        plugin_id: String,
+        source_id: String,
+        source_name: String,
+        configurable: bool,
+        removable: bool,
+    },
     Media {
         uri: MediaUri,
         title: String,
@@ -81,6 +88,19 @@ enum ContextAction {
     PluginCommand {
         plugin_id: String,
         command_id: String,
+    },
+    PluginSourceRefresh {
+        plugin_id: String,
+        source_id: String,
+    },
+    PluginSourceEdit {
+        plugin_id: String,
+        source_id: String,
+        source_name: String,
+    },
+    PluginSourceRemove {
+        plugin_id: String,
+        source_id: String,
     },
     ReturnDefaultPreset,
     OpenPresetsPopover,
@@ -275,6 +295,20 @@ fn build_context_entries(
     let mut entries = match target {
         ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed),
         ContextTarget::SidebarFolder => sidebar_folder_context_entries(m, can_select_mixed),
+        ContextTarget::PluginSource {
+            plugin_id,
+            source_id,
+            source_name,
+            configurable,
+            removable,
+        } => plugin_source_context_entries(
+            m,
+            plugin_id,
+            source_id,
+            source_name,
+            *configurable,
+            *removable,
+        ),
         ContextTarget::Media {
             uri,
             title,
@@ -603,6 +637,67 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
             None,
             false,
             ContextAction::RevealLocal(p),
+        ));
+    }
+    out
+}
+
+fn plugin_source_context_entries(
+    m: &WindowShell,
+    plugin_id: &str,
+    source_id: &str,
+    source_name: &str,
+    configurable: bool,
+    removable: bool,
+) -> Vec<ContextEntry> {
+    let loc = m.ui_locale();
+    let mut out = Vec::new();
+    let is_active = matches!(
+        m.catalog().active_source(),
+        iris_app::ActiveSource::Plugin(ps)
+            if ps.plugin_id == plugin_id && ps.source_id == source_id
+    );
+    if is_active {
+        out.push(ContextEntry::item(
+            "cm-ps-refresh",
+            Some(Icon::Refresh),
+            loc.pick("刷新", "Refresh"),
+            None,
+            false,
+            ContextAction::PluginSourceRefresh {
+                plugin_id: plugin_id.to_owned(),
+                source_id: source_id.to_owned(),
+            },
+        ));
+    }
+    if configurable {
+        out.push(ContextEntry::item(
+            "cm-ps-edit",
+            Some(Icon::Sliders),
+            loc.pick("编辑", "Edit"),
+            None,
+            false,
+            ContextAction::PluginSourceEdit {
+                plugin_id: plugin_id.to_owned(),
+                source_id: source_id.to_owned(),
+                source_name: source_name.to_owned(),
+            },
+        ));
+    }
+    if removable {
+        if !out.is_empty() {
+            out.push(ContextEntry::Divider);
+        }
+        out.push(ContextEntry::item(
+            "cm-ps-remove",
+            Some(Icon::Close),
+            loc.pick("移除", "Remove"),
+            None,
+            false,
+            ContextAction::PluginSourceRemove {
+                plugin_id: plugin_id.to_owned(),
+                source_id: source_id.to_owned(),
+            },
         ));
     }
     out
@@ -1109,6 +1204,39 @@ impl WindowShell {
             } => {
                 self.notify_ui(cx);
                 self.invoke_plugin_command(&plugin_id, &command_id, w, cx);
+            }
+            ContextAction::PluginSourceRefresh {
+                plugin_id,
+                source_id,
+            } => {
+                self.refresh_plugin_source(&plugin_id, &source_id, cx);
+            }
+            ContextAction::PluginSourceEdit {
+                plugin_id,
+                source_id,
+                source_name,
+            } => {
+                self.open_inline_source_edit(&plugin_id, &source_id, &source_name, None, w, cx);
+            }
+            ContextAction::PluginSourceRemove {
+                plugin_id,
+                source_id,
+            } => {
+                let removing_active = matches!(
+                    self.catalog().active_source(),
+                    iris_app::ActiveSource::Plugin(ps)
+                        if ps.plugin_id == plugin_id && ps.source_id == source_id
+                );
+                self.manage_plugin_source(
+                    &plugin_id,
+                    &source_id,
+                    iris_api::SourceManageAction::Remove,
+                    w,
+                    cx,
+                );
+                if removing_active {
+                    self.show_browse_page(super::state::BrowsePage::Home, cx);
+                }
             }
             ContextAction::ReturnDefaultPreset => {
                 self.activate_preset("default", Some(w), cx);

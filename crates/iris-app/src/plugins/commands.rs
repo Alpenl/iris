@@ -44,11 +44,19 @@ impl PluginController {
                 out.domain.playback_changed = true;
             }
             SourceErrorKind::Browse { source_id } => {
+                self.browse.mark_source_failed(plugin_id, &source_id);
                 if let ActiveSource::Plugin(ps) = active_source
                     && ps.plugin_id == plugin_id
                     && ps.source_id == source_id
                 {
                     ps.error = Some(message.clone());
+                    ps.next_page = None;
+                    let has_last_seen = self.browse.restore_last_seen(
+                        plugin_id,
+                        &source_id,
+                        ps.folder_id.as_deref(),
+                    );
+                    ps.stale_listing = has_last_seen;
                     out.domain.catalog_changed = true;
                 }
             }
@@ -134,7 +142,13 @@ impl PluginController {
                         .next_page(&pid, *view, page.as_deref().unwrap_or(""))
                 })
         } else {
-            out.merge(self.close_browse(active_source));
+            let close_out = if same_location {
+                self.browse
+                    .close_view_keeping_pages(&self.window, active_source)
+            } else {
+                self.close_browse(active_source)
+            };
+            out.merge(close_out);
             self.browse.source_filters = preserved_filters;
             self.browse.filter_values = filters.clone();
             self.window
@@ -178,9 +192,14 @@ impl PluginController {
             request_id: req_id,
             timeout: SOURCE_TIMEOUT,
         });
-        if append && let ActiveSource::Plugin(ps) = active_source {
+        if (append || same_location)
+            && let ActiveSource::Plugin(ps) = active_source
+        {
             ps.loading = true;
             ps.error = None;
+            if !append {
+                ps.remote_search_query = query;
+            }
         } else {
             *active_source = ActiveSource::Plugin(Box::new(PluginSourceView {
                 plugin_id: pid,
@@ -198,6 +217,8 @@ impl PluginController {
                 auth_hint: None,
                 loading: true,
                 error: None,
+                has_loaded: false,
+                stale_listing: false,
                 remote_search_query: query,
             }));
         }
@@ -564,6 +585,7 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = self.cancel_requests_for(ctx.active_source, pid, sid);
+        self.browse.evict_last_seen(pid, sid);
         if matches!(
             &*ctx.active_source,
             ActiveSource::Plugin(ps)

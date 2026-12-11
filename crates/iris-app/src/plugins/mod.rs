@@ -60,8 +60,9 @@ pub use ports::{
 };
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
-    SOURCE_TIMEOUT, SourceErrorKind, StreamReply, find_plugin_playlist_index, remote_search_query,
-    resolve_playlist_current, should_record_progress, should_suppress_playback_error_toast,
+    SOURCE_TIMEOUT, SourceErrorKind, SourceHealth, StreamReply, find_plugin_playlist_index,
+    remote_search_query, resolve_playlist_current, should_record_progress,
+    should_suppress_playback_error_toast,
 };
 pub use thumbnails::{
     MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch, ThumbKey,
@@ -834,21 +835,44 @@ impl PluginController {
         out
     }
 
+    pub fn source_health(&self, plugin_id: &str, source_id: &str) -> Option<SourceHealth> {
+        self.browse.source_health(plugin_id, source_id)
+    }
+
     pub fn reconcile_active_source(
         &mut self,
         active_source: &mut ActiveSource,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        let ActiveSource::Plugin(ps) = active_source else {
-            return out;
-        };
-        let still_active = self
+        // Prune cached last-seen listings / health for sources that no longer exist.
+        let live_sources: Vec<(String, String, String)> = self
             .window
             .media_sources()
             .into_iter()
-            .any(|(pid, _, src)| pid == ps.plugin_id && src.id == ps.source_id);
-        if !still_active {
+            .map(|(pid, _, src)| (pid.to_owned(), src.id.clone(), src.name.clone()))
+            .collect();
+        self.browse.retain_live_sources(|pid, sid| {
+            live_sources
+                .iter()
+                .any(|(live_pid, live_sid, _)| live_pid == pid && live_sid == sid)
+        });
+        let ActiveSource::Plugin(ps) = active_source else {
+            return out;
+        };
+        if let Some((_, _, fresh_name)) = live_sources
+            .iter()
+            .find(|(pid, sid, _)| pid == &ps.plugin_id && sid == &ps.source_id)
+        {
+            if ps.source_name != *fresh_name {
+                if ps.folder_id.is_none() || ps.folder_id.as_deref() == Some("/") {
+                    ps.title = fresh_name.clone();
+                }
+                ps.source_name = fresh_name.clone();
+                out.domain.catalog_changed = true;
+            }
+        } else {
             let (pid, sid) = (ps.plugin_id.clone(), ps.source_id.clone());
+            self.browse.evict_last_seen(Some(&pid), Some(&sid));
             out.merge(self.cancel_requests_for(active_source, Some(&pid), Some(&sid)));
             *active_source = ActiveSource::Local;
             out.domain.catalog_changed = true;

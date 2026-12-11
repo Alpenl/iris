@@ -10,7 +10,10 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
 use iris_api::v2::source::EntryActionSpec;
-use iris_app::{ActiveSource, DirRow, PluginSourceView, UiLocale};
+use iris_app::sidebar_pages::{
+    SourceErrorRecovery, classify_source_error, is_standalone_location_source,
+};
+use iris_app::{ActiveSource, DirRow, PluginSourceView, SourceHealth, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
@@ -26,7 +29,7 @@ use super::super::kit::list_row::{
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, bordered_button, button, compact_icon_button,
-    ellipsis_text, hstack, icon, section_label, tip, vstack,
+    ellipsis_text, hbetween, hstack, icon, section_label, tip, vstack,
 };
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
@@ -176,10 +179,14 @@ fn source_banner(
         .sidebar_panels()
         .iter()
         .any(|(p, _)| *p == ps.plugin_id);
-    let sources: Vec<(String, String)> = m
-        .plugins()
-        .media_sources()
-        .into_iter()
+    let all_sources = m.plugins().media_sources();
+    let active_desc = all_sources
+        .iter()
+        .find(|(p, _, d)| *p == ps.plugin_id && d.id == ps.source_id)
+        .map(|(_, _, d)| *d);
+    let standalone = active_desc.is_some_and(is_standalone_location_source);
+    let sources: Vec<(String, String)> = all_sources
+        .iter()
         .filter(|(p, _, _)| *p == ps.plugin_id)
         .map(|(_, _, d)| {
             (
@@ -188,11 +195,8 @@ fn source_banner(
             )
         })
         .collect();
-    let configurable = m
-        .plugins()
-        .media_sources()
-        .into_iter()
-        .any(|(p, _, d)| p == ps.plugin_id && d.id == ps.source_id && d.configurable);
+    let configurable = active_desc.is_some_and(|d| d.configurable);
+    let removable = active_desc.is_some_and(|d| d.removable);
 
     let visible_crumbs: Vec<(usize, Option<String>, String)> = ps
         .breadcrumbs
@@ -237,8 +241,13 @@ fn source_banner(
         let pid = ps.plugin_id.clone();
         let sid = ps.source_id.clone();
         let at_root = visible_crumbs.is_empty();
+        let root_label = if standalone {
+            ps.source_name.clone()
+        } else {
+            ps.plugin_name.clone()
+        };
         crumbs = crumbs.child(
-            crumb("src-crumb-plugin".into(), ps.plugin_name.clone())
+            crumb("src-crumb-plugin".into(), root_label)
                 .when(at_root, |d| d.text_color(t.text))
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.clear_search_on_navigation();
@@ -271,35 +280,120 @@ fn source_banner(
         }
     }
 
-    let mut tools = hstack(2.).flex_none();
-    if configurable {
+    let mut tools = hstack(4.).flex_none();
+    if standalone {
+        let (dot_col, status_label) = if ps.loading {
+            (t.accent, loc.pick("连接中…", "Connecting…"))
+        } else if let Some(err) = ps.error.as_deref() {
+            let lbl = match classify_source_error(err, configurable) {
+                SourceErrorRecovery::UpdateCredentials => loc.pick("认证失败", "Auth Failed"),
+                _ => loc.pick("连不上", "Offline"),
+            };
+            (t.danger, lbl)
+        } else if ps.has_loaded
+            || m.plugins().source_health(&ps.plugin_id, &ps.source_id)
+                == Some(SourceHealth::Connected)
+        {
+            (
+                super::super::plugin_ui::connected_green(t),
+                loc.pick("已连接", "Connected"),
+            )
+        } else {
+            (t.text_faint, loc.pick("未连接", "Idle"))
+        };
+        tools = tools.child(
+            hstack(4.)
+                .id("src-conn-status")
+                .flex_none()
+                .tooltip(tip(status_label, None))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_col))
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(t.text_xs)
+                        .text_color(if ps.error.is_some() {
+                            t.danger
+                        } else {
+                            t.text_dim
+                        })
+                        .child(status_label),
+                ),
+        );
         let pid = ps.plugin_id.clone();
         let sid = ps.source_id.clone();
-        tools = tools.child(
-            compact_icon_button("src-cfg-active", Icon::Sliders, false, false, t)
-                .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.manage_plugin_source(
-                        &pid,
-                        &sid,
-                        iris_api::SourceManageAction::Configure,
-                        w,
-                        cx,
-                    );
-                })),
+        let sname = ps.source_name.clone();
+        let menu_open = matches!(
+            m.overlays.context_menu.as_ref().map(|cm| &cm.target),
+            Some(ContextTarget::PluginSource {
+                plugin_id,
+                source_id,
+                ..
+            }) if plugin_id == &ps.plugin_id && source_id == &ps.source_id
         );
-    }
-    if has_panel {
-        let pid = ps.plugin_id.clone();
         tools = tools.child(
-            compact_icon_button("src-plugin-settings", Icon::Settings, false, false, t)
-                .tooltip(tip(loc.pick("插件设置", "Plugin Settings"), None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
-                })),
+            compact_icon_button("src-more-menu", Icon::More, menu_open, false, t)
+                .tooltip(tip(
+                    loc.pick("更多操作（编辑 / 移除）", "More (Edit / Remove)"),
+                    None,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                        let same = matches!(
+                            this.overlays.context_menu.as_ref().map(|cm| &cm.target),
+                            Some(ContextTarget::PluginSource {
+                                plugin_id,
+                                source_id,
+                                ..
+                            }) if plugin_id == &pid && source_id == &sid
+                        );
+                        if same {
+                            this.overlays.context_menu = None;
+                            this.overlays.context_menu_index = None;
+                        } else {
+                            this.overlays.open_context_menu(ContextMenu {
+                                pos: ev.position,
+                                target: ContextTarget::PluginSource {
+                                    plugin_id: pid.clone(),
+                                    source_id: sid.clone(),
+                                    source_name: sname.clone(),
+                                    configurable,
+                                    removable,
+                                },
+                            });
+                        }
+                        this.reconcile_input_focus(w, cx);
+                        cx.stop_propagation();
+                        this.notify_ui(cx);
+                    }),
+                ),
         );
+    } else {
+        if configurable {
+            let pid = ps.plugin_id.clone();
+            let sid = ps.source_id.clone();
+            let sname = ps.source_name.clone();
+            tools = tools.child(
+                compact_icon_button("src-cfg-active", Icon::Sliders, false, false, t)
+                    .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.open_inline_source_edit(&pid, &sid, &sname, None, w, cx);
+                    })),
+            );
+        }
+        if has_panel {
+            let pid = ps.plugin_id.clone();
+            tools = tools.child(
+                compact_icon_button("src-plugin-settings", Icon::Settings, false, false, t)
+                    .tooltip(tip(loc.pick("插件设置", "Plugin Settings"), None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
+                    })),
+            );
+        }
     }
     let crumb_row = div()
         .w_full()
@@ -352,9 +446,16 @@ fn source_banner(
                 .into_any_element(),
         )
     } else if ps.supports_search {
-        let hint = match loc {
-            UiLocale::ZhHans => format!("搜索{}", ps.plugin_name),
-            UiLocale::En => format!("Search {}", ps.plugin_name),
+        let hint = if standalone {
+            match loc {
+                UiLocale::ZhHans => format!("在 {} 里搜索（当前文件夹）", ps.source_name),
+                UiLocale::En => format!("Search in {} (this folder)", ps.source_name),
+            }
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("搜索{}", ps.plugin_name),
+                UiLocale::En => format!("Search {}", ps.plugin_name),
+            }
         };
         Some(
             div()
@@ -390,7 +491,7 @@ fn source_banner(
 
     let dropdown_open = m.catalog_ui.source_tab_dropdown_open;
     let collapse_tabs = should_collapse_source_tabs(sources.len(), sidebar_w);
-    let tab_row = (sources.len() > 1).then(|| {
+    let tab_row = (!standalone && sources.len() > 1).then(|| {
         if collapse_tabs {
             let active_label = sources
                 .iter()
@@ -547,9 +648,162 @@ fn source_banner(
                     .child(loc.pick("正在加载远程目录…", "Loading remote folder…")),
             )
         })
-        .when_some(ps.error.clone(), |d, err| {
-            d.child(div().text_size(t.text_sm).text_color(t.danger).child(err))
-        })
+}
+
+/// Inline recovery card rendered above dimmed last-seen rows when loading a remote source fails.
+fn source_error_recovery_card(
+    model: &Entity<WindowShell>,
+    ps: &PluginSourceView,
+    err: &str,
+    configurable: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Div {
+    let recovery = classify_source_error(err, configurable);
+    let title = match loc {
+        UiLocale::ZhHans => format!("连不上{}", ps.source_name),
+        UiLocale::En => format!("Couldn't reach {}", ps.source_name),
+    };
+    let pid_retry = ps.plugin_id.clone();
+    let sid_retry = ps.source_id.clone();
+    let pid_edit = ps.plugin_id.clone();
+    let sid_edit = ps.source_id.clone();
+    let sname_edit = ps.source_name.clone();
+
+    let mut actions = div().w_full().flex().flex_wrap().items_center().gap(px(6.));
+    match recovery {
+        SourceErrorRecovery::UpdateCredentials => {
+            actions = actions
+                .child(
+                    button(
+                        "src-err-update-pwd",
+                        loc.pick("更新密码", "Update Password"),
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.open_inline_source_edit(
+                            &pid_edit,
+                            &sid_edit,
+                            &sname_edit,
+                            Some("secret"),
+                            w,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    button(
+                        "src-err-retry",
+                        loc.pick("重试", "Retry"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.refresh_plugin_source(&pid_retry, &sid_retry, cx);
+                    })),
+                );
+        }
+        SourceErrorRecovery::EditSettings => {
+            actions = actions
+                .child(
+                    button(
+                        "src-err-retry",
+                        loc.pick("重试", "Retry"),
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.refresh_plugin_source(&pid_retry, &sid_retry, cx);
+                    })),
+                )
+                .child(
+                    button(
+                        "src-err-edit",
+                        loc.pick("编辑设置", "Edit Settings"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.open_inline_source_edit(
+                            &pid_edit,
+                            &sid_edit,
+                            &sname_edit,
+                            None,
+                            w,
+                            cx,
+                        );
+                    })),
+                );
+        }
+        SourceErrorRecovery::Retry => {
+            actions = actions.child(
+                button(
+                    "src-err-retry",
+                    loc.pick("重试", "Retry"),
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.refresh_plugin_source(&pid_retry, &sid_retry, cx);
+                })),
+            );
+            if configurable {
+                actions = actions.child(
+                    button(
+                        "src-err-edit",
+                        loc.pick("编辑", "Edit"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.open_inline_source_edit(
+                            &pid_edit,
+                            &sid_edit,
+                            &sname_edit,
+                            None,
+                            w,
+                            cx,
+                        );
+                    })),
+                );
+            }
+        }
+    }
+
+    div().w_full().flex_none().px(px(10.)).pt(px(8.)).child(
+        vstack(8.)
+            .w_full()
+            .p(px(10.))
+            .rounded(t.radius_md)
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.danger)
+            .child(
+                hstack(6.)
+                    .w_full()
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(t.danger))
+                    .child(
+                        ellipsis_text(title)
+                            .flex_1()
+                            .text_size(t.text_sm)
+                            .text_color(t.text),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_muted)
+                    .child(err.to_owned()),
+            )
+            .child(actions),
+    )
 }
 
 /// Stands in for the tab content of a source that needs signing in: plugin name and a
@@ -1222,8 +1476,24 @@ pub(super) fn render_sidebar_files(
         }
         _ => None,
     };
-    let filters = should_show_filter_chips(tab_counts, filter, has_source_context)
-        .then(|| filter_chips(model, filter, tab_counts, loc, t, cx));
+    let error_card = if login.is_none() {
+        match m.catalog().active_source() {
+            ActiveSource::Plugin(ps) if !ps.loading => ps.error.as_deref().map(|err| {
+                let configurable =
+                    m.plugins().media_sources().into_iter().any(|(p, _, d)| {
+                        p == ps.plugin_id && d.id == ps.source_id && d.configurable
+                    });
+                source_error_recovery_card(model, ps, err, configurable, loc, t)
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let dimmed_last_seen = error_card.is_some() && row_count > 0;
+    let filters = (error_card.is_none()
+        && should_show_filter_chips(tab_counts, filter, has_source_context))
+    .then(|| filter_chips(model, filter, tab_counts, loc, t, cx));
 
     let dragging_scroll = m
         .chrome
@@ -1348,7 +1618,7 @@ pub(super) fn render_sidebar_files(
     .track_scroll(dir_scroll)
     .size_full();
 
-    let empty_view = (row_count == 0).then(|| {
+    let empty_view = (row_count == 0 && error_card.is_none()).then(|| {
         let has_search = !m.catalog().search_query().trim().is_empty();
         let make_reset_btn = |label: &'static str| {
             bordered_button("dir-empty-reset", label, false, t)
@@ -1623,15 +1893,43 @@ pub(super) fn render_sidebar_files(
         .children(banner)
         .map(|d| match login {
             Some(card) => d.child(card),
-            None => d.children(filters).child(
-                div()
-                    .relative()
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .children(empty_view)
-                    .when(row_count > 0, |d| d.child(list).children(scrollbar)),
-            ),
+            None => d
+                .children(error_card)
+                .when(dimmed_last_seen, |d| {
+                    d.child(
+                        hbetween(6.)
+                            .w_full()
+                            .flex_none()
+                            .px(px(10.))
+                            .pt(px(10.))
+                            .pb(px(4.))
+                            .child(section_label(loc.pick("上次看到的内容", "Last Seen"), t))
+                            .child(
+                                div()
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_faint)
+                                    .child(loc.pick("离线", "Offline")),
+                            ),
+                    )
+                })
+                .children(filters)
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .children(empty_view)
+                        .when(row_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .size_full()
+                                    .when(dimmed_last_seen, |inner| inner.opacity(0.45))
+                                    .child(list),
+                            )
+                            .children(scrollbar)
+                        }),
+                ),
         })
 }
 

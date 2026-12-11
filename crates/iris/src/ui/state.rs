@@ -234,6 +234,19 @@ pub(in crate::ui) struct AutoLoadMoreKey {
     pub(in crate::ui) next_page: String,
 }
 
+/// Context for a plugin form modal rendered inline inside the 浏览 sidebar
+/// (e.g. `首页 / 添加位置 / WebDAV` or editing a configured WebDAV server).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct InlinePluginForm {
+    pub(in crate::ui) plugin_id: String,
+    /// Existing location `(source_id, display_name)` when editing, or `None` when adding.
+    pub(in crate::ui) editing_source: Option<(String, String)>,
+    /// Short breadcrumb leaf label when adding a location (e.g. `"WebDAV"`).
+    pub(in crate::ui) add_label: String,
+    /// Optional input field id to focus as soon as the plugin modal arrives (e.g. `"secret"`).
+    pub(in crate::ui) focus_field: Option<String>,
+}
+
 /// Which view the 浏览 (browse) sidebar page shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) enum BrowsePage {
@@ -244,6 +257,8 @@ pub(in crate::ui) enum BrowsePage {
     Location,
     /// A plugin's sidebar panel (its 设置 page when it also has sources).
     PluginPanel(String),
+    /// An inline add/edit location form backed by a plugin's declarative modal.
+    InlineForm,
 }
 
 /// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
@@ -265,6 +280,8 @@ pub(in crate::ui) struct CatalogUiState {
     /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
     pub(in crate::ui) browse_page: BrowsePage,
     pub(in crate::ui) browse_page_gen: u64,
+    /// Active or pending inline sidebar form backed by a plugin's declarative modal.
+    pub(in crate::ui) inline_form: Option<InlinePluginForm>,
     /// Exclusive-preset plugin whose location was last pulled in, and the
     /// `dir_generation` right after; stops a failing browse from retrying each frame.
     pub(in crate::ui) exclusive_pull: Option<(String, u64)>,

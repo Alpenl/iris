@@ -74,6 +74,9 @@ pub(super) struct Transaction {
     new_key: Option<String>,
     old_key: Option<String>,
     modal: Option<String>,
+    saved_id: Option<String>,
+    probe_items: Option<usize>,
+    open_after_save: bool,
 }
 impl Transaction {
     fn cleanup(key: Option<String>, host: &mut impl Host) {
@@ -96,7 +99,7 @@ impl WebDav {
         if self.config_owner.is_some() {
             return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }
-        let mut validated = match modal::validate_modal_submit(
+        let validated = match modal::validate_modal_submit(
             &self.servers,
             modal,
             state.editing.as_deref(),
@@ -105,7 +108,45 @@ impl WebDav {
             Ok(value) => value,
             Err(e) => return modal::toast(e),
         };
+        self.commit_validated_config(window, state, modal, validated, None, false, host)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_validated_config(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        modal: &str,
+        mut validated: modal::ValidatedServer,
+        probe_items: Option<usize>,
+        open_after_save: bool,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        if self.config_owner.is_some() {
+            return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
+        }
         let mut servers = self.servers.clone();
+        let existing = servers.iter().find(|c| c.id == validated.conn.id);
+        if modal == modal::ADD_MODAL_ID {
+            if servers.len() >= 32 {
+                return modal::toast("最多只能添加 32 个 WebDAV 位置。先移除不用的再添加。");
+            }
+            if existing.is_some() {
+                validated.conn.id =
+                    modal::allocate_id(&servers, &validated.conn.name, &validated.conn.endpoint);
+            }
+        } else if modal == modal::EDIT_MODAL_ID {
+            let Some(old) = existing else {
+                return modal::toast("这个位置已经被移除了。需要的话重新添加一次。");
+            };
+            if validated.secret.is_none()
+                && validated.conn.auth != WebDavAuth::None
+                && (old.auth != validated.conn.auth
+                    || Some(secret_key(old)) != validated.conn.credential_key)
+            {
+                return modal::toast("这个位置的凭据刚在另一个窗口改过。请重新打开编辑后再保存。");
+            }
+        }
+        let saved_id = validated.conn.id.clone();
         let old = servers.iter().find(|c| c.id == validated.conn.id);
         let old_key = old.filter(|c| c.auth != WebDavAuth::None).map(secret_key);
         let mut new_key = None;
@@ -160,6 +201,9 @@ impl WebDav {
                     new_key,
                     old_key,
                     modal: Some(modal.into()),
+                    saved_id: Some(saved_id),
+                    probe_items,
+                    open_after_save,
                 });
                 Vec::new()
             }
@@ -211,6 +255,9 @@ impl WebDav {
                     new_key: None,
                     old_key,
                     modal: None,
+                    saved_id: None,
+                    probe_items: None,
+                    open_after_save: false,
                 });
                 Vec::new()
             }
@@ -273,6 +320,7 @@ impl WebDav {
             Phase::State => {
                 self.servers = tx.servers;
                 state.cache = None;
+                state.last_probe = None;
                 if state
                     .editing
                     .as_deref()
@@ -282,6 +330,7 @@ impl WebDav {
                 }
                 for win in self.windows.values_mut() {
                     win.cache = None;
+                    win.last_probe = None;
                     if win
                         .editing
                         .as_deref()
@@ -298,9 +347,22 @@ impl WebDav {
                     if id == modal::EDIT_MODAL_ID {
                         state.editing = None;
                     }
+                    state.last_probe = None;
                     commands.push(ui::close_modal(Some(id)));
                 }
-                commands.extend(modal::toast("已保存 WebDAV 位置"));
+                if tx.open_after_save
+                    && let Some(source_id) = tx.saved_id
+                {
+                    commands.push(HostCommand::OpenSourceFolder {
+                        source_id,
+                        folder_id: None,
+                    });
+                }
+                let msg = match tx.probe_items {
+                    Some(count) => format!("已连通 · {count} 项，已保存 WebDAV 位置"),
+                    None => "已保存 WebDAV 位置".into(),
+                };
+                commands.extend(modal::toast(msg));
                 Ok(commands)
             }
         }
