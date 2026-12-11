@@ -422,6 +422,26 @@ impl<S> AppModel<S> {
         self.catalog.cycle_sidebar_mode()
     }
 
+    /// True when media is currently loaded or loading in this window.
+    pub fn has_active_media(&self) -> bool
+    where
+        S: SessionPort,
+    {
+        self.playback.pending_path().is_some()
+            || self.playback.session().current().is_some()
+            || self.playback.session().current_media_uri().is_some()
+    }
+
+    /// Applies the default sidebar page rule when opening the sidebar without an explicit
+    /// user or preset page choice: `Playlist` when media is loaded/loading, else `Browse`.
+    pub fn apply_default_sidebar_mode_on_open(&mut self) -> SidebarMode
+    where
+        S: SessionPort,
+    {
+        let has_media = self.has_active_media();
+        self.catalog.apply_default_sidebar_mode_on_open(has_media)
+    }
+
     pub fn set_auto_update_mode(
         &mut self,
         mode: AutoUpdateMode,

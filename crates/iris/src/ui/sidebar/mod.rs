@@ -13,6 +13,10 @@ pub(in crate::ui) use entries::{
     can_merge_entries_into_controls_header, sidebar_bottom_entries_pinned,
     sidebar_entries_bar_height,
 };
+pub(in crate::ui) use playlist::{
+    PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
+    step_playlist_focus,
+};
 
 use gpui::{
     App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -92,6 +96,7 @@ fn files_action_bar(
     model: &Entity<WindowShell>,
     window: &Window,
     hide_dividers: bool,
+    compact_header: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<Div> {
@@ -100,8 +105,9 @@ fn files_action_bar(
     let is_local = m.catalog().active_source().is_local();
     let search_open = m.text_inputs.search_open;
     let show_home_crumb = m.app.exclusive_sidebar_plugin().is_none();
+    let metrics = sidebar_chrome_metrics(compact_header);
 
-    let bar_h = f32::from(t.control_h_sm) + 8.;
+    let bar_h = f32::from(t.control_h_sm) + metrics.files_bar_extra_h;
     if search_open {
         let remote_searchable = matches!(
             m.catalog().active_source(),
@@ -118,7 +124,7 @@ fn files_action_bar(
                 .min_h(px(bar_h))
                 .flex_none()
                 .px(px(6.))
-                .py(px(3.))
+                .py(px(metrics.files_bar_pad_y))
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -199,7 +205,7 @@ fn files_action_bar(
             .flex_none()
             .pl(px(6.))
             .pr(px(6.))
-            .py(px(3.))
+            .py(px(metrics.files_bar_pad_y))
             .flex()
             .items_center()
             .justify_between()
@@ -381,19 +387,55 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
 const PAGE_SWITCH_H: f32 = 32.;
 const PAGE_SWITCH_MARGIN: f32 = 10.;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct SidebarChromeMetrics {
+    pub(in crate::ui) page_switch_h: f32,
+    pub(in crate::ui) page_switch_margin_x: f32,
+    pub(in crate::ui) page_switch_margin_y: f32,
+    pub(in crate::ui) files_bar_pad_y: f32,
+    pub(in crate::ui) files_bar_extra_h: f32,
+    pub(in crate::ui) home_row_h: f32,
+}
+
+/// Computes responsive sidebar chrome heights/margins for normal vs compact (`vp_h < 480`) windows.
+pub(in crate::ui) fn sidebar_chrome_metrics(compact_header: bool) -> SidebarChromeMetrics {
+    if compact_header {
+        SidebarChromeMetrics {
+            page_switch_h: 26.,
+            page_switch_margin_x: 8.,
+            page_switch_margin_y: 6.,
+            files_bar_pad_y: 1.,
+            files_bar_extra_h: 2.,
+            home_row_h: 28.,
+        }
+    } else {
+        SidebarChromeMetrics {
+            page_switch_h: PAGE_SWITCH_H,
+            page_switch_margin_x: PAGE_SWITCH_MARGIN,
+            page_switch_margin_y: PAGE_SWITCH_MARGIN,
+            files_bar_pad_y: 3.,
+            files_bar_extra_h: 8.,
+            home_row_h: 32.,
+        }
+    }
+}
+
 /// The two-page switch at the top of the sidebar.
 fn page_switch(
     model: &Entity<WindowShell>,
     mode: SidebarMode,
     queue_len: usize,
+    compact_header: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> Div {
+    let metrics = sidebar_chrome_metrics(compact_header);
     let pages = [SidebarMode::Playlist, SidebarMode::Browse];
     div()
         .flex_none()
-        .m(px(PAGE_SWITCH_MARGIN))
-        .h(px(PAGE_SWITCH_H))
+        .mx(px(metrics.page_switch_margin_x))
+        .my(px(metrics.page_switch_margin_y))
+        .h(px(metrics.page_switch_h))
         .p(px(2.))
         .flex()
         .items_center()
@@ -435,6 +477,7 @@ fn page_switch(
                 .on_click(model_listener(model, move |this, _, w, cx| {
                     this.catalog_ui.hovered_queue_row = None;
                     this.catalog_ui.hovered_recent_row = None;
+                    this.catalog_ui.source_tab_dropdown_open = false;
                     this.plugin_ui.active_slider_drag = None;
                     if target == SidebarMode::Browse && this.app.sidebar_mode() == target {
                         // Clicking 浏览 again goes back to its root.
@@ -498,6 +541,7 @@ impl WindowShell {
         self.catalog_ui.browse_page = page;
         self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         self.catalog_ui.hovered_recent_row = None;
+        self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(SidebarMode::Browse);
         self.sync_view_timer(cx);
@@ -508,6 +552,7 @@ impl WindowShell {
 pub(in crate::ui) fn render_sidebar(
     model: &Entity<WindowShell>,
     floating: bool,
+    bottom_drawer: bool,
     window: &Window,
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
@@ -519,16 +564,23 @@ pub(in crate::ui) fn render_sidebar(
     let entries_pos = resolve_sidebar_entries_position(shell);
     let mode = m.app.sidebar_mode();
     let vw = f32::from(window.viewport_size().width);
-    let width = m.effective_sidebar_width_for(vw, floating);
+    let vh = f32::from(window.viewport_size().height);
+    let compact_header = iris_app::sidebar_compact_height_at(vh);
+    let width = if bottom_drawer {
+        vw
+    } else {
+        m.effective_sidebar_width_for(vw, floating)
+    };
     let side = m.settings().directory_side;
     let queue_len = m.catalog().queue().len();
-    // A drawer in a window (not fullscreen) still sits under the window controls.
-    let needs_controls_header = sidebar_needs_window_controls_header(
-        platform::IS_MACOS,
-        m.windowed_titlebar_hidden(),
-        m.is_fullscreen(),
-        side,
-    );
+    // A side drawer in a window (not fullscreen, not bottom drawer) still sits under window controls.
+    let needs_controls_header = !bottom_drawer
+        && sidebar_needs_window_controls_header(
+            platform::IS_MACOS,
+            m.windowed_titlebar_hidden(),
+            m.is_fullscreen(),
+            side,
+        );
     let merge_entries_into_crown = can_merge_entries_into_controls_header(
         platform::IS_MACOS,
         shell,
@@ -537,6 +589,17 @@ pub(in crate::ui) fn render_sidebar(
         f32::from(t.control_h_sm),
         f32::from(t.control_h_md),
     );
+    let drawer_handle = bottom_drawer.then(|| {
+        div()
+            .w_full()
+            .flex_none()
+            .pt(px(6.))
+            .pb(px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().w(px(32.)).h(px(4.)).rounded_full().bg(t.line_strong))
+    });
     let controls_header_spacer = if merge_entries_into_crown {
         Some(render_minimal_controls_crown(model, width, window, cx))
     } else if needs_controls_header {
@@ -568,9 +631,9 @@ pub(in crate::ui) fn render_sidebar(
         None
     };
 
-    let mode_strip = page_switch(model, mode, queue_len, loc, t);
+    let mode_strip = page_switch(model, mode, queue_len, compact_header, loc, t);
 
-    let scrollbar_right_inset = if !floating && side == Side::Left {
+    let scrollbar_right_inset = if !floating && !bottom_drawer && side == Side::Left {
         SIDEBAR_RESIZE_HANDLE_W
     } else {
         0.
@@ -610,7 +673,7 @@ pub(in crate::ui) fn render_sidebar(
     }
     let mode_actions = match (mode, &browse_page) {
         (SidebarMode::Browse, BrowsePage::Location) if m.catalog().active_source().is_local() => {
-            files_action_bar(model, window, hide_dividers, t, cx)
+            files_action_bar(model, window, hide_dividers, compact_header, t, cx)
         }
         _ => None,
     };
@@ -653,17 +716,24 @@ pub(in crate::ui) fn render_sidebar(
 
     let body = match (mode, browse_page) {
         (SidebarMode::Playlist, _) => {
-            playlist::render_playlist_page(model, scrollbar_right_inset, window, cx)
+            playlist::render_playlist_page(model, scrollbar_right_inset, compact_header, window, cx)
                 .into_any_element()
         }
         (SidebarMode::Browse, BrowsePage::Home) => {
-            sources::render_browse_home(model, cx).into_any_element()
+            sources::render_browse_home(model, compact_header, cx).into_any_element()
         }
-        (SidebarMode::Browse, BrowsePage::Location) => {
-            files::render_sidebar_files(model, scrollbar_right_inset, window, cx).into_any_element()
-        }
+        (SidebarMode::Browse, BrowsePage::Location) => files::render_sidebar_files(
+            model,
+            scrollbar_right_inset,
+            compact_header,
+            width,
+            window,
+            cx,
+        )
+        .into_any_element(),
         (SidebarMode::Browse, BrowsePage::PluginPanel(pid)) => {
-            sources::render_plugin_panel_page(model, &pid, window, cx).into_any_element()
+            sources::render_plugin_panel_page(model, &pid, compact_header, window, cx)
+                .into_any_element()
         }
     };
 
@@ -678,26 +748,37 @@ pub(in crate::ui) fn render_sidebar(
     div()
         .id("sidebar")
         .relative()
-        .w(px(width))
+        .when(bottom_drawer, |d| d.w_full().rounded_t(t.radius_lg))
+        .when(!bottom_drawer, |d| d.w(px(width)))
         .h_full()
         .flex_none()
         .flex()
         .flex_col()
-        .bg(if floating { t.overlay } else { t.sidebar_bg })
-        .when(!hide_dividers && side == Side::Left, |d| {
-            d.border_r_1().border_color(t.line)
+        .bg(if floating || bottom_drawer {
+            t.overlay
+        } else {
+            t.sidebar_bg
         })
-        .when(!hide_dividers && side == Side::Right, |d| {
-            d.border_l_1().border_color(t.line)
+        .when(!hide_dividers && bottom_drawer, |d| {
+            d.border_t_1().border_color(t.line)
         })
+        .when(
+            !hide_dividers && !bottom_drawer && side == Side::Left,
+            |d| d.border_r_1().border_color(t.line),
+        )
+        .when(
+            !hide_dividers && !bottom_drawer && side == Side::Right,
+            |d| d.border_l_1().border_color(t.line),
+        )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(drawer_handle)
         .children(controls_header_spacer)
         .children(top_entries)
         .child(mode_strip)
         .children(mode_actions)
         .child(body)
         .children(bottom_entries)
-        .when(!floating, |d| {
+        .when(!floating && !bottom_drawer, |d| {
             let handle = div()
                 .id("sidebar-resize-handle")
                 .group("sidebar-resize")
@@ -797,5 +878,17 @@ mod tests {
             false,
             Side::Right
         ));
+    }
+
+    #[test]
+    fn compact_sidebar_chrome_metrics_tighten_header_for_short_windows() {
+        let normal = super::sidebar_chrome_metrics(false);
+        let compact = super::sidebar_chrome_metrics(true);
+        assert_eq!(normal.page_switch_h, 32.);
+        assert_eq!(compact.page_switch_h, 26.);
+        assert_eq!(normal.home_row_h, 32.);
+        assert_eq!(compact.home_row_h, 28.);
+        assert!(compact.page_switch_margin_y < normal.page_switch_margin_y);
+        assert!(compact.files_bar_extra_h < normal.files_bar_extra_h);
     }
 }

@@ -9,6 +9,10 @@ use iris_core::catalog::SidebarMode;
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
 use super::kit::text_field::TextFieldKind;
+use super::sidebar::{
+    PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
+    step_playlist_focus,
+};
 use super::state::{BrowsePage, BuiltinDialog, ScrollbarDrag, ScrollbarTarget, settings_keys};
 
 /// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
@@ -485,6 +489,14 @@ impl WindowShell {
             }
     }
 
+    /// True when keyboard focus is active on a Playlist page displaying a 6-column episode grid,
+    /// allowing `Left`/`Right` to move horizontally across grid cells without seeking video.
+    pub(in crate::ui) fn sidebar_grid_nav_active(&self) -> bool {
+        self.sidebar_kb_nav_active()
+            && self.app.sidebar_mode() == SidebarMode::Playlist
+            && self.app.playlist_page().number_grid
+    }
+
     pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
         self.catalog_ui.sidebar_kb_active = true;
         self.sync_sidebar_kb_cursor();
@@ -510,19 +522,11 @@ impl WindowShell {
                 }
             }
             SidebarMode::Playlist => {
-                let len = self.catalog().queue().len();
-                if len == 0 {
-                    self.catalog_ui.queue_focus_index = None;
-                } else {
-                    let cur = self.playback_view().current_media_uri();
-                    let cur_ix = cur
-                        .as_ref()
-                        .and_then(|u| self.catalog().queue().position_of(u));
-                    let ix = cur_ix
-                        .or_else(|| ListCursor::clamp(self.catalog_ui.queue_focus_index, len))
-                        .unwrap_or(0);
-                    self.catalog_ui.queue_focus_index = Some(ix);
-                    self.scroll_playlist_to_queue_item(ix, ScrollStrategy::Center);
+                let page = self.app.playlist_page();
+                let next = initial_playlist_focus(&page, self.catalog_ui.playlist_focus);
+                self.catalog_ui.playlist_focus = next;
+                if let Some(target) = next {
+                    self.scroll_playlist_to_target(target, ScrollStrategy::Center);
                 }
             }
         }
@@ -536,6 +540,7 @@ impl WindowShell {
     ) {
         self.catalog_ui.hovered_queue_row = None;
         self.catalog_ui.hovered_recent_row = None;
+        self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(target_mode);
         self.sync_sidebar_kb_cursor();
@@ -576,21 +581,20 @@ impl WindowShell {
         true
     }
 
-    fn move_queue_focus(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.catalog().queue().len();
-        let Some(next) = ListCursor::move_by(self.catalog_ui.queue_focus_index, delta, len) else {
-            self.catalog_ui.queue_focus_index = None;
+    fn move_playlist_focus(&mut self, nav_key: PlaylistNavKey, cx: &mut Context<Self>) {
+        let page = self.app.playlist_page();
+        let Some(next) = step_playlist_focus(&page, self.catalog_ui.playlist_focus, nav_key) else {
+            self.catalog_ui.playlist_focus = None;
             return;
         };
-        self.catalog_ui.queue_focus_index = Some(next);
-        let strategy = if next == 0 {
-            ScrollStrategy::Top
-        } else if next + 1 == len || delta > 0 {
-            ScrollStrategy::Bottom
-        } else {
-            ScrollStrategy::Top
+        self.catalog_ui.playlist_focus = Some(next);
+        let strategy = match nav_key {
+            PlaylistNavKey::Home | PlaylistNavKey::Up | PlaylistNavKey::Left => ScrollStrategy::Top,
+            PlaylistNavKey::End | PlaylistNavKey::Down | PlaylistNavKey::Right => {
+                ScrollStrategy::Bottom
+            }
         };
-        self.scroll_playlist_to_queue_item(next, strategy);
+        self.scroll_playlist_to_target(next, strategy);
         self.notify_ui(cx);
     }
 
@@ -656,46 +660,60 @@ impl WindowShell {
             }
             SidebarMode::Browse => false,
             SidebarMode::Playlist => {
-                let len = self.catalog().queue().len();
+                let page = self.app.playlist_page();
                 match key {
                     "up" => {
-                        self.move_queue_focus(-1, cx);
+                        self.move_playlist_focus(PlaylistNavKey::Up, cx);
                         true
                     }
                     "down" => {
-                        self.move_queue_focus(1, cx);
+                        self.move_playlist_focus(PlaylistNavKey::Down, cx);
                         true
                     }
-                    "home" | "end" => {
-                        if let Some(next) = ListCursor::edge(key == "end", len) {
-                            self.catalog_ui.queue_focus_index = Some(next);
-                            self.scroll_playlist_to_queue_item(
-                                next,
-                                if key == "end" {
-                                    ScrollStrategy::Bottom
-                                } else {
-                                    ScrollStrategy::Top
-                                },
-                            );
-                            self.notify_ui(cx);
-                        }
+                    "left" if page.number_grid => {
+                        self.move_playlist_focus(PlaylistNavKey::Left, cx);
+                        true
+                    }
+                    "right" if page.number_grid => {
+                        self.move_playlist_focus(PlaylistNavKey::Right, cx);
+                        true
+                    }
+                    "home" => {
+                        self.move_playlist_focus(PlaylistNavKey::Home, cx);
+                        true
+                    }
+                    "end" => {
+                        self.move_playlist_focus(PlaylistNavKey::End, cx);
                         true
                     }
                     "enter" => {
-                        if let Some(ix) = ListCursor::clamp(self.catalog_ui.queue_focus_index, len)
-                            .or_else(|| (len > 0).then_some(0))
-                        {
-                            self.play_queue_row(ix, cx);
+                        let target = clamp_playlist_focus(&page, self.catalog_ui.playlist_focus)
+                            .or_else(|| initial_playlist_focus(&page, None));
+                        match target {
+                            Some(PlaylistFocusTarget::Queue(qix)) => {
+                                self.play_queue_row(qix, cx);
+                            }
+                            Some(PlaylistFocusTarget::Source(six)) => {
+                                if let Some(row) = page.source_rows.get(six).cloned() {
+                                    self.open_playlist_target(row.target, row.title, cx);
+                                }
+                            }
+                            None => {}
                         }
                         true
                     }
                     "backspace" | "delete" => {
-                        if let Some(ix) = ListCursor::clamp(self.catalog_ui.queue_focus_index, len)
+                        if let Some(PlaylistFocusTarget::Queue(qix)) =
+                            clamp_playlist_focus(&page, self.catalog_ui.playlist_focus)
                         {
-                            self.app.remove_queue_at(ix);
+                            self.app.remove_queue_at(qix);
+                            let next_page = self.app.playlist_page();
                             let new_len = self.catalog().queue().len();
-                            self.catalog_ui.queue_focus_index =
-                                ListCursor::clamp(Some(ix), new_len);
+                            self.catalog_ui.playlist_focus = clamp_playlist_focus(
+                                &next_page,
+                                Some(PlaylistFocusTarget::Queue(qix)),
+                            )
+                            .or_else(|| initial_playlist_focus(&next_page, None));
                             self.catalog_ui.hovered_queue_row =
                                 self.catalog_ui.hovered_queue_row.filter(|&h| h < new_len);
                             self.broadcast_queue_changed_now(Some(window), cx);
@@ -747,11 +765,8 @@ impl WindowShell {
                 }
                 self.open_catalog_item(item, cx);
                 // A drawer over the video gets out of the way once something starts playing.
-                if !is_folder && self.sidebar_floats() && self.overlays.dir_popup.is_open() {
-                    self.overlays.dir_popup = super::chrome::DirectoryPopup::Hidden;
-                    self.catalog_ui.sidebar_kb_active = false;
-                    self.sync_view_timer(cx);
-                    self.notify_ui(cx);
+                if !is_folder {
+                    self.dismiss_floating_sidebar_if_open(cx);
                 }
             }
         }

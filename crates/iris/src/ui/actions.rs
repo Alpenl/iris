@@ -196,7 +196,23 @@ fn is_sidebar_nav_reserved_key(canonical_key: &str) -> bool {
     )
 }
 
+fn is_sidebar_grid_nav_reserved_key(canonical_key: &str) -> bool {
+    matches!(canonical_key, "left" | "right")
+}
+
 fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
+    if is_sidebar_grid_nav_reserved_key(canonical_key) {
+        return match ctx {
+            "Workspace && !TextInput && !Modal" => {
+                "Workspace && !TextInput && !Modal && !SidebarGridNav"
+            }
+            "Viewport" => "Viewport && !SidebarGridNav",
+            "Viewport && media == video" => "Viewport && media == video && !SidebarGridNav",
+            "Viewport && media == image" => "Viewport && media == image && !SidebarGridNav",
+            "Viewport && media == audio" => "Viewport && media == audio && !SidebarGridNav",
+            _ => ctx,
+        };
+    }
     if !is_sidebar_nav_reserved_key(canonical_key) {
         return ctx;
     }

@@ -7,9 +7,37 @@ use iris_api::CommandSpec;
 use iris_api::v2::source::{PlaylistEntry, SourceDescriptor};
 use iris_core::catalog::{CatalogItem, QueueItem};
 use iris_core::media_uri::MediaUri;
+use iris_core::store::Store;
 
 use crate::catalog::CatalogController;
+pub use crate::catalog::default_sidebar_mode;
 use crate::plugins::PluginController;
+
+/// Effective watch progress ratio (`0.0..=1.0`) for a playlist item, preferring real `Store`
+/// progress records (`watched_ratio` / `progress_ratio`) and falling back to plugin metadata
+/// (`SourceEntry::watched_ratio`).
+pub fn effective_watched_ratio(
+    store: &Store,
+    uri: &MediaUri,
+    entry_watched_ratio: Option<f32>,
+) -> Option<f32> {
+    store
+        .watched_ratio(uri)
+        .or_else(|| store.progress_ratio(uri))
+        .or(entry_watched_ratio)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| r.clamp(0.0, 1.0))
+}
+
+/// Returns whether a playlist row / episode number grid cell should render as watched:
+/// `true` when it precedes `anchor` OR has real watch progress (`watched_ratio > 0.0`),
+/// while never dimming the currently active `anchor` cell.
+pub fn is_row_watched(row_index: usize, anchor: Option<usize>, watched_ratio: Option<f32>) -> bool {
+    if anchor == Some(row_index) {
+        return false;
+    }
+    anchor.is_some_and(|a| row_index < a) || watched_ratio.is_some_and(|r| r.is_finite() && r > 0.0)
+}
 
 /// Above this many entries a sequence-style playlist renders as a number grid.
 pub const NUMBER_GRID_MIN_ENTRIES: usize = 30;
@@ -181,6 +209,10 @@ pub enum PlaylistTarget {
 pub struct PlaylistRow {
     pub title: String,
     pub target: PlaylistTarget,
+    /// Watch progress ratio (`0.0..=1.0`) from `Store` or plugin `SourceEntry::watched_ratio`.
+    pub watched_ratio: Option<f32>,
+    /// True when this item is considered watched (anchor precedes it, or real watch progress).
+    pub watched: bool,
 }
 
 /// Everything the 播放列表 page shows, in display order.
@@ -273,28 +305,63 @@ impl PlaylistPage {
                         .find(|(p, _, _)| *p == pid)
                         .map(|(_, name, _)| name.to_owned())
                 });
+            let anchor = Some(ix);
+            let store = catalog.store();
             page.source_title = pname;
             page.source_rows = plugins
                 .playlist()
                 .iter()
-                .map(|e| PlaylistRow {
-                    title: e.title.clone(),
-                    target: PlaylistTarget::PluginEntry {
+                .enumerate()
+                .map(|(row_ix, e)| {
+                    let uri = MediaUri::Plugin {
                         plugin_id: pid.to_owned(),
-                        entry: e.clone(),
-                    },
+                        source_id: e.source_id.clone(),
+                        entry_id: e.entry_id.clone(),
+                    };
+                    let entry_watched = plugins
+                        .source_entry_for_plugin(pid, &e.source_id, &e.entry_id)
+                        .and_then(|se| se.watched_ratio);
+                    let watched_ratio = effective_watched_ratio(store, &uri, entry_watched);
+                    let watched = is_row_watched(row_ix, anchor, watched_ratio);
+                    PlaylistRow {
+                        title: e.title.clone(),
+                        target: PlaylistTarget::PluginEntry {
+                            plugin_id: pid.to_owned(),
+                            entry: e.clone(),
+                        },
+                        watched_ratio,
+                        watched,
+                    }
                 })
                 .collect();
-            page.anchor = Some(ix);
+            page.anchor = anchor;
         } else if let Some((title, items, pos)) = catalog.play_source_view(anchor_uri)
             && (pos.is_some() || anchor_uri.is_none() || playing_queue_item)
         {
+            let store = catalog.store();
             page.source_title = Some(title.to_owned());
             page.source_rows = items
                 .iter()
-                .map(|it| PlaylistRow {
-                    title: it.name.clone(),
-                    target: PlaylistTarget::Catalog(it.clone()),
+                .enumerate()
+                .map(|(row_ix, it)| {
+                    let entry_watched = match &it.uri {
+                        MediaUri::Plugin {
+                            plugin_id,
+                            source_id,
+                            entry_id,
+                        } => plugins
+                            .source_entry_for_plugin(plugin_id, source_id, entry_id)
+                            .and_then(|se| se.watched_ratio),
+                        _ => None,
+                    };
+                    let watched_ratio = effective_watched_ratio(store, &it.uri, entry_watched);
+                    let watched = is_row_watched(row_ix, pos, watched_ratio);
+                    PlaylistRow {
+                        title: it.name.clone(),
+                        target: PlaylistTarget::Catalog(it.clone()),
+                        watched_ratio,
+                        watched,
+                    }
                 })
                 .collect();
             page.anchor = pos;
@@ -306,6 +373,8 @@ impl PlaylistPage {
 
 #[cfg(test)]
 mod tests {
+    use iris_core::catalog::SidebarMode;
+
     use super::*;
 
     fn src(id: &str, name: &str, icon: Option<&str>) -> SourceDescriptor {
@@ -435,6 +504,8 @@ mod tests {
                     modified_secs: 0,
                 },
             )),
+            watched_ratio: None,
+            watched: false,
         }
     }
 
@@ -509,6 +580,109 @@ mod tests {
         // Privacy mode returns an empty list without mutating underlying Store history.
         assert!(browse_home_recent_items(&catalog, true, 20).is_empty());
         assert_eq!(catalog.store().recent().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_sidebar_mode_uses_playlist_when_media_active_and_browse_when_idle() {
+        assert_eq!(default_sidebar_mode(true), SidebarMode::Playlist);
+        assert_eq!(default_sidebar_mode(false), SidebarMode::Browse);
+    }
+
+    #[test]
+    fn episode_watched_dimming_uses_store_progress_plugin_ratio_and_anchor() {
+        use std::time::Instant;
+
+        use iris_core::bookmarks::LocationStore;
+        use iris_core::catalog::LocalDirectory;
+        use iris_core::library::{Entry, Kind, SortBy, SortOrder};
+        use iris_core::store::Store;
+        use iris_core::vault::CredentialVault;
+        use iris_plugin_host::PluginHost;
+
+        let dir =
+            std::env::temp_dir().join(format!("iris-sidebar-pages-watched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let uris: Vec<MediaUri> = (1..=4)
+            .map(|n| MediaUri::Local(dir.join(format!("ep{n}.mp4"))))
+            .collect();
+        let entries: Vec<Entry> = (1..=4)
+            .map(|n| Entry {
+                path: dir.join(format!("ep{n}.mp4")),
+                name: format!("第{n}集"),
+                kind: Kind::Video,
+                size: 0,
+                modified_secs: 0,
+            })
+            .collect();
+
+        let mut store = Store::load_from_dir(&data_dir);
+        // ep2 (current anchor) has progress, ep3 has mid-video progress, ep4 is completed near-end
+        // (where `Store::progress_ratio` returns None, but `Store::watched_ratio` keeps real ratio).
+        store.remember(&uris[1], 40.0, 600.0, false);
+        store.remember(&uris[2], 180.0, 600.0, false);
+        store.remember(&uris[3], 100.0, 600.0, false);
+        store.remember(&uris[3], 595.0, 600.0, false);
+        assert!(store.progress_ratio(&uris[3]).is_none());
+        assert!(store.watched_ratio(&uris[3]).is_some_and(|r| r > 0.95));
+
+        // Pure helper fallback to plugin entry ratio when Store has no record.
+        assert_eq!(
+            effective_watched_ratio(&store, &uris[0], Some(0.6)),
+            Some(0.6)
+        );
+        assert_eq!(effective_watched_ratio(&store, &uris[0], Some(0.0)), None);
+        assert_eq!(
+            effective_watched_ratio(&store, &uris[0], Some(f32::NAN)),
+            None
+        );
+        assert!(is_row_watched(0, Some(1), None));
+        assert!(!is_row_watched(1, Some(1), Some(0.9)));
+        assert!(is_row_watched(2, Some(1), Some(0.3)));
+        assert!(!is_row_watched(2, Some(1), None));
+
+        // End-to-end `PlaylistPage::build`: anchor is ep2 (index 1).
+        let now = Instant::now();
+        let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
+            .expect("open test PluginHost");
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", vec![], now);
+        let mut catalog = CatalogController::with_stores(
+            LocationStore::load_from(&data_dir.join("locations.json")),
+            store,
+            SidebarMode::Playlist,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
+        );
+        catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.clone()),
+                entries,
+                subfolders: Vec::new(),
+            },
+            &plugins,
+            Some(&uris[1]),
+            uris[1].as_local_path(),
+        );
+        let page = PlaylistPage::build(&catalog, &plugins, Some(&uris[1]));
+        assert_eq!(page.anchor, Some(1));
+        assert_eq!(page.source_rows.len(), 4);
+        // ep1: before anchor -> dimmed even without Store record.
+        assert!(page.source_rows[0].watched);
+        assert_eq!(page.source_rows[0].watched_ratio, None);
+        // ep2: active anchor -> NEVER dimmed as watched even with Store progress.
+        assert!(!page.source_rows[1].watched);
+        assert!(page.source_rows[1].watched_ratio.is_some());
+        // ep3: after anchor, mid-video Store progress -> dimmed + ratio populated.
+        assert!(page.source_rows[2].watched);
+        assert!((page.source_rows[2].watched_ratio.unwrap() - 0.3).abs() < 0.01);
+        // ep4: after anchor, near-end Store completion -> dimmed + high ratio populated.
+        assert!(page.source_rows[3].watched);
+        assert!(page.source_rows[3].watched_ratio.unwrap() > 0.95);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

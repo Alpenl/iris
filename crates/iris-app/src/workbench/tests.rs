@@ -13,10 +13,13 @@ use iris_core::settings::{
 };
 
 use super::{
-    InitialWindowMode, InitialWindowState, ShortcutRecordOutcome, SidebarWidthParams,
-    StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
-    compute_auto_sidebar_width, initial_window_size, initial_window_state, max_sidebar_width,
-    resolve_responsive_sidebar_width, sidebar_floats_at,
+    BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE, InitialWindowMode, InitialWindowState,
+    ShortcutRecordOutcome, SidebarLayoutMode, SidebarWidthParams, StartupWorkbench,
+    WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges, compute_auto_sidebar_width,
+    compute_bottom_drawer_height, compute_side_drawer_width, initial_window_size,
+    initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
+    resolve_sidebar_layout_mode, sidebar_compact_height_at, sidebar_floats_at,
+    sidebar_is_narrow_at,
 };
 
 struct TempWorkbenchDir {
@@ -903,4 +906,90 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     assert!(blocked_a.is_settings_write_blocked());
     let blocked_b = blocked_a.clone_for_secondary_window().workbench;
     assert!(blocked_b.is_settings_write_blocked());
+}
+
+#[test]
+fn responsive_sidebar_layout_mode_bottom_drawer_compact_and_narrow_breakpoints() {
+    // 1. Width breakpoints in landscape windowed mode:
+    //    < 560 => BottomDrawer, 560..824 => SideDrawer, >= 824 => Docked.
+    assert_eq!(
+        resolve_sidebar_layout_mode(559.0, 600.0, false),
+        SidebarLayoutMode::BottomDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(560.0, 600.0, false),
+        SidebarLayoutMode::SideDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(823.9, 600.0, false),
+        SidebarLayoutMode::SideDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(824.0, 600.0, false),
+        SidebarLayoutMode::Docked
+    );
+
+    // 2. Portrait breakpoint (`vp_h > vp_w * 1.25`) switches to BottomDrawer even on wide/fullscreen windows.
+    assert_eq!(
+        resolve_sidebar_layout_mode(900.0, 1125.0, false),
+        SidebarLayoutMode::Docked
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(900.0, 1126.0, false),
+        SidebarLayoutMode::BottomDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(600.0, 750.0, false),
+        SidebarLayoutMode::SideDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(600.0, 751.0, false),
+        SidebarLayoutMode::BottomDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(1920.0, 1080.0, true),
+        SidebarLayoutMode::SideDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(1080.0, 1920.0, true),
+        SidebarLayoutMode::BottomDrawer
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(0.0, 0.0, false),
+        SidebarLayoutMode::Docked
+    );
+    assert_eq!(
+        resolve_sidebar_layout_mode(f32::NAN, 800.0, true),
+        SidebarLayoutMode::SideDrawer
+    );
+
+    // 3. Bottom drawer height (`0.62 * vp_h`, clamped to preserve top scrim clearance).
+    assert!((compute_bottom_drawer_height(800.0) - 496.0).abs() < 0.01);
+    assert!((compute_bottom_drawer_height(400.0) - 248.0).abs() < 0.01);
+    assert_eq!(compute_bottom_drawer_height(320.0), BOTTOM_DRAWER_MIN_H);
+    assert_eq!(
+        compute_bottom_drawer_height(240.0),
+        240.0 - BOTTOM_DRAWER_TOP_CLEARANCE
+    );
+    assert_eq!(compute_bottom_drawer_height(0.0), 320.0);
+    assert_eq!(compute_bottom_drawer_height(f32::NAN), 320.0);
+
+    // 4. Side overlay drawer width caps at `min(300, vp_w - 64)` in windowed mode, uncapped in fullscreen.
+    assert_eq!(compute_side_drawer_width(340.0, 700.0, false), 300.0);
+    assert_eq!(compute_side_drawer_width(280.0, 700.0, false), 280.0);
+    assert_eq!(compute_side_drawer_width(300.0, 340.0, false), 276.0);
+    assert_eq!(compute_side_drawer_width(384.0, 1920.0, true), 384.0);
+
+    // 5. Compact header (`vp_h < 480`) and narrow sidebar (`sidebar_w < 272`) predicates.
+    assert!(sidebar_compact_height_at(479.9));
+    assert!(!sidebar_compact_height_at(480.0));
+    assert!(sidebar_compact_height_at(360.0));
+    assert!(!sidebar_compact_height_at(0.0));
+    assert!(!sidebar_compact_height_at(f32::NAN));
+
+    assert!(sidebar_is_narrow_at(271.9));
+    assert!(!sidebar_is_narrow_at(272.0));
+    assert!(sidebar_is_narrow_at(220.0));
+    assert!(!sidebar_is_narrow_at(0.0));
+    assert!(!sidebar_is_narrow_at(f32::NAN));
 }

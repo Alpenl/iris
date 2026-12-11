@@ -1422,3 +1422,200 @@ fn catalog_step_follows_play_source_after_browsing_elsewhere() {
     open_dir(&mut rig, &a, &b1);
     assert!(matches!(step(&mut rig, &b1, false), StepAction::OpenCatalogItem(it) if it.uri == b2));
 }
+
+#[test]
+fn default_sidebar_mode_on_open_respects_active_media_and_explicit_user_choice() {
+    let mut rig = CatalogRig::new("catalog-default-sidebar-mode");
+    assert!(!rig.catalog.is_sidebar_mode_explicit());
+    assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Browse);
+
+    // Without explicit user choice, opening while playing defaults to Playlist and while idle defaults to Browse.
+    assert_eq!(
+        rig.catalog.apply_default_sidebar_mode_on_open(true),
+        SidebarMode::Playlist
+    );
+    assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Playlist);
+    assert!(!rig.catalog.is_sidebar_mode_explicit());
+
+    assert_eq!(
+        rig.catalog.apply_default_sidebar_mode_on_open(false),
+        SidebarMode::Browse
+    );
+    assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Browse);
+    assert!(!rig.catalog.is_sidebar_mode_explicit());
+
+    // Explicit user switch locks out automatic default switching.
+    rig.catalog.set_sidebar_mode(SidebarMode::Browse);
+    assert!(rig.catalog.is_sidebar_mode_explicit());
+    assert_eq!(
+        rig.catalog.apply_default_sidebar_mode_on_open(true),
+        SidebarMode::Browse
+    );
+    assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Browse);
+
+    // Cycling mode also marks it explicit.
+    let mut rig2 = CatalogRig::new("catalog-cycle-sidebar-mode");
+    assert_eq!(rig2.catalog.cycle_sidebar_mode(), SidebarMode::Playlist);
+    assert!(rig2.catalog.is_sidebar_mode_explicit());
+    assert_eq!(
+        rig2.catalog.apply_default_sidebar_mode_on_open(false),
+        SidebarMode::Playlist
+    );
+    assert_eq!(rig2.catalog.sidebar_mode(), SidebarMode::Playlist);
+}
+
+#[test]
+fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
+    let mut rig = CatalogRig::new("catalog-queue-cut-in-prev");
+    let src_dir = rig.dir.0.join("Series");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let s1_path = src_dir.join("01.mp4");
+    let s2_path = src_dir.join("02.mp4");
+    let s3_path = src_dir.join("03.mp4");
+    std::fs::write(&s1_path, b"1").unwrap();
+    std::fs::write(&s2_path, b"2").unwrap();
+    std::fs::write(&s3_path, b"3").unwrap();
+    let s1 = MediaUri::Local(s1_path.clone());
+    let s2 = MediaUri::Local(s2_path.clone());
+
+    let scan = library::scan_local_or_share(&src_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(src_dir),
+            entries: scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&s1),
+        Some(s1_path.as_path()),
+    );
+
+    let q1 = MediaUri::HttpUrl("https://cdn.example.com/q1.mp4".into());
+    let q2 = MediaUri::HttpUrl("https://cdn.example.com/q2.mp4".into());
+    let q3 = MediaUri::HttpUrl("https://cdn.example.com/q3.mp4".into());
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q1.clone(), "Q1", Kind::Video))
+    );
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q2.clone(), "Q2", Kind::Video))
+    );
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q3.clone(), "Q3", Kind::Video))
+    );
+
+    let step_dir = |rig: &mut CatalogRig, cur: &MediaUri, delta: isize| {
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(cur),
+            delta,
+            false,
+            false,
+            Instant::now(),
+        )
+    };
+
+    // Cut in: s1 -> q1 -> q2 -> q3.
+    match step_dir(&mut rig, &s1, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q1),
+        other => panic!("expected q1, got {other:?}"),
+    }
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&s1));
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q1), -1));
+
+    match step_dir(&mut rig, &q1, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q2),
+        other => panic!("expected q2, got {other:?}"),
+    }
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q2), -1));
+
+    match step_dir(&mut rig, &q2, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q3),
+        other => panic!("expected q3, got {other:?}"),
+    }
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q3), -1));
+    assert_eq!(rig.catalog.queue_played().len(), 2);
+
+    // Step Previous cleanly back through played queue items: q3 -> q2 -> q1 -> s1 (anchor).
+    match step_dir(&mut rig, &q3, -1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q2),
+        other => panic!("expected q2 on prev from q3, got {other:?}"),
+    }
+    assert_eq!(
+        rig.catalog
+            .queue()
+            .items()
+            .iter()
+            .map(|q| &q.uri)
+            .collect::<Vec<_>>(),
+        vec![&q2, &q3]
+    );
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&s1));
+
+    match step_dir(&mut rig, &q2, -1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q1),
+        other => panic!("expected q1 on prev from q2, got {other:?}"),
+    }
+    assert_eq!(
+        rig.catalog
+            .queue()
+            .items()
+            .iter()
+            .map(|q| &q.uri)
+            .collect::<Vec<_>>(),
+        vec![&q1, &q2, &q3]
+    );
+
+    match step_dir(&mut rig, &q1, -1) {
+        StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, s1),
+        other => panic!("expected return to anchor s1, got {other:?}"),
+    }
+    assert_eq!(rig.catalog.queue_return_anchor(), None);
+    assert_eq!(
+        rig.catalog
+            .queue()
+            .items()
+            .iter()
+            .map(|q| &q.uri)
+            .collect::<Vec<_>>(),
+        vec![&q1, &q2, &q3],
+        "returning to anchor preserves queued items for re-entry"
+    );
+
+    // Drain cut-in through s1 -> q1 -> q2 -> q3 -> s2 (queue_played now holds [q1, q2, q3]),
+    // then enqueue q4 and cut in from s2 -> q4 -> Prev must return to s2 (not leak q1..q3!).
+    match step_dir(&mut rig, &s1, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q1),
+        other => panic!("expected q1 on re-entry, got {other:?}"),
+    }
+    match step_dir(&mut rig, &q1, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q2),
+        other => panic!("expected q2, got {other:?}"),
+    }
+    match step_dir(&mut rig, &q2, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q3),
+        other => panic!("expected q3, got {other:?}"),
+    }
+    match step_dir(&mut rig, &q3, 1) {
+        StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, s2),
+        other => panic!("expected hand-back to s2 after q3, got {other:?}"),
+    }
+    assert_eq!(rig.catalog.queue_played().len(), 3);
+    let q4 = MediaUri::HttpUrl("https://cdn.example.com/q4.mp4".into());
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q4.clone(), "Q4", Kind::Video))
+    );
+    match step_dir(&mut rig, &s2, 1) {
+        StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q4),
+        other => panic!("expected q4 cut-in from s2, got {other:?}"),
+    }
+    match step_dir(&mut rig, &q4, -1) {
+        StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, s2),
+        other => panic!("expected prev from q4 to return to new anchor s2, got {other:?}"),
+    }
+}

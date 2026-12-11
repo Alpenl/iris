@@ -232,6 +232,14 @@ pub(in crate::ui) fn render_top_pill(
     out
 }
 
+fn should_allow_directory_hover(
+    has_blocking_overlay: bool,
+    any_input_focused: bool,
+    bottom_drawer: bool,
+) -> bool {
+    !has_blocking_overlay && !any_input_focused && !bottom_drawer
+}
+
 impl WindowShell {
     pub(in crate::ui) fn update_seek_preview(&mut self, x: Pixels) {
         let Some(b) = self.chrome.probes.progress_bounds.get() else {
@@ -316,7 +324,11 @@ impl WindowShell {
     }
 
     fn directory_hover_allowed(&self, window: &Window) -> bool {
-        !self.has_blocking_overlay() && !self.text_inputs.is_any_focused(window)
+        should_allow_directory_hover(
+            self.has_blocking_overlay(),
+            self.text_inputs.is_any_focused(window),
+            self.sidebar_is_bottom_drawer(),
+        )
     }
 
     pub(in crate::ui) fn has_pointer_hover_state(&self) -> bool {
@@ -451,6 +463,9 @@ impl WindowShell {
                 zone(ev.position),
             );
             if next != self.overlays.dir_popup {
+                if !self.overlays.dir_popup.is_open() && next.is_open() {
+                    self.app.apply_default_sidebar_mode_on_open();
+                }
                 self.overlays.dir_popup = next;
                 self.sync_view_timer(cx);
                 self.notify_ui(cx);
@@ -769,5 +784,13 @@ mod tests {
             OsdAnchor::BottomCenter,
             true
         ));
+    }
+
+    #[test]
+    fn fullscreen_side_hover_is_disabled_in_bottom_drawer_mode() {
+        assert!(super::should_allow_directory_hover(false, false, false));
+        assert!(!super::should_allow_directory_hover(false, false, true));
+        assert!(!super::should_allow_directory_hover(true, false, false));
+        assert!(!super::should_allow_directory_hover(false, true, false));
     }
 }

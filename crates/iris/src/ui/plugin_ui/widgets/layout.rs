@@ -450,6 +450,27 @@ pub(super) struct ImageSpec {
     pub(super) action_id: Option<String>,
 }
 
+/// In narrow sidebars (`< 272px`), 3+ column plugin card/poster rows collapse to a 2-column grid
+/// so posters and cards remain legible instead of clipping horizontally.
+pub(super) fn narrow_poster_row_columns(
+    child_count: usize,
+    has_poster_or_card: bool,
+    sidebar_w: f32,
+) -> Option<usize> {
+    (iris_app::sidebar_is_narrow_at(sidebar_w) && has_poster_or_card && child_count >= 3)
+        .then_some(2)
+}
+
+fn widget_is_card_or_poster(widget: &Widget) -> bool {
+    match widget {
+        Widget::Card { .. } | Widget::Image { .. } => true,
+        Widget::Column { children, .. } => children
+            .iter()
+            .any(|c| matches!(c, Widget::Image { .. } | Widget::Card { .. })),
+        _ => false,
+    }
+}
+
 pub(super) fn render_row(
     ctx: &WidgetCx<'_>,
     surface: &WidgetSurface<'_>,
@@ -460,6 +481,67 @@ pub(super) fn render_row(
     missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> AnyElement {
     let gap_px = gap.map_or(6., |g| finite_clamp(g, 0., 64.));
+    let sidebar_w = match surface {
+        WidgetSurface::Sidebar { window, .. } => {
+            let m = ctx.model.read(ctx.cx);
+            Some(m.effective_sidebar_content_width(f32::from(window.viewport_size().width)))
+        }
+        WidgetSurface::Modal { .. } => None,
+    };
+    let has_poster_or_card = children.iter().any(widget_is_card_or_poster);
+    if let Some(cols) =
+        sidebar_w.and_then(|w| narrow_poster_row_columns(children.len(), has_poster_or_card, w))
+    {
+        let mut rendered = Vec::with_capacity(children.len());
+        for (ci, child) in children.into_iter().enumerate() {
+            let child_scope = format!("{}.{ci}", ctx.scope);
+            rendered.push(render_widget_node(
+                ctx.model,
+                ctx.pid,
+                child_scope,
+                depth + 1,
+                RowMode::Stacked,
+                child,
+                surface,
+                missing_thumbs,
+                ctx.t,
+                ctx.cx,
+            ));
+        }
+        let mut grid_rows = Vec::new();
+        let mut iter = rendered.into_iter();
+        loop {
+            let mut row_items = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                if let Some(el) = iter.next() {
+                    row_items.push(el);
+                }
+            }
+            if row_items.is_empty() {
+                break;
+            }
+            let pad = cols - row_items.len();
+            grid_rows.push(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap(px(gap_px))
+                    .children(
+                        row_items
+                            .into_iter()
+                            .map(|el| div().flex_1().min_w(px(0.)).child(el)),
+                    )
+                    .children((0..pad).map(|_| div().flex_1().min_w(px(0.)))),
+            );
+        }
+        return vstack(gap_px)
+            .w_full()
+            .min_w(px(0.))
+            .children(grid_rows)
+            .into_any_element();
+    }
     let has_block = children.iter().any(|c| {
         matches!(
             c,
@@ -571,10 +653,19 @@ pub(super) fn render_card(
             ctx.cx,
         ));
     }
-    vstack(6.)
+    let narrow_sidebar = match surface {
+        WidgetSurface::Sidebar { window, .. } => {
+            let m = ctx.model.read(ctx.cx);
+            m.sidebar_is_narrow_for(f32::from(window.viewport_size().width))
+        }
+        WidgetSurface::Modal { .. } => false,
+    };
+    let card_gap = if narrow_sidebar { 4. } else { 6. };
+    let card_pad = if narrow_sidebar { 7. } else { 10. };
+    vstack(card_gap)
         .w_full()
         .min_w(px(0.))
-        .p(px(10.))
+        .p(px(card_pad))
         .rounded(t.radius_md)
         .bg(bg_col)
         .border_1()
@@ -665,19 +756,27 @@ pub(super) fn render_image(
     missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> AnyElement {
     let t = ctx.t;
-    let default_w = match surface {
-        WidgetSurface::Modal { modal_w, .. } => (*modal_w - 28.).max(120.),
+    let (default_w, narrow_sidebar) = match surface {
+        WidgetSurface::Modal { modal_w, .. } => ((*modal_w - 28.).max(120.), false),
         WidgetSurface::Sidebar { window, .. } => {
             let m = ctx.model.read(ctx.cx);
-            let sb_w = m.effective_sidebar_width_for(
-                f32::from(window.viewport_size().width),
-                m.sidebar_floats(),
-            );
-            (sb_w - 40.).clamp(120., 480.)
+            let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
+            let narrow = iris_app::sidebar_is_narrow_at(sb_w);
+            let max_w = if narrow {
+                (sb_w - 28.).clamp(80., 244.)
+            } else {
+                (sb_w - 40.).clamp(120., 480.)
+            };
+            (max_w, narrow)
         }
     };
+    let clamped_width = if narrow_sidebar {
+        spec.width.map(|w| w.min(default_w))
+    } else {
+        spec.width
+    };
     let (resolved_w, resolved_h) =
-        resolve_image_dimensions(spec.width, spec.height, spec.aspect_ratio, default_w);
+        resolve_image_dimensions(clamped_width, spec.height, spec.aspect_ratio, default_w);
     let rad = spec
         .radius
         .filter(|r| r.is_finite())
@@ -940,5 +1039,14 @@ mod tests {
             r#"<svg viewBox="0 0 24 24" onload="alert(1)"><circle cx="12" cy="12" r="8"/></svg>"#;
         assert!(cache.lookup("demo.p", bad.trim(), 200, 200).is_none());
         assert!(prepare_normalized_svg(bad.trim(), 200, 200).is_none());
+    }
+
+    #[test]
+    fn narrow_sidebar_adapts_three_or_more_poster_cards_into_two_columns() {
+        assert_eq!(super::narrow_poster_row_columns(3, true, 271.9), Some(2));
+        assert_eq!(super::narrow_poster_row_columns(6, true, 240.0), Some(2));
+        assert_eq!(super::narrow_poster_row_columns(2, true, 240.0), None);
+        assert_eq!(super::narrow_poster_row_columns(3, false, 240.0), None);
+        assert_eq!(super::narrow_poster_row_columns(3, true, 272.0), None);
     }
 }

@@ -21,8 +21,13 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, S
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
 pub use settings_ops::{
+    BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,
+    COMPACT_SIDEBAR_WINDOW_H, MIN_DOCKED_SIDEBAR_WINDOW_W, MIN_SIDE_DRAWER_WINDOW_W,
+    NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, SIDE_DRAWER_MAX_W, SidebarLayoutMode,
     SidebarWidthParams, apply_appearance_reset_defaults, compute_auto_sidebar_width,
-    max_sidebar_width, resolve_responsive_sidebar_width, sidebar_floats_at,
+    compute_bottom_drawer_height, compute_side_drawer_width, max_sidebar_width,
+    resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_compact_height_at,
+    sidebar_floats_at, sidebar_is_narrow_at,
 };
 pub use shortcuts::ShortcutRecordOutcome;
 pub use window_fit::{

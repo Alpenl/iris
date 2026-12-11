@@ -45,6 +45,7 @@ impl WindowShell {
         self.clear_search_on_navigation();
         self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
+        self.catalog_ui.source_tab_dropdown_open = false;
         self.reset_directory_scroll();
         let out = self.app.browse_local_source();
         self.plugin_ui.browse_timeout = None;
@@ -247,6 +248,7 @@ impl WindowShell {
         );
         if is_new_view {
             self.catalog_ui.dir_focus_index = None;
+            self.catalog_ui.source_tab_dropdown_open = false;
             self.reset_directory_scroll();
         }
         self.catalog_ui.auto_load_more_key = next_key;

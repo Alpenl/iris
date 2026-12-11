@@ -24,8 +24,45 @@ const FLOATING_SIDEBAR_MARGIN_W: f32 = 64.0;
 /// Below this window width the sidebar floats over the video instead of docking beside it:
 /// docking would squeeze the video under [`MIN_DOCKED_MEDIA_W`] or the sidebar under its floor.
 pub const MIN_DOCKED_SIDEBAR_WINDOW_W: f32 = 824.0;
+/// Below this window width (or in portrait orientation) the sidebar becomes a bottom drawer.
+pub const MIN_SIDE_DRAWER_WINDOW_W: f32 = 560.0;
+/// Portrait aspect ratio threshold (`viewport_h > viewport_w * 1.25`) triggering the bottom drawer.
+pub const PORTRAIT_ASPECT_RATIO: f32 = 1.25;
+/// Below this window height the sidebar uses compact header / tab / playlist row heights.
+pub const COMPACT_SIDEBAR_WINDOW_H: f32 = 480.0;
+/// Below this sidebar width multi-source plugin tabs collapse into a dropdown and cards adapt.
+pub const NARROW_SIDEBAR_LAYOUT_W: f32 = 272.0;
+/// Maximum logical width of a windowed side overlay drawer (`560 <= vp_w < 824`).
+pub const SIDE_DRAWER_MAX_W: f32 = 300.0;
+/// Default share of viewport height occupied by the responsive bottom drawer.
+pub const BOTTOM_DRAWER_HEIGHT_RATIO: f32 = 0.62;
+/// Minimum logical height of the bottom drawer when viewport height allows it.
+pub const BOTTOM_DRAWER_MIN_H: f32 = 220.0;
+/// Minimum top backdrop clearance above the bottom drawer so users can always click the scrim.
+pub const BOTTOM_DRAWER_TOP_CLEARANCE: f32 = 64.0;
 /// Responsive sidebar width floor at `1.0x` scale.
 const AUTO_SIDEBAR_BASE_FLOOR_W: f32 = 272.0;
+
+/// Responsive presentation mode of the sidebar for the active viewport geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarLayoutMode {
+    /// Docked beside the video canvas, taking layout width (`vp_w >= 824`, non-portrait, windowed).
+    Docked,
+    /// Side overlay drawer over the video (`560 <= vp_w < 824` or fullscreen non-portrait).
+    SideDrawer,
+    /// Full-width bottom overlay drawer (`vp_w < 560` or portrait `vp_h > vp_w * 1.25`).
+    BottomDrawer,
+}
+
+impl SidebarLayoutMode {
+    pub const fn is_floating(self) -> bool {
+        !matches!(self, Self::Docked)
+    }
+
+    pub const fn is_bottom_drawer(self) -> bool {
+        matches!(self, Self::BottomDrawer)
+    }
+}
 /// Base responsive sidebar width ceiling at `1.0x` scale in compact mode.
 const AUTO_SIDEBAR_BASE_CEIL_W: f32 = 360.0;
 /// Extra responsive width ceiling in 2x Comfortable cover-row mode (scaled by `ui_scale`).
@@ -83,6 +120,81 @@ pub fn max_sidebar_width(viewport_w: f32, floating: bool) -> f32 {
 /// docked beside the video (non-finite or `<= 0` widths stay docked).
 pub fn sidebar_floats_at(viewport_w: f32) -> bool {
     viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < MIN_DOCKED_SIDEBAR_WINDOW_W
+}
+
+/// Resolves the responsive sidebar presentation mode for `(viewport_w, viewport_h, fullscreen)`:
+/// - Narrow (`vp_w < 560`) or portrait (`vp_h > vp_w * 1.25`): [`SidebarLayoutMode::BottomDrawer`]
+/// - Fullscreen or medium-narrow (`560 <= vp_w < 824`): [`SidebarLayoutMode::SideDrawer`]
+/// - Wide landscape windowed (`vp_w >= 824`): [`SidebarLayoutMode::Docked`]
+pub fn resolve_sidebar_layout_mode(
+    viewport_w: f32,
+    viewport_h: f32,
+    fullscreen: bool,
+) -> SidebarLayoutMode {
+    if viewport_w.is_finite() && viewport_w > 0.0 {
+        let narrow = viewport_w < MIN_SIDE_DRAWER_WINDOW_W;
+        let portrait = viewport_h.is_finite()
+            && viewport_h > 0.0
+            && viewport_h > viewport_w * PORTRAIT_ASPECT_RATIO;
+        if narrow || portrait {
+            return SidebarLayoutMode::BottomDrawer;
+        }
+        if fullscreen || viewport_w < MIN_DOCKED_SIDEBAR_WINDOW_W {
+            return SidebarLayoutMode::SideDrawer;
+        }
+        return SidebarLayoutMode::Docked;
+    }
+    if fullscreen {
+        SidebarLayoutMode::SideDrawer
+    } else {
+        SidebarLayoutMode::Docked
+    }
+}
+
+/// Computes the responsive bottom drawer height `(vp_h * 0.62).clamp(min_h, max_h)` rounded to
+/// logical pixels, preserving at least [`BOTTOM_DRAWER_TOP_CLEARANCE`] above it for scrim clicks.
+pub fn compute_bottom_drawer_height(viewport_h: f32) -> f32 {
+    if !viewport_h.is_finite() || viewport_h <= 0.0 {
+        return 320.0;
+    }
+    let max_h = (viewport_h - BOTTOM_DRAWER_TOP_CLEARANCE)
+        .max(120.0)
+        .min(viewport_h);
+    let min_h = BOTTOM_DRAWER_MIN_H.min(max_h);
+    (viewport_h * BOTTOM_DRAWER_HEIGHT_RATIO)
+        .clamp(min_h, max_h)
+        .round()
+}
+
+/// Caps a side overlay drawer width: in windowed side-drawer mode (`560 <= vp_w < 824`) caps at
+/// `min(300, vp_w - 64)` while respecting the hard `180px` floor.
+pub fn compute_side_drawer_width(base_width: f32, viewport_w: f32, fullscreen: bool) -> f32 {
+    let base = if base_width.is_finite() && base_width > 0.0 {
+        base_width
+    } else {
+        DEFAULT_DIRECTORY_WIDTH
+    };
+    if !viewport_w.is_finite() || viewport_w <= 0.0 {
+        return base;
+    }
+    let max_w = max_sidebar_width(viewport_w, true);
+    if fullscreen {
+        base.min(max_w)
+    } else {
+        base.min(SIDE_DRAWER_MAX_W.min(max_w))
+    }
+}
+
+/// Returns `true` when the window height is short enough (`vp_h < 480`) to use compact sidebar
+/// header / tab strip / playlist row sizing (28px rows).
+pub fn sidebar_compact_height_at(viewport_h: f32) -> bool {
+    viewport_h.is_finite() && viewport_h > 0.0 && viewport_h < COMPACT_SIDEBAR_WINDOW_H
+}
+
+/// Returns `true` when the sidebar width is narrow enough (`sidebar_w < 272`) to collapse
+/// multi-source plugin tab rows into a compact dropdown and adapt plugin cards/posters.
+pub fn sidebar_is_narrow_at(sidebar_w: f32) -> bool {
+    sidebar_w.is_finite() && sidebar_w > 0.0 && sidebar_w < NARROW_SIDEBAR_LAYOUT_W
 }
 
 /// Computes the CSS `clamp(floor, 23.5vw, ceil)` automatic sidebar width for `ref_width`,

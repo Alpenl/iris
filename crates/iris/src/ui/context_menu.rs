@@ -1157,6 +1157,7 @@ impl WindowShell {
                     }
                 } else {
                     self.open_media_uri(&uri, Some(title), cx);
+                    self.dismiss_floating_sidebar_if_open(cx);
                 }
             }
             ContextAction::MediaOpenInNewWindow {

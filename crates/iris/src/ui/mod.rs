@@ -749,13 +749,21 @@ impl WindowShell {
         }
         let vp_size = window.viewport_size();
         let vp_w = f32::from(vp_size.width);
+        let vp_h = f32::from(vp_size.height);
+        let mut vp_changed = false;
         if vp_w.is_finite() && vp_w > 0. {
             self.chrome.last_viewport_w = vp_w;
-            // Widened past the dock threshold: the docked sidebar takes over the drawer.
-            if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
-                self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-                self.catalog_ui.sidebar_kb_active = false;
-            }
+            vp_changed = true;
+        }
+        if vp_h.is_finite() && vp_h > 0. {
+            self.chrome.last_viewport_h = vp_h;
+            vp_changed = true;
+        }
+        if vp_changed && !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+            // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
+            self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+            self.catalog_ui.sidebar_kb_active = false;
+            self.catalog_ui.source_tab_dropdown_open = false;
         }
         self.chrome
             .geometry
@@ -1140,25 +1148,35 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let live_vw = f32::from(window.viewport_size().width);
-        let (update_vw, clear_sb_bottom) = {
+        let live_vp = window.viewport_size();
+        let live_vw = f32::from(live_vp.width);
+        let live_vh = f32::from(live_vp.height);
+        let (update_vw, update_vh, clear_sb_bottom) = {
             let m = self.model.read(cx);
             (
                 live_vw.is_finite()
                     && live_vw > 0.
                     && (m.chrome.last_viewport_w - live_vw).abs() > 0.5,
+                live_vh.is_finite()
+                    && live_vh > 0.
+                    && (m.chrome.last_viewport_h - live_vh).abs() > 0.5,
                 m.chrome.sidebar_bottom_hover && !m.sidebar_is_visible(),
             )
         };
-        if update_vw || clear_sb_bottom {
+        if update_vw || update_vh || clear_sb_bottom {
             self.model.update(cx, |m, _| {
                 if update_vw {
                     m.chrome.last_viewport_w = live_vw;
-                    // Widened past the dock threshold: the docked sidebar takes over the drawer.
-                    if !m.sidebar_floats() && m.overlays.dir_popup.is_open() {
-                        m.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-                        m.catalog_ui.sidebar_kb_active = false;
-                    }
+                }
+                if update_vh {
+                    m.chrome.last_viewport_h = live_vh;
+                }
+                if (update_vw || update_vh) && !m.sidebar_floats() && m.overlays.dir_popup.is_open()
+                {
+                    // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
+                    m.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+                    m.catalog_ui.sidebar_kb_active = false;
+                    m.catalog_ui.source_tab_dropdown_open = false;
                 }
                 if clear_sb_bottom {
                     m.chrome.sidebar_bottom_hover = false;
@@ -1365,7 +1383,8 @@ impl Render for IrisWindow {
             })
             .child({
                 let sidebar = (!fullscreen && dir_open).then(|| {
-                    sidebar::render_sidebar(&self.model, false, window, cx).into_any_element()
+                    sidebar::render_sidebar(&self.model, false, false, window, cx)
+                        .into_any_element()
                 });
                 let player = div()
                     .flex_1()

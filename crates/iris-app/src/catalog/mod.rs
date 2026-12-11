@@ -95,14 +95,23 @@ struct PlaySource {
     shuffle_plan: Vec<usize>,
 }
 
-/// Where playback returns once queued items that cut in (插队) have all played.
+/// Where playback returns once queued items that cut in (插队) have all played, or when
+/// stepping `Previous` back out of the cut-in queue.
 #[derive(Clone, Debug)]
 struct QueueReturn {
     /// Source item that was playing when the queue cut in.
     anchor: MediaUri,
+    /// Optional display title of the anchor item for direct `OpenMediaUri` fallbacks.
+    anchor_title: Option<String>,
+    /// Plugin playlist entry of the anchor itself, captured up front so `Previous` can
+    /// re-open it even after the host drops the live plugin playlist for a non-plugin queue item.
+    plugin_anchor: Option<(String, iris_api::v2::source::PlaylistEntry)>,
     /// Next entry of the plugin playlist the anchor came from, captured up front because
     /// the host drops that playlist as soon as a non-plugin queue item opens.
     plugin_next: Option<(String, iris_api::v2::source::PlaylistEntry)>,
+    /// Length of `CatalogController::queue_played` when this cut-in began, so `Previous`
+    /// steps back only through items played during this cut-in before returning to `anchor`.
+    played_base: usize,
 }
 
 /// Session-only cap on the 已播放 (played queue items) list.
@@ -119,8 +128,19 @@ impl Drop for RemoteLoadCancel {
 
 /// Single authoritative owner of directory browsing, playback queue, bookmarks,
 /// and media-record persistence across an application window.
+/// Default sidebar page when opening the sidebar without an explicit user or preset choice:
+/// `Playlist` while media is loaded/loading, and `Browse` when idle/empty.
+pub const fn default_sidebar_mode(has_active_media: bool) -> SidebarMode {
+    if has_active_media {
+        SidebarMode::Playlist
+    } else {
+        SidebarMode::Browse
+    }
+}
+
 pub struct CatalogController {
     sidebar_mode: SidebarMode,
+    sidebar_mode_explicit: bool,
     active_source: ActiveSource,
     local_dir: LocalDirectory,
     filter: MediaFilter,
@@ -201,6 +221,7 @@ impl CatalogController {
         let queue = queue_store.to_play_queue();
         Self {
             sidebar_mode,
+            sidebar_mode_explicit: false,
             active_source: ActiveSource::Local,
             local_dir: LocalDirectory::default(),
             filter: MediaFilter::All,
@@ -260,8 +281,22 @@ impl CatalogController {
         self.sidebar_mode
     }
 
+    pub fn is_sidebar_mode_explicit(&self) -> bool {
+        self.sidebar_mode_explicit
+    }
+
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
         self.sidebar_mode = mode;
+        self.sidebar_mode_explicit = true;
+    }
+
+    /// Applies the default page rule when opening the sidebar without an explicit user or
+    /// preset page choice: `Playlist` when media is actively playing/loaded, else `Browse`.
+    pub fn apply_default_sidebar_mode_on_open(&mut self, has_active_media: bool) -> SidebarMode {
+        if !self.sidebar_mode_explicit {
+            self.sidebar_mode = default_sidebar_mode(has_active_media);
+        }
+        self.sidebar_mode
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
@@ -270,6 +305,7 @@ impl CatalogController {
             SidebarMode::Browse => SidebarMode::Playlist,
         };
         self.sidebar_mode = next;
+        self.sidebar_mode_explicit = true;
         next
     }
 

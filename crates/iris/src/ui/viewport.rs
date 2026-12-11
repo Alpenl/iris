@@ -109,10 +109,31 @@ pub(in crate::ui) fn build_viewport_key_context(
     )
 }
 
+#[cfg(test)]
 pub(in crate::ui) fn build_viewport_key_context_with_sidebar_nav(
     has_blocking_overlay: bool,
     dir_popup_open: bool,
     sidebar_nav_active: bool,
+    text_input_focused: bool,
+    kind: Option<Kind>,
+    zoomed: bool,
+) -> KeyContext {
+    build_viewport_key_context_with_sidebar_modes(
+        has_blocking_overlay,
+        dir_popup_open,
+        sidebar_nav_active,
+        false,
+        text_input_focused,
+        kind,
+        zoomed,
+    )
+}
+
+pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
+    has_blocking_overlay: bool,
+    dir_popup_open: bool,
+    sidebar_nav_active: bool,
+    sidebar_grid_nav_active: bool,
     text_input_focused: bool,
     kind: Option<Kind>,
     zoomed: bool,
@@ -124,6 +145,9 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_nav(
         kc.add("Overlay");
         if sidebar_nav_active {
             kc.add("SidebarNav");
+            if sidebar_grid_nav_active {
+                kc.add("SidebarGridNav");
+            }
         }
     } else {
         kc.add("Viewport");
@@ -141,6 +165,9 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_nav(
         }
         if sidebar_nav_active {
             kc.add("SidebarNav");
+            if sidebar_grid_nav_active {
+                kc.add("SidebarGridNav");
+            }
         }
     }
     kc
@@ -639,12 +666,61 @@ fn fullscreen_dir_popup(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(super::sidebar::render_sidebar(model, true, window, cx));
+        .child(super::sidebar::render_sidebar(
+            model, true, false, window, cx,
+        ));
     if dir_side == Side::Left {
         popup.left_0()
     } else {
         popup.right_0()
     }
+}
+
+/// Available viewport height inside the `"video"` flex container (excluding docked titlebar
+/// and docked bottom playback dock) so the bottom drawer never clips its top handle/tabs or
+/// loses clickable scrim clearance at minimum window height (`480x300`).
+pub(in crate::ui) fn available_viewport_height_for_bottom_drawer(
+    window_h: f32,
+    docked_titlebar: bool,
+    titlebar_h: f32,
+    docked_bottom_dock: bool,
+    dock_h: f32,
+) -> f32 {
+    if !window_h.is_finite() || window_h <= 0.0 {
+        return 0.0;
+    }
+    let mut avail = window_h;
+    if docked_titlebar && titlebar_h.is_finite() && titlebar_h > 0.0 {
+        avail -= titlebar_h;
+    }
+    if docked_bottom_dock && dock_h.is_finite() && dock_h > 0.0 {
+        avail -= dock_h;
+    }
+    avail.max(0.0)
+}
+
+/// Full-width bottom drawer for portrait (`vp_h > vp_w * 1.25`) or narrow (`vp_w < 560`) windows.
+fn bottom_dir_drawer(
+    model: &Entity<WindowShell>,
+    drawer_h: f32,
+    t: ThemeTokens,
+    window: &Window,
+    cx: &mut Context<IrisWindow>,
+) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(drawer_h))
+        .rounded_t(t.radius_lg)
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(super::sidebar::render_sidebar(
+            model, true, true, window, cx,
+        ))
 }
 
 pub(in crate::ui) fn render_viewport(
@@ -681,13 +757,16 @@ pub(in crate::ui) fn render_viewport(
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
     let dir_popup_open = m.overlays.dir_popup.is_open();
-    let sidebar_floats = m.sidebar_floats();
+    let sidebar_layout = m.sidebar_layout_mode();
+    let sidebar_floats = sidebar_layout.is_floating();
+    let bottom_drawer_open = sidebar_layout.is_bottom_drawer() && dir_popup_open;
     let focus = m.focus.clone();
 
-    let kc = build_viewport_key_context_with_sidebar_nav(
+    let kc = build_viewport_key_context_with_sidebar_modes(
         m.has_blocking_overlay(),
         dir_popup_open,
         m.sidebar_kb_nav_active(),
+        m.sidebar_grid_nav_active(),
         m.text_inputs.is_any_focused(window),
         kind,
         vp.image.zoomed(),
@@ -792,31 +871,92 @@ pub(in crate::ui) fn render_viewport(
                 model, window, t, cx,
             ))
         })
-        .when(sidebar_floats && dir_popup_open, |d| {
-            let popup_bottom = if floating_dock && chrome_visible {
-                dock_h + floating_geom.margin_bottom
-            } else {
-                0.
-            };
-            // In a window the drawer covers the video: dim it so the sidebar reads as on top.
-            // Clicks on the scrim fall through to the viewport, which closes the drawer.
-            let d = d.when(!fullscreen, |d| {
-                d.child(div().absolute().inset_0().bg(t.scrim))
-            });
-            d.child(fullscreen_dir_popup(
-                model,
-                dir_side,
-                popup_bottom,
-                window,
-                cx,
-            ))
-        })
-        .when(floating_dock && chrome_visible, |d| {
-            d.child(floating_dock_bar(
-                floating_geom,
+        .when(
+            sidebar_floats && dir_popup_open && !bottom_drawer_open,
+            |d| {
+                let popup_bottom = if floating_dock && chrome_visible {
+                    dock_h + floating_geom.margin_bottom
+                } else {
+                    0.
+                };
+                // In a window the drawer covers the video: dim it so the sidebar reads as on top.
+                // Clicking the backdrop scrim dismisses the drawer without disturbing playback.
+                let d = d.when(!fullscreen, |d| {
+                    d.child(
+                        div()
+                            .id("sidebar-drawer-scrim")
+                            .absolute()
+                            .inset_0()
+                            .bg(t.scrim)
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                model_listener(model, |this, _, _, cx| {
+                                    this.dismiss_floating_sidebar_if_open(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                model_listener(model, |this, _, _, cx| {
+                                    this.dismiss_floating_sidebar_if_open(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                });
+                d.child(fullscreen_dir_popup(
+                    model,
+                    dir_side,
+                    popup_bottom,
+                    window,
+                    cx,
+                ))
+            },
+        )
+        .when(
+            floating_dock && chrome_visible && !bottom_drawer_open,
+            |d| {
+                d.child(floating_dock_bar(
+                    floating_geom,
+                    dock_h,
+                    super::controls::render_dock(model, true, window, cx),
+                ))
+            },
+        )
+        .when(bottom_drawer_open, |d| {
+            let docked_bottom_dock = pres.dock_visible && !pres.dock_floating;
+            let avail_h = available_viewport_height_for_bottom_drawer(
+                f32::from(window.viewport_size().height),
+                pres.docked_titlebar,
+                f32::from(t.titlebar_h),
+                docked_bottom_dock,
                 dock_h,
-                super::controls::render_dock(model, true, window, cx),
-            ))
+            );
+            let drawer_h = iris_app::compute_bottom_drawer_height(avail_h);
+            d.child(
+                div()
+                    .id("sidebar-bottom-drawer-scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(t.scrim)
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        model_listener(model, |this, _, _, cx| {
+                            this.dismiss_floating_sidebar_if_open(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(model, |this, _, _, cx| {
+                            this.dismiss_floating_sidebar_if_open(cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(bottom_dir_drawer(model, drawer_h, t, window, cx))
         })
 }
 
@@ -876,5 +1016,64 @@ mod tests {
             probe_surface_delta(state, docked_rect, [f64::NAN, 516.], f64::INFINITY);
         assert!(!invalid.any());
         assert_eq!(next, state);
+    }
+
+    #[test]
+    fn viewport_key_context_activates_sidebar_grid_nav_only_when_unblocked() {
+        let kc_grid = super::build_viewport_key_context_with_sidebar_modes(
+            false,
+            false,
+            true,
+            true,
+            false,
+            Some(iris_core::library::Kind::Video),
+            false,
+        );
+        assert!(kc_grid.contains("SidebarNav"));
+        assert!(kc_grid.contains("SidebarGridNav"));
+
+        let kc_list = super::build_viewport_key_context_with_sidebar_modes(
+            false,
+            false,
+            true,
+            false,
+            false,
+            Some(iris_core::library::Kind::Video),
+            false,
+        );
+        assert!(kc_list.contains("SidebarNav"));
+        assert!(!kc_list.contains("SidebarGridNav"));
+
+        let kc_blocked = super::build_viewport_key_context_with_sidebar_modes(
+            true,
+            false,
+            true,
+            true,
+            false,
+            Some(iris_core::library::Kind::Video),
+            false,
+        );
+        assert!(!kc_blocked.contains("SidebarGridNav"));
+    }
+
+    #[test]
+    fn bottom_drawer_height_subtracts_docked_chrome_and_keeps_scrim_at_min_window_size() {
+        // At MIN_WINDOW_SIZE (480x300) with docked titlebar (36px) + docked dock (52px),
+        // the video container is 212px tall; drawer must fit inside and leave 64px top scrim.
+        let avail =
+            super::available_viewport_height_for_bottom_drawer(300.0, true, 36.0, true, 52.0);
+        assert_eq!(avail, 212.0);
+        let drawer_h = iris_app::compute_bottom_drawer_height(avail);
+        assert!(drawer_h < avail, "drawer must not clip inside container");
+        assert!(
+            avail - drawer_h >= iris_app::BOTTOM_DRAWER_TOP_CLEARANCE - 0.5,
+            "clickable top scrim clearance must remain visible (avail={avail}, drawer_h={drawer_h})"
+        );
+
+        // Fullscreen / floating chrome uses full window height.
+        let avail_fs =
+            super::available_viewport_height_for_bottom_drawer(800.0, false, 36.0, false, 52.0);
+        assert_eq!(avail_fs, 800.0);
+        assert_eq!(iris_app::compute_bottom_drawer_height(avail_fs), 496.0);
     }
 }

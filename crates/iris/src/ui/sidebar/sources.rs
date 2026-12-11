@@ -44,9 +44,14 @@ fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
     }
 }
 
-pub(super) fn render_browse_home(model: &Entity<WindowShell>, cx: &App) -> impl IntoElement {
+pub(super) fn render_browse_home(
+    model: &Entity<WindowShell>,
+    compact_header: bool,
+    cx: &App,
+) -> impl IntoElement {
     let t = ThemeTokens::of(cx);
     let privacy_mode = model.read(cx).settings().privacy_mode;
+    let row_h = super::sidebar_chrome_metrics(compact_header).home_row_h;
     div()
         .id("sidebar-browse-home")
         .w_full()
@@ -65,12 +70,12 @@ pub(super) fn render_browse_home(model: &Entity<WindowShell>, cx: &App) -> impl 
         .pb(px(10.))
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(if compact_header { 8. } else { 14. }))
         .when(!privacy_mode, |d| {
             d.child(recent_history_section(model, t, cx))
         })
-        .child(locations_section(model, t, cx))
-        .children(panels_section(model, t, cx))
+        .child(locations_section(model, row_h, t, cx))
+        .children(panels_section(model, row_h, t, cx))
         .child(manage_plugins_row(model, t, cx))
 }
 
@@ -78,6 +83,7 @@ pub(super) fn render_browse_home(model: &Entity<WindowShell>, cx: &App) -> impl 
 pub(super) fn render_plugin_panel_page(
     model: &Entity<WindowShell>,
     plugin_id: &str,
+    compact_header: bool,
     window: &gpui::Window,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -150,7 +156,7 @@ pub(super) fn render_plugin_panel_page(
                 .w_full()
                 .flex_none()
                 .px(px(10.))
-                .py(px(6.))
+                .py(px(if compact_header { 3. } else { 6. }))
                 .flex()
                 .items_center()
                 .when(!m.hide_shell_dividers(), |d| {
@@ -236,12 +242,13 @@ fn home_row(
     glyph: Icon,
     title: String,
     active: bool,
+    row_h: f32,
     t: ThemeTokens,
 ) -> Stateful<Div> {
     div()
         .id(id)
         .w_full()
-        .h(px(HOME_ROW_H))
+        .h(px(row_h))
         .px(px(8.))
         .flex()
         .items_center()
@@ -259,8 +266,6 @@ fn home_row(
         )
 }
 
-const HOME_ROW_H: f32 = 32.;
-
 fn chevron(t: ThemeTokens) -> Div {
     div()
         .flex_none()
@@ -270,7 +275,7 @@ fn chevron(t: ThemeTokens) -> Div {
 }
 
 /// 位置: the local folder, pinned bookmarks, and one entry per source plugin.
-fn locations_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_plugin: Option<String> = match m.catalog().active_source() {
@@ -284,7 +289,7 @@ fn locations_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> D
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| loc.pick("本地文件夹", "Local Folder").to_owned());
-    let local_row = home_row("home-loc-local", Icon::Folder, local_title, false, t)
+    let local_row = home_row("home-loc-local", Icon::Folder, local_title, false, row_h, t)
         .child(chevron(t))
         .on_click(model_listener(model, |this, _, w, cx| {
             if this.catalog().local_dir().folder().is_some() {
@@ -310,6 +315,7 @@ fn locations_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> D
                 glyph,
                 g.plugin_name.to_owned(),
                 is_active,
+                row_h,
                 t,
             )
             .when(g.sources.len() > 1, |d| {
@@ -391,7 +397,12 @@ fn locations_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> D
 }
 
 /// 插件面板: plugins that publish a sidebar panel but have no sources.
-fn panels_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Option<Div> {
+fn panels_section(
+    model: &Entity<WindowShell>,
+    row_h: f32,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<Div> {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let rows: Vec<Stateful<Div>> = m
@@ -406,7 +417,7 @@ fn panels_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Opti
             } else {
                 panel.title.clone()
             };
-            home_row(("home-panel", i), Icon::Puzzle, title, false, t)
+            home_row(("home-panel", i), Icon::Puzzle, title, false, row_h, t)
                 .child(chevron(t))
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
@@ -817,6 +828,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     let wid = this.window_id;
                     let target_uri = uri.clone();
                     let target_title = stored_title.clone();
+                    this.dismiss_floating_sidebar_if_open(cx);
                     cx.defer(move |cx| {
                         super::super::window_manager::WindowManager::route_open_media_uri_from_window(
                             wid,

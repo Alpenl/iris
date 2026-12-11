@@ -3,9 +3,12 @@
 //! Minimal-mode window controls & macOS traffic-light visibility, session sidebar
 //! width hints, and dynamic Windows App Menu popup anchoring.
 
-use gpui::{Bounds, Pixels, Size};
+use gpui::{Bounds, Context, Pixels, Size};
 use iris_api::{DockMode, TitlebarMode};
-use iris_app::{EffectiveShellConfig, SidebarWidthParams, resolve_responsive_sidebar_width};
+use iris_app::{
+    EffectiveShellConfig, SidebarLayoutMode, SidebarWidthParams, compute_side_drawer_width,
+    resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_is_narrow_at,
+};
 use iris_core::settings::DEFAULT_WINDOW_SIZE;
 
 use crate::ui::WindowShell;
@@ -279,15 +282,61 @@ impl WindowShell {
         )
     }
 
-    /// The sidebar shows as an overlay drawer over the video: always in fullscreen, and in
-    /// windows too narrow to dock it (see [`iris_app::sidebar_floats_at`]).
+    /// Current responsive presentation mode of the sidebar (`Docked`, `SideDrawer`, or `BottomDrawer`).
+    pub(in crate::ui) fn sidebar_layout_mode(&self) -> SidebarLayoutMode {
+        resolve_sidebar_layout_mode(
+            self.chrome.last_viewport_w,
+            self.chrome.last_viewport_h,
+            self.is_fullscreen(),
+        )
+    }
+
+    /// The sidebar shows as an overlay drawer over the video: in fullscreen, narrow/medium
+    /// windows (`vp_w < 824`), or portrait viewports (`vp_h > vp_w * 1.25`).
     pub(in crate::ui) fn sidebar_floats(&self) -> bool {
-        self.is_fullscreen() || iris_app::sidebar_floats_at(self.chrome.last_viewport_w)
+        self.sidebar_layout_mode().is_floating()
+    }
+
+    /// The sidebar renders as a full-width bottom drawer (`vp_w < 560` or portrait `vp_h > vp_w * 1.25`).
+    pub(in crate::ui) fn sidebar_is_bottom_drawer(&self) -> bool {
+        self.sidebar_layout_mode().is_bottom_drawer()
+    }
+
+    /// Dismisses an open floating / bottom drawer sidebar (e.g. on scrim click or starting playback).
+    pub(in crate::ui) fn dismiss_floating_sidebar_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+            self.overlays.dir_popup = super::DirectoryPopup::Hidden;
+            self.catalog_ui.sidebar_kb_active = false;
+            self.catalog_ui.source_tab_dropdown_open = false;
+            self.sync_view_timer(cx);
+            self.notify_ui(cx);
+        }
     }
 
     /// The sidebar is open and docked beside the video, taking layout width.
     pub(in crate::ui) fn docked_sidebar_open(&self) -> bool {
         !self.sidebar_floats() && self.settings().directory_open
+    }
+
+    /// Rendered logical width of the sidebar body (full viewport width for bottom drawer).
+    pub(in crate::ui) fn effective_sidebar_content_width(&self, viewport_w: f32) -> f32 {
+        let live_vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w
+        } else {
+            self.chrome.last_viewport_w
+        };
+        let mode =
+            resolve_sidebar_layout_mode(live_vw, self.chrome.last_viewport_h, self.is_fullscreen());
+        if mode.is_bottom_drawer() {
+            live_vw
+        } else {
+            self.effective_sidebar_width_for(live_vw, mode.is_floating())
+        }
+    }
+
+    /// True when the rendered sidebar body is narrower than `272px`.
+    pub(in crate::ui) fn sidebar_is_narrow_for(&self, viewport_w: f32) -> bool {
+        sidebar_is_narrow_at(self.effective_sidebar_content_width(viewport_w))
     }
 
     pub(in crate::ui) fn effective_sidebar_width(&self) -> f32 {
@@ -319,7 +368,7 @@ impl WindowShell {
         } else {
             DEFAULT_WINDOW_SIZE.0
         };
-        resolve_responsive_sidebar_width(SidebarWidthParams {
+        let width = resolve_responsive_sidebar_width(SidebarWidthParams {
             custom_width: s.directory_width,
             auto_width: s.directory_width_auto,
             density: s.sidebar_row_density,
@@ -329,7 +378,12 @@ impl WindowShell {
             ref_width,
             viewport_w: live_vw,
             floating,
-        })
+        });
+        if floating {
+            compute_side_drawer_width(width, live_vw, self.is_fullscreen())
+        } else {
+            width
+        }
     }
 
     pub(in crate::ui) fn effective_sidebar_width_for_fit(&self, ref_width: f32) -> f32 {

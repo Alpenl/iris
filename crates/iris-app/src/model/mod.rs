@@ -80,17 +80,19 @@ impl AppModel<Session> {
             Vec::new(),
             now,
         );
-        let startup_sidebar_mode = workbench
+        let preset_sidebar_mode = workbench
             .startup_preset_transition
             .as_ref()
-            .and_then(|t| t.sidebar_mode)
-            .unwrap_or(SidebarMode::Browse);
-        let catalog = CatalogController::load(
-            startup_sidebar_mode,
+            .and_then(|t| t.sidebar_mode);
+        let mut catalog = CatalogController::load(
+            preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
             now,
         );
+        if let Some(mode) = preset_sidebar_mode {
+            catalog.set_sidebar_mode(mode);
+        }
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.updater = UpdaterController::live();
         model.plugins.enable_github_updater();
@@ -122,17 +124,19 @@ impl AppModel<Session> {
             Vec::new(),
             now,
         );
-        let startup_sidebar_mode = workbench
+        let preset_sidebar_mode = workbench
             .startup_preset_transition
             .as_ref()
-            .and_then(|t| t.sidebar_mode)
-            .unwrap_or(SidebarMode::Browse);
-        let catalog = CatalogController::load(
-            startup_sidebar_mode,
+            .and_then(|t| t.sidebar_mode);
+        let mut catalog = CatalogController::load(
+            preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
             now,
         );
+        if let Some(mode) = preset_sidebar_mode {
+            catalog.set_sidebar_mode(mode);
+        }
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))

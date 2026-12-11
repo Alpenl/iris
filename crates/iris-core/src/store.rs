@@ -590,6 +590,18 @@ impl Store {
         }
     }
 
+    /// Raw watch progress ratio `(position / duration).clamp(0.0, 1.0)` whenever a record
+    /// has `duration > 0` and `position >= 5.0` (including near-end records where
+    /// [`Self::progress_ratio`] returns `None` to suppress resume).
+    pub fn watched_ratio(&self, uri: &MediaUri) -> Option<f32> {
+        let r = self.record_for(uri)?;
+        if r.duration.is_finite() && r.duration > 0. && r.position.is_finite() && r.position >= 5. {
+            Some((r.position / r.duration).clamp(0., 1.) as f32)
+        } else {
+            None
+        }
+    }
+
     pub fn resume(&self, uri: &MediaUri) -> f64 {
         self.record_for(uri)
             .filter(|r| r.position >= 5. && r.position < r.duration - 5.)

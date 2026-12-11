@@ -18,6 +18,7 @@ use iris_core::store::ColorLabel;
 use super::chrome::DirectoryPopup;
 use super::context_menu::ContextMenu;
 use super::kit::text_buffer::TextInputBuffers;
+use super::sidebar::PlaylistFocusTarget;
 use crate::platform::FileAssociationStatus;
 
 /// Centralized form-field keys for Settings text inputs (`TextInputBuffers::form_fields`).
@@ -252,8 +253,9 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
-    pub(in crate::ui) queue_focus_index: Option<usize>,
+    pub(in crate::ui) playlist_focus: Option<PlaylistFocusTarget>,
     pub(in crate::ui) sidebar_kb_active: bool,
+    pub(in crate::ui) source_tab_dropdown_open: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
     pub(in crate::ui) queue_scroll: UniformListScrollHandle,
     pub(in crate::ui) hovered_queue_row: Option<usize>,

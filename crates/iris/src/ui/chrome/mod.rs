@@ -481,6 +481,7 @@ pub(super) struct WindowChromeState {
     pub(super) _traffic_lights_resync: Option<gpui::Task<()>>,
     pub(super) pending_focus_reconcile: bool,
     pub(in crate::ui) last_viewport_w: f32,
+    pub(in crate::ui) last_viewport_h: f32,
     pub(super) last_shell_sidebar_width: Option<f32>,
     pub(in crate::ui) sidebar_width_hint_overridden: bool,
     pub(in crate::ui) startup_synced: bool,
@@ -500,6 +501,11 @@ impl WindowChromeState {
             initial_window.size.0
         } else {
             DEFAULT_WINDOW_SIZE.0
+        };
+        let last_viewport_h = if initial_window.size.1.is_finite() && initial_window.size.1 > 0. {
+            initial_window.size.1
+        } else {
+            DEFAULT_WINDOW_SIZE.1
         };
         Self {
             probes: LayoutProbes::default(),
@@ -524,6 +530,7 @@ impl WindowChromeState {
             _traffic_lights_resync: None,
             pending_focus_reconcile: false,
             last_viewport_w,
+            last_viewport_h,
             last_shell_sidebar_width: None,
             sidebar_width_hint_overridden: false,
             startup_synced: false,
@@ -581,6 +588,7 @@ impl WindowShell {
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.overlays.close_all();
         self.catalog_ui.sidebar_kb_active = false;
+        self.catalog_ui.source_tab_dropdown_open = false;
         self.sync_view_timer(cx);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
@@ -656,6 +664,9 @@ impl WindowShell {
         t: ThemeTokens,
     ) -> bool {
         let vp_w = f32::from(viewport.width);
+        if self.sidebar_is_bottom_drawer() && self.overlays.dir_popup.is_open() {
+            return false;
+        }
         if !self.has_sidebar_bottom_entries(vp_w, t) || self.sidebar_bottom_entries_pinned() {
             return false;
         }
@@ -713,6 +724,9 @@ impl WindowShell {
     ) -> bool {
         let pres = self.shell_presentation();
         if !pres.dock_visible {
+            return false;
+        }
+        if self.sidebar_is_bottom_drawer() && self.overlays.dir_popup.is_open() {
             return false;
         }
         let sidebar_w =

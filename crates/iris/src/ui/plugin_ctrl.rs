@@ -192,6 +192,7 @@ impl WindowShell {
                         self.app.set_sidebar_mode(mode);
                     }
                     if open == Some(false) {
+                        self.catalog_ui.source_tab_dropdown_open = false;
                         if self.sidebar_floats() {
                             self.overlays.dir_popup = DirectoryPopup::Hidden;
                         } else if let Some(wb) =
@@ -200,6 +201,9 @@ impl WindowShell {
                             self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
                         }
                     } else if open == Some(true) || mode.is_some() {
+                        if mode.is_none() && !self.sidebar_is_visible() {
+                            self.app.apply_default_sidebar_mode_on_open();
+                        }
                         if self.sidebar_floats() {
                             self.overlays.dir_popup = DirectoryPopup::Manual;
                             self.wake_cursor(cx);

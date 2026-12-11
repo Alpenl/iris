@@ -135,6 +135,23 @@ fn entry_action_buttons(
         .collect()
 }
 
+/// Adapts large 2× cover cards to compact 1× rows when the sidebar is narrow (`< 272px`).
+pub(super) fn effective_sidebar_row_density(
+    density: SidebarRowDensity,
+    sidebar_w: f32,
+) -> SidebarRowDensity {
+    if iris_app::sidebar_is_narrow_at(sidebar_w) {
+        SidebarRowDensity::Compact
+    } else {
+        density
+    }
+}
+
+/// Whether multi-source plugin tabs collapse into a compact dropdown selector (`sidebar_w < 272px`).
+pub(super) fn should_collapse_source_tabs(source_count: usize, sidebar_w: f32) -> bool {
+    source_count > 1 && iris_app::sidebar_is_narrow_at(sidebar_w)
+}
+
 /// Banner over a plugin source listing: name, back-to-local, filters, load/error/auth state.
 /// Plugin location header: 「首页 / 插件名 / 文件夹…」 breadcrumbs with the settings gear,
 /// the search box of searchable sources, the source tab row, filters and load state.
@@ -145,6 +162,8 @@ fn source_banner(
     has_source_filters: bool,
     has_rows: bool,
     hide_dividers: bool,
+    compact_header: bool,
+    sidebar_w: f32,
     window: &Window,
     t: ThemeTokens,
     cx: &App,
@@ -369,48 +388,150 @@ fn source_banner(
         None
     };
 
+    let dropdown_open = m.catalog_ui.source_tab_dropdown_open;
+    let collapse_tabs = should_collapse_source_tabs(sources.len(), sidebar_w);
     let tab_row = (sources.len() > 1).then(|| {
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.))
-            .children(sources.into_iter().enumerate().map(|(i, (sid, label))| {
-                let active = sid == ps.source_id;
-                let pid = ps.plugin_id.clone();
+        if collapse_tabs {
+            let active_label = sources
+                .iter()
+                .find(|(sid, _)| sid == &ps.source_id)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| ps.source_id.clone());
+            let pid = ps.plugin_id.clone();
+            let active_sid = ps.source_id.clone();
+            let trigger = div()
+                .id("src-tab-dropdown")
+                .w_full()
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .rounded(t.radius_sm)
+                .bg(if dropdown_open {
+                    t.selected
+                } else {
+                    t.window_bg
+                })
+                .border_1()
+                .border_color(if dropdown_open { t.accent } else { t.line })
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.line_strong))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.catalog_ui.source_tab_dropdown_open =
+                        !this.catalog_ui.source_tab_dropdown_open;
+                    this.notify_ui(cx);
+                }))
+                .child(
+                    ellipsis_text(active_label)
+                        .flex_1()
+                        .text_size(t.text_sm)
+                        .text_color(t.text),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(if dropdown_open { "▴" } else { "▾" }),
+                );
+            let menu = dropdown_open.then(|| {
                 div()
-                    .id(("src-tab", i))
-                    .h(px(24.))
-                    .px(px(8.))
+                    .id("src-tab-dropdown-menu")
+                    .w_full()
+                    .p(px(2.))
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .gap(px(2.))
                     .rounded(t.radius_sm)
-                    .cursor_pointer()
-                    .text_size(t.text_sm)
-                    .when(active, |d| d.bg(t.selected).text_color(t.text))
-                    .when(!active, |d| {
-                        d.text_color(t.text_dim)
-                            .hover(|s| s.bg(t.hover).text_color(t.text))
-                    })
-                    .child(label)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        if !active {
-                            this.browse_plugin_source(&pid, &sid, None, None, None, cx);
-                        }
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .children(sources.into_iter().enumerate().map(|(i, (sid, label))| {
+                        let active = sid == active_sid;
+                        let pid = pid.clone();
+                        div()
+                            .id(("src-tab-opt", i))
+                            .w_full()
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .rounded(t.radius_sm)
+                            .cursor_pointer()
+                            .text_size(t.text_sm)
+                            .when(active, |d| d.bg(t.selected).text_color(t.text))
+                            .when(!active, |d| {
+                                d.text_color(t.text_dim)
+                                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                            })
+                            .child(ellipsis_text(label).flex_1())
+                            .when(active, |d| d.child(icon(Icon::Check, 11., t.accent)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                this.catalog_ui.source_tab_dropdown_open = false;
+                                if !active {
+                                    this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                                } else {
+                                    this.notify_ui(cx);
+                                }
+                            }))
                     }))
-            }))
+            });
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(trigger)
+                .children(menu)
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .children(sources.into_iter().enumerate().map(|(i, (sid, label))| {
+                    let active = sid == ps.source_id;
+                    let pid = ps.plugin_id.clone();
+                    div()
+                        .id(("src-tab", i))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(t.radius_sm)
+                        .cursor_pointer()
+                        .text_size(t.text_sm)
+                        .when(active, |d| d.bg(t.selected).text_color(t.text))
+                        .when(!active, |d| {
+                            d.text_color(t.text_dim)
+                                .hover(|s| s.bg(t.hover).text_color(t.text))
+                        })
+                        .child(label)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            if !active {
+                                this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                            }
+                        }))
+                }))
+        }
     });
 
     div()
         .w_full()
         .flex_none()
         .px(px(10.))
-        .py(px(6.))
+        .py(px(if compact_header { 3. } else { 6. }))
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(if compact_header { 4. } else { 6. }))
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
         .child(crumb_row)
         .children(search_row)
@@ -724,6 +845,7 @@ fn folder_item_row(
                 .tooltip(tip(loc.pick("播放文件夹", "Play Folder"), None))
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.resolve_plugin_entry(&pid, &sid, &eid, Some(play_title.clone()), None, cx);
+                    this.dismiss_floating_sidebar_if_open(cx);
                 }))
                 .into_any_element(),
         )
@@ -907,6 +1029,7 @@ fn media_item_row(
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.catalog_ui.sidebar_kb_active = false;
             this.open_catalog_item(item.clone(), cx);
+            this.dismiss_floating_sidebar_if_open(cx);
         }))
         .into_any_element()
 }
@@ -1032,6 +1155,8 @@ fn render_dir_row(
 pub(super) fn render_sidebar_files(
     model: &Entity<WindowShell>,
     scrollbar_right_inset: f32,
+    compact_header: bool,
+    sidebar_w: f32,
     window: &Window,
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
@@ -1084,6 +1209,8 @@ pub(super) fn render_sidebar_files(
             has_source_filters,
             row_count > 0,
             hide_dividers,
+            compact_header,
+            sidebar_w,
             window,
             t,
             cx,
@@ -1135,7 +1262,10 @@ pub(super) fn render_sidebar_files(
                 ActiveSource::Plugin(ps) => (ps.loading, ps.error.is_some()),
                 ActiveSource::Local => (false, false),
             };
-            let density = m.settings().sidebar_row_density;
+            let eff_sidebar_w =
+                m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
+            let density =
+                effective_sidebar_row_density(m.settings().sidebar_row_density, eff_sidebar_w);
             let row_h = sidebar_row_height(t, density);
             let row_ctx = DirRowCtx {
                 cur_uri: cur_uri.as_ref(),
@@ -1419,35 +1549,38 @@ pub(super) fn render_sidebar_files(
                                                         MediaUri::HttpUrl(_) => Icon::Link,
                                                     };
                                                     div()
-                                                        .id(("dir-empty-rec", i))
-                                                        .w_full()
-                                                        .min_h(t.control_h_md)
-                                                        .px(px(8.))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.))
-                                                        .rounded(t.radius_sm)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(t.hover))
-                                                        .child(icon(glyph, 13., t.text_dim))
-                                                        .child(
-                                                            ellipsis_text(label)
-                                                                .flex_1()
-                                                                .text_size(t.text_sm)
-                                                                .text_color(t.text_muted),
-                                                        )
-                                                        .on_click(model_listener(
-                                                            model,
-                                                            move |this, _, _, cx| {
-                                                                this.catalog_ui.sidebar_kb_active =
-                                                                    false;
-                                                                this.open_media_uri(
-                                                                    &uri,
-                                                                    stored_title.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
+                                                    .id(("dir-empty-rec", i))
+                                                    .w_full()
+                                                    .min_h(t.control_h_md)
+                                                    .px(px(8.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .rounded(t.radius_sm)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.hover))
+                                                    .child(icon(glyph, 13., t.text_dim))
+                                                    .child(
+                                                        ellipsis_text(label)
+                                                            .flex_1()
+                                                            .text_size(t.text_sm)
+                                                            .text_color(t.text_muted),
+                                                    )
+                                                    .on_click(model_listener(
+                                                        model,
+                                                        move |this, _, _, cx| {
+                                                            this.catalog_ui.sidebar_kb_active =
+                                                                false;
+                                                            this.open_media_uri(
+                                                                &uri,
+                                                                stored_title.clone(),
+                                                                cx,
+                                                            );
+                                                            this.dismiss_floating_sidebar_if_open(
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
                                                 },
                                             ))
                                     }),
@@ -1609,6 +1742,29 @@ mod tests {
         assert_eq!(
             item_meta_with_description(&base(None, None), Some("  ")),
             None
+        );
+    }
+
+    #[test]
+    fn narrow_sidebar_collapses_multi_source_tabs_and_compacts_row_density() {
+        use iris_core::settings::SidebarRowDensity;
+
+        assert!(super::should_collapse_source_tabs(2, 271.9));
+        assert!(super::should_collapse_source_tabs(4, 220.0));
+        assert!(!super::should_collapse_source_tabs(1, 220.0));
+        assert!(!super::should_collapse_source_tabs(3, 272.0));
+
+        assert_eq!(
+            super::effective_sidebar_row_density(SidebarRowDensity::Comfortable, 271.9),
+            SidebarRowDensity::Compact
+        );
+        assert_eq!(
+            super::effective_sidebar_row_density(SidebarRowDensity::Comfortable, 272.0),
+            SidebarRowDensity::Comfortable
+        );
+        assert_eq!(
+            super::effective_sidebar_row_density(SidebarRowDensity::Compact, 320.0),
+            SidebarRowDensity::Compact
         );
     }
 }

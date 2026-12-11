@@ -776,6 +776,23 @@ impl PlayQueue {
         true
     }
 
+    /// Inserts `item` at `index` (clamped to `0..=len`), moving it if its URI is already present.
+    /// Returns the resulting index.
+    pub fn insert_at(&mut self, index: usize, item: QueueItem) -> usize {
+        if let Some(existing) = self.position_of(&item.uri) {
+            let dest = index.min(self.items.len().saturating_sub(1));
+            self.move_item(existing, dest);
+            return dest;
+        }
+        let dest = index.min(self.items.len());
+        self.push(item);
+        let last = self.items.len() - 1;
+        if dest < last {
+            self.move_item(last, dest);
+        }
+        dest
+    }
+
     /// Inserts (or moves) `item` so it plays immediately after `current` ("Play Next").
     /// Returns the item's resulting base index in the queue.
     pub fn insert_next(&mut self, current: Option<&MediaUri>, item: QueueItem) -> usize {

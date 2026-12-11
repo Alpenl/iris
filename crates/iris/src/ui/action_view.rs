@@ -323,7 +323,9 @@ impl WindowShell {
             if self.overlays.dir_popup.is_open() {
                 self.overlays.dir_popup = DirectoryPopup::Hidden;
                 self.catalog_ui.sidebar_kb_active = false;
+                self.catalog_ui.source_tab_dropdown_open = false;
             } else {
+                self.app.apply_default_sidebar_mode_on_open();
                 self.overlays.dir_popup = DirectoryPopup::Manual;
                 if activate_kb {
                     self.activate_sidebar_kb_nav();
@@ -339,6 +341,11 @@ impl WindowShell {
             return;
         }
         let (dir_open, wb) = self.app.workbench_mut().toggle_docked_directory();
+        if dir_open {
+            self.app.apply_default_sidebar_mode_on_open();
+        } else {
+            self.catalog_ui.source_tab_dropdown_open = false;
+        }
         self.sync_view_timer(cx);
         self.reconcile_input_focus(window, cx);
         if dir_open {
@@ -554,6 +561,7 @@ impl WindowShell {
             }
             EscapeStep::CloseDirPopup => {
                 self.catalog_ui.sidebar_kb_active = false;
+                self.catalog_ui.source_tab_dropdown_open = false;
                 self.sync_view_timer(cx);
                 self.focus.focus(window);
                 self.wake_cursor(cx);
@@ -576,7 +584,10 @@ impl WindowShell {
                 platform::toggle_fullscreen(window, self.settings().always_on_top);
             }
             EscapeStep::Noop => {
-                if self.sidebar_kb_nav_active() {
+                if self.catalog_ui.source_tab_dropdown_open {
+                    self.catalog_ui.source_tab_dropdown_open = false;
+                    self.notify_ui(cx);
+                } else if self.sidebar_kb_nav_active() {
                     self.catalog_ui.sidebar_kb_active = false;
                     self.focus.focus(window);
                     self.wake_cursor(cx);
