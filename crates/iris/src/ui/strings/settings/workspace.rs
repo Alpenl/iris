@@ -278,17 +278,27 @@ pub(in crate::ui) const fn plugin_official_note(loc: UiLocale) -> &'static str {
     )
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(in crate::ui) const fn developer_mode_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    match loc {
+        UiLocale::ZhHans => (
+            "开发者模式",
+            "给插件作者用：从本地开发目录载入插件，改完一键热重载。载入仍会弹出权限审核，权限变多时重新审核。只载入你自己写或信任的代码。",
+        ),
+        UiLocale::En => (
+            "Developer Mode",
+            "For plugin authors: load a plugin from a local dev folder and hot-reload it after edits. Loading still opens a permission review, and a reload that asks for more permissions is reviewed again. Only load code you wrote or trust.",
+        ),
+    }
+}
+
 pub(in crate::ui) const fn dev_plugin_dir_btn(loc: UiLocale) -> &'static str {
     loc.pick("开发目录…", "Dev Folder…")
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 pub(in crate::ui) const fn dev_plugin_dir_prompt(loc: UiLocale) -> &'static str {
     loc.pick("选择插件开发目录", "Choose Plugin Dev Folder")
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 pub(in crate::ui) const fn dev_plugin_reload_btn(loc: UiLocale) -> &'static str {
     loc.pick("热重载", "Hot Reload")
 }

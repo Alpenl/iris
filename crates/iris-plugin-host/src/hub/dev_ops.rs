@@ -1,7 +1,6 @@
-//! Dev-only (`debug_assertions` or `feature = "devtools"`) coordinator
+//! Developer-mode coordinator
 //! operations for local plugin directory review, hot-reload, and in-memory
 //! dev source tracking.
-#![cfg(any(debug_assertions, feature = "devtools"))]
 
 use std::{
     collections::BTreeSet,

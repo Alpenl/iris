@@ -309,6 +309,95 @@ impl<S: SessionPort> AppModel<S> {
         self.plugins.modal_mut().mark_focus_pending();
     }
 
+    /// Local dev-folder sideload and hot reload are available: the user turned on
+    /// developer mode in settings, or this is a debug / `devtools` build (where
+    /// `IRIS_CONTROL` and `scripts/iris-plugin.py` drive them). Each sideload still
+    /// goes through the standard Host Permission Review.
+    pub fn plugin_developer_mode_enabled(&self) -> bool {
+        cfg!(any(debug_assertions, feature = "devtools")) || self.settings().plugin_developer_mode
+    }
+
+    /// Submits a local plugin development directory (or `.irisplugin` archive) for
+    /// standard Host Permission Review.
+    pub fn plugin_dev_review_path(
+        &mut self,
+        path: PathBuf,
+    ) -> (Result<Id, ErrorCode>, PluginBatchOutcome) {
+        let mut out = PluginBatchOutcome::default();
+        if !self.plugin_developer_mode_enabled() {
+            return (Err(ErrorCode::Denied), out);
+        }
+        let res = self.plugins.window().dev_review_path(path);
+        match res {
+            Ok(_) => out.push_toast(
+                self.active_locale
+                    .pick("正在验证本地开发插件…", "Verifying local dev plugin…"),
+                false,
+            ),
+            Err(error) => {
+                log::warn!("dev plugin review rejected: {error:?}");
+                let prefix = self
+                    .active_locale
+                    .pick("无法审核开发插件", "Cannot review dev plugin");
+                out.push_toast(
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(self.active_locale, error)
+                    ),
+                    true,
+                );
+            }
+        }
+        self.reconcile_plugin_outcome(&mut out);
+        (res, out)
+    }
+
+    /// Triggers a developer-mode hot-reload for `plugin_id` from `path` (or its
+    /// remembered in-memory dev source path when `path` is `None`).
+    pub fn plugin_dev_reload(
+        &mut self,
+        plugin_id: &str,
+        path: Option<PathBuf>,
+    ) -> (Result<(), ErrorCode>, PluginBatchOutcome) {
+        let mut out = PluginBatchOutcome::default();
+        if !self.plugin_developer_mode_enabled() {
+            return (Err(ErrorCode::Denied), out);
+        }
+        let res = self.plugins.window().dev_reload(plugin_id, path);
+        match res {
+            Ok(()) => {
+                let msg = match self.active_locale {
+                    iris_core::locale::UiLocale::ZhHans => format!("正在热重载 {plugin_id}…"),
+                    iris_core::locale::UiLocale::En => format!("Hot-reloading {plugin_id}…"),
+                };
+                out.push_toast(msg, false);
+            }
+            Err(error) => {
+                log::warn!("dev plugin reload rejected for {plugin_id}: {error:?}");
+                let err_label = crate::i18n::error_code_label(self.active_locale, error);
+                let msg = match self.active_locale {
+                    iris_core::locale::UiLocale::ZhHans => {
+                        format!("无法热重载 {plugin_id} · {err_label}")
+                    }
+                    iris_core::locale::UiLocale::En => {
+                        format!("Cannot hot-reload {plugin_id} · {err_label}")
+                    }
+                };
+                out.push_toast(msg, true);
+            }
+        }
+        self.reconcile_plugin_outcome(&mut out);
+        (res, out)
+    }
+
+    /// Returns the in-memory local dev source path currently associated with `plugin_id`.
+    pub fn plugin_dev_source_path(&self, plugin_id: &str) -> Option<PathBuf> {
+        if !self.plugin_developer_mode_enabled() {
+            return None;
+        }
+        self.plugins.window().dev_source_path(plugin_id)
+    }
+
     pub fn review_plugin_package(&mut self, path: PathBuf) -> PluginBatchOutcome {
         let mut out = self.plugins.review_package_path(path);
         self.reconcile_plugin_outcome(&mut out);

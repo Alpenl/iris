@@ -233,17 +233,14 @@ impl WindowSession {
         self.client.review(path)
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub fn dev_review_path(&self, path: PathBuf) -> Result<Id, ErrorCode> {
         self.client.dev_review_path(path)
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub fn dev_reload(&self, plugin: &str, path: Option<PathBuf>) -> Result<(), ErrorCode> {
         self.client.dev_reload(plugin, path)
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub fn dev_source_path(&self, plugin: &str) -> Option<PathBuf> {
         self.client.dev_source_path(plugin)
     }

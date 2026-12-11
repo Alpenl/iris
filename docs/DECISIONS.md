@@ -82,6 +82,7 @@
 | 4.15 | **Windows 标题栏右上角四控一体布局**：在 `crates/iris/src/ui/titlebar.rs` 的所有带标题栏模式（Standard / DualRow / Floating / OverlayHover，含 `480px` 窄窗）中，将 `[Pin, Min, Max, Close]` 固定置于分隔线右侧的 `flex_none` 尾部四控簇（`win_control_group`），`Side::Right` 时的 `SidebarToggle` 放入分隔线左侧 `right_tools`，杜绝被插队或挤压；`Minimal` 隐藏标题栏继续使用统一齐高 40px 四连窗口控制条（160px）。 | 已落实（待 Windows 实体机走查） |
 | 4.16 | **社区目录不再限定 `iris-plugins` 组织（取代 4.12 的组织收口）**：删除 `PLUGIN_REGISTRY_ORG` 与 owner 校验，`registry.json` 可收录任意 GitHub owner 的仓库。原因：收录必须把仓库转进组织，外部作者不愿交出所有权，组织里的插件全部落到一位维护者身上；而 owner 校验并不提供安全边界——目录「安装…」与手动 `owner/repo` 安装走同一条 SHA-256 校验和权限审核路径。收口点改为 `iris-plugins/.github` 的 `registry.json` PR 审核（该仓库 CI 按宿主规则校验条目）。卡片照常显示 `github_spec`，作者署名不作身份依据。已发布客户端遇到非组织条目会告警并跳过，不影响其余条目，不做兼容桥接。 | 已落实 |
 | 4.17 | **`iris-api` / `iris-plugin-sdk` 发布到 crates.io**：外部作者此前只能用 git 依赖拉整个 iris 仓库，宿主每发一版还要跟着改 tag。两个 crate 改为 `publish = true`，补齐元数据与 README，`iris-plugin-sdk` 对 `iris-api` 加 `version = "0.0.1"`；`.github/workflows/plugin-sdk-publish.yml`（`crates-io` 环境的 `CARGO_REGISTRY_TOKEN`）只上传 crates.io 上缺失的版本。版本仍跟随插件接口版本（4.13），发布后改动进入发布包的内容须先给对应 crate 升版本。crate 名与已发布版本不可撤回。 | 已落实（首发待维护者配置 token） |
+| 4.18 | **正式版开发者模式**：本地开发目录侧载与热重载原先只在 debug / `devtools` 构建里编译，外部插件作者要么自己编译宿主，要么每次改完都重新打包安装。现在 `iris-plugin-host` 不再有 `devtools` 特性，侧载代码进正式版；入口由持久化设置 `plugin_developer_mode`（默认关）控制，开关在「设置 → 插件 → 发现」，说明写明只载入自己写或信任的代码。安全边界不变：每次侧载仍走标准权限审核，热重载在权限或 `network` 扩张时重新审核，开发源路径只存内存、重启即失效；`IRIS_CONTROL` 仍只在 debug / `devtools` 构建监听。这个开关与「安装本地 .irisplugin」同一信任级别，只是省去打包。 | 已落实 |
 
 ## 5. 许可：路线 B
 

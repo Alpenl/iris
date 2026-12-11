@@ -306,7 +306,6 @@ impl Package {
             .flatten()
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(crate) fn from_dev_dir(dir: &Path) -> Result<Self, ErrorCode> {
         let meta = std::fs::symlink_metadata(dir).map_err(|_| ErrorCode::IoError)?;
         if meta.file_type().is_symlink() {
@@ -323,7 +322,6 @@ impl Package {
         Self::from_files(files, Provenance::User)
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(crate) fn to_stored_zip(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()
@@ -347,10 +345,8 @@ impl Package {
     }
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 const MAX_DEV_DIR_DEPTH: usize = 16;
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorCode> {
     #[cfg(unix)]
     let file = {
@@ -382,7 +378,6 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorC
     Ok(file)
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 fn collect_dev_dir(
     dir: &Path,
     prefix: &str,

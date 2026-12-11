@@ -282,14 +282,12 @@ class IrisPluginCliTests(unittest.TestCase):
             {"git": "https://github.com/Alpenl/iris", "package": "iris-plugin-sdk"},
         )
 
-    def test_check_devtools_gates_guards_plugin_host_and_dev_modules(self):
+    def test_check_devtools_gates_keeps_dev_sideload_a_runtime_setting(self):
         dt_root = self.root / "repo"
         gated = (
             "crates/iris/src/debug.rs",
             "crates/iris-core/src/player/mod.rs",
             "crates/iris-app/src/model/debug.rs",
-            "crates/iris-plugin-host/src/installation/dev.rs",
-            "crates/iris-plugin-host/src/hub/dev_ops.rs",
         )
         for rel in gated:
             p = dt_root / rel
@@ -299,26 +297,19 @@ class IrisPluginCliTests(unittest.TestCase):
         valid_pkgs = {
             "iris": {"features": {"devtools": ["iris-core/devtools", "iris-app/devtools"]}},
             "iris-core": {"features": {"devtools": []}},
-            "iris-app": {"features": {"devtools": ["iris-core/devtools", "iris-plugin-host/devtools"]}},
-            "iris-plugin-host": {"features": {"devtools": []}},
+            "iris-app": {"features": {"devtools": ["iris-core/devtools"]}},
+            "iris-plugin-host": {"features": {"test-support": []}},
         }
         check_project.check_devtools_gates(valid_pkgs, dt_root)
 
         bad_host = {
             **valid_pkgs,
-            "iris-plugin-host": {"features": {"default": ["devtools"]}},
+            "iris-plugin-host": {"features": {"devtools": []}},
         }
-        with self.assertRaisesRegex(AssertionError, "iris-plugin-host enables devtools by default"):
+        with self.assertRaisesRegex(AssertionError, "iris-plugin-host must not define a devtools feature"):
             check_project.check_devtools_gates(bad_host, dt_root)
 
-        bad_forward = {
-            **valid_pkgs,
-            "iris-app": {"features": {"devtools": ["iris-core/devtools"]}},
-        }
-        with self.assertRaisesRegex(AssertionError, "must forward iris-plugin-host/devtools"):
-            check_project.check_devtools_gates(bad_forward, dt_root)
-
-        (dt_root / "crates/iris-plugin-host/src/installation/dev.rs").write_text("pub fn ungated() {}\n", encoding="utf-8")
+        (dt_root / "crates/iris-app/src/model/debug.rs").write_text("pub fn ungated() {}\n", encoding="utf-8")
         with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
             check_project.check_devtools_gates(valid_pkgs, dt_root)
 

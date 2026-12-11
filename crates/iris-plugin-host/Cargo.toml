@@ -10,7 +10,6 @@ license.workspace = true
 workspace = true
 
 [features]
-devtools = []
 test-support = []
 
 [dependencies]
