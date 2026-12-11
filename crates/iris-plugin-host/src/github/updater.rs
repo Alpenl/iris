@@ -436,6 +436,13 @@ fn run_worker_loop(
                         }
                         Ok(None) => {}
                         Err(err) => {
+                            if shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
+                                log::debug!(
+                                    "github plugin update check cancelled for {}: {err}",
+                                    target.plugin_id
+                                );
+                                break;
+                            }
                             errors += 1;
                             log::warn!(
                                 "github plugin update check failed for {}: {err}",

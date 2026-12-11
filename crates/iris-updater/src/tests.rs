@@ -1096,6 +1096,184 @@ fn windows_portable_swap_handles_brackets_and_nested_dirs_on_apply_and_rollback(
 
 #[cfg(windows)]
 #[test]
+fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // 1. Happy path: dir_delta with a nested subdirectory and delete-list entry inside it.
+    let fixture = WindowsSwapFixture::new(false);
+    std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/old-crate")).unwrap();
+    std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/keep-crate")).unwrap();
+    std::fs::write(fixture.app.join("iris.exe"), "old-exe").unwrap();
+    std::fs::write(fixture.app.join("unins000.exe"), "uninstaller").unwrap();
+    std::fs::write(
+        fixture
+            .app
+            .join("compliance/rust-licenses/old-crate/LICENSE"),
+        "old-license",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture
+            .app
+            .join("compliance/rust-licenses/keep-crate/LICENSE"),
+        "old-keep",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(
+        fixture
+            .staged
+            .payload_path
+            .join("compliance/rust-licenses/keep-crate"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(
+        fixture
+            .staged
+            .payload_path
+            .join("compliance/rust-licenses/new-crate"),
+    )
+    .unwrap();
+    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new-exe").unwrap();
+    std::fs::write(
+        fixture
+            .staged
+            .payload_path
+            .join("compliance/rust-licenses/keep-crate/LICENSE"),
+        "new-keep",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture
+            .staged
+            .payload_path
+            .join("compliance/rust-licenses/new-crate/LICENSE"),
+        "new-license",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.staged.staging_dir.join("delete-list.txt"),
+        "compliance/rust-licenses/old-crate/LICENSE\nunins000.exe\n",
+    )
+    .unwrap();
+
+    let output = fixture.run("dir_delta", 999_999_999);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("Payload swap completed"), "stdout={stdout}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
+        "new-exe"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.app.join("unins000.exe")).unwrap(),
+        "uninstaller"
+    );
+    assert!(
+        !fixture
+            .app
+            .join("compliance/rust-licenses/old-crate/LICENSE")
+            .exists()
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            fixture
+                .app
+                .join("compliance/rust-licenses/keep-crate/LICENSE")
+        )
+        .unwrap(),
+        "new-keep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            fixture
+                .app
+                .join("compliance/rust-licenses/new-crate/LICENSE")
+        )
+        .unwrap(),
+        "new-license"
+    );
+    assert!(!fixture.staged.staging_dir.exists());
+    fixture.assert_restarted(true);
+
+    // 2. Rollback path: lock target iris.exe exclusively so Apply-TreeFast moves `compliance/`
+    // atomically first and then fails on `iris.exe`; both `dst` and staged `src` must roll back.
+    let rb = WindowsSwapFixture::new(false);
+    std::fs::create_dir_all(rb.app.join("compliance/rust-licenses/old-crate")).unwrap();
+    std::fs::write(rb.app.join("iris.exe"), "old-exe").unwrap();
+    std::fs::write(
+        rb.app.join("compliance/rust-licenses/old-crate/LICENSE"),
+        "old-license",
+    )
+    .unwrap();
+    std::fs::create_dir_all(
+        rb.staged
+            .payload_path
+            .join("compliance/rust-licenses/new-crate"),
+    )
+    .unwrap();
+    std::fs::write(rb.staged.payload_path.join("iris.exe"), "new-exe").unwrap();
+    std::fs::write(
+        rb.staged
+            .payload_path
+            .join("compliance/rust-licenses/new-crate/LICENSE"),
+        "new-license",
+    )
+    .unwrap();
+    std::fs::write(
+        rb.staged.staging_dir.join("delete-list.txt"),
+        "compliance/rust-licenses/old-crate/LICENSE\n",
+    )
+    .unwrap();
+
+    let lock_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(rb.app.join("iris.exe"))
+        .unwrap();
+    let rb_out = rb.run("dir_delta", 999_999_999);
+    drop(lock_handle);
+
+    let rb_stderr = String::from_utf8_lossy(&rb_out.stderr);
+    assert_eq!(rb_out.status.code(), Some(1), "{rb_stderr}");
+    assert_eq!(
+        std::fs::read_to_string(rb.app.join("iris.exe")).unwrap(),
+        "old-exe"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rb.app.join("compliance/rust-licenses/old-crate/LICENSE")).unwrap(),
+        "old-license"
+    );
+    assert!(
+        !rb.app
+            .join("compliance/rust-licenses/new-crate/LICENSE")
+            .exists()
+    );
+    assert_eq!(
+        std::fs::read_to_string(rb.staged.payload_path.join("iris.exe")).unwrap(),
+        "new-exe"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            rb.staged
+                .payload_path
+                .join("compliance/rust-licenses/new-crate/LICENSE")
+        )
+        .unwrap(),
+        "new-license"
+    );
+    assert!(rb.staged.staging_dir.join("ready.json").is_file());
+    rb.assert_restarted(false);
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
     let fixture = WindowsSwapFixture::new(true);
     std::fs::write(

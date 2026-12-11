@@ -1,4 +1,4 @@
-use super::{Control, events};
+use super::{Control, LogDecision, events};
 use crate::{
     actor::{Actor, Executor, Status, Update},
     diagnostics::DiagnosticSource,
@@ -174,33 +174,60 @@ impl Control {
                     self.sources = sources.clone();
                 }
                 HostCommand::Log { level, message } => {
-                    if self.log_limiter.allow() {
-                        let lvl = match level {
-                            LogLevel::Debug => EventLevel::Debug,
-                            LogLevel::Info => EventLevel::Info,
-                            LogLevel::Warn => EventLevel::Warn,
-                            LogLevel::Error => EventLevel::Error,
-                        };
-                        let redacted = logging::redact_text(message);
-                        logging::event_kv(
-                            lvl,
-                            "plugin",
-                            "log",
-                            &[
-                                ("plugin", self.installed.plugin_id.as_str()),
-                                ("message", redacted.as_str()),
-                            ],
-                        );
-                        self.setup.resources.diagnostics.record_log(
-                            &self.installed.plugin_id,
-                            *level,
-                            message,
-                        );
-                    } else {
-                        self.setup
-                            .resources
-                            .diagnostics
-                            .record_dropped_log(&self.installed.plugin_id);
+                    let redacted = logging::redact_text(message);
+                    match self
+                        .log_limiter
+                        .decide(*level, &redacted, std::time::Instant::now())
+                    {
+                        LogDecision::Emit { suppressed } => {
+                            let lvl = match level {
+                                LogLevel::Debug => EventLevel::Debug,
+                                LogLevel::Info => EventLevel::Info,
+                                LogLevel::Warn => EventLevel::Warn,
+                                LogLevel::Error => EventLevel::Error,
+                            };
+                            if suppressed > 0 {
+                                let suppressed_str = suppressed.to_string();
+                                logging::event_kv(
+                                    lvl,
+                                    "plugin",
+                                    "log",
+                                    &[
+                                        ("plugin", self.installed.plugin_id.as_str()),
+                                        ("message", redacted.as_str()),
+                                        ("suppressed_since_last", suppressed_str.as_str()),
+                                    ],
+                                );
+                            } else {
+                                logging::event_kv(
+                                    lvl,
+                                    "plugin",
+                                    "log",
+                                    &[
+                                        ("plugin", self.installed.plugin_id.as_str()),
+                                        ("message", redacted.as_str()),
+                                    ],
+                                );
+                            }
+                            self.setup.resources.diagnostics.record_log(
+                                &self.installed.plugin_id,
+                                *level,
+                                message,
+                            );
+                        }
+                        LogDecision::SuppressedRepeat => {
+                            self.setup.resources.diagnostics.record_log(
+                                &self.installed.plugin_id,
+                                *level,
+                                message,
+                            );
+                        }
+                        LogDecision::RateLimited => {
+                            self.setup
+                                .resources
+                                .diagnostics
+                                .record_dropped_log(&self.installed.plugin_id);
+                        }
                     }
                 }
                 _ => {}
