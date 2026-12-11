@@ -92,7 +92,7 @@ impl Review {
         }
         Self::from_bytes_detailed(bytes, Some(github), installer, resources, cancel, false)
     }
-    fn from_bytes_detailed(
+    pub(super) fn from_bytes_detailed(
         bytes: Vec<u8>,
         github: Option<GithubSourceRecord>,
         installer: &Installer,

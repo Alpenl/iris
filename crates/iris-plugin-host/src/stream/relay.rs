@@ -371,6 +371,9 @@ fn serve(
                 range.total = Some(total);
             }
             if let Some(rem) = stream.remaining {
+                if range.partial && rem == 0 {
+                    return Err(ErrorCode::RangeInvalid);
+                }
                 range.len = Some(rem);
             } else if stream.eof {
                 let total = range

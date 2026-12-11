@@ -518,7 +518,7 @@ impl WebDav {
             return Vec::new();
         };
         if job.seq != seq {
-            job.cancel(host);
+            state.probe = Some(job);
             return Vec::new();
         }
         match job.complete(result, host) {
@@ -534,6 +534,11 @@ impl WebDav {
                 commands
             }
             Ok(probe::Progress::Ready { item_count }) => {
+                if !self.loaded {
+                    state.last_probe = None;
+                    let _ = self.reload(Some(window), host);
+                    return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
+                }
                 if let Err(msg) =
                     self.revalidate_probed_server(state, &job.modal_id, &mut job.validated)
                 {

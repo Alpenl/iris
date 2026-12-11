@@ -96,6 +96,10 @@ impl WebDav {
         values: &BTreeMap<String, String>,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
+        if !self.loaded {
+            let _ = self.reload(Some(window), host);
+            return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
+        }
         if self.config_owner.is_some() {
             return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }
@@ -121,6 +125,10 @@ impl WebDav {
         open_after_save: bool,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
+        if !self.loaded {
+            let _ = self.reload(Some(window), host);
+            return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
+        }
         if self.config_owner.is_some() {
             return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }

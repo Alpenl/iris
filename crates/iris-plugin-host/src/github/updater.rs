@@ -223,14 +223,37 @@ impl PluginUpdaterHandle {
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            // Coalesce duplicate check requests if one is already queued.
-            if q.jobs.iter().any(|j| matches!(j, PendingJob::Check { .. })) {
-                return false;
+            // Coalesce duplicate check requests if one is already queued, upgrading a
+            // queued background check (`manual: false`) to `manual: true` when requested.
+            if let Some(PendingJob::Check {
+                manual: queued_manual,
+                targets: queued_targets,
+            }) = q
+                .jobs
+                .iter_mut()
+                .find(|j| matches!(j, PendingJob::Check { .. }))
+            {
+                if manual && !*queued_manual {
+                    *queued_manual = true;
+                    for target in targets {
+                        if let Some(existing) = queued_targets
+                            .iter_mut()
+                            .find(|t| t.plugin_id == target.plugin_id)
+                        {
+                            *existing = target;
+                        } else {
+                            queued_targets.push(target);
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            } else {
+                if q.jobs.len() >= 8 {
+                    return false;
+                }
+                q.jobs.push_back(PendingJob::Check { manual, targets });
             }
-            if q.jobs.len() >= 8 {
-                return false;
-            }
-            q.jobs.push_back(PendingJob::Check { manual, targets });
         }
         self.ensure_worker_spawned().is_ok()
     }

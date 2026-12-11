@@ -308,7 +308,7 @@ impl Package {
 
     pub(crate) fn from_dev_dir(dir: &Path) -> Result<Self, ErrorCode> {
         let meta = std::fs::symlink_metadata(dir).map_err(|_| ErrorCode::IoError)?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(ErrorCode::Unsupported);
         }
         if !meta.is_dir() {
@@ -347,6 +347,21 @@ impl Package {
 
 const MAX_DEV_DIR_DEPTH: usize = 16;
 
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorCode> {
     #[cfg(unix)]
     let file = {
@@ -363,7 +378,23 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorC
                 }
             })?
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| ErrorCode::IoError)?;
+        let meta = file.metadata().map_err(|_| ErrorCode::IoError)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorCode::Unsupported);
+        }
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
     let file = {
         let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
         if meta.file_type().is_symlink() {
@@ -414,7 +445,7 @@ fn collect_dev_dir(
         }
         let meta = std::fs::symlink_metadata(&path).map_err(|_| ErrorCode::IoError)?;
         let ft = meta.file_type();
-        if ft.is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(ErrorCode::Unsupported);
         }
         if ft.is_dir() {

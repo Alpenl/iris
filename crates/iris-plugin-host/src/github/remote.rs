@@ -282,7 +282,12 @@ fn try_resolve_via_cdn(
                 for a in doc.assets {
                     if is_safe_irisplugin_filename(&a.name)
                         && let Some(sha) = normalize_sha256(&a.sha256)
-                        && parse_trusted_github_url(&a.url, allow_loopback_http).is_ok()
+                        && is_valid_latest_json_asset_url(
+                            &a.url,
+                            &spec.owner,
+                            &spec.repo,
+                            allow_loopback_http,
+                        )
                     {
                         candidates.push(CandidateEntry {
                             name: a.name,
@@ -321,6 +326,43 @@ fn try_resolve_via_cdn(
     }
 
     Ok(None)
+}
+
+fn is_valid_latest_json_asset_url(
+    raw_url: &str,
+    owner: &str,
+    repo: &str,
+    allow_loopback_http: bool,
+) -> bool {
+    let Ok(parsed) = parse_trusted_github_url(raw_url, allow_loopback_http) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("github.com") {
+        let mut segments = parsed.path_segments().into_iter().flatten();
+        let Some(url_owner) = segments.next() else {
+            return false;
+        };
+        let Some(url_repo) = segments.next() else {
+            return false;
+        };
+        let Some(releases) = segments.next() else {
+            return false;
+        };
+        if !url_owner.eq_ignore_ascii_case(owner)
+            || !url_repo.eq_ignore_ascii_case(repo)
+            || releases != "releases"
+        {
+            return false;
+        }
+        let rest: Vec<&str> = segments.collect();
+        if rest.is_empty() || rest.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+            return false;
+        }
+    }
+    true
 }
 
 fn try_resolve_via_github_api(

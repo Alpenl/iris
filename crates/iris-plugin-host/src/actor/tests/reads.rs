@@ -113,3 +113,55 @@ fn receive_cancellable_wakes_immediately_on_http_cancel() {
     drop(ticket);
     shared.stop();
 }
+
+#[test]
+fn read_lease_drop_releases_ledger_reservation_before_slot_counter() {
+    let shared = mailbox();
+    // Pre-reserve 4 of 8 per-plugin StreamRead units in the Ledger and hold 3 mailbox
+    // read slots, so the 4th mailbox read sits at BOTH the 4-slot mailbox cap AND the
+    // 8-unit Ledger cap. Any slot release before Ledger release would hit QuotaExceeded.
+    let _pinned = shared
+        .ledger
+        .reserve(&shared.owner, &[(Resource::StreamRead, 4)])
+        .unwrap();
+    let mut held = Vec::new();
+    for i in 0..3 {
+        let ticket = shared.read("resource".into(), i, 1, None).unwrap();
+        drop(shared.next().unwrap());
+        held.push(ticket);
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    for round in 0..200u64 {
+        let ticket = shared
+            .read("resource".into(), 100 + round, 1, None)
+            .unwrap();
+        let req_id = ticket.request;
+        drop(shared.next().unwrap());
+        let b = barrier.clone();
+        let m = shared.clone();
+        let releaser = std::thread::spawn(move || {
+            b.wait();
+            m.fail(req_id, ErrorCode::IoError).unwrap();
+            drop(ticket);
+        });
+        barrier.wait();
+        while shared.active_read_slots() == 4 {
+            std::hint::spin_loop();
+        }
+        let reacquired = shared
+            .read("resource".into(), 1000 + round, 1, None)
+            .expect("once ReadLease decrements slot counter, Ledger StreamRead must already be released");
+        releaser.join().unwrap();
+        drop(shared.next().unwrap());
+        shared.fail(reacquired.request, ErrorCode::IoError).unwrap();
+        drop(reacquired);
+    }
+    for ticket in held {
+        shared.fail(ticket.request, ErrorCode::IoError).unwrap();
+        drop(ticket);
+    }
+    drop(_pinned);
+    assert_eq!(shared.ledger.used(None, Resource::StreamRead), 0);
+    assert_eq!(shared.ledger.used(None, Resource::HostBytes), 0);
+    shared.stop();
+}

@@ -519,6 +519,18 @@ pub(crate) struct RequestGrant {
     activity: Activity,
 }
 impl RequestGrant {
+    pub(crate) fn for_single_request(&self) -> Result<Arc<RequestGrant>, ErrorCode> {
+        self.check_live()?;
+        let cancel = self.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        Ok(Arc::new(RequestGrant {
+            network: self.network.clone(),
+            kind: self.kind,
+            origin: self.origin.clone(),
+            redirect_origins: Mutex::new(VecDeque::new()),
+            cancel,
+            activity: self.activity.clone(),
+        }))
+    }
     fn has_redirect_origin(&self, origin: &Origin) -> bool {
         self.redirect_origins
             .lock()
@@ -723,7 +735,7 @@ impl RequestGrant {
         if self.check_url(&next).is_ok() {
             return Ok(());
         }
-        if !allow_public_cross_origin || self.kind != TransportKind::Http {
+        if !allow_public_cross_origin || self.kind != TransportKind::Http || self.origin.is_none() {
             return Err(ErrorCode::Denied);
         }
         self.check_url(&previous)?;

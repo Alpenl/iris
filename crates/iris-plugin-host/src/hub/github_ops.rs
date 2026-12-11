@@ -1,7 +1,6 @@
 //! Coordinator worker operations for GitHub plugin package review, silent
 //! same-origin upgrade with capability/network escalation gating, and policy updates.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,9 +8,9 @@ use iris_api::v2::{ErrorCode, Id};
 use iris_base::rt::{CancelToken, Deadline};
 
 use super::{
-    Notice, PluginStatus, ReviewSummary,
+    Notice, ReviewSummary,
     jobs::{DecisionResult, Work, guarded, guarded_detailed},
-    worker::{PendingReview, Plugin, Worker},
+    worker::{PendingReview, PendingUpgrade, Worker},
 };
 use crate::{
     github::GithubSourceRecord,
@@ -73,13 +72,24 @@ impl Worker {
         }
         let installer = self.config.installer.clone();
         let resources = self.config.runtime.resources.clone();
+        let job_id = Id(super::super::instance::next_id()?);
         let cancel = CancelToken::new();
+        let job_cancel = cancel.clone();
+        let repo_key = (
+            github.owner.to_ascii_lowercase(),
+            github.repo.to_ascii_lowercase(),
+        );
         self.submit(true, "github-upgrade", move || Work::GithubUpgraded {
+            job_id,
             window,
             manual,
             result: guarded_detailed(|| {
                 let decision = installer.apply_or_review_github_upgrade_detailed(
-                    bytes, github, manual, &resources, &cancel,
+                    bytes,
+                    github,
+                    manual,
+                    &resources,
+                    &job_cancel,
                 )?;
                 let manifest = match &decision {
                     GithubUpgradeDecision::Applied { installed, .. } => {
@@ -89,54 +99,58 @@ impl Worker {
                 };
                 Ok((decision, manifest))
             }),
-        })
+        })?;
+        self.upgrade_jobs.insert(
+            job_id,
+            PendingUpgrade {
+                plugin_id: None,
+                github_repo: Some(repo_key),
+                cancel,
+            },
+        );
+        Ok(())
     }
 
     pub(crate) fn on_github_upgraded(
         &mut self,
+        job_id: Id,
         window: Id,
         manual: bool,
         result: DecisionResult<GithubUpgradeDecision>,
     ) {
+        let cancelled = self
+            .upgrade_jobs
+            .remove(&job_id)
+            .is_some_and(|job| job.cancel.is_cancelled());
         match result {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
             Ok((GithubUpgradeDecision::Applied { installed, version }, manifest)) => {
                 let installed = *installed;
+                if self.shutdown || cancelled || self.uninstalling.contains(&installed.plugin_id) {
+                    return;
+                }
+                let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
+                    return;
+                };
                 let enabled = !self.config.disabled.contains(&installed.plugin_id);
-                if let Some(state) = self.plugins.get_mut(&installed.plugin_id) {
-                    state.stop();
-                    if let Some(control) = state.control.take()
-                        && !control.is_quiescent()
-                    {
-                        self.retiring.push(control);
-                    }
-                    state.record = Ok(installed.clone());
-                    state.manifest = manifest;
-                    state.enabled = enabled;
-                    state.failure = None;
-                    state.restart = enabled;
-                } else {
-                    self.plugins.insert(
-                        installed.plugin_id.clone(),
-                        Plugin {
-                            record: Ok(installed.clone()),
-                            manifest,
-                            enabled,
-                            status: if enabled {
-                                PluginStatus::Dormant
-                            } else {
-                                PluginStatus::Disabled
-                            },
-                            failure: None,
-                            binding: None,
-                            sources: None,
-                            control: None,
-                            loading: None,
-                            restart: enabled,
-                            attached: BTreeSet::new(),
-                            global_updates: Vec::new(),
-                        },
-                    );
+                let old_installation_id = state
+                    .record
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.installation_id.clone());
+                state.stop();
+                if let Some(control) = state.control.take()
+                    && !control.is_quiescent()
+                {
+                    self.retiring.push(control);
+                }
+                state.record = Ok(installed.clone());
+                state.manifest = manifest;
+                state.enabled = enabled;
+                state.failure = None;
+                state.restart = enabled;
+                if let Some(old_id) = old_installation_id {
+                    self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
                 }
                 self.dirty = true;
                 if let Some(win) = self.active_window(window)
@@ -160,6 +174,13 @@ impl Worker {
                 },
                 _,
             )) => {
+                if self.shutdown
+                    || cancelled
+                    || self.uninstalling.contains(&plugin_id)
+                    || !self.plugins.contains_key(&plugin_id)
+                {
+                    return;
+                }
                 let presented = if let Some(review) = review {
                     match self.present_github_review(window, *review) {
                         Ok(()) => true,
@@ -185,9 +206,9 @@ impl Worker {
                 }
             }
             Err((error, message)) => {
-                if error == ErrorCode::Cancelled && !manual {
+                if error == ErrorCode::Cancelled && (!manual || cancelled) {
                     log::info!(
-                        "GitHub automatic update cancelled (policy changed or task cancelled)"
+                        "GitHub update cancelled (policy changed, uninstalled, or task cancelled)"
                     );
                 } else {
                     log::warn!("GitHub update execution failed: {error:?}");

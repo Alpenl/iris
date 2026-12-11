@@ -148,6 +148,7 @@ impl Worker {
                 if self.uninstalling.contains(&plugin) {
                     return;
                 }
+                self.cancel_upgrade_jobs(&plugin);
                 if let Some(state) = self.plugins.get_mut(&plugin) {
                     state.stop();
                     state.enabled = false;

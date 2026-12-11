@@ -797,3 +797,170 @@ fn probe_rejects_commit_and_test_refresh_if_edited_server_was_removed_mid_probe(
         );
     }
 }
+
+#[test]
+fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+
+    // Window 2 starts a ProbeJob { save_after: true } to add a second server.
+    let values = BTreeMap::from([
+        ("name".into(), "Office NAS".into()),
+        ("endpoint".into(), "https://office.example/dav/".into()),
+        ("auth".into(), "none".into()),
+        ("_probe".into(), "save".into()),
+    ]);
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::ModalSubmit {
+                    id: modal::ADD_MODAL_ID.into(),
+                    values,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (origin_op, _) = host.pop();
+    plugin
+        .event(
+            scoped(
+                2,
+                done(
+                    origin_op,
+                    json!({"ok":{"origin":"https://office.example","origin_grant":"800","insecure_auth":false}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (http_op, _) = host.pop();
+    plugin
+        .event(
+            scoped(
+                2,
+                done(
+                    http_op,
+                    json!({"ok":{"state":"response","stream_handle":"801","status":207,"url":"https://office.example/dav/","headers":[],"written":null}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (read_op, _) = host.pop();
+
+    // Window 1 starts a config mutation (Remove) and closes mid-write -> lost_scope sets loaded = false.
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: iris_plugin_sdk::api::SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (_rm_op, _) = host.pop();
+    plugin
+        .event(HostEvent::WindowClosed { window: Id(1) }, &mut host)
+        .unwrap();
+    assert!(!plugin.loaded);
+
+    // Window 2's probe finishes with Ready, but must NOT persist stale servers over disk.
+    host.blobs.insert(
+        Id(802),
+        b"<d:multistatus xmlns:d='DAV:'></d:multistatus>".to_vec(),
+    );
+    let cmds = plugin
+        .event(
+            scoped(
+                2,
+                done(read_op, json!({"ok":{"eof":true,"text":null,"blob":"802"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("还在读取")
+    ));
+    assert!(plugin.config_owner.is_none());
+    let (_, reload_task) = host.pop();
+    assert!(
+        matches!(reload_task, iris_plugin_sdk::api::v2::task::Task::StateRead { ref key } if key == "servers"),
+        "expected reload StateRead instead of StateWrite, got {reload_task:?}"
+    );
+    assert!(
+        host.tasks.is_empty(),
+        "must not issue StateWrite/SecretWrite"
+    );
+}
+
+#[test]
+fn stale_probe_seq_completion_preserves_active_probe() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    let values = BTreeMap::from([
+        ("name".into(), "Active".into()),
+        ("endpoint".into(), "https://active.example/dav/".into()),
+        ("auth".into(), "none".into()),
+        ("_probe".into(), "test".into()),
+    ]);
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalSubmit {
+                    id: modal::ADD_MODAL_ID.into(),
+                    values,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (active_op, _) = host.pop();
+    assert!(plugin.windows.get(&Id(1)).unwrap().probe.is_some());
+    let active_seq = plugin
+        .windows
+        .get(&Id(1))
+        .unwrap()
+        .probe
+        .as_ref()
+        .unwrap()
+        .seq;
+
+    // Inject a stale WindowOp::Probe with an older seq and deliver its completion.
+    let stale_op = Id(9999);
+    plugin
+        .windows
+        .get_mut(&Id(1))
+        .unwrap()
+        .ops
+        .track(stale_op, WindowOp::Probe(active_seq + 99))
+        .unwrap();
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                done(stale_op, json!({"error":{"code":-3,"message":"stale"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(cmds.is_empty());
+    assert!(
+        plugin
+            .windows
+            .get(&Id(1))
+            .unwrap()
+            .probe
+            .as_ref()
+            .is_some_and(|p| p.seq == active_seq),
+        "stale probe completion must restore active probe instead of cancelling it"
+    );
+    assert!(
+        !host.closed.contains(&active_op),
+        "active probe operation must not be cancelled by stale seq completion"
+    );
+}
