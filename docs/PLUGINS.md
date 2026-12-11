@@ -5,7 +5,7 @@
 ## 1. 安装、GitHub 分发与自动更新
 
 在「设置 → 插件」中提供三个子页：**已安装（Installed）**、**发现（Discover）**与**权限（Permissions）**，覆盖插件浏览、安装（含开发版侧载）、详情管理与权限审计：
-- **只读社区插件与主题目录（`registry.json`）**：打开「设置 → 插件 → 发现」顶部即展示「社区目录」，默认从 `https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json` 拉取并按分类/关键词浏览 `iris-plugins` 组织下的社区主题皮肤与插件（兼容旧版 `<= v0.0.26` 的同源索引见 [examples/registry.json](../examples/registry.json)，完整 Schema、组织约束与安全规则见 [社区目录规范](PLUGIN_REGISTRY.md)）。目录仅作只读发现，点击「安装…」前校验 `min_iris_version` 与 `api_version`，随后 100% 路由至下述 GitHub 安装校验与权限审核流，不引入任何新信任边界；同标签页下的「权限」子页提供按 5 类高敏感能力分组汇总的权限审计总览，点击插件条目可直接进入其详情页。
+- **只读社区插件与主题目录（`registry.json`）**：打开「设置 → 插件 → 发现」顶部即展示「社区目录」，默认从 `https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json` 拉取并按分类/关键词浏览经审核收录的社区主题皮肤与插件，仓库由作者各自维护（兼容旧版 `<= v0.0.26` 的同源索引见 [examples/registry.json](../examples/registry.json)，完整 Schema、收录规则与安全规则见 [社区目录规范](PLUGIN_REGISTRY.md)）。目录仅作只读发现，点击「安装…」前校验 `min_iris_version` 与 `api_version`，随后 100% 路由至下述 GitHub 安装校验与权限审核流，不引入任何新信任边界；同标签页下的「权限」子页提供按 5 类高敏感能力分组汇总的权限审计总览，点击插件条目可直接进入其详情页。
 - **从 GitHub 安装（npm 风格）**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「GitHub 仓库…」（或通过命令面板）输入 `owner/repo`、`github:owner/repo`、`owner/repo#v0.0.2`（或 `@v0.0.2` 锁定版本）及完整 GitHub 仓库/Release 链接。宿主优先读取 GitHub Releases 的 `SHA256SUMS` / `latest.json`（回退 `api.github.com` 资产 `digest`），流式校验 `.irisplugin` 的 `SHA-256` 摘要与 Wasm 模块后打开宿主权限审核弹窗，不在批准前执行模块。
 - **从本地安装**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「本地安装包…」选择 `.irisplugin` 包，经同样的快照校验与权限审核后安装。
 - **本地开发目录侧载与热重载（仅 debug / `--features devtools` 构建，普通发布版彻底剥离）**：在「设置 → 插件 → 发现」点击「开发目录…」选择本地解压插件目录（或通过 `scripts/iris-plugin.py open` / `IRIS_CONTROL` 的 `plugin_dev_open` 触发），首次加载仍须经标准宿主权限审核与 Wasm 预编译；后续在「已安装」中点击该插件进入详情页并点击「热重载」（或运行 `scripts/iris-plugin.py reload` / `plugin_reload`）时，若权限与 `network` 声明未扩张则保留原 `installation_id`（凭据、Cookie 与插件状态不丢失）原地热替换生效，若新增能力或变更网络范围则自动升级回权限审核弹窗（`Review`）。
@@ -29,7 +29,7 @@
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（`preferred_chrome_style: floating`，保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高密度双行工作台 Theme v2（`preferred_chrome_style: dual_row`，显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（`0.1.0`，目标接口 `api_version: "0.0.1"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件（如 Bilibili、红果短剧、YouTube、百度网盘、Slate 等）统一托管于 [`iris-plugins`](https://github.com/iris-plugins) 组织独立仓库，通过公开 `iris-plugin-sdk`（`0.0.1`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（`0.1.0`，目标接口 `api_version: "0.0.1"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（`0.0.1`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`，临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。旧 `plugin_state/` 仅作为官方迁移输入，成功前保留旧资料和凭据；第三方插件不能借同 ID 领取旧凭据。
 

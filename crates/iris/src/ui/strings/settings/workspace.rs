@@ -641,8 +641,8 @@ pub(in crate::ui) const fn plugin_directory_title(loc: UiLocale) -> &'static str
 
 pub(in crate::ui) const fn plugin_directory_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "精选插件索引仅收录 iris-plugins 组织仓库（只读 CDN，SHA-256 校验与原生权限审核）；手动 GitHub 与本地包安装不受限制",
-        "Curated index lists plugins from the iris-plugins GitHub org (read-only CDN with SHA-256 & permission review; manual GitHub/local installs remain unrestricted)",
+        "经审核收录的插件与主题，作者各自维护仓库；安装前同样校验 SHA-256 并弹出权限审核。想收录自己的插件，到 iris-plugins/.github 提 PR",
+        "Reviewed plugins and themes, each maintained in its author's own repository; installs still verify SHA-256 and ask for permission review. To list yours, open a PR on iris-plugins/.github",
     )
 }
 
@@ -703,8 +703,8 @@ pub(in crate::ui) const fn plugin_dir_install_btn(loc: UiLocale) -> &'static str
     loc.pick("安装…", "Install…")
 }
 
-pub(in crate::ui) const fn plugin_dir_switch_org_btn(loc: UiLocale) -> &'static str {
-    loc.pick("切换至组织版…", "Switch to Org…")
+pub(in crate::ui) const fn plugin_dir_switch_source_btn(loc: UiLocale) -> &'static str {
+    loc.pick("切换至目录版…", "Switch to Listed…")
 }
 
 pub(in crate::ui) fn plugin_dir_api_incompat_badge(

@@ -141,7 +141,7 @@
 }
 ```
 
-> 注：6 个 `example.*` 示例已从发现目录移除，仅作为本地 SDK 参考示例保留在 [`examples/plugins/`](../examples/plugins/README.md)。社区用户仍可通过「手动安装 → GitHub 仓库…」输入任意 `owner/repo` 或通过「本地安装包…」安装 `.irisplugin`，`PLUGIN_REGISTRY_ORG = "iris-plugins"` 仅约束内置发现目录。
+> 注：6 个 `example.*` 示例已从发现目录移除，仅作为本地 SDK 参考示例保留在 [`examples/plugins/`](../examples/plugins/README.md)。社区用户仍可通过「手动安装 → GitHub 仓库…」输入任意 `owner/repo` 或通过「本地安装包…」安装 `.irisplugin`。自 4.16 起内置发现目录也不再限定组织，见 [DECISIONS.md](DECISIONS.md)。
 
 ---
 
