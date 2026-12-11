@@ -53,6 +53,7 @@
 - **外部输入零注入 & 统一脱敏**：任何外源输入、URL 与插件消息绝不拼接为 mpv 命令字符串；所有运行日志与结构化事件必须走 `iris-core::logging` 的单一脱敏路径。
 - **持久化 Fail-Closed 与前向兼容**：配置文件/记录读盘或解析失败时必须阻断后续覆盖写回（保留磁盘原件），严禁静默回退为空默认值并在下次保存时覆盖用户数据；文本/TSV 配置写回时保留未知键或未来扩展列。
 - **官方插件确定性同步**：修改 `crates/iris-api`、`crates/iris-plugin-sdk`、`crates/iris-plugin-guides` 或 `crates/iris-plugin-webdav` 时，必须同步运行 `scripts/build-official-plugins.py` 校验或更新 `Resources/Plugins/` 内嵌产物与摘要。
+- **已发布 SDK 先升版本**：`iris-api`、`iris-plugin-sdk` 已发布到 crates.io（见 [docs/DECISIONS.md](docs/DECISIONS.md) 4.17）。改动会进入发布包的内容时，同一 PR 里给对应 crate 升版本；已发布的版本不可覆盖。
 - **实事求是验证**：不在未编译或未实测的平台上宣称“已验证”；若本机环境无法编译 GPUI（`crates/iris`）或链接 `libmpv`，最终验收一律以 GitHub Actions 的 macOS / Windows 全量 CI 为准。
 
 ---
