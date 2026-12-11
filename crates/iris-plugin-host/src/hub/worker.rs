@@ -73,6 +73,11 @@ pub(super) struct PendingReview {
     pub expires: Deadline,
     pub review: Option<Review>,
 }
+pub(super) struct PendingUpgrade {
+    pub plugin_id: Option<String>,
+    pub github_repo: Option<(String, String)>,
+    pub cancel: CancelToken,
+}
 pub(super) struct Worker {
     pub shared: Arc<Shared>,
     pub config: Config,
@@ -84,6 +89,7 @@ pub(super) struct Worker {
     pub review_slots: BTreeSet<Id>,
     pub dev_review_sources: BTreeMap<Id, PathBuf>,
     pub official_reviews: BTreeMap<String, Review>,
+    pub upgrade_jobs: BTreeMap<Id, PendingUpgrade>,
     pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
     pub origin_slots: BTreeSet<Id>,
     pub retiring: Vec<Control>,
@@ -112,6 +118,7 @@ impl Worker {
             review_slots: BTreeSet::new(),
             dev_review_sources: BTreeMap::new(),
             official_reviews: BTreeMap::new(),
+            upgrade_jobs: BTreeMap::new(),
             origins: BTreeMap::new(),
             origin_slots: BTreeSet::new(),
             retiring: Vec::new(),
@@ -251,6 +258,11 @@ impl Worker {
             .collect();
         for id in closing {
             self.close_window(id);
+        }
+        if self.shutdown {
+            for job in self.upgrade_jobs.values() {
+                job.cancel.cancel();
+            }
         }
         if self.windows.is_empty() || self.shutdown {
             for plugin in self.plugins.values_mut() {
@@ -575,7 +587,23 @@ impl Worker {
         }
     }
 
-    fn fail_plugin_requests(&self, id: &str, installation_id: &str, error: ErrorCode) {
+    pub(crate) fn cancel_upgrade_jobs(&self, plugin: &str) {
+        let repo = self
+            .plugins
+            .get(plugin)
+            .and_then(|p| p.record.as_ref().ok())
+            .and_then(|r| r.github.as_ref())
+            .map(|gh| (gh.owner.to_ascii_lowercase(), gh.repo.to_ascii_lowercase()));
+        for job in self.upgrade_jobs.values() {
+            if job.plugin_id.as_deref() == Some(plugin)
+                || (repo.is_some() && job.github_repo == repo)
+            {
+                job.cancel.cancel();
+            }
+        }
+    }
+
+    pub(crate) fn fail_plugin_requests(&self, id: &str, installation_id: &str, error: ErrorCode) {
         for (&window_id, window) in &self.windows {
             let ids = {
                 let mut state = window.inbox.lock();

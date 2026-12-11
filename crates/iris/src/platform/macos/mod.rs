@@ -885,6 +885,9 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
             let event_type: usize = msg_send![event, type];
             let source_window: id = msg_send![event, window];
             if matches!(event_type, 1 | 6) && source_window == win {
+                let retained_view = objc::rc::StrongPtr::retain(view);
+                let retained_win = objc::rc::StrongPtr::retain(win);
+                let (view, win) = (*retained_view, *retained_win);
                 let _: () = msg_send![win, performWindowDragWithEvent: event];
                 // AppKit's modal `performWindowDragWithEvent:` consumes the terminating
                 // `NSLeftMouseUp`, leaving GPUI's 60Hz `synthetic_drag` timer running forever.

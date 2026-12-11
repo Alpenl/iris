@@ -12,7 +12,7 @@ crates/
   iris-plugin-sdk/     Wasm 插件 Guest 侧 SDK：导出宏、类型化事件分发、异步任务/Blob 辅助与有界 JSON 校验（宿主零反向依赖）
   iris-plugin-guides/  官方构图辅助线插件（iris.guides）：使用公开 SDK 编译的可复现 Wasm 包
   iris-plugin-webdav/  官方 WebDAV 数据源插件（iris.webdav）：使用公开 SDK 编译的多实例远程存储 Wasm 包
-  iris-core/           无头领域核心：纯状态机播放器会话、统一目录与独立队列、配置与 ChromeStyle 模型、键位引擎、照片探测、凭据库与日志脱敏；不依赖 GPUI、iris-api 或插件运行时
+  iris-core/           无头领域核心：纯状态机播放器会话、统一目录与独立队列、配置与 WindowFrame × DockStyle 模型、键位引擎、照片探测、凭据库与日志脱敏；不依赖 GPUI、iris-api 或插件运行时
   iris-updater/        客户端自动更新：Ed25519 签名 latest.json 清单校验、流式 SHA-256 下载、安全解压暂存与跨平台原地替换；不依赖 GPUI、iris-core、插件运行时或 iris-mpv
   iris-plugin-host/    Wasm 插件宿主运行时（pulley64）：显式 PluginHost、单窗口 WindowSession 门面、能力授权、有界网络/私有产物与三模流中继；不依赖 GPUI、iris-mpv 或 Session
   iris-app/            无头应用编排层：PlaybackController 播放控制纵切、CatalogController 目录/队列/书签/持久化纵切、PluginController 插件纵切、WorkbenchController 工作台设置/外观风格仲裁/键位纵切与全字段非 pub 的统一 AppModel 编排宿主（含两阶段停机与窄 devtools 诊断门禁）；传递依赖零 GPUI，不直接依赖 iris-mpv
@@ -25,7 +25,7 @@ crates/
 2. `iris-api` 常规依赖仅限 `serde`（不依赖 GPUI 或 `iris-mpv`）；
 3. `crates/iris/clippy.toml`、`crates/iris-app/clippy.toml`、`crates/iris-core/clippy.toml` 与 `crates/iris-plugin-host/clippy.toml` 通过 `disallowed-types` / `disallowed-methods` 强制约束 `iris_mpv::*`、`Session` 与 `RenderHandle::new` / `Session::{render_handle, video_recovery}` 的调用边界（UI 拿不到 `&Session`，只经 `AppModel::playback_view()` 读取 `iris_app::PlaybackView` 中已缓存在内存里的状态，音频设备列表由 `SessionEvent::AudioDevices` 推送并缓存在 `PlaybackOrchestrator`），`scripts/check-project.py` 扫描全仓 `crates/*` 的 `src/` 与 `tests/` 禁止越权 `allow/expect(clippy::disallowed_*)`（以及宽泛的 `clippy::style` / `clippy::all` 豁免；仅显式豁免 `crates/iris/src/video/` 与 `crates/iris-core/src/player/mod.rs` 的 `render_handle` / `video_recovery` 两处，`iris-app` 与 `iris-plugin-host` 零豁免）；
 4. `scripts/check-project.py` 禁止 `crates/iris/src/ui/` 散落 `target_os` 条件编译（架构约定同时保持播放写操作经 `AppModel` / `PlaybackOrchestrator` 下发而非直接构造 `iris_core::player::Command`；通用组件库 `crates/iris/src/ui/kit/` 不引用根窗口 `IrisWindow` 或直接持有 `AppModel`，输入/弹窗原语按 `AGENTS.md` §1.1 直接绑定 `WindowShell` 而不构造单实现包装接口）；
-5. `scripts/check-project.py` 禁止 `crates/iris-base/src/rt/mod.rs` 以外的全仓生产代码直接调用 `std::thread::spawn` 或未登记的 `std::thread::Builder`，所有 OS 线程必须通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，并按 `AGENTS.md` §2 在本文第 6 节同步记录；
+5. `scripts/check-project.py` 禁止 `crates/iris-base/src/rt/mod.rs` 以外的全仓生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`，所有 OS 线程必须通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，并按 `AGENTS.md` §2 在本文第 6 节同步记录；
 6. `devtools` 控制管道与开发侧载门禁（`iris`、`iris-app`、`iris-core`；开发侧载不再是编译特性，`check-project.py::check_devtools_gates` 拒绝 `iris-plugin-host` 重新定义 `devtools` 特性，见 DECISIONS 4.18）与 `iris-plugin-host` 的 `test-support` 测试辅助特性均未被默认特性或普通发布版绕过；
 7. `crates/*/src` 顶层模块环单向棘轮（默认零环，例外须登记至 `KNOWN_MODULE_CYCLE_EDGES`）、锁中毒守卫、工作区 crate 登记与 `rust-version` 同步、图标双向登记与零未引用校验、官方嵌入插件确定性源码摘要隔离与示例插件清单一致性（早期静态行数上限已按 `AGENTS.md` §1.4 退役，门禁聚焦架构红线而非行数洁癖）；
 8. Guest 插件不能依赖宿主基础库，所以复制的宿主策略由 `check-project.py` 比对防漂移：`iris-plugin-webdav/src/media.rs` 的视频 / 图片 / 音频扩展名必须与 `iris-core::library` 完全一致，字幕扩展名必须是宿主可加载集合的子集；`iris-plugin-sdk/src/json.rs` 与 `iris-base/src/bounded_json.rs` 的重复键 / 嵌套深度 / 有限数值 / 字节上限校验逐行一致（仅错误类型名不同），两边 `JSON_DEPTH_LIMIT` 必须相等。
@@ -190,7 +190,7 @@ NSWindow contentView
 
 DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及虚拟 HLS 经结构化 `VirtualHls` 解析并生成本会话密封回环引用，拒绝未知必要语义且不向 libmpv 回退原始清单（零调用方的 DASH 与受限 HLS 文本通道已在 `0.0.2` 移除）。绑定资源持续到异步 mpv 加载确认和实际 I/O 结束，取消中的资源仍占额度。
 
-主题（`UiThemeSpec` + 声明式 `UiShellSpec`）、侧栏、弹窗（含布局容器 `Row`/`Column`/`Card`、`Badge`、`Image`、可选远端缩略图 `ListItem`、连续拖拽 `Slider`、正交 `PixelGrid`、可折叠分区、可调尺寸弹窗与 `250ms` `ViewTimer`）、时间轴、矢量叠层（含 `Polyline`/`Circle`）使用受限声明式数据（遵循两层自由度哲学，由固定 `"graphite"` 的 `HostConsent` 与清空全部静/动态叠层并禁用大面积不透明遮罩循环插件的 `ResetAppearance` 逃生网守底），插件可通过 `HostCommand::Log` 写入经宿主 20 条/秒限流与统一脱敏的结构化事件流及每插件 64 条诊断环形缓冲（与 `GuestError`/校验/trap/未知主题扩展键警告及实时 `Ledger` 配额一并呈现在插件诊断抽屉）；标记写应用数据库。`scripts/iris-plugin.py` 提供脚手架/确定性打包/热重载 CLI，本地开发目录侧载与热重载仅在 debug / `devtools` 构建启用（权限扩张自动升级为 `Review`）。零调用方的外部原生工具（BYOB）与文件导出模块已在 `0.0.2` 裁剪，当前仅保留受控私有产物读写与 `HashCurrentMedia`。详细权限/ABI/生命周期/配额见 [插件规范](PLUGIN_V2_ARCHITECTURE.md)，开发入口见 [插件指南](PLUGINS.md)，验证范围见 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+主题（`UiThemeSpec` + 声明式 `UiShellSpec`）、侧栏、弹窗（含布局容器 `Row`/`Column`/`Card`、`Badge`、`Image`、可选远端缩略图 `ListItem`、连续拖拽 `Slider`、正交 `PixelGrid`、可折叠分区、可调尺寸弹窗与 `250ms` `ViewTimer`）、时间轴、矢量叠层（含 `Polyline`/`Circle`）使用受限声明式数据（遵循两层自由度哲学，由固定 `"graphite"` 的 `HostConsent` 与清空全部静/动态叠层并禁用大面积不透明遮罩循环插件的 `ResetAppearance` 逃生网守底），插件可通过 `HostCommand::Log` 写入经宿主 20 条/秒限流与统一脱敏的结构化事件流及每插件 64 条诊断环形缓冲（与 `GuestError`/校验/trap/未知主题扩展键警告及实时 `Ledger` 配额一并呈现在插件诊断抽屉）；标记写应用数据库。`scripts/iris-plugin.py` 提供脚手架/确定性打包/热重载 CLI；本地开发目录侧载与热重载在正式版由持久化设置 `plugin_developer_mode`（默认关闭，入口位于「设置 → 插件 → 发现」）控制，debug / `devtools` 构建始终启用（权限扩张自动升级为 `Review`；`IRIS_CONTROL` 管道仍仅在 debug / `devtools` 构建启用）。零调用方的外部原生工具（BYOB）与文件导出模块已在 `0.0.2` 裁剪，当前仅保留受控私有产物读写与 `HashCurrentMedia`。详细权限/ABI/生命周期/配额见 [插件规范](PLUGIN_V2_ARCHITECTURE.md)，开发入口见 [插件指南](PLUGINS.md)，验证范围见 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
 ### 两条回环中继
 
@@ -210,7 +210,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 6. 并发模型、线程清单与预算
 
-所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`；下表按 `AGENTS.md` §2 同步记录全部 22 类受管线程的名称、预算与回收所有权：
+所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`；下表按 `AGENTS.md` §2 同步记录全部 22 类受管线程的名称、预算与回收所有权：
 
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
@@ -234,7 +234,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `PluginRelayListener` | `iris-v2-relay` | 4 / 插件 | 12 | `Ledger` `Resource::Relay` 超限拒绝 | `Relay::stop` 取消会话并唤醒 `mio::Poll`，`Relay::is_quiescent` 确认强引用归零 |
 | `PluginRelayWorker` | `iris-v2-range` | 8 / 中继 | 32 | 超限或起线程失败立即回 `503 Busy` | 子 `CancelToken` 绑定回环 `TcpStream`，Range 结束或取消后递减活跃计数退出 |
 | `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 后台检查或流式校验解压完成后自动退出；关窗时触发 `CancelToken` 中断在途下载 |
-| `PluginUpdater` | `iris-plugin-updater` | 1 / `WindowManager` | 1 | 应用级共享单实例串行执行安装拉取、社区目录与更新巡检，结果路由至发起窗口/MRU 窗口 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，应用退出触发 `CancelToken` 中断退出 |
+| `PluginUpdater` | `iris-plugin-updater` | 1 / `PluginUpdaterHandle` | `PluginUpdaterHandle` 数（生产经 `WindowManager` 单例为 1） | 按句柄经 `SharedUpdaterQueue::worker_running` 串行执行安装拉取、社区目录与更新巡检，结果路由至发起窗口/MRU 窗口 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，应用退出触发 `CancelToken` 中断退出 |
 | `VideoPreviewWorker` | `iris-video-preview` | 1 / `VideoPreviewService` | `VideoPreviewService` 数 | 单无头 `libmpv` 工作线程；悬停请求合并为最新槽位并抢占缩略图队列，缩略图待解队列与双 LRU 缓存均有界 | `VideoPreviewService::drop` 触发 `CancelToken` 与条件变量唤醒并同步 `join` |
 
 ### 统一取消与截止时间原语
@@ -271,7 +271,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 - **插件边界**：包、Guest 输出和网络输入均校验；凭据按安装身份分桶，网络和文件能力逐请求检查，取消中资源持续计账，插件日志经宿主限流与统一脱敏。
 - 任意 mpv 控制仅用于 debug／显式 `devtools` 构建，同用户访问，普通 release 不监听；不得把性能测试二进制当发行包。
 - 媒体和所在目录只读；设置（`settings.conf`，含 6 个已退役旧键的 `RETIRED_KEYS` 零报错前向兼容）、快捷键（`keymap.json`）、常驻书签（`locations.json`）、持久化播放队列（`queue.json`）、媒体标注（`annotations.json`）、日志、收藏进度（`records.tsv`）、最近打开（`recent.tsv`）与外部插件（`plugins-v2/`）全部保存在系统应用数据目录，不往媒体目录写隐藏文件或缓存（缩略图底条仅驻留内存）。上述配置文件均采用 Fail-Closed 保护，读盘或解析失败时锁定写回并保留磁盘原件。
-- 便携配置备份与还原（`crates/iris-core/src/backup.rs`、`crates/iris-app/src/workbench/backup.rs`）以有界 JSON（`<= 2 MiB`、`deny_unknown_fields`）打包 `settings.conf`、`keymap.json` 与可选 `locations.json`（已移除退役的 `presets.json` 与 `layout.json`），**严格排除** `CredentialVault`、插件凭据/Cookie、`records.tsv`、`recent.tsv`、`annotations.json` 与 `queue.json`，并在导出时抹除本机 `screenshot_dir`。导入前对所有目标存储执行全量 Fail-Closed `write_blocked` 检查，任一受保护即中止且零改动。
+- 便携配置备份与还原（`crates/iris-core/src/backup.rs`、`crates/iris-app/src/workbench/backup.rs`）以有界 JSON（`<= 2 MiB`、`deny_unknown_fields`）打包四段配置：`settings`（`settings.conf`）、`keymap`（`keymap.json`）、`presets`（`presets.json` 自定义工作区预设）与可选 `locations`（`locations.json`，已移除退役的 `layout.json`），**严格排除** `CredentialVault`、插件凭据/Cookie、`records.tsv`、`recent.tsv`、`annotations.json` 与 `queue.json`，并在导出时抹除本机 `screenshot_dir`。导入前对所有目标存储执行全量 Fail-Closed `write_blocked` 检查，任一受保护即中止且零改动。
 - Windows 用 `Local\Iris.Player.Batch.<用户 SID>` 互斥量识别当前登录会话的播放器。后启动的进程通过同用户双向管道 `\\.\pipe\iris-open-batch-v2-<会话号>-<用户 SID>` 发送绝对路径并授予前台窗口权限。消息使用有界 UTF-16LE 路径批次，两端核对会话号，主窗口接收后确认。连接、读写或确认超时后，后启动的进程以失败状态退出。`IRIS_SETTINGS` 实例独立运行。
 - 命令行参数、Finder 的本地文件 URL、Windows 单实例 IPC 转发、文件选择器、打开 URL、最近记录与视口拖放均经 `iris-app::window_routing` 与 `WindowManager` 路由：当目标窗口处于受保护占用态（视频加载/播放/暂停/播完、音频播放中或媒体加载中）时，新打开的媒体/文件夹在层叠偏移（`+28px`）的新窗口中打开而绝不覆盖当前窗口；纯外挂字幕仍挂载至当前/目标窗口，`.irisplugin` 安装包在目标窗口触发权限审核。每个窗口内部沿用 `open_paths` 规则：单个媒体同目录浏览，多个媒体按序排队，目录展开一层，混选字幕等待本次媒体加载后依次挂载。应用退出时先收口后台窗口（仅刷盘 `Store` 进度，不覆盖 `settings.conf`），最后由 MRU 焦点窗口落盘权威窗口几何与音量/倍速。
 

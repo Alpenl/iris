@@ -123,6 +123,7 @@ impl WorkbenchDomainChanges {
 pub struct WorkbenchSyncSnapshot {
     pub baseline: Settings,
     pub active_settings: Settings,
+    pub preset_rt: PresetRuntime,
     pub keymap: Keymap,
     pub presets: PresetManager,
 }
@@ -335,18 +336,20 @@ impl WorkbenchController {
             let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
             pending_startup_open_source = tr.open_source.clone();
             startup_preset_transition = Some(tr);
-        } else if wanted == "minimal" {
-            // Retired built-in `minimal` preset: frameless is now an independent window toggle.
-            // Preserve the user's frameless frame without keeping a dangling preset ID.
-            settings.active_preset = "default".into();
-            settings.window_frame = WindowFrame::Frameless;
-            preset_rt = PresetRuntime::new(
-                settings.clone(),
-                settings_path.clone(),
-                loaded.write_blocked,
-            );
-        } else {
-            settings.active_preset = "default".into();
+        } else if !presets.is_write_blocked() {
+            if wanted == "minimal" {
+                // Retired built-in `minimal` preset: frameless is now an independent window toggle.
+                // Preserve the user's frameless frame without keeping a dangling preset ID.
+                settings.active_preset = "default".into();
+                settings.window_frame = WindowFrame::Frameless;
+                preset_rt = PresetRuntime::new(
+                    settings.clone(),
+                    settings_path.clone(),
+                    loaded.write_blocked,
+                );
+            } else {
+                settings.active_preset = "default".into();
+            }
         }
         Self {
             settings,
@@ -444,12 +447,13 @@ impl WorkbenchController {
         blocked
     }
 
-    /// Exports a snapshot of shared preferences (`baseline`, `active_settings`, `keymap`,
-    /// and `presets`) so sibling windows can synchronize without writing to disk.
+    /// Exports a snapshot of shared preferences (`baseline`, `active_settings`, `preset_rt`,
+    /// `keymap`, and `presets`) so sibling windows can synchronize without writing to disk.
     pub fn export_sync_snapshot(&self) -> WorkbenchSyncSnapshot {
         WorkbenchSyncSnapshot {
             baseline: self.preset_rt.baseline().clone(),
             active_settings: self.settings.clone(),
+            preset_rt: self.preset_rt.clone(),
             keymap: self.keymap.clone(),
             presets: self.presets.clone(),
         }
@@ -482,8 +486,6 @@ impl WorkbenchController {
     /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory without writing
     /// to disk, preserving window-local layout/geometry/pin/volume/speed state.
     pub fn apply_sync_snapshot(&mut self, snap: &WorkbenchSyncSnapshot) -> WorkbenchDomainChanges {
-        self.preset_rt.sync_external_baseline(snap.baseline.clone());
-
         let mut merged = snap.active_settings.clone();
         merged.directory_open = self.settings.directory_open;
         merged.always_on_top = self.settings.always_on_top;
@@ -495,6 +497,9 @@ impl WorkbenchController {
         merged.window_fullscreen = self.settings.window_fullscreen;
         merged.volume = self.settings.volume;
         merged.speed = self.settings.speed;
+
+        self.preset_rt
+            .sync_external_runtime(&snap.preset_rt, &merged);
 
         let mut changes = WorkbenchDomainChanges::empty();
         if self.settings.theme_id != merged.theme_id

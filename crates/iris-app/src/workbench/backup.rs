@@ -454,4 +454,122 @@ mod tests {
         let _ = std::fs::remove_dir_all(&km_fail_dir);
         let _ = std::fs::remove_dir_all(&loc_fail_dir);
     }
+
+    #[test]
+    fn frozen_pre_v0_0_31_backup_bundle_migrates_legacy_chrome_style_and_custom_presets() {
+        use iris_core::settings::{DockStyle, FitWindowToVideoPreference};
+
+        // Frozen v0.0.30 backup bundle fixture: retired `chrome_style = minimal`,
+        // `fit_window_to_video = auto`, `active_preset = minimal`, and custom presets
+        // carrying legacy `chrome_style` / `hide_titlebar` / `floating_dock` fields.
+        let frozen_v030 = br#"{
+            "schema_version": 1,
+            "app_version": "0.0.30",
+            "exported_unix_secs": 1730000000,
+            "sections": {
+                "settings_conf": "theme_id = nord\nchrome_style = minimal\nfit_window_to_video = auto\nactive_preset = minimal\nseek_step = 7\n",
+                "presets": [
+                    {
+                        "id": "theater-old",
+                        "name": "Theater Old",
+                        "layout": {
+                            "theme_id": "oled",
+                            "chrome_style": "floating",
+                            "fit_window_to_video": "auto"
+                        },
+                        "playback": { "speed": 1.25 }
+                    },
+                    {
+                        "id": "dual-old",
+                        "name": "Dual Old",
+                        "layout": {
+                            "chrome_style": "dual_row"
+                        }
+                    },
+                    {
+                        "id": "bare-old",
+                        "name": "Bare Old",
+                        "layout": {
+                            "hide_titlebar": true
+                        }
+                    },
+                    {
+                        "id": "float-old",
+                        "name": "Float Old",
+                        "layout": {
+                            "floating_dock": true
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let dst_dir = unique_dir("frozen-v030");
+        let settings_path = dst_dir.join("settings.conf");
+        let keymap_path = dst_dir.join("keymap.json");
+        let presets_path = dst_dir.join("presets.json");
+        let mut wb = StartupWorkbench::from_paths_with_presets(
+            settings_path.clone(),
+            keymap_path.clone(),
+            presets_path.clone(),
+        )
+        .workbench;
+        let mut loc = LocationStore::load_from(&dst_dir.join("locations.json"));
+
+        let outcome = wb
+            .import_profile_bundle_bytes(frozen_v030, BackupSelection::all(), &mut loc)
+            .expect("frozen v0.0.30 bundle must import cleanly");
+        assert!(outcome.settings_changed);
+        assert!(outcome.presets_changed);
+        assert_eq!(outcome.summary.preset_count, Some(4));
+
+        // Settings migrated `chrome_style = minimal` -> Frameless + Standard dock, `auto` -> Off.
+        assert_eq!(wb.settings().theme_id, "nord");
+        assert_eq!(wb.settings().window_frame, WindowFrame::Frameless);
+        assert_eq!(wb.settings().dock_style, DockStyle::Standard);
+        assert_eq!(
+            wb.settings().fit_window_to_video,
+            FitWindowToVideoPreference::Off
+        );
+
+        // Custom presets migrated and persisted cleanly to `presets.json` (not null!).
+        let reloaded_presets = iris_core::preset::PresetManager::load_from(&presets_path);
+        assert!(!reloaded_presets.is_write_blocked());
+
+        let theater = reloaded_presets.get("theater-old").expect("theater-old");
+        let tl = theater.layout.as_ref().unwrap();
+        assert_eq!(tl.window_frame, Some(WindowFrame::Frameless));
+        assert_eq!(tl.dock_style, Some(DockStyle::Floating));
+        assert_eq!(
+            tl.fit_window_to_video,
+            Some(FitWindowToVideoPreference::Off)
+        );
+        assert_eq!(theater.playback.as_ref().unwrap().speed, Some(1.25));
+
+        let dual = reloaded_presets.get("dual-old").expect("dual-old");
+        let dl = dual.layout.as_ref().unwrap();
+        assert_eq!(dl.window_frame, Some(WindowFrame::Standard));
+        assert_eq!(dl.dock_style, Some(DockStyle::DualRow));
+
+        let bare = reloaded_presets.get("bare-old").expect("bare-old");
+        let bl = bare.layout.as_ref().unwrap();
+        assert_eq!(bl.window_frame, Some(WindowFrame::Frameless));
+        assert_eq!(bl.dock_style, Some(DockStyle::Standard));
+
+        let float_p = reloaded_presets.get("float-old").expect("float-old");
+        let fl = float_p.layout.as_ref().unwrap();
+        assert_eq!(fl.window_frame, Some(WindowFrame::Frameless));
+        assert_eq!(fl.dock_style, Some(DockStyle::Floating));
+
+        // Cold startup from the imported settings.conf migrates retired `active_preset = minimal`
+        // to `"default"` while preserving `WindowFrame::Frameless`.
+        let restarted =
+            StartupWorkbench::from_paths_with_presets(settings_path, keymap_path, presets_path)
+                .workbench;
+        assert_eq!(restarted.settings().active_preset, "default");
+        assert_eq!(restarted.settings().window_frame, WindowFrame::Frameless);
+        assert_eq!(restarted.baseline_settings().active_preset, "default");
+
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
 }

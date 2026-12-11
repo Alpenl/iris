@@ -454,7 +454,12 @@ impl RemoteReader {
         if total.is_some_and(|n| end > n) {
             return Err(ErrorCode::RangeInvalid);
         }
-        let left = expected.map(|n| n.saturating_sub(used as u64));
+        let (total, remaining) = if eof && !exact_length {
+            (Some(end), Some(used as u64))
+        } else {
+            (total, expected)
+        };
+        let left = remaining.map(|n| n.saturating_sub(used as u64));
         let done = eof || left == Some(0) || total == Some(end);
         let rest: Box<dyn StreamSlice> = if done {
             Box::new(EmptySlice)
@@ -474,7 +479,7 @@ impl RemoteReader {
             first,
             eof: done,
             total,
-            remaining: expected,
+            remaining,
             rest,
         })
     }

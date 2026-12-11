@@ -484,8 +484,8 @@ def check_module_cycle_ratchet(
 
 POISON_UNWRAP_RE = re.compile(r"\.(?:lock|read|write)\(\)\s*\.(?:unwrap|expect)\(")
 RAW_THREAD_SPAWN_RE = re.compile(
-    r"\bthread::(?:spawn|Builder)\b"
-    r"|\buse\s+std::thread::(?:\{[^}]*\b(?:spawn|Builder)\b|(?:spawn|Builder)\b|\*)"
+    r"\bthread::(?:spawn|Builder|scope)\b"
+    r"|\buse\s+std::thread::(?:\{[^}]*\b(?:spawn|Builder|scope)\b|(?:spawn|Builder|scope)\b|\*)"
 )
 
 

@@ -202,14 +202,21 @@ class IrisPluginCliTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 iris_plugin.validate_archive_path(bad_path)
 
-        # Symlink inside assets/ is rejected on Unix.
+        # Symlink inside assets/ is rejected when the account can create symlinks.
         if hasattr(os, "symlink"):
             outside = self.root / "secret.txt"
             outside.write_text("top-secret", encoding="utf-8")
-            os.symlink(outside, proj / "assets/leak.txt")
-            code, _, err = self._run_cli("pack", str(proj), "--no-build")
-            self.assertNotEqual(code, 0)
-            self.assertIn("symlink", err.lower())
+            try:
+                os.symlink(outside, proj / "assets/leak.txt")
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    pass
+                else:
+                    raise
+            else:
+                code, _, err = self._run_cli("pack", str(proj), "--no-build")
+                self.assertNotEqual(code, 0)
+                self.assertIn("symlink", err.lower())
 
     def test_reload_and_open_send_commands_over_unix_control_socket(self):
         if os.name == "nt":
@@ -256,14 +263,14 @@ class IrisPluginCliTests(unittest.TestCase):
         code_bad, _, _ = self._run_cli("reload", "iris.webdav", "--control", str(sock_path))
         self.assertNotEqual(code_bad, 0)
 
-    def test_init_fallback_sdk_repo_uses_official_alpenl_url(self):
+    def test_init_fallback_sdk_dep_uses_crates_io_version(self):
         empty_repo = self.root / "outside-checkout"
         empty_repo.mkdir()
         proj = self.root / "standalone-plugin"
         with patch.object(iris_plugin, "ROOT", empty_repo):
             self.assertEqual(
                 iris_plugin._resolve_sdk_dep(proj, None),
-                '{ git = "https://github.com/Alpenl/iris", package = "iris-plugin-sdk" }',
+                f'"{iris_plugin.PLUGIN_API_VERSION}"',
             )
             code, _, err = self._run_cli(
                 "init",
@@ -279,7 +286,7 @@ class IrisPluginCliTests(unittest.TestCase):
         cargo = tomllib.loads((proj / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(
             cargo["dependencies"]["iris-plugin-sdk"],
-            {"git": "https://github.com/Alpenl/iris", "package": "iris-plugin-sdk"},
+            iris_plugin.PLUGIN_API_VERSION,
         )
 
     def test_check_devtools_gates_keeps_dev_sideload_a_runtime_setting(self):
@@ -353,6 +360,16 @@ class IrisPluginCliTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "must define 'theme' or 'preset'"):
             iris_plugin.validate_manifest(empty_decl)
+
+    def test_check_thread_spawns_rejects_std_thread_scope(self):
+        rel = Path("crates/iris-core/src/example.rs")
+        for snippet in (
+            "pub fn f() { std::thread::scope(|_| {}); }\n",
+            "use std::thread::scope;\npub fn f() {}\n",
+            "use std::thread::{self, scope};\npub fn f() {}\n",
+        ):
+            with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
+                check_project.check_thread_spawns(rel, snippet)
 
 
 if __name__ == "__main__":

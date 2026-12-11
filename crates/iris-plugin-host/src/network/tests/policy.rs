@@ -496,3 +496,47 @@ fn confirmed_origin_allows_scoped_public_https_443_redirects_and_blocks_unsafe_t
         Err(iris_api::v2::ErrorCode::Denied)
     );
 }
+
+#[test]
+fn net_hosts_only_plugin_cannot_bypass_allowlist_via_cross_origin_redirect() {
+    let grant = NetworkGrant::new(
+        "hosts-only-redirect".into(),
+        BTreeSet::from([Capability::NetHttp]),
+        NetworkDeclaration {
+            net_public: false,
+            net_hosts: vec![
+                HostRule {
+                    host: "allowed.example".into(),
+                    schemes: vec!["https".into()],
+                    ports: vec![443],
+                },
+                HostRule {
+                    host: "partner.example".into(),
+                    schemes: vec!["https".into()],
+                    ports: vec![443],
+                },
+            ],
+            ..NetworkDeclaration::default()
+        },
+        &Ledger::default(),
+    )
+    .unwrap();
+    let allowed = normalize_url("https://allowed.example/start", TransportKind::Http).unwrap();
+    let partner = normalize_url("https://partner.example/next", TransportKind::Http).unwrap();
+    let arbitrary = normalize_url("https://arbitrary.example/exfil", TransportKind::Http).unwrap();
+
+    let req = grant
+        .request(allowed.as_str(), TransportKind::Http, None)
+        .unwrap();
+    // Redirects to another explicitly allowed net_hosts entry still succeed.
+    assert!(req.check_redirect(&allowed, &partner, true).is_ok());
+    // Redirects to an arbitrary public HTTPS:443 host must be denied when origin is None.
+    assert_eq!(
+        req.check_redirect(&allowed, &arbitrary, true),
+        Err(iris_api::v2::ErrorCode::Denied)
+    );
+    assert_eq!(
+        req.check_url(&arbitrary),
+        Err(iris_api::v2::ErrorCode::Denied)
+    );
+}

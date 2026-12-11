@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
 use crate::keymap::{Keymap, KeymapScheme};
-use crate::preset::{WorkspacePreset, validate_custom_presets_list};
+use crate::preset::{
+    WorkspacePreset, parse_custom_presets_from_values, validate_custom_presets_list,
+};
 use crate::settings::Settings;
 
 /// Current portable configuration backup schema version.
@@ -318,24 +320,47 @@ fn validate_bookmarks(raw: &[PinnedBookmark]) -> Result<Vec<PinnedBookmark>, Bac
     Ok(out)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfileBundle {
+    schema_version: u32,
+    app_version: String,
+    #[serde(default)]
+    exported_unix_secs: Option<u64>,
+    sections: RawBackupSections,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawBackupSections {
+    settings_conf: Option<String>,
+    keymap_json: Option<String>,
+    bookmarks: Option<Vec<PinnedBookmark>>,
+    presets: Option<Vec<serde_json::Value>>,
+}
+
 /// Decodes and validates a [`ProfileBundle`] from raw UTF-8 JSON bytes without mutating disk or stores.
 pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupError> {
-    let bundle: ProfileBundle =
+    let raw: RawProfileBundle =
         bounded_json::decode(bytes, MAX_BACKUP_BYTES).map_err(|err| match err {
             BoundedJsonError::QuotaExceeded => BackupError::TooLarge,
             BoundedJsonError::Invalid => BackupError::InvalidJson,
         })?;
-    if bundle.schema_version != BACKUP_SCHEMA_VERSION {
-        return Err(BackupError::UnsupportedSchemaVersion(bundle.schema_version));
+    if raw.schema_version != BACKUP_SCHEMA_VERSION {
+        return Err(BackupError::UnsupportedSchemaVersion(raw.schema_version));
     }
-    if has_control_or_bidi(&bundle.app_version) || bundle.app_version.len() > 64 {
+    if has_control_or_bidi(&raw.app_version) || raw.app_version.len() > 64 {
         return Err(BackupError::InvalidJson);
     }
-    if bundle.sections.is_empty() {
+    if raw.sections.settings_conf.is_none()
+        && raw.sections.keymap_json.is_none()
+        && raw.sections.bookmarks.is_none()
+        && raw.sections.presets.is_none()
+    {
         return Err(BackupError::EmptyBundle);
     }
 
-    let settings = match &bundle.sections.settings_conf {
+    let settings = match &raw.sections.settings_conf {
         Some(conf) => {
             if has_conf_forbidden_chars(conf) {
                 return Err(BackupError::InvalidSettings(
@@ -348,24 +373,38 @@ pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupErro
         None => None,
     };
 
-    let keymap = match &bundle.sections.keymap_json {
-        Some(raw) => Some(
-            Keymap::validate_import_json(raw)
+    let keymap = match &raw.sections.keymap_json {
+        Some(raw_km) => Some(
+            Keymap::validate_import_json(raw_km)
                 .map_err(|e| BackupError::InvalidKeymap(e.to_string()))?,
         ),
         None => None,
     };
 
-    let bookmarks = match &bundle.sections.bookmarks {
+    let bookmarks = match &raw.sections.bookmarks {
         Some(list) => Some(validate_bookmarks(list)?),
         None => None,
     };
 
-    let presets = match &bundle.sections.presets {
-        Some(list) => {
-            Some(validate_custom_presets_list(list.clone()).map_err(BackupError::InvalidPresets)?)
+    let presets = match raw.sections.presets {
+        Some(raw_list) => {
+            let migrated =
+                parse_custom_presets_from_values(raw_list).map_err(BackupError::InvalidPresets)?;
+            Some(validate_custom_presets_list(migrated).map_err(BackupError::InvalidPresets)?)
         }
         None => None,
+    };
+
+    let bundle = ProfileBundle {
+        schema_version: raw.schema_version,
+        app_version: raw.app_version,
+        exported_unix_secs: raw.exported_unix_secs,
+        sections: BackupSections {
+            settings_conf: raw.sections.settings_conf,
+            keymap_json: raw.sections.keymap_json,
+            bookmarks: raw.sections.bookmarks,
+            presets: presets.clone(),
+        },
     };
 
     let summary = BackupSummary {
@@ -517,5 +556,73 @@ mod tests {
             inspect_backup_bundle(priv_bm),
             Err(BackupError::InvalidBookmarks(_))
         ));
+    }
+
+    #[test]
+    fn inspect_migrates_legacy_preset_chrome_style_hide_titlebar_and_floating_dock() {
+        use crate::settings::{DockStyle, FitWindowToVideoPreference, WindowFrame};
+
+        let legacy_bundle = br#"{
+            "schema_version": 1,
+            "app_version": "0.0.30",
+            "sections": {
+                "presets": [
+                    {
+                        "id": "legacy-floating",
+                        "name": "Legacy Floating",
+                        "layout": {
+                            "theme_id": "oled",
+                            "chrome_style": "floating",
+                            "fit_window_to_video": "auto"
+                        }
+                    },
+                    {
+                        "id": "legacy-dual",
+                        "name": "Legacy Dual",
+                        "layout": {
+                            "chrome_style": "dual_row"
+                        }
+                    },
+                    {
+                        "id": "legacy-titlebar",
+                        "name": "Legacy Hide Titlebar",
+                        "layout": {
+                            "hide_titlebar": true
+                        }
+                    },
+                    {
+                        "id": "legacy-dock",
+                        "name": "Legacy Floating Dock",
+                        "layout": {
+                            "floating_dock": true
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let parsed = inspect_backup_bundle(legacy_bundle).expect("legacy bundle parses");
+        let presets = parsed.presets.as_ref().expect("presets section");
+        assert_eq!(presets.len(), 4);
+
+        let p0 = presets[0].layout.as_ref().unwrap();
+        assert_eq!(p0.window_frame, Some(WindowFrame::Frameless));
+        assert_eq!(p0.dock_style, Some(DockStyle::Floating));
+        assert_eq!(
+            p0.fit_window_to_video,
+            Some(FitWindowToVideoPreference::Off)
+        );
+
+        let p1 = presets[1].layout.as_ref().unwrap();
+        assert_eq!(p1.window_frame, Some(WindowFrame::Standard));
+        assert_eq!(p1.dock_style, Some(DockStyle::DualRow));
+
+        let p2 = presets[2].layout.as_ref().unwrap();
+        assert_eq!(p2.window_frame, Some(WindowFrame::Frameless));
+        assert_eq!(p2.dock_style, Some(DockStyle::Standard));
+
+        let p3 = presets[3].layout.as_ref().unwrap();
+        assert_eq!(p3.window_frame, Some(WindowFrame::Frameless));
+        assert_eq!(p3.dock_style, Some(DockStyle::Floating));
     }
 }

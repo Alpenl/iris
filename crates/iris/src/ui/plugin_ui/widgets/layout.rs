@@ -531,7 +531,7 @@ pub(super) fn render_row(
                     .children(
                         row_items
                             .into_iter()
-                            .map(|el| div().flex_1().min_w(px(0.)).child(el)),
+                            .map(|el| div().flex_1().min_w(px(0.)).flex().flex_col().child(el)),
                     )
                     .children((0..pad).map(|_| div().flex_1().min_w(px(0.)))),
             );

@@ -76,17 +76,24 @@ pub(super) fn render_browse_home(
                 }
             },
         ))
-        .px(px(10.))
-        .pb(px(10.))
         .flex()
         .flex_col()
-        .gap(px(if compact_header { 8. } else { 14. }))
-        .when(!privacy_mode, |d| {
-            d.child(recent_history_section(model, t, cx))
-        })
-        .child(locations_section(model, row_h, t, cx))
-        .children(panels_section(model, row_h, t, cx))
-        .child(manage_plugins_row(model, t, cx))
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .pb(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(if compact_header { 8. } else { 14. }))
+                .when(!privacy_mode, |d| {
+                    d.child(recent_history_section(model, t, cx))
+                })
+                .child(locations_section(model, row_h, t, cx))
+                .children(panels_section(model, row_h, t, cx))
+                .child(manage_plugins_row(model, t, cx)),
+        )
 }
 
 /// 「首页 / 插件名 / 设置」 page showing one plugin's sidebar panel.
@@ -245,7 +252,7 @@ fn manage_plugins_row(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> 
                 .text_color(t.text_muted)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    this.open_settings_tab(Some(SettingsTab::Plugins));
+                    this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
                     this.reconcile_input_focus(w, cx);
                     this.notify_ui(cx);
                 }))

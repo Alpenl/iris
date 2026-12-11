@@ -61,6 +61,7 @@ impl WindowShell {
     }
 
     fn apply_imported_backup(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        let was_privacy = self.settings().privacy_mode;
         let sel = backup_selection(self.backup_include_bookmarks());
         match self
             .app
@@ -71,6 +72,11 @@ impl WindowShell {
                 self.overlays.shortcut_conflict = None;
                 if settings_keys::clear_font_drafts(&mut self.text_inputs) {
                     self.focus.focus(window);
+                }
+                if !was_privacy && self.settings().privacy_mode {
+                    self.catalog_ui.hovered_recent_row = None;
+                    self.video_preview.clear_caches();
+                    crate::platform::clear_os_recent_documents();
                 }
                 self.apply_workbench_changes(outcome.workbench, Some(window), cx);
                 self.apply_plugin_outcome(plugin_out, Some(window), cx);

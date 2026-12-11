@@ -303,7 +303,9 @@ impl<S: SessionPort> AppModel<S> {
                     && self.catalog.queue_order() != order
                 {
                     self.catalog.set_queue_order(order);
-                    let _ = self.catalog.save_queue();
+                    let _ = self
+                        .catalog
+                        .save_queue_if_allowed(self.workbench.settings.privacy_mode);
                     queue_changed = true;
                 }
                 wb

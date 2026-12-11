@@ -314,7 +314,10 @@ impl<S: SessionPort> AppModel<S> {
     /// `IRIS_CONTROL` and `scripts/iris-plugin.py` drive them). Each sideload still
     /// goes through the standard Host Permission Review.
     pub fn plugin_developer_mode_enabled(&self) -> bool {
-        cfg!(any(debug_assertions, feature = "devtools")) || self.settings().plugin_developer_mode
+        dev_mode_allowed(
+            cfg!(any(debug_assertions, feature = "devtools")),
+            self.settings().plugin_developer_mode,
+        )
     }
 
     /// Submits a local plugin development directory (or `.irisplugin` archive) for
@@ -654,5 +657,24 @@ impl<S: SessionPort> AppModel<S> {
                 .finish_host_annotation(&mut self.plugins, saving, result);
         self.reconcile_plugin_outcome(&mut out);
         (refresh, out)
+    }
+}
+
+/// Pure gate backing [`AppModel::plugin_developer_mode_enabled`] so the release-mode
+/// denial branch (`is_dev_build == false, setting == false`) is unit-testable under debug builds.
+pub(crate) const fn dev_mode_allowed(is_dev_build: bool, setting: bool) -> bool {
+    is_dev_build || setting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dev_mode_allowed;
+
+    #[test]
+    fn dev_mode_allowed_enforces_setting_in_release_builds() {
+        assert!(!dev_mode_allowed(false, false));
+        assert!(dev_mode_allowed(false, true));
+        assert!(dev_mode_allowed(true, false));
+        assert!(dev_mode_allowed(true, true));
     }
 }

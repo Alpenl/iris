@@ -1,7 +1,7 @@
 //! Streaming download with on-the-fly SHA-256 verification, safe zip preflight
 //! and staging, quarantine clearing, and detached in-place self-replacement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,11 +15,11 @@ use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 
 use super::delta::{
-    DeltaReconstructExpectation, hex_encode, reconstruct_from_delta_zip, sanitize_delete_rel_path,
+    DeltaReconstructExpectation, MAX_SYMLINK_TARGET_BYTES, check_no_file_or_symlink_ancestors,
+    ensure_no_symlink_ancestors, hex_encode, reconstruct_from_delta_zip, sanitize_delete_rel_path,
+    validate_relative_symlink_target_portable, validate_symlink_chains,
 };
 use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
-#[cfg(unix)]
-use super::validate_relative_symlink_target;
 use super::{
     DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, ReleaseAssetSpec,
     ReleaseDeltaSpec, ReleaseUpdateInfo, StageError, StagedUpdate, TargetAssetKind,
@@ -59,15 +59,33 @@ rm -rf "$STAGE_LOCAL" "$BACKUP_APP"
 COPIED_CROSS_FS=0
 if mv "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
   :
-elif [ -x /usr/bin/ditto ] && /usr/bin/ditto "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
+elif [ -x /usr/bin/ditto ] && rm -rf "$STAGE_LOCAL" && /usr/bin/ditto "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
   COPIED_CROSS_FS=1
 else
-  cp -Rp "$STAGED_APP" "$STAGE_LOCAL"
+  rm -rf "$STAGE_LOCAL"
+  if ! cp -Rp "$STAGED_APP" "$STAGE_LOCAL"; then
+    rm -rf "$STAGE_LOCAL"
+    exit 1
+  fi
   COPIED_CROSS_FS=1
 fi
 
+if ! [ -x "$STAGE_LOCAL/Contents/MacOS/iris" ]; then
+  echo "Update aborted: staged bundle missing executable Contents/MacOS/iris at $STAGE_LOCAL" >&2
+  rm -rf "$STAGE_LOCAL"
+  exit 1
+fi
+
 if [ -e "$TARGET_APP" ]; then
-  mv "$TARGET_APP" "$BACKUP_APP"
+  if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+    echo "Update aborted: failed to back up $TARGET_APP to $BACKUP_APP" >&2
+    if [ "$COPIED_CROSS_FS" = "0" ] && [ ! -e "$STAGED_APP" ]; then
+      mv "$STAGE_LOCAL" "$STAGED_APP" 2>/dev/null || rm -rf "$STAGE_LOCAL"
+    else
+      rm -rf "$STAGE_LOCAL"
+    fi
+    exit 1
+  fi
 fi
 
 if mv "$STAGE_LOCAL" "$TARGET_APP"; then
@@ -168,7 +186,17 @@ try {
             if ($useMove) { [System.IO.File]::Delete($dstFile) }
           }
           if ($useMove) {
-            [System.IO.File]::Move($srcFile, $dstFile)
+            try {
+              [System.IO.File]::Move($srcFile, $dstFile)
+            } catch [System.IO.IOException] {
+              if (($_.Exception.HResult -band 0xFFFF) -eq 17) {
+                [System.IO.File]::Copy($srcFile, $dstFile, $true)
+                [System.IO.File]::SetAttributes($srcFile, [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::Delete($srcFile)
+              } else {
+                throw
+              }
+            }
           } else {
             [System.IO.File]::Copy($srcFile, $dstFile, $true)
           }
@@ -179,18 +207,49 @@ try {
         }
       }
     }
-    function Restore-TreeLiteral([string]$src, [string]$dst, [bool]$useMove) {
+    function Move-DirWithRetry([string]$srcDir, [string]$dstDir) {
+      for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+          [System.IO.Directory]::Move($srcDir, $dstDir)
+          return
+        } catch {
+          if ($attempt -eq 19) { throw }
+          Start-Sleep -Milliseconds 25
+        }
+      }
+    }
+    function Remove-EmptyDirs([string]$dirPath) {
+      if (-not [System.IO.Directory]::Exists($dirPath)) { return }
+      foreach ($sub in [System.IO.Directory]::GetDirectories($dirPath)) {
+        Remove-EmptyDirs $sub
+      }
+      if ([System.IO.Directory]::GetFileSystemEntries($dirPath).Length -eq 0) {
+        [System.IO.Directory]::Delete($dirPath, $false)
+      }
+    }
+    function Restore-TreeLiteral([string]$src, [string]$dst, [bool]$useMove, [ref]$okRef) {
       if (-not [System.IO.Directory]::Exists($src)) { return }
-      if (-not [System.IO.Directory]::Exists($dst)) {
-        [System.IO.Directory]::CreateDirectory($dst) | Out-Null
+      try {
+        if (-not [System.IO.Directory]::Exists($dst)) {
+          [System.IO.Directory]::CreateDirectory($dst) | Out-Null
+        }
+      } catch {
+        $okRef.Value = $false
+        [Console]::Error.WriteLine(('Rollback failed to create directory {0}: {1}' -f $dst, $_.Exception.Message))
+        return
       }
       foreach ($dir in [System.IO.Directory]::EnumerateDirectories($src)) {
         $target = [System.IO.Path]::Combine($dst, [System.IO.Path]::GetFileName($dir))
-        Restore-TreeLiteral $dir $target $useMove
+        Restore-TreeLiteral $dir $target $useMove $okRef
       }
       foreach ($file in [System.IO.Directory]::EnumerateFiles($src)) {
         $target = [System.IO.Path]::Combine($dst, [System.IO.Path]::GetFileName($file))
-        Move-OrCopyFile $file $target $useMove
+        try {
+          Move-OrCopyFile $file $target $useMove
+        } catch {
+          $okRef.Value = $false
+          [Console]::Error.WriteLine(('Rollback failed to restore file {0}: {1}' -f $target, $_.Exception.Message))
+        }
       }
     }
     function Apply-TreeFast([string]$src, [string]$dst, [string]$bak, [bool]$useMove, [System.Collections.ArrayList]$swappedList, [string]$dirBakRoot) {
@@ -252,6 +311,20 @@ try {
     $dstFull = [System.IO.Path]::GetFullPath($env:IRIS_UPD_DST).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     $bakFull = [System.IO.Path]::GetFullPath($backupDir)
     $sameVol = [System.IO.Path]::GetPathRoot($dstFull).Equals([System.IO.Path]::GetPathRoot($bakFull), [System.StringComparison]::OrdinalIgnoreCase)
+    if ($sameVol -and [System.IO.Directory]::Exists($env:IRIS_UPD_DST)) {
+      $probeSrc = [System.IO.Path]::Combine($backupDir, ('.iris-vol-probe-' + $PID))
+      $probeDst = [System.IO.Path]::Combine($env:IRIS_UPD_DST, ('.iris-vol-probe-' + $PID))
+      try {
+        [System.IO.File]::WriteAllText($probeSrc, '1')
+        [System.IO.File]::Move($probeSrc, $probeDst)
+        [System.IO.File]::Delete($probeDst)
+      } catch {
+        $sameVol = $false
+      } finally {
+        try { if ([System.IO.File]::Exists($probeSrc)) { [System.IO.File]::Delete($probeSrc) } } catch { }
+        try { if ([System.IO.File]::Exists($probeDst)) { [System.IO.File]::Delete($probeDst) } } catch { }
+      }
+    }
     $swapped = New-Object System.Collections.ArrayList
     try {
       if (-not [System.IO.Directory]::Exists($env:IRIS_UPD_SRC)) {
@@ -289,45 +362,93 @@ try {
       }
       Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST $fileBackupDir $sameVol $swapped $dirBackupDir
       [Console]::Out.WriteLine(('Payload swap completed ({0} ms, sameVol={1})' -f $sw.ElapsedMilliseconds, $sameVol))
-      if ($env:IRIS_UPD_MODE -eq 'dir_delta' -and $env:IRIS_UPD_VERSION) {
+      $isInnoDir = [System.IO.File]::Exists([System.IO.Path]::Combine($env:IRIS_UPD_DST, 'unins000.exe')) -or [System.IO.File]::Exists([System.IO.Path]::Combine($env:IRIS_UPD_DST, 'unins001.exe'))
+      if ($env:IRIS_UPD_MODE -eq 'dir_delta' -and $env:IRIS_UPD_VERSION -and $isInnoDir) {
         try {
           $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1'
           if (Test-Path -LiteralPath $uninstKey) {
-            Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayVersion' -Value $env:IRIS_UPD_VERSION
-            Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayName' -Value ('Iris version ' + $env:IRIS_UPD_VERSION)
+            $instLoc = (Get-ItemProperty -LiteralPath $uninstKey -Name 'InstallLocation' -ErrorAction SilentlyContinue).InstallLocation
+            $locMatches = $true
+            if ($instLoc) {
+              $instFull = [System.IO.Path]::GetFullPath($instLoc).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+              $locMatches = $instFull.Equals($dstFull, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+            if ($locMatches) {
+              Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayVersion' -Value $env:IRIS_UPD_VERSION
+              Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayName' -Value ('Iris version ' + $env:IRIS_UPD_VERSION)
+            }
           }
         } catch { }
       }
     } catch {
+      $rollbackOk = $true
       try {
         for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
           $entry = $swapped[$k]
           $kind = $entry[0]
           if ($kind -eq 'dir_new') {
-            if ([System.IO.Directory]::Exists($entry[2]) -and -not [System.IO.Directory]::Exists($entry[1])) {
-              try { [System.IO.Directory]::Move($entry[2], $entry[1]) } catch { }
+            if ([System.IO.Directory]::Exists($entry[2])) {
+              if (-not [System.IO.Directory]::Exists($entry[1])) {
+                try {
+                  Move-DirWithRetry $entry[2] $entry[1]
+                } catch {
+                  $rollbackOk = $false
+                  [Console]::Error.WriteLine(('Rollback failed to move staged directory back {0}: {1}' -f $entry[2], $_.Exception.Message))
+                }
+              } else {
+                $rollbackOk = $false
+                [Console]::Error.WriteLine(('Rollback skipped staged directory because source still exists: {0}' -f $entry[1]))
+              }
             }
           } elseif ($kind -eq 'dir_bak') {
-            if ([System.IO.Directory]::Exists($entry[1]) -and -not [System.IO.Directory]::Exists($entry[2])) {
-              try { [System.IO.Directory]::Move($entry[1], $entry[2]) } catch { }
+            if ([System.IO.Directory]::Exists($entry[1])) {
+              if ([System.IO.Directory]::Exists($entry[2])) {
+                try { Remove-EmptyDirs $entry[2] } catch { }
+              }
+              if (-not [System.IO.Directory]::Exists($entry[2])) {
+                try {
+                  Move-DirWithRetry $entry[1] $entry[2]
+                } catch {
+                  $rollbackOk = $false
+                  [Console]::Error.WriteLine(('Rollback failed to restore backup directory {0}: {1}' -f $entry[2], $_.Exception.Message))
+                }
+              } else {
+                $rollbackOk = $false
+                [Console]::Error.WriteLine(('Rollback could not restore backup directory because destination is non-empty: {0}' -f $entry[2]))
+              }
             }
           } elseif ($sameVol) {
             if ([System.IO.File]::Exists($entry[2])) {
-              try { Move-OrCopyFile $entry[2] $entry[1] $true } catch { }
+              try {
+                Move-OrCopyFile $entry[2] $entry[1] $true
+              } catch {
+                $rollbackOk = $false
+                [Console]::Error.WriteLine(('Rollback failed to move staged file back {0}: {1}' -f $entry[2], $_.Exception.Message))
+              }
             }
           } else {
             if ([System.IO.File]::Exists($entry[2])) {
               try {
                 [System.IO.File]::SetAttributes($entry[2], [System.IO.FileAttributes]::Normal)
                 [System.IO.File]::Delete($entry[2])
-              } catch { }
+              } catch {
+                $rollbackOk = $false
+                [Console]::Error.WriteLine(('Rollback failed to remove copied file {0}: {1}' -f $entry[2], $_.Exception.Message))
+              }
             }
           }
         }
-        Restore-TreeLiteral $fileBackupDir $env:IRIS_UPD_DST $sameVol
-      } catch { }
+        Restore-TreeLiteral $fileBackupDir $env:IRIS_UPD_DST $sameVol ([ref]$rollbackOk)
+      } catch {
+        $rollbackOk = $false
+        [Console]::Error.WriteLine(('Rollback encountered unexpected error: {0}' -f $_.Exception.Message))
+      }
       if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
-        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($rollbackOk) {
+          Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+          [Console]::Error.WriteLine(('Rollback incomplete; original backup preserved at: {0}' -f $backupDir))
+        }
       }
       throw
     }
@@ -792,6 +913,9 @@ pub(super) fn download_and_stage_delta_update(
         staged_kind,
         true,
     ) {
+        if staged_kind == TargetAssetKind::WindowsDirDelta && !marker.deleted_rel_paths.is_empty() {
+            write_delta_delete_list(&stage_dir, &marker.deleted_rel_paths)?;
+        }
         return Ok(StagedUpdate {
             version: info.version.clone(),
             tag: info.tag.clone(),
@@ -860,24 +984,7 @@ pub(super) fn download_and_stage_delta_update(
             }
             verify_pe_executable_magic(&exe)?;
             // Persist sanitized delete list for the detached PowerShell swapper.
-            let mut sanitized = Vec::with_capacity(deleted_rel_paths.len());
-            for rel in &deleted_rel_paths {
-                if sanitize_delete_rel_path(rel).is_none() {
-                    return Err(StageError::InvalidArchive(format!(
-                        "invalid delete path in staged delta: {rel}"
-                    ))
-                    .into());
-                }
-                sanitized.push(rel.as_str());
-            }
-            if !sanitized.is_empty() {
-                let delete_list_path = stage_dir.join("delete-list.txt");
-                iris_base::fs_util::atomic_write(
-                    &delete_list_path,
-                    format!("{}\n", sanitized.join("\n")).into_bytes(),
-                )
-                .context("failed to write delta delete list")?;
-            }
+            write_delta_delete_list(&stage_dir, &deleted_rel_paths)?;
         }
         _ => unreachable!(),
     }
@@ -903,6 +1010,28 @@ pub(super) fn download_and_stage_delta_update(
         used_delta: true,
         deleted_rel_paths,
     })
+}
+
+fn write_delta_delete_list(stage_dir: &Path, deleted_rel_paths: &[String]) -> Result<()> {
+    let mut sanitized = Vec::with_capacity(deleted_rel_paths.len());
+    for rel in deleted_rel_paths {
+        if sanitize_delete_rel_path(rel).is_none() {
+            return Err(StageError::InvalidArchive(format!(
+                "invalid delete path in staged delta: {rel}"
+            ))
+            .into());
+        }
+        sanitized.push(rel.as_str());
+    }
+    if !sanitized.is_empty() {
+        let delete_list_path = stage_dir.join("delete-list.txt");
+        iris_base::fs_util::atomic_write(
+            &delete_list_path,
+            format!("{}\n", sanitized.join("\n")).into_bytes(),
+        )
+        .context("failed to write delta delete list")?;
+    }
+    Ok(())
 }
 
 fn stream_download_verified(
@@ -1034,10 +1163,18 @@ fn verify_macho_magic(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Result<()> {
+pub(super) fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Result<()> {
     let file = File::open(archive_path).context("failed to open update archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("invalid ZIP update archive: {e}")))?;
+    preflight_zip_archive(&mut zip, require_mac_app_root)?;
+    Ok(())
+}
+
+fn preflight_zip_archive(
+    zip: &mut zip::ZipArchive<File>,
+    require_mac_app_root: bool,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
         return Err(StageError::InvalidArchive(format!(
             "unexpected ZIP entry count ({})",
@@ -1046,11 +1183,16 @@ fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Res
         .into());
     }
     let mut total_uncompressed = 0u64;
+    let mut dir_paths: HashSet<PathBuf> = HashSet::new();
+    let mut file_paths: HashSet<PathBuf> = HashSet::new();
+    let mut symlink_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut symlinks_ordered: Vec<(PathBuf, PathBuf)> = Vec::new();
+
     for i in 0..zip.len() {
-        let entry = zip.by_index(i).context("failed to read ZIP entry header")?;
+        let mut entry = zip.by_index(i).context("failed to read ZIP entry header")?;
         let raw_name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| StageError::InvalidArchive("ZIP entry path is not valid UTF-8".into()))?;
-        validate_relative_zip_path(raw_name)?;
+        let rel = validate_relative_zip_path(raw_name)?;
         if require_mac_app_root {
             let top = raw_name.split('/').next().unwrap_or("");
             if top != "Iris.app" && top != "__MACOSX" {
@@ -1067,8 +1209,71 @@ fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Res
             )
             .into());
         }
+        let is_dir = raw_name.ends_with('/') || entry.is_dir();
+        if rel.as_os_str().is_empty() {
+            if is_dir {
+                continue;
+            }
+            return Err(StageError::InvalidArchive(format!(
+                "empty non-directory ZIP entry path: {raw_name}"
+            ))
+            .into());
+        }
+        if entry.is_symlink() {
+            if symlink_map.contains_key(&rel)
+                || file_paths.contains(&rel)
+                || dir_paths.contains(&rel)
+            {
+                return Err(StageError::InvalidArchive(format!(
+                    "duplicate or colliding ZIP symlink path: {raw_name}"
+                ))
+                .into());
+            }
+            let mut link_target = String::new();
+            (&mut entry)
+                .take(MAX_SYMLINK_TARGET_BYTES + 1)
+                .read_to_string(&mut link_target)
+                .map_err(|_| {
+                    StageError::InvalidArchive(format!(
+                        "ZIP symlink target is not valid UTF-8: {}",
+                        rel.display()
+                    ))
+                })?;
+            let target_rel = validate_relative_symlink_target_portable(&rel, &link_target)?;
+            symlink_map.insert(rel.clone(), target_rel.clone());
+            symlinks_ordered.push((rel, target_rel));
+        } else if is_dir {
+            if symlink_map.contains_key(&rel) || file_paths.contains(&rel) {
+                return Err(StageError::InvalidArchive(format!(
+                    "ZIP directory collides with file or symlink: {raw_name}"
+                ))
+                .into());
+            }
+            dir_paths.insert(rel);
+        } else {
+            if symlink_map.contains_key(&rel)
+                || file_paths.contains(&rel)
+                || dir_paths.contains(&rel)
+            {
+                return Err(StageError::InvalidArchive(format!(
+                    "duplicate or colliding ZIP entry path: {raw_name}"
+                ))
+                .into());
+            }
+            file_paths.insert(rel);
+        }
     }
-    Ok(())
+
+    check_no_file_or_symlink_ancestors(
+        dir_paths
+            .iter()
+            .chain(file_paths.iter())
+            .chain(symlink_map.keys()),
+        &symlink_map,
+        &file_paths,
+    )?;
+    validate_symlink_chains(&symlink_map)?;
+    Ok(symlinks_ordered)
 }
 
 fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
@@ -1150,29 +1355,23 @@ fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result
 }
 
 pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
     let file = File::open(archive_path).context("failed to open ZIP archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("failed to parse ZIP archive: {e}")))?;
-    if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
-        return Err(StageError::InvalidArchive(format!(
-            "unexpected ZIP entry count ({})",
-            zip.len()
-        ))
-        .into());
-    }
+    let symlinks = preflight_zip_archive(&mut zip, false)?;
     let mut written_total = 0u64;
     let mut copy_buf = vec![0u8; 256 * 1024];
 
+    // Pass 1: extract all directories and regular files (deferring symlinks to pass 2).
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).context("failed to read ZIP entry")?;
         let raw_name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| StageError::InvalidArchive("ZIP entry name is not valid UTF-8".into()))?;
         let rel = validate_relative_zip_path(raw_name)?;
-        if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") {
+        if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") || entry.is_symlink() {
             continue;
         }
+        ensure_no_symlink_ancestors(extract_dir, &rel)?;
         let dest = extract_dir.join(&rel);
         let is_dir = raw_name.ends_with('/') || entry.is_dir();
         if is_dir {
@@ -1181,22 +1380,6 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
-        }
-        #[cfg(unix)]
-        if entry.is_symlink() {
-            let mut link_target = String::new();
-            (&mut entry)
-                .take(MAX_SYMLINK_TARGET_BYTES + 1)
-                .read_to_string(&mut link_target)?;
-            if link_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
-                return Err(StageError::InvalidArchive(
-                    "ZIP symlink target exceeds 4096 byte limit".into(),
-                )
-                .into());
-            }
-            let target_rel = validate_relative_symlink_target(&rel, &link_target)?;
-            std::os::unix::fs::symlink(target_rel, &dest)?;
-            continue;
         }
         let mut out = File::create(&dest)?;
         loop {
@@ -1221,6 +1404,38 @@ pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> 
             if perm != 0 {
                 let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
             }
+        }
+    }
+
+    // Pass 2: create validated symlinks after all regular files and directories exist.
+    for (rel, target_rel) in symlinks {
+        if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") {
+            continue;
+        }
+        ensure_no_symlink_ancestors(extract_dir, &rel)?;
+        let dest = extract_dir.join(&rel);
+        if fs::symlink_metadata(&dest).is_ok() {
+            return Err(StageError::InvalidArchive(format!(
+                "ZIP symlink destination already exists: {}",
+                rel.display()
+            ))
+            .into());
+        }
+        #[cfg(unix)]
+        {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            std::os::unix::fs::symlink(target_rel, &dest)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target_rel;
+            return Err(StageError::InvalidArchive(format!(
+                "ZIP symlink entry not supported on this platform: {}",
+                rel.display()
+            ))
+            .into());
         }
     }
     Ok(())
@@ -1250,6 +1465,12 @@ fn load_valid_ready_marker(
         .deleted_rel_paths
         .iter()
         .all(|p| sanitize_delete_rel_path(p).is_some())
+    {
+        return None;
+    }
+    if marker.kind == TargetAssetKind::WindowsDirDelta
+        && !marker.deleted_rel_paths.is_empty()
+        && !stage_dir.join("delete-list.txt").is_file()
     {
         return None;
     }
@@ -1581,6 +1802,42 @@ mod tests {
                 true
             )
             .is_none()
+        );
+
+        let valid_delta_with_delete = super::ReadyMarker {
+            version: "1.0.0".into(),
+            sha256: sha.clone(),
+            kind: super::TargetAssetKind::WindowsDirDelta,
+            payload_rel: "extracted/Iris.app".into(),
+            used_delta: true,
+            deleted_rel_paths: vec!["old.dll".into()],
+        };
+        std::fs::write(
+            dir.join("ready.json"),
+            serde_json::to_vec(&valid_delta_with_delete).unwrap(),
+        )
+        .unwrap();
+        // Missing delete-list.txt must invalidate the WindowsDirDelta cache hit.
+        assert!(
+            super::load_valid_ready_marker(
+                &dir,
+                "1.0.0",
+                &sha,
+                super::TargetAssetKind::WindowsDirDelta,
+                true
+            )
+            .is_none()
+        );
+        std::fs::write(dir.join("delete-list.txt"), "old.dll\n").unwrap();
+        assert!(
+            super::load_valid_ready_marker(
+                &dir,
+                "1.0.0",
+                &sha,
+                super::TargetAssetKind::WindowsDirDelta,
+                true
+            )
+            .is_some()
         );
 
         let _ = std::fs::remove_file(&outside);

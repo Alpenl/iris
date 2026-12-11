@@ -314,3 +314,85 @@ fn start_install_rejects_duplicate_in_flight_and_queued_specs() {
     server.join().unwrap();
     assert!(!handle.is_install_in_flight(&spec_a));
 }
+
+#[test]
+fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        }
+    });
+
+    let handle = PluginUpdaterHandle::new(
+        PluginUpdaterConfig {
+            github_web_base: base.clone(),
+            github_api_base: base,
+            allow_loopback_http: true,
+            ..PluginUpdaterConfig::default()
+        },
+        None,
+    );
+
+    // Block worker on an in-flight install so subsequent Check jobs stay queued.
+    handle
+        .start_install(GithubPluginSpec {
+            owner: "owner".into(),
+            repo: "blocker".into(),
+            target: GithubPluginTarget::Latest,
+            asset_hint: None,
+        })
+        .unwrap();
+    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let make_target = |id: &str, ver: &str| GithubCheckTarget {
+        plugin_id: id.into(),
+        plugin_name: id.into(),
+        current_version: ver.into(),
+        source: GithubSourceRecord {
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pinned_tag: None,
+            release_tag: Some(format!("v{ver}")),
+            archive_sha256: Some("0".repeat(64)),
+            auto_update: true,
+        },
+    };
+
+    assert!(handle.start_update_check(false, vec![make_target("p.one", "1.0.0")]));
+    // A second background check is still coalesced/rejected.
+    assert!(!handle.start_update_check(false, vec![make_target("p.two", "1.0.0")]));
+    // A manual check upgrades the queued background check and merges targets.
+    assert!(handle.start_update_check(
+        true,
+        vec![make_target("p.one", "1.0.1"), make_target("p.two", "2.0.0")],
+    ));
+    // A second manual check while a manual check is already queued is coalesced.
+    assert!(!handle.start_update_check(true, vec![make_target("p.three", "1.0.0")]));
+
+    {
+        let q = handle.queue.lock().unwrap();
+        let check = q
+            .jobs
+            .iter()
+            .find_map(|j| match j {
+                PendingJob::Check { manual, targets } => Some((*manual, targets)),
+                _ => None,
+            })
+            .expect("queued check job must exist");
+        assert!(check.0, "queued check must be upgraded to manual: true");
+        assert_eq!(check.1.len(), 2);
+        assert_eq!(check.1[0].plugin_id, "p.one");
+        assert_eq!(check.1[0].current_version, "1.0.1");
+        assert_eq!(check.1[1].plugin_id, "p.two");
+    }
+
+    handle.shutdown();
+    let _ = release_tx.send(());
+    server.join().unwrap();
+}

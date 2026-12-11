@@ -747,11 +747,6 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_fullscreen(window, cx);
-        self.reconcile_app_menu();
-        if self.plugins().modal().focus_pending() {
-            self.sync_plugin_modal_focus(window);
-        }
         let vp_size = window.viewport_size();
         let vp_w = f32::from(vp_size.width);
         let vp_h = f32::from(vp_size.height);
@@ -763,6 +758,11 @@ impl WindowShell {
         if vp_h.is_finite() && vp_h > 0. {
             self.chrome.last_viewport_h = vp_h;
             vp_changed = true;
+        }
+        self.sync_fullscreen(window, cx);
+        self.reconcile_app_menu();
+        if self.plugins().modal().focus_pending() {
+            self.sync_plugin_modal_focus(window);
         }
         if vp_changed && !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
             // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
@@ -866,8 +866,7 @@ impl WindowShell {
             self.video_preview.set_wake_task(task);
         }
         if let Some(frame) = immediate
-            && let Some(img) =
-                platform::render_image_from_bgra(frame.width, frame.height, frame.bgra.clone())
+            && let Some(img) = state::preview_frame_to_render_image(frame)
         {
             self.video_preview.insert_hover_image(bucket, img);
             self.notify_ui(cx);
@@ -923,9 +922,7 @@ impl WindowShell {
         }
         let mut updated = false;
         for (path, frame) in ready_now {
-            if let Some(img) =
-                platform::render_image_from_bgra(frame.width, frame.height, frame.bgra.clone())
-            {
+            if let Some(img) = state::preview_frame_to_render_image(frame) {
                 self.video_preview.insert_thumb_image(path, img);
                 updated = true;
             }

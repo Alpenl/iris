@@ -780,33 +780,40 @@ fn source_error_recovery_card(
         }
     }
 
-    div().w_full().flex_none().px(px(10.)).pt(px(8.)).child(
-        vstack(8.)
-            .w_full()
-            .p(px(10.))
-            .rounded(t.radius_md)
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(t.danger)
-            .child(
-                hstack(6.)
-                    .w_full()
-                    .child(div().flex_none().size(px(7.)).rounded_full().bg(t.danger))
-                    .child(
-                        ellipsis_text(title)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .text_color(t.text),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_muted)
-                    .child(err.to_owned()),
-            )
-            .child(actions),
-    )
+    div()
+        .w_full()
+        .flex_none()
+        .px(px(10.))
+        .pt(px(8.))
+        .flex()
+        .flex_col()
+        .child(
+            vstack(8.)
+                .w_full()
+                .p(px(10.))
+                .rounded(t.radius_md)
+                .bg(t.card_bg)
+                .border_1()
+                .border_color(t.danger)
+                .child(
+                    hstack(6.)
+                        .w_full()
+                        .child(div().flex_none().size(px(7.)).rounded_full().bg(t.danger))
+                        .child(
+                            ellipsis_text(title)
+                                .flex_1()
+                                .text_size(t.text_sm)
+                                .text_color(t.text),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_muted)
+                        .child(err.to_owned()),
+                )
+                .child(actions),
+        )
 }
 
 /// Stands in for the tab content of a source that needs signing in: plugin name and a
@@ -984,22 +991,29 @@ fn empty_list_box(
         .id("sidebar-empty-box")
         .size_full()
         .overflow_y_scroll()
-        .px(px(14.))
-        .py(px(12.))
         .flex()
         .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(10.))
         .child(
             div()
                 .w_full()
-                .text_center()
-                .text_size(t.text_md)
-                .text_color(if is_error { t.danger } else { t.text_faint })
-                .child(message),
+                .flex_none()
+                .my_auto()
+                .px(px(14.))
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_size(t.text_md)
+                        .text_color(if is_error { t.danger } else { t.text_faint })
+                        .child(message),
+                )
+                .children(cta),
         )
-        .children(cta)
 }
 
 /// Right-click handler that opens the media context menu for one catalog row.
@@ -1189,11 +1203,15 @@ fn media_item_row(
     let kind = item.media_kind().unwrap_or(Kind::Video);
     let thumbnail = match &item.uri {
         MediaUri::Local(path) if kind == Kind::Video => {
-            let thumb = m.cached_local_video_thumbnail(path);
-            if thumb.is_none() && m.needs_local_video_thumbnail(path) {
-                missing_local_video_thumbs.push(path.clone());
+            if iris_core::library::is_slow_network_path(path) {
+                None
+            } else {
+                let thumb = m.cached_local_video_thumbnail(path);
+                if thumb.is_none() && m.needs_local_video_thumbnail(path) {
+                    missing_local_video_thumbs.push(path.clone());
+                }
+                thumb
             }
-            thumb
         }
         _ => {
             let thumb = m.cached_plugin_thumbnail(&item.uri);

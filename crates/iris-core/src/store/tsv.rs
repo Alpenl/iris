@@ -6,21 +6,51 @@ use std::path::Path;
 use crate::fs_util;
 use crate::media_uri::MediaUri;
 
-use super::{MAX_RECORD_FIELDS, MAX_RECORD_KEY};
+use super::recent::MAX_RECENT_TITLE_BYTES;
+use super::{MAX_EXTRA_COLUMNS_BYTES, MAX_RECORD_FIELDS, MAX_RECORD_KEY};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+pub(super) const MAX_LINE: usize = MAX_RECORD_KEY * 2
+    + MAX_RECORD_FIELDS
+    + MAX_EXTRA_COLUMNS_BYTES
+    + MAX_RECENT_TITLE_BYTES * 2
+    + 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RowStatus {
+    #[default]
+    Ok,
+    /// Valid row that can be safely canonicalized or privacy-scrubbed on rewrite.
+    NeedsRewrite,
+    /// Unreadable, malformed, invalid UTF-8, or oversized row: fail closed without rewriting.
+    Corrupt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TsvReadOutcome {
+    pub existed: bool,
+    pub needs_rewrite: bool,
+    pub corrupt: bool,
+}
+
 // Stream the old unbounded files while limiting each row's allocation.
-pub(super) fn read_tsv(path: &Path, mut row: impl FnMut(&str) -> bool) -> io::Result<(bool, bool)> {
+pub(super) fn read_tsv(
+    path: &Path,
+    mut row: impl FnMut(&str) -> RowStatus,
+) -> io::Result<TsvReadOutcome> {
     let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((false, false)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TsvReadOutcome::default()),
         Err(e) => return Err(e),
     };
     let mut reader = io::BufReader::new(file);
     let mut line = Vec::new();
-    let mut scrub = false;
-    const MAX_LINE: usize = MAX_RECORD_KEY * 2 + MAX_RECORD_FIELDS;
+    let mut outcome = TsvReadOutcome {
+        existed: true,
+        needs_rewrite: false,
+        corrupt: false,
+    };
     loop {
         line.clear();
         let n = reader
@@ -31,17 +61,21 @@ pub(super) fn read_tsv(path: &Path, mut row: impl FnMut(&str) -> bool) -> io::Re
             break;
         }
         if n > MAX_LINE {
-            scrub = true;
+            outcome.corrupt = true;
             if !line.ends_with(b"\n") {
                 reader.skip_until(b'\n')?;
             }
         } else if let Ok(text) = std::str::from_utf8(&line) {
-            scrub |= row(text.trim_end_matches(['\r', '\n']));
+            match row(text.trim_end_matches(['\r', '\n'])) {
+                RowStatus::Ok => {}
+                RowStatus::NeedsRewrite => outcome.needs_rewrite = true,
+                RowStatus::Corrupt => outcome.corrupt = true,
+            }
         } else {
-            scrub = true;
+            outcome.corrupt = true;
         }
     }
-    Ok((true, scrub))
+    Ok(outcome)
 }
 
 pub(super) fn canonical_hex_matches(raw: &str, key: &str) -> bool {

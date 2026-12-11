@@ -919,9 +919,12 @@ fn handle_text_field_key(
 
 impl WindowShell {
     pub(in crate::ui) fn is_form_key_visible(&self, key: &str) -> bool {
-        let modal_visible = self.has_host_consent() || self.plugins().active_modal().is_some();
+        let modal_visible = self.has_host_consent() || self.has_floating_plugin_modal();
         if key.starts_with("modal:") {
+            let blocked_by_overlay =
+                self.is_active_plugin_modal_inline() && self.overlays.has_menu_or_modal();
             !self.has_host_consent()
+                && !blocked_by_overlay
                 && self.plugins().active_modal().is_some_and(|(pid, modal)| {
                     if !TextInputBuffers::modal_has_input_key(pid, modal, key) {
                         return false;
@@ -968,7 +971,7 @@ impl WindowShell {
         {
             dirty = true;
         }
-        let modal_visible = self.has_host_consent() || self.plugins().active_modal().is_some();
+        let modal_visible = self.has_host_consent() || self.has_floating_plugin_modal();
         let files_visible = self.sidebar_is_visible()
             && self.app.sidebar_mode() == SidebarMode::Browse
             && self.effective_browse_page() == BrowsePage::Location

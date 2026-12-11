@@ -771,7 +771,10 @@ impl PlayerMachine {
                 },
                 eof_paused,
             },
-            other => other,
+            other => {
+                self.source = other;
+                return (Vec::new(), Vec::new());
+            }
         };
         self.state.loaded = true;
         ops.extend(self.reconcile_direct_remote_live());

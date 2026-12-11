@@ -296,6 +296,15 @@ impl<S> AppModel<S> {
         if self.catalog.locations().is_write_blocked() {
             blocked.push("locations.json");
         }
+        if self.catalog.is_queue_write_blocked() {
+            blocked.push("queue.json");
+        }
+        if self.catalog.store().is_records_write_blocked() {
+            blocked.push("records.tsv");
+        }
+        if self.catalog.store().is_recent_write_blocked() {
+            blocked.push("recent.tsv");
+        }
         blocked
     }
 
@@ -614,16 +623,18 @@ impl<S: SessionPort> AppModel<S> {
                 let sw = self.finish_preset_switch_step(&wanted, preset.name, step, false, now);
                 plugin_outcome.merge(sw.plugin_outcome);
                 outcome.workbench.merge(sw.workbench);
-            } else if wanted == "minimal" {
-                self.workbench
-                    .preset_rt
-                    .reset_active_preset_to_default(&mut self.workbench.settings);
-                let frame_change = self.workbench.set_window_frame(WindowFrame::Frameless);
-                outcome.workbench.merge(frame_change);
-            } else {
-                self.workbench
-                    .preset_rt
-                    .reset_active_preset_to_default(&mut self.workbench.settings);
+            } else if !self.workbench.is_presets_write_blocked() {
+                if wanted == "minimal" {
+                    self.workbench
+                        .preset_rt
+                        .reset_active_preset_to_default(&mut self.workbench.settings);
+                    let frame_change = self.workbench.set_window_frame(WindowFrame::Frameless);
+                    outcome.workbench.merge(frame_change);
+                } else {
+                    self.workbench
+                        .preset_rt
+                        .reset_active_preset_to_default(&mut self.workbench.settings);
+                }
             }
         } else if outcome.presets_changed {
             let cur_active = self.workbench.settings.active_preset.clone();

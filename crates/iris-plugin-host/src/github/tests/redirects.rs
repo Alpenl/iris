@@ -114,3 +114,32 @@ fn github_scope_reuses_full_url_constraints_before_connecting() {
         assert!(format!("{error:#}").contains(&parse_trusted_github_url(raw, false).unwrap_err()));
     }
 }
+
+#[test]
+fn latest_json_asset_url_enforces_same_repo_releases_prefix_on_github_com() {
+    assert!(is_valid_latest_json_asset_url(
+        "https://github.com/Alice/Plugin-Repo/releases/download/v1.0.0/alice.demo.irisplugin",
+        "alice",
+        "plugin-repo",
+        false,
+    ));
+    assert!(is_valid_latest_json_asset_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/123",
+        "alice",
+        "plugin-repo",
+        false,
+    ));
+    for rejected in [
+        "https://github.com/evil/plugin-repo/releases/download/v1.0.0/alice.demo.irisplugin",
+        "https://github.com/alice/other/releases/download/v1.0.0/alice.demo.irisplugin",
+        "https://github.com/alice/plugin-repo/raw/main/alice.demo.irisplugin",
+        "https://github.com/alice/plugin-repo/releases/",
+        "https://github.com/alice/plugin-repo/releases/../../evil/repo/releases/download/v1/a.irisplugin",
+        "http://github.com/alice/plugin-repo/releases/download/v1.0.0/a.irisplugin",
+    ] {
+        assert!(
+            !is_valid_latest_json_asset_url(rejected, "alice", "plugin-repo", false),
+            "must reject {rejected}"
+        );
+    }
+}

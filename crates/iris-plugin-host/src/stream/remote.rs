@@ -226,6 +226,7 @@ impl RemoteTarget {
             .grant
             .cookies()
             .unwrap_or_else(|| self.factory.cookies.clone());
+        let request_grant = self.grant.for_single_request()?;
         let state = raw::open(
             RawRequest {
                 method: method.into(),
@@ -237,7 +238,7 @@ impl RemoteTarget {
             },
             None,
             false,
-            self.grant.clone(),
+            request_grant,
             cancel.clone(),
         )?;
         Ok(Response {
@@ -644,11 +645,19 @@ fn content_range(value: &str) -> Result<(u64, u64, Option<u64>), ErrorCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::RemoteFactory;
+    use super::{RemoteFactory, RemoteReader};
+    use crate::network::RequestGrant;
+    use std::sync::Arc;
 
     impl RemoteFactory {
         pub(crate) fn is_quiescent(&self) -> bool {
             self.activity.is_idle()
+        }
+    }
+
+    impl RemoteReader {
+        pub(crate) fn request_grant(&self) -> &Arc<RequestGrant> {
+            &self.target.grant
         }
     }
 }

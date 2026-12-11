@@ -18,6 +18,15 @@ pub(super) fn apply_hls_options(mpv: &Mpv, playlist: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ensures HLS-specific reference and lavf options are cleared without wiping a
+/// non-HLS `file-local-options/demuxer` override (such as `lavf` for non-zlib MKVs).
+pub(super) fn clear_hls_overrides(mpv: &Mpv) -> Result<()> {
+    mpv.set_property_string("file-local-options/access-references", "no")?;
+    mpv.set_property_string("file-local-options/demuxer-lavf-format", "")?;
+    mpv.set_property_string("file-local-options/demuxer-lavf-o", "")?;
+    Ok(())
+}
+
 pub(super) fn disable_hls(mpv: &Mpv) -> Result<()> {
     mpv.set_property_string("file-local-options/access-references", "no")?;
     mpv.set_property_string("file-local-options/demuxer", "")?;

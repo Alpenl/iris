@@ -186,7 +186,7 @@ def _resolve_sdk_dep(target_dir: Path, sdk_path: Path | None) -> str:
         except ValueError:
             rel = local_sdk.resolve().as_posix()
         return f'{{ path = "{_toml_escape(rel)}" }}'
-    return '{ git = "https://github.com/Alpenl/iris", package = "iris-plugin-sdk" }'
+    return f'"{PLUGIN_API_VERSION}"'
 
 
 def _render_cargo_toml(crate_name: str, version: str, description: str, sdk_dep: str) -> str:

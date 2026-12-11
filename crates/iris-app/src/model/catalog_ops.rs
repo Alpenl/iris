@@ -171,7 +171,7 @@ impl<S: SessionPort> AppModel<S> {
         );
         if self.catalog.queue().len() != queue_len {
             // A queued item that cut in was consumed.
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         if let StepAction::PluginPlaylist(ref mut out) = action {
             self.reconcile_plugin_outcome(out);
@@ -452,16 +452,22 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.prepare_open_bookmark(bm)
     }
 
+    fn save_queue_if_allowed(&mut self) {
+        let _ = self
+            .catalog
+            .save_queue_if_allowed(self.workbench.settings.privacy_mode);
+    }
+
     pub fn clear_queue(&mut self) {
         self.queue_stop_after_current = false;
         self.catalog.clear_queue();
-        let _ = self.catalog.save_queue();
+        self.save_queue_if_allowed();
     }
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
         let moved = self.catalog.move_queue_item(from, to);
         if moved {
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         moved
     }
@@ -469,7 +475,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn insert_queue_next(&mut self, item: QueueItem) -> usize {
         let cur = self.playback.session().current_media_uri();
         let ix = self.catalog.insert_queue_next(cur.as_ref(), item);
-        let _ = self.catalog.save_queue();
+        self.save_queue_if_allowed();
         ix
     }
 
@@ -480,7 +486,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn set_queue_order(&mut self, order: QueueOrder) -> WorkbenchDomainChanges {
         self.queue_stop_after_current = false;
         self.catalog.set_queue_order(order);
-        let _ = self.catalog.save_queue();
+        self.save_queue_if_allowed();
         if self.is_queue_active_for_current() {
             self.clear_active_loop_for_queue()
         } else {
@@ -491,7 +497,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn cycle_queue_order(&mut self) -> (QueueOrder, WorkbenchDomainChanges) {
         self.queue_stop_after_current = false;
         let next = self.catalog.cycle_queue_order();
-        let _ = self.catalog.save_queue();
+        self.save_queue_if_allowed();
         let wb = if self.is_queue_active_for_current() {
             self.clear_active_loop_for_queue()
         } else {
@@ -506,7 +512,7 @@ impl<S: SessionPort> AppModel<S> {
             if self.catalog.queue().is_empty() {
                 self.queue_stop_after_current = false;
             }
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         removed
     }
@@ -517,7 +523,7 @@ impl<S: SessionPort> AppModel<S> {
             if self.catalog.queue().is_empty() {
                 self.queue_stop_after_current = false;
             }
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         removed
     }
@@ -525,7 +531,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn push_queue_item(&mut self, item: QueueItem) -> bool {
         let pushed = self.catalog.push_queue_item(item);
         if pushed {
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         pushed
     }
@@ -533,7 +539,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn extend_queue_from_catalog(&mut self) -> usize {
         let added = self.catalog.extend_queue_from_catalog();
         if added > 0 {
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         added
     }
@@ -545,7 +551,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (usize, Option<QueueItem>) {
         let out = self.catalog.extend_queue_with_idle_check(items, idle);
         if out.0 > 0 {
-            let _ = self.catalog.save_queue();
+            self.save_queue_if_allowed();
         }
         out
     }
@@ -556,7 +562,15 @@ impl<S: SessionPort> AppModel<S> {
         skipped: usize,
         idle: bool,
     ) -> PlaylistImportOutcome {
-        self.catalog.import_playlist_items(items, skipped, idle)
+        let (added, auto_open) = self.catalog.extend_queue_with_idle_check(items, idle);
+        if added > 0 {
+            self.save_queue_if_allowed();
+        }
+        PlaylistImportOutcome {
+            added,
+            skipped,
+            auto_open,
+        }
     }
 
     pub fn queue_items_snapshot(&self) -> Vec<QueueItem> {
@@ -639,7 +653,7 @@ impl AppModel<Session> {
         };
         let count = prepared.entries().len();
         self.catalog.replace_queue_from_entries(prepared.entries());
-        let _ = self.catalog.save_queue();
+        self.save_queue_if_allowed();
         let resume = self
             .catalog
             .resume_for_local(self.workbench.settings.resume_playback, prepared.target());

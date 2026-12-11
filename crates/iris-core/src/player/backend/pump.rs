@@ -21,7 +21,7 @@ use super::super::model::{SessionEvent, SessionUpdate};
 use super::super::recovery::VideoRecoveryHandle;
 use super::super::relay::Service;
 use super::super::scoped;
-use super::references::{apply_hls_options, disable_hls};
+use super::references::{apply_hls_options, clear_hls_overrides, disable_hls};
 
 struct DispatchTimer {
     started: Instant,
@@ -150,6 +150,19 @@ impl Drop for WakeOnDrop {
     }
 }
 
+fn reset_hls_policy(mpv: &Mpv, hls: &mut bool) {
+    if *hls {
+        let _ = disable_hls(mpv);
+        *hls = false;
+    } else {
+        let _ = clear_hls_overrides(mpv);
+    }
+}
+
+fn matches_scoped_root(root_url: Result<String>, open_path: &iris_mpv::Result<String>) -> bool {
+    matches!((root_url, open_path), (Ok(root), Ok(path)) if root == *path)
+}
+
 fn finish_load_hook(mpv: &Mpv, id: u64, hls: &mut bool, result: Result<Option<String>>) {
     match result {
         Ok(Some(playlist)) => {
@@ -162,12 +175,14 @@ fn finish_load_hook(mpv: &Mpv, id: u64, hls: &mut bool, result: Result<Option<St
             }
         }
         Ok(None) => {
-            *hls = false;
+            if *hls {
+                let _ = disable_hls(mpv);
+                *hls = false;
+            }
         }
         Err(_) => {
-            let _ = disable_hls(mpv);
+            reset_hls_policy(mpv, hls);
             log::warn!("could not prepare scoped HLS playback");
-            *hls = false;
         }
     }
     // SAFETY: `id` came from an `Event::Hook` delivered to this handle, and this
@@ -179,8 +194,7 @@ fn finish_load_hook(mpv: &Mpv, id: u64, hls: &mut bool, result: Result<Option<St
 fn cancel_pending_hooks(mpv: &Mpv, pending_hooks: &mut VecDeque<PendingLoadHook>, hls: &mut bool) {
     while let Some(hook) = pending_hooks.pop_front() {
         hook.probe_cancel.cancel();
-        let _ = disable_hls(mpv);
-        *hls = false;
+        reset_hls_policy(mpv, hls);
         // SAFETY: `hook.id` came from an `Event::Hook` delivered to this handle
         // and popping it guarantees `continue_hook` is called at most once.
         let _ = unsafe { mpv.continue_hook(hook.id) };
@@ -198,8 +212,7 @@ fn cancel_pending_hooks_matching(
         if predicate(&pending_hooks[i]) {
             if let Some(hook) = pending_hooks.remove(i) {
                 hook.probe_cancel.cancel();
-                let _ = disable_hls(mpv);
-                *hls = false;
+                reset_hls_policy(mpv, hls);
                 // SAFETY: `hook.id` came from an `Event::Hook` delivered to this handle
                 // and removing it guarantees `continue_hook` is called at most once.
                 let _ = unsafe { mpv.continue_hook(hook.id) };
@@ -328,20 +341,8 @@ pub(in crate::player) fn spawn_event_pump(
                 shutting_down.is_cancelled(),
             );
             let Some(raw) = mpv.wait_event(-1.0) else {
-                drain_ready_load_hooks(
-                    &mpv,
-                    &mut pending_hooks,
-                    &mut hls,
-                    shutting_down.is_cancelled(),
-                );
                 continue;
             };
-            drain_ready_load_hooks(
-                &mpv,
-                &mut pending_hooks,
-                &mut hls,
-                shutting_down.is_cancelled(),
-            );
             let _dispatch_timer = DispatchTimer::new(&raw);
             let scope = match &raw {
                 Event::Shutdown => {
@@ -375,6 +376,8 @@ pub(in crate::player) fn spawn_event_pump(
                     pump_recovery.on_end_file(*playlist_entry_id);
                     if playing == Some(*playlist_entry_id) {
                         playing = None;
+                        hls = false;
+                        restricted = false;
                     }
                     Some(*playlist_entry_id)
                 }
@@ -387,7 +390,7 @@ pub(in crate::player) fn spawn_event_pump(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .upgrade()
                                 .is_some_and(|session| {
-                                    session.root_url().ok().as_deref() == open_path.as_deref().ok()
+                                    matches_scoped_root(session.root_url(), &open_path)
                                 });
                             let service = source
                                 .lock()
@@ -395,8 +398,7 @@ pub(in crate::player) fn spawn_event_pump(
                                 .upgrade();
                             if let Some(service) = service {
                                 if shutting_down.is_cancelled() {
-                                    let _ = disable_hls(&mpv);
-                                    hls = false;
+                                    reset_hls_policy(&mpv, &mut hls);
                                 } else {
                                     match open_path {
                                         Ok(path) => match shutting_down.child() {
@@ -432,23 +434,20 @@ pub(in crate::player) fn spawn_event_pump(
                                                     }
                                                     Err(err) => {
                                                         probe_cancel.cancel();
-                                                        let _ = disable_hls(&mpv);
+                                                        reset_hls_policy(&mpv, &mut hls);
                                                         log::warn!(
                                                             "could not spawn HLS probe worker: {err}"
                                                         );
-                                                        hls = false;
                                                     }
                                                 }
                                             }
                                             Err(_) => {
-                                                let _ = disable_hls(&mpv);
-                                                hls = false;
+                                                reset_hls_policy(&mpv, &mut hls);
                                             }
                                         },
                                         Err(_) => {
-                                            let _ = disable_hls(&mpv);
+                                            reset_hls_policy(&mpv, &mut hls);
                                             log::warn!("could not prepare scoped HLS playback");
-                                            hls = false;
                                         }
                                     }
                                 }
@@ -478,7 +477,18 @@ pub(in crate::player) fn spawn_event_pump(
                     continue;
                 }
                 Event::QueueOverflow => {
+                    let prev_playing = playing;
                     playing = active_playlist_entry_id(&mpv);
+                    cancel_pending_hooks_matching(&mpv, &mut pending_hooks, &mut hls, |h| {
+                        playing.is_none() || h.entry_id != playing
+                    });
+                    if playing != prev_playing || playing.is_none() {
+                        if hls {
+                            let _ = disable_hls(&mpv);
+                        }
+                        hls = false;
+                        restricted = false;
+                    }
                     pump_recovery.on_overflow(playing);
                     log::warn!("mpv event queue overflow; resyncing active entry {playing:?}");
                     None
@@ -696,6 +706,35 @@ mod timing_tests {
             assert_eq!(dispatch_event_label(&event), tag);
         }
     }
+    #[test]
+    fn matches_scoped_root_rejects_error_pairs() {
+        let mpv_err = || {
+            Err(iris_mpv::Error {
+                code: -1,
+                context: "unavailable".into(),
+            })
+        };
+        assert!(!matches_scoped_root(
+            Err(anyhow!("no scoped root")),
+            &mpv_err()
+        ));
+        assert!(!matches_scoped_root(
+            Ok("http://127.0.0.1:9/root.mp4".into()),
+            &mpv_err()
+        ));
+        assert!(!matches_scoped_root(
+            Err(anyhow!("no scoped root")),
+            &Ok("http://127.0.0.1:9/root.mp4".into())
+        ));
+        assert!(!matches_scoped_root(
+            Ok("http://127.0.0.1:9/a.mp4".into()),
+            &Ok("http://127.0.0.1:9/b.mp4".into())
+        ));
+        assert!(matches_scoped_root(
+            Ok("http://127.0.0.1:9/root.mp4".into()),
+            &Ok("http://127.0.0.1:9/root.mp4".into())
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -704,16 +743,19 @@ mod async_hls_probe_tests {
     use std::io::Write;
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use iris_base::net::loopback_http::read_request;
+    use iris_base::rt::{ThreadRole, budget, spawn_thread};
 
     use crate::library::Kind;
     use crate::media_uri::MediaUri;
     use crate::player::{RemoteMediaRequest, Session, SessionEvent};
     use crate::settings::Settings;
+
+    static HLS_PROBE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn silent_mp3() -> Vec<u8> {
         let mut frame = [0u8; 417];
@@ -723,6 +765,9 @@ mod async_hls_probe_tests {
 
     #[test]
     fn slow_hls_probe_does_not_block_get_property_reply_or_shutdown() {
+        let _guard = HLS_PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (probe_started_tx, probe_started_rx) = mpsc::channel();
@@ -794,6 +839,9 @@ mod async_hls_probe_tests {
 
     #[test]
     fn slow_hls_probe_completes_playback_and_restores_reference_policy() {
+        let _guard = HLS_PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -908,5 +956,320 @@ mod async_hls_probe_tests {
         session.shutdown();
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn mid_probe_rapid_media_switch_cancels_superseded_hook_without_hls_leak() {
+        let _guard = HLS_PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (probe_started_tx, probe_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let mut slow_handlers = Vec::new();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let Ok(raw) = read_request(&mut socket, Duration::from_secs(5), 24 * 1024) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&raw);
+                let path = req
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
+                if path == "/slow1.m3u8" {
+                    let probe_tx = probe_started_tx.clone();
+                    let rel_rx = Arc::clone(&release_rx);
+                    slow_handlers.push(thread::spawn(move || {
+                        let _ = probe_tx.send(());
+                        let _ = rel_rx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv_timeout(Duration::from_secs(10));
+                        let body = concat!(
+                            "#EXTM3U\n",
+                            "#EXT-X-VERSION:3\n",
+                            "#EXT-X-TARGETDURATION:1\n",
+                            "#EXT-X-MEDIA-SEQUENCE:0\n",
+                            "#EXTINF:0.5,\n",
+                            "seg0.mp3\n",
+                            "#EXT-X-ENDLIST\n",
+                        );
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    }));
+                } else if path == "/fast2.mp3" {
+                    let body = silent_mp3();
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(&body);
+                } else {
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+            for handle in slow_handlers {
+                let _ = handle.join();
+            }
+        });
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        let slow_url = format!("http://{addr}/slow1.m3u8");
+        session
+            .open_remote(
+                RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl(slow_url.clone()),
+                    playback_url: slow_url,
+                    title: "Slow HLS".into(),
+                    headers: BTreeMap::new(),
+                    kind: Kind::Audio,
+                    is_live: false,
+                    photo: None,
+                    subtitles: Vec::new(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+
+        probe_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first HLS probe worker never contacted upstream");
+
+        // Rapidly switch to a second remote stream while the first probe is still blocked,
+        // then release the first probe so its HLS result arrives late.
+        let fast_url = format!("http://{addr}/fast2.mp3");
+        session
+            .open_remote(
+                RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl(fast_url.clone()),
+                    playback_url: fast_url,
+                    title: "Fast MP3".into(),
+                    headers: BTreeMap::new(),
+                    kind: Kind::Audio,
+                    is_live: false,
+                    photo: None,
+                    subtitles: Vec::new(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !session.state().loaded {
+            if let Ok(update) = events.try_recv() {
+                if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
+                    panic!("rapid switch target failed to load: {code}");
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(session.state().loaded, "rapid switch target never loaded");
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/access-references")
+                .unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/demuxer-lavf-format")
+                .unwrap(),
+            ""
+        );
+
+        // Switching from a DirectRemote session to a local non-zlib MKV must clear the
+        // pump's relay reference BEFORE `loadfile_with_options` so `demuxer=lavf` survives.
+        let dir = crate::test_util::TestDir::new("remote-to-local-mkv");
+        let mkv_path = dir.join("local.mkv");
+        std::fs::write(
+            &mkv_path,
+            super::super::tests::build_zlib_subtitle_mkv("cue1", "cue2"),
+        )
+        .unwrap();
+        session.mpv_has_zlib = false;
+        session
+            .load(&mkv_path, Some(Kind::Audio), None, 0.0, true)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !session.state().loaded {
+            if let Ok(update) = events.try_recv() {
+                if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
+                    panic!("local MKV after remote switch failed: {code}");
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(session.state().loaded, "local MKV never loaded");
+        assert_eq!(
+            session.mpv.get_property_string("current-demuxer").unwrap(),
+            "lavf"
+        );
+
+        session.shutdown();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hls_probe_budget_exhaustion_falls_back_and_preserves_non_zlib_mkv_lavf_demuxer() {
+        let _guard = HLS_PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        struct ProbeSlotHolders {
+            release: Vec<mpsc::Sender<()>>,
+            handles: Vec<thread::JoinHandle<()>>,
+        }
+        impl Drop for ProbeSlotHolders {
+            fn drop(&mut self) {
+                for tx in self.release.drain(..) {
+                    let _ = tx.send(());
+                }
+                for h in self.handles.drain(..) {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let mut holders = ProbeSlotHolders {
+            release: Vec::new(),
+            handles: Vec::new(),
+        };
+        for _ in 0..budget::HLS_PROBE_WORKERS_GLOBAL {
+            let (tx, rx) = mpsc::channel();
+            let handle = spawn_thread(ThreadRole::HlsProbeWorker, move || {
+                let _ = rx.recv_timeout(Duration::from_secs(15));
+            })
+            .expect("fill HlsProbeWorker budget slot");
+            holders.release.push(tx);
+            holders.handles.push(handle);
+        }
+        assert!(
+            spawn_thread(ThreadRole::HlsProbeWorker, || {}).is_err(),
+            "all HlsProbeWorker slots should be exhausted"
+        );
+
+        let mkv_bytes = Arc::new(super::super::tests::build_zlib_subtitle_mkv(
+            "remote-utf8",
+            "remote-ass",
+        ));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mkv_bg = Arc::clone(&mkv_bytes);
+        let server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if read_request(&mut socket, Duration::from_secs(5), 24 * 1024).is_err() {
+                    continue;
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    mkv_bg.len()
+                );
+                let _ = socket.write_all(&mkv_bg);
+            }
+        });
+
+        let mut session = Session::new_headless(true).unwrap();
+        session.mpv_has_zlib = false;
+        let mut events = session.events().unwrap();
+        let playback_url = format!("http://{addr}/episode.mkv");
+        session
+            .open_remote(
+                RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl(playback_url.clone()),
+                    playback_url,
+                    title: "Episode 01.mkv".into(),
+                    headers: BTreeMap::new(),
+                    kind: Kind::Audio,
+                    is_live: false,
+                    photo: None,
+                    subtitles: Vec::new(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !session.state().loaded {
+            if let Ok(update) = events.try_recv() {
+                if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
+                    panic!("remote MKV failed under HlsProbeWorker exhaustion: {code}");
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            session.state().loaded,
+            "remote MKV must still load via WouldBlock fallback"
+        );
+        assert_eq!(
+            session.mpv.get_property_string("current-demuxer").unwrap(),
+            "lavf",
+            "WouldBlock HLS fallback must preserve file-local demuxer=lavf for non-zlib MKV"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/access-references")
+                .unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/demuxer-lavf-format")
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/demuxer-lavf-o")
+                .unwrap(),
+            ""
+        );
+
+        session.shutdown();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        drop(holders);
     }
 }

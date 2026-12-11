@@ -393,6 +393,16 @@ impl Default for OverlayState {
     }
 }
 
+/// Placement of the active plugin modal for Escape-layer priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PluginModalLayer {
+    None,
+    /// Center-screen floating plugin modal (outranks dialogs, Settings, menus, and popovers).
+    Floating,
+    /// Inline sidebar plugin form (demoted below Settings, dialogs, menus, popovers, and info).
+    Inline,
+}
+
 impl OverlayState {
     pub(super) fn has_menu_or_modal(&self) -> bool {
         self.popover.is_some()
@@ -613,13 +623,13 @@ impl OverlayState {
     pub(super) fn dismiss_next_escape(
         &mut self,
         buffers: &mut TextInputBuffers,
-        has_plugin_modal: bool,
+        plugin_modal: PluginModalLayer,
         is_fullscreen: bool,
     ) -> EscapeStep {
         if self.recording_shortcut.take().is_some() {
             self.shortcut_conflict = None;
             EscapeStep::CancelRecording
-        } else if has_plugin_modal {
+        } else if plugin_modal == PluginModalLayer::Floating {
             buffers.clear_modal_fields();
             EscapeStep::CancelPluginModal
         } else if self.dialog.take().is_some() {
@@ -679,6 +689,9 @@ impl OverlayState {
         } else if self.info_open {
             self.info_open = false;
             EscapeStep::CloseInfo
+        } else if plugin_modal == PluginModalLayer::Inline {
+            buffers.clear_modal_fields();
+            EscapeStep::CancelPluginModal
         } else if self.dir_popup.is_open() {
             self.dir_popup = DirectoryPopup::Hidden;
             EscapeStep::CloseDirPopup
@@ -924,6 +937,17 @@ impl VideoPreviewUiState {
         }
     }
 
+    /// Evicts all UI-held hover preview and video thumbnail images (e.g. Privacy Mode or history clear).
+    pub(in crate::ui) fn clear_caches(&mut self) {
+        self.hover_path = None;
+        self.hover_images.clear();
+        self.hover_latest = None;
+        self.thumb_images.clear();
+        if let Some(svc) = &self.service {
+            svc.clear_all();
+        }
+    }
+
     /// Side-effect-free lookup of a decoded local video thumbnail.
     pub(in crate::ui) fn cached_thumbnail(&self, path: &Path) -> Option<Arc<RenderImage>> {
         self.thumb_images.get(path).map(|(_, img)| Arc::clone(img))
@@ -932,7 +956,7 @@ impl VideoPreviewUiState {
     /// Side-effect-free check whether `path` should be queued for background video thumbnail decode
     /// or hydrated from the backing service cache.
     pub(in crate::ui) fn needs_thumbnail(&self, path: &Path) -> bool {
-        if self.thumb_images.contains_key(path) {
+        if iris_core::library::is_slow_network_path(path) || self.thumb_images.contains_key(path) {
             return false;
         }
         self.service
@@ -956,21 +980,13 @@ impl VideoPreviewUiState {
                     if self.hover_path.as_deref() != Some(path.as_path()) {
                         continue;
                     }
-                    if let Some(img) = crate::platform::render_image_from_bgra(
-                        frame.width,
-                        frame.height,
-                        frame.bgra.clone(),
-                    ) {
+                    if let Some(img) = preview_frame_to_render_image(frame) {
                         self.insert_hover_image(bucket_sec, img);
                         changed = true;
                     }
                 }
                 PreviewEvent::ThumbnailReady { path, frame } => {
-                    if let Some(img) = crate::platform::render_image_from_bgra(
-                        frame.width,
-                        frame.height,
-                        frame.bgra.clone(),
-                    ) {
+                    if let Some(img) = preview_frame_to_render_image(frame) {
                         self.insert_thumb_image(path, img);
                         changed = true;
                     }
@@ -1018,10 +1034,23 @@ impl VideoPreviewUiState {
         self.hover_path = None;
         self.hover_images.clear();
         self.hover_latest = None;
+        self.thumb_images.clear();
         if let Some(svc) = self.service.take() {
             svc.shutdown();
         }
     }
+}
+
+/// Converts a decoded [`PreviewFrame`] into a GPUI [`RenderImage`], moving the BGRA buffer
+/// directly without cloning when this `Arc` is uniquely owned.
+pub(in crate::ui) fn preview_frame_to_render_image(
+    frame: Arc<iris_core::player::PreviewFrame>,
+) -> Option<Arc<RenderImage>> {
+    let (width, height, bgra) = match Arc::try_unwrap(frame) {
+        Ok(owned) => (owned.width, owned.height, owned.bgra),
+        Err(shared) => (shared.width, shared.height, shared.bgra.clone()),
+    };
+    crate::platform::render_image_from_bgra(width, height, bgra)
 }
 
 #[cfg(test)]

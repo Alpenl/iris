@@ -810,7 +810,7 @@ impl WindowGeometryState {
         &mut self,
         input: WindowFitInput,
         raw_display: impl FnOnce() -> platform::DisplayWorkBounds,
-        resolve_sidebar_w: impl Fn(f32) -> f32,
+        resolve_sidebar_w: impl Fn(f32, f32) -> f32,
         now: Instant,
     ) -> Option<WindowRect> {
         if input.fullscreen
@@ -854,19 +854,17 @@ impl WindowGeometryState {
             MIN_WINDOW_SIZE,
             anchor,
         ));
-        if chrome_w > 0.5 {
-            let refined_chrome_w = resolve_sidebar_w(target.w).max(0.0);
-            if (refined_chrome_w - final_chrome_w).abs() > 1.0 {
-                final_chrome_w = refined_chrome_w;
-                target = WindowRect::from_fit(compute_fitted_window_rect(
-                    (vw, vh),
-                    desired_video,
-                    (final_chrome_w, chrome_h),
-                    work,
-                    MIN_WINDOW_SIZE,
-                    anchor,
-                ));
-            }
+        let refined_chrome_w = resolve_sidebar_w(target.w, target.h).max(0.0);
+        if (refined_chrome_w - final_chrome_w).abs() > 1.0 {
+            final_chrome_w = refined_chrome_w;
+            target = WindowRect::from_fit(compute_fitted_window_rect(
+                (vw, vh),
+                desired_video,
+                (final_chrome_w, chrome_h),
+                work,
+                MIN_WINDOW_SIZE,
+                anchor,
+            ));
         }
         match resolve_window_bounds_apply(
             input.actual_bounds,
@@ -2381,7 +2379,7 @@ mod tests {
                     },
                 },
                 || desktop,
-                |_| 0.,
+                |_, _| 0.,
                 t0,
             )
             .expect("non-16:9 window must snap on frameless entry");
@@ -2391,14 +2389,20 @@ mod tests {
 
         // 2. With a docked sidebar open (including responsive width refinement), the video area
         //    (`target.w - sidebar_w`) tightly fits 16:9 while keeping the sidebar open.
-        let sidebar_for = |win_w: f32| (win_w * 0.22).clamp(240., 340.);
+        let sidebar_for = |win_w: f32, win_h: f32| {
+            if iris_app::resolve_sidebar_layout_mode(win_w, win_h, false).is_floating() {
+                0.0
+            } else {
+                (win_w * 0.22).clamp(240., 340.)
+            }
+        };
         let start = WindowRect {
             x: 80.,
             y: 60.,
             w: 1100.,
             h: 720.,
         };
-        let initial_sw = sidebar_for(start.w);
+        let initial_sw = sidebar_for(start.w, start.h);
         let with_sidebar = geom
             .plan_one_shot_video_fit(
                 WindowFitInput {
@@ -2419,7 +2423,7 @@ mod tests {
                 t0 + Duration::from_millis(50),
             )
             .expect("docked sidebar window must snap video viewport to 16:9");
-        let rendered_sw = sidebar_for(with_sidebar.w);
+        let rendered_sw = sidebar_for(with_sidebar.w, with_sidebar.h);
         let fitted_video_w = with_sidebar.w - rendered_sw;
         assert!(
             ((fitted_video_w / with_sidebar.h) - (16.0 / 9.0)).abs() < 0.02,
@@ -2478,11 +2482,69 @@ mod tests {
                         actual_bounds: bounds,
                     },
                     || desktop,
-                    |_| 0.,
+                    |_, _| 0.,
                     t0 + Duration::from_millis(100),
                 )
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn one_shot_video_fit_drops_sidebar_inset_when_portrait_snap_crosses_into_floating_mode() {
+        let t0 = Instant::now();
+        let desktop = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        let sidebar_for = |win_w: f32, win_h: f32| {
+            if iris_app::resolve_sidebar_layout_mode(win_w, win_h, false).is_floating() {
+                0.0
+            } else {
+                (win_w * 0.22).clamp(240., 340.)
+            }
+        };
+        // Wide landscape window with docked sidebar open playing a 9:16 portrait video.
+        let start = WindowRect {
+            x: 120.,
+            y: 80.,
+            w: 1000.,
+            h: 600.,
+        };
+        let initial_sw = sidebar_for(start.w, start.h);
+        assert!(initial_sw > 0.0, "start window must be docked");
+
+        let snapped = geom
+            .plan_one_shot_video_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (initial_sw, 0.),
+                    sidebar_on_left: false,
+                    active_video: Some(ActiveVideoFit {
+                        size: (1080., 1920.),
+                        key: (3, 1080, 1920),
+                    }),
+                    actual_bounds: start,
+                },
+                || desktop,
+                sidebar_for,
+                t0,
+            )
+            .expect("portrait video snap must produce a resized target");
+
+        assert!(
+            iris_app::resolve_sidebar_layout_mode(snapped.w, snapped.h, false).is_floating(),
+            "snapped portrait target ({}x{}) should enter floating-sidebar mode",
+            snapped.w,
+            snapped.h,
+        );
+        assert!(
+            ((snapped.w / snapped.h) - (9.0 / 16.0)).abs() < 0.02,
+            "expected tight 9:16 window without phantom sidebar width, got {}x{} (ratio {:.3})",
+            snapped.w,
+            snapped.h,
+            snapped.w / snapped.h,
+        );
     }
 }

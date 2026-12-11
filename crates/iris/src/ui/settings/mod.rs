@@ -298,14 +298,28 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn open_settings_tab(&mut self, tab: Option<SettingsTab>) {
+    pub(in crate::ui) fn open_settings_tab(
+        &mut self,
+        tab: Option<SettingsTab>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_inline_plugin_form(window, cx);
         self.clear_settings_transient_fields();
         self.overlays.open_settings(tab);
     }
 
-    pub(in crate::ui) fn toggle_settings_panel(&mut self) -> bool {
+    pub(in crate::ui) fn toggle_settings_panel(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.clear_settings_transient_fields();
-        self.overlays.toggle_settings()
+        let opened = self.overlays.toggle_settings();
+        if opened {
+            self.cancel_inline_plugin_form(window, cx);
+        }
+        opened
     }
 
     pub(in crate::ui) fn close_settings_panel(&mut self) {
@@ -615,6 +629,8 @@ pub(in crate::ui) fn render_settings(
                     .bg(t.panel)
                     .border_b_1()
                     .border_color(t.line)
+                    .flex()
+                    .flex_col()
                     .child(banners),
             )
         })

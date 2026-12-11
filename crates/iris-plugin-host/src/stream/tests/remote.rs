@@ -1133,3 +1133,87 @@ fn webdav_302_cross_origin_redirect_supports_probe_range_seek_subtitles_and_orig
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+#[test]
+fn remote_reader_scopes_redirect_origins_per_single_http_request() {
+    use crate::network::{TransportKind, normalize_url};
+
+    let (factory, grant, ledger) = factory();
+    let (cdn_url, cdn_rx, cdn_th) = server(vec![partial(0, 8, b"abcd", "cdn-1")]);
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let (dav_url, dav_rx, dav_th) = server(vec![redirect]);
+
+    grant.allow_test_redirect_target(&cdn_url);
+    let reader = factory.reader(&resource(&grant, &dav_url), None).unwrap();
+    let read = reader.read_at(0, 4, &HttpCancel::default()).unwrap();
+    assert_eq!(read.blob.bytes, b"abcd");
+    drop(read);
+
+    // Redirect authorization from `open_range` must stay scoped to that single HTTP
+    // request and never accumulate on `RemoteTarget`'s long-lived `RequestGrant`.
+    let parsed_cdn = normalize_url(&cdn_url, TransportKind::Http).unwrap();
+    assert_eq!(
+        reader.request_grant().check_url(&parsed_cdn),
+        Err(ErrorCode::Denied)
+    );
+
+    dav_rx.recv().unwrap();
+    cdn_rx.recv().unwrap();
+    dav_th.join().unwrap();
+    cdn_th.join().unwrap();
+    drop((reader, factory, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn chunked_200_eof_inside_bounded_range_probe_reports_actual_content_length() {
+    use crate::stream::relay::BoundRelay;
+
+    let (factory, grant, ledger) = factory();
+    let payload = b"0123456789abcdef0123456789abcd"; // 30 bytes
+    assert_eq!(payload.len(), 30);
+    let chunked_200 = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        payload.len(),
+        std::str::from_utf8(payload).unwrap(),
+    )
+    .into_bytes();
+    // 1) HEAD returns 405 so relay sees size == None.
+    // 2) GET with Range: bytes=0-99 gets chunked 200 OK with only 30 bytes before EOF.
+    let (url, rx, th) = server(vec![
+        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+        chunked_200,
+    ]);
+
+    let reader: Arc<dyn Reader> = factory.reader(&resource(&grant, &url), None).unwrap();
+    let bound = BoundRelay::bind().unwrap();
+    let sess = session(factory, bound.authority().unwrap());
+    sess.commit(sess.prepare_reader(reader).unwrap()).unwrap();
+    let relay = bound.start(sess.clone()).unwrap();
+    let root = sess.root_url().unwrap();
+
+    let got = request(&root, "GET", "Range: bytes=0-99\r\n");
+    let split = got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    let head = std::str::from_utf8(&got[..split]).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 206 Partial Content\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Content-Length: 30\r\n"), "{head}");
+    assert!(head.contains("Content-Range: bytes 0-29/30\r\n"), "{head}");
+    assert_eq!(&got[split..], payload);
+
+    assert!(rx.recv().unwrap().starts_with("HEAD "));
+    assert!(rx.recv().unwrap().contains("Range: bytes=0-99\r\n"));
+    relay.stop();
+    until(|| relay.is_quiescent());
+    th.join().unwrap();
+    drop((relay, sess, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}

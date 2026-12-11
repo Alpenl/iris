@@ -88,9 +88,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_host_consent() || self.plugins().active_modal().is_some() {
+        if self.has_host_consent() || self.has_floating_plugin_modal() {
             return;
         }
+        self.cancel_inline_plugin_form(Some(window), cx);
         match &dialog {
             BuiltinDialog::OpenUrl => {
                 self.set_form_value("url", "");
@@ -161,13 +162,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let targets: Vec<(String, Option<usize>)> = if let Some((pid, modal)) =
-            self.plugins().active_modal()
-        {
+        let modal_targets = |shell: &WindowShell| -> Vec<(String, Option<usize>)> {
+            let Some((pid, modal)) = shell.plugins().active_modal() else {
+                return Vec::new();
+            };
             let auth_val = super::plugin_ui::webdav_modal_auth_value(
                 pid,
                 modal,
-                &self.text_inputs.form_fields,
+                &shell.text_inputs.form_fields,
             );
             let prefix = format!("modal:{pid}:{}:", modal.id);
             TextInputBuffers::modal_input_targets(pid, modal)
@@ -177,6 +179,9 @@ impl WindowShell {
                     super::plugin_ui::is_webdav_field_visible(pid, &modal.id, field_id, &auth_val)
                 })
                 .collect()
+        };
+        let targets: Vec<(String, Option<usize>)> = if self.has_floating_plugin_modal() {
+            modal_targets(self)
         } else if matches!(
             self.overlays.dialog,
             Some(BuiltinDialog::SavePreset { .. } | BuiltinDialog::EditPreset { .. })
@@ -206,6 +211,8 @@ impl WindowShell {
                 (settings_keys::UI_FONT.into(), None),
                 (settings_keys::MONO_FONT.into(), None),
             ]
+        } else if self.is_active_plugin_modal_inline() && !self.overlays.has_menu_or_modal() {
+            modal_targets(self)
         } else {
             Vec::new()
         };

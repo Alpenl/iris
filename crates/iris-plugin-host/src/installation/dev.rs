@@ -2,18 +2,19 @@
 //! escalation gating. Release builds reach it only through the user-enabled
 //! developer mode (`Settings::plugin_developer_mode`, checked in `iris-app`).
 
-use std::{
-    collections::BTreeSet,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, path::Path};
 
 use iris_api::v2::{Capability, ErrorCode};
 use iris_base::rt::CancelToken;
 
-use super::{Approval, Installed, Installer, Review, random_identity};
+use super::{Approval, Installed, Installer, Review};
 use crate::{
-    package::{PACKAGE_LIMIT, Package, Provenance, open_regular_nofollow, read_bounded},
+    instance::next_id,
+    ledger::{Ledger, Reservation, Resource},
+    package::{
+        EXPANDED_LIMIT, PACKAGE_LIMIT, Package, Provenance, is_symlink_or_reparse,
+        open_regular_nofollow, read_bounded,
+    },
     services::Resources,
 };
 
@@ -32,31 +33,32 @@ pub(crate) enum DevReloadDecision {
     },
 }
 
-struct StagingFileGuard(PathBuf);
-
-impl Drop for StagingFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        if let Some(parent) = self.0.parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
-    }
-}
-
-pub(crate) fn load_dev_candidate(path: &Path) -> Result<(Package, Vec<u8>), ErrorCode> {
+pub(crate) fn load_dev_candidate(
+    path: &Path,
+    ledger: &Ledger,
+) -> Result<(Package, Vec<u8>, Reservation), ErrorCode> {
     let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&meta) {
         return Err(ErrorCode::Unsupported);
     }
+    let owner = format!("dev-candidate-{}", next_id()?);
+    let mut lease = ledger.reserve(
+        &owner,
+        &[(Resource::HostBytes, (EXPANDED_LIMIT + PACKAGE_LIMIT) as u64)],
+    )?;
     if meta.is_dir() {
         let package = Package::from_dev_dir(path)?;
         let bytes = package.to_stored_zip()?;
-        Ok((package, bytes))
+        lease.replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])?;
+        let package = package.account(ledger, &owner)?;
+        Ok((package, bytes, lease))
     } else if meta.is_file() {
         let file = open_regular_nofollow(path)?;
         let bytes = read_bounded(file, PACKAGE_LIMIT)?;
         let package = Package::from_zip(&bytes, Provenance::User)?;
-        Ok((package, bytes))
+        lease.replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])?;
+        let package = package.account(ledger, &owner)?;
+        Ok((package, bytes, lease))
     } else {
         Err(ErrorCode::Unsupported)
     }
@@ -85,43 +87,11 @@ impl Installer {
         if cancel.is_cancelled() {
             return Err((ErrorCode::Cancelled, None));
         }
-        let (package, bytes) = load_dev_candidate(path).map_err(|err| (err, None))?;
+        let (package, bytes, _lease) =
+            load_dev_candidate(path, &resources.ledger).map_err(|err| (err, None))?;
         super::review::check_manifest_api_compat(&package.manifest)?;
         drop(package);
-        self.build_dev_review_detailed(&bytes, resources, cancel)
-    }
-
-    fn build_dev_review_detailed(
-        &self,
-        bytes: &[u8],
-        resources: &Resources,
-        cancel: &CancelToken,
-    ) -> Result<Review, (ErrorCode, Option<String>)> {
-        if cancel.is_cancelled() {
-            return Err((ErrorCode::Cancelled, None));
-        }
-        let staging_dir = self.root.join("dev-staging");
-        std::fs::create_dir_all(&staging_dir).map_err(|_| (ErrorCode::IoError, None))?;
-        let staging_path = staging_dir.join(format!(
-            "{}.irisplugin",
-            random_identity().map_err(|err| (err, None))?
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let _guard = StagingFileGuard(staging_path.clone());
-        let mut file = options
-            .open(&staging_path)
-            .map_err(|_| (ErrorCode::IoError, None))?;
-        file.write_all(bytes)
-            .map_err(|_| (ErrorCode::IoError, None))?;
-        file.sync_all().map_err(|_| (ErrorCode::IoError, None))?;
-        drop(file);
-        Review::read_detailed(&staging_path, self, resources, cancel)
+        Review::from_bytes_detailed(bytes, None, self, resources, cancel, false)
     }
 
     /// Validates, Wasm-compiles, and hot-reloads an already-installed user plugin
@@ -156,7 +126,8 @@ impl Installer {
         if self.is_bundled(expected_plugin_id) {
             return Err((ErrorCode::Denied, None));
         }
-        let (package, bytes) = load_dev_candidate(path).map_err(|err| (err, None))?;
+        let (package, bytes, _lease) =
+            load_dev_candidate(path, &resources.ledger).map_err(|err| (err, None))?;
         let plugin_id = package.manifest.id.clone();
         if plugin_id != expected_plugin_id {
             return Err((ErrorCode::InvalidArgument, None));
@@ -183,7 +154,8 @@ impl Installer {
         if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
             let version = package.manifest.version.clone();
             drop(package);
-            let mut review = self.build_dev_review_detailed(&bytes, resources, cancel)?;
+            let mut review =
+                Review::from_bytes_detailed(bytes, None, self, resources, cancel, false)?;
             review.bind_github_upgrade_previous(prior);
             return Ok(DevReloadDecision::Escalated {
                 plugin_id,
@@ -242,8 +214,10 @@ impl Installer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::random_identity;
     use super::*;
     use iris_api::v2::{HostRule, MESSAGE_LIMIT, NetworkDeclaration};
+    use std::path::PathBuf;
 
     struct DevRig {
         installer: Installer,
@@ -607,5 +581,70 @@ mod tests {
             panic!("expected corrupt prior to escalate");
         };
         assert!(prior_manifest_unavailable);
+    }
+
+    #[test]
+    fn dev_candidate_accounts_host_bytes_and_skips_staging_files() {
+        let rig = DevRig::new();
+        let dev = rig.dir("dev-ledger");
+        write_dev_plugin(&dev, "vendor.ledger", "0.1.0", &["ui_status"], None, 1);
+
+        let before = rig.resources.ledger.used(None, Resource::HostBytes);
+        let (pkg, bytes, lease) = load_dev_candidate(&dev, &rig.resources.ledger).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(
+            rig.resources.ledger.used(None, Resource::HostBytes) > before,
+            "load_dev_candidate must account memory in Ledger HostBytes"
+        );
+        drop(pkg);
+        drop(lease);
+        assert_eq!(rig.resources.ledger.used(None, Resource::HostBytes), before);
+
+        let review = rig
+            .installer
+            .review_dev_path(&dev, &rig.resources, &CancelToken::new())
+            .unwrap();
+        assert!(
+            !rig.root.join("plugins/dev-staging").exists(),
+            "review_dev_path must feed bytes directly to Review without dev-staging/ files"
+        );
+        drop(review);
+        assert_eq!(rig.resources.ledger.used(None, Resource::HostBytes), before);
+
+        #[cfg(windows)]
+        {
+            let outside = rig.dir("outside-target");
+            std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+            let junction_root = rig.root.join("junction-root");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction_root)
+                .arg(&dev)
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(matches!(
+                    Package::from_dev_dir(&junction_root),
+                    Err(ErrorCode::Unsupported)
+                ));
+                assert!(matches!(
+                    load_dev_candidate(&junction_root, &rig.resources.ledger),
+                    Err(ErrorCode::Unsupported)
+                ));
+            }
+            let with_junction = rig.dir("with-junction");
+            write_dev_plugin(&with_junction, "vendor.junc", "0.1.0", &[], None, 1);
+            let assets_junc = with_junction.join("assets");
+            let status2 = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&assets_junc)
+                .arg(&outside)
+                .status();
+            if status2.is_ok_and(|s| s.success()) {
+                assert!(matches!(
+                    Package::from_dev_dir(&with_junction),
+                    Err(ErrorCode::Unsupported)
+                ));
+            }
+        }
     }
 }

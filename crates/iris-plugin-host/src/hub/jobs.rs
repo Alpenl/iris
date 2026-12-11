@@ -55,6 +55,7 @@ pub(super) enum Work {
         result: Result<(), ErrorCode>,
     },
     GithubUpgraded {
+        job_id: Id,
         window: Id,
         manual: bool,
         result: DecisionResult<GithubUpgradeDecision>,
@@ -65,6 +66,7 @@ pub(super) enum Work {
         result: Result<Installed, ErrorCode>,
     },
     DevReloaded {
+        job_id: Id,
         window: Id,
         plugin: String,
         path: PathBuf,
@@ -278,7 +280,13 @@ impl Worker {
                 match result {
                     Ok((record, manifest)) => {
                         self.set_dev_source(&record.plugin_id, dev_source);
+                        let mut old_installation_id = None;
                         if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
+                            old_installation_id = state
+                                .record
+                                .as_ref()
+                                .ok()
+                                .map(|r| r.installation_id.clone());
                             state.stop();
                             if let Some(control) = state.control.take()
                                 && !control.is_quiescent()
@@ -307,6 +315,13 @@ impl Worker {
                                     attached: BTreeSet::new(),
                                     global_updates: Vec::new(),
                                 },
+                            );
+                        }
+                        if let Some(old_id) = old_installation_id {
+                            self.fail_plugin_requests(
+                                &record.plugin_id,
+                                &old_id,
+                                ErrorCode::Cancelled,
                             );
                         }
                         self.config.disabled.remove(&record.plugin_id);
@@ -353,21 +368,23 @@ impl Worker {
                 }
             }
             Work::GithubUpgraded {
+                job_id,
                 window,
                 manual,
                 result,
-            } => self.on_github_upgraded(window, manual, result),
+            } => self.on_github_upgraded(job_id, window, manual, result),
             Work::GithubPolicyUpdated {
                 window,
                 plugin,
                 result,
             } => self.on_github_policy_updated(window, &plugin, result),
             Work::DevReloaded {
+                job_id,
                 window,
                 plugin,
                 path,
                 result,
-            } => self.on_dev_reloaded(window, &plugin, path, result),
+            } => self.on_dev_reloaded(job_id, window, &plugin, path, result),
         }
     }
     fn scanned(&mut self, result: Result<super::super::official::BootstrapScan, ErrorCode>) {

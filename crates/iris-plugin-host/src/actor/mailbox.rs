@@ -137,11 +137,14 @@ pub(super) struct ReadPending {
     pub lease: Arc<ReadLease>,
 }
 pub(super) struct ReadLease {
-    _reservation: Reservation,
+    reservation: Option<Reservation>,
     slots: Arc<AtomicUsize>,
 }
 impl Drop for ReadLease {
     fn drop(&mut self) {
+        // Release Ledger quota before freeing the slot counter so a caller
+        // observing `slots` drop never races with still-held `StreamRead`.
+        drop(self.reservation.take());
         self.slots.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -241,6 +244,10 @@ impl Mailbox {
         };
         read.delivered = true;
         true
+    }
+    #[cfg(test)]
+    pub(crate) fn active_read_slots(&self) -> usize {
+        self.reads.load(Ordering::Acquire)
     }
     #[cfg(test)]
     pub(crate) fn io_context(
@@ -526,7 +533,7 @@ impl Mailbox {
             })
             .map_err(|_| ErrorCode::Backpressure)?;
         let lease = Arc::new(ReadLease {
-            _reservation: reservation,
+            reservation: Some(reservation),
             slots: self.reads.clone(),
         });
         let memory = self.ledger.reserve(

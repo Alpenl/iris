@@ -737,11 +737,11 @@ impl WindowShell {
                     self.set_sidebar_mode(next, cx);
                 }
                 "shortcuts" => {
-                    self.open_settings_tab(Some(SettingsTab::Shortcuts));
+                    self.open_settings_tab(Some(SettingsTab::Shortcuts), Some(window), cx);
                     self.notify_ui(cx);
                 }
                 "plugins" => {
-                    self.open_settings_tab(Some(SettingsTab::Plugins));
+                    self.open_settings_tab(Some(SettingsTab::Plugins), Some(window), cx);
                     self.notify_ui(cx);
                 }
                 "check_updates" => self.trigger_manual_update_check(cx),
