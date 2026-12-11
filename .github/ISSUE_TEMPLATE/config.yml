@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用问题 / Questions
+    url: https://github.com/Alpenl/iris/discussions/categories/q-a
+    about: 不确定是不是 bug、怎么设置、怎么用，先到 Q&A 问。
+  - name: 想法讨论 / Ideas
+    url: https://github.com/Alpenl/iris/discussions/categories/ideas
+    about: 还没成形的想法先在这里聊，想清楚了再开功能建议。
+  - name: 插件问题与插件开发 / Plugins
+    url: https://github.com/iris-plugins
+    about: 社区插件（哔哩哔哩、YouTube、主题等）的问题到对应插件仓库；插件开发讨论到 iris-plugins/.github 的 Discussions。
