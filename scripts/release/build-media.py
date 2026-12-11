@@ -338,7 +338,7 @@ def main():
     for file in ("config.h", "ffbuild/config.mak", "ffbuild/config.log"):
         shutil.copy2(ffbuild / file, evidence / ("ffmpeg-" + Path(file).name))
     options = ["-Dgpl=false", "-Dlibmpv=true", "-Dcplayer=false", "-Dbuild-date=false", "-Dlua=disabled",
-               "-Dlcms2=enabled", "-Dgl=enabled", "-Dplain-gl=enabled", "-Dvector=enabled",
+               "-Dlcms2=enabled", "-Dzlib=enabled", "-Dgl=enabled", "-Dplain-gl=enabled", "-Dvector=enabled",
                "-Dmanpage-build=disabled", "-Dhtml-build=disabled", "-Dpdf-build=disabled"]
     if windows:
         options += ["-Dwin32-threads=enabled", "-Dwasapi=enabled", "-Dd3d11=enabled", "-Dshaderc=enabled",
@@ -354,6 +354,8 @@ def main():
     mpvconfig = (work / "build/mpv/config.h").read_text(encoding="utf-8")
     if not re.search(r"^#define HAVE_GPL 0$", mpvconfig, re.M):
         raise RuntimeError("mpv actual compiled configuration enables GPL")
+    if not re.search(r"^#define HAVE_ZLIB 1$", mpvconfig, re.M):
+        raise RuntimeError("mpv zlib support was not compiled")
     if windows and not re.search(r"^#define HAVE_D3D11 1$", mpvconfig, re.M):
         raise RuntimeError("D3D11 was not compiled")
     shutil.copy2(work / "build/mpv/config.h", evidence / "mpv-config.h")

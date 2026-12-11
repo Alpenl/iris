@@ -1,6 +1,7 @@
 //! Hardened `libmpv` instance initialization, property observation, event pump,
 //! and backend command/filter execution on [`Session`].
 
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -21,6 +22,62 @@ use pump::{HOOK_LOAD, HOOK_PRELOADED, prop};
 
 pub(in crate::player) fn disable_hls_policy(mpv: &Mpv) -> Result<()> {
     references::disable_hls(mpv)
+}
+
+/// Infers whether the linked `libmpv` was compiled with native Matroska zlib
+/// decompression (`HAVE_ZLIB=1`) from its `mpv-configuration` build string.
+pub(super) fn mpv_config_has_zlib(config: &str) -> bool {
+    let mut explicit_zlib: Option<bool> = None;
+    let mut auto_features_disabled = false;
+    for raw in config.split_whitespace() {
+        let token = raw.trim_matches(|c| c == '\'' || c == '"');
+        match token {
+            "-Dzlib=enabled" | "--enable-zlib" => explicit_zlib = Some(true),
+            "-Dzlib=disabled" | "--disable-zlib" => explicit_zlib = Some(false),
+            "-Dauto_features=disabled" | "--auto-features=disabled" => {
+                auto_features_disabled = true;
+            }
+            _ => {}
+        }
+    }
+    match explicit_zlib {
+        Some(enabled) => enabled,
+        None => !auto_features_disabled,
+    }
+}
+
+pub(super) fn mpv_supports_zlib(mpv: &Mpv) -> bool {
+    mpv.get_property_string("mpv-configuration")
+        .ok()
+        .is_none_or(|cfg| mpv_config_has_zlib(&cfg))
+}
+
+fn is_matroska_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("mkv")
+        || ext.eq_ignore_ascii_case("mka")
+        || ext.eq_ignore_ascii_case("mks")
+        || ext.eq_ignore_ascii_case("mk3d")
+        || ext.eq_ignore_ascii_case("webm")
+}
+
+pub(super) fn is_matroska_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_matroska_ext)
+}
+
+pub(super) fn is_matroska_remote(url: &url::Url, title: &str) -> bool {
+    let url_matches = url
+        .path_segments()
+        .and_then(|mut segs| segs.next_back())
+        .and_then(|seg| seg.rsplit_once('.'))
+        .map(|(_, ext)| ext)
+        .is_some_and(is_matroska_ext);
+    url_matches
+        || title
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .is_some_and(is_matroska_ext)
 }
 
 pub(super) fn create() -> Result<Arc<Mpv>> {
@@ -814,5 +871,315 @@ mod tests {
         wait_for_cue(&session.mpv, "First", 1.0);
         assert_eq!(session.mpv.get_property_string("pause").unwrap(), "yes");
         session.shutdown();
+    }
+
+    fn ebml_vint_size(n: usize) -> Vec<u8> {
+        if n < 0x7f {
+            vec![0x80 | (n as u8)]
+        } else if n < 0x3fff {
+            ((0x4000u16) | (n as u16)).to_be_bytes().to_vec()
+        } else if n < 0x1f_ffff {
+            vec![
+                0x20 | ((n >> 16) as u8),
+                ((n >> 8) & 0xff) as u8,
+                (n & 0xff) as u8,
+            ]
+        } else {
+            ((0x1000_0000u32) | (n as u32)).to_be_bytes().to_vec()
+        }
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 4 + payload.len());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_uint(id: &[u8], val: u64) -> Vec<u8> {
+        let bytes = val.to_be_bytes();
+        let first_nz = bytes
+            .iter()
+            .position(|&b| b != 0)
+            .unwrap_or(bytes.len() - 1);
+        ebml_elem(id, &bytes[first_nz..])
+    }
+
+    fn ebml_f64(id: &[u8], val: f64) -> Vec<u8> {
+        ebml_elem(id, &val.to_be_bytes())
+    }
+
+    fn ebml_str(id: &[u8], text: &str) -> Vec<u8> {
+        ebml_elem(id, text.as_bytes())
+    }
+
+    /// Synthesizes a minimal valid Matroska (`.mkv`) file with a silent PCM audio
+    /// track, a chapter, and two zlib-compressed (`ContentCompAlgo=0`) embedded
+    /// subtitle tracks (`S_TEXT/UTF8` and `S_TEXT/ASS`).
+    fn build_zlib_subtitle_mkv(utf8_cue: &str, ass_cue: &str) -> Vec<u8> {
+        let mut ebml_body = Vec::new();
+        ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x86], 1));
+        ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF7], 1));
+        ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF2], 4));
+        ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF3], 8));
+        ebml_body.extend_from_slice(&ebml_str(&[0x42, 0x82], "matroska"));
+        ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x87], 4));
+        ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x85], 2));
+        let ebml = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+        let mut info_body = Vec::new();
+        info_body.extend_from_slice(&ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000));
+        info_body.extend_from_slice(&ebml_f64(&[0x44, 0x89], 4000.0));
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+        let mut audio_spec = Vec::new();
+        audio_spec.extend_from_slice(&ebml_f64(&[0xB5], 8000.0));
+        audio_spec.extend_from_slice(&ebml_uint(&[0x9F], 1));
+        audio_spec.extend_from_slice(&ebml_uint(&[0x62, 0x64], 16));
+        let mut audio_track_body = Vec::new();
+        audio_track_body.extend_from_slice(&ebml_uint(&[0xD7], 1));
+        audio_track_body.extend_from_slice(&ebml_uint(&[0x73, 0xC5], 1));
+        audio_track_body.extend_from_slice(&ebml_uint(&[0x83], 2));
+        audio_track_body.extend_from_slice(&ebml_str(&[0x86], "A_PCM/INT/LIT"));
+        audio_track_body.extend_from_slice(&ebml_elem(&[0xE1], &audio_spec));
+        let audio_track = ebml_elem(&[0xAE], &audio_track_body);
+
+        let zlib_encodings = ebml_elem(
+            &[0x6D, 0x80],
+            &ebml_elem(
+                &[0x62, 0x40],
+                &ebml_elem(&[0x50, 0x34], &ebml_uint(&[0x42, 0x54], 0)),
+            ),
+        );
+
+        let mut utf8_sub_body = Vec::new();
+        utf8_sub_body.extend_from_slice(&ebml_uint(&[0xD7], 2));
+        utf8_sub_body.extend_from_slice(&ebml_uint(&[0x73, 0xC5], 2));
+        utf8_sub_body.extend_from_slice(&ebml_uint(&[0x83], 17));
+        utf8_sub_body.extend_from_slice(&ebml_uint(&[0x88], 1));
+        utf8_sub_body.extend_from_slice(&ebml_str(&[0x22, 0xB5, 0x9C], "chi"));
+        utf8_sub_body.extend_from_slice(&ebml_str(&[0x53, 0x6E], "Embedded Zlib UTF8"));
+        utf8_sub_body.extend_from_slice(&ebml_str(&[0x86], "S_TEXT/UTF8"));
+        utf8_sub_body.extend_from_slice(&zlib_encodings);
+        let utf8_sub_track = ebml_elem(&[0xAE], &utf8_sub_body);
+
+        let ass_header = concat!(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, ",
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, ",
+            "Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,sans-serif,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n",
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        );
+        let mut ass_sub_body = Vec::new();
+        ass_sub_body.extend_from_slice(&ebml_uint(&[0xD7], 3));
+        ass_sub_body.extend_from_slice(&ebml_uint(&[0x73, 0xC5], 3));
+        ass_sub_body.extend_from_slice(&ebml_uint(&[0x83], 17));
+        ass_sub_body.extend_from_slice(&ebml_uint(&[0x88], 0));
+        ass_sub_body.extend_from_slice(&ebml_str(&[0x22, 0xB5, 0x9C], "eng"));
+        ass_sub_body.extend_from_slice(&ebml_str(&[0x53, 0x6E], "Embedded Zlib ASS"));
+        ass_sub_body.extend_from_slice(&ebml_str(&[0x86], "S_TEXT/ASS"));
+        ass_sub_body.extend_from_slice(&ebml_elem(&[0x63, 0xA2], ass_header.as_bytes()));
+        ass_sub_body.extend_from_slice(&zlib_encodings);
+        let ass_sub_track = ebml_elem(&[0xAE], &ass_sub_body);
+
+        let mut tracks_body = Vec::new();
+        tracks_body.extend_from_slice(&audio_track);
+        tracks_body.extend_from_slice(&utf8_sub_track);
+        tracks_body.extend_from_slice(&ass_sub_track);
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+
+        let mut chap_atom = Vec::new();
+        chap_atom.extend_from_slice(&ebml_uint(&[0x73, 0xC4], 1));
+        chap_atom.extend_from_slice(&ebml_uint(&[0x91], 0));
+        chap_atom.extend_from_slice(&ebml_elem(&[0x80], &ebml_str(&[0x85], "Opening")));
+        let chapters = ebml_elem(
+            &[0x10, 0x43, 0xA7, 0x70],
+            &ebml_elem(&[0x45, 0xB9], &ebml_elem(&[0xB6], &chap_atom)),
+        );
+
+        let simple_block = |track_num: u8, rel_ts: i16, data: &[u8]| {
+            let mut payload = Vec::with_capacity(4 + data.len());
+            payload.push(0x80 | track_num);
+            payload.extend_from_slice(&rel_ts.to_be_bytes());
+            payload.push(0x80);
+            payload.extend_from_slice(data);
+            ebml_elem(&[0xA3], &payload)
+        };
+        let block_group = |track_num: u8, rel_ts: i16, dur_ms: u64, data: &[u8]| {
+            let mut block_payload = Vec::with_capacity(4 + data.len());
+            block_payload.push(0x80 | track_num);
+            block_payload.extend_from_slice(&rel_ts.to_be_bytes());
+            block_payload.push(0x00);
+            block_payload.extend_from_slice(data);
+            let mut group = ebml_elem(&[0xA1], &block_payload);
+            group.extend_from_slice(&ebml_uint(&[0x9B], dur_ms));
+            ebml_elem(&[0xA0], &group)
+        };
+
+        let utf8_compressed = miniz_oxide::deflate::compress_to_vec_zlib(utf8_cue.as_bytes(), 6);
+        let ass_line = format!("0,0,Default,,0,0,0,,{ass_cue}");
+        let ass_compressed = miniz_oxide::deflate::compress_to_vec_zlib(ass_line.as_bytes(), 6);
+        let silence = vec![0u8; 16_000];
+
+        let mut cluster_body = Vec::new();
+        cluster_body.extend_from_slice(&ebml_uint(&[0xE7], 0));
+        cluster_body.extend_from_slice(&simple_block(1, 0, &silence));
+        cluster_body.extend_from_slice(&block_group(2, 100, 3000, &utf8_compressed));
+        cluster_body.extend_from_slice(&block_group(3, 100, 3000, &ass_compressed));
+        cluster_body.extend_from_slice(&simple_block(1, 1000, &silence));
+        cluster_body.extend_from_slice(&simple_block(1, 2000, &silence));
+        cluster_body.extend_from_slice(&simple_block(1, 3000, &silence));
+        let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+        let mut segment_body = Vec::new();
+        segment_body.extend_from_slice(&info);
+        segment_body.extend_from_slice(&tracks);
+        segment_body.extend_from_slice(&chapters);
+        segment_body.extend_from_slice(&cluster);
+        let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &segment_body);
+
+        let mut out = ebml;
+        out.extend_from_slice(&segment);
+        out
+    }
+
+    #[test]
+    fn mpv_config_zlib_detection_and_matroska_matching() {
+        assert!(!super::mpv_config_has_zlib(
+            "-Dgpl=false -Dlibmpv=true -Dauto_features=disabled -Dlcms2=enabled"
+        ));
+        assert!(super::mpv_config_has_zlib(
+            "-Dgpl=false -Dlibmpv=true -Dzlib=enabled -Dauto_features=disabled"
+        ));
+        assert!(!super::mpv_config_has_zlib("-Dlibmpv=true -Dzlib=disabled"));
+        assert!(super::mpv_config_has_zlib(
+            "-Dlibmpv=true -Dprefix=/opt/homebrew/Cellar/mpv/0.40.0"
+        ));
+
+        for p in [
+            "movie.mkv",
+            "MOVIE.MKV",
+            "audio.mka",
+            "subs.mks",
+            "stereo.mk3d",
+            "clip.webm",
+        ] {
+            assert!(super::is_matroska_path(std::path::Path::new(p)), "{p}");
+        }
+        for p in ["movie.mp4", "clip.mov", "noext", "sub.srt"] {
+            assert!(!super::is_matroska_path(std::path::Path::new(p)), "{p}");
+        }
+
+        let mkv_url = url::Url::parse("https://cdn.example.com/v1/episode.mkv?token=abc").unwrap();
+        assert!(super::is_matroska_remote(&mkv_url, "Episode 01"));
+        let opaque_url = url::Url::parse("https://cdn.example.com/stream/42").unwrap();
+        assert!(super::is_matroska_remote(&opaque_url, "Episode 01.MKV"));
+        assert!(!super::is_matroska_remote(&opaque_url, "Episode 01.mp4"));
+    }
+
+    #[test]
+    fn embedded_zlib_mkv_subtitles_load_and_decode_cues() {
+        let dir = crate::test_util::TestDir::new("mkv-zlib-subs");
+        let mkv_path = dir.join("sample.mkv");
+        let utf8_cue = "你好世界 Embedded Zlib UTF8";
+        let ass_cue = "测试ASS字幕 Embedded Zlib ASS";
+        std::fs::write(&mkv_path, build_zlib_subtitle_mkv(utf8_cue, ass_cue)).unwrap();
+
+        for force_lavf_fallback in [false, true] {
+            let mut session = Session::new_headless(true).unwrap();
+            if force_lavf_fallback {
+                session.mpv_has_zlib = false;
+            }
+            let mut events = session.events().unwrap();
+            session
+                .load(&mkv_path, Some(Kind::Video), None, 0.5, true)
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                let subs = session.tracks_of(crate::player::TrackKind::Sub);
+                let text = session.mpv.get_property_string("sub-text").ok();
+                if session.state().loaded && subs.len() == 2 && text.as_deref() == Some(utf8_cue) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "force_lavf={force_lavf_fallback}: expected 2 embedded sub tracks and cue {utf8_cue:?}, got loaded={} tracks={subs:?} sub-text={text:?} demuxer={:?}",
+                    session.state().loaded,
+                    session.mpv.get_property_string("current-demuxer")
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            let subs = session.tracks_of(crate::player::TrackKind::Sub);
+            assert!(subs.iter().all(|t| !t.external));
+            assert_eq!(subs[0].title, "Embedded Zlib UTF8");
+            assert_eq!(subs[0].lang, "chi");
+            assert!(subs[0].selected);
+            assert_eq!(subs[1].title, "Embedded Zlib ASS");
+            assert_eq!(subs[1].lang, "eng");
+            assert_eq!(session.state().chapters.len(), 1);
+            assert_eq!(session.state().chapters[0].title, "Opening");
+            if force_lavf_fallback || !session.mpv_has_zlib {
+                assert_eq!(
+                    session.mpv.get_property_string("current-demuxer").unwrap(),
+                    "lavf"
+                );
+            }
+
+            // Switch to the second zlib-compressed ASS track and verify cue text decodes.
+            let ass_id = subs[1].id;
+            session
+                .execute(Command::SelectSubtitle(Some(ass_id)))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                if session.mpv.get_property_string("sub-text").ok().as_deref() == Some(ass_cue) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "force_lavf={force_lavf_fallback}: expected ASS cue {ass_cue:?}, got {:?}",
+                    session.mpv.get_property_string("sub-text")
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Verify file-local demuxer=lavf does not leak to a subsequent non-Matroska load.
+            let y4m_path = dir.join("clip.y4m");
+            std::fs::write(
+                &y4m_path,
+                format!(
+                    "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+                    "FRAME\nxxxxxx".repeat(10)
+                ),
+            )
+            .unwrap();
+            session
+                .load(&y4m_path, Some(Kind::Video), None, 0.0, true)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.state().loaded {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                assert!(Instant::now() < deadline, "non-Matroska reload timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(session.mpv.get_property_string("demuxer").unwrap(), "");
+            session.shutdown();
+        }
     }
 }
