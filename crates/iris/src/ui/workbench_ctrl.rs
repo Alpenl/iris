@@ -223,11 +223,20 @@ impl WindowShell {
     pub(in crate::ui) fn set_window_frame_pref(
         &mut self,
         frame: WindowFrame,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let entering_frameless = self.settings().window_frame != WindowFrame::Frameless
+            && frame == WindowFrame::Frameless;
         let wb = self.app.set_window_frame(frame);
-        self.apply_workbench_changes(wb, window, cx);
+        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
+        if entering_frameless {
+            if let Some(w) = window.as_deref() {
+                self.fit_window_to_active_video_once(w, cx);
+            } else {
+                self.schedule_fit_window_to_active_video_once(cx);
+            }
+        }
     }
 
     /// Flips between the standard titlebar and frameless window (palette, shortcut, context menu).
@@ -260,12 +269,21 @@ impl WindowShell {
         &mut self,
         frame: WindowFrame,
         style: DockStyle,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let entering_frameless = self.settings().window_frame != WindowFrame::Frameless
+            && frame == WindowFrame::Frameless;
         let dock_changed = self.settings().dock_style != style;
         let wb = self.app.set_window_layout(frame, style);
-        self.apply_workbench_changes(wb, window, cx);
+        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
+        if entering_frameless {
+            if let Some(w) = window.as_deref() {
+                self.fit_window_to_active_video_once(w, cx);
+            } else {
+                self.schedule_fit_window_to_active_video_once(cx);
+            }
+        }
         if dock_changed && self.auto_hide_chrome_active() && self.dock_is_visible() {
             self.reveal_dock(cx);
         }

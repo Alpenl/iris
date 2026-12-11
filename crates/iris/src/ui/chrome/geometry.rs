@@ -802,6 +802,98 @@ impl WindowGeometryState {
         }
     }
 
+    /// Plans a one-shot window resize that snaps the active video viewport to the video's exact
+    /// aspect ratio (e.g. when entering frameless mode), even when continuous Fit-to-Video is
+    /// disabled or a docked sidebar is open. Does not toggle `fit_window_to_video` or install a
+    /// permanent aspect lock so the user can freely resize afterwards.
+    pub(super) fn plan_one_shot_video_fit(
+        &mut self,
+        input: WindowFitInput,
+        raw_display: impl FnOnce() -> platform::DisplayWorkBounds,
+        resolve_sidebar_w: impl Fn(f32) -> f32,
+        now: Instant,
+    ) -> Option<WindowRect> {
+        if input.fullscreen
+            || input.maximized
+            || self.is_pending_startup()
+            || input.resizing_sidebar
+            || self.has_pending_exit_bounds()
+        {
+            return None;
+        }
+        let ActiveVideoFit {
+            size: (vw, vh),
+            key: video_key,
+        } = input.active_video?;
+        if !input.actual_bounds.has_positive_geometry() {
+            return None;
+        }
+        let (chrome_w, chrome_h) = input.chrome_insets;
+        let effective_current = self
+            .fit
+            .pending_bounds_target
+            .unwrap_or(input.actual_bounds);
+        let below_min = !effective_current.is_valid();
+        let cur_video = (
+            (effective_current.w - chrome_w).max(1.0),
+            (effective_current.h - chrome_h).max(1.0),
+        );
+        if !below_min && aspect_within_deadband(cur_video, (vw, vh), FIT_ASPECT_DEADBAND) {
+            return None;
+        }
+        let display = self.effective_windowed_display(raw_display(), false, now);
+        let work = display.usable_work_rect();
+        let desired_video = if below_min { None } else { Some(cur_video) };
+        let anchor = WindowFitAnchor::KeepCenter(effective_current.to_fit());
+        let mut final_chrome_w = chrome_w;
+        let mut target = WindowRect::from_fit(compute_fitted_window_rect(
+            (vw, vh),
+            desired_video,
+            (final_chrome_w, chrome_h),
+            work,
+            MIN_WINDOW_SIZE,
+            anchor,
+        ));
+        if chrome_w > 0.5 {
+            let refined_chrome_w = resolve_sidebar_w(target.w).max(0.0);
+            if (refined_chrome_w - final_chrome_w).abs() > 1.0 {
+                final_chrome_w = refined_chrome_w;
+                target = WindowRect::from_fit(compute_fitted_window_rect(
+                    (vw, vh),
+                    desired_video,
+                    (final_chrome_w, chrome_h),
+                    work,
+                    MIN_WINDOW_SIZE,
+                    anchor,
+                ));
+            }
+        }
+        match resolve_window_bounds_apply(
+            input.actual_bounds,
+            Some(target),
+            self.fit.pending_bounds_target.is_some(),
+        ) {
+            WindowBoundsApplyAction::Schedule(target) => {
+                self.fit.settle_task = None;
+                if input.enabled {
+                    self.fit.fitted_video = Some(video_key);
+                    self.fit.applied_sidebar_w = final_chrome_w;
+                    self.fit.applied_chrome_h = chrome_h;
+                    self.fit.user_desired_video_size = Some((
+                        (target.w - final_chrome_w).max(1.0),
+                        (target.h - chrome_h).max(1.0),
+                    ));
+                }
+                Some(target)
+            }
+            WindowBoundsApplyAction::CancelPending => {
+                self.cancel_pending_bounds_apply();
+                None
+            }
+            WindowBoundsApplyAction::Keep => None,
+        }
+    }
+
     pub(super) fn cancel_pending_bounds_apply(&mut self) {
         self.fit.bounds_apply_seq = self.fit.bounds_apply_seq.wrapping_add(1);
         self.fit.pending_bounds_target = None;
@@ -2257,5 +2349,140 @@ mod tests {
             .expect("returning to 16:9 must restore landscape aspect");
         assert!((restored.w - 960.).abs() <= 2.0);
         assert!((restored.h - 540.).abs() <= 2.0);
+    }
+
+    #[test]
+    fn one_shot_video_fit_snaps_frameless_viewport_with_or_without_docked_sidebar() {
+        let t0 = Instant::now();
+        let desktop = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+
+        // 1. Even with continuous Fit-to-Video disabled (`enabled: false`), entering frameless
+        //    with a 16:9 video inside a taller 960x700 window snaps to 16:9 without leaving
+        //    continuous fit enabled or installing a lock.
+        let target = geom
+            .plan_one_shot_video_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    sidebar_on_left: false,
+                    active_video: Some(ActiveVideoFit {
+                        size: (1920., 1080.),
+                        key: (1, 1920, 1080),
+                    }),
+                    actual_bounds: WindowRect {
+                        x: 120.,
+                        y: 80.,
+                        w: 960.,
+                        h: 700.,
+                    },
+                },
+                || desktop,
+                |_| 0.,
+                t0,
+            )
+            .expect("non-16:9 window must snap on frameless entry");
+        assert!(((target.w / target.h) - (16.0 / 9.0)).abs() < 0.02);
+        assert!(!geom.fit.last_enabled);
+        assert!(geom.fit.last_aspect_lock.is_none());
+
+        // 2. With a docked sidebar open (including responsive width refinement), the video area
+        //    (`target.w - sidebar_w`) tightly fits 16:9 while keeping the sidebar open.
+        let sidebar_for = |win_w: f32| (win_w * 0.22).clamp(240., 340.);
+        let start = WindowRect {
+            x: 80.,
+            y: 60.,
+            w: 1100.,
+            h: 720.,
+        };
+        let initial_sw = sidebar_for(start.w);
+        let with_sidebar = geom
+            .plan_one_shot_video_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (initial_sw, 0.),
+                    sidebar_on_left: false,
+                    active_video: Some(ActiveVideoFit {
+                        size: (1920., 1080.),
+                        key: (2, 1920, 1080),
+                    }),
+                    actual_bounds: start,
+                },
+                || desktop,
+                sidebar_for,
+                t0 + Duration::from_millis(50),
+            )
+            .expect("docked sidebar window must snap video viewport to 16:9");
+        let rendered_sw = sidebar_for(with_sidebar.w);
+        let fitted_video_w = with_sidebar.w - rendered_sw;
+        assert!(
+            ((fitted_video_w / with_sidebar.h) - (16.0 / 9.0)).abs() < 0.02,
+            "expected video viewport 16:9, got {fitted_video_w}x{} (win={}x{}, sw={rendered_sw})",
+            with_sidebar.h,
+            with_sidebar.w,
+            with_sidebar.h,
+        );
+
+        // 3. Fullscreen, maximized, no active video, or already-fitted windows are no-ops.
+        for (fs, max, video, bounds) in [
+            (
+                true,
+                false,
+                Some(ActiveVideoFit {
+                    size: (1920., 1080.),
+                    key: (1, 1920, 1080),
+                }),
+                start,
+            ),
+            (
+                false,
+                true,
+                Some(ActiveVideoFit {
+                    size: (1920., 1080.),
+                    key: (1, 1920, 1080),
+                }),
+                start,
+            ),
+            (false, false, None, start),
+            (
+                false,
+                false,
+                Some(ActiveVideoFit {
+                    size: (1920., 1080.),
+                    key: (1, 1920, 1080),
+                }),
+                WindowRect {
+                    x: 100.,
+                    y: 100.,
+                    w: 960.,
+                    h: 540.,
+                },
+            ),
+        ] {
+            assert!(
+                geom.plan_one_shot_video_fit(
+                    WindowFitInput {
+                        enabled: false,
+                        fullscreen: fs,
+                        maximized: max,
+                        resizing_sidebar: false,
+                        chrome_insets: (0., 0.),
+                        sidebar_on_left: false,
+                        active_video: video,
+                        actual_bounds: bounds,
+                    },
+                    || desktop,
+                    |_| 0.,
+                    t0 + Duration::from_millis(100),
+                )
+                .is_none()
+            );
+        }
     }
 }
