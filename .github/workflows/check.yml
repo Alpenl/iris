@@ -418,12 +418,15 @@ jobs:
           fi
           echo "MPV_LIB_DIR=$STAGE" >> "$GITHUB_ENV"
       - name: Fallback to Homebrew test libmpv when prebuilt SDK lock is stale
+        timeout-minutes: 10
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true' && steps.mac-prebuilt-mpv.outputs.reused != 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
           HOMEBREW_NO_ENV_HINTS: '1'
-        run: brew install mpv
+        run: |
+          echo "::warning::Prebuilt media SDK lock is stale or missing pins; refresh it with media-sdk-release.yml and fetch-media-sdk.py write-lock in the same PR."
+          brew install mpv
       - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
         run: python3 -B scripts/check-project.py
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'

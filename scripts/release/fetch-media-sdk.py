@@ -331,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_val = sub.add_parser("validate", help="Validate prebuilt media SDK lock syntax and pins")
+    p_val = sub.add_parser("validate", help="Validate prebuilt media SDK lock syntax, pins, and freshness")
     p_val.add_argument("--lock", type=Path, default=PREBUILT_LOCK)
 
     p_fetch = sub.add_parser("fetch", help="Download verified prebuilt SDK if fresh, else signal fallback")
@@ -351,6 +351,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate":
         lock = json.loads(args.lock.read_text(encoding="utf-8"))
         validate_prebuilt_lock(lock)
+        for target in TARGETS:
+            reason = freshness_reason(lock, target)
+            if reason is not None:
+                print(
+                    f"Prebuilt media SDK lock is stale for {target}: {reason}. "
+                    "Run media-sdk-release.yml via workflow_dispatch from this branch to build new prebuilt packages, "
+                    "then run fetch-media-sdk.py write-lock and include the updated lock in the same PR.",
+                    file=sys.stderr,
+                )
+                return 1
         print(f"Prebuilt media SDK lock valid ({len(lock['targets'])} target(s), tag={lock['release_tag'] or 'unpinned'})")
         return 0
     if args.command == "fetch":

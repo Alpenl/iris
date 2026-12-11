@@ -2638,6 +2638,35 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         _, doc = self.make_valid_assets_and_lock()
         fetch_media_sdk.validate_prebuilt_lock(doc)
 
+    def test_validate_command_requires_fresh_pins_offline(self):
+        _, valid = self.make_valid_assets_and_lock()
+        lock_path = self.root / "prebuilt.json"
+        real_freshness = fetch_media_sdk.freshness_reason
+        def local_freshness(lock, target):
+            return real_freshness(lock, target, sources_lock=self.sources_lock, build_media=self.build_media)
+
+        for case in ("fresh", "sources", "build", "missing"):
+            with self.subTest(case=case):
+                doc = json.loads(json.dumps(valid))
+                if case == "sources":
+                    doc["sources_lock_sha256"] = "0" * 64
+                elif case == "build":
+                    doc["build_media_sha256"] = "0" * 64
+                elif case == "missing":
+                    doc["targets"] = {}
+                lock_path.write_text(json.dumps(doc), encoding="utf-8")
+                with patch.object(fetch_media_sdk, "freshness_reason", side_effect=local_freshness), \
+                     patch.object(fetch_media_sdk.urllib.request, "build_opener", side_effect=AssertionError("no network")), \
+                     patch("sys.stderr", new_callable=io.StringIO) as err, \
+                     patch("sys.stdout", new_callable=io.StringIO):
+                    result = fetch_media_sdk.main(["validate", "--lock", str(lock_path)])
+                self.assertEqual(result, 0 if case == "fresh" else 1)
+                if case != "fresh":
+                    self.assertIn("workflow_dispatch", err.getvalue())
+                    self.assertIn("write-lock", err.getvalue())
+                    self.assertIn("same PR", err.getvalue())
+                    self.assertIn({"sources": "sources.lock.json changed", "build": "build-media.py changed", "missing": "no prebuilt pin"}[case], err.getvalue())
+
     def test_validate_prebuilt_lock_rejects_invalid_inputs(self):
         _, valid = self.make_valid_assets_and_lock()
         cases = []
