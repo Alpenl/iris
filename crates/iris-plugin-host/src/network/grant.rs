@@ -24,6 +24,7 @@ pub(super) const MAX_CONFIRMED_ORIGINS: usize = 64;
 const MAX_IDLE_CONNS_TOTAL: usize = 8;
 const MAX_IDLE_CONNS_PER_KEY: usize = 4;
 const MAX_BOUNDED_RANGE_ORIGINS: usize = 32;
+const MAX_REDIRECT_ORIGINS: usize = 16;
 const IDLE_CONN_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -167,6 +168,8 @@ struct Granted {
     origins: Mutex<BTreeMap<u64, Arc<ConfirmedOrigin>>>,
     pool: Mutex<KeepAlivePool>,
     bounded_range_origins: Mutex<BTreeSet<Origin>>,
+    #[cfg(test)]
+    test_redirect_targets: Mutex<BTreeSet<Origin>>,
     active: AtomicBool,
     cancel: HttpCancel,
     _memory: Reservation,
@@ -194,6 +197,8 @@ impl NetworkGrant {
             origins: Mutex::new(BTreeMap::new()),
             pool: Mutex::new(KeepAlivePool::default()),
             bounded_range_origins: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            test_redirect_targets: Mutex::new(BTreeSet::new()),
             active: AtomicBool::new(true),
             cancel: HttpCancel::default(),
             _memory: memory,
@@ -392,6 +397,7 @@ impl NetworkGrant {
             network: self.clone(),
             kind,
             origin,
+            redirect_origins: Mutex::new(VecDeque::new()),
             cancel,
             activity,
         });
@@ -423,6 +429,28 @@ impl NetworkGrant {
         })
     }
 
+    fn is_private_confirmed_origin(&self, http_origin: &Origin) -> bool {
+        self.0
+            .origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|g| {
+                g.active.load(Ordering::Acquire)
+                    && g.origin == *http_origin
+                    && g.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip))
+            })
+    }
+
+    #[cfg(test)]
+    fn is_test_redirect_target(&self, origin: &Origin) -> bool {
+        self.0
+            .test_redirect_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(origin)
+    }
+
     pub(super) fn allows_public_url(&self, url: &Url) -> bool {
         if self.check_live().is_err() {
             return false;
@@ -430,31 +458,11 @@ impl NetworkGrant {
         let Ok(origin) = Origin::of(url) else {
             return false;
         };
-        let literal = match url.host() {
-            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-            _ => None,
-        };
-        if literal.is_some_and(|ip| address_kind(ip) != AddressKind::Public)
-            || origin.host == "localhost"
-            || origin.host.ends_with(".localhost")
-            || origin.host.ends_with(".local")
-        {
+        if is_non_public_url_host(url, &origin) {
             return false;
         }
         let http_origin = origin.http_equivalent();
-        let is_private_confirmed = self
-            .0
-            .origins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|g| {
-                g.active.load(Ordering::Acquire)
-                    && g.origin == http_origin
-                    && g.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip))
-            });
-        if is_private_confirmed {
+        if self.is_private_confirmed_origin(&http_origin) {
             return false;
         }
         let declaration = &self.0.declaration;
@@ -506,10 +514,31 @@ pub(crate) struct RequestGrant {
     network: NetworkGrant,
     pub kind: TransportKind,
     origin: Option<Arc<ConfirmedOrigin>>,
+    redirect_origins: Mutex<VecDeque<Origin>>,
     cancel: HttpCancel,
     activity: Activity,
 }
 impl RequestGrant {
+    fn has_redirect_origin(&self, origin: &Origin) -> bool {
+        self.redirect_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(origin)
+    }
+
+    fn allow_redirect_origin(&self, origin: Origin) {
+        let mut set = self
+            .redirect_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.contains(&origin) {
+            return;
+        }
+        if set.len() >= MAX_REDIRECT_ORIGINS {
+            set.pop_front();
+        }
+        set.push_back(origin);
+    }
     pub(crate) fn cookies(&self) -> Option<Arc<super::cookies::CookieJar>> {
         self.origin.as_ref().map(|o| o.cookies.clone())
     }
@@ -578,17 +607,15 @@ impl RequestGrant {
             .origin
             .as_ref()
             .is_some_and(|grant| grant.origin == http_origin);
-        let literal = match url.host() {
-            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-            _ => None,
-        };
+        #[cfg(test)]
         if !confirmed
-            && (literal.is_some_and(|ip| address_kind(ip) != AddressKind::Public)
-                || origin.host == "localhost"
-                || origin.host.ends_with(".localhost")
-                || origin.host.ends_with(".local"))
+            && self.kind == TransportKind::Http
+            && self.network.is_test_redirect_target(&origin)
+            && self.has_redirect_origin(&origin)
         {
+            return Ok(());
+        }
+        if !confirmed && is_non_public_url_host(&url, &origin) {
             return Err(ErrorCode::Denied);
         }
         if let TransportKind::Tcp { tls } = self.kind {
@@ -607,6 +634,13 @@ impl RequestGrant {
             };
         }
         if confirmed {
+            return Ok(());
+        }
+        if self.kind == TransportKind::Http
+            && origin.scheme == "https"
+            && origin.port == 443
+            && self.has_redirect_origin(&origin)
+        {
             return Ok(());
         }
         let public = declaration.net_public
@@ -649,29 +683,81 @@ impl RequestGrant {
         // Redirects off a confirmed origin may only reach separately allowed
         // public/TUN addresses; they never expand a private IP/origin set.
         if address_kind(ip) == AddressKind::Public || (is_domain && is_tun_or_nat64_domain_ip(ip)) {
-            Ok(())
-        } else {
-            Err(ErrorCode::Denied)
+            return Ok(());
         }
+        #[cfg(test)]
+        if self.kind == TransportKind::Http
+            && self.network.is_test_redirect_target(&origin)
+            && self.has_redirect_origin(&origin)
+            && ip.is_loopback()
+        {
+            return Ok(());
+        }
+        Err(ErrorCode::Denied)
     }
-    pub(crate) fn check_redirect(&self, previous: &Url, next: &Url) -> Result<(), ErrorCode> {
+    pub(crate) fn check_redirect(
+        &self,
+        previous: &Url,
+        next: &Url,
+        allow_public_cross_origin: bool,
+    ) -> Result<(), ErrorCode> {
+        self.check_live()?;
+        let previous = normalize_url(previous.as_str(), self.kind)?;
+        let next = normalize_url(next.as_str(), self.kind)?;
         if matches!(previous.scheme(), "https" | "wss") && !matches!(next.scheme(), "https" | "wss")
         {
             return Err(ErrorCode::Denied);
         }
-        self.check_url(next)
+        let prev_http = Origin::of(&previous)?.http_equivalent();
+        let next_origin = Origin::of(&next)?;
+        let next_http = next_origin.http_equivalent();
+        // Once redirected off a private confirmed origin, external hosts may
+        // never bounce the request back into that private origin.
+        if let Some(grant) = &self.origin
+            && grant.origin == next_http
+            && grant.origin != prev_http
+            && grant.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip))
+        {
+            return Err(ErrorCode::Denied);
+        }
+        if self.check_url(&next).is_ok() {
+            return Ok(());
+        }
+        if !allow_public_cross_origin || self.kind != TransportKind::Http {
+            return Err(ErrorCode::Denied);
+        }
+        self.check_url(&previous)?;
+        if !matches!(previous.scheme(), "http" | "https") {
+            return Err(ErrorCode::Denied);
+        }
+        let allowed_public_https = next_origin.scheme == "https"
+            && next_origin.port == 443
+            && !is_non_public_url_host(&next, &next_origin)
+            && !self.network.is_private_confirmed_origin(&next_http);
+        #[cfg(test)]
+        let allowed = allowed_public_https || self.network.is_test_redirect_target(&next_origin);
+        #[cfg(not(test))]
+        let allowed = allowed_public_https;
+        if !allowed {
+            return Err(ErrorCode::Denied);
+        }
+        self.allow_redirect_origin(next_origin);
+        Ok(())
     }
-    pub(crate) fn bypass_proxy(&self, _url: &Url) -> bool {
-        self.origin
-            .as_ref()
-            .is_some_and(|grant| grant.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip)))
+    pub(crate) fn bypass_proxy(&self, url: &Url) -> bool {
+        let Ok(http_origin) = Origin::of(url).map(|o| o.http_equivalent()) else {
+            return false;
+        };
+        self.origin.as_ref().is_some_and(|grant| {
+            grant.origin == http_origin
+                && grant.ips.iter().any(|ip| !is_public_or_tun_domain_ip(*ip))
+        })
     }
 
-    fn confirmed_origin_id_for(&self, origin: &Origin) -> Option<u64> {
-        let http_origin = origin.http_equivalent();
+    fn active_confirmed_origin_id(&self) -> Option<u64> {
         self.origin
             .as_ref()
-            .filter(|grant| grant.origin == http_origin && grant.active.load(Ordering::Acquire))
+            .filter(|grant| grant.active.load(Ordering::Acquire))
             .map(|grant| grant.id)
     }
 
@@ -685,7 +771,7 @@ impl RequestGrant {
         self.check_url(url)?;
         let origin = Origin::of(url)?;
         let key = PoolKey {
-            confirmed_origin: self.confirmed_origin_id_for(&origin),
+            confirmed_origin: self.active_confirmed_origin_id(),
             origin,
             proxy: proxy.clone(),
         };
@@ -722,7 +808,7 @@ impl RequestGrant {
             return;
         }
         let key = PoolKey {
-            confirmed_origin: self.confirmed_origin_id_for(&origin),
+            confirmed_origin: self.active_confirmed_origin_id(),
             origin,
             proxy,
         };
@@ -786,6 +872,18 @@ impl iris_base::net::http_client::ConnectionPolicy for RequestGrant {
     }
 }
 
+fn is_non_public_url_host(url: &Url, origin: &Origin) -> bool {
+    let literal = match url.host() {
+        Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        _ => None,
+    };
+    literal.is_some_and(|ip| address_kind(ip) != AddressKind::Public)
+        || origin.host == "localhost"
+        || origin.host.ends_with(".localhost")
+        || origin.host.ends_with(".local")
+}
+
 pub(super) fn validate_pins(
     raw: &str,
     kind: TransportKind,
@@ -823,7 +921,7 @@ pub(super) fn validate_pins(
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorCode, Id, NetworkGrant, Ordering};
+    use super::{ErrorCode, Id, NetworkGrant, Ordering, Origin, TransportKind, normalize_url};
 
     impl NetworkGrant {
         pub(crate) fn revoke_origin(&self, id: Id) -> Result<(), ErrorCode> {
@@ -837,6 +935,19 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .evict_origin(id.0);
             Ok(())
+        }
+
+        /// Registers a local loopback mock CDN origin as a permitted cross-origin
+        /// redirect target for offline integration tests without mutating `NetworkGrant`
+        /// direct-request authorization.
+        pub(crate) fn allow_test_redirect_target(&self, raw: &str) {
+            let url = normalize_url(raw, TransportKind::Http).unwrap();
+            let origin = Origin::of(&url).unwrap();
+            self.0
+                .test_redirect_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(origin);
         }
     }
 }
