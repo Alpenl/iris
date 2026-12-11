@@ -3,8 +3,15 @@ name = "iris-api"
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
+description = "Wire protocol and manifest types for Iris Wasm plugins (protocol 2)."
+repository = "https://github.com/Alpenl/iris"
+homepage = "https://iris-plugins.github.io/iris-website/plugins/overview/"
+documentation = "https://docs.rs/iris-api"
+readme = "README.md"
+keywords = ["iris", "plugin", "wasm", "mpv", "media-player"]
+categories = ["wasm", "api-bindings"]
 
 # Control-plane and vector-overlay plugin protocol for Iris.
 # Strictly headless: no GPUI, no libmpv, and no pixel-data APIs.

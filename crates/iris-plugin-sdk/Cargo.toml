@@ -3,11 +3,18 @@ name = "iris-plugin-sdk"
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
+description = "Guest SDK for writing Iris media player plugins in Rust, compiled to WebAssembly."
+repository = "https://github.com/Alpenl/iris"
+homepage = "https://iris-plugins.github.io/iris-website/plugins/overview/"
+documentation = "https://docs.rs/iris-plugin-sdk"
+readme = "README.md"
+keywords = ["iris", "plugin", "wasm", "mpv", "media-player"]
+categories = ["wasm", "multimedia"]
 
 [dependencies]
-iris-api = { path = "../iris-api" }
+iris-api = { path = "../iris-api", version = "0.0.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
