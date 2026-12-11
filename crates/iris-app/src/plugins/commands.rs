@@ -245,6 +245,7 @@ impl PluginController {
             ctx.store,
             ctx.settings.resume_playback,
             self.stream.scoped_released,
+            ctx.settings.privacy_mode,
         );
         let (advanced, adv_out) = self.advance_media(ctx.player);
         out.merge(adv_out);
@@ -497,6 +498,7 @@ impl PluginController {
             ctx.store,
             ctx.settings.resume_playback,
             self.stream.scoped_released,
+            ctx.settings.privacy_mode,
         );
         let (advanced, adv_out) = self.advance_media(ctx.player);
         out.merge(adv_out);
@@ -611,6 +613,7 @@ impl PluginController {
                 ctx.store,
                 ctx.settings.resume_playback,
                 self.stream.scoped_released,
+                ctx.settings.privacy_mode,
             );
             self.window.clear_active_stream();
             let _ = ctx.player.stop();

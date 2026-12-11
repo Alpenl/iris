@@ -1891,3 +1891,38 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
         false,
     ));
 }
+
+#[test]
+fn privacy_mode_action_binding_search_and_sync_contracts() {
+    use gpui::Action as _;
+    use iris_core::keymap::Keymap;
+    use iris_core::locale::UiLocale;
+
+    use super::actions::{TogglePrivacyMode, runtime_bindings};
+    use super::settings::matching_settings_entries_for;
+    use super::state::SettingsTab;
+
+    let keymap = Keymap::default();
+    let bindings = runtime_bindings(&keymap);
+    assert!(
+        bindings
+            .iter()
+            .any(|b| TogglePrivacyMode.partial_eq(b.action())),
+        "expected TogglePrivacyMode runtime keybinding"
+    );
+
+    let zh_hits = matching_settings_entries_for(UiLocale::ZhHans, "隐私");
+    assert!(
+        zh_hits
+            .iter()
+            .any(|(tab, _, _)| *tab == SettingsTab::General),
+        "expected zh privacy search hit: {zh_hits:?}"
+    );
+    let en_hits = matching_settings_entries_for(UiLocale::En, "privacy");
+    assert!(
+        en_hits
+            .iter()
+            .any(|(tab, _, _)| *tab == SettingsTab::General),
+        "expected en privacy search hit: {en_hits:?}"
+    );
+}

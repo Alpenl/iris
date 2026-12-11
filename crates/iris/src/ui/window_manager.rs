@@ -264,6 +264,9 @@ impl WindowManager {
             startup.settings().locale,
             platform::system_locale_tag().as_deref(),
         );
+        if startup.settings().privacy_mode {
+            platform::clear_os_recent_documents();
+        }
         PluginRegistry::set_error_locale(ui_locale);
         let plugin_host = Arc::new(PluginHost::open_default(
             &startup.settings().disabled_plugins,

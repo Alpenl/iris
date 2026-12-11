@@ -339,6 +339,7 @@ impl PluginController {
                     ctx.store,
                     ctx.settings.resume_playback,
                     self.stream.scoped_released,
+                    ctx.settings.privacy_mode,
                 );
                 self.window.clear_active_stream();
                 if let Err(err) = ctx.player.stop() {
@@ -695,6 +696,7 @@ impl PluginController {
                     ctx.store,
                     ctx.settings.resume_playback,
                     self.stream.scoped_released,
+                    ctx.settings.privacy_mode,
                 );
                 let stored_resume = if !private && ctx.settings.resume_playback && !playback.is_live
                 {

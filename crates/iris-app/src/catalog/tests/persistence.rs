@@ -185,13 +185,14 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
                 prog1.clone(),
                 true,
                 false,
+                false,
                 t0 + SAVE_EVERY - Duration::from_millis(1)
             )
             .is_none()
     );
     let intent_1 = rig
         .catalog
-        .maybe_periodic_flush(prog1, true, false, t0 + SAVE_EVERY)
+        .maybe_periodic_flush(prog1, true, false, false, t0 + SAVE_EVERY)
         .expect("periodic flush intent emitted");
     assert!(rig.catalog.is_store_flush_in_flight());
 
@@ -204,6 +205,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             eof: false,
         }),
         true,
+        false,
         false,
     ));
     assert!(rig.catalog.mutated_during_store_flush());
@@ -239,6 +241,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         }),
         true,
         false,
+        false,
     ));
     let stale_intent = rig.catalog.begin_store_flush().unwrap();
     rig.catalog.save_progress_sync(
@@ -249,6 +252,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             eof: false,
         }),
         true,
+        false,
         false,
         t0 + Duration::from_secs(12),
     );
@@ -262,6 +266,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             eof: false,
         }),
         true,
+        false,
         false,
     ));
     let active_intent = rig.catalog.begin_store_flush().unwrap();
@@ -297,6 +302,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         }),
         true,
         false,
+        false,
     ));
     let fail_intent = rig.catalog.begin_store_flush().unwrap();
     let fail_receipt = fail_intent.run();
@@ -316,7 +322,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             .toggle_favorite(&fav_ep2, &rig.plugins, None, None)
     );
     rig.catalog
-        .save_progress_sync(None, true, false, t0 + Duration::from_secs(20));
+        .save_progress_sync(None, true, false, false, t0 + Duration::from_secs(20));
     assert!(
         rig.catalog.store().is_dirty(),
         "sync save failure must also retain dirty bits"
@@ -343,13 +349,22 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         Some(secret_http.clone()),
         secret_http.may_share_identity(),
         Some("Secret Token Stream"),
+        false,
+    );
+    rig.catalog.record_media_opened(
+        Some(private_plugin.clone()),
+        false,
+        Some("Private Stream"),
+        false,
     );
     rig.catalog
-        .record_media_opened(Some(private_plugin.clone()), false, Some("Private Stream"));
-    rig.catalog
-        .record_media_opened(Some(public_http.clone()), true, Some("Public Talk"));
-    rig.catalog
-        .record_media_opened(Some(placeholder_plugin.clone()), true, Some("插件媒体"));
+        .record_media_opened(Some(public_http.clone()), true, Some("Public Talk"), false);
+    rig.catalog.record_media_opened(
+        Some(placeholder_plugin.clone()),
+        true,
+        Some("插件媒体"),
+        false,
+    );
     assert!(!rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
             uri: secret_http.to_uri_string(),
@@ -358,6 +373,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             eof: false,
         }),
         true,
+        false,
         false,
     ));
 
@@ -369,6 +385,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             eof: false,
         }),
         true,
+        false,
         false,
         t0 + Duration::from_secs(25),
     );
@@ -404,6 +421,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
             eof: false,
         }),
         true,
+        false,
         false,
     ));
     assert!(
@@ -447,6 +465,7 @@ fn flush_on_shutdown_waits_for_a_briefly_held_records_lock() {
         }),
         true,
         false,
+        false,
         std::time::Instant::now(),
     );
     release.join().unwrap();
@@ -456,4 +475,95 @@ fn flush_on_shutdown_waits_for_a_briefly_held_records_lock() {
         Store::load_from_dir(&rig.data_dir()).resume_path(&clip),
         95.0
     );
+}
+
+#[test]
+fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_records() {
+    let mut rig = CatalogRig::new("catalog-privacy-mode");
+    let existing = rig.dir.0.join("existing.mkv");
+    let secret_clip = rig.dir.0.join("secret_clip.mkv");
+    let secret_folder = rig.dir.0.join("SecretFolder");
+    std::fs::write(&existing, b"existing").unwrap();
+    std::fs::write(&secret_clip, b"secret").unwrap();
+    std::fs::create_dir_all(&secret_folder).unwrap();
+
+    let t0 = rig.catalog.last_save();
+    let existing_uri = MediaUri::Local(existing.clone());
+    let secret_uri = MediaUri::Local(secret_clip.clone());
+    let folder_uri = MediaUri::Local(secret_folder.clone());
+
+    // Pre-populate disk history while privacy_mode == false.
+    rig.catalog
+        .record_media_opened(Some(existing_uri.clone()), true, None, false);
+    rig.catalog.save_progress_sync(
+        Some(PlayerProgress::Local {
+            path: existing.clone(),
+            pos: 36.0,
+            dur: 120.0,
+            eof: false,
+        }),
+        true,
+        false,
+        false,
+        t0 + Duration::from_secs(1),
+    );
+
+    // Enable privacy_mode == true: opening files, folders, and flushing progress must NOT write.
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(secret_folder.clone()),
+            entries: Vec::new(),
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        None,
+        None,
+    );
+    rig.catalog
+        .record_media_opened(Some(secret_uri.clone()), true, None, true);
+    rig.catalog.record_media_opened(None, true, None, true);
+
+    let secret_prog = Some(PlayerProgress::Local {
+        path: secret_clip.clone(),
+        pos: 72.0,
+        dur: 180.0,
+        eof: false,
+    });
+    assert!(
+        !rig.catalog
+            .record_progress(secret_prog.clone(), true, false, true)
+    );
+    assert!(
+        rig.catalog
+            .maybe_periodic_flush(
+                secret_prog.clone(),
+                true,
+                false,
+                true,
+                t0 + SAVE_EVERY + Duration::from_secs(5),
+            )
+            .is_none()
+    );
+    rig.catalog.save_progress_sync(
+        secret_prog.clone(),
+        true,
+        false,
+        true,
+        t0 + SAVE_EVERY + Duration::from_secs(10),
+    );
+    rig.catalog.flush_on_shutdown(
+        secret_prog,
+        true,
+        false,
+        true,
+        t0 + SAVE_EVERY + Duration::from_secs(15),
+    );
+
+    // Disk records from before privacy mode remain intact; no secret file/folder/progress leaked.
+    let reloaded = Store::load_from_dir(&rig.data_dir());
+    assert_eq!(reloaded.recent(), std::slice::from_ref(&existing_uri));
+    assert!(!reloaded.recent().contains(&secret_uri));
+    assert!(!reloaded.recent().contains(&folder_uri));
+    assert!((reloaded.resume_path(&existing) - 36.0).abs() < 0.01);
+    assert_eq!(reloaded.resume_path(&secret_clip), 0.0);
 }

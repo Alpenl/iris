@@ -14,7 +14,7 @@ use super::actions::{
     JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
     RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
     ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
+    TogglePrivacyMode, ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
@@ -193,6 +193,16 @@ impl WindowShell {
             },
             cx,
         );
+    }
+
+    pub(super) fn toggle_privacy_mode(
+        &mut self,
+        _: &TogglePrivacyMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.settings().privacy_mode;
+        self.set_privacy_mode(next, Some(window), cx);
     }
 
     pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {

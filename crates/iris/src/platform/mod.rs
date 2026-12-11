@@ -64,6 +64,43 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
     }
 }
 
+/// Clears only Iris's own OS-level recent documents / taskbar Jump List entries.
+///
+/// - Windows: clears Iris's Automatic & Custom Jump List destinations scoped to the current
+///   process / AppUserModelID without touching other applications' global Recent Documents.
+/// - macOS: clears `[[NSDocumentController sharedDocumentController] clearRecentDocuments:nil]`.
+pub(crate) fn clear_os_recent_documents() {
+    #[cfg(target_os = "macos")]
+    macos::clear_os_recent_documents();
+    #[cfg(target_os = "windows")]
+    windows::clear_os_recent_documents();
+}
+
+/// Pure COM initialization classification for Windows `CoInitializeEx` HRESULTs so
+/// `RPC_E_CHANGED_MODE` proceeds cleanly without disturbing GPUI's apartment refcount.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComInitAction {
+    /// `S_OK` (`0x00000000`) or `S_FALSE` (`0x00000001`): caller owns a COM init refcount.
+    ProceedAndUninit,
+    /// `RPC_E_CHANGED_MODE` (`0x80010106`): COM already initialized on this thread in another mode.
+    ProceedWithoutUninit,
+    /// Unrecoverable COM initialization failure.
+    Abort,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) const fn classify_com_init_hr(hr: i32) -> ComInitAction {
+    const S_OK_RAW: i32 = 0x0000_0000;
+    const S_FALSE_RAW: i32 = 0x0000_0001;
+    const RPC_E_CHANGED_MODE_RAW: i32 = 0x8001_0106_u32 as i32;
+    match hr {
+        S_OK_RAW | S_FALSE_RAW => ComInitAction::ProceedAndUninit,
+        RPC_E_CHANGED_MODE_RAW => ComInitAction::ProceedWithoutUninit,
+        _ => ComInitAction::Abort,
+    }
+}
+
 /// Detects the active system locale tag (e.g. `zh-Hans-CN`, `en-US`) using native OS APIs
 /// (`NSLocale::preferredLanguages` on macOS, `GetUserDefaultLocaleName` on Windows) with
 /// `IRIS_LOCALE` override and standard POSIX environment fallback.
@@ -362,9 +399,31 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        decode_remote_thumbnail, macos_cocoa_frame, step_sleep_preventer_refcount,
-        win32_outer_rect_for_client,
+        ComInitAction, classify_com_init_hr, clear_os_recent_documents, decode_remote_thumbnail,
+        macos_cocoa_frame, step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
+
+    #[test]
+    fn com_init_hresult_classification_preserves_existing_apartment_refcount() {
+        assert_eq!(
+            classify_com_init_hr(0x0000_0000),
+            ComInitAction::ProceedAndUninit
+        );
+        assert_eq!(
+            classify_com_init_hr(0x0000_0001),
+            ComInitAction::ProceedAndUninit
+        );
+        assert_eq!(
+            classify_com_init_hr(0x8001_0106_u32 as i32),
+            ComInitAction::ProceedWithoutUninit
+        );
+        assert_eq!(
+            classify_com_init_hr(0x8000_4005_u32 as i32),
+            ComInitAction::Abort
+        );
+        // Smoke-test calling `clear_os_recent_documents()` safely on the test binary.
+        clear_os_recent_documents();
+    }
 
     #[test]
     fn sleep_preventer_refcount_only_toggles_os_on_zero_boundary() {

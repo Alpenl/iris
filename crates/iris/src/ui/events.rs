@@ -257,6 +257,9 @@ impl WindowShell {
                 .playback_mut()
                 .refresh_cached_stats(true, Instant::now());
         }
+        if self.settings().privacy_mode && self.catalog().active_source().is_local() {
+            platform::clear_os_recent_documents();
+        }
         self.sync_viewport_effects(cx);
     }
 
@@ -326,6 +329,9 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.settings().privacy_mode && !paths.is_empty() {
+            platform::clear_os_recent_documents();
+        }
         let plan = plan_open_paths(paths);
         if let Some(package) = plan.package_to_review {
             self.review_plugin_path(package, window, cx);
@@ -414,6 +420,9 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.settings().privacy_mode {
+            platform::clear_os_recent_documents();
+        }
         self.cancel_media_loads();
         self.close_plugin_browse();
         self.save_progress_sync();
@@ -442,6 +451,9 @@ impl WindowShell {
     }
 
     fn open_multi_queue(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.settings().privacy_mode && !paths.is_empty() {
+            platform::clear_os_recent_documents();
+        }
         self.cancel_media_loads();
         self.close_plugin_browse();
         self.save_progress_sync();

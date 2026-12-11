@@ -116,6 +116,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::General,
         sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
+        title_zh: "隐私模式（不记录历史、隐藏记录与任务栏清理）",
+        title_en: "Privacy Mode (Pause History, Hide Lists & Clear Taskbar)",
+        keywords: "隐私 无痕 历史 最近 继续观看 任务栏 跳转列表 privacy incognito history recent taskbar jump list",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
         title_zh: "自动更新与文件关联",
         title_en: "Auto-Update & File Associations",
         keywords: "更新 版本 文件关联 默认打开 update version association default app",
@@ -549,6 +556,35 @@ pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static s
     ]
 }
 
+pub(in crate::ui) const fn privacy_mode_title(loc: UiLocale) -> &'static str {
+    loc.pick("隐私模式", "Privacy Mode")
+}
+
+pub(in crate::ui) const fn privacy_mode_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "开启后不再记录最近打开与播放进度，隐藏欢迎页及侧栏中的历史记录，并清理系统任务栏 / 最近文档列表（不会删除既有历史文件）",
+        "Pause recording recent items and playback progress, hide history lists in the welcome screen and sidebar, and clear OS taskbar / recent documents (keeps existing saved records intact)",
+    )
+}
+
+pub(in crate::ui) const fn privacy_mode_options(loc: UiLocale) -> [(&'static str, bool); 2] {
+    [
+        (loc.pick("开启", "On"), true),
+        (loc.pick("关闭", "Off"), false),
+    ]
+}
+
+pub(in crate::ui) const fn clear_recent_and_taskbar_btn(loc: UiLocale) -> &'static str {
+    loc.pick("清除最近播放与任务栏记录", "Clear Recent & Taskbar History")
+}
+
+pub(in crate::ui) const fn cleared_recent_and_taskbar_toast(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "已清除最近播放与系统任务栏记录",
+        "Cleared recent & OS taskbar history",
+    )
+}
+
 pub(in crate::ui) const fn fit_window_to_video_title(loc: UiLocale) -> &'static str {
     loc.pick("窗口贴合视频", "Fit Window to Video")
 }
@@ -675,8 +711,8 @@ pub(in crate::ui) const fn recent_history_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn recent_history_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "管理欢迎页与侧栏「媒体库 → 最近」中的历史记录，支持清理失效本地条目或全部清除",
-        "Manage recent items shown on the welcome screen and Library sidebar; prune missing local files or clear all",
+        "管理欢迎页、侧栏「继续观看」与系统任务栏 / 最近文档中的历史记录，支持清理失效本地条目或全部清除",
+        "Manage recent items shown on the welcome screen, Continue Watching sidebar, and OS taskbar / recent documents; prune missing local files or clear all",
     )
 }
 
@@ -697,14 +733,6 @@ pub(in crate::ui) fn pruned_missing_toast(loc: UiLocale, count: usize) -> String
             UiLocale::En => format!("Pruned {count} missing local record(s)"),
         }
     }
-}
-
-pub(in crate::ui) const fn clear_recent_btn(loc: UiLocale) -> &'static str {
-    loc.pick("清除最近", "Clear Recent")
-}
-
-pub(in crate::ui) const fn cleared_recent_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已清除最近打开记录", "Cleared recent history")
 }
 
 pub(in crate::ui) const fn progress_history_title(loc: UiLocale) -> &'static str {
@@ -937,6 +965,11 @@ mod tests {
             .chain(osd_anchor_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
                 window_startup_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
+            .chain(
+                super::privacy_mode_options(UiLocale::En)
                     .into_iter()
                     .map(|(l, _)| l),
             )

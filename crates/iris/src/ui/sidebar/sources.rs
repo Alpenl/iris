@@ -46,6 +46,7 @@ fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
 
 pub(super) fn render_browse_home(model: &Entity<WindowShell>, cx: &App) -> impl IntoElement {
     let t = ThemeTokens::of(cx);
+    let privacy_mode = model.read(cx).settings().privacy_mode;
     div()
         .id("sidebar-browse-home")
         .w_full()
@@ -65,7 +66,9 @@ pub(super) fn render_browse_home(model: &Entity<WindowShell>, cx: &App) -> impl 
         .flex()
         .flex_col()
         .gap(px(14.))
-        .child(recent_history_section(model, t, cx))
+        .when(!privacy_mode, |d| {
+            d.child(recent_history_section(model, t, cx))
+        })
         .child(locations_section(model, t, cx))
         .children(panels_section(model, t, cx))
         .child(manage_plugins_row(model, t, cx))
@@ -439,8 +442,8 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     let m = model.read(cx);
     let loc = m.ui_locale();
     let collapsed = m.catalog_ui.recent_history_collapsed;
-    let store = m.catalog().store();
-    let count = store.recent().len().min(20);
+    let recents = m.app.browse_home_recent_items(20);
+    let count = recents.len();
     let confirm_clear = !collapsed && count > 0 && m.is_confirming("clear-recent");
     let confirm_prune = !collapsed && count > 0 && m.is_confirming("prune-missing");
 
@@ -559,15 +562,12 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                             .on_click(model_listener(model, |this, _, _, cx| {
                                 if this.confirm_destructive("clear-recent", cx) {
                                     let loc = this.ui_locale();
-                                    this.app.clear_recent();
-                                    this.catalog_ui.hovered_recent_row = None;
-                                    let wid = this.window_id;
-                                    cx.defer(move |cx| {
-                                        super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-                                    });
-                                    this.notify_ui(cx);
+                                    this.clear_recent_and_os_history(cx);
                                     this.show_toast(
-                                        loc.pick("已清空最近播放记录", "Recent history cleared"),
+                                        loc.pick(
+                                            "已清空最近播放与任务栏记录",
+                                            "Recent & taskbar history cleared",
+                                        ),
                                         cx,
                                     );
                                 }
@@ -594,26 +594,16 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     }
 
     let cur_uri = m.playback_view().current_media_uri();
-    let recents: Vec<(MediaUri, Option<String>, String, Option<f32>)> = store
-        .recent()
-        .iter()
-        .take(20)
-        .map(|uri| {
-            (
-                uri.clone(),
-                store.recent_title(uri).map(str::to_owned),
-                store.recent_display_name(uri),
-                store.progress_ratio(uri),
-            )
-        })
-        .collect();
-
     let mono_font = ThemeFonts::of(cx).mono;
     let hovered_ix = m.catalog_ui.hovered_recent_row.filter(|&ix| ix < count);
     let rows = recents
         .into_iter()
         .enumerate()
-        .map(|(i, (uri, stored_title, label, progress))| {
+        .map(|(i, item)| {
+            let uri = item.uri;
+            let stored_title = item.title;
+            let label = item.display_name;
+            let progress = item.progress_ratio;
             let is_current = cur_uri.as_ref() == Some(&uri);
             let is_hovered = hovered_ix == Some(i);
             let (glyph, kind, badge, remote) = match &uri {

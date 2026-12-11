@@ -358,29 +358,27 @@ impl WindowShell {
         let loc = self.ui_locale();
         let active_tag = loc.pick(" [当前]", " [Active]");
 
-        let store = self.catalog().store();
         let recent_limit = if has_query {
             usize::MAX
         } else {
             EMPTY_QUERY_RECENT_CAP
         };
-        for uri in store.recent().iter().take(recent_limit) {
-            let sub = match uri {
+        for item in self.app.browse_home_recent_items(recent_limit) {
+            let sub = match &item.uri {
                 MediaUri::Local(p) => p.display().to_string(),
                 other => other.to_uri_string(),
             };
-            let name = store.recent_display_name(uri);
             let title = match loc {
-                UiLocale::ZhHans => format!("最近：{name}"),
-                UiLocale::En => format!("Recent: {name}"),
+                UiLocale::ZhHans => format!("最近：{}", item.display_name),
+                UiLocale::En => format!("Recent: {}", item.display_name),
             };
             top_context.push(
                 PaletteEntry::new(
                     title,
                     loc.pick("最近", "Recent"),
                     PaletteTarget::RecentMedia {
-                        uri: uri.clone(),
-                        title: store.recent_title(uri).map(str::to_owned),
+                        uri: item.uri,
+                        title: item.title,
                     },
                 )
                 .sub(sub)

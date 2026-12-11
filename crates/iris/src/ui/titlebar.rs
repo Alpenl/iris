@@ -26,7 +26,7 @@ use iris_core::settings::Side;
 use super::WindowShell;
 use super::actions::{
     NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    ToggleAlwaysOnTop,
+    ToggleAlwaysOnTop, TogglePrivacyMode,
 };
 use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
@@ -355,6 +355,7 @@ enum AppMenuAction {
     OpenFolder,
     OpenUrl,
     Palette,
+    PrivacyMode,
     Shortcuts,
     ResetAppearance,
     Settings,
@@ -369,6 +370,7 @@ const APP_MENU_LAYOUT: &[Option<AppMenuAction>] = &[
     Some(AppMenuAction::OpenUrl),
     None,
     Some(AppMenuAction::Palette),
+    Some(AppMenuAction::PrivacyMode),
     Some(AppMenuAction::Shortcuts),
     Some(AppMenuAction::ResetAppearance),
     None,
@@ -428,6 +430,9 @@ impl WindowShell {
             }
             AppMenuAction::Palette => {
                 self.open_command_palette(&OpenCommandPalette, window, cx);
+            }
+            AppMenuAction::PrivacyMode => {
+                self.toggle_privacy_mode(&TogglePrivacyMode, window, cx);
             }
             AppMenuAction::Shortcuts => {
                 self.open_settings_tab(Some(SettingsTab::Shortcuts));
@@ -552,64 +557,87 @@ pub(super) fn render_app_menu(
             let Some(action) = entry else {
                 return menu_divider(t).into_any_element();
             };
-            let (id, glyph, label, shortcut) = match action {
+            let (id, glyph, label, shortcut, active_accent) = match action {
                 AppMenuAction::NewWindow => (
                     "app-menu-new-window",
                     Icon::Plus,
                     action_title(loc, "new_window"),
                     m.key_hint("new_window"),
+                    false,
                 ),
                 AppMenuAction::OpenFile => (
                     "app-menu-open-file",
                     Icon::FolderOpen,
                     action_title(loc, "open_file"),
                     m.key_hint("open_file"),
+                    false,
                 ),
                 AppMenuAction::OpenFolder => (
                     "app-menu-open-folder",
                     Icon::Folder,
                     action_title(loc, "open_folder"),
                     m.key_hint("open_folder"),
+                    false,
                 ),
                 AppMenuAction::OpenUrl => (
                     "app-menu-open-url",
                     Icon::Globe,
                     chrome::open_stream_label(loc),
                     m.key_hint("open_url"),
+                    false,
                 ),
                 AppMenuAction::Palette => (
                     "app-menu-palette",
                     Icon::Command,
                     action_title(loc, "open_palette"),
                     m.key_hint("open_palette"),
+                    false,
                 ),
+                AppMenuAction::PrivacyMode => {
+                    let on = m.settings().privacy_mode;
+                    (
+                        "app-menu-privacy-mode",
+                        if on { Icon::Check } else { Icon::Info },
+                        if on {
+                            loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
+                        } else {
+                            loc.pick("隐私模式", "Privacy Mode")
+                        },
+                        m.key_hint("toggle_privacy_mode"),
+                        on,
+                    )
+                }
                 AppMenuAction::Shortcuts => (
                     "app-menu-shortcuts",
                     Icon::Sliders,
                     loc.pick("快捷键设置…", "Keyboard Shortcuts…"),
                     None,
+                    false,
                 ),
                 AppMenuAction::ResetAppearance => (
                     "app-menu-reset-appearance",
                     Icon::Refresh,
                     chrome::reset_appearance_label(loc),
                     m.key_hint("reset_appearance"),
+                    false,
                 ),
                 AppMenuAction::Settings => (
                     "app-menu-settings",
                     Icon::Settings,
                     action_title(loc, "open_settings"),
                     m.key_hint("open_settings"),
+                    false,
                 ),
                 AppMenuAction::Quit => (
                     "app-menu-quit",
                     Icon::Close,
                     action_title(loc, "quit"),
                     m.key_hint("quit"),
+                    false,
                 ),
             };
             with_kb_focus_ring(
-                menu_row(id, Some(glyph), label, shortcut, false, t, cx),
+                menu_row(id, Some(glyph), label, shortcut, active_accent, t, cx),
                 focused_idx == Some(idx),
                 t,
             )

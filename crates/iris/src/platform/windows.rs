@@ -107,6 +107,100 @@ pub(crate) fn mark_app_menus_dirty() {}
 
 pub(crate) fn sync_app_menus() {}
 
+struct CoTaskMemWide(windows::core::PWSTR);
+
+impl Drop for CoTaskMemWide {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `GetCurrentProcessExplicitAppUserModelID`.
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(self.0.0.cast())) };
+        }
+    }
+}
+
+struct ComScope(bool);
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances a `S_OK` / `S_FALSE` `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Clears ONLY Iris's own taskbar Jump List (Automatic and Custom destinations) scoped
+/// to Iris's current process / AppUserModelID without disturbing other apps' Recent Docs.
+pub(super) fn clear_os_recent_documents() {
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use windows::Win32::UI::Shell::{
+        ApplicationDestinations, DestinationList, GetCurrentProcessExplicitAppUserModelID,
+        IApplicationDestinations, ICustomDestinationList,
+    };
+
+    // SAFETY: `COINIT_APARTMENTTHREADED` matches GPUI's STA main thread; `RPC_E_CHANGED_MODE`
+    // is handled without calling `CoUninitialize()` so existing MTA/STA state stays intact.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = match super::classify_com_init_hr(hr.0) {
+        super::ComInitAction::ProceedAndUninit => true,
+        super::ComInitAction::ProceedWithoutUninit => false,
+        super::ComInitAction::Abort => {
+            log::debug!(
+                "CoInitializeEx failed while clearing Windows Jump List: 0x{:08x}",
+                hr.0 as u32
+            );
+            return;
+        }
+    };
+    let _com = ComScope(need_uninit);
+
+    // Release all COM interface pointers strictly before `_com` invokes `CoUninitialize()`.
+    unsafe {
+        let explicit_app_id = GetCurrentProcessExplicitAppUserModelID()
+            .ok()
+            .filter(|p| !p.is_null())
+            .map(CoTaskMemWide);
+        let app_id_ptr = explicit_app_id
+            .as_ref()
+            .map_or(PCWSTR::null(), |id| PCWSTR(id.0.0));
+
+        match CoCreateInstance::<_, IApplicationDestinations>(
+            &ApplicationDestinations,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            Ok(dests) => {
+                if !app_id_ptr.is_null()
+                    && let Err(err) = dests.SetAppID(app_id_ptr)
+                {
+                    log::debug!("IApplicationDestinations::SetAppID failed: {err}");
+                }
+                if let Err(err) = dests.RemoveAllDestinations() {
+                    log::debug!("IApplicationDestinations::RemoveAllDestinations failed: {err}");
+                }
+            }
+            Err(err) => {
+                log::debug!("CoCreateInstance(ApplicationDestinations) failed: {err}");
+            }
+        }
+
+        match CoCreateInstance::<_, ICustomDestinationList>(
+            &DestinationList,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            Ok(list) => {
+                if let Err(err) = list.DeleteList(app_id_ptr) {
+                    log::debug!("ICustomDestinationList::DeleteList failed: {err}");
+                }
+            }
+            Err(err) => {
+                log::debug!("CoCreateInstance(DestinationList) failed: {err}");
+            }
+        }
+    }
+}
+
 /// Returns whether the live Win32 cursor currently lies within `window`'s visible client
 /// bounds (covering the GPUI viewport, `WindowControlArea` caption buttons, and 4px `HTTOP`
 /// edge without invisible DWM shadow margins) and is not obscured by another window.
@@ -1494,5 +1588,28 @@ mod tests {
             let sz = heic_img.size(0);
             assert!(i32::from(sz.width) > 0 && i32::from(sz.height) > 0);
         }
+    }
+
+    #[test]
+    fn clear_os_recent_documents_handles_default_and_mta_threads_without_panicking() {
+        // Default test thread (no prior COM apartment or STA).
+        super::clear_os_recent_documents();
+
+        // Dedicated MTA thread exercises the `RPC_E_CHANGED_MODE` path without disturbing
+        // the existing apartment.
+        let handle = std::thread::Builder::new()
+            .name("test-mta-jump-list".into())
+            .spawn(|| {
+                use windows::Win32::System::Com::{
+                    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                };
+                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                super::clear_os_recent_documents();
+                if hr.is_ok() {
+                    unsafe { CoUninitialize() };
+                }
+            })
+            .expect("spawn MTA test thread");
+        handle.join().expect("MTA test thread completed cleanly");
     }
 }

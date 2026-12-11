@@ -334,6 +334,16 @@ pub(crate) fn sync_app_menus() {
 
 pub(crate) fn sync_window_icon(_window: &gpui::Window) {}
 
+/// Clears Iris's macOS native Recent Documents list (`NSDocumentController.clearRecentDocuments:`).
+pub(super) fn clear_os_recent_documents() {
+    objc::rc::autoreleasepool(|| unsafe {
+        let controller: id = msg_send![class!(NSDocumentController), sharedDocumentController];
+        if controller != nil {
+            let _: () = msg_send![controller, clearRecentDocuments: nil];
+        }
+    });
+}
+
 /// Syncs `NSWindow.appearance` to the active Iris theme polarity (keeping opaque window backing).
 pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
     let Some(win) = ns_window(window) else { return };

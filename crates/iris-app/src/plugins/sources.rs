@@ -529,8 +529,10 @@ pub(super) fn save_player_progress_sync<P: SessionPort>(
     store: &mut Store,
     resume_playback: bool,
     scoped_released: bool,
+    privacy_mode: bool,
 ) {
-    if should_record_progress(resume_playback, scoped_released)
+    if !privacy_mode
+        && should_record_progress(resume_playback, scoped_released)
         && let Some(progress) = player.progress()
     {
         match progress {

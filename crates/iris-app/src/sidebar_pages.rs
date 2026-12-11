@@ -30,6 +30,39 @@ pub fn source_tab_label(name: &str) -> &str {
     }
 }
 
+/// One recent / continue-watching item surfaced on the 浏览 home and empty-state UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowseRecentItem {
+    pub uri: MediaUri,
+    pub title: Option<String>,
+    pub display_name: String,
+    pub progress_ratio: Option<f32>,
+}
+
+/// Returns up to `limit` recent / continue-watching items for the 浏览 home and empty-state UI.
+/// Always returns an empty list when `privacy_mode` is enabled (without modifying `Store` on disk).
+pub fn browse_home_recent_items(
+    catalog: &CatalogController,
+    privacy_mode: bool,
+    limit: usize,
+) -> Vec<BrowseRecentItem> {
+    if privacy_mode || limit == 0 {
+        return Vec::new();
+    }
+    let store = catalog.store();
+    store
+        .recent()
+        .iter()
+        .take(limit)
+        .map(|uri| BrowseRecentItem {
+            uri: uri.clone(),
+            title: store.recent_title(uri).map(str::to_owned),
+            display_name: store.recent_display_name(uri),
+            progress_ratio: store.progress_ratio(uri),
+        })
+        .collect()
+}
+
 /// One plugin's sources folded into a single 位置 entry on the browse home.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginLocation<'a> {
@@ -434,5 +467,48 @@ mod tests {
         assert_eq!(idle.position(), None);
         assert_eq!(idle.upcoming().len(), 2);
         assert!(idle.played_source().is_empty());
+    }
+
+    #[test]
+    fn browse_home_recent_items_hides_history_when_privacy_mode_is_enabled() {
+        let dir =
+            std::env::temp_dir().join(format!("iris-sidebar-pages-privacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("episode.mkv");
+        std::fs::write(&clip, b"data").unwrap();
+        let data_dir = dir.join("data");
+        let loc_file = data_dir.join("locations.json");
+        let mut catalog = CatalogController::with_stores(
+            iris_core::bookmarks::LocationStore::load_from(&loc_file),
+            iris_core::store::Store::load_from_dir(&data_dir),
+            iris_core::catalog::SidebarMode::Browse,
+            iris_core::library::SortBy::Name,
+            iris_core::library::SortOrder::Asc,
+            std::time::Instant::now(),
+        );
+        let uri = MediaUri::Local(clip.clone());
+        catalog.record_media_opened(Some(uri.clone()), true, None, false);
+        assert!(catalog.record_progress(
+            Some(crate::plugins::PlayerProgress::Local {
+                path: clip,
+                pos: 45.0,
+                dur: 100.0,
+                eof: false,
+            }),
+            true,
+            false,
+            false,
+        ));
+
+        let visible = browse_home_recent_items(&catalog, false, 20);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].uri, uri);
+        assert!(visible[0].progress_ratio.is_some());
+
+        // Privacy mode returns an empty list without mutating underlying Store history.
+        assert!(browse_home_recent_items(&catalog, true, 20).is_empty());
+        assert_eq!(catalog.store().recent().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
